@@ -2226,6 +2226,147 @@ impl KeyedDigest {
     }
 }
 
+/// Per-engine slot digest and ascending slot slice for one multi-rank projection, built once per
+/// snapshot or cached cut so retry digests and named-ordinal counts stay O(1) / O(log D) per engine.
+#[cfg(feature = "in-process")]
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProjectedEngines {
+    by_engine: FxHashMap<u32, (MaskDigest, u32, u32)>,
+    slots: Box<[u32]>,
+}
+
+#[cfg(feature = "in-process")]
+impl ProjectedEngines {
+    pub(crate) fn build(places: &[u32], place_engines: &[u32]) -> Self {
+        if places.is_empty() || place_engines.is_empty() {
+            return Self::default();
+        }
+        let mut counts: FxHashMap<u32, (MaskDigest, u32)> = FxHashMap::default();
+        for (slot, &place) in places.iter().enumerate() {
+            let Some(&engine) = place_engines.get(place as usize) else {
+                continue;
+            };
+            let entry = counts.entry(engine).or_insert((MaskDigest::EMPTY, 0));
+            entry.0.add(slot as u32);
+            entry.1 += 1;
+        }
+        let mut by_engine: FxHashMap<u32, (MaskDigest, u32, u32)> =
+            FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
+        let mut next: FxHashMap<u32, u32> =
+            FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
+        let mut offset = 0u32;
+        for (engine, (digest, count)) in counts {
+            let end = offset + count;
+            by_engine.insert(engine, (digest, offset, end));
+            next.insert(engine, offset);
+            offset = end;
+        }
+        let mut slots = vec![0u32; offset as usize];
+        for (slot, &place) in places.iter().enumerate() {
+            let Some(&engine) = place_engines.get(place as usize) else {
+                continue;
+            };
+            if let Some(cursor) = next.get_mut(&engine) {
+                if let Some(out) = slots.get_mut(*cursor as usize) {
+                    *out = slot as u32;
+                }
+                *cursor += 1;
+            }
+        }
+        Self {
+            by_engine,
+            slots: slots.into(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn digest_of(&self, engine: u32) -> MaskDigest {
+        self.by_engine
+            .get(&engine)
+            .map_or(MaskDigest::EMPTY, |&(digest, _, _)| digest)
+    }
+
+    #[inline]
+    pub(crate) fn slots_of(&self, engine: u32) -> &[u32] {
+        let Some(&(_, start, end)) = self.by_engine.get(&engine) else {
+            return &[];
+        };
+        self.slots.get(start as usize..end as usize).unwrap_or(&[])
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn count_le(&self, engine: u32, max_slot: u32) -> usize {
+        self.slots_of(engine).partition_point(|&s| s <= max_slot)
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[inline]
+fn contiguous_run_len_from(sorted: &[u32], slot: u32) -> usize {
+    let Ok(idx) = sorted.binary_search(&slot) else {
+        return 0;
+    };
+    let tail = &sorted[idx..];
+    let (mut lo, mut hi) = (0usize, tail.len());
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if tail[mid] - slot == mid as u32 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo + 1
+}
+
+/// Published ascending slot/position lookup per engine for O(log D) contiguous-block skipping.
+#[cfg(feature = "in-process")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum EngineSlots<'a> {
+    Whole {
+        places: &'a [u32],
+        ends: &'a [u32],
+    },
+    Projected {
+        ptr: usize,
+        len: usize,
+        engines: &'a ProjectedEngines,
+    },
+}
+
+#[cfg(feature = "in-process")]
+impl EngineSlots<'_> {
+    #[inline]
+    pub(crate) fn contiguous_run_from(
+        self,
+        projected: Option<&[u32]>,
+        engine: u32,
+        slot: u32,
+    ) -> usize {
+        let sorted = match (self, projected) {
+            (Self::Whole { places, ends }, None) => {
+                let idx = engine as usize;
+                let start = idx
+                    .checked_sub(1)
+                    .and_then(|before| ends.get(before).copied())
+                    .unwrap_or(0) as usize;
+                let Some(&end) = ends.get(idx) else {
+                    return 0;
+                };
+                places.get(start..end as usize).unwrap_or(&[])
+            }
+            (Self::Projected { ptr, len, engines }, Some(slice))
+                if ptr == slice.as_ptr().addr() && len == slice.len() =>
+            {
+                engines.slots_of(engine)
+            }
+            _ => return 0,
+        };
+        contiguous_run_len_from(sorted, slot)
+    }
+}
+
 /// Cached rotation key bound to one exact borrowed `places` slice by address and length.
 #[cfg(feature = "in-process")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2260,6 +2401,8 @@ pub(crate) struct HardExclusions<'a> {
     pub(crate) engines: &'a [u32],
     #[cfg(feature = "in-process")]
     pub(crate) places_key: Option<KeyedPlaces>,
+    #[cfg(feature = "in-process")]
+    pub(crate) engine_slots: Option<EngineSlots<'a>>,
     pub(crate) excluded_digest: Option<KeyedDigest>,
     pub(crate) stalled_digest: Option<KeyedDigest>,
     pub(crate) written_stalled: bool,
@@ -2285,6 +2428,32 @@ impl HardExclusions<'_> {
     #[inline]
     pub(crate) fn key_for(self, places: &[u32]) -> Option<u64> {
         self.places_key.and_then(|kp| kp.key_for(places))
+    }
+
+    #[inline]
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(
+            clippy::unused_self,
+            reason = "engine_slots is populated only under in-process"
+        )
+    )]
+    pub(crate) fn contiguous_engine_run_from(
+        self,
+        projected: Option<&[u32]>,
+        engine: u32,
+        slot: u32,
+    ) -> usize {
+        #[cfg(feature = "in-process")]
+        {
+            self.engine_slots
+                .map_or(0, |s| s.contiguous_run_from(projected, engine, slot))
+        }
+        #[cfg(not(feature = "in-process"))]
+        {
+            let _ = (projected, engine, slot);
+            0
+        }
     }
 }
 

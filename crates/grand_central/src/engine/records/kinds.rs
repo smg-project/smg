@@ -4,7 +4,10 @@ use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 
 use super::HeldPlaces;
-use crate::engine::demands::{DemandFacts, Demands, UnmetDemand};
+use crate::engine::{
+    demands::{DemandFacts, Demands, UnmetDemand},
+    view::ProjectedEngines,
+};
 
 /// One bit per kind. Lists with more kinds fall back to judging individual rows.
 const MOST: usize = u64::BITS as usize;
@@ -18,6 +21,7 @@ struct MultiCut {
     meet: u64,
     places: Arc<[u32]>,
     key: u64,
+    engines: Option<Arc<ProjectedEngines>>,
 }
 
 #[derive(Debug)]
@@ -27,6 +31,7 @@ pub(super) struct Kinds {
     places: Box<[u32]>,
     ends: Box<[u32]>,
     keys: Box<[u64]>,
+    engines: Box<[Arc<ProjectedEngines>]>,
     multi: ArcSwapOption<Vec<MultiCut>>,
     multi_lock: Mutex<()>,
 }
@@ -38,6 +43,7 @@ impl Kinds {
         rows: usize,
         stated_at: impl Fn(usize) -> Stated,
         key_of: impl Fn(&[u32]) -> u64,
+        engines_of: impl Fn(&[u32]) -> Option<Arc<ProjectedEngines>>,
     ) -> Option<Self> {
         if rows == 0 {
             return None;
@@ -87,12 +93,19 @@ impl Kinds {
             places: places.into(),
             ends: next.into(),
             keys: Box::default(),
+            engines: Box::default(),
             multi: ArcSwapOption::empty(),
             multi_lock: Mutex::new(()),
         };
         let keys = (0..kinds.stated.len()).map(|kind| key_of(kinds.places_of(kind)));
         let keys: Box<[u64]> = keys.collect();
         kinds.keys = keys;
+        let built: Option<Vec<Arc<ProjectedEngines>>> = (0..kinds.stated.len())
+            .map(|kind| engines_of(kinds.places_of(kind)))
+            .collect();
+        if let Some(engines) = built {
+            kinds.engines = engines.into();
+        }
         Some(kinds)
     }
 
@@ -164,6 +177,7 @@ impl Kinds {
         &self,
         demands: Demands,
         key_of: impl FnOnce(&[u32]) -> u64,
+        engines_of: impl FnOnce(&[u32]) -> Option<Arc<ProjectedEngines>>,
     ) -> (Option<UnmetDemand>, Option<HeldPlaces<'_>>) {
         let (meet, unmet) = self.judged(demands);
         if meet == 0 || unmet.is_none() {
@@ -186,7 +200,10 @@ impl Kinds {
         }
         let mut kept = Vec::with_capacity(self.of_row.len());
         self.keep_several(meet, &mut kept);
-        (unmet, Some(self.cache_multi(meet, kept, key_of)))
+        (
+            unmet,
+            Some(self.cache_multi(meet, kept, key_of, engines_of)),
+        )
     }
 
     #[cold]
@@ -196,6 +213,7 @@ impl Kinds {
         meet: u64,
         kept: Vec<u32>,
         key_of: impl FnOnce(&[u32]) -> u64,
+        engines_of: impl FnOnce(&[u32]) -> Option<Arc<ProjectedEngines>>,
     ) -> HeldPlaces<'_> {
         let _guard = self.multi_lock.lock();
         let existing = self.multi.load();
@@ -208,6 +226,7 @@ impl Kinds {
             }
         }
         let key = key_of(&kept);
+        let engines = engines_of(&kept);
         let places: Arc<[u32]> = Arc::from(kept);
         let mut next = existing
             .as_deref()
@@ -217,6 +236,7 @@ impl Kinds {
                         meet: cut.meet,
                         places: Arc::clone(&cut.places),
                         key: cut.key,
+                        engines: cut.engines.clone(),
                     })
                     .collect::<Vec<_>>()
             })
@@ -225,6 +245,7 @@ impl Kinds {
             meet,
             places: Arc::clone(&places),
             key,
+            engines,
         });
         self.multi.store(Some(Arc::new(next)));
         HeldPlaces::Shared(places)
@@ -280,6 +301,28 @@ impl Kinds {
         }
         if own == places {
             return self.keys.get(kind).copied();
+        }
+        None
+    }
+
+    /// Returns the cached projected-engine index for one kind's full cut or a cached multi-kind cut.
+    #[inline]
+    pub(super) fn hard_engines_at(&self, places: &[u32]) -> Option<Arc<ProjectedEngines>> {
+        let kind = usize::from(*self.of_row.get(*places.first()? as usize)?);
+        let own = self.places_of(kind);
+        if std::ptr::eq(own, places) {
+            return self.engines.get(kind).cloned();
+        }
+        if let Some(multi) = self.multi.load().as_deref() {
+            if let Some(cut) = multi.iter().find(|cut| {
+                std::ptr::eq(cut.places.as_ptr(), places.as_ptr())
+                    && cut.places.len() == places.len()
+            }) {
+                return cut.engines.clone();
+            }
+        }
+        if own == places {
+            return self.engines.get(kind).cloned();
         }
         None
     }

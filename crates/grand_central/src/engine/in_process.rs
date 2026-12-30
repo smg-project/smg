@@ -1842,6 +1842,23 @@ impl InProcess {
         })
     }
 
+    /// Precomputes a snapshot-bound [`StalledMask`] for `stalled` positions projected onto the
+    /// cached demand cut for `demands` (or the whole pool when every worker meets `demands`).
+    pub fn stalled_mask_for_demands(
+        &self,
+        list: LentList<'_>,
+        demands: super::Demands,
+        stalled: &[u32],
+    ) -> Result<StalledMask, DecisionRefused> {
+        let document = self.in_force();
+        let own = self.under(&document);
+        let spec = &own.document.spec;
+        self.caught(|| {
+            let records = own.members_of(list).records(spec, &own.clock);
+            Ok(records.stalled_mask_for_demands(demands, stalled))
+        })
+    }
+
     /// Like [`Decides::decide_under`] with a clock read once to date a decision.
     pub fn decide_at(
         &self,

@@ -802,33 +802,41 @@ fn decide_lent_hard(
     } else {
         HardRetryNeeds::default()
     };
+    let owned_proj = (!engines.is_empty())
+        .then(|| cx.places.and_then(|p| records.hard_places_engines(p)))
+        .flatten();
     let excluded_digest = retry_needs
         .turn_key
-        .then(|| records.excluded_digest(cx.places, &places, &engines));
-    // Whole-pool `StalledMask` is bound strictly to `cx.places.is_none()` so vetoes outside a
-    // demand-narrowed projection never split the projected retry cursor.
+        .then(|| records.excluded_digest(cx.places, owned_proj.as_deref(), &places, &engines));
+    let engine_slots = (!engines.is_empty())
+        .then(|| records.engine_slots(cx.places, owned_proj.as_deref()))
+        .flatten();
+    // Bind precomputed `StalledMask` strictly to its matching projection (`None` or cached cut).
     let stalled_digest = if !retry_needs.stalled_digest {
         None
     } else if cx.stalled.is_empty() {
         Some(KeyedDigest::of(cx.places, MaskDigest::EMPTY))
-    } else if cx.places.is_none() {
+    } else {
         maker
             .stalled_mask()
-            .filter(|mask| mask.matches(records.serial(), cx.stalled))
+            .filter(|mask| mask.matches_projection(records.serial(), cx.places, cx.stalled))
             .map(|mask| {
-                KeyedDigest::whole(mask.digest_excluding(
-                    records.place_engines(),
-                    &places,
-                    &engines,
-                ))
+                KeyedDigest::of(
+                    cx.places,
+                    mask.digest_excluding_for(
+                        records.place_engines(),
+                        cx.places,
+                        &places,
+                        &engines,
+                    ),
+                )
             })
-    } else {
-        None
     };
     let hard = has_hard.then_some(HardExclusions {
         places: &places,
         engines: &engines,
         places_key: None,
+        engine_slots,
         excluded_digest,
         stalled_digest,
         written_stalled: false,

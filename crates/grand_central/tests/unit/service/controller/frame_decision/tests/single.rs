@@ -1914,4 +1914,204 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
         );
         assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "mixed size={size}");
     }
+
+    // Cold Any + Gateway(GATEWAY) merge on a non-RR binding must not read reach rotation names,
+    // while a later RR binding upgrades the cached merge cleanly.
+    use crate::{engine::records::EXCLUDED_RANK_READS, worker_host::reach::REACH_NAME_READS};
+    for size in [18usize, 66, 258] {
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        let text = format!(
+            r#"{{
+          "apiVersion": "smg.policy/v1",
+          "profiles": {{
+            "rr": {{ "filter": ["healthy", "not-tried"], "pick": "round-robin" }},
+            "rnd": {{ "filter": ["healthy", "not-tried"], "pick": "random" }}
+          }},
+          "bindings": [
+            {{ "match": {{ "model": "rr-only-model" }}, "profile": "rr" }},
+            {{ "match": {{ "model": "{BOOKED}" }}, "profile": "rnd" }}
+          ]
+        }}"#
+        );
+        let mut document: PolicySpec = serde_json::from_str(&text).expect("mixed policy");
+        document.generation = 1;
+        let spec = AppliedSpec::validate(&document).expect("mixed policy validates");
+        store.apply(spec).expect("apply mixed policy");
+        let mut reachable = Vec::new();
+        for i in 0..size {
+            let key = format!("grpc://local-mix-{size}-{i:03}:50051");
+            let reach = match i % 3 {
+                0 => Reachability::Any,
+                1 => Reachability::Gateway(GATEWAY),
+                _ => Reachability::Gateway(other_gateway),
+            };
+            let mut facts = WorkerFacts {
+                key: key.clone(),
+                engine: key,
+                incarnation: 1,
+                wire_modes: WireModes::GRPC,
+                models: vec![BOOKED.to_owned()],
+                dp_size: 1,
+                reachable_from: reach,
+                ..WorkerFacts::default()
+            };
+            facts.labels.insert(
+                REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                encoded.clone(),
+            );
+            let id = written_ready(&store, &objects, facts);
+            if i % 3 != 2 {
+                reachable.push(id);
+            }
+        }
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let _hand = open(&store, GATEWAY);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let mut frame = frame_for(BOOKED, 1, 1);
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.attempt = 1;
+        facts.tried = vec![reachable[0].0];
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        SET_KEY_READS.with(|r| r.set(0));
+        REACH_NAME_READS.with(|r| r.set(0));
+        let picked = store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        });
+        assert_ne!(picked, reachable[0]);
+        assert!(reachable.contains(&picked));
+        assert_eq!(
+            SET_KEY_READS.with(Cell::get),
+            0,
+            "cold Any+Gateway(gw) non-RR retry must not hash set_key (size={size})"
+        );
+        assert_eq!(
+            REACH_NAME_READS.with(Cell::get),
+            0,
+            "cold Any+Gateway(gw) non-RR retry must not read reach names (size={size})"
+        );
+    }
+
+    // Controller projected multi-rank DP retries use precomputed ProjectedEngines with zero rank walk.
+    for dp_size in [6usize, 32, 128] {
+        let dp_encoded = NativeRealtimeCapabilities {
+            protocol_version: REALTIME_PROTOCOL_VERSION,
+            min_protocol_version: REALTIME_PROTOCOL_VERSION,
+            max_protocol_version: REALTIME_PROTOCOL_VERSION,
+            engine: "vllm".to_owned(),
+            model_id: BOOKED.to_owned(),
+            model_revision: String::new(),
+            operations: vec![RealtimeOperation::Transcription],
+            supported_input_formats: vec![pcm16k],
+            native_input_format: pcm16k,
+            supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+            max_sessions: 4,
+            data_parallel_size: dp_size as u32,
+            available_dp_ranks: (0..dp_size as u32).collect(),
+            limits: RealtimeSessionLimits::default(),
+            emits_provisional_partials: false,
+            supports_language_hint: false,
+            supports_prompt_hint: false,
+            emits_pre_commit_partials: false,
+            segment_duration_ms: None,
+        }
+        .encode_label()
+        .expect("encode dp caps");
+        let store = Arc::new(MemoryStore::new());
+        let objects = holder(&store);
+        store
+            .apply(preset("round_robin", 1))
+            .expect("apply round_robin");
+        let mut group0 = Vec::new();
+        let mut reachable_other = Vec::new();
+        for group in 0..3usize {
+            let engine = format!("grpc://ctrl-dp-{dp_size}-g{group}:50051");
+            for rank in 0..dp_size {
+                let key = format!("{engine}#{rank}");
+                let reach = if rank.is_multiple_of(2) {
+                    Reachability::Any
+                } else {
+                    Reachability::Gateway(other_gateway)
+                };
+                let mut facts = WorkerFacts {
+                    key,
+                    engine: engine.clone(),
+                    incarnation: 1,
+                    wire_modes: WireModes::GRPC,
+                    models: vec![BOOKED.to_owned()],
+                    dp_rank: rank as u16,
+                    dp_size: dp_size as u16,
+                    reachable_from: reach,
+                    ..WorkerFacts::default()
+                };
+                facts.labels.insert(
+                    REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+                    dp_encoded.clone(),
+                );
+                let id = written_ready(&store, &objects, facts);
+                if group == 0 {
+                    group0.push(id);
+                } else if rank.is_multiple_of(2) {
+                    reachable_other.push(id);
+                }
+            }
+        }
+        MemoryStore::set_term(&store, 1);
+        let now = Instant::now();
+        let _hand = open(&store, GATEWAY);
+        let (mut frames, own) = (FrameBuffers::default(), Part::default());
+        let loads = Arc::new(LoadSnapshot::default());
+        let mut frame = frame_for(BOOKED, 1, 1);
+        let facts = frame.facts.as_mut().expect("facts");
+        facts.attempt = 1;
+        frame.tried_engines = vec![group0[0].0];
+        frame.demands = Some(proto::Demands {
+            native_realtime: true,
+            ..proto::Demands::default()
+        });
+        let request = Checked::new(frame).expect("valid frame");
+        let taken = taken_at(&request, GATEWAY, (now, now), None);
+        EXCLUDED_RANK_READS.with(|r| r.set(0));
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let picked = store.deciding(|world| {
+            let (decision, _) = decide(&store, world, &objects, &taken, &mut frames, &loads, &own)
+                .expect("decides");
+            decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        });
+        assert!(reachable_other.contains(&picked));
+        assert_eq!(
+            EXCLUDED_RANK_READS.with(Cell::get),
+            0,
+            "controller projected DP retry must not walk engine ranks (dp_size={dp_size})"
+        );
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0, "dp_size={dp_size}");
+        assert!(
+            HARD_CANDIDATE_READS.with(Cell::get) <= 10,
+            "dp_size={dp_size}"
+        );
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0, "dp_size={dp_size}");
+    }
 }

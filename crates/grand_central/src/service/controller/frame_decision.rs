@@ -44,7 +44,7 @@ use crate::{
         records::PoolRecords,
         view::{
             contains_sorted_u32, HardExclusions, Identity, KeyedDigest, KeyedPlaces, MaskDigest,
-            Phase, RequestFacts, Role, Session, WorkerId,
+            Phase, ProjectedEngines, RequestFacts, Role, Session, WorkerId,
         },
         EncodeLists, LentList, PairLists,
     },
@@ -105,6 +105,7 @@ struct PlacementBuffers {
     excluded_places: Vec<u32>,
     excluded_engines: Vec<u32>,
     stalled_by_engine: FxHashMap<u32, MaskDigest>,
+    stalled_slots_by_engine: FxHashMap<u32, Vec<u32>>,
 }
 
 type Deciding<'w> = (Loaded<'w, 'w>, &'w AppliedSpec, Option<u32>, bool);
@@ -370,6 +371,7 @@ fn decide_at(
         excluded_places,
         excluded_engines,
         stalled_by_engine,
+        stalled_slots_by_engine,
         ..
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
@@ -418,21 +420,38 @@ fn decide_at(
                     )
                 })
             };
-            let (projected, stalled_digest) =
-                taken_of_digest(places, joins, leaving, list, asking, vetoes, || {
-                    if !resolve_retry_needs().stalled_digest {
+            let need_meta = has_native_exclusions
+                && ((named_honored.is_some() && !records.place_engines().is_empty())
+                    || resolve_retry_needs().turn_key);
+            let (projected, stalled_digest) = taken_of_digest(
+                places,
+                joins,
+                leaving,
+                list,
+                asking,
+                vetoes,
+                need_meta,
+                || {
+                    let place_engines = records.place_engines();
+                    let need_named_engines = named_honored.is_some()
+                        && has_native_exclusions
+                        && !frame.tried_engines().is_empty()
+                        && !place_engines.is_empty();
+                    let need_stalled_digest = resolve_retry_needs().stalled_digest;
+                    if !need_stalled_digest && !need_named_engines {
                         return None;
                     }
-                    let place_engines = records.place_engines();
                     if !frame.tried_engines().is_empty() && !place_engines.is_empty() {
                         Some(StalledTrack::ByEngine {
                             place_engines,
                             by_engine: stalled_by_engine,
+                            slots_by_engine: need_named_engines.then_some(stalled_slots_by_engine),
                         })
                     } else {
                         Some(StalledTrack::TotalOnly)
                     }
-                });
+                },
+            );
             let decided = match projected {
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
@@ -446,10 +465,14 @@ fn decide_at(
                                 joins,
                                 held.places,
                                 held.places_key,
+                                held.places_engines,
                                 retry_needs,
                                 now,
                                 held.stalled,
-                                stalled_digest,
+                                retry_needs
+                                    .stalled_digest
+                                    .then_some(stalled_digest)
+                                    .flatten(),
                                 stalled_by_engine,
                                 frame.tried(),
                                 frame.tried_engines(),
@@ -511,6 +534,9 @@ fn decide_at(
                                 records,
                                 held,
                                 hard_excluded: excluded.as_ref(),
+                                joins,
+                                stalled_digest,
+                                stalled_slots_by_engine,
                                 read: &read,
                                 asker,
                             };
@@ -806,12 +832,17 @@ fn taken_of<'a>(
         (reach, records),
         asking,
         (vetoes, of, now),
+        false,
         || None,
     )
     .0
 }
 
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "threads reach projection metadata flag and lazy stalled-digest builder into gateway projection"
+)]
 fn taken_of_digest<'a, 'b>(
     places: &'a mut GatewayPlaces,
     joins: &mut Joins,
@@ -819,6 +850,7 @@ fn taken_of_digest<'a, 'b>(
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
+    need_meta: bool,
     track_stalled: impl FnOnce() -> Option<StalledTrack<'b>>,
 ) -> (Taken<'a>, Option<StalledDigest>) {
     debug_assert_eq!(reach.worker_count(), records.len(), "one list");
@@ -831,6 +863,7 @@ fn taken_of_digest<'a, 'b>(
             vetoes,
             Listed { of, ids },
             now,
+            need_meta,
             track_stalled,
         ),
         Some(leaving) => {
@@ -841,6 +874,7 @@ fn taken_of_digest<'a, 'b>(
                 (reach, records),
                 asking,
                 vetoes,
+                need_meta,
                 track_stalled,
             )
         }
@@ -854,10 +888,11 @@ fn taken_of_digest<'a, 'b>(
 )]
 #[inline(never)]
 fn resolve_native_exclusions<'a>(
-    records: &PoolRecords,
+    records: &'a PoolRecords,
     joins: &mut Joins,
     held_places: Option<&[u32]>,
     held_places_key: Option<u64>,
+    held_places_engines: Option<&'a ProjectedEngines>,
     retry_needs: HardRetryNeeds,
     now: Instant,
     stalled: &[u32],
@@ -893,7 +928,7 @@ fn resolve_native_exclusions<'a>(
     });
     let excluded_digest = retry_needs
         .turn_key
-        .then(|| records.excluded_digest(held_places, places, engines));
+        .then(|| records.excluded_digest(held_places, held_places_engines, places, engines));
     let stalled_digest = stalled_digest.map(|tracked| {
         if stalled.is_empty() {
             return KeyedDigest::of(held_places, MaskDigest::EMPTY);
@@ -914,10 +949,7 @@ fn resolve_native_exclusions<'a>(
                     let hard = HardExclusions {
                         places,
                         engines,
-                        places_key: None,
-                        excluded_digest: None,
-                        stalled_digest: None,
-                        written_stalled: false,
+                        ..HardExclusions::default()
                     };
                     match held_places {
                         Some(slice) => {
@@ -973,10 +1005,7 @@ fn resolve_native_exclusions<'a>(
             let hard = HardExclusions {
                 places,
                 engines,
-                places_key: None,
-                excluded_digest: None,
-                stalled_digest: None,
-                written_stalled: false,
+                ..HardExclusions::default()
             };
             let expected = match held_places {
                 Some(slice) => MaskDigest::from_admitted_places_unchecked(
@@ -994,10 +1023,14 @@ fn resolve_native_exclusions<'a>(
         }
         KeyedDigest::of(held_places, digest)
     });
+    let engine_slots = (!engines.is_empty())
+        .then(|| records.engine_slots(held_places, held_places_engines))
+        .flatten();
     Some(HardExclusions {
         places,
         engines,
         places_key,
+        engine_slots,
         excluded_digest,
         stalled_digest,
         written_stalled: false,
@@ -1014,6 +1047,7 @@ fn taken_of_members<'a, 'b>(
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     vetoes: impl Iterator<Item = StandingVeto>,
+    need_meta: bool,
     track_stalled: impl FnOnce() -> Option<StalledTrack<'b>>,
 ) -> (Taken<'a>, Option<StalledDigest>) {
     let member = |id| world.lists(id) || store.lists(id);
@@ -1025,7 +1059,7 @@ fn taken_of_members<'a, 'b>(
     // The places of the workers that are no member. The ids go by place: the places rise.
     let left = (0_u32..).zip(records.ids()).filter(|&(_, &id)| !member(id));
     let hold = left.map(|(place, _)| StandingVeto { place, held: true });
-    places.taken_digest_with(reach, asking, vetoes.chain(hold), track_stalled)
+    places.taken_digest_with(reach, asking, vetoes.chain(hold), need_meta, track_stalled)
 }
 
 /// A request made with no keys (`keyed` false) books under no session, and its lease counts for
@@ -1065,6 +1099,9 @@ struct Named<'a> {
     records: &'a PoolRecords,
     held: Held<'a>,
     hard_excluded: Option<&'a HardExclusions<'a>>,
+    joins: &'a mut Joins,
+    stalled_digest: Option<StalledDigest>,
+    stalled_slots_by_engine: &'a FxHashMap<u32, Vec<u32>>,
     read: &'a FrameLists<'a>,
     asker: Asker,
 }
@@ -1086,26 +1123,63 @@ fn decide_named(
         records,
         held,
         hard_excluded,
+        joins,
+        stalled_digest,
+        stalled_slots_by_engine,
         read,
         asker,
     } = named;
     let mut meeting = Vec::new();
     let demands = frame.demands().held_by(phase.role());
-    let narrowed = !demands.is_none()
+    let cached_meeting = if !demands.is_none() && held.places.is_none() {
+        let (unmet, cut) = records.held_to_cached(demands);
+        unmet.map(|_| cut)
+    } else {
+        None
+    };
+    let (narrowed, counted) = if let Some(cut) = &cached_meeting {
+        (true, Some(cut.as_deref().unwrap_or(&[])))
+    } else if !demands.is_none()
+        && held.places.is_some()
         && records
             .meeting(demands, held.places, &mut meeting)
-            .is_some();
-    let counted = if narrowed {
-        Some(&meeting[..])
+            .is_some()
+    {
+        (true, Some(&meeting[..]))
     } else {
-        held.places
+        (false, held.places)
     };
     let reached = if records.stands() {
+        let owned_proj = narrowed
+            .then(|| counted.and_then(|c| records.hard_places_engines(c)))
+            .flatten();
+        let proj_engines = if narrowed {
+            owned_proj.as_deref()
+        } else {
+            held.places_engines
+        };
+        let need_stalled_engines = !narrowed
+            && !held.stalled.is_empty()
+            && hard_excluded.is_some_and(|h| !h.engines.is_empty())
+            && !records.place_engines().is_empty();
+        let stalled_engines = if need_stalled_engines {
+            match stalled_digest {
+                Some(StalledDigest::Cached(key)) => {
+                    joins.stalled_engine_slots(key, records.place_engines(), held.places, now)
+                }
+                Some(StalledDigest::Inline(_)) => Some(stalled_slots_by_engine),
+                None => None,
+            }
+        } else {
+            None
+        };
         named_worker::reached_standing_with_hint(
             records,
             counted,
+            proj_engines,
             Some(number),
             held.stalled,
+            stalled_engines,
             hard_excluded,
             !narrowed,
         )
@@ -1120,11 +1194,13 @@ fn decide_named(
                 .as_mut()
                 .is_none_or(|may| may.next_if_eq(&place).is_some());
             let stalled = stalls.next_if_eq(&place).is_some();
-            let allowed = !has_hard || {
-                let eng = place_engines.get(place as usize).copied().unwrap_or(place);
-                hard.admits(place, eng)
-            };
-            taken && !stalled && allowed && worker.is_available()
+            taken
+                && !stalled
+                && worker.is_available()
+                && (!has_hard || {
+                    let eng = place_engines.get(place as usize).copied().unwrap_or(place);
+                    hard.admits(place, eng)
+                })
         })
     };
     match reached {
@@ -1273,6 +1349,7 @@ fn decide_sides(
                     Taken::Held(Held {
                         places: None,
                         places_key: None,
+                        places_engines: None,
                         stalled: &[],
                         held: &[],
                     })

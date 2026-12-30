@@ -753,7 +753,10 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
             mixed_seq, base_seq,
             "uncached and StalledMask retries must advance one shared cursor identically"
         );
-        assert!(mixed_seq[0] != mixed_seq[1] && (mixed_seq[0] == 12 || mixed_seq[0] == 13));
+        assert!(
+            mixed_seq == [12, 13, 12] || mixed_seq == [13, 12, 13],
+            "two surviving workers must alternate across three retries: {mixed_seq:?}"
+        );
 
         // Empty-after-exclusion stalled mask must also match an empty stalled slice.
         let engine_mixed = preset("round_robin");
@@ -875,7 +878,10 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
             mixed_seq, base_seq,
             "off-projection veto in StalledMask must not split projected cursor"
         );
-        assert!(mixed_seq[0] != mixed_seq[1] && (mixed_seq[0] == 1 || mixed_seq[0] == 3));
+        assert!(
+            mixed_seq == [1, 3, 1] || mixed_seq == [3, 1, 3],
+            "two surviving projected workers must alternate across three retries: {mixed_seq:?}"
+        );
     }
 
     // Excluded engine with no projected ranks must not alter the projected retry cursor.
@@ -940,5 +946,134 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
         );
         assert_ne!(mixed_seq[0], mixed_seq[1]);
         assert!(mixed_seq.iter().all(|&p| p > 0 && p < 4));
+    }
+
+    // Demand-narrowed StalledMask keeps hard-excluded retries O(1) as pool size grows.
+    {
+        use crate::engine::framework::{DRAWN_FALLBACK_SCANS, HARD_CANDIDATE_READS};
+        for size in [16usize, 64, 256] {
+            let engine = preset("round_robin");
+            let list = pool(size);
+            let mut facts = vec![FixedFacts::default(); size];
+            for (i, fact) in facts.iter_mut().enumerate() {
+                fact.demands.support.native_realtime = true;
+                fact.vision = i.is_multiple_of(2);
+            }
+            let members = PublishedList::stating(Arc::clone(&list), facts.into_boxed_slice());
+            let demands = Demands {
+                native_realtime: true,
+                vision: true,
+                ..Demands::default()
+            };
+            let stalled: Vec<u32> = (0..size as u32).step_by(4).collect();
+            let mask = engine
+                .stalled_mask_for_demands(members.lent(), demands, &stalled)
+                .expect("demand-bound mask");
+            let tried = [worker_id(list[2].as_ref())];
+            let mut req = request();
+            req.facts.attempt = 1;
+            req.facts.tried = &tried;
+            req.constraints.stalled = mask.stalled();
+            req.constraints.demands = demands;
+            let asks = MaskedAsks {
+                request: req,
+                members: &members,
+                mask: &mask,
+            };
+            HARD_CANDIDATE_READS.with(|r| r.set(0));
+            DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+            let picked = engine
+                .decide_under(GatewayId::LOCAL, &asks, Instant::now())
+                .expect("decides")
+                .whole()
+                .expect("whole")
+                .0
+                .decision
+                .pick()
+                .expect("pick")
+                .targets
+                .first()
+                .expect("target")
+                .position;
+            assert!(picked.is_multiple_of(2) && !picked.is_multiple_of(4) && picked != 2);
+            let reads = HARD_CANDIDATE_READS.with(Cell::get);
+            assert!(
+                reads <= 14,
+                "demand-narrowed StalledMask must stay O(1) at size={size} (reads={reads})"
+            );
+            assert_eq!(
+                DRAWN_FALLBACK_SCANS.with(Cell::get),
+                0,
+                "demand-narrowed StalledMask must not fall back at size={size}"
+            );
+        }
+    }
+
+    // Projected multi-rank DP retries compute excluded_digest in O(1) per engine via ProjectedEngines.
+    {
+        use smg_worker::{test_support::BasicWorkerBuilder, worker::WorkerStatus};
+
+        use crate::engine::records::EXCLUDED_RANK_READS;
+
+        for dp_size in [4usize, 32, 128] {
+            let engine = preset("round_robin");
+            let mut workers: Vec<Arc<dyn Worker>> = Vec::with_capacity(dp_size * 3);
+            let mut facts = Vec::with_capacity(dp_size * 3);
+            for group in 0..3usize {
+                let base = format!("grpc://dp-proj-{dp_size}-g{group}:50051");
+                for rank in 0..dp_size {
+                    let w: Arc<dyn Worker> = Arc::new(
+                        BasicWorkerBuilder::new(base.clone())
+                            .dp_config(rank, dp_size)
+                            .status(WorkerStatus::Ready)
+                            .build(),
+                    );
+                    workers.push(w);
+                    let mut f = FixedFacts::default();
+                    f.demands.support.native_realtime = true;
+                    f.vision = rank.is_multiple_of(2);
+                    facts.push(f);
+                }
+            }
+            let list: Arc<[Arc<dyn Worker>]> = workers.into();
+            let members = PublishedList::stating(Arc::clone(&list), facts.into_boxed_slice());
+            let own = engine.loaded();
+            let pool_members = own.members_of(members.lent());
+            let tried_engines = [worker_id(list[0].as_ref())];
+            let mut place_req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
+            place_req.tried_engines = &tried_engines;
+            place_req.demands = Demands {
+                native_realtime: true,
+                vision: true,
+                ..Demands::default()
+            };
+            let made = Made::new(&engine, &place_req, &[]);
+            let mut req = made.make(&own.document.spec);
+            req.facts.attempt = 1;
+            EXCLUDED_RANK_READS.with(|r| r.set(0));
+            let picked = decide_lent(
+                own,
+                &mut req,
+                pool_members,
+                &made,
+                Some(&made),
+                None,
+                Instant::now(),
+                WithoutShadow,
+                None,
+            )
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("target")
+            .position;
+            assert!(picked as usize >= dp_size && (picked as usize).is_multiple_of(2));
+            assert_eq!(
+                EXCLUDED_RANK_READS.with(Cell::get),
+                0,
+                "projected DP retry must use ProjectedEngines without walking ranks (dp_size={dp_size})"
+            );
+        }
     }
 }

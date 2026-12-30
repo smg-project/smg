@@ -92,6 +92,7 @@ impl From<Taken<'_>> for Answer {
             Taken::Held(Held {
                 places,
                 places_key: _,
+                places_engines: _,
                 stalled,
                 held,
             }) => Self::Held {

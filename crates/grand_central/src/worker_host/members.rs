@@ -329,17 +329,37 @@ fn rotation_name(worker: &dyn Worker, facts: FixedFacts) -> u64 {
 }
 
 #[cfg(feature = "controller")]
-fn reach_with_names(
+fn role_engines<'a>(addrs: impl IntoIterator<Item = &'a str>) -> Option<Box<[u32]>> {
+    let mut map: FxHashMap<&'a str, u32> = FxHashMap::default();
+    let mut out = Vec::new();
+    for addr in addrs {
+        let next = map.len() as u32;
+        out.push(*map.entry(addr).or_insert(next));
+    }
+    (map.len() < out.len()).then(|| out.into_boxed_slice())
+}
+
+#[cfg(feature = "controller")]
+fn worker_engine_addr(worker: &dyn Worker) -> &str {
+    let spec = &worker.metadata().spec;
+    spec.dp_base_url.as_deref().unwrap_or(&spec.url)
+}
+
+#[cfg(feature = "controller")]
+fn reach_with_meta(
     reach: [Vec<Reach>; 4],
     names: [Vec<u64>; 4],
+    engines: [Option<Box<[u32]>>; 4],
     eager: bool,
 ) -> Arc<[ListReach; 4]> {
     let mut r_iter = reach.into_iter();
     let mut n_iter = names.into_iter();
+    let mut e_iter = engines.into_iter();
     let arr = std::array::from_fn(|_| {
         let r = r_iter.next().unwrap_or_default();
         let n = n_iter.next().unwrap_or_default().into_boxed_slice();
-        ListReach::with_names(r, n, eager)
+        let e = e_iter.next().flatten();
+        ListReach::with_meta(r, n, e, eager)
     });
     Arc::new(arr)
 }
@@ -354,14 +374,17 @@ fn staged_reach(members: &[Arc<dyn Worker>]) -> Option<Arc<[ListReach; 4]>> {
         let staged = borrow.as_ref()?;
         let mut reach: [Vec<Reach>; 4] = Default::default();
         let mut names: [Vec<u64>; 4] = Default::default();
+        let mut addrs: [Vec<&str>; 4] = Default::default();
         for member in members {
             if let Some(stated) = staged.lookup(member) {
                 let at = place(Role::from(*member.worker_type()));
                 reach[at].push(stated.reach);
                 names[at].push(rotation_name(member.as_ref(), stated.facts));
+                addrs[at].push(worker_engine_addr(member.as_ref()));
             }
         }
-        Some(reach_with_names(reach, names, true))
+        let engines = addrs.map(role_engines);
+        Some(reach_with_meta(reach, names, engines, true))
     })
 }
 
@@ -393,6 +416,8 @@ struct CutParts {
     reach: [Vec<Reach>; 4],
     #[cfg(feature = "controller")]
     names: [Vec<u64>; 4],
+    #[cfg(feature = "controller")]
+    engines: [Option<Box<[u32]>>; 4],
     decode_members: DecodeMembers,
 }
 
@@ -401,12 +426,16 @@ impl CutParts {
     #[cfg(feature = "controller")]
     fn into_cut(
         self,
-        reach_of: impl FnOnce([Vec<Reach>; 4], [Vec<u64>; 4]) -> Arc<[ListReach; 4]>,
+        reach_of: impl FnOnce(
+            [Vec<Reach>; 4],
+            [Vec<u64>; 4],
+            [Option<Box<[u32]>>; 4],
+        ) -> Arc<[ListReach; 4]>,
     ) -> Arc<Cut> {
         Arc::new(Cut {
             workers: self.workers.map(Into::into),
             facts: self.facts.map(Into::into),
-            reach: reach_of(self.reach, self.names),
+            reach: reach_of(self.reach, self.names, self.engines),
             decode_members: self.decode_members,
             ring: OnceLock::new(),
             pairs: pairs::PairSets::default(),
@@ -453,10 +482,12 @@ fn reach_matches_staged(
     staged: &[ListReach; 4],
     reach: &[Vec<Reach>; 4],
     names: &[Vec<u64>; 4],
+    engines: &[Option<Box<[u32]>>; 4],
 ) -> bool {
     (0..4).all(|at| {
         staged[at].workers() == reach[at].as_slice()
             && staged[at].names() == Some(names[at].as_slice())
+            && staged[at].engines() == engines[at].as_deref()
     })
 }
 
@@ -520,12 +551,17 @@ impl Members {
         not(test),
         expect(clippy::unused_self, reason = "test miss counter checks members")
     )]
-    fn lazy_reach(&self, reach: [Vec<Reach>; 4], names: [Vec<u64>; 4]) -> Arc<[ListReach; 4]> {
+    fn lazy_reach(
+        &self,
+        reach: [Vec<Reach>; 4],
+        names: [Vec<u64>; 4],
+        engines: [Option<Box<[u32]>>; 4],
+    ) -> Arc<[ListReach; 4]> {
         #[cfg(test)]
         if !self.members.is_empty() {
             STAGED_REACH_MISSES.with(|n| n.set(n.get() + 1));
         }
-        reach_with_names(reach, names, false)
+        reach_with_meta(reach, names, engines, false)
     }
 
     #[inline]
@@ -550,11 +586,11 @@ impl Members {
         self.by_role.get_or_init(|| {
             let parts = self.cut_parts(&state(&self.members));
             #[cfg(feature = "controller")]
-            let cut = parts.into_cut(|reach, names| {
+            let cut = parts.into_cut(|reach, names, engines| {
                 self.staged_reach
                     .as_ref()
-                    .filter(|pre| reach_matches_staged(pre, &reach, &names))
-                    .map_or_else(|| self.lazy_reach(reach, names), Arc::clone)
+                    .filter(|pre| reach_matches_staged(pre, &reach, &names, &engines))
+                    .map_or_else(|| self.lazy_reach(reach, names, engines), Arc::clone)
             });
             #[cfg(not(feature = "controller"))]
             let cut = parts.into_cut(|reach| Arc::new(reach.map(ListReach::new)));
@@ -615,7 +651,7 @@ impl Members {
                 }));
             }
             let parts = self.cut_parts(&stated);
-            if !reach_matches_staged(staged, &parts.reach, &parts.names) {
+            if !reach_matches_staged(staged, &parts.reach, &parts.names, &parts.engines) {
                 return StagedCut::Miss(Some(PendingCut {
                     source: PendingSource::Parts(Box::new(parts)),
                     missed,
@@ -626,7 +662,7 @@ impl Members {
             let mut built = false;
             let by_role = self.by_role.get_or_init(|| {
                 built = true;
-                self.with_cells(parts.into_cut(|_, _| Arc::clone(staged)))
+                self.with_cells(parts.into_cut(|_, _, _| Arc::clone(staged)))
             });
             (built, missed, by_role)
         };
@@ -663,7 +699,9 @@ impl Members {
                     PendingSource::Stated(stated) => self.cut_parts(&stated),
                     PendingSource::Parts(parts) => *parts,
                 };
-                self.with_cells(parts.into_cut(|reach, names| self.lazy_reach(reach, names)))
+                self.with_cells(
+                    parts.into_cut(|reach, names, engines| self.lazy_reach(reach, names, engines)),
+                )
             });
         }
         if built {
@@ -702,7 +740,8 @@ impl Members {
         if let Some(stated) = staged_for(&self.members) {
             let parts = self.cut_parts(&stated);
             #[cfg(feature = "controller")]
-            let cut = parts.into_cut(|reach, names| reach_with_names(reach, names, true));
+            let cut = parts
+                .into_cut(|reach, names, engines| reach_with_meta(reach, names, engines, true));
             #[cfg(not(feature = "controller"))]
             let cut = parts.into_cut(|reach| Arc::new(reach.map(ListReach::new)));
             let by_role = self.with_cells(cut);
@@ -783,6 +822,8 @@ impl Members {
         let mut reach: [Vec<Reach>; 4] = Default::default();
         #[cfg(feature = "controller")]
         let mut names: [Vec<u64>; 4] = Default::default();
+        #[cfg(feature = "controller")]
+        let mut addrs: [Vec<&str>; 4] = Default::default();
         let mut decode_members = DecodeMembers::default();
         for (member, stated) in self.members.iter().zip(stated) {
             let Some(stated) = stated else {
@@ -801,17 +842,24 @@ impl Members {
                 facts.demands.support.native_realtime = false;
             }
             #[cfg(feature = "controller")]
-            names[at].push(rotation_name(member.as_ref(), facts));
+            {
+                names[at].push(rotation_name(member.as_ref(), facts));
+                addrs[at].push(worker_engine_addr(member.as_ref()));
+            }
             workers[at].push(Arc::clone(member));
             facts_out[at].push(facts);
             reach[at].push(stated.reach);
         }
+        #[cfg(feature = "controller")]
+        let engines = addrs.map(role_engines);
         CutParts {
             workers,
             facts: facts_out,
             reach,
             #[cfg(feature = "controller")]
             names,
+            #[cfg(feature = "controller")]
+            engines,
             decode_members,
         }
     }

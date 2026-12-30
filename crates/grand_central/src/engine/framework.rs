@@ -4729,6 +4729,8 @@ fn draw_turns_hard(
     kept: &mut Vec<u32>,
     reserved: &mut Option<u32>,
 ) -> bool {
+    use super::view::contains_sorted_u32;
+
     let places = places.map(|p| valid_places(candidates.len(), p));
     let total = places.map_or(candidates.len(), <[u32]>::len);
     if total == 0 {
@@ -4738,10 +4740,14 @@ fn draw_turns_hard(
     let probes = (DRAW_BOUND as usize).min(total.saturating_sub(1));
     let pick = turns.advance_to(retry_key, |cur| {
         let start = (cur as usize) % total;
-        for step in 0..=probes {
+        let mut step = 0usize;
+        let mut misses = 0usize;
+        while step < total && misses <= probes {
             let slot = (start + step) % total;
             let at = row_at(slot);
             let Some(row) = candidates.get(at) else {
+                step += 1;
+                misses += 1;
                 continue;
             };
             count_hard_candidate_read();
@@ -4750,8 +4756,17 @@ fn draw_turns_hard(
             {
                 return (Some(slot), (step + 1) as u64);
             }
+            let skip = if !hard.engines.is_empty() && contains_sorted_u32(hard.engines, row.engine)
+            {
+                hard.contiguous_engine_run_from(places, row.engine, slot as u32)
+                    .clamp(1, total - step)
+            } else {
+                1
+            };
+            step += skip;
+            misses += 1;
         }
-        (None, (probes + 1) as u64)
+        (None, step.max(1) as u64)
     });
     let Some(pick_slot) = pick else {
         return false;
@@ -4764,19 +4779,28 @@ fn draw_turns_hard(
     }
     kept.push(pick_row as u32);
     let mut refused = 0;
-    for step in 1..total {
+    let mut step = 1usize;
+    while step < total {
         if kept.len() == MAX_TARGETS || refused == DRAW_BOUND {
             break;
         }
-        let at = row_at((pick_slot + step) % total);
+        let slot = (pick_slot + step) % total;
+        let at = row_at(slot);
+        let mut skip = 1usize;
         if let Some(row) = candidates.get(at) {
             count_hard_candidate_read();
             if keep(row) {
                 kept.push(at as u32);
             } else {
                 refused += 1;
+                if !hard.engines.is_empty() && contains_sorted_u32(hard.engines, row.engine) {
+                    skip = hard
+                        .contiguous_engine_run_from(places, row.engine, slot as u32)
+                        .clamp(1, total - step);
+                }
             }
         }
+        step += skip;
     }
     true
 }

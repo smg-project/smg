@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 
 use super::wire::Checked;
 use crate::{
-    engine::view::{contains_sorted_u32, MaskDigest, WireModes, WorkerId},
+    engine::view::{contains_sorted_u32, MaskDigest, ProjectedEngines, WireModes, WorkerId},
     service::protocol::frame_ranges::VETOES_MAX,
     store::{
         snapshot::{GatewayVetoes, Kept, PinnedRun, StandingVeto},
@@ -56,6 +56,8 @@ pub(crate) struct Held<'a> {
     pub(crate) places: Option<&'a [u32]>,
     /// Precomputed `RoundRobin::set_key` for `places` published with the reach snapshot.
     pub(crate) places_key: Option<u64>,
+    /// Precomputed per-engine slot index for `places` on multi-rank pools.
+    pub(crate) places_engines: Option<&'a ProjectedEngines>,
     pub(crate) stalled: &'a [u32],
     pub(crate) held: &'a [u32],
 }
@@ -86,34 +88,47 @@ pub(crate) enum StalledTrack<'a> {
     ByEngine {
         place_engines: &'a [u32],
         by_engine: &'a mut FxHashMap<u32, MaskDigest>,
+        slots_by_engine: Option<&'a mut FxHashMap<u32, Vec<u32>>>,
     },
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct GatewayPlaces {
     cached: Option<Arc<[u32]>>,
+    cached_engines: Option<Arc<ProjectedEngines>>,
     stalled: Vec<u32>,
     held: Vec<u32>,
     undialed: u64,
 }
 
+type ProjectedSlice<'a> = (Option<&'a [u32]>, Option<u64>, Option<&'a ProjectedEngines>);
+
 fn project_places<'a>(
     cached: &'a mut Option<Arc<[u32]>>,
+    cached_engines: &'a mut Option<Arc<ProjectedEngines>>,
     undialed: &mut u64,
     reach: &'a ListReach,
     asking: Asking,
-) -> Result<(Option<&'a [u32]>, Option<u64>), Taken<'a>> {
-    (*cached, *undialed) = (None, 0);
-    match reach.project(asking.gateway, asking.wires, asking.subset, cached) {
+    need_meta: bool,
+) -> Result<ProjectedSlice<'a>, Taken<'a>> {
+    (*cached, *cached_engines, *undialed) = (None, None, 0);
+    match reach.project_with_meta(
+        asking.gateway,
+        asking.wires,
+        asking.subset,
+        need_meta,
+        cached,
+        need_meta.then_some(cached_engines),
+    ) {
         Projected::Unreached => Err(Taken::Unreached),
         Projected::Emptied(stage, n) => {
             *undialed = n;
             Err(Taken::Emptied(stage))
         }
-        Projected::Whole => Ok((None, None)),
-        Projected::Narrowed(places, n, key) => {
+        Projected::Whole => Ok((None, None, None)),
+        Projected::Narrowed(places, n, key, engines) => {
             *undialed = n;
-            Ok((Some(places), key))
+            Ok((Some(places), key, engines))
         }
     }
 }
@@ -137,7 +152,7 @@ impl GatewayPlaces {
         vetoes: impl Iterator<Item = StandingVeto>,
         track: Option<StalledTrack<'_>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
-        self.taken_digest_with(reach, asking, vetoes, || track)
+        self.taken_digest_with(reach, asking, vetoes, false, || track)
     }
 
     pub(crate) fn taken_digest_with<'a, 'b>(
@@ -145,15 +160,22 @@ impl GatewayPlaces {
         reach: &'a ListReach,
         asking: Asking,
         vetoes: impl Iterator<Item = StandingVeto>,
+        need_meta: bool,
         make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
         self.held.clear();
-        let (places, places_key) =
-            match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
-                Ok(projected) => projected,
-                Err(early) => return (early, None),
-            };
+        let (places, places_key, places_engines) = match project_places(
+            &mut self.cached,
+            &mut self.cached_engines,
+            &mut self.undialed,
+            reach,
+            asking,
+            need_meta,
+        ) {
+            Ok(projected) => projected,
+            Err(early) => return (early, None),
+        };
         let narrowed = places.is_some();
         let mut make_track = Some(make_track);
         let mut track: Option<StalledTrack<'b>> = None;
@@ -166,9 +188,19 @@ impl GatewayPlaces {
             self.stalled.push(place);
             if let Some(build) = make_track.take() {
                 track = build();
-                if let Some(StalledTrack::ByEngine { by_engine, .. }) = &mut track {
+                if let Some(StalledTrack::ByEngine {
+                    by_engine,
+                    slots_by_engine,
+                    ..
+                }) = &mut track
+                {
                     if !by_engine.is_empty() {
                         by_engine.clear();
+                    }
+                    if let Some(slots) = slots_by_engine.as_deref_mut() {
+                        if !slots.is_empty() {
+                            slots.clear();
+                        }
                     }
                 }
             }
@@ -187,10 +219,14 @@ impl GatewayPlaces {
                         Some(StalledTrack::ByEngine {
                             place_engines,
                             by_engine,
+                            slots_by_engine,
                         }) => {
                             digest.add(slot);
                             if let Some(&engine) = place_engines.get(place as usize) {
                                 by_engine.entry(engine).or_default().add(slot);
+                                if let Some(slots) = slots_by_engine.as_deref_mut() {
+                                    slots.entry(engine).or_default().push(slot);
+                                }
                             }
                         }
                     }
@@ -200,6 +236,15 @@ impl GatewayPlaces {
                 self.held.push(place);
             }
         });
+        if let Some(StalledTrack::ByEngine {
+            slots_by_engine: Some(slots),
+            ..
+        }) = &mut track
+        {
+            for vec in slots.values_mut() {
+                vec.sort_unstable();
+            }
+        }
         // The vetoes come by worker id, the positions go by place.
         self.stalled.sort_unstable();
         self.held.sort_unstable();
@@ -207,6 +252,7 @@ impl GatewayPlaces {
             Taken::Held(Held {
                 places,
                 places_key,
+                places_engines,
                 stalled: &self.stalled,
                 held: &self.held,
             }),
@@ -245,7 +291,7 @@ impl GatewayPlaces {
         now: Instant,
         track: Option<StalledTrack<'_>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
-        self.taken_under_digest_with(joins, reach, asking, vetoes, list, now, || track)
+        self.taken_under_digest_with(joins, reach, asking, vetoes, list, now, false, || track)
     }
 
     #[inline]
@@ -261,15 +307,18 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
+        need_meta: bool,
         make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
         if vetoes.is_none() {
-            return self.taken_digest_with(reach, asking, std::iter::empty(), || None);
+            return self.taken_digest_with(reach, asking, std::iter::empty(), need_meta, || None);
         }
         if list.ids.is_empty() {
-            return self.taken_with_no_ids(reach, asking);
+            return self.taken_with_no_ids(reach, asking, need_meta);
         }
-        self.remembered(joins, reach, asking, vetoes, list, now, make_track)
+        self.remembered(
+            joins, reach, asking, vetoes, list, now, need_meta, make_track,
+        )
     }
 
     /// Empty ids all read one address, which names no join: two lists would share a name and each
@@ -280,8 +329,9 @@ impl GatewayPlaces {
         &'a mut self,
         reach: &'a ListReach,
         asking: Asking,
+        need_meta: bool,
     ) -> (Taken<'a>, Option<StalledDigest>) {
-        self.taken_digest_with(reach, asking, std::iter::empty(), || None)
+        self.taken_digest_with(reach, asking, std::iter::empty(), need_meta, || None)
     }
 
     #[inline(never)]
@@ -297,15 +347,22 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
+        need_meta: bool,
         make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
         self.held.clear();
-        let (places, places_key) =
-            match project_places(&mut self.cached, &mut self.undialed, reach, asking) {
-                Ok(projected) => projected,
-                Err(early) => return (early, None),
-            };
+        let (places, places_key, places_engines) = match project_places(
+            &mut self.cached,
+            &mut self.cached_engines,
+            &mut self.undialed,
+            reach,
+            asking,
+            need_meta,
+        ) {
+            Ok(projected) => projected,
+            Err(early) => return (early, None),
+        };
         let narrowed = places.is_some();
         let tag = usize::from(narrowed) * asking.wires.map_or(0, |w| usize::from(w.bits()));
         debug_assert_eq!(list.ids.as_ptr().addr() & (usize::from(WIRE_SETS) - 1), 0);
@@ -348,9 +405,19 @@ impl GatewayPlaces {
         let use_cached_index =
             last_join.is_some() && matches!(track, Some(StalledTrack::ByEngine { .. }));
         if !use_cached_index {
-            if let Some(StalledTrack::ByEngine { by_engine, .. }) = &mut track {
+            if let Some(StalledTrack::ByEngine {
+                by_engine,
+                slots_by_engine,
+                ..
+            }) = &mut track
+            {
                 if !by_engine.is_empty() {
                     by_engine.clear();
+                }
+                if let Some(slots) = slots_by_engine.as_deref_mut() {
+                    if !slots.is_empty() {
+                        slots.clear();
+                    }
                 }
             }
         }
@@ -372,10 +439,14 @@ impl GatewayPlaces {
                         Some(StalledTrack::ByEngine {
                             place_engines,
                             by_engine,
+                            slots_by_engine,
                         }) => {
                             digest.add(slot);
                             if let Some(&engine) = place_engines.get(place as usize) {
                                 by_engine.entry(engine).or_default().add(slot);
+                                if let Some(slots) = slots_by_engine.as_deref_mut() {
+                                    slots.entry(engine).or_default().push(slot);
+                                }
                             }
                         }
                     }
@@ -395,6 +466,7 @@ impl GatewayPlaces {
             Taken::Held(Held {
                 places,
                 places_key,
+                places_engines,
                 stalled: &self.stalled,
                 held: &self.held,
             }),
@@ -463,6 +535,8 @@ struct Hold {
 struct StalledIndex {
     total: MaskDigest,
     by_engine: FxHashMap<u32, MaskDigest>,
+    // Sorted ascending slot indices per engine for O(log D) named-ordinal overlap queries.
+    slots_by_engine: FxHashMap<u32, Vec<u32>>,
     // Sorted descending by `until` so expired entries pop from the tail.
     expiring: Vec<(Instant, u32, u32)>,
     last_now: Instant,
@@ -472,6 +546,7 @@ impl StalledIndex {
     fn build(kept: &Kept, place_engines: &[u32], places: Option<&[u32]>, now: Instant) -> Self {
         let mut total = MaskDigest::EMPTY;
         let mut by_engine: FxHashMap<u32, MaskDigest> = FxHashMap::default();
+        let mut slots_by_engine: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         let mut expiring = Vec::new();
         for (place, until) in kept.standing_with_end(now) {
             let slot = match places {
@@ -484,12 +559,14 @@ impl StalledIndex {
             let engine = place_engines.get(place as usize).copied().unwrap_or(place);
             total.add(slot);
             by_engine.entry(engine).or_default().add(slot);
+            slots_by_engine.entry(engine).or_default().push(slot);
             expiring.push((until, slot, engine));
         }
         expiring.sort_unstable_by_key(|a| Reverse(a.0));
         Self {
             total,
             by_engine,
+            slots_by_engine,
             expiring,
             last_now: now,
         }
@@ -504,6 +581,14 @@ impl StalledIndex {
             self.total.sub(slot);
             if let Entry::Occupied(mut entry) = self.by_engine.entry(engine) {
                 entry.get_mut().sub(slot);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+            if let Entry::Occupied(mut entry) = self.slots_by_engine.entry(engine) {
+                if let Ok(pos) = entry.get().binary_search(&slot) {
+                    entry.get_mut().remove(pos);
+                }
                 if entry.get().is_empty() {
                     entry.remove();
                 }
@@ -625,6 +710,52 @@ impl Joins {
             || self.vetoes + comes + made.len() > most + goes
     }
 
+    fn ensure_stalled_index(
+        &mut self,
+        key: JoinRef,
+        place_engines: &[u32],
+        places: Option<&[u32]>,
+        now: Instant,
+    ) -> Option<&StalledIndex> {
+        let join = self.joins.get(&key.named)?;
+        if join.run != key.run || join.of.as_ptr().addr() != key.of {
+            return None;
+        }
+        let indexes = self.stalled_indexes.get_or_insert_with(Box::default);
+        let rebuild = indexes.get(&key.named).is_none_or(|(run, of, index)| {
+            *run != key.run || *of != key.of || now < index.last_now
+        });
+        if rebuild {
+            #[cfg(test)]
+            {
+                self.index_builds += 1;
+            }
+            let built = StalledIndex::build(&join.kept, place_engines, places, now);
+            indexes.insert(key.named, (key.run, key.of, built));
+            Some(&indexes.get(&key.named)?.2)
+        } else {
+            let entry = &mut indexes.get_mut(&key.named)?.2;
+            entry.expire(now);
+            entry.last_now = now;
+            Some(entry)
+        }
+    }
+
+    /// Per-engine sorted active stalled slots in projection coordinates (or pool positions when
+    /// `places` is `None`), built lazily once per cached join.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stalled_engine_slots(
+        &mut self,
+        key: JoinRef,
+        place_engines: &[u32],
+        places: Option<&[u32]>,
+        now: Instant,
+    ) -> Option<&FxHashMap<u32, Vec<u32>>> {
+        self.ensure_stalled_index(key, place_engines, places, now)
+            .map(|index| &index.slots_by_engine)
+    }
+
     /// Digest of standing `stalled` rows admitted by `excluded_places`/`excluded_engines` in
     /// slot coordinates (`places` when narrowed, else pool positions), reading packed
     /// `place_engines` from the generation-scoped cached index once per join.
@@ -644,28 +775,7 @@ impl Joins {
         excluded_engines: &[u32],
         now: Instant,
     ) -> Option<MaskDigest> {
-        let join = self.joins.get(&key.named)?;
-        if join.run != key.run || join.of.as_ptr().addr() != key.of {
-            return None;
-        }
-        let indexes = self.stalled_indexes.get_or_insert_with(Box::default);
-        let rebuild = indexes.get(&key.named).is_none_or(|(run, of, index)| {
-            *run != key.run || *of != key.of || now < index.last_now
-        });
-        let index = if rebuild {
-            #[cfg(test)]
-            {
-                self.index_builds += 1;
-            }
-            let built = StalledIndex::build(&join.kept, place_engines, places, now);
-            indexes.insert(key.named, (key.run, key.of, built));
-            &indexes.get(&key.named)?.2
-        } else {
-            let entry = &mut indexes.get_mut(&key.named)?.2;
-            entry.expire(now);
-            entry.last_now = now;
-            entry
-        };
+        let index = self.ensure_stalled_index(key, place_engines, places, now)?;
         let mut digest = index.total;
         for &engine in excluded_engines {
             if let Some(&part) = index.by_engine.get(&engine) {

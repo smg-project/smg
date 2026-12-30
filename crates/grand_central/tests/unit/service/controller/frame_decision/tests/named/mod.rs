@@ -847,10 +847,15 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
     // Multi-rank DP pools: binary-search and fallback paths must match `reached` without expanding ranks.
     use std::cell::Cell;
 
-    use crate::engine::in_process::named_worker::{
-        reached_standing_with_hint, Reached, STANDING_ENGINE_READS,
+    use rustc_hash::FxHashMap;
+
+    use crate::engine::{
+        in_process::named_worker::{
+            reached_standing_with_hint, Reached, STANDING_ENGINE_READS, STANDING_RANK_READS,
+        },
+        view::ProjectedEngines,
     };
-    for dp_size in [4usize, 32] {
+    for dp_size in [4usize, 32, 128] {
         let mut dp_workers: Vec<Arc<dyn Worker>> = Vec::new();
         for group in 0..3usize {
             let base = format!("http://named-dp-{dp_size}-g{group}:8000");
@@ -905,11 +910,24 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
                     stalled.len(),
                 );
                 if all_stalled_in_counted {
+                    let proj_eng = counted.map(|p| ProjectedEngines::build(p, place_engines));
+                    let mut stalled_eng: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                    for &s in stalled {
+                        let slot = match counted {
+                            Some(p) => p.binary_search(&s).expect("in counted") as u32,
+                            None => s,
+                        };
+                        let eng = place_engines[s as usize];
+                        stalled_eng.entry(eng).or_default().push(slot);
+                    }
+                    STANDING_RANK_READS.with(|r| r.set(0));
                     let got_hint = reached_standing_with_hint(
                         &dp_records,
                         counted,
+                        proj_eng.as_ref(),
                         number,
                         stalled,
+                        Some(&stalled_eng),
                         Some(&hard),
                         true,
                     );
@@ -918,9 +936,69 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
                         "hint=true dp_size={dp_size} stalled_len={} places={places:?} engines={engines:?} number={number:?}",
                         stalled.len(),
                     );
+                    assert_eq!(
+                        STANDING_RANK_READS.with(Cell::get),
+                        0,
+                        "indexed DP standing lookup must not walk engine ranks (dp_size={dp_size})"
+                    );
                 }
             }
         }
+        // Whole-pool and projected DP lookup with large stalled sets do zero rank/engine scans.
+        let proj_eng = ProjectedEngines::build(&every_even, place_engines);
+        let mut whole_stalled_eng: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut proj_stalled_eng: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let proj_stalled: Vec<u32> = every_even.iter().copied().step_by(2).collect();
+        for &s in &large_stalled {
+            whole_stalled_eng
+                .entry(place_engines[s as usize])
+                .or_default()
+                .push(s);
+        }
+        for &s in &proj_stalled {
+            let slot = every_even.binary_search(&s).expect("in every_even") as u32;
+            proj_stalled_eng
+                .entry(place_engines[s as usize])
+                .or_default()
+                .push(slot);
+        }
+        STANDING_ENGINE_READS.with(|r| r.set(0));
+        STANDING_RANK_READS.with(|r| r.set(0));
+        let whole_dp = reached_standing_with_hint(
+            &dp_records,
+            None,
+            None,
+            Some(0),
+            &large_stalled,
+            Some(&whole_stalled_eng),
+            Some(&HardExclusions {
+                engines: &[0],
+                ..HardExclusions::default()
+            }),
+            true,
+        );
+        assert_eq!(whole_dp, Reached::Place(dp_size as u32 + 1));
+        assert_eq!(STANDING_ENGINE_READS.with(Cell::get), 0);
+        assert_eq!(STANDING_RANK_READS.with(Cell::get), 0);
+
+        STANDING_ENGINE_READS.with(|r| r.set(0));
+        STANDING_RANK_READS.with(|r| r.set(0));
+        let proj_dp = reached_standing_with_hint(
+            &dp_records,
+            Some(&every_even),
+            Some(&proj_eng),
+            Some(0),
+            &proj_stalled,
+            Some(&proj_stalled_eng),
+            Some(&HardExclusions {
+                engines: &[0],
+                ..HardExclusions::default()
+            }),
+            true,
+        );
+        assert_eq!(proj_dp, Reached::Place(dp_size as u32 + 2));
+        assert_eq!(STANDING_ENGINE_READS.with(Cell::get), 0);
+        assert_eq!(STANDING_RANK_READS.with(Cell::get), 0);
     }
 
     // Bounded metadata reads as pool grows: >32 stalls and projected off-projection engine exclusions.
@@ -940,8 +1018,10 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
         let whole_got = reached_standing_with_hint(
             &fleet_records,
             None,
+            None,
             Some(last_ordinal),
             &many_stalled,
+            None,
             Some(&HardExclusions {
                 engines: &[1],
                 ..HardExclusions::default()
@@ -961,8 +1041,10 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
         let proj_got = reached_standing_with_hint(
             &fleet_records,
             Some(&proj),
+            None,
             Some((proj.len() - proj_stalled.len() - 1) as u32),
             &proj_stalled,
+            None,
             Some(&HardExclusions {
                 engines: &[(size - 1) as u32],
                 ..HardExclusions::default()

@@ -130,6 +130,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
                 Some(StalledTrack::ByEngine {
                     place_engines: &place_engines,
                     by_engine: &mut unused_map,
+                    slots_by_engine: None,
                 }),
             ) else {
                 panic!("expected cached join ref");
@@ -182,6 +183,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
         Some(StalledTrack::ByEngine {
             place_engines: &place_engines,
             by_engine: &mut uncached_by_engine,
+            slots_by_engine: None,
         }),
     ) else {
         panic!("expected inline uncached digest");
@@ -364,6 +366,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
         world.gateway_vetoes(ASKER),
         list.listed(),
         base,
+        false,
         || panic!("make_track must not run when reach projection empties candidates"),
     );
     assert!(matches!(proj, Taken::Emptied(_)));

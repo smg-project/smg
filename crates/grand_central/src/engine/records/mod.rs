@@ -46,9 +46,9 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        contains_sorted_u32, Candidate, Constraints, DecodeKv, Engines, FixedFacts, Health,
-        KeyedDigest, LoadRow, MaskDigest, OverloadRegime, Phase, PoolFacts, Role, WireModes,
-        WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        contains_sorted_u32, Candidate, Constraints, DecodeKv, EngineSlots, Engines, FixedFacts,
+        Health, KeyedDigest, LoadRow, MaskDigest, OverloadRegime, Phase, PoolFacts,
+        ProjectedEngines, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -737,11 +737,12 @@ struct Cut {
     #[cfg(feature = "in-process")]
     bits: Box<[u64]>,
     key: u64,
+    engines: Option<Arc<ProjectedEngines>>,
 }
 
 #[cold]
 #[inline(never)]
-fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
+fn cuts_of(fixed: &[Candidate], place_engines: &[u32], masks: Vec<u64>) -> Box<[Cut]> {
     masks
         .into_iter()
         .map(|mask| {
@@ -762,24 +763,33 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
                 words.into()
             };
             let key = RoundRobin::set_key(fixed, &places);
+            let engines = (!place_engines.is_empty())
+                .then(|| Arc::new(ProjectedEngines::build(&places, place_engines)));
             Cut {
                 mask,
                 places,
                 #[cfg(feature = "in-process")]
                 bits,
                 key,
+                engines,
             }
         })
         .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static EXCLUDED_RANK_READS: Cell<u32> = const { Cell::new(0) };
+}
+
 type Held = Guard<Option<Arc<Reported>>>;
 
 /// Precomputed identity of a gateway's standing veto mask (`Constraints::stalled`) for one
-/// worker-list snapshot, letting hard-excluded retries adjust the mask digest in O(k).
+/// worker-list snapshot (or cached demand cut), letting hard-excluded retries adjust in O(k).
 #[derive(Clone, Debug)]
 pub struct StalledMask {
     serial: NonZeroU64,
+    projection: Option<(usize, usize)>,
     stalled: Box<[u32]>,
     total: MaskDigest,
     by_engine: FxHashMap<u32, MaskDigest>,
@@ -794,17 +804,24 @@ impl StalledMask {
     }
 
     #[inline]
-    pub(crate) fn matches(&self, serial: NonZeroU64, stalled: &[u32]) -> bool {
+    pub(crate) fn matches_projection(
+        &self,
+        serial: NonZeroU64,
+        projected: Option<&[u32]>,
+        stalled: &[u32],
+    ) -> bool {
         self.serial == serial
+            && self.projection == projected.map(|p| (p.as_ptr().addr(), p.len()))
             && ptr::eq(self.stalled.as_ptr(), stalled.as_ptr())
             && self.stalled.len() == stalled.len()
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn digest_excluding(
+    pub(crate) fn digest_excluding_for(
         &self,
         place_engines: &[u32],
+        projected: Option<&[u32]>,
         excluded_places: &[u32],
         excluded_engines: &[u32],
     ) -> MaskDigest {
@@ -813,7 +830,13 @@ impl StalledMask {
         for &engine in excluded_engines {
             if single_rank {
                 if self.stalled.binary_search(&engine).is_ok() {
-                    digest.sub(engine);
+                    let slot = match projected {
+                        Some(slice) => slice.binary_search(&engine).ok().map(|s| s as u32),
+                        None => Some(engine),
+                    };
+                    if let Some(slot) = slot {
+                        digest.sub(slot);
+                    }
                 }
             } else if let Some(&part) = self.by_engine.get(&engine) {
                 digest.sub_digest(part);
@@ -831,7 +854,13 @@ impl StalledMask {
                         .is_some_and(|engine| contains_sorted_u32(excluded_engines, *engine))
                 };
                 if !by_engine && self.stalled.binary_search(&place).is_ok() {
-                    digest.sub(place);
+                    let slot = match projected {
+                        Some(slice) => slice.binary_search(&place).ok().map(|s| s as u32),
+                        None => Some(place),
+                    };
+                    if let Some(slot) = slot {
+                        digest.sub(slot);
+                    }
                 }
             }
         }
@@ -996,7 +1025,7 @@ impl PoolRecords {
         let carrying = if masks.is_empty() {
             Box::default()
         } else {
-            cuts_of(&fixed, masks)
+            cuts_of(&fixed, &place_engines, masks)
         };
         let number = clock.next_pool();
         let states: Option<Box<[Arc<WorkerRuntime>]>> = workers
@@ -1017,9 +1046,15 @@ impl PoolRecords {
             let vision = fixed.get(place).is_some_and(|row| row.vision);
             (vision, column.get(place).copied().unwrap_or_default())
         };
-        let kinds = Kinds::of(fixed.len(), stated_at, |places| {
-            RoundRobin::set_key(&fixed, places)
-        });
+        let kinds = Kinds::of(
+            fixed.len(),
+            stated_at,
+            |places| RoundRobin::set_key(&fixed, places),
+            |places| {
+                (!place_engines.is_empty())
+                    .then(|| Arc::new(ProjectedEngines::build(places, &place_engines)))
+            },
+        );
         Self {
             states: states.unwrap_or_default(),
             whole_key: RoundRobin::snapshot_whole_key(&fixed),
@@ -1259,6 +1294,29 @@ impl PoolRecords {
         self.serial
     }
 
+    /// Published ascending per-engine slot index for O(log D) excluded-block skipping during draw.
+    #[inline]
+    pub(crate) fn engine_slots<'a>(
+        &'a self,
+        projected: Option<&[u32]>,
+        proj_engines: Option<&'a ProjectedEngines>,
+    ) -> Option<EngineSlots<'a>> {
+        if !self.has_ranks() {
+            return None;
+        }
+        match projected {
+            None => Some(EngineSlots::Whole {
+                places: &self.engine_places,
+                ends: &self.engine_ends,
+            }),
+            Some(slice) => proj_engines.map(|engines| EngineSlots::Projected {
+                ptr: slice.as_ptr().addr(),
+                len: slice.len(),
+                engines,
+            }),
+        }
+    }
+
     /// Ascending positions belonging to `engine` in a multi-rank pool, or empty on single-rank.
     #[inline]
     pub(crate) fn engine_places_of(&self, engine: u32) -> &[u32] {
@@ -1280,6 +1338,7 @@ impl PoolRecords {
     pub(crate) fn excluded_digest(
         &self,
         projected: Option<&[u32]>,
+        proj_engines: Option<&ProjectedEngines>,
         excluded_places: &[u32],
         excluded_engines: &[u32],
     ) -> KeyedDigest {
@@ -1292,6 +1351,15 @@ impl PoolRecords {
         let mut digest = MaskDigest::EMPTY;
         match projected {
             Some(places) => {
+                let owned_proj;
+                let indexed = if single_rank {
+                    None
+                } else if let Some(proj) = proj_engines {
+                    Some(proj)
+                } else {
+                    owned_proj = self.hard_places_engines(places);
+                    owned_proj.as_deref()
+                };
                 let mut prev_e = None;
                 for &engine in excluded_engines {
                     if prev_e == Some(engine) {
@@ -1302,8 +1370,12 @@ impl PoolRecords {
                         if let Ok(slot) = places.binary_search(&engine) {
                             digest.add(slot as u32);
                         }
+                    } else if let Some(proj) = indexed {
+                        digest.add_digest(proj.digest_of(engine));
                     } else {
                         for &row in self.engine_places_of(engine) {
+                            #[cfg(test)]
+                            EXCLUDED_RANK_READS.with(|r| r.set(r.get().saturating_add(1)));
                             if let Ok(slot) = places.binary_search(&row) {
                                 digest.add(slot as u32);
                             }
@@ -1371,6 +1443,24 @@ impl PoolRecords {
     /// hard-excluded retries avoid linearly scanning vetoed candidates.
     #[must_use]
     pub fn stalled_mask(&self, stalled: &[u32]) -> StalledMask {
+        self.build_stalled_mask(None, stalled)
+    }
+
+    /// Precomputes a [`StalledMask`] bound to the cached demand-cut projection for `demands`
+    /// (or the whole pool when every worker meets `demands`).
+    #[must_use]
+    pub fn stalled_mask_for_demands(&self, demands: Demands, stalled: &[u32]) -> StalledMask {
+        if demands.is_none() || self.all_meet(demands) {
+            return self.build_stalled_mask(None, stalled);
+        }
+        match self.held_to_cached(demands) {
+            (None, _) => self.build_stalled_mask(None, stalled),
+            (Some(_), Some(places)) => self.build_stalled_mask(Some(places.as_ref()), stalled),
+            (Some(_), None) => self.build_stalled_mask(None, &[]),
+        }
+    }
+
+    fn build_stalled_mask(&self, projected: Option<&[u32]>, stalled: &[u32]) -> StalledMask {
         let len = self.fixed.len();
         let mut normalized: Vec<u32> = stalled
             .iter()
@@ -1385,15 +1475,23 @@ impl PoolRecords {
         let mut by_engine: FxHashMap<u32, MaskDigest> = FxHashMap::default();
         let multi_rank = !self.place_engines.is_empty();
         for &place in &normalized {
-            total.add(place);
+            let slot = match projected {
+                Some(slice) => match slice.binary_search(&place) {
+                    Ok(slot) => slot as u32,
+                    Err(_) => continue,
+                },
+                None => place,
+            };
+            total.add(slot);
             if multi_rank {
                 if let Some(&engine) = self.place_engines.get(place as usize) {
-                    by_engine.entry(engine).or_default().add(place);
+                    by_engine.entry(engine).or_default().add(slot);
                 }
             }
         }
         StalledMask {
             serial: self.serial,
+            projection: projected.map(|p| (p.as_ptr().addr(), p.len())),
             stalled: normalized.into(),
             total,
             by_engine,
@@ -1491,8 +1589,14 @@ impl PoolRecords {
             let places = (!kept.is_empty()).then_some(HeldPlaces::Own(kept));
             return (unmet, places);
         };
-        let (unmet, places) =
-            kinds.held_to_cached(demands, |cut| RoundRobin::set_key(&self.fixed, cut));
+        let (unmet, places) = kinds.held_to_cached(
+            demands,
+            |cut| RoundRobin::set_key(&self.fixed, cut),
+            |cut| {
+                (!self.place_engines.is_empty())
+                    .then(|| Arc::new(ProjectedEngines::build(cut, &self.place_engines)))
+            },
+        );
         debug_assert!(
             unmet.is_none()
                 || self.rows_keep(demands, None, places.as_deref().unwrap_or_default(), unmet),
@@ -1537,6 +1641,27 @@ impl PoolRecords {
                 ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
             })
             .map(|cut| cut.key)
+    }
+
+    /// Cached projected-engine index lookup for multi-rank demand or label cuts.
+    #[inline]
+    pub(crate) fn hard_places_engines(&self, places: &[u32]) -> Option<Arc<ProjectedEngines>> {
+        if self.place_engines.is_empty() || places.is_empty() {
+            return None;
+        }
+        if let Some(engines) = self
+            .kinds
+            .as_ref()
+            .and_then(|kinds| kinds.hard_engines_at(places))
+        {
+            return Some(engines);
+        }
+        self.carrying
+            .iter()
+            .find(|cut| {
+                ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
+            })
+            .and_then(|cut| cut.engines.clone())
     }
 
     fn rows_keep(

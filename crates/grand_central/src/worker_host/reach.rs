@@ -11,12 +11,15 @@ use std::sync::{Arc, OnceLock};
 use super::remainder::RowRemainder;
 #[cfg(any(test, feature = "follower", feature = "controller"))]
 use crate::store::GatewayId;
+use crate::{engine::view::WireModes, store::Reachability};
 #[cfg(feature = "controller")]
 use crate::{
-    engine::decision::{SUBSET_HINT, WIRES},
+    engine::{
+        decision::{SUBSET_HINT, WIRES},
+        view::ProjectedEngines,
+    },
     policies::round_robin::RoundRobin,
 };
-use crate::{engine::view::WireModes, store::Reachability};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Reach {
@@ -91,6 +94,7 @@ fn scan_workers(workers: impl IntoIterator<Item = Reach>) -> (Box<[Reach]>, bool
 #[cfg(all(test, feature = "controller"))]
 thread_local! {
     static WIRE_INDEX_BUILDS: Cell<usize> = const { Cell::new(0) };
+    pub(crate) static REACH_NAME_READS: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Each eviction steps a golden-ratio stride through the keys, so the key that came last is not
@@ -118,11 +122,15 @@ mod cache {
     type LocalKey = (GatewayId, u8);
     type WireSlots = [Box<[u32]>; WIRE_SETS as usize];
 
+    type WireEngines = [Option<Arc<ProjectedEngines>>; WIRE_SETS as usize];
+    type LocalEntry = (Arc<[u32]>, Option<u64>, Option<Arc<ProjectedEngines>>);
+
     #[derive(Debug, Default)]
     pub(super) struct WireIndex {
         pub(super) or: WireModes,
         pub(super) slots: Option<Box<WireSlots>>,
         pub(super) keys: Option<Box<[u64; WIRE_SETS as usize]>>,
+        pub(super) engines: Option<Box<WireEngines>>,
     }
 
     impl WireIndex {
@@ -130,6 +138,7 @@ mod cache {
             or: WireModes,
             miss: u8,
             names: Option<&[u64]>,
+            place_engines: Option<&[u32]>,
             places: impl Iterator<Item = (u32, WireModes)>,
         ) -> Self {
             #[cfg(test)]
@@ -137,7 +146,7 @@ mod cache {
             let split = (1..WIRE_SETS).fold(0_u8, |h, m| {
                 h | (u8::from(m & !or.bits() == 0 && miss & (1 << m) != 0) << m)
             });
-            let (slots, keys) = if split != 0 {
+            let (slots, keys, engines) = if split != 0 {
                 let mut built: [Vec<u32>; WIRE_SETS as usize] = Default::default();
                 let mut keys = names.map(|_| [RoundRobin::KEY_OF_NONE; WIRE_SETS as usize]);
                 for (place, wires) in places {
@@ -151,24 +160,44 @@ mod cache {
                         }
                     }
                 }
+                let engines = place_engines.map(|pe| {
+                    let built_ref = &built;
+                    Box::new(std::array::from_fn(|m| {
+                        let slice = &built_ref[m];
+                        (!slice.is_empty()).then(|| Arc::new(ProjectedEngines::build(slice, pe)))
+                    }))
+                });
                 (
                     Some(Box::new(built.map(Vec::into_boxed_slice))),
                     keys.map(Box::new),
+                    engines,
                 )
             } else {
-                (None, None)
+                (None, None, None)
             };
-            Self { or, slots, keys }
+            Self {
+                or,
+                slots,
+                keys,
+                engines,
+            }
         }
 
         /// Only for a mask some worker of the set lacks: `build` lays no slot for a mask every
         /// worker carries, which would read here as no place rather than every place.
-        pub(super) fn get(&self, wires: WireModes) -> (&[u32], u8, Option<u64>) {
+        pub(super) fn get(
+            &self,
+            wires: WireModes,
+        ) -> (&[u32], u8, Option<u64>, Option<&ProjectedEngines>) {
             let eff = wires.bits() & self.or.bits();
             let slice: &[u32] = self.slots.as_deref().map_or(&[], |s| &s[usize::from(eff)]);
             let key = self.keys.as_deref().map(|ks| ks[usize::from(eff)]);
+            let eng = self
+                .engines
+                .as_deref()
+                .and_then(|es| es[usize::from(eff)].as_deref());
             debug_assert!(eff == 0 || !slice.is_empty());
-            (slice, eff, key)
+            (slice, eff, key, eng)
         }
     }
 
@@ -203,7 +232,7 @@ mod cache {
             &self,
             wires: WireModes,
             build: impl FnOnce() -> WireIndex,
-        ) -> (&[u32], u8, Option<u64>) {
+        ) -> (&[u32], u8, Option<u64>, Option<&ProjectedEngines>) {
             match self {
                 Self::Staged(index) => index,
                 Self::Lazy(cell) => cell.get_or_init(build),
@@ -217,13 +246,14 @@ mod cache {
         Unreached,
         Emptied(&'static str, u64),
         Whole,
-        Narrowed(&'a [u32], u64, Option<u64>),
+        Narrowed(&'a [u32], u64, Option<u64>, Option<&'a ProjectedEngines>),
     }
 
     #[derive(Debug, Default)]
     pub(super) struct WireSet {
         pub(super) all: Vec<u32>,
         all_key: Option<u64>,
+        all_engines: Option<Arc<ProjectedEngines>>,
         /// Bit `m` is set when at least one worker in `all` misses mask `m`.
         miss: u8,
         or: WireModes,
@@ -241,14 +271,27 @@ mod cache {
             self.miss |= wire_miss(wires);
         }
 
-        fn build_index(&self, workers: &[Reach], names: Option<&[u64]>) -> WireIndex {
+        fn build_index(
+            &self,
+            workers: &[Reach],
+            names: Option<&[u64]>,
+            engines: Option<&[u32]>,
+        ) -> WireIndex {
             let places = self.all.iter().map(|&p| (p, workers[p as usize].wires));
-            WireIndex::build(self.or, self.miss, names, places)
+            WireIndex::build(self.or, self.miss, names, engines, places)
         }
 
-        fn finish(&mut self, workers: &[Reach], names: Option<&[u64]>, eager: bool) {
+        fn finish(
+            &mut self,
+            workers: &[Reach],
+            names: Option<&[u64]>,
+            engines: Option<&[u32]>,
+            eager: bool,
+        ) {
             if !self.all.is_empty() {
-                self.index = WireSlices::new(eager, || self.build_index(workers, names));
+                self.all_engines =
+                    engines.map(|pe| Arc::new(ProjectedEngines::build(&self.all, pe)));
+                self.index = WireSlices::new(eager, || self.build_index(workers, names, engines));
             }
         }
 
@@ -256,16 +299,25 @@ mod cache {
             &self,
             workers: &[Reach],
             names: Option<&[u64]>,
+            engines: Option<&[u32]>,
             wires: Option<WireModes>,
-        ) -> (&[u32], u64, u8, Option<u64>) {
+        ) -> (&[u32], u64, u8, Option<u64>, Option<&ProjectedEngines>) {
             if self.all.is_empty() {
-                return (&[], 0, 0, None);
+                return (&[], 0, 0, None, None);
             }
             let Some(w) = wires.filter(|w| self.miss & (1 << w.bits()) != 0) else {
-                return (&self.all, 0, WIRE_SETS, self.all_key);
+                return (
+                    &self.all,
+                    0,
+                    WIRE_SETS,
+                    self.all_key,
+                    self.all_engines.as_deref(),
+                );
             };
-            let (slice, eff, key) = self.index.get(w, || self.build_index(workers, names));
-            (slice, (self.all.len() - slice.len()) as u64, eff, key)
+            let (slice, eff, key, eng) = self
+                .index
+                .get(w, || self.build_index(workers, names, engines));
+            (slice, (self.all.len() - slice.len()) as u64, eff, key, eng)
         }
     }
 
@@ -273,7 +325,7 @@ mod cache {
     /// All-local, foreign, and single-side asks borrow immutable O(n_M) generation slices lock-free.
     #[derive(Debug, Default)]
     pub(super) struct LocalTable {
-        pub(super) entries: FxHashMap<LocalKey, (Arc<[u32]>, Option<u64>)>,
+        pub(super) entries: FxHashMap<LocalKey, LocalEntry>,
         keys: Vec<LocalKey>,
         pub(super) places: usize,
         let_go: u64,
@@ -287,27 +339,68 @@ mod cache {
             key: LocalKey,
             places: Arc<[u32]>,
             places_key: Option<u64>,
-        ) -> (Arc<[u32]>, Option<u64>) {
-            if let Some((existing, existing_key)) = self.entries.get(&key) {
-                return (Arc::clone(existing), *existing_key);
+            places_engines: Option<Arc<ProjectedEngines>>,
+        ) -> LocalEntry {
+            if let Some((existing, existing_key, existing_eng)) = self.entries.get_mut(&key) {
+                if existing_key.is_none() && places_key.is_some() {
+                    *existing_key = places_key;
+                }
+                if existing_eng.is_none() && places_engines.is_some() {
+                    *existing_eng = places_engines;
+                }
+                return (Arc::clone(existing), *existing_key, existing_eng.clone());
             }
             let added = places.len();
             if self.max_entries == 0 || added > self.max_places {
-                return (places, places_key);
+                return (places, places_key, places_engines);
             }
             while (self.entries.len() >= self.max_entries || self.places + added > self.max_places)
                 && !self.keys.is_empty()
             {
                 let at = stride_pick(&mut self.let_go, self.keys.len());
-                if let Some((gone, _)) = self.entries.remove(&self.keys.swap_remove(at)) {
+                if let Some((gone, _, _)) = self.entries.remove(&self.keys.swap_remove(at)) {
                     self.places -= gone.len();
                 }
             }
             self.places += added;
             self.keys.push(key);
-            self.entries.insert(key, (Arc::clone(&places), places_key));
-            (places, places_key)
+            self.entries.insert(
+                key,
+                (Arc::clone(&places), places_key, places_engines.clone()),
+            );
+            (places, places_key, places_engines)
         }
+
+        fn upgrade(
+            &mut self,
+            key: LocalKey,
+            places_key: Option<u64>,
+            places_engines: Option<Arc<ProjectedEngines>>,
+        ) -> (Option<u64>, Option<Arc<ProjectedEngines>>) {
+            if let Some((_, existing_key, existing_eng)) = self.entries.get_mut(&key) {
+                if existing_key.is_none() && places_key.is_some() {
+                    *existing_key = places_key;
+                }
+                if existing_eng.is_none() && places_engines.is_some() {
+                    *existing_eng = places_engines;
+                }
+                (*existing_key, existing_eng.clone())
+            } else {
+                (places_key, places_engines)
+            }
+        }
+    }
+
+    fn fold_names(places: &[u32], names: &[u64]) -> u64 {
+        let mut acc = RoundRobin::KEY_OF_NONE;
+        for &p in places {
+            if let Some(&name) = names.get(p as usize) {
+                #[cfg(test)]
+                REACH_NAME_READS.with(|r| r.set(r.get().saturating_add(1)));
+                acc = RoundRobin::key_with(acc, name);
+            }
+        }
+        acc
     }
 
     fn merge_sorted(
@@ -322,6 +415,8 @@ mod cache {
             out.push(p);
             if let (Some(acc), Some(ns)) = (key.as_mut(), names) {
                 if let Some(&name) = ns.get(p as usize) {
+                    #[cfg(test)]
+                    REACH_NAME_READS.with(|r| r.set(r.get().saturating_add(1)));
                     *acc = RoundRobin::key_with(*acc, name);
                 }
             }
@@ -351,7 +446,12 @@ mod cache {
     }
 
     impl LocalReach {
-        pub(super) fn of(workers: &[Reach], names: Option<&[u64]>, eager: bool) -> Self {
+        pub(super) fn of(
+            workers: &[Reach],
+            names: Option<&[u64]>,
+            engines: Option<&[u32]>,
+            eager: bool,
+        ) -> Self {
             let mut any = WireSet::default();
             let mut owners = FxHashMap::<GatewayId, WireSet>::default();
             for (place, w) in (0_u32..).zip(workers.iter()) {
@@ -364,7 +464,7 @@ mod cache {
                 }
             }
             for set in std::iter::once(&mut any).chain(owners.values_mut()) {
-                set.finish(workers, names, eager);
+                set.finish(workers, names, engines, eager);
             }
             Self {
                 any,
@@ -392,28 +492,33 @@ mod cache {
             reach: &ListReach,
             gateway: GatewayId,
             wires: Option<WireModes>,
+            need_meta: bool,
             hold: &'a mut Option<Arc<[u32]>>,
+            hold_engines: Option<&'a mut Option<Arc<ProjectedEngines>>>,
         ) -> Projected<'a> {
             let names = reach.names.as_deref();
-            let (any, any_u, any_s, any_k) = self.any.places(&reach.workers, names, wires);
+            let engines = reach.engines.as_deref();
+            let (any, any_u, any_s, any_k, any_e) =
+                self.any.places(&reach.workers, names, engines, wires);
             let Some(owner) = self.owners.get(&gateway) else {
                 return if self.any.all.is_empty() {
                     Projected::Unreached
                 } else if any.is_empty() {
                     Projected::Emptied(WIRES, any_u)
                 } else {
-                    Projected::Narrowed(any, any_u, any_k)
+                    Projected::Narrowed(any, any_u, any_k, any_e)
                 };
             };
-            let (own, own_u, own_s, own_k) = owner.places(&reach.workers, names, wires);
+            let (own, own_u, own_s, own_k, own_e) =
+                owner.places(&reach.workers, names, engines, wires);
             if any.len() + own.len() == reach.workers.len() {
                 return Projected::Whole;
             }
             let undialed = any_u + own_u;
             match (any.is_empty(), own.is_empty()) {
                 (true, true) => Projected::Emptied(WIRES, undialed),
-                (true, false) => Projected::Narrowed(own, undialed, own_k),
-                (false, true) => Projected::Narrowed(any, undialed, any_k),
+                (true, false) => Projected::Narrowed(own, undialed, own_k, own_e),
+                (false, true) => Projected::Narrowed(any, undialed, any_k, any_e),
                 (false, false) => {
                     let key = (gateway, (any_s << 4) | own_s);
                     let cached = self
@@ -421,15 +526,49 @@ mod cache {
                         .read()
                         .entries
                         .get(&key)
-                        .map(|(p, k)| (Arc::clone(p), *k));
-                    let (merged, merged_key) = cached.unwrap_or_else(|| {
-                        #[cfg(test)]
-                        let (built, built_key) = merge_sorted(any, own, names, &reach.stats[0]);
-                        #[cfg(not(test))]
-                        let (built, built_key) = merge_sorted(any, own, names);
-                        self.merged.write().insert(key, built, built_key)
-                    });
-                    Projected::Narrowed(hold.insert(merged), undialed, merged_key)
+                        .map(|(p, k, e)| (Arc::clone(p), *k, e.clone()));
+                    let (merged, merged_key, merged_eng) = match cached {
+                        Some((p, k, e)) => {
+                            let need_key = need_meta && k.is_none() && names.is_some();
+                            let need_eng = need_meta && e.is_none() && engines.is_some();
+                            if need_key || need_eng {
+                                let built_key = if need_key {
+                                    names.map(|ns| fold_names(&p, ns))
+                                } else {
+                                    k
+                                };
+                                let built_eng = if need_eng {
+                                    engines.map(|pe| Arc::new(ProjectedEngines::build(&p, pe)))
+                                } else {
+                                    e
+                                };
+                                let (up_k, up_e) =
+                                    self.merged.write().upgrade(key, built_key, built_eng);
+                                (p, up_k, up_e)
+                            } else {
+                                (p, k, e)
+                            }
+                        }
+                        None => {
+                            let merge_names = need_meta.then_some(names).flatten();
+                            #[cfg(test)]
+                            let (built, built_key) =
+                                merge_sorted(any, own, merge_names, &reach.stats[0]);
+                            #[cfg(not(test))]
+                            let (built, built_key) = merge_sorted(any, own, merge_names);
+                            let built_eng = if need_meta {
+                                engines.map(|pe| Arc::new(ProjectedEngines::build(&built, pe)))
+                            } else {
+                                None
+                            };
+                            self.merged.write().insert(key, built, built_key, built_eng)
+                        }
+                    };
+                    let eng_ref: Option<&'a ProjectedEngines> = match (merged_eng, hold_engines) {
+                        (Some(e), Some(slot)) => Some(&**slot.insert(e)),
+                        _ => None,
+                    };
+                    Projected::Narrowed(hold.insert(merged), undialed, merged_key, eng_ref)
                 }
             }
         }
@@ -446,6 +585,8 @@ pub(crate) struct ListReach {
     #[cfg(feature = "controller")]
     names: Option<Box<[u64]>>,
     #[cfg(feature = "controller")]
+    engines: Option<Box<[u32]>>,
+    #[cfg(feature = "controller")]
     by_wire: cache::WireSlices,
     #[cfg(feature = "controller")]
     local: Option<Box<cache::LocalReach>>,
@@ -457,7 +598,12 @@ impl Clone for ListReach {
     fn clone(&self) -> Self {
         #[cfg(feature = "controller")]
         {
-            Self::build(self.workers.iter().copied(), self.names.clone(), true)
+            Self::build(
+                self.workers.iter().copied(),
+                self.names.clone(),
+                self.engines.clone(),
+                true,
+            )
         }
         #[cfg(not(feature = "controller"))]
         {
@@ -481,7 +627,7 @@ impl ListReach {
     pub(crate) fn new(workers: impl IntoIterator<Item = Reach>) -> Self {
         #[cfg(feature = "controller")]
         {
-            Self::build(workers, None, true)
+            Self::build(workers, None, None, true)
         }
         #[cfg(not(feature = "controller"))]
         {
@@ -514,18 +660,25 @@ impl ListReach {
 #[cfg(feature = "controller")]
 impl ListReach {
     /// Publishes reachability together with per-worker rotation names (`id ^ (dp_rank << 48)`)
-    /// so projected `RoundRobin::set_key` identities are available without scanning candidates.
-    pub(crate) fn with_names(
+    /// and optional multi-rank engine indices so projected keys and per-engine slot indexes are
+    /// available without scanning candidates.
+    pub(crate) fn with_meta(
         workers: impl IntoIterator<Item = Reach>,
         names: Box<[u64]>,
+        engines: Option<Box<[u32]>>,
         eager: bool,
     ) -> Self {
-        Self::build(workers, Some(names), eager)
+        Self::build(workers, Some(names), engines, eager)
     }
 
     #[inline]
     pub(crate) fn names(&self) -> Option<&[u64]> {
         self.names.as_deref()
+    }
+
+    #[inline]
+    pub(crate) fn engines(&self) -> Option<&[u32]> {
+        self.engines.as_deref()
     }
 
     fn shared_index(&self) -> cache::WireIndex {
@@ -534,6 +687,7 @@ impl ListReach {
             self.or,
             !self.dialed_whole & ALL_WIRE_BITS,
             self.names.as_deref(),
+            self.engines.as_deref(),
             places,
         )
     }
@@ -541,6 +695,7 @@ impl ListReach {
     fn build(
         workers: impl IntoIterator<Item = Reach>,
         names: Option<Box<[u64]>>,
+        engines: Option<Box<[u32]>>,
         eager: bool,
     ) -> Self {
         let (workers, locals, or, miss) = scan_workers(workers);
@@ -548,14 +703,25 @@ impl ListReach {
             names.as_ref().is_none_or(|ns| ns.len() == workers.len()),
             "rotation names must align with workers"
         );
-        let local =
-            locals.then(|| Box::new(cache::LocalReach::of(&workers, names.as_deref(), eager)));
+        debug_assert!(
+            engines.as_ref().is_none_or(|es| es.len() == workers.len()),
+            "engine indices must align with workers"
+        );
+        let local = locals.then(|| {
+            Box::new(cache::LocalReach::of(
+                &workers,
+                names.as_deref(),
+                engines.as_deref(),
+                eager,
+            ))
+        });
         let mut this = Self {
             workers,
             locals,
             dialed_whole: !miss & ALL_WIRE_BITS,
             or,
             names,
+            engines,
             by_wire: Default::default(),
             local,
             #[cfg(test)]
@@ -588,6 +754,7 @@ impl ListReach {
             .is_some_and(|worker| worker.taken_by(gateway, wires) == Take::Place)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn project<'a>(
         &'a self,
@@ -595,6 +762,19 @@ impl ListReach {
         wires: Option<WireModes>,
         subset: Option<u32>,
         hold: &'a mut Option<Arc<[u32]>>,
+    ) -> Projected<'a> {
+        self.project_with_meta(gateway, wires, subset, false, hold, None)
+    }
+
+    #[inline]
+    pub(crate) fn project_with_meta<'a>(
+        &'a self,
+        gateway: GatewayId,
+        wires: Option<WireModes>,
+        subset: Option<u32>,
+        need_meta: bool,
+        hold: &'a mut Option<Arc<[u32]>>,
+        hold_engines: Option<&'a mut Option<Arc<ProjectedEngines>>>,
     ) -> Projected<'a> {
         if subset == Some(0) {
             return match &self.local {
@@ -606,17 +786,17 @@ impl ListReach {
             };
         }
         if let Some(local) = &self.local {
-            return local.project(self, gateway, wires, hold);
+            return local.project(self, gateway, wires, need_meta, hold, hold_engines);
         }
         let Some(wires) = wires.filter(|&w| !self.whole(Some(w))) else {
             return Projected::Whole;
         };
-        let (places, _, key) = self.by_wire.get(wires, || self.shared_index());
+        let (places, _, key, eng) = self.by_wire.get(wires, || self.shared_index());
         let undialed = (self.workers.len() - places.len()) as u64;
         if places.is_empty() {
             Projected::Emptied(WIRES, undialed)
         } else {
-            Projected::Narrowed(places, undialed, key)
+            Projected::Narrowed(places, undialed, key, eng)
         }
     }
 }

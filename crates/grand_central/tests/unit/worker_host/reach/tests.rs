@@ -300,7 +300,7 @@ fn merged_projection_builds_outside_write_lock() {
     let first = reach.project(GatewayId(1), Some(HTTP), None, &mut hold);
     assert!(matches!(
         first,
-        super::Projected::Narrowed(&[0, 1, 2], 0, None)
+        super::Projected::Narrowed(&[0, 1, 2], 0, None, None)
     ));
     assert_eq!(reach.merges(), 1);
 
@@ -313,7 +313,7 @@ fn merged_projection_builds_outside_write_lock() {
             started.wait();
             let got = reach.project(GatewayId(2), Some(HTTP), None, &mut other_hold);
             match got {
-                super::Projected::Narrowed(places, undialed, _) => (places.to_vec(), undialed),
+                super::Projected::Narrowed(places, undialed, _, _) => (places.to_vec(), undialed),
                 other => panic!("expected narrowed places, got {other:?}"),
             }
         });
