@@ -2398,6 +2398,7 @@ fn concurrent_identical_refresh_models_publishes_pending_fleet_cards() {
                 "new-model",
                 (None, None, None),
                 None::<fn(Option<&ProviderType>) -> bool>,
+                false,
             )
             .expect("fleet snapshot carries provider index")
             .map(|w| w.url())
@@ -2427,6 +2428,7 @@ fn an_unchanged_refresh_leaves_an_atomic_batch_to_publish_at_its_end() {
                 "new-model",
                 (None, None, None),
                 None::<fn(Option<&ProviderType>) -> bool>,
+                false,
             )
             .expect("fleet snapshot carries provider index")
             .count()
@@ -2506,6 +2508,7 @@ fn a_refresh_that_waited_for_an_atomic_batch_writes_cards_that_the_batch_took_ba
             "new-model",
             (None, None, None),
             None::<fn(Option<&ProviderType>) -> bool>,
+            false,
         )
         .expect("fleet snapshot carries provider index")
         .count();

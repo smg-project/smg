@@ -266,6 +266,9 @@ impl<'a> WorkerSelector<'a> {
             (req.worker_type, req.connection_mode, req.runtime_type),
             req.router
                 .map(|r| move |p: Option<&ProviderType>| r.takes(p)),
+            req.router
+                .as_ref()
+                .is_some_and(ExternalRouterSpec::may_take_custom_provider),
         );
         debug_assert!(
             eligible.is_some() || fleet.is_empty(),
