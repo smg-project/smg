@@ -14320,6 +14320,96 @@ mod tests {
     }
 
     #[test]
+    fn fallible_height_pass_helpers_and_portable_arm_refuse_and_match() {
+        // Shared helper refusal on impossible capacities runs on every host architecture.
+        let refused = AtomicBool::new(false);
+        assert!(!try_reserve_or_refuse(
+            &mut Vec::<u8>::new(),
+            usize::MAX,
+            Some(&refused)
+        ));
+        assert!(refused.load(Ordering::Relaxed));
+
+        let refused = AtomicBool::new(false);
+        assert!(zeroed_i32(usize::MAX / 8, Some(&refused)).is_none());
+        assert!(refused.load(Ordering::Relaxed));
+
+        let refused = AtomicBool::new(false);
+        assert_eq!(zeroed_i32(64, Some(&refused)), Some(vec![0_i32; 64]));
+        assert!(!refused.load(Ordering::Relaxed));
+
+        // Direct HeightPass::Portable (pil_v_band) exercise at row_len >= 32: parity + refusal.
+        let kernel = FixedKernel::new(
+            40,
+            28,
+            PilResizeFilter::Lanczos,
+            KernelQuantization::TorchUint8,
+        );
+        let row_len = 96;
+        let src: Vec<u8> = (0..40 * row_len)
+            .map(|i| ((i * 37 + 11) % 251) as u8)
+            .collect();
+        let mut want = vec![0x5A_u8; 28 * row_len];
+        HeightPass::Portable.rows(&src, 0, &kernel, row_len, 0, &mut want);
+        let mut got = vec![0xA5_u8; 28 * row_len];
+        let refused = AtomicBool::new(false);
+        HeightPass::Portable.rows_in(&src, 0, &kernel, row_len, 0, &mut got, Some(&refused));
+        assert!(!refused.load(Ordering::Relaxed));
+        assert_eq!(
+            got, want,
+            "portable height pass must match with refused: Some"
+        );
+
+        let refused = AtomicBool::new(false);
+        HeightPass::Portable.rows_in(&[], 0, &kernel, usize::MAX / 8, 0, &mut [], Some(&refused));
+        assert!(
+            refused.load(Ordering::Relaxed),
+            "pil_v_band must refuse impossible row_len without aborting"
+        );
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let tall_k = FixedKernel::new(
+                21_845,
+                21_840,
+                PilResizeFilter::Lanczos,
+                KernelQuantization::TorchUint8,
+            );
+            let refused = AtomicBool::new(false);
+            let chunks = ChunkTaps::new(&tall_k, 0, 21_840, Some(&refused));
+            assert!(!refused.load(Ordering::Relaxed));
+            assert_eq!(chunks.steps, 2);
+            assert_eq!(chunks.words.len(), 21_840 * 2 * 3);
+            let fresh = ChunkTaps::new(&tall_k, 0, 21_840, None);
+            assert_eq!(chunks.words, fresh.words);
+
+            // Synthetic kernel: 1 row of 4,194,304 taps (steps = 1,048,576) + 524,287 empty rows
+            // asks ChunkTaps::new for 524,288 * 1,048,576 * 3 = 1,649,267,441,664 i32s (~6 TiB)
+            // without overflowing usize, exercising ChunkTaps::new's fallible refusal on any host.
+            let huge_count = 524_288_usize;
+            let row0_taps = 4_194_304_usize;
+            let mut starts = vec![row0_taps; huge_count + 1];
+            starts[0] = 0;
+            let huge_k = FixedKernel {
+                bounds: Vec::new(),
+                taps: KernelTaps {
+                    values: vec![0_i32; row0_taps],
+                    starts,
+                },
+                precision: 22,
+            };
+            let refused = AtomicBool::new(false);
+            let empty = ChunkTaps::new(&huge_k, 0, huge_count, Some(&refused));
+            assert!(
+                refused.load(Ordering::Relaxed),
+                "ChunkTaps::new must set refused on unreservable words count"
+            );
+            assert_eq!(empty.steps, 0);
+            assert!(empty.words.is_empty());
+        }
+    }
+
+    #[test]
     fn pil_pass_arms_agree() {
         fn check<const C: usize>(
             data: &[u8],

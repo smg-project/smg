@@ -488,8 +488,9 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
         );
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after OOM");
 
-        // 700 KiB resize budget on 315x300->336x308: pooled (512 KiB frame + 302,400 B retry)
-        // returns ReserveRefused and recycles wire + frame; unpooled (612,864 B) succeeds.
+        // Self-calibrated resize budget on 315x300->336x308: measure the unpooled peak on the
+        // running arm, add 64 KiB (< 201.5 KiB frame rounding excess), and assert pooled refuses
+        // while unpooled fits.
         let wire_cap = buffer_pool::allocation_capacity(1_241_856);
         let u8_cap = buffer_pool::allocation_capacity(1_241_856 / 2);
         assert_eq!((wire_cap, u8_cap), (2 << 20, 1 << 20));
@@ -504,12 +505,26 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
             .into_bytes_as(EncoderDtype::BFloat16)
             .expect("bf16");
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(u8_cap));
+        let single_unpooled_peak = std::thread::scope(|s| {
+            s.spawn(|| {
+                let (out, peak) = common::counting_alloc::peak_large(|| {
+                    proc.preprocess(&[&one_crop]).expect("u8")
+                });
+                drop(out);
+                peak
+            })
+            .join()
+            .expect("single peak thread")
+        });
+        let single_budget = single_unpooled_peak + (64 << 10);
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         buffer_pool::recycle(warm_wire_bytes);
         buffer_pool::recycle(Vec::with_capacity(u8_cap));
         let (pooled_res, held_after, unpooled_ok) = std::thread::scope(|s| {
             s.spawn(|| {
                 let [base_held, _] = HELD_BYTES.get();
-                let _budget = common::counting_alloc::budget_large(base_held + (700 << 10));
+                let _budget = common::counting_alloc::budget_large(base_held + single_budget);
                 let pooled_res = proc
                     .preprocess_wire(&[&one_crop], EncoderDtype::BFloat16)
                     .expect("bf16");
@@ -517,14 +532,14 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
                 let held_after = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
                 buffer_pool::recycle(Vec::with_capacity(u8_cap));
                 let [base_held2, _] = HELD_BYTES.get();
-                let _budget2 = common::counting_alloc::budget_large(base_held2 + (700 << 10));
+                let _budget2 = common::counting_alloc::budget_large(base_held2 + single_budget);
                 let unpooled_ok = proc.preprocess(&[&one_crop]).is_ok();
                 (pooled_res, held_after, unpooled_ok)
             })
             .join()
             .expect("budget thread")
         });
-        let pooled_err = pooled_res.expect_err("700 KiB budget must refuse pooled band retry");
+        let pooled_err = pooled_res.expect_err("calibrated budget must refuse pooled band retry");
         assert!(
             matches!(pooled_err, TransformError::ReserveRefused(_)),
             "pooled band retry refusal must be ReserveRefused, got {pooled_err:?}"
@@ -534,20 +549,36 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
             wire_cap + frame_cap + u8_cap,
             "pooled refusal must return wire + frame with no leak"
         );
-        assert!(unpooled_ok, "unpooled 315x300 must succeed within 700 KiB");
+        assert!(
+            unpooled_ok,
+            "unpooled 315x300 must succeed within calibrated budget ({single_budget} B)"
+        );
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after budget");
 
-        // Same 700 KiB resize budget on same-size batch &[&one_crop, &one_crop]:
-        // ReuseBuf::Pooled (512 KiB) + band retry (302,400 B) > 700 KiB -> ReserveRefused.
+        // Self-calibrated resize budget on same-size batch &[&one_crop, &one_crop].
         let batch_wire_cap = buffer_pool::allocation_capacity(2 * 1_241_856);
         let batch_u8_cap = buffer_pool::allocation_capacity(1_241_856);
         assert_eq!((batch_wire_cap, batch_u8_cap), (4 << 20, 2 << 20));
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(batch_u8_cap));
+        let batch_unpooled_peak = std::thread::scope(|s| {
+            s.spawn(|| {
+                let (out, peak) = common::counting_alloc::peak_large(|| {
+                    proc.preprocess(&[&one_crop, &one_crop]).expect("batch u8")
+                });
+                drop(out);
+                peak
+            })
+            .join()
+            .expect("batch peak thread")
+        });
+        let batch_budget = batch_unpooled_peak + (64 << 10);
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         buffer_pool::recycle(Vec::with_capacity(batch_wire_cap));
         let (batch_pooled_res, batch_held_after, batch_unpooled_ok) = std::thread::scope(|s| {
             s.spawn(|| {
                 let [base_held, _] = HELD_BYTES.get();
-                let _budget = common::counting_alloc::budget_large(base_held + (700 << 10));
+                let _budget = common::counting_alloc::budget_large(base_held + batch_budget);
                 let batch_pooled_res = proc
                     .preprocess_wire(&[&one_crop, &one_crop], EncoderDtype::BFloat16)
                     .expect("bf16");
@@ -555,7 +586,7 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
                 let batch_held_after = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
                 buffer_pool::recycle(Vec::with_capacity(batch_u8_cap));
                 let [base_held2, _] = HELD_BYTES.get();
-                let _budget2 = common::counting_alloc::budget_large(base_held2 + (700 << 10));
+                let _budget2 = common::counting_alloc::budget_large(base_held2 + batch_budget);
                 let batch_unpooled_ok = proc.preprocess(&[&one_crop, &one_crop]).is_ok();
                 (batch_pooled_res, batch_held_after, batch_unpooled_ok)
             })
@@ -563,7 +594,7 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
             .expect("batch budget thread")
         });
         let batch_err =
-            batch_pooled_res.expect_err("700 KiB budget must refuse pooled batch band retry");
+            batch_pooled_res.expect_err("calibrated budget must refuse pooled batch band retry");
         assert!(
             matches!(batch_err, TransformError::ReserveRefused(_)),
             "pooled batch band retry refusal must be ReserveRefused, got {batch_err:?}"
@@ -575,36 +606,44 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
         );
         assert!(
             batch_unpooled_ok,
-            "unpooled same-size batch 315x300 must succeed within 700 KiB"
+            "unpooled same-size batch 315x300 must succeed within {batch_budget} B"
         );
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after batch");
 
-        // Non-RGB8 same-size pair stays on exact-size ReuseBuf::Fresh so 950 KiB fits
-        // (283,500 B to_rgb8 + 310,464 B frame + 302,400 B band = 896,364 B <= 950 KiB).
+        // Non-RGB8 same-size pair stays unpooled, fitting within unpooled peak + 64 KiB.
         let gray_a = DynamicImage::ImageLuma8(GrayImage::from_fn(315, 300, |x, y| {
             Luma([((x * 7 + y * 13) & 0xff) as u8])
         }));
         let gray_b = DynamicImage::ImageLuma8(GrayImage::from_fn(315, 300, |x, y| {
             Luma([((x * 11 + y * 17) & 0xff) as u8])
         }));
-        let want_gray = {
-            let two = proc.preprocess(&[&gray_a, &gray_b]).expect("gray two-pass");
-            let view = two.encoder_input.view();
-            let mut buf = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
-            view.write_into(EncoderDtype::BFloat16, &mut buf)
-                .expect("write_into");
-            buf
-        };
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(batch_u8_cap));
+        let (want_gray, gray_unpooled_peak) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let (two, peak) = common::counting_alloc::peak_large(|| {
+                    proc.preprocess(&[&gray_a, &gray_b]).expect("gray two-pass")
+                });
+                let view = two.encoder_input.view();
+                let mut buf = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+                view.write_into(EncoderDtype::BFloat16, &mut buf)
+                    .expect("write_into");
+                (buf, peak)
+            })
+            .join()
+            .expect("gray peak thread")
+        });
+        let gray_budget = gray_unpooled_peak + (64 << 10);
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         buffer_pool::recycle(Vec::with_capacity(batch_wire_cap));
         let (gray_bytes, gray_held_before_recycle) = std::thread::scope(|s| {
             s.spawn(|| {
                 let [base_held, _] = HELD_BYTES.get();
-                let _budget = common::counting_alloc::budget_large(base_held + (950 << 10));
+                let _budget = common::counting_alloc::budget_large(base_held + gray_budget);
                 let out = proc
                     .preprocess_wire(&[&gray_a, &gray_b], EncoderDtype::BFloat16)
                     .expect("bf16")
-                    .expect("non-RGB8 pair must fit main's 950 KiB budget");
+                    .expect("non-RGB8 pair must fit calibrated unpooled budget");
                 drop(_budget);
                 let held_before = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
                 let bytes = out
@@ -629,30 +668,39 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
         );
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after gray");
 
-        // Mixed RGB8 + gray request stays unpooled so 1,100 KiB fits without aborting.
+        // Mixed RGB8 + gray request stays unpooled, fitting within unpooled peak + 96 KiB.
         let gray_308 = DynamicImage::ImageLuma8(GrayImage::from_fn(308, 308, |x, y| {
             Luma([((x * 13 + y * 7) & 0xff) as u8])
         }));
-        let want_mix = {
-            let two = proc
-                .preprocess(&[&one_crop, &gray_308])
-                .expect("mix two-pass");
-            let view = two.encoder_input.view();
-            let mut buf = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
-            view.write_into(EncoderDtype::BFloat16, &mut buf)
-                .expect("write_into");
-            buf
-        };
+        let mix_u8_cap = buffer_pool::allocation_capacity((336 * 308 + 308 * 308) * 3 * 2);
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(mix_u8_cap));
+        let (want_mix, mix_unpooled_peak) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let (two, peak) = common::counting_alloc::peak_all(|| {
+                    proc.preprocess(&[&one_crop, &gray_308])
+                        .expect("mix two-pass")
+                });
+                let view = two.encoder_input.view();
+                let mut buf = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+                view.write_into(EncoderDtype::BFloat16, &mut buf)
+                    .expect("write_into");
+                (buf, peak)
+            })
+            .join()
+            .expect("mix peak thread")
+        });
+        let mix_budget = mix_unpooled_peak + (96 << 10);
         let mix_wire_cap = buffer_pool::allocation_capacity(want_mix.len());
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         buffer_pool::recycle(Vec::with_capacity(mix_wire_cap));
         let (mix_bytes, mix_held) = std::thread::scope(|s| {
             s.spawn(|| {
-                let _budget = common::counting_alloc::budget_all(1_100 << 10);
+                let _budget = common::counting_alloc::budget_all(mix_budget);
                 let out = proc
                     .preprocess_wire(&[&one_crop, &gray_308], EncoderDtype::BFloat16)
                     .expect("bf16")
-                    .expect("mixed RGB8+gray must fit 1,100 KiB");
+                    .expect("mixed RGB8+gray must fit calibrated unpooled budget");
                 drop(_budget);
                 let held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
                 let bytes = out
@@ -669,20 +717,29 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
         buffer_pool::recycle(mix_bytes);
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
 
-        // Cold 30x13000 resolves kernels BEFORE taking 2 MiB PooledFrame, so 2,200 KiB returns
-        // ReserveRefused instead of aborting inside ResampleKernels::new.
+        // Cold 30x13000 resolves kernels BEFORE taking 2 MiB PooledFrame: budget = cold unpooled
+        // peak (below kernel_live + 2 MiB frame) returns ReserveRefused instead of aborting.
         let tall = make(30, 13_000, 19);
-        let tall_wire_cap = {
-            let two = proc.preprocess(&[&tall]).expect("tall two-pass");
-            buffer_pool::allocation_capacity(
-                two.encoder_input.view().len() * EncoderDtype::BFloat16.element_size(),
-            )
-        };
+        let tall_u8_cap = buffer_pool::allocation_capacity(28 * 12_992 * 3 * 2);
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(tall_u8_cap));
+        let (tall_wire_cap, tall_unpooled_peak) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let (two, peak) =
+                    common::counting_alloc::peak_all(|| proc.preprocess(&[&tall]).expect("tall"));
+                let wire = buffer_pool::allocation_capacity(
+                    two.encoder_input.view().len() * EncoderDtype::BFloat16.element_size(),
+                );
+                (wire, peak)
+            })
+            .join()
+            .expect("tall peak thread")
+        });
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
         buffer_pool::recycle(Vec::with_capacity(tall_wire_cap));
         let (tall_res, tall_held) = std::thread::scope(|s| {
             s.spawn(|| {
-                let _budget = common::counting_alloc::budget_all(2_200 << 10);
+                let _budget = common::counting_alloc::budget_all(tall_unpooled_peak);
                 let res = proc
                     .preprocess_wire(&[&tall], EncoderDtype::BFloat16)
                     .expect("bf16");
@@ -693,7 +750,7 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
             .join()
             .expect("tall thread")
         });
-        let tall_err = tall_res.expect_err("cold 30x13000 under 2,200 KiB must return error");
+        let tall_err = tall_res.expect_err("cold 30x13000 under unpooled peak must return error");
         assert!(
             matches!(tall_err, TransformError::ReserveRefused(_)),
             "cold 30x13000 refusal must be ReserveRefused, got {tall_err:?}"
@@ -701,11 +758,12 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
         assert_eq!(tall_held, tall_wire_cap, "wire returned cleanly on refusal");
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after tall");
 
-        // Horizontal-only (21,845x28) and vertical-only (28x21,845) pooled resizes must refuse
-        // BandScratch and HeightPass tap buffers fallibly instead of aborting under PooledFrame.
-        for (label, w, h, budget) in [
-            ("horiz_only_21845x28", 21_845_u32, 28_u32, 2_200 << 10),
-            ("vert_only_28x21845", 28_u32, 21_845_u32, 2_200 << 10),
+        // Horizontal-only (21,845x28) and vertical-only (28x21,845) self-calibrated pins:
+        // unpooled fits budget; pooled refuses fallibly (BandScratch on horiz; SplitTaps/ChunkTaps
+        // on AVX2/AVX-512 vert; PooledFrame on portable vert) and returns all held buffers.
+        for (label, w, h, floor_frame) in [
+            ("horiz_only_21845x28", 21_845_u32, 28_u32, 2_usize << 20),
+            ("vert_only_28x21845", 28_u32, 21_845_u32, 0_usize),
         ] {
             let img = make(w, h, 23);
             let mut wire_cap = 0;
@@ -720,9 +778,23 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
                     .expect("bf16");
                 wire_cap = bytes.capacity();
             }
+            let u8_cap_1d = buffer_pool::allocation_capacity(wire_cap / 2);
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            buffer_pool::recycle(Vec::with_capacity(u8_cap_1d));
+            let unpooled_peak = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let (out, peak) =
+                        common::counting_alloc::peak_all(|| proc.preprocess(&[&img]).expect("1d"));
+                    drop(out);
+                    peak
+                })
+                .join()
+                .expect("1d peak thread")
+            });
+            let budget = unpooled_peak.max(floor_frame) + (128 << 10);
             let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
             buffer_pool::recycle(Vec::with_capacity(wire_cap));
-            let (res, held) = std::thread::scope(|s| {
+            let (res, held, unpooled_ok) = std::thread::scope(|s| {
                 s.spawn(|| {
                     let _budget = common::counting_alloc::budget_all(budget);
                     let res = proc
@@ -730,20 +802,31 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
                         .expect("bf16");
                     drop(_budget);
                     let held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-                    (res, held)
+                    buffer_pool::recycle(Vec::with_capacity(u8_cap_1d));
+                    let _budget2 = common::counting_alloc::budget_all(budget);
+                    let unpooled_ok = proc.preprocess(&[&img]).is_ok();
+                    (res, held, unpooled_ok)
                 })
                 .join()
                 .expect("1d thread")
             });
-            let err = res.expect_err("1d pooled resize under tight budget must refuse");
+            let err = res.expect_err("1d pooled resize under calibrated budget must refuse");
             assert!(
                 matches!(err, TransformError::ReserveRefused(_)),
                 "{label} refusal must be ReserveRefused, got {err:?}"
             );
+            let expect_held = if budget > (2 << 20) + (8 << 10) {
+                wire_cap + (2 << 20)
+            } else {
+                wire_cap
+            };
             assert_eq!(
-                held,
-                wire_cap + (2 << 20),
-                "{label} wire and pooled frame returned cleanly on refusal"
+                held, expect_held,
+                "{label} wire and pooled frame returned cleanly on refusal (budget={budget})"
+            );
+            assert!(
+                unpooled_ok,
+                "{label} unpooled must succeed within calibrated budget ({budget} B)"
             );
             assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after {label}");
         }

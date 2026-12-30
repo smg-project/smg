@@ -44,6 +44,8 @@ thread_local! {
 
     static ALL_HELD: Cell<usize> = const { Cell::new(0) };
 
+    static ALL_PEAK: Cell<usize> = const { Cell::new(0) };
+
     static ALL_BUDGET: Cell<usize> = const { Cell::new(0) };
 
     static RECORDING: Cell<bool> = const { Cell::new(false) };
@@ -121,6 +123,23 @@ impl Drop for AllBudget {
     }
 }
 
+/// Measures peak live bytes allocated on this thread across all allocation sizes during `work`.
+pub fn peak_all<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    ALL_HELD.set(0);
+    ALL_PEAK.set(0);
+    let value = work();
+    (value, ALL_PEAK.get())
+}
+
+/// Measures peak additional live bytes (`>= LARGE`) allocated on this thread during `work`.
+pub fn peak_large<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let [base, _] = HELD_BYTES.get();
+    HELD_BYTES.set([base, base]);
+    let value = work();
+    let [_, peak] = HELD_BYTES.get();
+    (value, peak.saturating_sub(base))
+}
+
 pub struct Recording(PhantomData<*const ()>);
 
 pub fn record() -> Recording {
@@ -196,11 +215,13 @@ fn count_own(size: usize) {
 fn hold(size: usize, taken: bool) {
     let _ = ALL_HELD.try_with(|h| {
         let cur = h.get();
-        h.set(if taken {
+        let next = if taken {
             cur.saturating_add(size)
         } else {
             cur.saturating_sub(size)
-        });
+        };
+        h.set(next);
+        let _ = ALL_PEAK.try_with(|p| p.set(p.get().max(next)));
     });
     if size < LARGE {
         return;
