@@ -574,13 +574,19 @@ What the table says beyond the others:
   request that keeps the reasoning in the content keeps the four markers dropped
   (`Format::without_reasoning` leaves the message frame's terminals unshown; no variant but
   `Format::without_calls_as_written` shows them).
-- **A forced call's tag is the gateway's.** `Format::grammar` writes the tag the gateway's old
-  Inkling parser hand-writes: the call marker triggers it inside whatever message the model is
-  writing, the first one included, then `{"name":"NAME","args":`, the schema, `}` and
-  `<|end_message|>`; the tool's name before the marker, a thought and the template's empty
-  answer are free text, so the recorded thinking turn stays writable. A marker outside a
-  message's header is writable under the tag too and reads as that message's text: the
-  grammar is wider than the table there, as the gateway's tag is.
+- **A forced call's tag is the gateway's, but behind a thought.** `Format::grammar` writes the tag
+  the gateway's old Inkling parser hand-writes: the call marker triggers it, then
+  `{"name":"NAME","args":`, the schema, `}` and `<|end_message|>`. Under a call the request owes,
+  xgrammar admits no text before the first marker, so neither the tool's name, a thought nor the
+  template's empty answer can stand before the first call; text after a call stays free. Behind a
+  closed thought the reader stands between messages, where a bare marker is neither a call nor
+  text (its bytes come back malformed): there (an engine that starts after its reasoning parser,
+  or the thought at the first token) the tag writes `<|message_model|>` and a first call as the
+  template writes it, `NAME<|content_invoke_tool_json|>{"name":"NAME","args":`, then the tag above
+  with no call owed. The template's empty answer stays out: offered as an optional text before a
+  call, it led a live model to spell its closing markers in plain characters. A marker outside a
+  message's header is writable after a call and reads as no call: the grammar is wider than the
+  table there, as the gateway's tag is.
 - **The group is one template.** Inkling, Inkling-Small and Inkling-NVFP4 ship the same chat
   template byte for byte (one sha256 at the three checkpoints' recorded or current revisions), so
   the three read with the one table and the recorded `inkling` set stands for the group.
