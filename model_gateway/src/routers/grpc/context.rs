@@ -39,7 +39,7 @@ use super::{
         MultimodalIntermediate,
     },
     proto_wrapper::{
-        cleanup_generate_request_shm, stages_shm, EncodeItemBootstrapInfo, ProtoEmbedComplete,
+        generate_request_shm_handles, EncodeItemBootstrapInfo, ProtoEmbedComplete,
         ProtoEmbedRequest, ProtoGenerateRequest, ProtoInputLogProbs, ProtoRequest, ProtoStream,
     },
     regular::{
@@ -665,16 +665,21 @@ impl ExecutionPlan {
         }
     }
 
-    /// Whether the plan names media staged in `/dev/shm`, which the worker's read or a failed
-    /// call's cleanup unlinks: once an attempt was dispatched, a copy cannot be sent after it.
-    pub(crate) fn stages_shm_media(&self) -> bool {
-        self.generate_requests().any(stages_shm)
+    /// Whether a prefill is sent beside the decode: its call can outlive the request.
+    pub(crate) fn sends_a_prefill(&self) -> bool {
+        match self {
+            Self::PrefillDecode(_) | Self::EncodePrefillDecode { .. } => true,
+            Self::Batch { kind, .. } => *kind != ExecutionPlanKind::Single,
+            Self::Single(_) | Self::EmbedBatch { .. } => false,
+        }
     }
 
-    /// Unlinks the staged media of a plan that will not be sent again.
-    pub(crate) fn unlink_shm_media(&self) {
+    /// The media staged in `/dev/shm`. A worker's read or a refused call's cleanup unlinks it, so
+    /// a plan that names any cannot be sent again once an attempt was dispatched.
+    pub(crate) fn shm_media(&self) -> Vec<smg_grpc_client::common_proto::ShmHandle> {
         self.generate_requests()
-            .for_each(cleanup_generate_request_shm);
+            .flat_map(generate_request_shm_handles)
+            .collect()
     }
 
     pub(crate) fn generate_requests_mut(

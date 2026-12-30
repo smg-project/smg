@@ -53,12 +53,19 @@ struct Outcome {
     left_behind: usize,
 }
 
-async fn complete_with_staged_media(scheduler: GatedScheduler) -> Outcome {
-    let started = Arc::clone(&scheduler.started);
-    let port = spawn_stub(scheduler).await;
+/// `attempts` counts the calls of the last worker.
+async fn complete_with_staged_media(
+    mode: Mode,
+    workers: Vec<(WorkerType, GatedScheduler)>,
+    max_attempts: u32,
+) -> Outcome {
     let worker_registry = Arc::new(WorkerRegistry::new());
-    register_worker(&worker_registry, port, WorkerType::Regular);
-    let mut pipeline = completion_pipeline(&worker_registry, Mode::Regular);
+    let mut started = Arc::default();
+    for (worker_type, scheduler) in workers {
+        started = Arc::clone(&scheduler.started);
+        register_worker(&worker_registry, spawn_stub(scheduler).await, worker_type);
+    }
+    let mut pipeline = completion_pipeline(&worker_registry, mode);
     let staged = Arc::new(Mutex::new(Vec::new()));
     let stages = Arc::get_mut(&mut pipeline.stages).expect("the only handle on the stages");
     let inner = std::mem::replace(
@@ -78,7 +85,7 @@ async fn complete_with_staged_media(scheduler: GatedScheduler) -> Outcome {
             components(worker_registry).await,
             None,
             None,
-            Some(&fast_retry_config(2)),
+            Some(&fast_retry_config(max_attempts)),
         )
         .await;
     let paths = staged
@@ -99,11 +106,12 @@ async fn complete_with_staged_media(scheduler: GatedScheduler) -> Outcome {
 /// The refused call's cleanup unlinked the segment, so a replay would name a file that is gone.
 #[tokio::test]
 async fn a_plan_with_shm_media_is_not_replayed_after_a_refused_call() {
-    let outcome = complete_with_staged_media(GatedScheduler {
+    let refusing = GatedScheduler {
         fail_first: true,
         ..Default::default()
-    })
-    .await;
+    };
+    let outcome =
+        complete_with_staged_media(Mode::Regular, vec![(WorkerType::Regular, refusing)], 2).await;
     assert_eq!(outcome.staged, 1);
     assert_eq!(outcome.attempts, 1, "the refused attempt is the only one");
     assert_eq!(
@@ -117,13 +125,40 @@ async fn a_plan_with_shm_media_is_not_replayed_after_a_refused_call() {
 /// The call itself succeeded, so its cleanup never ran: giving up is what unlinks the segment.
 #[tokio::test]
 async fn giving_up_unlinks_the_media_of_a_call_refused_on_its_stream() {
-    let outcome = complete_with_staged_media(GatedScheduler {
-        fail_engine_report: true,
+    for max_attempts in [1, 2] {
+        let failing = GatedScheduler {
+            fail_engine_report: true,
+            ..Default::default()
+        };
+        let outcome = complete_with_staged_media(
+            Mode::Regular,
+            vec![(WorkerType::Regular, failing)],
+            max_attempts,
+        )
+        .await;
+        assert_eq!(outcome.staged, 1);
+        assert_eq!(outcome.attempts, 1, "the failed attempt is the only one");
+        assert!(outcome.status.is_server_error(), "{}", outcome.status);
+        assert_eq!(outcome.left_behind, 0, "nothing stays in /dev/shm");
+    }
+}
+
+/// The prefill's call is still held when the decode is refused: its worker has yet to read.
+#[tokio::test]
+async fn a_failed_decode_leaves_the_media_to_the_prefill() {
+    let held = GatedScheduler {
+        gate_rpc: true,
         ..Default::default()
-    })
-    .await;
-    assert_eq!(outcome.staged, 1);
-    assert_eq!(outcome.attempts, 1, "the failed attempt is the only one");
+    };
+    let released = Arc::clone(&held.released);
+    let refusing = GatedScheduler {
+        fail_always: true,
+        ..Default::default()
+    };
+    let workers = vec![(WorkerType::Prefill, held), (WorkerType::Decode, refusing)];
+    let outcome = complete_with_staged_media(Mode::PrefillDecode, workers, 2).await;
+    released.store(true, Ordering::SeqCst);
+    assert_eq!(outcome.attempts, 1, "the media is not sent again");
     assert!(outcome.status.is_server_error(), "{}", outcome.status);
-    assert_eq!(outcome.left_behind, 0, "nothing stays in /dev/shm");
+    assert_eq!(outcome.left_behind, 1, "the prefill can still read it");
 }

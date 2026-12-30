@@ -11,6 +11,7 @@ mod partition;
 mod pretokenized;
 mod rate_limit_reserve;
 mod refusal_lines;
+#[cfg(target_os = "linux")]
 mod staged_media_replay;
 
 use std::{

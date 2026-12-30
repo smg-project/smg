@@ -32,6 +32,7 @@ use super::{
     },
     context::*,
     mode::Mode,
+    proto_wrapper::cleanup_mm_shm_handles,
     regular::{
         processor,
         stages::{
@@ -720,6 +721,8 @@ impl RequestPipeline {
                     && !plan.replays_replica_bound_handoff(encode_handoff)
             });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
+            let shm_media = plan.shm_media();
+            let sends_a_prefill = plan.sends_a_prefill();
             let mut plan = Some(plan);
             let mut spec = Some(spec);
             let mut attempt: u32 = 0;
@@ -797,15 +800,13 @@ impl RequestPipeline {
                 // follows: counted once, here, under its class and reason, as
                 // the HTTP routers count the answer of a route; the attempts
                 // are the retry families' count.
-                let spent = plan
-                    .as_ref()
-                    .filter(|plan| dctx.dispatched && plan.stages_shm_media());
-                if let Some(plan) = spent {
-                    plan.unlink_shm_media();
-                }
-                let retryable =
-                    retry_config.filter(|_| spent.is_none() && is_retryable_response(&failure));
+                let spent = dctx.dispatched && !shm_media.is_empty();
+                let retryable = retry_config.filter(|_| !spent && is_retryable_response(&failure));
                 let Some(config) = retryable.filter(|_| !last_attempt) else {
+                    // A prefill whose decode failed first may still be reading its media.
+                    if !(dctx.dispatched && sends_a_prefill) {
+                        cleanup_mm_shm_handles(&shm_media);
+                    }
                     self.record_error(metrics_endpoint, &dctx.model_id, &failure);
                     if retryable.is_some() {
                         if let Some(endpoint) = metrics_endpoint {
