@@ -153,23 +153,24 @@ impl Mock {
 fn assert_refuses_connections(port: u16) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
-        match TcpStream::connect_timeout(&addr(port), Duration::from_millis(200)) {
+        let last = match TcpStream::connect_timeout(&addr(port), Duration::from_millis(200)) {
             Err(e) if e.kind() == ErrorKind::ConnectionRefused => return,
-            Ok(_) => {}
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::ConnectionReset
-                ) => {}
-            Err(e) => assert_eq!(
-                e.kind(),
-                ErrorKind::ConnectionRefused,
-                "unexpected error probing port {port}: {e}"
-            ),
-        }
+            Ok(_) => "accepted".to_string(),
+            Err(e) => {
+                assert!(
+                    matches!(
+                        e.kind(),
+                        ErrorKind::TimedOut | ErrorKind::Interrupted | ErrorKind::ConnectionReset
+                    ),
+                    "unexpected error probing port {port}: {e}"
+                );
+                e.to_string()
+            }
+        };
         assert!(
             Instant::now() < deadline,
-            "port {port} still accepted connections 3 s after the signal"
+            "port {port} did not return ConnectionRefused within 3 s after the signal \
+             (last probe: {last})"
         );
         thread::sleep(Duration::from_millis(20));
     }
