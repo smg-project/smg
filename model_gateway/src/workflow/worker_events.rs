@@ -185,7 +185,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
 /// Whether no workflow here registered the worker: a mesh peer's import, and
 /// every worker of a gateway under a controller, whose list alone writes the
 /// registry.
-pub(super) fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
+fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
     context.follows_controller()
         || context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh)
 }

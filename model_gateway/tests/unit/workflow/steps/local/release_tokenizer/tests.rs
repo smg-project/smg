@@ -1428,7 +1428,7 @@ async fn release_reserves_restore_only_on_successful_take_under_model_lock() {
             .pending_restore_count("m"),
         1
     );
-    ReleaseTokenizerStep::put_back_with_guard(Arc::clone(&app_context), entry, None, guard).await;
+    ReleaseTokenizerStep::put_back_with_guard(Arc::clone(&app_context), entry, guard).await;
     assert_eq!(
         app_context.tokenizer_registry.get_by_name("m").unwrap().id,
         id2
@@ -1459,44 +1459,5 @@ async fn release_reserves_restore_only_on_successful_take_under_model_lock() {
             .tokenizer_load_failures
             .pending_restore_count("m"),
         0
-    );
-}
-
-/// Put-back preserves the entry's chat template record when a racing worker keeps the model served.
-#[tokio::test]
-async fn put_back_preserves_the_chat_template_record() {
-    let app = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
-    app.worker_registry
-        .register(Arc::new(
-            BasicWorkerBuilder::new("grpc://served:30000")
-                .model(ModelCard::new("m"))
-                .connection_mode(ConnectionMode::Grpc)
-                .build(),
-        ))
-        .unwrap();
-    app.tokenizer_registry
-        .load_or_replace(
-            "tok-tpl",
-            "m",
-            "/models/m",
-            Some("/models/tpl.jinja"),
-            |_| false,
-            || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
-        )
-        .await
-        .unwrap();
-    app.worker_loaded_tokenizers.insert("tok-tpl".to_owned());
-
-    assert!(!ReleaseTokenizerStep::release(&app, "m", "tok-tpl"));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !app.tokenizer_registry.contains("m") {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("put-back republished the entry");
-    assert_eq!(
-        app.tokenizer_registry.chat_template("tok-tpl").as_deref(),
-        Some("/models/tpl.jinja")
     );
 }

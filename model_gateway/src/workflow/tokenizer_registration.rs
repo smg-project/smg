@@ -14,7 +14,7 @@ use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
     chat_template::ChatTemplateLoadError,
     factory,
-    registry::{LoadOutcome, TokenizerEntry, TokenizerRegistry},
+    registry::{LoadOutcome, TokenizerRegistry},
     traits::Tokenizer,
 };
 use parking_lot::Mutex;
@@ -34,9 +34,7 @@ use wfaas::{
 
 use super::{
     data::{require_app_context, TokenizerWorkflowData},
-    steps::local::submit_tokenizer_job::tokenizer_source,
     tokenizer_shares::{self, FilesRead},
-    worker_events::registered_by_no_workflow,
 };
 use crate::{
     app_context::AppContext,
@@ -1084,13 +1082,9 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let for_worker = config.for_worker;
         let attempt = for_worker.then(|| context.attempt());
 
-        let mut unpublished_guard = UnpublishedGuard(&app_context, &id, true);
-        let tpl = chat_template.as_deref();
-        let replace =
-            |e: &TokenizerEntry| for_worker && should_replace(&app_context, e, (&source, tpl));
         let result = app_context
             .tokenizer_registry
-            .load_or_replace(&id, &name, &source, tpl, replace, || {
+            .load(&id, &name, &source, || {
                 let source = source.clone();
                 let chat_template = chat_template.clone();
                 let cache_cfg = cache_config.clone();
@@ -1119,11 +1113,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
             .await;
 
         match result {
-            Ok((outcome, replaced_id)) => {
-                unpublished_guard.2 = !outcome.is_newly_loaded();
-                if let Some(old_id) = replaced_id {
-                    drop(UnpublishedGuard(&app_context, &old_id, true));
-                }
+            Ok(outcome) => {
                 let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
                 // Recheck after publication. If the last worker left mid-load, its removal
                 // could not release the unpublished entry.
@@ -1232,56 +1222,6 @@ async fn load_tokenizer(
     };
 
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
-}
-
-struct UnpublishedGuard<'a>(&'a AppContext, &'a str, bool);
-impl Drop for UnpublishedGuard<'_> {
-    fn drop(&mut self) {
-        if self.2 && !self.0.tokenizer_registry.contains_id(self.1) {
-            self.0.multimodal_config_registry.remove(self.1);
-            self.0.worker_loaded_tokenizers.remove(self.1);
-        }
-    }
-}
-
-/// Whether a worker-owned entry may be replaced: every live gRPC-pipeline worker of the model is
-/// locally registered, none still names the registered pair, and at least one names `incoming`.
-fn should_replace(ctx: &AppContext, cur: &TokenizerEntry, incoming: (&str, Option<&str>)) -> bool {
-    let cur_tpl = ctx.tokenizer_registry.chat_template(&cur.id);
-    let cur_pair = (cur.source.as_str(), cur_tpl.as_deref());
-    if !ctx.worker_loaded_tokenizers.contains(&cur.id) || incoming == cur_pair {
-        return false;
-    }
-    let (workers, router) = (&ctx.worker_registry, &ctx.router_config);
-    let rtok = router.tokenizer_path.as_deref();
-    let rmod = router.model_path.as_deref();
-    let rtpl = router.chat_template.as_deref();
-    let mut replacement_named = false;
-    for worker in workers.get_canonical_by_model(&cur.name).iter() {
-        if !worker.connection_mode().uses_grpc_pipeline() {
-            continue;
-        }
-        let Some(id) = workers.get_id_by_url(worker.url()) else {
-            continue;
-        };
-        if registered_by_no_workflow(ctx, &id) {
-            return false;
-        }
-        let cards = worker.models();
-        let card = cards.iter().find(|c| c.id == cur.name);
-        let card_path = card.and_then(|c| c.tokenizer_path.as_deref());
-        let labels = &worker.metadata().spec.labels;
-        let Some(source) = tokenizer_source(card_path, labels, rtok, rmod, None) else {
-            continue;
-        };
-        let tpl = card.and_then(|c| c.chat_template.as_deref()).or(rtpl);
-        let pair = (source, tpl);
-        if pair == cur_pair {
-            return false;
-        }
-        replacement_named |= pair == incoming;
-    }
-    replacement_named
 }
 
 enum PreloadedMultimodal {
