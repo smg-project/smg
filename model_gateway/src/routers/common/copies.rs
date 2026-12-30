@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::{
     header::{AUTHORIZATION, CONTENT_TYPE},
-    HeaderMap, HeaderValue, StatusCode,
+    HeaderMap, HeaderValue,
 };
 use bytes::Bytes;
 use smg_grand_central::{
@@ -79,13 +79,13 @@ impl Copies {
         }
     }
 
-    /// `held` is what the copy keeps of the request, in bytes; `copy` is made behind both bounds.
+    /// `held` is what the copy keeps, in bytes. Behind both bounds `copy` judges the request.
     pub(crate) fn send(
         &'static self,
         binding: u32,
         held: usize,
         policies: &Arc<PolicyRegistry>,
-        copy: impl FnOnce() -> RequestCopy,
+        copy: impl FnOnce() -> Option<RequestCopy>,
     ) {
         let Ok(place) = self.places.try_acquire() else {
             return Metrics::record_copy_dropped(binding, "too_many");
@@ -94,7 +94,9 @@ impl Copies {
         let Ok(bytes) = self.bytes.try_acquire_many(held) else {
             return Metrics::record_copy_dropped(binding, "too_many_bytes");
         };
-        let (copy, policies) = (copy(), Arc::clone(policies));
+        let (Some(copy), policies) = (copy(), Arc::clone(policies)) else {
+            return Metrics::record_copy_dropped(binding, "unjudged");
+        };
         #[expect(
             clippy::disallowed_methods,
             reason = "no answer and no shutdown waits for a copy: the task ends with its worker's answer, at the client's time limit or with the runtime"
@@ -128,6 +130,7 @@ impl RequestCopy {
         policies: &PolicyRegistry,
         bytes: SemaphorePermit<'static>,
     ) -> Result<(), &'static str> {
+        use crate::routers::http::stream_failure::UpstreamCut;
         // The client's key may be the live worker's, and the trace is the live request's.
         for left_out in [AUTHORIZATION.as_str(), "traceparent", "tracestate"] {
             self.headers.remove(left_out);
@@ -166,19 +169,20 @@ impl RequestCopy {
             return Err("worker_edit");
         }
         if !basic::is_tls_policy_current(worker.as_ref()) {
-            return Err("refused");
+            return Err("stale_tls");
         }
         let _load = placed.guard_keeping_end(policies.sticky_key(headers, inputs.rid_key));
         let outbound = Outbound::worker(worker.as_ref(), self.route);
         let request = outbound.client().post(outbound.url());
         let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        drop(self.routing);
+        drop((self.routing, self.rid));
         let body = Held {
             body: self.body,
             _bytes: bytes,
         };
         let request = attach_sized_body(request, Bytes::from_owner(body));
         let request = apply_forwarded_request_headers(request, headers, worker.api_key());
+        drop(self.headers);
         writers::Metrics::record_worker_request(worker.as_ref());
         placed.take_count().count();
         let answered = async {
@@ -195,13 +199,16 @@ impl RequestCopy {
             }
         };
         let answered = tokio::select! {
-            answered = answered => answered.map_err(|_| "send_failed"),
+            answered = answered => answered.map_err(|error| UpstreamCut::of(&error).status()),
             () = replaced => return Err("worker_changed"),
         };
-        let status = answered.unwrap_or(StatusCode::BAD_GATEWAY);
-        worker.record_outcome(status.as_u16());
+        let status = answered.unwrap_or_else(|status| status);
+        // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
+        let record = || worker.record_outcome(status.as_u16());
+        let current = copies.workers.with_current_worker(worker, record);
+        current.ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
-        answered.map(drop)
+        answered.map(drop).map_err(|_| "send_failed")
     }
 }
 

@@ -2767,15 +2767,17 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 - It starts the copy as it sends the live request, and the live request waits for nothing of it.
   A retry of the live request sends no second copy.
+  A live request that fails before it is sent, as under an old `BackendTLSPolicy`, starts none.
 
-- At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies and prompts.
-  A copy past either bound is dropped at once.
+- At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
+  A copy past either bound is dropped at once, before its request is judged.
 
 - The copy's answer is read to its end and thrown away, also where the client has left.
   It is cut at the time limit of the gateway's requests, `--request-timeout-secs`.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
+  A copy that runs out of time counts on that breaker as a timeout, 504, as a live request does.
 
 - The client's `Authorization` is not in the copy, and neither are its trace headers.
   The copy carries the key that its worker is registered with, or none.
@@ -2804,6 +2806,8 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - A field that is not on the gateway's list keeps the request on the live side too, at any depth.
   Examples are a session, an adapter, a cache that another worker holds, `logit_bias`, and a grammar or another field that only one engine knows.
 
+- A request that names no model, as a `/generate` without `model`, gets none, and counts as `unjudged`.
+
 - Embeddings, rerank, classify, Responses, decisions, `/v1/systemone` and token counts get none, and neither does a request of an `InferencePool`.
   Each is counted.
 
@@ -2811,6 +2815,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   Nor is a body over `--max-buffered-request-bytes`, which the gateway passes on unread.
 
 - Under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
+  `smg_router_request_body_path_total` counts both kinds of body as it does under retries: `retryable` and `retry_forfeited`.
 
 **When something changes.**
 
@@ -2827,7 +2832,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 - To swap the two sets, take the `shadow` out on every gateway first, and then write the new one.
 
-- A worker that is registered again with other labels gets no new copy, and the copies it runs are closed within about a second.
+- A worker registered again with other labels gets no new copy, and the copies it runs end within about a second, with no outcome on its breaker.
   Drain a live worker before you give it the labels of the `shadow`: its live requests may still run there.
 
 ### A canary profile

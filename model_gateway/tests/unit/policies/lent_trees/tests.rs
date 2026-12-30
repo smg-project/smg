@@ -186,6 +186,10 @@ fn the_copies_trees_and_maps_are_held_to_their_bounds_and_show_no_size() {
         assert_ne!((text.total_char_size(), tokens.total_token_size()), (0, 0));
         Host::<false>.hold_to_size(&trees, 0, Duration::MAX);
         Host::<false>.sweep(&maps, Duration::from_secs(60), later);
+        for tree in [LentTree::Token, LentTree::String] {
+            Host::<false>.tree_let_go(MODEL, tree);
+        }
+        Host::<false>.map_let_go(MODEL);
     });
     assert!(!copies.contains("smg_cache"), "{copies}");
     assert_eq!((text.total_char_size(), tokens.total_token_size()), (0, 0));

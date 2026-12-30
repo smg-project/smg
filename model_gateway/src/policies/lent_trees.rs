@@ -40,6 +40,9 @@ impl<const SHOWN: bool> TreeHost for Host<SHOWN> {
 
     /// Retiring a store stops the pass that refreshed its gauges. Clear them on retirement.
     fn tree_let_go(&self, model: &str, tree: LentTree) {
+        if !SHOWN {
+            return;
+        }
         match tree {
             LentTree::Token => {
                 Metrics::set_cache_tree_tokens(model, 0);
@@ -54,6 +57,9 @@ impl<const SHOWN: bool> TreeHost for Host<SHOWN> {
     }
 
     fn map_let_go(&self, model: &str) {
+        if !SHOWN {
+            return;
+        }
         Metrics::set_cache_placement_entries(model, 0);
     }
 

@@ -15,6 +15,7 @@ use smg_grand_central::{
 };
 use smg_worker::{
     connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+    health::{circuit_breaker::CircuitBreakerConfig, resilience::ResolvedResilience},
     inference_pool::InferencePoolKey,
     test_support::no_health_check,
 };
@@ -28,6 +29,7 @@ use crate::{
         common::copies::tests::{free, hold},
         grpc::backend_client::BasicWorkerBuilder,
     },
+    server::http_client_builder,
     tenant::TenantKey,
 };
 
@@ -42,6 +44,8 @@ enum Does {
     CutsItsAnswer,
     NeverAnswers,
     NeverEnds,
+    /// Answers 500 after 200 ms.
+    FailsLate,
 }
 
 /// A worker, what it was sent, and how its answers ended.
@@ -89,6 +93,10 @@ async fn stub(does: Does) -> Stub {
                 };
                 let body = match does {
                     Does::Refuses => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    Does::FailsLate => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
                     Does::NeverAnswers => {
                         let _gone = gone;
                         return std::future::pending().await;
@@ -372,6 +380,58 @@ fn a_copy_past_a_bound_is_dropped_at_once_and_counted() {
 }
 
 #[test]
+fn a_request_past_a_bound_is_dropped_before_it_is_judged() {
+    let server = json!({ "type": "url", "name": "mail", "url": "https://mcp.example/sse" });
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let router = two_sets(&live, &trial.url);
+        let copies = copies_of(&router);
+        for (places, bytes) in [(1024, 0), (0, 64 << 20)] {
+            let full = hold(copies, places, bytes);
+            let more = json!({ "mcp_servers": [server.clone()] });
+            assert_eq!(messages(&router, &tenant(), more).await, StatusCode::OK);
+            drop(full);
+        }
+        assert_eq!(free(copies), (1024, 64 << 20));
+        assert_eq!(trial.seen(), 0);
+    });
+    let expected = [dropped_as("too_many", 1), dropped_as("too_many_bytes", 1)];
+    let mut rows = dropped(&page);
+    rows.sort_unstable();
+    assert_eq!(rows, expected);
+}
+
+#[test]
+fn a_copy_counts_its_headers_and_its_request_id_as_held() {
+    let long = "a".repeat(64 << 10);
+    let mut large = HeaderMap::new();
+    large.insert("x-long", HeaderValue::from_str(&long).expect("a header"));
+    // Each leaves room for the body and the prompt alone: the body holds the id once already.
+    for (headers, rid, room) in [
+        (large, Value::Null, 32 << 10),
+        (HeaderMap::new(), json!(long), 96 << 10),
+    ] {
+        let page = page_of(async {
+            let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+            let router = two_sets(&live, &trial.url);
+            let copies = copies_of(&router);
+            let full = hold(copies, 0, (64 << 20) - room);
+            let written = json!({ "model": "m", "stream": true, "rid": rid,
+                "messages": [{ "role": "user", "content": "hello" }] });
+            let request = Arc::new(serde_json::from_value(written).expect("a chat request"));
+            let answer = router
+                .route_chat(Some(&headers), &tenant(), request, "m")
+                .await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            until("no copy is in flight", || free(copies).0 == 1024).await;
+            drop(full);
+            assert_eq!(trial.seen(), 0);
+        });
+        assert_eq!(dropped(&page), [dropped_as("too_many_bytes", 1)]);
+    }
+}
+
+#[test]
 fn a_copys_answer_is_read_to_its_end_after_the_client_left() {
     let page = page_of(async {
         let (live, trial) = (stub(Does::NeverEnds).await, stub(Does::Answers).await);
@@ -419,14 +479,14 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         let workers = &router.worker_registry;
 
         // The copy's task has not run yet when its worker moves.
-        copies.send(0, 2, policies, || copy_for("m"));
+        copies.send(0, 2, policies, || Some(copy_for("m")));
         workers.register_or_replace(Arc::new(worker(&trial.url, "live")));
         until("the copy is dropped", || free(copies).0 == 1024).await;
         assert_eq!(trial.seen(), 0);
 
         // It runs when its worker moves.
         workers.register_or_replace(Arc::new(worker(&trial.url, "trial")));
-        copies.send(0, 2, policies, || copy_for("m"));
+        copies.send(0, 2, policies, || Some(copy_for("m")));
         until("the copy is sent", || trial.seen() == 1).await;
         workers.register_or_replace(Arc::new(worker(&trial.url, "live")));
         until("its connection is closed", || {
@@ -505,12 +565,51 @@ fn a_request_that_is_not_known_to_be_harmless_is_not_copied() {
             let router = two_sets(&live, &trial.url);
             let status = messages(&router, &tenant(), more.clone()).await;
             assert_eq!((status, live.seen()), (StatusCode::OK, 1), "{more}");
-            until("the copy has ended", || free(copies_of(&router)).0 == 1024).await;
+            until("the copy has ended", || {
+                free(copies_of(&router)) == (1024, 64 << 20)
+            })
+            .await;
             assert_eq!(trial.seen(), usize::from(copied), "{more}");
         });
         let expected = [dropped_as("unjudged", 1)];
         assert_eq!(dropped(&page), expected[usize::from(copied)..], "{more}");
     }
+}
+
+#[test]
+fn a_request_that_names_no_model_gets_no_copy() {
+    let mut written = serde_json::to_value(document()).expect("it writes");
+    let (mut exact, mut any) = (
+        written["bindings"][0].clone(),
+        written["bindings"][0].clone(),
+    );
+    exact["match"] = json!({ "model": "m" });
+    any["match"] = json!({ "model": "*" });
+    written["bindings"] = json!([exact, any]);
+    let document = serde_json::from_value(written).expect("a policy document");
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        // With a second model served, the request is placed as `unknown`, by the second binding.
+        let other = built("http://127.0.0.1:1", "trial").models(vec![ModelCard::new("n")]);
+        let workers = vec![
+            worker(&live.url, "live"),
+            worker(&trial.url, "trial"),
+            other.build(),
+        ];
+        let router = router_under(&document, workers);
+        let request: GenerateRequest =
+            serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+        let route = "/generate";
+        let answer = router.route_typed_request(None, None, request, route, UNKNOWN_MODEL_ID);
+        assert_eq!(answer.await.status(), StatusCode::OK);
+        until("no copy is in flight", || {
+            free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 0));
+    });
+    let unjudged = r#"smg_mirror_dropped_total{binding="1",reason="unjudged"} 1"#;
+    assert_eq!(dropped(&page), [unjudged]);
 }
 
 /// One request over the live worker and the worker of the `shadow`, each as `made` builds it: it
@@ -567,11 +666,19 @@ fn a_copy_that_a_header_holds_to_a_live_worker_is_refused() {
     });
 }
 
+/// `worker` under an `InferencePool`'s TLS policy that was rotated away.
+fn under_an_old_tls_policy(worker: BasicWorkerBuilder) -> BasicWorker {
+    let pool = InferencePoolKey::new("ml", "pool").expect("a pool");
+    let policies = Arc::new(PoolBackendTlsRegistry::new());
+    let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&policies), pool);
+    policies.replace_snapshot(HashMap::new(), HashSet::new());
+    worker.http_client_policy_guard(guard).build()
+}
+
 #[test]
 fn a_worker_under_an_old_tls_policy_gets_no_copy() {
-    let pool = InferencePoolKey::new("ml", "pool").expect("a pool");
     assert_not_copied(
-        "refused",
+        "stale_tls",
         &document(),
         &HeaderMap::new(),
         &tenant(),
@@ -579,12 +686,27 @@ fn a_worker_under_an_old_tls_policy_gets_no_copy() {
             if lane == "live" {
                 return worker.build();
             }
-            let policies = Arc::new(PoolBackendTlsRegistry::new());
-            let guard = PoolTlsPolicyGuard::plaintext(Arc::clone(&policies), pool.clone());
-            policies.replace_snapshot(HashMap::new(), HashSet::new());
-            worker.http_client_policy_guard(guard).build()
+            under_an_old_tls_policy(worker)
         },
     );
+}
+
+#[cfg(feature = "gateway-api")]
+#[test]
+fn a_live_request_that_its_transport_refuses_starts_no_copy() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let old = under_an_old_tls_policy(built(&live.url, "live"));
+        let router = router_under(&document(), vec![old, worker(&trial.url, "trial")]);
+        let answer = chat(&router, &HeaderMap::new()).await;
+        assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+        until("no copy is in flight", || {
+            free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (0, 0));
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
 }
 
 #[cfg(feature = "gateway-api")]
@@ -661,10 +783,10 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
             copies.send(0, EACH, policies, || {
                 held.fetch_add(EACH, Ordering::SeqCst);
                 let body = Bytes::from_owner(Counted(vec![b'a'; EACH], Arc::clone(&held)));
-                RequestCopy {
+                Some(RequestCopy {
                     body,
                     ..copy_for("m")
-                }
+                })
             });
             tokio::time::sleep(Duration::from_millis(100)).await;
             let counted = (64 << 20) - free(copies).1;
@@ -787,6 +909,59 @@ fn a_copy_counts_on_its_own_worker_and_moves_no_breaker_of_a_live_one() {
         assert!(worker.expect("the worker").is_available());
         assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
     }));
+}
+
+fn one_failure_opens() -> CircuitBreakerConfig {
+    CircuitBreakerConfig {
+        failure_threshold: 1,
+        ..CircuitBreakerConfig::DEFAULT
+    }
+}
+
+#[test]
+fn an_answer_after_its_worker_turned_live_moves_no_breaker() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::FailsLate).await);
+        let made = |lane| built(&trial.url, lane).circuit_breaker_config(one_failure_opens());
+        let workers = vec![worker(&live.url, "live"), made("trial").build()];
+        let router = router_under(&document(), workers);
+        assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+        until("the copy is sent", || trial.seen() == 1).await;
+        // Ahead of the copy's answer, and of the next look at the registry, a second after the send.
+        let workers = &router.worker_registry;
+        workers.register_or_replace(Arc::new(made("live").build()));
+        until("the copy has ended", || free(copies_of(&router)).0 == 1024).await;
+        let now = workers.get_by_url(&trial.url).expect("the worker");
+        assert!(now.is_available(), "the copy's failure is no live worker's");
+    });
+    assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
+}
+
+#[test]
+fn a_copy_that_times_out_counts_on_its_worker_as_a_timeout() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::NeverAnswers).await);
+        let resilience = ResolvedResilience {
+            retryable_status_codes: HashSet::from([504]),
+            ..ResolvedResilience::default()
+        };
+        let client = http_client_builder()
+            .timeout(Duration::from_millis(200))
+            .build();
+        let timed = built(&trial.url, "trial").http_client(Arc::new(client.expect("a client")));
+        let timed = timed
+            .resilience(resilience)
+            .circuit_breaker_config(one_failure_opens());
+        let router = router_under(&document(), vec![worker(&live.url, "live"), timed.build()]);
+        assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+        until("the copy has ended", || free(copies_of(&router)).0 == 1024).await;
+        let worker = router.worker_registry.get_by_url(&trial.url);
+        assert!(
+            !worker.expect("the worker").is_available(),
+            "504 is a failure here"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 }
 
 #[test]

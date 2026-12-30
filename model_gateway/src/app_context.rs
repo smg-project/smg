@@ -1347,11 +1347,11 @@ impl AppContextBuilder {
         let check = move |document: PolicySpec| {
             let asks =
                 document.explain.sample != 0 || document.issued_session_headers().next().is_some();
-            if for_copies(&document) != copied {
-                return Err("Grand Central: the edit changes the workers of a `shadow`, or what its copies are placed by: this gateway reads both at its start alone: restart it".to_owned());
-            }
             edited.policy_spec = Some(document);
             let checked = Self::policy_in_force(&edited, stages.as_ref(), caps.as_ref())?;
+            if edited.policy_spec.as_ref().and_then(for_copies) != copied {
+                return Err("Grand Central: the edit changes the workers of a `shadow`, or what its copies are placed by: this gateway reads both at its start alone: restart it".to_owned());
+            }
             if edited.pd_pairing_in_force() != pairing
                 || asks && !engine.keeps_sample() && !engine.issues_session_ids()
             {

@@ -981,7 +981,7 @@ impl Router {
             };
 
         let response = self
-            .dispatch_attempt(attempt, &placed, &mut decision_adapter)
+            .dispatch_attempt(attempt, served, &placed, &mut decision_adapter)
             .await;
 
         let head_success_recorded = head_success_recorded(&response);
@@ -1289,6 +1289,7 @@ impl Router {
     async fn dispatch_attempt<T: GenerationRequest + serde::Serialize>(
         &self,
         attempt: &TypedAttempt<'_, T>,
+        served: &str,
         placed: &placement::Placed,
         decision_adapter: &mut Option<SglangDecisionAdapter>,
     ) -> Response {
@@ -1324,8 +1325,9 @@ impl Router {
             &mut mode.keeps_frame,
         ) {
             Ok(body) => {
-                if let Some(copies) = self.policy_registry.copies.get() {
-                    self.copy_attempt(copies, attempt, worker.as_ref(), &body);
+                let outbound = self.outbound_for(worker.as_ref(), upstream_route, attempt.scope);
+                if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
+                    self.copy_attempt(copies, attempt, served, worker.as_ref(), &body);
                 }
                 lease.release_dispatch();
                 if let Some(adapter) = decision_adapter.as_mut() {
@@ -1338,7 +1340,7 @@ impl Router {
                     mode,
                     RelaySource::new(attempt.model_id, route, Arc::clone(worker)),
                     (load_guard, placed.take_count()),
-                    attempt.scope,
+                    outbound,
                 )
                 .await
             }
@@ -1352,13 +1354,10 @@ impl Router {
         &self,
         copies: &'static Copies,
         attempt: &TypedAttempt<'_, T>,
+        served: &str,
         worker: &dyn Worker,
         body: &Bytes,
     ) {
-        let model = match attempt.model_id {
-            UNKNOWN_MODEL_ID => worker.model_id(),
-            named => named,
-        };
         let policies = &self.policy_registry;
         Self::with_attempt_inputs(attempt, Reask::Fresh, |inputs, request| {
             let stated = placement::Stated::of_limit(request.max_output_tokens());
@@ -1366,7 +1365,7 @@ impl Router {
             let binding = live.and_then(|live| {
                 let ask = |request: &PlaceRequest<'_>| live.copied_under(request);
                 let workers = &self.worker_registry;
-                placement::with_copy_request(live, workers, policies, model, &inputs, stated, ask)
+                placement::with_copy_request(live, workers, policies, served, &inputs, stated, ask)
             });
             let Some(binding) = binding else {
                 return;
@@ -1374,23 +1373,28 @@ impl Router {
             let reason = match attempt.scope {
                 Some(_) => "inference_pool",
                 None if worker.mutates_request() => "worker_edit",
-                None if request.second_send() != SecondSend::Harmless => "unjudged",
+                None if attempt.model_id == UNKNOWN_MODEL_ID => "unjudged",
                 None => {
-                    let text = inputs.text.map_or(0, str::len);
-                    let held = body.len() + text + inputs.tokens.map_or(0, size_of_val);
-                    return copies.send(binding, held, policies, || RequestCopy {
-                        model: model.to_owned(),
-                        route: attempt.route,
-                        headers: inputs.headers.cloned().unwrap_or_default(),
-                        body: body.clone(),
-                        routing: RoutingDerivatives {
-                            tokens: inputs.tokens.map(<[u32]>::to_vec),
-                            text: inputs.text.map(str::to_owned),
-                            rid_key: inputs.rid_key.map(str::to_owned),
-                            cache_namespace: inputs.cache_namespace,
-                        },
-                        rid: inputs.rid.map(str::to_owned),
-                        stated,
+                    let head = inputs.headers.into_iter().flatten();
+                    let head = head.map(|(name, value)| name.as_str().len() + value.len());
+                    let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
+                    let held = body.len() + head.sum::<usize>() + text;
+                    let held = held + inputs.tokens.map_or(0, size_of_val);
+                    return copies.send(binding, held, policies, || {
+                        (request.second_send() == SecondSend::Harmless).then(|| RequestCopy {
+                            model: served.to_owned(),
+                            route: attempt.route,
+                            headers: inputs.headers.cloned().unwrap_or_default(),
+                            body: body.clone(),
+                            routing: RoutingDerivatives {
+                                tokens: inputs.tokens.map(<[u32]>::to_vec),
+                                text: inputs.text.map(str::to_owned),
+                                rid_key: inputs.rid_key.map(str::to_owned),
+                                cache_namespace: inputs.cache_namespace,
+                            },
+                            rid: inputs.rid.map(str::to_owned),
+                            stated,
+                        })
                     });
                 }
             };
@@ -2221,7 +2225,7 @@ impl Router {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal HTTP dispatch helper threading route, relay mode, and optional InferencePool scope"
+        reason = "internal HTTP dispatch helper threading route, relay mode, and the resolved outbound"
     )]
     async fn send_serialized_request(
         &self,
@@ -2231,11 +2235,11 @@ impl Router {
         mode: StreamRelayMode,
         mut source: RelaySource,
         (load_guard, count): (WorkerLoadGuard, CountAtSend),
-        scope: Option<&InferencePoolScope>,
+        outbound: Result<Outbound, Response>,
     ) -> Response {
         let worker = source.worker();
         let api_key = worker.api_key().cloned();
-        let outbound = match self.outbound_for(worker, route, scope) {
+        let outbound = match outbound {
             Ok(outbound) => outbound,
             Err(mut resp) => {
                 mark_non_retryable(&mut resp);
