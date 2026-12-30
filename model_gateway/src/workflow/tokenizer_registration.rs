@@ -85,8 +85,9 @@ pub struct TokenizerRemovalRequest {
 /// `tokenizer_load_failed` without `Retry-After`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenizerLoadFailure {
-    /// Neither the model card's `tokenizer_path`, the worker labels (`tokenizer_path`, `model_path`, `model_id`) nor the router
-    /// flags (`--tokenizer-path`, `--model-path`) supply a nonempty source.
+    /// Neither the model card's `tokenizer_path`, the worker labels (`tokenizer_path`,
+    /// `model_path`, `model_id`) nor the router flags (`--tokenizer-path`, `--model-path`)
+    /// supply a nonblank source.
     NoSource,
     /// The registration workflow failed; its error, for the log.
     Failed(String),

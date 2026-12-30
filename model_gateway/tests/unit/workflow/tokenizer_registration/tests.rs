@@ -4246,44 +4246,81 @@ async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_suc
 /// path, matching how a later worker's label path behaves (#12951).
 #[tokio::test]
 async fn later_worker_card_path_keeps_an_already_loaded_tokenizer() {
-    use crate::workflow::steps::local::submit_tokenizer_job::tokenizer_source;
+    use smg_worker::{
+        jobs::{queue::testing::QueueTest, WorkerJobAsker, WorkerRegistrationMode},
+        workflow::WorkerKind,
+    };
+
+    use crate::workflow::{
+        create_worker_workflow_data, steps::local::submit_tokenizer_job::SubmitTokenizerJobStep,
+        Job, WorkerSpec,
+    };
 
     let dir_a = test_support::tokenizer_dir();
     let dir_b = test_support::tokenizer_dir();
     let path_a = dir_a.path().to_str().unwrap();
     let path_b = dir_b.path().to_str().unwrap();
-    let labels = HashMap::from([("tokenizer_path".to_owned(), path_a.to_owned())]);
-    assert_eq!(
-        tokenizer_source(Some(path_b), &labels, None, None, None),
-        Some(path_b),
-        "a later worker's card path still takes precedence over labels when picking a source"
-    );
 
     let workers = WorkerRegistry::new();
-    workers
-        .register(Arc::new(
-            BasicWorkerBuilder::new("grpc://card-keep:1")
-                .connection_mode(ConnectionMode::Grpc)
-                .model(ModelCard::new("m"))
-                .build(),
-        ))
-        .unwrap();
+    let worker_a: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://card-a:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m").with_tokenizer_path(path_a))
+            .build(),
+    );
+    workers.register(Arc::clone(&worker_a)).unwrap();
     let app = app_context(workers);
-    let mut first = request("m", dir_a.path());
-    first.for_worker = true;
-    first.fail_on_duplicate = false;
+    let (queue, mut next) = QueueTest::recording(&app);
+    app.worker_job_queue.set(queue).ok();
+
+    let submit_for = |worker: Arc<dyn Worker>, labels: HashMap<String, String>| {
+        let mut data = create_worker_workflow_data(
+            WorkerSpec::new(worker.url()),
+            WorkerRegistrationMode::Upsert,
+            Arc::clone(&app),
+            WorkerJobAsker::Api,
+        );
+        data.worker_kind = Some(WorkerKind::Local);
+        data.connection_mode = Some(ConnectionMode::Grpc);
+        data.final_labels = labels;
+        data.actual_workers = Some(vec![worker]);
+        async move {
+            SubmitTokenizerJobStep
+                .execute(&mut WorkflowContext::new(WorkflowInstanceId::new(), data))
+                .await
+                .expect("submit step runs");
+        }
+    };
+
+    submit_for(worker_a, HashMap::new()).await;
+    let Some(Job::AddTokenizer { config: first }) = next() else {
+        panic!("first worker queues tokenizer job");
+    };
+    assert_eq!(first.source, path_a);
     let first_id = first.id.clone();
-    registered(&app, first).await;
+    registered(&app, *first).await;
     assert_eq!(
         app.tokenizer_registry.get_by_name("m").unwrap().id,
         first_id
     );
 
-    let mut second = request("m", dir_b.path());
-    second.for_worker = true;
-    second.fail_on_duplicate = false;
-    registered(&app, second).await;
+    let worker_b: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://card-b:1")
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m").with_tokenizer_path(path_b))
+            .build(),
+    );
+    app.worker_registry.register(Arc::clone(&worker_b)).unwrap();
+    let labels = HashMap::from([("tokenizer_path".to_owned(), path_a.to_owned())]);
+    submit_for(worker_b, labels).await;
+    let Some(Job::AddTokenizer { config: second }) = next() else {
+        panic!("second worker queues tokenizer job");
+    };
+    assert_eq!(second.source, path_b);
+    registered(&app, *second).await;
+
     let entry = app.tokenizer_registry.get_by_name("m").unwrap();
     assert_eq!(entry.id, first_id);
     assert_eq!(entry.source, path_a);
+    assert_eq!(app.worker_registry.get_canonical_by_model("m").len(), 2);
 }
