@@ -818,6 +818,7 @@ impl Format {
         };
         let markers = self.call_markers();
         let markers = markers.as_ref();
+        let mut block_ways: Option<Vec<WayIn<'_>>> = None;
         let (calls, prefixed) = match self.call_syntax()? {
             CallSyntax::JsonList | CallSyntax::JsonAlone(_) => match markers {
                 None => match self.opened_list_markers() {
@@ -862,14 +863,14 @@ impl Format {
             }
             CallSyntax::Keyed(tags) => {
                 let markers = markers?;
-                let ways_in = self.ways_into_block(markers, options);
-                (keyed::calls(markers, &ways_in, tags, &named, count), true)
+                let ways_in = block_ways.insert(self.ways_into_block(markers, options));
+                (keyed::calls(markers, ways_in, tags, &named, count), true)
             }
             CallSyntax::Tagged(spelling, placement) => {
                 let markers = markers?;
-                let ways_in = self.ways_into_block(markers, options);
+                let ways_in = block_ways.insert(self.ways_into_block(markers, options));
                 (
-                    tagged::calls(markers, &ways_in, *spelling, *placement, &named, count),
+                    tagged::calls(markers, ways_in, *spelling, *placement, &named, count),
                     true,
                 )
             }
@@ -884,7 +885,7 @@ impl Format {
                 marker,
                 between_calls,
             } => {
-                let ways_in = markers.map(|markers| self.ways_into_block(markers, options));
+                block_ways = markers.map(|markers| self.ways_into_block(markers, options));
                 (
                     json::named_arguments_calls(
                         self,
@@ -893,7 +894,7 @@ impl Format {
                             between_calls,
                         },
                         markers,
-                        ways_in.as_deref().unwrap_or_default(),
+                        block_ways.as_deref().unwrap_or_default(),
                         &named,
                         count,
                     )?,
@@ -950,20 +951,26 @@ impl Format {
             };
             return Some(self.bounded(tag));
         }
-        // With no call owed a triggered tag already takes free text before its trigger: an
-        // `AnyText` prefix ahead of it lets a call's opening marker split across the seam and
-        // escape the tag's schema. Where a close of the thought leads a way into the block, that
-        // close is a trigger too, and only the prefix lets an answer close the thought without a
-        // call.
-        let closes_into_block = markers
-            .and_then(|markers| markers.block.as_ref())
-            .is_some_and(|block| {
-                self.ways_into(block.state)
-                    .iter()
-                    .any(|way| way.close.is_some())
-            });
-        let prefixed = prefixed && (options.at_least_one || closes_into_block);
         let after = self.around(|layout| layout.thought.as_ref()).1;
+        // Under `auto` a bare triggered tag already takes free text before its trigger; an empty
+        // separator lets a call's opener split across an `AnyText` prefix and escape its schema.
+        // Keep the prefix when a separator guards the seam or a close into the block triggers it.
+        let prefixed = if prefixed
+            && !options.at_least_one
+            && options.reasoning_open
+            && matches!(options.start, GrammarStart::Unknown | GrammarStart::Either)
+            && after.is_empty()
+        {
+            let closes = |ways: &[WayIn<'_>]| ways.iter().any(|way| way.close.is_some());
+            match block_ways.as_deref() {
+                Some(ways) => closes(ways),
+                None => markers
+                    .and_then(|markers| markers.block.as_ref())
+                    .is_some_and(|block| closes(&self.ways_into(block.state))),
+            }
+        } else {
+            prefixed
+        };
         let tag = self.led(
             calls,
             options.reasoning_open,
@@ -2532,12 +2539,33 @@ mod tests {
                 "{start:?} {reasoning_open} {one_call}"
             );
             if reasoning_open && matches!(start, GrammarStart::Unknown | GrammarStart::Either) {
-                let starts_free = |f: &Format| matches!(f.grammar_for(&tools, options), Some(Grammar::Sequence(p)) if matches!(p.first(), Some(Grammar::AnyText { .. })));
-                // A close of the thought leads their block, so the prefix stays.
+                let starts_free = |format: &Format| match format.grammar_for(&tools, options) {
+                    Some(Grammar::Sequence(elements)) => {
+                        matches!(elements.first(), Some(Grammar::AnyText { .. }))
+                    }
+                    _ => false,
+                };
+                // A close into the block or a nonempty post-thought separator keeps the prefix.
+                let mut kept = names(&starts_free);
+                kept.sort_unstable();
                 assert_eq!(
-                    names(&starts_free),
-                    ["deepseek_v3", "deepseek_v3.1"],
+                    kept,
+                    [
+                        "deepseek_v3",
+                        "deepseek_v3.1",
+                        "glm4",
+                        "longcat",
+                        "qwen3",
+                        "qwen3_tagged",
+                        "ripple",
+                        "seed_oss",
+                        "zaya",
+                    ],
                     "{start:?}"
+                );
+                assert!(
+                    !starts_free(&formats::Table::Qwen3Tagged.format().with_thought_after("")),
+                    "{start:?}: empty-separator override drops the prefix"
                 );
             }
         }
