@@ -1,5 +1,3 @@
-//! Taking back a held pair's decode call when its answer does not leave.
-
 use super::*;
 use crate::{
     document::{Assignment, RulePlaced},
@@ -7,8 +5,6 @@ use crate::{
     service::controller::lifecycle::tests::a_dispatched,
 };
 
-/// What each load limit of the bed's admission reads, the prefills' first, and
-/// how many parts stand booked under its engine.
 fn booked_on(bed: &Bed) -> (Vec<f64>, usize) {
     bed.store.with_snapshot(|world| {
         let mut used = Vec::new();
@@ -34,9 +30,9 @@ async fn taken_back(placed: RulePlaced) {
     let document = r#"{
       "apiVersion": "smg.policy/v1",
       "generation": 1,
-      "view": { "headers": ["x-session-id"] },
+      "view": { "headers": ["x-session-id"], "routing_key": { "sources": [{ "header": "x-session-id" }] } },
       "profiles": { "p": { "pick": "random" } },
-      "sessions": { "sticky": { "sticky_header": "x-session-id", "inflight_cap": 65535 } },
+      "sessions": { "sticky": { "inflight_cap": 65535 } },
       "bindings": [
         { "plan": "pd-pair",
           "profile": { "prefill": "p", "decode": "p" },
@@ -57,7 +53,6 @@ async fn taken_back(placed: RulePlaced) {
     let mut bed = bed(Some(spec), true, (1, 8), []);
     let at = bed.script.taken;
     let hand = Hand::new(GATEWAY);
-    // A pair of the cases' one key, in a band the admission holds.
     let pair = |seed: u64, later: bool| {
         let mut frame = phased(keyed(7, seed), proto::Phase::Prefill);
         frame.facts.as_mut().expect("the frame's facts").priority = -100;
@@ -72,14 +67,12 @@ async fn taken_back(placed: RulePlaced) {
         lifecycle::dispatched(&bed.store, &hand, &frame, at).expect("the frame reads");
     };
 
-    // The key's first pair: each side claims its worker and is sent.
     let first = sides_of(&bed.ask(pair(1_001, false)).await);
     let first = first.first().expect("a lease a side").0;
     sent(&bed, first, proto::Side::Prefill);
     sent(&bed, first, proto::Side::Decode);
     settled(|| booked_on(&bed) == (vec![1.0, 1.0], 0)).await;
 
-    // The next pair's chosen decode stays booked behind the prefill's send.
     let id = lease_of(&bed.ask(pair(1_002, true)).await).id;
     sent(&bed, id, proto::Side::Prefill);
     settled(|| booked_on(&bed) == (vec![2.0, 2.0], 1)).await;
@@ -89,9 +82,6 @@ async fn taken_back(placed: RulePlaced) {
     assert_eq!(filed.untold, placed == RulePlaced::Untold);
     assert!(filed.state.is_chosen(), "{filed:?}");
 
-    // The decode call states the pair's key and follows its pin. The
-    // fence closes between its decision and its answer: the issue it
-    // made is taken back by its decider.
     let mut call = call(3, id);
     let facts = call.facts.as_mut().expect("the case's frame has facts");
     facts.session_key = Some(proto::Identity {

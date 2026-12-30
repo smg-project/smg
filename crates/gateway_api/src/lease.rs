@@ -1,9 +1,5 @@
-//! Every replica watches, compiles and serves Gateway API routes. Only the leader writes
-//! `.status`. [`LeaseElector`] uses a namespaced `coordination.k8s.io/v1` Lease and optimistic
-//! concurrency (`create` or `replace` with `resourceVersion`).
-//!
-//! [`LeaseLeadership`] bounds local leadership even if [`LeaseElector::run`] stalls.
-//! [`LeaseObserver`] times takeover independently of wall clock skew between replicas.
+//! Every replica serves Gateway API routes; only the leader writes `.status`, elected through a
+//! `coordination.k8s.io/v1` Lease with optimistic concurrency.
 
 use std::{
     future::Future,
@@ -34,7 +30,6 @@ use crate::snapshot::Leadership;
 pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(15);
 pub const DEFAULT_RENEW_INTERVAL: Duration = Duration::from_secs(5);
 pub const DEFAULT_RETRY_PERIOD: Duration = Duration::from_secs(2);
-/// Upper bound on best-effort lease release during graceful shutdown.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,7 +42,6 @@ pub struct LeaseElectorConfig {
     pub lease_duration: Duration,
     /// Leaders must renew at a positive interval below the advertised whole-second duration.
     pub renew_interval: Duration,
-    /// Interval between acquisition attempts while standby (`> 0`).
     pub retry_period: Duration,
 }
 
@@ -228,12 +222,8 @@ impl LeaseRecord {
     }
 }
 
-/// Like client-go, time a foreign Lease from the first local monotonic observation of the
-/// unchanged record. Never compare `renewTime` to the local wall clock. Changes to the holder,
-/// renewal time, duration, transition count or `resourceVersion` restart the timer.
-/// A missing or empty holder or a missing or nonpositive duration allows immediate acquisition.
-/// Otherwise takeover requires the record to stay unchanged for longer than `leaseDurationSeconds`,
-/// even without `renewTime`.
+/// Like client-go, time a foreign Lease from the first local monotonic observation of the unchanged
+/// record; never compare `renewTime` to the local wall clock.
 #[derive(Debug, Clone, Default)]
 pub struct LeaseObserver {
     last: Option<(LeaseRecord, Instant)>,
@@ -262,9 +252,8 @@ impl LeaseObserver {
     }
 }
 
-/// Anchor expiry to the start of the attempt, before `create` or `replace`, so network delay
-/// cannot extend leadership past possible takeover. Refuse leadership on overflow or if the
-/// write finishes at or after expiry.
+/// Anchor expiry to the attempt start so network delay cannot extend leadership past possible
+/// takeover; refuse leadership on overflow or if the write ends at or after expiry.
 fn leadership_deadline(
     attempt_started: Instant,
     finished: Instant,
@@ -280,16 +269,11 @@ fn time_left(deadline: Instant, now: Instant) -> Option<Duration> {
     (!left.is_zero()).then_some(left)
 }
 
-/// Group acquisition failures to rate-limit warnings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ApiFailure {
-    /// Lost an optimistic-concurrency race (`409 Conflict` / `AlreadyExists`).
     Contention,
-    /// Any other API status (`403` RBAC, `404` namespace, `422` invalid, ...).
     Status(u16),
-    /// Transport, TLS, auth, or decoding failure.
     Client(Discriminant<kube::Error>),
-    /// The attempt did not finish within the lease duration.
     Timeout,
 }
 
@@ -306,7 +290,6 @@ impl ApiFailure {
 }
 
 /// Warn once per failure class until it changes or a clean round trip resets it.
-/// Expected contention neither warns nor changes the remembered class.
 #[derive(Debug, Default)]
 struct WarnOnChange {
     last: Option<ApiFailure>,
@@ -331,9 +314,8 @@ struct AcquireState {
     warnings: WarnOnChange,
 }
 
-/// Pass `None` for creation. Preserve `resourceVersion` on replacement for optimistic concurrency.
-/// Taking over an expired or released Lease increments `leaseTransitions` up to `i32::MAX`.
-/// Reacquiring as the same holder keeps any `acquireTime` without incrementing the count.
+/// Taking over increments `leaseTransitions` up to `i32::MAX`; reacquiring as the same holder keeps
+/// any `acquireTime` and the count.
 pub fn build_acquire_lease(
     existing: Option<&Lease>,
     config: &LeaseElectorConfig,
@@ -382,7 +364,7 @@ pub fn build_acquire_lease(
     }
 }
 
-/// Build a renewal for our Lease. Keep `resourceVersion`, `leaseTransitions` and any `acquireTime`.
+/// A copy of `current` held by the configured holder and renewed at `now`.
 pub fn build_renew_lease(current: &Lease, config: &LeaseElectorConfig, now: Timestamp) -> Lease {
     let mut next = current.clone();
     next.metadata.name = Some(config.lease_name.clone());
@@ -398,9 +380,8 @@ pub fn build_renew_lease(current: &Lease, config: &LeaseElectorConfig, now: Time
     next
 }
 
-/// Return `None` unless `holder_identity` holds `current`. Clearing the holder permits immediate
-/// takeover. Like client-go, set `leaseDurationSeconds` to 1 because Kubernetes rejects
-/// nonpositive values (HTTP 422).
+/// Like client-go, set `leaseDurationSeconds` to 1 because Kubernetes rejects nonpositive values
+/// (HTTP 422).
 pub fn build_release_lease(
     current: &Lease,
     holder_identity: &str,
@@ -444,10 +425,7 @@ impl LeaseElector {
         self.leadership.clone()
     }
 
-    /// Run until `shutdown` completes. Clear leadership on conflicts (409), API errors, timeouts,
-    /// missed renewal deadlines and exit, including drop, abort or panic. On graceful shutdown,
-    /// clear leadership before trying to release the held Lease for prompt takeover.
-    /// See [`LeaseLeadership`] for expiry if polling stops.
+    /// On graceful shutdown, clear leadership before trying to release the held Lease.
     pub async fn run(self, client: Client, shutdown: impl Future<Output = ()>) {
         let _clear_on_exit = ClearOnDrop(self.leadership.clone());
         let api: Api<Lease> = Api::namespaced(client, &self.config.namespace);
@@ -670,9 +648,8 @@ impl LeaseElector {
         }
     }
 
-    /// Report whether release was written. A renewal racing shutdown may have advanced
-    /// `resourceVersion` on the server. On a 409 conflict, reread and retry once against
-    /// the fresh Lease only if we still hold it.
+    /// A renewal racing shutdown may have advanced `resourceVersion`; on a 409, reread and retry
+    /// once only if we still hold the Lease.
     async fn release(&self, api: &Api<Lease>, current: &Lease) -> Result<bool, kube::Error> {
         let holder = self.config.holder_identity.as_str();
         let pp = PostParams::default();

@@ -1,5 +1,3 @@
-//! TLS material and `BackendTLSPolicy` compilation (`gateway.networking.k8s.io/v1`, GEP-713).
-
 use std::{
     cmp::Ordering,
     collections::{btree_map::Entry, BTreeMap, BTreeSet},
@@ -45,14 +43,11 @@ fn hex_digest(digest: &[u8; 32]) -> String {
     out
 }
 
-/// TLS Secret material for listeners and Gateway clients.
+/// A certificate chain and private key from a TLS Secret, for a listener or a Gateway client.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CompiledTlsCertificate {
-    /// PEM-encoded certificate chain (`tls.crt`).
     pub cert_pem: Vec<u8>,
-    /// PEM-encoded private key (`tls.key`).
     pub key_pem: Vec<u8>,
-    /// BLAKE3 of both PEMs for cache keys and rotation detection.
     pub digest: [u8; 32],
 }
 
@@ -85,11 +80,9 @@ impl fmt::Debug for CompiledTlsCertificate {
     }
 }
 
-/// Frontend client validation (GEP-91). The CA digest supports cross-listener agreement
-/// checks and hot reload detection.
+/// The CA certificates a listener checks client certificates against (GEP-91).
 #[derive(Clone)]
 pub struct CompiledClientValidation {
-    /// Sorted, deduplicated PEM bundles from `caCertificateRefs`.
     pub ca_pems: Vec<Vec<u8>>,
     /// BLAKE3 of sorted unique DER certificates. Hash all raw PEMs instead on empty input,
     /// a decoding error or a bundle with no certificates.
@@ -175,7 +168,6 @@ pub struct BackendTlsTargetKey {
     pub kind: String,
     pub namespace: String,
     pub name: String,
-    /// Optional section (port) name.
     pub section_name: Option<String>,
 }
 
@@ -219,16 +211,11 @@ pub enum CompiledSubjectAltName {
 /// Backend verification policy (GEP-713) with an optional Gateway mTLS identity.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CompiledBackendTls {
-    /// CA certificate PEM payloads resolved from `caCertificateRefs`.
     pub ca_certificates: Vec<Vec<u8>>,
-    /// Whether `wellKnownCACertificates: System` is enabled.
     pub use_well_known_roots: bool,
-    /// Server hostname for TLS SNI and default certificate verification.
     pub hostname: String,
     pub subject_alt_names: Vec<CompiledSubjectAltName>,
-    /// Optional Gateway-level client certificate (GEP-3155) for mTLS.
     pub client_certificate: Option<CompiledTlsCertificate>,
-    /// BLAKE3 of all TLS policy material for connection pool cache keys.
     pub digest: [u8; 32],
 }
 
@@ -259,7 +246,7 @@ impl CompiledBackendTls {
         }
     }
 
-    /// Recompute the digest for the copy with the Gateway client certificate attached.
+    /// A copy of this policy that presents `cert` as the Gateway client certificate.
     pub fn with_client_certificate(&self, cert: CompiledTlsCertificate) -> Self {
         Self::new(
             self.ca_certificates.clone(),
@@ -357,8 +344,6 @@ pub(crate) fn config_map_ca_bytes(cm: &ConfigMap) -> Option<Vec<u8>> {
         .filter(|b| !b.is_empty())
 }
 
-/// Require at least one certificate and reject PEM decoding errors or any DER certificate
-/// that `rustls::RootCertStore` rejects as invalid X.509.
 pub(crate) fn parse_and_validate_certs(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, String> {
     let mut certs = Vec::new();
     let mut store = RootCertStore::empty();
@@ -375,8 +360,6 @@ pub(crate) fn parse_and_validate_certs(pem: &[u8]) -> Result<Vec<CertificateDer<
     Ok(certs)
 }
 
-/// Validate every decoded certificate in `tls.crt` and require `ring` to load a private key
-/// from `tls.key` that matches the leaf certificate.
 pub(crate) fn extract_tls_certificate(
     secret: &Secret,
     key: &ObjectKey,
@@ -421,14 +404,10 @@ pub(crate) fn index_config_maps(
         .collect()
 }
 
-/// Backend TLS for a target reached through a Gateway. See
-/// [`CompiledGatewayState::backend_tls_for`](super::CompiledGatewayState::backend_tls_for).
+/// How a Gateway reaches a backend target: in plaintext, over a TLS policy, or not at all.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackendTlsResolution {
-    /// No `BackendTLSPolicy` applies.
     Plaintext,
-    /// A valid policy with an optional Gateway client certificate. Sharing the compiled
-    /// snapshot's policy avoids copying PEMs on a cache hit.
     Configured(Arc<CompiledBackendTls>),
     /// Fail closed with HTTP 5xx. Never downgrade to plaintext or one-way TLS.
     Invalid(String),
@@ -437,9 +416,7 @@ pub enum BackendTlsResolution {
 type BackendIdentity = (String, String, String, String);
 
 pub(crate) struct BackendTlsCompileResult {
-    /// An invalid or conflicted policy leaves an error for each target it owns.
     pub policies: BTreeMap<BackendTlsTargetKey, Result<Arc<CompiledBackendTls>, String>>,
-    /// Fail closed for Gateway and target pairs beyond the ancestor limit.
     pub overflowed_gateways: BTreeMap<(ObjectKey, BackendTlsTargetKey), String>,
     pub statuses: BTreeMap<ObjectKey, Vec<PolicyAncestorStatus>>,
 }
@@ -448,12 +425,10 @@ struct PolicyValidationError {
     condition_type: &'static str,
     reason: &'static str,
     message: String,
-    /// For `ResolvedRefs` errors without a conflict, reject with `NoValidCACertificate`
-    /// if no CA resolved. Partial resolution keeps `Accepted` true but still blocks traffic.
+    /// Partial CA resolution keeps `Accepted` true but still blocks traffic.
     no_valid_ca: bool,
 }
 
-/// Distinguish a disabled CA source watch from a missing object.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CaRefSources {
     pub secrets_watched: bool,
@@ -684,9 +659,8 @@ fn policy_order(a: &BackendTLSPolicy, b: &BackendTLSPolicy) -> Ordering {
     .then_with(|| a.metadata.name.cmp(&b.metadata.name))
 }
 
-/// The oldest policy naming a target owns it even if invalid (GEP-713), so losing CA material
-/// cannot transfer ownership. A policy that loses any target to an older policy applies to
-/// none of its targets. Those it owns fail closed.
+/// The oldest policy naming a target owns it even if invalid (GEP-713). A policy that loses any
+/// target to an older one applies to none; those it owns fail closed.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn compile_backend_tls_policies(
     policies: &[Arc<BackendTLSPolicy>],

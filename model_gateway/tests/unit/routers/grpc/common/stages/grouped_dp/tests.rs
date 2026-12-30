@@ -1,8 +1,7 @@
 use super::*;
 
-/// A key's hash rank is its xxh3 modulo the ranks, pinned here by value:
-/// a key keeps its rank in every process and build, and a change of hash
-/// would move every live key to another engine's cold cache.
+/// Ranks are pinned by value: a change of hash would move every live key to another engine's cold
+/// cache.
 #[test]
 fn a_keys_hash_rank_is_fixed_by_its_xxh3() {
     for (key, size, rank) in [

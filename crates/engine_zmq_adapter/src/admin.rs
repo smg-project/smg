@@ -1,31 +1,19 @@
-//! The rules every caller of the scheduler's admin control calls applies
-//! before the adapter sends them: a cache flush's reply wait, the profiler's
-//! reply wait and the profile id a start is stamped with. The Python
-//! servicers set them (their `max(30, timeout_s + 10)`, their
-//! `PROFILE_COMM_TIMEOUT`, their wall-clock profile id); the Rust servicer
-//! and a frontend's direct lane read them here, once, so the two lanes answer
-//! the same request the same way.
-
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use smg_grpc_client::common_proto;
 
 use crate::sglang::SglangProfileStart;
 
-/// How long a cache flush's reply may take: the scheduler itself waits up to
-/// `timeout_s` for an idle moment (a zero flushes at once or refuses), and the
-/// reply wait is that plus slack, the Python servicer's `max(30, timeout_s +
-/// 10)`; a wait the clock cannot hold is unbounded.
+/// Matches the Python servicer's `max(30, timeout_s + 10)`; a wait the clock cannot hold is
+/// unbounded.
 pub fn flush_reply_wait(timeout_s: f32) -> Duration {
     Duration::try_from_secs_f32(timeout_s.max(20.0) + 10.0).unwrap_or(Duration::MAX)
 }
 
-/// How long a profiler start or stop may take to answer: the Python
-/// servicer's `PROFILE_COMM_TIMEOUT`.
+/// The Python servicer's `PROFILE_COMM_TIMEOUT`.
 pub const PROFILE_WAIT: Duration = Duration::from_secs(600);
 
-/// The profile id a start is stamped with, as the Python servicer stamps it:
-/// the wall-clock start time in seconds, six decimals.
+/// Stamped as the Python servicer stamps it: the wall-clock start time in seconds, six decimals.
 pub fn profile_id() -> String {
     format!(
         "{:.6}",
@@ -37,8 +25,8 @@ pub fn profile_id() -> String {
 }
 
 impl SglangProfileStart {
-    /// The scheduler's start for a `StartProfile` request: its options as
-    /// given, stamped with [`profile_id`] now.
+    /// The scheduler's start for a `StartProfile` request: its options as given, stamped with
+    /// [`profile_id`] now.
     pub fn from_request(request: common_proto::StartProfileRequest) -> Self {
         Self {
             output_dir: request.output_dir,
@@ -57,8 +45,6 @@ impl SglangProfileStart {
 mod tests {
     use super::*;
 
-    /// The flush reply wait is the scheduler's own wait plus slack, never
-    /// under 30 s, and unbounded for a wait the clock cannot hold.
     #[test]
     fn the_flush_reply_wait_is_the_schedulers_wait_plus_slack() {
         assert_eq!(flush_reply_wait(0.0), Duration::from_secs(30));
@@ -67,8 +53,6 @@ mod tests {
         assert_eq!(flush_reply_wait(f32::MAX), Duration::MAX);
     }
 
-    /// A profile id is the wall-clock start time in seconds with six
-    /// decimals, and a start takes the request's options with one.
     #[test]
     fn a_profile_start_carries_the_requests_options_and_a_wall_clock_id() {
         let before = SystemTime::now()

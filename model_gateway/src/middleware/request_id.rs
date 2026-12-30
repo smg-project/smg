@@ -1,14 +1,5 @@
-//! Use the first value of the first configured header present. Generate an OpenAI-compatible ID
-//! if absent, unreadable as text or rejected by `is_acceptable_inbound_id`. Never echo or log a
-//! rejected ID. Replace all values of the selected header so workers receiving it see the gateway's
-//! ID. Store it in the [`RequestId`] extension and echo it in `x-request-id`.
-//!
-//! Anthropic SDKs read the ID only from `request-id` (`_request_id` on success, `request_id`
-//! on error). For requests matching [`wants_messages_envelope`], also echo the ID there unless
-//! the response already has one. Keep a relayed upstream ID for support.
-//!
-//! The same selection rules apply if `x-smg-request-id` is configured as an ID header. When this
-//! layer leaves it alone, the client's value stays unless `restate` runs.
+//! Anthropic SDKs read the ID only from `request-id`, so for requests matching
+//! [`wants_messages_envelope`] also echo it there unless the response already has one.
 
 use std::{
     future::Future,
@@ -24,7 +15,6 @@ use axum::{
 };
 use pin_project_lite::pin_project;
 use rand::{Rng, RngExt};
-// Re-export RequestId from auth crate for backward compatibility
 pub use smg_auth::RequestId;
 use tower::{Layer, Service};
 
@@ -36,7 +26,6 @@ const RANDOM_PART_LEN: usize = 24;
 const CHAR_DRAW_BITS: u32 = 6;
 const CHAR_DRAW_MASK: u64 = (1 << CHAR_DRAW_BITS) - 1;
 const _: () = assert!(REQUEST_ID_CHARS.len() <= 1 << CHAR_DRAW_BITS);
-/// Use a fixed number of 64-bit draws, then one range sample per unfilled position.
 const SLICE_DRAWS: usize = 3;
 const _: () = assert!(SLICE_DRAWS * (u64::BITS / CHAR_DRAW_BITS) as usize >= RANDOM_PART_LEN);
 static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
@@ -45,16 +34,6 @@ pub(crate) static REQUEST_ID: HeaderName = HeaderName::from_static("request-id")
 /// allow-list nor the `x-request-id-` prefix.
 pub(crate) static OWN_REQUEST_ID: HeaderName = HeaderName::from_static("x-smg-request-id");
 
-/// Run inside the edge after ID selection. Replace all client values of [`OWN_REQUEST_ID`]
-/// with the chosen ID, or remove the header if no usable ID is present. Request plugins
-/// can read and change it. Policies naming this header see its current value.
-///
-/// Grand Central reads the header as the gateway's ID only when keeping a decision or deriving
-/// a session ID. Classic policies skip this layer. Without a controller, `own_request_id_layer`
-/// in `server.rs` checks for decision sampling or session ID issuance once at app build.
-/// A later spec from a worker label cannot change that choice. With a controller,
-/// `pushed_request_id_layer` calls this only if the active spec enables either use as the
-/// request crosses the layer.
 pub(crate) fn restate(mut request: Request) -> Request {
     let id = request
         .extensions()
@@ -72,8 +51,6 @@ pub(crate) fn restate(mut request: Request) -> Request {
     request
 }
 
-/// The 128-byte limit bounds echoes and logs while leaving room for common IDs (32 to 55 bytes)
-/// and load balancer traces with lineage (under 100 bytes).
 pub(super) const MAX_INBOUND_REQUEST_ID_LEN: usize = 128;
 
 /// Before echoing a client ID, including a message thread's `rid`, require 1 to
@@ -136,7 +113,8 @@ pub struct RequestIdLayer {
 }
 
 impl RequestIdLayer {
-    /// Consult headers in order, skipping invalid names that could never match.
+    /// Takes a request's ID from the first of `headers` it carries, in order; names that are not
+    /// valid header names are skipped.
     pub fn new(headers: Vec<String>) -> Self {
         Self {
             headers: Arc::new(
@@ -166,7 +144,6 @@ pub struct RequestIdMiddleware<S> {
     headers: Arc<Vec<HeaderName>>,
 }
 
-/// Generated prefixes and alphanumeric suffixes are header-safe, so the fallback is unreachable.
 fn fresh_id(path: &str) -> (String, HeaderValue) {
     let id = generate_request_id(path);
     let value = HeaderValue::from_str(&id)
@@ -199,6 +176,7 @@ where
                 let (id, value) = match header_value.to_str() {
                     Ok(id) if is_acceptable_inbound_id(id) => (id.to_owned(), header_value.clone()),
                     _ => {
+                        // Never echo or log a rejected ID, only its length.
                         tracing::debug!(
                             target: "smg::request",
                             header = %header_name,

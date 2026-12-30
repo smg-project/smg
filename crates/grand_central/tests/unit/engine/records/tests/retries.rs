@@ -1,17 +1,10 @@
-//! `decide_retried` must match `decide` in decision kind, targets and trace.
-//! The comparison uses separate engines with the same spec, workers and retry order
-//! so both rotations advance alike.
-
 use super::*;
 use crate::engine::{decision::MAX_TARGETS, framework::RetryDraw, Identity};
 
 #[derive(Clone, Copy, Debug)]
 enum Fleet {
-    /// All workers stay ready throughout the retries.
     Rests,
-    /// One worker in five not ready, and one in seven overloaded.
     Differs,
-    /// All workers stay ready. One is overloaded for part of the run.
     Moves,
 }
 
@@ -29,7 +22,6 @@ fn assert_retried_as_decided(
     assert_retried_over(document, &fleet(size), shape, tried, cx, unread, at);
 }
 
-/// The first `shape.1` workers have reports. With `unread`, the caller skips the trace's best row.
 fn assert_retried_over(
     document: &PolicySpec,
     workers: &[Arc<dyn Worker>],
@@ -99,7 +91,6 @@ fn assert_retried_over(
     }
 }
 
-/// The scorer forces a full pass over survivors while keeping the built-in rotation.
 fn rotation_behind_a_scorer() -> PolicySpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     for profile in document.profiles.values_mut() {
@@ -108,7 +99,6 @@ fn rotation_behind_a_scorer() -> PolicySpec {
     document
 }
 
-/// `None` removes all filters, leaving the built-in rotation.
 fn rotation_without(filter: Option<&str>) -> PolicySpec {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
     for profile in document.profiles.values_mut() {
@@ -119,7 +109,6 @@ fn rotation_without(filter: Option<&str>) -> PolicySpec {
     document
 }
 
-/// The earlier binding matches another model so `MODEL` still selects `preset`.
 fn beside(preset: &str, other: &str) -> PolicySpec {
     let mut document = PolicySpec::preset(preset).expect("a built-in preset");
     let lent = PolicySpec::preset(other).expect("a built-in preset");
@@ -186,7 +175,6 @@ fn a_retry_is_decided_as_before_at_every_size() {
     }
 }
 
-/// Held places, an exclusion or a veto beside the rows rule out a turn over fixed rows.
 #[test]
 fn a_retry_under_a_word_of_its_host_is_decided_as_before() {
     let document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -229,7 +217,6 @@ fn a_retry_under_a_word_of_its_host_is_decided_as_before() {
     }
 }
 
-/// `None` keeps the preset's random assignment for new keys. Keyless requests use the rotation.
 fn rotation_under_a_sessions_rule(assignment: Option<Assignment>) -> PolicySpec {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     for profile in document.profiles.values_mut() {
@@ -273,7 +260,6 @@ fn a_keyless_retry_under_a_sessions_rule_is_decided_as_before() {
     }
 }
 
-/// Keep each engine's ranks adjacent.
 fn ranked_fleet(engines: usize, ranks: usize) -> Vec<Arc<dyn Worker>> {
     let rank = |engine: usize, rank: usize| -> Arc<dyn Worker> {
         Arc::new(
@@ -327,20 +313,18 @@ fn a_retry_over_ranks_is_decided_as_before_under_every_kind_of_document() {
     }
 }
 
-/// How many records `decide` writes from worker objects, and its decision.
 fn written(decide: impl FnOnce() -> Decision) -> (u32, Decision) {
     RECORDS_WRITTEN.with(|written| written.set(0));
     let decision = decide();
     (RECORDS_WRITTEN.with(Cell::get), decision)
 }
 
-/// With one worker tried, the preset can rotate at rest on fixed rows without reading objects.
 #[test]
 fn a_retry_at_rest_under_the_rotation_writes_no_record() {
     for size in [3, DRAW_FROM - 1, DRAW_FROM, 4 * DRAW_FROM] {
         let (spec, clock) = (applied("round_robin"), DecisionClock::new());
         let workers = fleet(size);
-        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let pool = pool_records(&workers, &spec, &clock);
         let (tried, cx) = ([WorkerId::from_address(&url(1))], Constraints::default());
         let retried = || {
             let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
@@ -370,7 +354,6 @@ fn a_retry_at_rest_under_the_rotation_writes_no_record() {
     }
 }
 
-/// At rest, retries naming the same worker give each other worker one lead per round.
 #[test]
 fn retries_at_rest_go_round_the_workers_not_tried() {
     const ROUNDS: usize = 3;
@@ -407,7 +390,6 @@ fn retries_at_rest_go_round_the_workers_not_tried() {
     }
 }
 
-/// The fixed-row turn skips tried workers, so omitting `not-tried` requires the whole pass.
 #[test]
 fn a_rotation_that_keeps_the_workers_tried_turns_them_too() {
     const ROUNDS: usize = 3;
@@ -433,7 +415,6 @@ fn a_rotation_that_keeps_the_workers_tried_turns_them_too() {
     }
 }
 
-/// With a key, the manual preset's sessions rule prevents `RetryDraw::Turns` here.
 #[test]
 fn the_rotations_draw_alone_leaves_a_retry_to_its_sets_turn() {
     let clock = DecisionClock::new();
@@ -495,7 +476,6 @@ fn the_rotations_draw_alone_leaves_a_retry_to_its_sets_turn() {
     assert!(left(&keyed, &retry), "no key under that rule");
 }
 
-/// Below `DRAW_FROM`, adding a power-of-two profile forces a whole write even at rest.
 #[test]
 fn under_the_draws_floor_the_turn_is_asked_under_rotations_alone() {
     let rotation = applied("round_robin");
@@ -508,7 +488,6 @@ fn under_the_draws_floor_the_turn_is_asked_under_rotations_alone() {
         .engine()
         .every_retry_turns());
     assert!(!applied("power_of_two").engine().every_retry_turns());
-    // At rest every row passes `healthy`, so that filter is optional.
     assert!(!applied_of(rotation_without(Some("not-tried")))
         .engine()
         .every_retry_turns());
@@ -530,7 +509,7 @@ fn under_the_draws_floor_the_turn_is_asked_under_rotations_alone() {
     for (name, spec, size, records) in cases {
         let clock = DecisionClock::new();
         let workers = fleet(size);
-        let pool = PoolRecords::new(&workers, spec, &clock);
+        let pool = pool_records(&workers, spec, &clock);
         let (tried, cx) = ([WorkerId::from_address(&url(1))], Constraints::default());
         let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
         let mut facts = RequestFacts {
@@ -546,7 +525,6 @@ fn under_the_draws_floor_the_turn_is_asked_under_rotations_alone() {
     }
 }
 
-/// `turns_a_retry` requires `every_retry_turns`. Below the draw floor the list must rest too.
 #[test]
 fn the_list_says_which_retries_take_the_form_for_one() {
     let clock = DecisionClock::new();
@@ -568,11 +546,11 @@ fn the_list_says_which_retries_take_the_form_for_one() {
     ];
     for (size, moved, cx, turns) in cases {
         let workers = fleet(size);
-        let pool = PoolRecords::new(&workers, &rotation, &clock);
+        let pool = pool_records(&workers, &rotation, &clock);
         if moved {
             assert!(workers[0].set_overloaded(true));
         }
-        let said = pool.turns_a_retry(rotation.engine(), &workers, cx);
+        let said = pool.turns_a_retry(rotation.engine(), cx);
         assert_eq!(said, turns, "{size} workers, a worker moved: {moved}");
     }
     let others = [
@@ -583,8 +561,8 @@ fn the_list_says_which_retries_take_the_form_for_one() {
     for other in &others {
         for size in [under, DRAW_FROM, 4 * DRAW_FROM] {
             let workers = fleet(size);
-            let pool = PoolRecords::new(&workers, other, &clock);
-            let said = pool.turns_a_retry(other.engine(), &workers, &free);
+            let pool = pool_records(&workers, other, &clock);
+            let said = pool.turns_a_retry(other.engine(), &free);
             assert!(!said, "{size} workers");
         }
     }

@@ -1,11 +1,6 @@
-//! The first binding that matches every field decides whether `place_overriding` honors a name.
-//! Overrides are locked by default. A locked binding ignores even an unknown name.
-//! For an override, lookup and the decision under the named spec must find the same binding.
-
 use super::*;
 use crate::engine::view::fingerprint;
 
-/// Sample every decision so `asked` can check the binding as well as the profile.
 fn by_size(long: &str, short: &str) -> PolicySpec {
     let text = format!(
         r#"{{
@@ -70,7 +65,6 @@ fn a_named_request_is_decided_under_the_binding_that_takes_it() {
     }
 }
 
-/// With both bindings unlocked, one binding's own profile can override the other's.
 #[test]
 fn each_binding_takes_a_name_for_the_requests_it_takes() {
     let short = r#""profile": "shade", "override": "allowed""#;
@@ -84,7 +78,6 @@ fn each_binding_takes_a_name_for_the_requests_it_takes() {
     }
 }
 
-/// An unknown name declines the request before any decision when the binding allows overrides.
 #[test]
 fn a_name_the_taking_binding_cannot_take_declines_the_request() {
     let engine = hosted(naming(&by_size(FIRST_ALLOWED, SHADE)));
@@ -96,12 +89,10 @@ fn a_name_the_taking_binding_cannot_take_declines_the_request() {
     assert_eq!(placed, Ok(("shade", Some(1))));
 }
 
-/// Recheck holder rows for the model after substituting the named profile in the matched binding.
 #[test]
 fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() {
     // Here removing the last scorer preserves holder rows. Changing filters gives `apart` its own.
-    // Unbound `apart` counts for no model. Under `naming`, it can replace the long profile only
-    // if the short profile needs no holders or uses the same rows.
+    // Unbound `apart` counts for no model.
     let matched = |short: &str| {
         let mut document = PolicySpec::preset("cache_aware").expect("a built-in preset");
         document.generation = 1;
@@ -141,7 +132,6 @@ fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() 
     let taken = asked(engine, &members, 8, Some("apart"), "apart");
     assert_eq!(taken, Ok(("apart", Some(0))));
 
-    // For these single requests, placing calls read holders per profile, so different rows work.
     let catalog = StageRegistry::builtin()
         .naming_profiles()
         .asking_by_placing_calls();
@@ -152,7 +142,6 @@ fn a_name_that_would_read_the_holders_by_rows_of_its_own_declines_the_request() 
     assert_eq!(taken, Ok(("apart", Some(0))));
 }
 
-/// An override omits the canary. Naming the binding's own profile still allows the draw.
 #[test]
 fn a_canary_beside_a_match_draws_no_request_that_names_another_profile() {
     let long = r#""profile": "first", "override": "allowed",
@@ -165,7 +154,6 @@ fn a_canary_beside_a_match_draws_no_request_that_names_another_profile() {
     assert_eq!(asked(Some("turns"), "named"), Ok(("turns", Some(0))));
 }
 
-/// The lookup reads headers in the view under the same panic protection as a decision.
 #[test]
 fn a_header_reader_that_panics_in_the_lookup_costs_its_request_alone() {
     const SHOWN: &str = "x-tier";
@@ -201,7 +189,6 @@ fn a_header_reader_that_panics_in_the_lookup_costs_its_request_alone() {
     assert_eq!(next, Ok(("turns", Some(0))), "the next request is placed");
 }
 
-/// If all bindings are locked, a name must add no lookup. A view header exposes extra reads.
 #[test]
 fn a_name_under_a_spec_that_says_no_word_asks_the_request_nothing_more() {
     const SHOWN: &str = "x-tier";
@@ -248,7 +235,6 @@ fn a_name_under_a_spec_that_says_no_word_asks_the_request_nothing_more() {
     assert!(read > plain.1, "{read} reads under the word, {plain:?}");
 }
 
-/// The priority cap must let requests reach the binding at 10.
 #[test]
 fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
     let text = r#"{"apiVersion":"smg.policy/v1","generation":1,"explain":{"sample":1},
@@ -314,7 +300,6 @@ fn a_named_requests_binding_is_found_by_each_fact_a_match_reads() {
     assert_eq!(placed.expect("a placement").profile, "turns");
 }
 
-/// If the model's first binding tests request facts, combine needs across its possible bindings.
 #[test]
 fn the_spec_in_force_says_what_a_named_request_reads_beside_a_match() {
     let document = |long: &str| {

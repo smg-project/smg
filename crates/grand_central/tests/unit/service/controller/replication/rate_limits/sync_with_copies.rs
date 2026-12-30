@@ -1,5 +1,3 @@
-//! A standby's sync frame across a batch that stops short of its leader's head.
-
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
@@ -9,11 +7,9 @@ use super::*;
 use crate::{service::controller::replication::standby::LagWriter, store::memory::seam};
 
 thread_local! {
-    /// What the log of [`watched_standby`] runs where it tells a write that landed in it.
     static ON_WATCHED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
-/// A store and the log that runs [`ON_WATCHED`] as its journal takes a write.
 fn watched_store() -> (Arc<MemoryStore>, Arc<Log>) {
     let log = Arc::new(Log::new(WATCHED_EVENTS).on_watched(|| {
         ON_WATCHED.with_borrow(|hook| {
@@ -27,7 +23,6 @@ fn watched_store() -> (Arc<MemoryStore>, Arc<Log>) {
     (store, log)
 }
 
-/// A standby of `POLICY` over [`watched_store`].
 fn watched_standby() -> Follower {
     let (store, log) = watched_store();
     let follower = Follower::new(Arc::clone(&store), log, holder(&store)).through(policies(&store));
@@ -35,7 +30,6 @@ fn watched_standby() -> Follower {
     follower
 }
 
-/// What lands on a standby of `POLICY` before a batch short of the head.
 type Short = fn(&Leader, &mut Feed, &Follower) -> proto::ReplicationBatch;
 
 fn baseline(leader: &Leader, feed: &mut Feed, follower: &Follower) {
@@ -43,7 +37,6 @@ fn baseline(leader: &Leader, feed: &mut Feed, follower: &Follower) {
     follower.apply(&initial, leader.at).expect("the baseline");
 }
 
-/// A later sample's copy, with a worker written between the log read and the head read.
 fn later_sample(leader: &Leader, feed: &mut Feed, follower: &Follower) -> proto::ReplicationBatch {
     baseline(leader, feed, follower);
     assert!(passes(&leader.store, 7, 0, leader.at));
@@ -54,7 +47,6 @@ fn later_sample(leader: &Leader, feed: &mut Feed, follower: &Follower) -> proto:
     live
 }
 
-/// A copy sent as a pointer, its replacement left for the next batch.
 fn pointer(leader: &Leader, feed: &mut Feed, follower: &Follower) -> proto::ReplicationBatch {
     baseline(leader, feed, follower);
     for (tenant, beats) in [(7, 1), (8, 2)] {
@@ -70,7 +62,6 @@ fn pointer(leader: &Leader, feed: &mut Feed, follower: &Follower) -> proto::Repl
     live
 }
 
-/// A policy's first copies, the second limit's left out.
 fn first_copies(leader: &Leader, feed: &mut Feed, _: &Follower) -> proto::ReplicationBatch {
     let mut initial = batch(feed.look(leader.at));
     initial.events.pop();
@@ -78,7 +69,6 @@ fn first_copies(leader: &Leader, feed: &mut Feed, _: &Follower) -> proto::Replic
     initial
 }
 
-/// Only a stream's first batch or a limit without its installed copy withdraws the frame.
 #[test]
 fn a_batch_short_of_the_head_keeps_the_frame_while_each_limit_holds_its_copy() {
     let rows: [(&str, Short, bool, bool); 4] = [
@@ -104,8 +94,6 @@ fn a_batch_short_of_the_head_keeps_the_frame_while_each_limit_holds_its_copy() {
     }
 }
 
-/// A standby that runs `POLICY` restored from a leader that runs no limit, its own generation told
-/// next without a document.
 fn own_policy_after_a_snapshot(writer: &LagWriter) -> (Follower, proto::ReplicationBatch, Instant) {
     let leader = Leader::leading();
     let source = leader.replication().telling(policies(&leader.store));
@@ -150,7 +138,6 @@ fn own_policy_after_a_snapshot(writer: &LagWriter) -> (Follower, proto::Replicat
     (follower, landing, leader.at)
 }
 
-/// A leader's word that it owes no copies ends when a policy lands, even one the standby already runs.
 #[test]
 fn a_policy_landing_after_a_snapshot_without_copies_leaves_the_standby_waiting_for_them() {
     let (writer, _) = Lag::new(3 * BEAT);
@@ -159,7 +146,6 @@ fn a_policy_landing_after_a_snapshot_without_copies_leaves_the_standby_waiting_f
     assert!(matches!(follower.apply(&landing, at), Err(Halt::Lost(_))));
 }
 
-/// A standby of `POLICY` that withdraws `writer`'s frame, past its baseline, and what lands next.
 type Lands = fn(&LagWriter) -> (Follower, proto::ReplicationBatch, Instant);
 
 fn past_baseline(writer: &LagWriter, next: Short) -> (Follower, proto::ReplicationBatch, Instant) {
@@ -171,8 +157,6 @@ fn past_baseline(writer: &LagWriter, next: Short) -> (Follower, proto::Replicati
     (follower, sent, leader.at)
 }
 
-/// The leader's next policy past the baseline, its generation landing alone short of a worker
-/// written after it.
 fn policy(
     leader: &Leader,
     feed: &mut Feed,
@@ -192,7 +176,6 @@ fn policy(
     landing
 }
 
-/// The frame is withdrawn before an event takes effect that leaves a limit without its installed copy.
 #[test]
 fn an_event_that_leaves_a_limit_without_its_copy_withdraws_the_frame_before_it_lands() {
     let rows: [(&str, Lands, bool); 6] = [
@@ -240,7 +223,6 @@ fn an_event_that_leaves_a_limit_without_its_copy_withdraws_the_frame_before_it_l
         writer.of_one_take();
         writer.applied(at);
         assert!(!lag.unsynced_at(at), "{what}: synced before it");
-        // Whether the frame stood withdrawn as the policy swapped in and as the journal took a write.
         let (turned, journaled) = (Rc::new(Cell::new(None)), Rc::new(Cell::new(None)));
         let probe = |into: &Rc<Cell<Option<bool>>>| {
             let (lag, into) = (Arc::clone(&lag), Rc::clone(into));

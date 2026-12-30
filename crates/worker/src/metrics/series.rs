@@ -1,38 +1,12 @@
-//! Per-worker series that leave `/metrics` with their worker, and histogram
-//! series that record into fixed cells.
-//!
-//! Every family labelled `worker` is keyed by the worker URL, and with
-//! pod-based discovery a replaced engine pod comes back under a new address.
-//! The Prometheus exporter cannot delete a series (metrics-rs/metrics#653),
-//! so each replacement left the old address's full set of series in the
-//! scrape for the life of the process, and sums over the per-worker gauges
-//! counted dead workers. These series are stored here instead, in a registry
-//! of their own. The worker registry retires an address when its registration
-//! is removed: the address's series are dropped at once, and writes that
-//! arrive after the removal (a health check racing it, a load guard released
-//! after it, a stale handle) fall into no-op handles until the address is
-//! registered again, or until nothing holds a worker that served it any
-//! more: the registry hands the store a `Weak` of every such worker (an
-//! instance replaced at the address as it is replaced, the removed one with
-//! the retirement), and the upkeep forgets the addresses whose workers are
-//! all gone, so the retired set is bounded by the removed and replaced
-//! workers still referenced. The series render after the exporter's output,
-//! in the exporter's format and with the exporter's histogram configuration.
-//!
-//! Histograms record here in one of two ways. A series of a family the bucket
-//! configuration renders as a histogram records into fixed cells (one count a
-//! bucket and a sum), so it holds the same bytes however many samples it
-//! takes; a series of any other family keeps its samples until the upkeep
-//! folds them. The per-worker histograms take this road for every host. The
-//! bucketed families with no `worker` label stay with the exporter unless the
-//! host asks the store to keep them too ([`keep_histograms`]); they then
-//! render here as well, and no family is split between the two texts.
+//! Per-worker series kept apart from the Prometheus exporter, which cannot delete a series
+//! (metrics-rs/metrics#653), so a removed worker's series leave `/metrics`.
 
 use std::{
     borrow::Cow,
     cell::Cell,
     collections::{BTreeMap, HashMap},
     fmt::{Display, Write as _},
+    ops::Range,
     sync::{
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
@@ -59,27 +33,21 @@ use quanta::Instant;
 
 use crate::identity::basic::Worker;
 
-/// The label that keys a series to a worker; its value is the worker URL.
 const WORKER_LABEL: &str = "worker";
 
-/// The store the installed recorder routes per-worker series to, and the
-/// bucketed histograms a host has it keep.
 static INSTALLED: OnceLock<Arc<WorkerSeries>> = OnceLock::new();
 
-/// Install the store the global recorder routes to. The first call wins, as
-/// the recorder installation it accompanies does.
+/// Installs the store the global recorder routes to; a call after the first is ignored.
 pub fn install(series: Arc<WorkerSeries>) {
     let _ = INSTALLED.set(series);
 }
 
-/// The installed store, if the Prometheus recorder has been installed.
 pub(crate) fn installed() -> Option<&'static Arc<WorkerSeries>> {
     INSTALLED.get()
 }
 
-/// The installed store, a default one (the exporter's quantiles, no
-/// buckets) installed first when the process has none: what a test of the
-/// registry's handoff to the store reads.
+/// The installed store, a default one (the exporter's quantiles, no buckets) installed first when
+/// the process has none: what a test of the registry's handoff to the store reads.
 #[cfg(any(test, feature = "test-util"))]
 pub fn installed_or_default() -> &'static Arc<WorkerSeries> {
     INSTALLED.get_or_init(|| Arc::new(WorkerSeries::with_exporter_quantiles()))
@@ -87,8 +55,6 @@ pub fn installed_or_default() -> &'static Arc<WorkerSeries> {
 
 #[cfg(any(test, feature = "test-util"))]
 impl WorkerSeries {
-    /// A store as a test builds one: a copy of the exporter's default
-    /// quantiles, spelled here, and no buckets.
     pub(crate) fn with_exporter_quantiles() -> Self {
         Self::new(DistributionBuilder::new(
             metrics_util::parse_quantiles(&[0.0, 0.5, 0.9, 0.95, 0.99, 0.999, 1.0]),
@@ -108,18 +74,10 @@ pub fn render_into(out: &mut String) {
     }
 }
 
-/// Have the installed store keep the histogram families with no `worker`
-/// label too: a series of such a family that registers from this call on
-/// records into the store's fixed cells and renders with [`render_into`],
-/// not in the exporter's text. It is for a host whose scrape appends
-/// [`render_into`] to the exporter's text. A host that renders the
-/// exporter's handle alone does not call it, and reads every such family
-/// there as before. No family is split between the two texts: the call takes
-/// only while no such series has registered with the exporter.
-///
-/// Returns whether the store keeps those families from here on. `false`
-/// leaves every one of them with the exporter: no store is installed, or a
-/// series of one, a summary too, registered before the call.
+/// Moves the bucketed histogram families with no `worker` label to the store, rendered by
+/// [`render_into`] alone, so only a host that appends it to the exporter's text calls this. It
+/// takes only while no series of such a family has registered with the exporter; `false` leaves
+/// them all there.
 #[must_use]
 pub fn keep_histograms() -> bool {
     INSTALLED
@@ -139,51 +97,28 @@ pub fn run_upkeep() {
 /// removed.
 #[derive(Default)]
 struct Address {
-    /// The registration was removed: the address's writes are dropped until
-    /// it registers again.
     retired: bool,
-    /// The workers that served the address and may still write for it from a
-    /// handle that outlived the registry's (a load guard on a replaced
-    /// instance, a removed worker's late health check), each a `Weak`: the
-    /// entry goes with the last of them.
     writers: Vec<Weak<dyn Worker>>,
 }
 
 /// The per-worker series of the process, keyed by the worker URL.
 pub struct WorkerSeries {
-    /// The addresses with a removed registration or a replaced worker (see
-    /// [`Address`]); a retired one's writes are dropped until the address
-    /// registers again or the upkeep finds every one of its workers gone.
-    /// Handle creation holds the read side, retirement the write side, so no
-    /// series is created for an address between its retirement and the drop
-    /// of its series.
+    /// Handle creation holds the read side, retirement the write side, so no series is created for
+    /// an address between its retirement and the drop of its series.
     addresses: RwLock<HashMap<String, Address>>,
     /// The upkeep forgot a retired address since the last registration: a
     /// thread may still keep a no-op handle it built for that address.
     forgot_retired: AtomicBool,
     registry: Registry<Key, WorkerStorage>,
-    /// Descriptions by sanitized metric name, for the `# HELP` lines.
     descriptions: RwLock<HashMap<String, SharedString>>,
     distribution_builder: Arc<DistributionBuilder>,
-    /// Histogram samples aggregated per series, the exporter's way.
     distributions: Mutex<HashMap<Key, Distribution>>,
-    /// Whether a family renders as a histogram, by its name as a caller
-    /// writes it: the bucket configuration is asked once a name.
     bucketed: RwLock<HashMap<String, bool>>,
-    /// Who keeps the histogram families keyed to no worker: [`UNSETTLED`],
-    /// [`WITH_EXPORTER`] or [`IN_CELLS`].
     unkeyed_histograms: AtomicU8,
 }
 
-/// No histogram series with no `worker` label has registered yet, and the
-/// host has not asked the store to keep them.
 const UNSETTLED: u8 = 0;
-/// Such a series registered with the exporter before the host asked: every
-/// family of them stays with the exporter, so none is split between the
-/// exporter's text and the store's.
 const WITH_EXPORTER: u8 = 1;
-/// The host asked first ([`keep_histograms`]): such a family records in the
-/// store's cells where the bucket configuration renders it as a histogram.
 const IN_CELLS: u8 = 2;
 
 impl WorkerSeries {
@@ -202,11 +137,8 @@ impl WorkerSeries {
         }
     }
 
-    /// A worker registered at `url`: its series record (again). The workers
-    /// that served the address before stay known while a handle holds one.
-    /// Says whether a kept handle may be a no-op one, built while an address
-    /// was retired: this address until now, or one the upkeep forgot since
-    /// the last registration.
+    /// Returns whether a kept handle may be a no-op one, built while an address was retired: this
+    /// address until now, or one the upkeep forgot since the last registration.
     pub(crate) fn activate(&self, url: &str) -> bool {
         let mut addresses = self.addresses.write();
         let mut noop_kept = self.forgot_retired.swap(false, Ordering::AcqRel);
@@ -221,9 +153,6 @@ impl WorkerSeries {
         noop_kept
     }
 
-    /// `worker`, replaced at `url` by another instance, may still write for
-    /// the address from the handles that hold it: the store keeps its `Weak`,
-    /// so a later retirement of the address lasts until it is gone too.
     pub(crate) fn replaced(&self, url: &str, worker: Weak<dyn Worker>) {
         let mut addresses = self.addresses.write();
         let address = addresses.entry(url.to_owned()).or_default();
@@ -231,10 +160,8 @@ impl WorkerSeries {
         address.writers.push(worker);
     }
 
-    /// The registration at `url` was removed: drop its series, and drop the
-    /// writes that follow until the address registers again or `worker`, the
-    /// removed one, and the instances replaced at the address before it are
-    /// gone from every handle that could still write for them.
+    /// Drops the series at `url`, whose registration was removed, and its later writes until the
+    /// address registers again or no handle holds `worker` or an instance replaced before it.
     pub fn retire(&self, url: &str, worker: Weak<dyn Worker>) {
         let mut addresses = self.addresses.write();
         let address = addresses.entry(url.to_owned()).or_default();
@@ -247,6 +174,12 @@ impl WorkerSeries {
         self.distributions
             .lock()
             .retain(|key, _| !keyed_to(key, url));
+    }
+
+    /// Drops gauge series named `name` keyed to `url`.
+    pub fn remove_gauge(&self, name: &str, url: &str) {
+        self.registry
+            .retain_gauges(|key, _| !(key.name() == name && keyed_to(key, url)));
     }
 
     fn describe(&self, name: &KeyName, description: &SharedString) {
@@ -282,9 +215,6 @@ impl WorkerSeries {
         self.registry.get_or_create_histogram(key, Samples::handle)
     }
 
-    /// Keep the histogram families with no worker label too, unless a series
-    /// of one has registered with the exporter (see [`keep_histograms`]).
-    /// Whether the store keeps them.
     fn keep_histograms(&self) -> bool {
         let settled = self.unkeyed_histograms.compare_exchange(
             UNSETTLED,
@@ -295,12 +225,8 @@ impl WorkerSeries {
         settled.is_ok() || settled == Err(IN_CELLS)
     }
 
-    /// The handle of `key`, a series with no worker label, where the host
-    /// asked the store to keep such families and the bucket configuration
-    /// renders this one as a histogram: the series records into the store's
-    /// fixed cells. `None` for a family that stays with the exporter: every
-    /// one until the host asks, every one for good once a series registered
-    /// before the host asked, and a family that renders as a summary.
+    /// `None` for a family that stays with the exporter: every one until the host asks, every one
+    /// for good once a series registered before the host asked, and one rendered as a summary.
     fn bucketed(&self, key: &Key) -> Option<Histogram> {
         match self.unkeyed_histograms.load(Ordering::Relaxed) {
             IN_CELLS => {}
@@ -332,7 +258,7 @@ impl WorkerSeries {
         bucketed.then(|| self.registry.get_or_create_histogram(key, Samples::handle))
     }
 
-    /// The retired addresses, for the tests.
+    /// The number of retired addresses, for the tests.
     #[cfg(any(test, feature = "test-util"))]
     pub fn retired_len(&self) -> usize {
         self.addresses
@@ -351,13 +277,8 @@ impl WorkerSeries {
             .is_some_and(|address| address.retired)
     }
 
-    /// Fold recorded histogram samples into the per-series distributions, as
-    /// the exporter's upkeep does, so the sample buffers stay small between
-    /// scrapes, and forget the addresses whose workers are all gone. A write
-    /// for an address comes from a handle on a worker that served it (a writer
-    /// that keys by the URL alone holds the worker through its write, as the
-    /// KV-event subscription task does), so the retired set stays bounded by
-    /// the removed and replaced workers still referenced.
+    /// A writer that keys by the URL alone must hold the worker through its write, so the retired
+    /// set stays bounded by the removed and replaced workers still referenced.
     pub fn run_upkeep(&self) {
         self.addresses.write().retain(|_, address| {
             address.writers.retain(|writer| writer.strong_count() > 0);
@@ -370,7 +291,6 @@ impl WorkerSeries {
         let mut distributions = self.distributions.lock();
         self.registry.visit_histograms(|key, samples| {
             let Samples::Timed(samples) = samples else {
-                // Fixed cells hold no sample to fold.
                 return;
             };
             let distribution = distributions.entry(key.clone()).or_insert_with(|| {
@@ -383,73 +303,64 @@ impl WorkerSeries {
         });
     }
 
-    /// Append the stored series to `out` in the exposition format: one
-    /// family per metric name, the samples in label order.
+    /// Append the stored series to `out` in the exposition format: one family per metric name, the
+    /// samples in label order.
     pub fn render_into(&self, out: &mut String) {
         let descriptions = self.descriptions.read();
 
-        let mut counters: BTreeMap<String, Vec<(String, u64)>> = BTreeMap::new();
-        self.registry.visit_counters(|key, counter| {
-            let sample = (label_text(key), counter.load(Ordering::Acquire));
-            gather(&mut counters, key.name(), sample);
-        });
-        for (name, mut series) in counters {
-            series.sort_by(|a, b| a.0.cmp(&b.0));
-            write_family(out, &name, "counter", descriptions.get(&name));
-            for (labels, value) in &series {
-                write_sample(out, &name, None, labels, None, value);
-            }
-            out.push('\n');
-        }
+        let mut bytes = 0;
+        self.registry
+            .visit_counters(|key, _| bytes += label_bytes(key));
+        let mut counters = Families::sized(bytes);
+        self.registry
+            .visit_counters(|key, counter| counters.add(key, counter.load(Ordering::Acquire)));
+        counters.write_into(out, "counter", &descriptions);
 
-        let mut gauges: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+        let mut bytes = 0;
+        self.registry
+            .visit_gauges(|key, _| bytes += label_bytes(key));
+        let mut gauges = Families::sized(bytes);
         self.registry.visit_gauges(|key, gauge| {
-            let sample = (
-                label_text(key),
-                f64::from_bits(gauge.load(Ordering::Acquire)),
-            );
-            gather(&mut gauges, key.name(), sample);
+            gauges.add(key, f64::from_bits(gauge.load(Ordering::Acquire)));
         });
-        for (name, mut series) in gauges {
-            series.sort_by(|a, b| a.0.cmp(&b.0));
-            write_family(out, &name, "gauge", descriptions.get(&name));
-            for (labels, value) in &series {
-                write_sample(out, &name, None, labels, None, value);
-            }
-            out.push('\n');
-        }
+        gauges.write_into(out, "gauge", &descriptions);
 
         self.run_upkeep();
         let distributions = self.distributions.lock();
-        let mut by_name: BTreeMap<String, Vec<(String, Folded<'_>)>> = BTreeMap::new();
+        let mut bytes = distributions.keys().map(label_bytes).sum();
+        self.registry.visit_histograms(|key, samples| {
+            if matches!(samples, Samples::Cells(_)) {
+                bytes += label_bytes(key);
+            }
+        });
+        let mut families = Families::sized(bytes);
         for (key, distribution) in distributions.iter() {
-            let series = (label_text(key), Folded::Kept(distribution));
-            gather(&mut by_name, key.name(), series);
+            families.add(key, Folded::Kept(distribution));
         }
         self.registry.visit_histograms(|key, samples| {
             if let Samples::Cells(cells) = samples {
-                let series = (label_text(key), Folded::Cells(Arc::clone(cells)));
-                gather(&mut by_name, key.name(), series);
+                families.add(key, Folded::Cells(Arc::clone(cells)));
             }
         });
-        for (name, mut series) in by_name {
+        let label_text = families.label_text;
+        for (name, mut series) in families.by_name {
             let kind = self.distribution_builder.get_distribution_type(&name);
             if kind == "native_histogram" {
                 // Only the protobuf exposition carries native histograms.
                 continue;
             }
-            series.sort_by(|a, b| a.0.cmp(&b.0));
+            series.sort_by_key(|(labels, _)| &label_text[labels.clone()]);
             write_family(out, &name, kind, descriptions.get(&name));
             let mut series = series.into_iter().peekable();
             while let Some((labels, folded)) = series.next() {
+                let labels = &label_text[labels];
                 let (sum, count) = match folded {
                     Folded::Cells(cells) => {
-                        // The keys that clean to this family and these labels
-                        // are one series, as the exporter folds them: their
-                        // cells add up. They share the family's bounds.
+                        // The keys that clean to this family and these labels are one series, as
+                        // the exporter folds them: their cells add up.
                         let mut alike = Vec::new();
                         while let Some((_, Folded::Cells(more))) = series.next_if(|(next, more)| {
-                            *next == labels && matches!(more, Folded::Cells(_))
+                            label_text[next.clone()] == *labels && matches!(more, Folded::Cells(_))
                         }) {
                             alike.push(more);
                         }
@@ -464,7 +375,7 @@ impl WorkerSeries {
                                 out,
                                 &name,
                                 Some("bucket"),
-                                &labels,
+                                labels,
                                 Some(("le", le)),
                                 &count,
                             );
@@ -474,7 +385,7 @@ impl WorkerSeries {
                             out,
                             &name,
                             Some("bucket"),
-                            &labels,
+                            labels,
                             Some(("le", &"+Inf")),
                             &count,
                         );
@@ -490,7 +401,7 @@ impl WorkerSeries {
                                 out,
                                 &name,
                                 None,
-                                &labels,
+                                labels,
                                 Some(("quantile", &quantile)),
                                 &value,
                             );
@@ -503,7 +414,7 @@ impl WorkerSeries {
                                 out,
                                 &name,
                                 Some("bucket"),
-                                &labels,
+                                labels,
                                 Some(("le", &le)),
                                 &count,
                             );
@@ -512,7 +423,7 @@ impl WorkerSeries {
                             out,
                             &name,
                             Some("bucket"),
-                            &labels,
+                            labels,
                             Some(("le", &"+Inf")),
                             &histogram.count(),
                         );
@@ -520,18 +431,16 @@ impl WorkerSeries {
                     }
                     Folded::Kept(Distribution::NativeHistogram(_)) => continue,
                 };
-                write_sample(out, &name, Some("sum"), &labels, None, &sum);
-                write_sample(out, &name, Some("count"), &labels, None, &count);
+                write_sample(out, &name, Some("sum"), labels, None, &sum);
+                write_sample(out, &name, Some("count"), labels, None, &count);
             }
             out.push('\n');
         }
     }
 }
 
-/// The gateway's recorder: series labelled `worker` go to the store, and so
-/// do the bucketed histograms with no such label once a host has asked the
-/// store to keep them ([`keep_histograms`]); every other series goes to the
-/// Prometheus exporter.
+/// The gateway's recorder: series labelled `worker` go to the store, as do the bucketed histograms
+/// without that label after [`keep_histograms`]; the rest go to the Prometheus exporter.
 pub struct WorkerSeriesRecorder<R> {
     inner: R,
     series: Arc<WorkerSeries>,
@@ -584,11 +493,6 @@ impl<R: Recorder> Recorder for WorkerSeriesRecorder<R> {
     }
 }
 
-/// Storage of the store's registry: the exporter's atomic counters and
-/// gauges; a histogram series in fixed cells where the bucket configuration
-/// renders its family as a histogram, and else its samples stamped with
-/// their time of recording so the exporter's rolling summaries age them as
-/// the exporter's own.
 #[derive(Debug)]
 struct WorkerStorage(Arc<DistributionBuilder>);
 
@@ -618,17 +522,13 @@ impl Storage<Key> for WorkerStorage {
     }
 }
 
-/// What a histogram series of the store records into.
 #[derive(Clone, Debug)]
 enum Samples {
-    /// The samples, kept until the upkeep folds them.
     Timed(Arc<TimedSamples>),
-    /// One count a bucket and a sum; no sample is kept.
     Cells(Arc<BucketCells>),
 }
 
 impl Samples {
-    /// A handle that records straight into what the series keeps.
     fn handle(&self) -> Histogram {
         match self {
             Self::Timed(samples) => Histogram::from_arc(Arc::clone(samples)),
@@ -637,8 +537,7 @@ impl Samples {
     }
 }
 
-/// The registry's storage asks this of its histogram type. No record takes
-/// this road: every handle comes from [`Samples::handle`].
+/// No record takes this road: every handle comes from [`Samples::handle`].
 impl HistogramFn for Samples {
     fn record(&self, value: f64) {
         match self {
@@ -648,14 +547,11 @@ impl HistogramFn for Samples {
     }
 }
 
-/// A series as a scrape reads it: a distribution the upkeep folded, or the
-/// series' cells.
 enum Folded<'d> {
     Kept(&'d Distribution),
     Cells(Arc<BucketCells>),
 }
 
-/// Histogram samples with their time of recording.
 #[derive(Debug)]
 struct TimedSamples(AtomicBucket<(f64, Instant)>);
 
@@ -665,30 +561,20 @@ impl HistogramFn for TimedSamples {
     }
 }
 
-/// The stripes of a series in cells. A thread records into the stripe of its
-/// number, so callers on different threads meet on no word until there are
-/// more threads than stripes. A power of two.
 const STRIPES: usize = 8;
 
-/// The words of a cache line.
+/// A sample over the ninth of more than nine ascending bounds halves the rest instead of scanning.
+const SCANNED_BOUNDS: usize = 9;
+
 const LINE_WORDS: usize = 8;
 
-/// One cache line of a stripe's words. A stripe is whole lines, so two
-/// stripes share none.
-#[derive(Debug, Default)]
-#[repr(align(64))]
-struct Line([AtomicU64; LINE_WORDS]);
-
 thread_local! {
-    /// The calling thread's number among the threads that recorded into
-    /// cells; `usize::MAX` until it takes one.
+    /// `usize::MAX` until the thread takes a number.
     static THREAD_NUMBER: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
-/// The threads that took a number.
 static THREADS: AtomicUsize = AtomicUsize::new(0);
 
-/// The calling thread's number: how many threads took theirs before it.
 fn thread_number() -> usize {
     THREAD_NUMBER
         .try_with(|number| {
@@ -700,49 +586,50 @@ fn thread_number() -> usize {
         .unwrap_or(0)
 }
 
-/// A histogram series in fixed cells. A sample counts in the cell of the
-/// first bound, in the order the configuration lists them, that it is no
-/// greater than, as the exporter's fold places it; a sample over every bound,
-/// and a NaN, counts in the last cell, which only the `+Inf` line and the
-/// count read. The cells stand once a stripe, and a scrape adds the stripes
-/// up bound by bound.
+/// A sample counts in the cell of the first bound, in configured order, that it is no greater than;
+/// a sample over every bound, and a NaN, counts in the last cell.
 #[derive(Debug)]
 struct BucketCells {
     bounds: Box<[f64]>,
-    /// The stripes, one behind the other. The first word of a stripe is the
-    /// sum of its samples, as the bits of an `f64`; behind it stand one count
-    /// a bound and one more for the samples over every bound.
-    lines: Box<[Line]>,
-    /// The lines of one stripe.
-    stripe_lines: usize,
-    /// The number of the last stripe.
+    halve_above: f64,
+    /// From `first_word` on, each stripe fills whole 64-byte lines: first the sum of its samples,
+    /// as the bits of an `f64`, then one count a bound and one for samples over every bound.
+    words: Box<[AtomicU64]>,
+    first_word: usize,
+    stripe_words: usize,
     last_stripe: usize,
 }
 
 impl BucketCells {
     fn new(bounds: impl Iterator<Item = f64>, stripes: usize) -> Self {
         let bounds: Box<[f64]> = bounds.collect();
+        let halve_above = match bounds.get(SCANNED_BOUNDS - 1) {
+            Some(&ninth) if bounds.len() > SCANNED_BOUNDS && bounds.is_sorted() => ninth,
+            _ => f64::INFINITY,
+        };
         let stripes = stripes.max(1).next_power_of_two();
-        let stripe_lines = (bounds.len() + 2).div_ceil(LINE_WORDS);
+        let stripe_words = (bounds.len() + 2).next_multiple_of(LINE_WORDS);
+        let words: Box<[AtomicU64]> = (0..stripes * stripe_words + LINE_WORDS - 1)
+            .map(|_| AtomicU64::new(0))
+            .collect();
+        let start = words.as_ptr().addr();
+        let line_bytes = LINE_WORDS * size_of::<AtomicU64>();
+        let first_word = (start.next_multiple_of(line_bytes) - start) / size_of::<AtomicU64>();
         Self {
             bounds,
-            lines: (0..stripes * stripe_lines)
-                .map(|_| Line::default())
-                .collect(),
-            stripe_lines,
+            halve_above,
+            words,
+            first_word,
+            stripe_words,
             last_stripe: stripes - 1,
         }
     }
 
-    /// The `word`th word of `stripe`.
     fn word(&self, stripe: usize, word: usize) -> Option<&AtomicU64> {
-        self.lines
-            .get(stripe * self.stripe_lines + word / LINE_WORDS)?
-            .0
-            .get(word % LINE_WORDS)
+        self.words
+            .get(self.first_word + stripe * self.stripe_words + word)
     }
 
-    /// The samples counted in `cell`, over every stripe.
     fn count(&self, cell: usize) -> u64 {
         (0..=self.last_stripe)
             .filter_map(|stripe| self.word(stripe, 1 + cell))
@@ -750,7 +637,6 @@ impl BucketCells {
             .sum()
     }
 
-    /// The sum of the samples, over every stripe.
     fn sum(&self) -> f64 {
         (0..=self.last_stripe)
             .filter_map(|stripe| self.word(stripe, 0))
@@ -761,11 +647,14 @@ impl BucketCells {
 
 impl HistogramFn for BucketCells {
     fn record(&self, value: f64) {
-        let cell = self
-            .bounds
-            .iter()
-            .position(|bound| value <= *bound)
-            .unwrap_or(self.bounds.len());
+        let cell = if value > self.halve_above {
+            SCANNED_BOUNDS + self.bounds[SCANNED_BOUNDS..].partition_point(|bound| *bound < value)
+        } else {
+            self.bounds
+                .iter()
+                .position(|bound| value <= *bound)
+                .unwrap_or(self.bounds.len())
+        };
         let stripe = thread_number() & self.last_stripe;
         if let Some(count) = self.word(stripe, 1 + cell) {
             count.fetch_add(1, Ordering::Relaxed);
@@ -794,9 +683,6 @@ fn keyed_to(key: &Key, url: &str) -> bool {
     worker_url(key) == Some(url)
 }
 
-/// `text` as `clean` writes it, borrowed when that is `text` itself: `valid`
-/// holds for each of its characters at its index. A scrape cleans the names
-/// and labels of every series, and nearly all of them are clean already.
 fn cleaned<'t>(
     text: &'t str,
     valid: impl Fn(usize, char) -> bool,
@@ -809,49 +695,79 @@ fn cleaned<'t>(
     }
 }
 
-/// Whether the exporter's cleaner keeps `c` at index `i` of a family name.
-/// The three rules repeat its own (`metrics_exporter_prometheus::formatting`),
-/// which are private to it.
+/// The three rules repeat the exporter's own (`metrics_exporter_prometheus::formatting`), which are
+/// private to it.
 fn metric_name_char(i: usize, c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_' || c == ':' || (i != 0 && c.is_ascii_digit())
 }
 
-/// The same for a label name.
 fn label_key_char(i: usize, c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_' || (i != 0 && c.is_ascii_digit())
 }
 
-/// The same for a label value: every character but the three it escapes.
 fn label_value_char(_: usize, c: char) -> bool {
     !matches!(c, '\n' | '"' | '\\')
 }
 
-/// Put `sample` with the family `name` cleans to; a name that is clean
-/// already is allocated for the family's first sample alone.
-fn gather<V>(families: &mut BTreeMap<String, Vec<V>>, name: &str, sample: V) {
-    let name = cleaned(name, metric_name_char, sanitize_metric_name);
-    match families.get_mut(name.as_ref()) {
-        Some(family) => family.push(sample),
-        None => {
-            families.insert(name.into_owned(), vec![sample]);
+/// The samples of one kind, by family. Their label texts stand in one buffer.
+struct Families<V> {
+    label_text: String,
+    by_name: BTreeMap<String, Vec<(Range<usize>, V)>>,
+}
+
+impl<V> Families<V> {
+    /// Takes the sum of [`label_bytes`] over the keys to come, so the buffer is allocated once.
+    fn sized(label_bytes: usize) -> Self {
+        Self {
+            label_text: String::with_capacity(label_bytes),
+            by_name: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, key: &Key, value: V) {
+        let sample = (push_labels(&mut self.label_text, key), value);
+        let name = cleaned(key.name(), metric_name_char, sanitize_metric_name);
+        match self.by_name.get_mut(name.as_ref()) {
+            Some(family) => family.push(sample),
+            None => {
+                self.by_name.insert(name.into_owned(), vec![sample]);
+            }
         }
     }
 }
 
-/// The labels of `key` as a sample line prints them, in one string. A cleaned
-/// pair ends with its closing quote and a quote inside a value is escaped, so
-/// no pair is the start of another: the samples of a family sort by this
-/// text as they would by the list of its pairs.
-fn label_text(key: &Key) -> String {
-    let pairs = key.labels();
-    let mut text = String::with_capacity(
-        pairs
-            .clone()
-            .map(|label| label.key().len() + label.value().len() + 4)
-            .sum(),
-    );
-    for label in pairs {
-        if !text.is_empty() {
+impl<V: Display> Families<V> {
+    fn write_into(
+        self,
+        out: &mut String,
+        kind: &str,
+        descriptions: &HashMap<String, SharedString>,
+    ) {
+        for (name, mut series) in self.by_name {
+            series.sort_by_key(|(labels, _)| &self.label_text[labels.clone()]);
+            write_family(out, &name, kind, descriptions.get(&name));
+            for (labels, value) in &series {
+                let labels = &self.label_text[labels.clone()];
+                write_sample(out, &name, None, labels, None, value);
+            }
+            out.push('\n');
+        }
+    }
+}
+
+/// At least what [`push_labels`] writes for `key`, as long as no label needs cleaning.
+fn label_bytes(key: &Key) -> usize {
+    key.labels()
+        .map(|label| label.key().len() + label.value().len() + 4)
+        .sum()
+}
+
+/// Appends the labels of `key` and gives their range. A cleaned pair ends with its closing quote
+/// and quotes inside values are escaped, so samples sort by this text as by their list of pairs.
+fn push_labels(text: &mut String, key: &Key) -> Range<usize> {
+    let start = text.len();
+    for label in key.labels() {
+        if text.len() > start {
             text.push(',');
         }
         text.push_str(&cleaned(label.key(), label_key_char, sanitize_label_key));
@@ -863,7 +779,7 @@ fn label_text(key: &Key) -> String {
         ));
         text.push('"');
     }
-    text
+    start..text.len()
 }
 
 fn write_family(out: &mut String, name: &str, kind: &str, description: Option<&SharedString>) {
@@ -912,12 +828,24 @@ mod tests {
     const WORKER_A: &str = "grpc://[fd00::a]:50051";
     const WORKER_B: &str = "grpc://[fd00::b]:50051";
 
-    /// A store with the exporter's default quantiles and one bucketed name.
+    /// The gateway's default bounds of a `*_duration_seconds` family.
+    const DURATION_BOUNDS: [f64; 29] = [
+        0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 15.0, 30.0, 45.0,
+        60.0, 90.0, 120.0, 180.0, 240.0, 300.0, 480.0, 900.0, 1200.0, 1800.0, 2700.0, 3600.0,
+        5400.0, 7200.0,
+    ];
+
     fn store() -> Arc<WorkerSeries> {
-        let overrides = HashMap::from([(
-            Matcher::Full(String::from("apply_seconds")),
-            vec![0.001, 0.01],
-        )]);
+        let overrides = HashMap::from([
+            (
+                Matcher::Full(String::from("apply_seconds")),
+                vec![0.001, 0.01],
+            ),
+            (
+                Matcher::Full(String::from("apply_duration_seconds")),
+                DURATION_BOUNDS.to_vec(),
+            ),
+        ]);
         Arc::new(WorkerSeries::new(DistributionBuilder::new(
             parse_quantiles(&[0.5, 1.0]),
             None,
@@ -928,8 +856,6 @@ mod tests {
         )))
     }
 
-    /// Run `f` under a recorder over `series` and return the exporter's part
-    /// of the scrape and the store's part.
     fn scrape(series: &Arc<WorkerSeries>, f: impl FnOnce()) -> (String, String) {
         let recorder =
             WorkerSeriesRecorder::new(PrometheusBuilder::new().build_recorder(), series.clone());
@@ -988,7 +914,6 @@ mod tests {
         // A dead witness: the test's late writes race the removal, before any upkeep.
         series.retire(WORKER_A, Weak::<BasicWorker>::new());
         let (_, workers) = scrape(&series, || {
-            // Writes after the removal: a racing health check, a late outcome.
             gauge!("health", "worker" => WORKER_A).set(0.0);
             counter!("transitions_total", "worker" => WORKER_A, "to" => "open").increment(1);
             histogram!("apply_seconds", "worker" => WORKER_A).record(0.005);
@@ -1004,7 +929,6 @@ mod tests {
             "{workers}"
         );
 
-        // The address registered again records again, from fresh series.
         series.activate(WORKER_A);
         let (_, workers) = scrape(&series, || {
             counter!("transitions_total", "worker" => WORKER_A, "to" => "open").increment(1);
@@ -1015,6 +939,44 @@ mod tests {
                 &format!("transitions_total{{worker=\"{WORKER_A}\"")
             ),
             Some(format!("transitions_total{{worker=\"{WORKER_A}\",to=\"open\"}} 1").as_str()),
+            "{workers}"
+        );
+    }
+
+    #[test]
+    fn remove_gauge_drops_only_the_named_gauge_for_that_worker() {
+        let series = store();
+        let (_, workers) = scrape(&series, || {
+            for worker in [WORKER_A, WORKER_B] {
+                gauge!("smg_pd_admission_window", "worker" => worker).set(64.0);
+                gauge!("health", "worker" => worker).set(1.0);
+            }
+        });
+        assert!(
+            workers.contains(&format!(
+                "smg_pd_admission_window{{worker=\"{WORKER_A}\"}} 64"
+            )),
+            "{workers}"
+        );
+
+        series.remove_gauge("smg_pd_admission_window", WORKER_A);
+        let (_, workers) = scrape(&series, || {});
+        assert!(
+            !workers.contains(&format!("smg_pd_admission_window{{worker=\"{WORKER_A}\"}}")),
+            "{workers}"
+        );
+        assert!(
+            workers.contains(&format!("health{{worker=\"{WORKER_A}\"}} 1")),
+            "{workers}"
+        );
+        assert!(
+            workers.contains(&format!(
+                "smg_pd_admission_window{{worker=\"{WORKER_B}\"}} 64"
+            )),
+            "{workers}"
+        );
+        assert!(
+            workers.contains(&format!("health{{worker=\"{WORKER_B}\"}} 1")),
             "{workers}"
         );
     }
@@ -1037,8 +999,6 @@ mod tests {
              apply_seconds_count{{worker=\"{WORKER_A}\"}} 2\n"
         );
         assert!(workers.contains(&expected_histogram), "{workers}");
-        // The summary's quantiles come from a sketch, so the median of one
-        // sample is 2 within the sketch's relative error.
         assert!(
             workers.contains("# TYPE lag_seconds summary\n"),
             "{workers}"
@@ -1073,15 +1033,27 @@ mod tests {
         );
     }
 
-    /// A scrape writes the labels of a series straight from its key and
-    /// calls the exporter's cleaners only for a text that needs them: a
-    /// clean text is borrowed, and the page must read as those cleaners
-    /// write every name, and keep its samples in the order of their label
-    /// pairs.
+    #[test]
+    fn the_label_text_of_a_scrape_is_allocated_once() {
+        let keys: Vec<Key> = (0..500)
+            .map(|i| {
+                let worker = Label::new(WORKER_LABEL, format!("http://10.0.0.{i}:8000"));
+                Key::from_parts("requests_total", vec![worker, Label::new("model", "m")])
+            })
+            .collect();
+        let bytes = keys.iter().map(label_bytes).sum();
+        let mut families = Families::sized(bytes);
+        let allocated = families.label_text.capacity();
+        for key in &keys {
+            families.add(key, 1_u64);
+        }
+        assert_eq!(families.label_text.capacity(), allocated, "no growth");
+        let spare = bytes - families.label_text.len();
+        assert_eq!(spare, keys.len(), "the comma no first label has");
+    }
+
     #[test]
     fn a_scrape_reads_as_the_exporters_cleaners_write_and_order_it() {
-        // A clean family name, label name and worker address are borrowed
-        // under the rules the scrape applies.
         assert!(matches!(
             cleaned("requests_total", metric_name_char, sanitize_metric_name),
             Cow::Borrowed(_)
@@ -1095,8 +1067,6 @@ mod tests {
             Cow::Borrowed(WORKER_A)
         ));
 
-        // Every ASCII character and one beyond: first in a text, later in
-        // it, and behind a backslash.
         let texts: Vec<String> = (0..=0x7f_u8)
             .map(char::from)
             .chain(['é'])
@@ -1144,8 +1114,6 @@ mod tests {
         assert_eq!(workers, expected);
     }
 
-    /// The lines of the family `name` in a scrape: its `# HELP`, its `# TYPE`
-    /// and its samples.
     fn family<'t>(rendered: &'t str, name: &str) -> Vec<&'t str> {
         rendered
             .lines()
@@ -1160,17 +1128,21 @@ mod tests {
             .collect()
     }
 
-    /// What the exporter alone writes for `samples` of `apply_seconds`,
-    /// under the store's buckets.
-    fn exporter_alone(samples: &[f64]) -> String {
+    fn exporter_alone(name: &'static str, samples: &[f64]) -> String {
         let recorder = PrometheusBuilder::new()
             .set_buckets_for_metric(Matcher::Full(String::from("apply_seconds")), &[0.001, 0.01])
+            .and_then(|builder| {
+                builder.set_buckets_for_metric(
+                    Matcher::Full(String::from("apply_duration_seconds")),
+                    &DURATION_BOUNDS,
+                )
+            })
             .unwrap_or_else(|error| panic!("the buckets: {error}"))
             .build_recorder();
         let handle = recorder.handle();
         metrics::with_local_recorder(&recorder, || {
-            metrics::describe_histogram!("apply_seconds", "Time of an apply");
-            let series = histogram!("apply_seconds", "model" => "m");
+            metrics::describe_histogram!(name, "Time of an apply");
+            let series = histogram!(name, "model" => "m");
             for sample in samples {
                 series.record(*sample);
             }
@@ -1181,8 +1153,6 @@ mod tests {
     #[test]
     fn a_bucketed_family_reads_in_the_store_as_the_exporter_writes_it() {
         let lists: [&[f64]; 5] = [
-            // Under the first bound, on a bound, between two, on the last
-            // and over it.
             &[0.0005, 0.001, 0.005, 0.01, 0.5, 2.0],
             &[0.25, f64::NAN, 0.001],
             &[f64::INFINITY, 0.01],
@@ -1200,7 +1170,7 @@ mod tests {
                 }
             });
             assert!(!exporter.contains("apply_seconds"), "{exporter}");
-            let alone = exporter_alone(samples);
+            let alone = exporter_alone("apply_seconds", samples);
             assert_eq!(
                 family(&stored, "apply_seconds"),
                 family(&alone, "apply_seconds"),
@@ -1230,7 +1200,10 @@ mod tests {
         assert!(!exporter.contains("apply_seconds"), "{exporter}");
         assert_eq!(
             family(&stored, "apply_seconds"),
-            family(&exporter_alone(&[under, between, over]), "apply_seconds"),
+            family(
+                &exporter_alone("apply_seconds", &[under, between, over]),
+                "apply_seconds"
+            ),
             "{stored}"
         );
         assert_eq!(
@@ -1321,8 +1294,6 @@ mod tests {
 
     #[test]
     fn the_samples_of_many_threads_add_up_in_a_scrape() {
-        // Sums of powers of two are exact in any order: the first is under
-        // the first bound, the second under the last, the third over it.
         let samples = [0.000_976_562_5, 0.007_812_5, 0.5];
         // More threads than a series has stripes, so some share one.
         let threads = 3 * STRIPES;
@@ -1341,7 +1312,7 @@ mod tests {
                 }
             });
         });
-        let alone = exporter_alone(&samples.repeat(threads));
+        let alone = exporter_alone("apply_seconds", &samples.repeat(threads));
         assert_eq!(
             family(&stored, "apply_seconds"),
             family(&alone, "apply_seconds"),
@@ -1349,5 +1320,76 @@ mod tests {
         );
         let count = format!("apply_seconds_count{{model=\"m\"}} {}", 3 * threads);
         assert!(stored.lines().any(|line| line == count), "{stored}");
+    }
+
+    /// Halving or scanning, each sample counts in the cell a scan of the bounds in order gives.
+    #[test]
+    fn each_sample_counts_at_the_first_bound_it_is_no_greater_than() {
+        let mut shuffled = DURATION_BOUNDS;
+        shuffled.swap(10, 20);
+        for bounds in [
+            &DURATION_BOUNDS[..],
+            &shuffled,
+            &DURATION_BOUNDS[..10],
+            &[0.001, 0.01],
+        ] {
+            let samples = bounds
+                .iter()
+                .flat_map(|bound| [bound.next_down(), *bound, bound.next_up()])
+                .chain([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 0.0, 1e9]);
+            for sample in samples {
+                let cells = BucketCells::new(bounds.iter().copied(), 1);
+                cells.record(sample);
+                let first = bounds.iter().position(|bound| sample <= *bound);
+                let cell = first.unwrap_or(bounds.len());
+                assert_eq!(cells.count(cell), 1, "{sample} in {bounds:?}");
+            }
+        }
+    }
+
+    /// A stripe's sum starts a 64-byte line; its last cell stands before the next stripe. Run it
+    /// with `cargo test -p smg-worker --features runtime --lib every_stripe_of_the_cells`.
+    #[test]
+    fn every_stripe_of_the_cells_starts_a_64_byte_line_and_holds_every_cell() {
+        for bounds in 0..20 {
+            let cells = BucketCells::new(std::iter::repeat_n(1.0, bounds), STRIPES);
+            for stripe in 0..STRIPES {
+                let sum = cells
+                    .word(stripe, 0)
+                    .map(|sum| std::ptr::from_ref(sum).addr() % 64);
+                assert_eq!(sum, Some(0), "{bounds} bounds, stripe {stripe}");
+                let over = cells.word(stripe, 1 + bounds).map(std::ptr::from_ref);
+                let next = cells.word(stripe + 1, 0).map(std::ptr::from_ref);
+                assert!(over.is_some(), "{bounds} bounds, stripe {stripe}");
+                assert!(
+                    next.is_none() || over < next,
+                    "{bounds} bounds, stripe {stripe}"
+                );
+            }
+        }
+    }
+
+    /// The cells read as the exporter writes at the default duration bounds. Under callgrind in the
+    /// release profile, each road's outermost `HistogramFn::record`, inclusive, over its 256 calls
+    /// is one record.
+    #[test]
+    fn one_thread_at_the_default_duration_bounds_reads_as_the_exporter_writes() {
+        // One sample between bounds, two on a bound, one over every bound; every partial sum is exact.
+        let samples = [0.015_625, 1.0, 60.0, 8_192.0].repeat(64);
+        let series = store();
+        assert!(series.keep_histograms());
+        let (_, stored) = scrape(&series, || {
+            metrics::describe_histogram!("apply_duration_seconds", "Time of an apply");
+            let histogram = histogram!("apply_duration_seconds", "model" => "m");
+            for sample in &samples {
+                histogram.record(*sample);
+            }
+        });
+        let alone = exporter_alone("apply_duration_seconds", &samples);
+        assert_eq!(
+            family(&stored, "apply_duration_seconds"),
+            family(&alone, "apply_duration_seconds"),
+            "{stored}"
+        );
     }
 }

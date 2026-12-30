@@ -87,7 +87,6 @@ fn a_round_sends_a_fresh_batch_once_and_the_unacked_ops_every_tick() {
         [StreamMessageType::StreamBatch, StreamMessageType::CrdtBatch]
     );
 
-    // The same Arc again: the stream batch is consumed, the op is still unacked.
     send_round(
         &mut state,
         &batch,
@@ -99,7 +98,6 @@ fn a_round_sends_a_fresh_batch_once_and_the_unacked_ops_every_tick() {
     );
     assert_eq!(kinds(&mut rx), [StreamMessageType::CrdtBatch]);
 
-    // Acked: nothing left to send for this Arc.
     acked.write().merge_max(&CrdtWatermark::from_ops(&[first]));
     send_round(
         &mut state,
@@ -112,7 +110,6 @@ fn a_round_sends_a_fresh_batch_once_and_the_unacked_ops_every_tick() {
     );
     assert!(kinds(&mut rx).is_empty());
 
-    // A new round batch (fresh Arc) is sent again; frames are numbered in order.
     let next = round(&[("td:x", b"d")], &[], vec![]);
     send_round(&mut state, &next, Some("peer"), &acked, "me", &mut seq, &tx);
     let msg = rx.try_recv().expect("the fresh batch is sent");
@@ -132,7 +129,6 @@ fn a_round_before_the_peer_is_known_sends_the_ops_but_keeps_the_batch() {
     send_round(&mut state, &batch, None, &acked, "me", &mut seq, &tx);
     assert_eq!(kinds(&mut rx), [StreamMessageType::CrdtBatch]);
 
-    // Once the peer is learned the same Arc still counts as fresh.
     send_round(
         &mut state,
         &batch,
@@ -167,8 +163,6 @@ fn a_closed_sink_ends_the_round() {
     assert_eq!(outcome, RoundOutcome::Closed);
 }
 
-/// A sink with room for everything but stream batches, which it refuses as
-/// full after the first: the shape of a channel that fills mid-round.
 struct FullForStreamBatches {
     inner: mpsc::Sender<StreamMessage>,
     stream_batches_taken: AtomicUsize,
@@ -194,7 +188,7 @@ fn a_full_sink_drops_the_rest_of_the_stream_batches_and_the_ops_still_go_out() {
     };
     let acked = RwLock::new(CrdtWatermark::new());
     let mut state = SenderState::default();
-    // Six drain entries make two stream batches (five chunks per batch).
+    // Six entries make two stream batches at `DEFAULT_MAX_CHUNKS_PER_BATCH` (5).
     let keys: Vec<String> = (0..6).map(|i| format!("td:{i}")).collect();
     let drain: Vec<(&str, &[u8])> = keys.iter().map(|k| (k.as_str(), b"d".as_slice())).collect();
     let batch = round(&drain, &[], vec![op("worker:a", 1)]);
@@ -322,8 +316,6 @@ async fn a_stream_batch_reaches_the_mesh_kv_subscriber() {
     let outcome = handle_frame(msg1, &peer, "me", Some(&mesh_kv), &acked, &mut || 1, &tx).await;
     assert_eq!(outcome, Frame::Continue);
 
-    // A second batch on the same connection must share the same Arc<str>
-    // peer allocation rather than allocating per batch.
     let batch2 = round(&[("td:model-1", b"delta2")], &[], vec![]);
     let mut batches2 = build_peer_stream_batches(&batch2, "receiver");
     let msg2 = wrap_stream_batch(batches2.remove(0), 2, "");

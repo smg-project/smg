@@ -1,6 +1,3 @@
-//! Exercise Grand Central's lent trees with the gateway's `Host` implementations of
-//! classic eviction, placement sweeps, logging and metrics.
-
 use std::{
     sync::{Arc, OnceLock},
     thread,
@@ -20,13 +17,12 @@ use smg_worker::test_support::ready_worker;
 use super::*;
 use crate::{
     config::{types::PolicyConfig, RouterConfig},
-    policies::kv_index::index_backend::{KvIndex, WorkerBlocks},
+    kv_events::index_backend::{KvIndex, WorkerBlocks},
     routers::common::snapshot::WorkerRegistry,
 };
 
 const MODEL: &str = "llama";
 
-/// `max_tree_size` counts tokens. `every_secs` gives the pass interval in seconds.
 fn document(max_tree_size: usize, every_secs: u64) -> PolicySpec {
     let config = RouterConfig {
         policy: PolicyConfig::cache_aware(0.5, 32, 1.1, every_secs, max_tree_size),
@@ -36,7 +32,6 @@ fn document(max_tree_size: usize, every_secs: u64) -> PolicySpec {
 }
 
 /// Calls to this helper run outside a runtime, so no task follows the registry.
-/// Each page holds 16 tokens.
 fn owner(document: PolicySpec) -> Arc<LentTrees> {
     LentTrees::lend(&OnceLock::new(), &document, 16, &WorkerRegistry::new())
 }
@@ -45,7 +40,6 @@ fn cell(trees: Option<Arc<LentTrees>>) -> Arc<OnceLock<Arc<LentTrees>>> {
     Arc::new(trees.map_or_else(OnceLock::new, OnceLock::from))
 }
 
-/// `max_size` is in tokens and `sweep_s` in seconds.
 fn entry(max_size: u64, sweep_s: u32) -> IndexSpec {
     let mut index = IndexSpec::default();
     index.max_size = max_size;
@@ -66,7 +60,6 @@ fn filled(trees: &LentTrees, model: &str) -> Arc<TokenTree> {
 /// The string tree counts 64 characters plus 1,024 for the node each text creates.
 const TEXT_NODE: usize = 1_088;
 
-/// Distinct first characters force a separate node for each text.
 fn worded(trees: &LentTrees, model: &str) -> Arc<StringTree> {
     let tree = trees.string_tree(model);
     for text in 0..8_u32 {
@@ -76,8 +69,6 @@ fn worded(trees: &LentTrees, model: &str) -> Arc<StringTree> {
     tree
 }
 
-/// At `sweep_s = u32::MAX` no size pass runs. If `max_size < u64::MAX`, the store's first
-/// token tree warns once, listing exactly the tree entries with those settings.
 #[test]
 fn a_size_no_pass_holds_is_said_when_its_trees_are_lent() {
     use crate::observability::logging::test_support::every_line;
@@ -120,7 +111,6 @@ fn a_size_no_pass_holds_is_said_when_its_trees_are_lent() {
     });
 }
 
-/// Retirement must zero the gauges because the store's pass stops refreshing them.
 #[test]
 fn a_store_that_is_let_go_leaves_its_models_gauges_at_nothing() {
     use crate::observability::metrics::test_support::render_with_recorder;
@@ -165,6 +155,55 @@ fn a_store_that_is_let_go_leaves_its_models_gauges_at_nothing() {
 }
 
 #[test]
+fn the_copies_trees_and_maps_are_held_to_their_bounds_and_show_no_size() {
+    use crate::observability::metrics::test_support::render_with_recorder;
+
+    let trees = ModelTrees::new(16);
+    let (text, tokens) = (
+        trees.string_tree_or_new(MODEL),
+        trees.token_tree_or_new(MODEL),
+    );
+    text.insert_text(&"x".repeat(64), "http://a:1");
+    tokens.insert_tokens(&head(1), "http://a:1");
+    let maps = ModelPlacements::new();
+    let map = maps.get_or_new(MODEL);
+    placed(&map, 1, "http://a:1", Instant::now());
+    let shown = render_with_recorder(|| {
+        Host::<true>.hold_to_size(&trees, 1_000_000, Duration::MAX);
+        Host::<true>.sweep(&maps, Duration::from_secs(60), Instant::now());
+    });
+    for series in [
+        "smg_cache_tree_chars",
+        "smg_cache_tree_tokens",
+        "smg_cache_placement_entries",
+    ] {
+        assert!(shown.contains(series), "{series}:\n{shown}");
+    }
+
+    let later = Instant::now() + Duration::from_secs(61);
+    let copies = render_with_recorder(|| {
+        Host::<false>.hold_to_size(&trees, 1_000_000, Duration::MAX);
+        assert_ne!((text.total_char_size(), tokens.total_token_size()), (0, 0));
+        Host::<false>.hold_to_size(&trees, 0, Duration::MAX);
+        Host::<false>.sweep(&maps, Duration::from_secs(60), later);
+        for tree in [LentTree::Token, LentTree::String] {
+            Host::<false>.tree_let_go(MODEL, tree);
+        }
+        Host::<false>.map_let_go(MODEL);
+    });
+    assert!(!copies.contains("smg_cache"), "{copies}");
+    assert_eq!((text.total_char_size(), tokens.total_token_size()), (0, 0));
+    assert!(map.is_empty());
+
+    text.insert_text(&"x".repeat(64), "http://a:1");
+    tokens.insert_tokens(&head(1), "http://a:1");
+    for _ in 0..2 {
+        Host::<false>.hold_to_size(&trees, 1_000_000, Duration::ZERO);
+    }
+    assert_eq!((text.total_char_size(), tokens.total_token_size()), (0, 0));
+}
+
+#[test]
 fn the_monitors_index_and_block_size_are_read_through_the_one_object() {
     let monitor = Arc::new(KvEventMonitor::new());
     let index = Arc::new(KvIndex::chain());
@@ -188,16 +227,14 @@ fn the_monitors_index_and_block_size_are_read_through_the_one_object() {
     assert_eq!(caches.block_size("another"), None);
 }
 
-/// Holder lifetime and sweep interval are in seconds.
 fn hashed(ttl_s: u32, sweep_s: u32) -> IndexSpec {
     let mut index = IndexSpec::default();
     index.kind = IndexKind::Hash;
-    index.ttl_s = ttl_s;
+    index.ttl_s = Some(ttl_s);
     index.sweep_s = sweep_s;
     index
 }
 
-/// A prompt of 32 tokens no other `prompt` begins with.
 fn head(prompt: u32) -> Vec<u32> {
     (prompt * 1_000..prompt * 1_000 + 32).collect()
 }
@@ -215,7 +252,6 @@ fn placed(map: &PlacementMap, prompt: u32, worker: &str, at: Instant) {
     );
 }
 
-/// Read all holders at the same 16-token boundary as `placed`, including expired ones.
 fn held(map: &PlacementMap, prompt: u32) -> Vec<String> {
     let key = (16, hash_token_head(None::<[u32; 2]>, &head(prompt)[..16]));
     let names = map.get(&key).map(|holders| {
@@ -226,8 +262,6 @@ fn held(map: &PlacementMap, prompt: u32) -> Vec<String> {
     names.unwrap_or_default()
 }
 
-/// At `sweep_s = u32::MAX` the first map warns once per unswept store, listing exactly the
-/// hash entries with its TTL and cadence. Classic `with_config` skips sweeps silently at zero.
 #[test]
 fn a_store_no_sweep_bounds_is_said_when_its_first_map_is_lent() {
     use crate::observability::logging::test_support::every_line;
@@ -244,7 +278,7 @@ fn a_store_no_sweep_bounds_is_said_when_its_first_map_is_lent() {
     stated.index.insert("swept*".to_owned(), hashed(60, 1));
     stated.index.insert("longer*".to_owned(), hashed(90, 1));
     let mut tree = entry(1_000, u32::MAX);
-    tree.ttl_s = 60;
+    tree.ttl_s = Some(60);
     stated.index.insert("tree*".to_owned(), tree);
     let maps = owner(stated);
     maps.placement_map("swept-a");
@@ -267,7 +301,6 @@ fn a_store_no_sweep_bounds_is_said_when_its_first_map_is_lent() {
     });
 }
 
-/// The classic pass measures token trees in tokens and string trees in characters plus node cost.
 #[test]
 fn a_stores_timer_holds_its_trees_to_size_by_the_classic_pass() {
     let trees = owner(document(128, 1));
@@ -308,7 +341,7 @@ fn a_stores_timer_drops_a_holder_past_its_lifetime_by_the_classic_sweep() {
 
 #[test]
 fn the_empty_model_name_is_kept_under_the_classic_policys_name() {
-    assert_eq!(Host.unnamed_key(), UNKNOWN_MODEL_ID);
+    assert_eq!(Host::<true>.unnamed_key(), UNKNOWN_MODEL_ID);
     let trees = owner(document(1_000, 0));
     let unnamed = trees.token_tree("");
     assert!(Arc::ptr_eq(&unnamed, &trees.token_tree(UNKNOWN_MODEL_ID)));
@@ -318,13 +351,12 @@ fn the_empty_model_name_is_kept_under_the_classic_policys_name() {
     assert!(Arc::ptr_eq(&map, &trees.placement_map(UNKNOWN_MODEL_ID)));
 }
 
-/// The owner emits `NoRuntime` itself. Inject `PurgePanicked` without making a gateway pass panic.
 #[test]
 fn the_owners_other_words_are_this_gateways_lines_at_their_levels() {
     use crate::observability::logging::test_support::every_line;
     let logs = every_line();
     drop(owner(document(1_000, 0)));
-    Host.says(TreeWord::PurgePanicked);
+    Host::<true>.says(TreeWord::PurgePanicked);
     const LINES: [&str; 2] = [
         "DEBUG smg::policies::lent_trees: No runtime is entered: no task takes a worker that leaves out of the lent trees and placement maps",
         "ERROR smg::policies::lent_trees: A purge of the lent trees and placement maps panicked: no worker that leaves is taken out of them from here on",
@@ -339,7 +371,6 @@ fn the_owners_other_words_are_this_gateways_lines_at_their_levels() {
 }
 
 /// Overflow the channel before the owner's task wakes so both listeners miss the same events.
-/// The blocking thread that logs the purge keeps the test subscriber for its lifetime.
 #[test]
 fn events_that_went_unheard_are_this_gateways_line_with_their_count() {
     use tokio::sync::broadcast::error::TryRecvError;

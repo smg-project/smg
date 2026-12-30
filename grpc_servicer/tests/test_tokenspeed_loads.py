@@ -197,3 +197,41 @@ class TestLoadRecord:
 
     def test_no_fresh_snapshot_means_no_record(self, loads_mod):
         assert loads_mod.load_record([], 0, max_total_num_tokens=1, max_running_requests=1) is None
+
+    def test_lookup_matches_load_record_and_keeps_first_duplicate(self, loads_mod):
+        snaps = self._snapshots()
+        dup = SimpleNamespace(
+            dp_rank=1,
+            num_running_reqs=99,
+            num_waiting_reqs=0,
+            num_active_pages=1,
+            num_used_pages=1,
+            max_total_pages=16,
+        )
+        all_snaps = [*snaps, dup]
+        lookup = loads_mod.load_record_lookup(
+            all_snaps, max_total_num_tokens=16384, max_running_requests=16, dp_rank_count=4
+        )
+        for rank in (0, 1, 7, None):
+            expected = loads_mod.load_record(
+                all_snaps, rank, max_total_num_tokens=16384, max_running_requests=16
+            )
+            got = lookup(rank)
+            if expected is None:
+                assert got is None
+            else:
+                if "dp_rank_count" in expected.DESCRIPTOR.fields_by_name:
+                    expected.dp_rank_count = 4
+                if "dp_rank_mask" in expected.DESCRIPTOR.fields_by_name:
+                    expected.dp_rank_mask = 0b1111
+                assert got == expected
+        wide = loads_mod.load_record_lookup(
+            snaps, max_total_num_tokens=16384, max_running_requests=16, dp_rank_count=65
+        )(0)
+        assert wide is not None
+        if "dp_rank_count" in wide.DESCRIPTOR.fields_by_name:
+            assert wide.dp_rank_count == 65
+        if "dp_rank_mask" in wide.DESCRIPTOR.fields_by_name:
+            assert not wide.HasField("dp_rank_mask")
+        empty = loads_mod.load_record_lookup([], max_total_num_tokens=1, max_running_requests=1)
+        assert empty(0) is None and empty(None) is None

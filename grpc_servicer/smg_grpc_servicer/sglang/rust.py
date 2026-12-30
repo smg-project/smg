@@ -111,6 +111,7 @@ from smg_grpc_servicer.sglang.compat import (
     kv_events_supports_bind,
     parse_kv_bind,
     redact_engine_secrets,
+    resolve_auto_parsers,
     resolve_server_args,
     resolved_server_args,
 )
@@ -791,9 +792,7 @@ def server_facts(server_args: Any, model_config: Any | None = None) -> dict[str,
     # cannot enforce before the scheduler.
     grammar_backend = sglang_grammar_backend(server_args)
     grammar_backend_entry(args_dict, grammar_backend)
-    # The vocabulary of structural-tag nodes that backend takes, when the
-    # xgrammar installed beside the engine predates the current one: the
-    # Router spells such a worker's structural tags in the older vocabulary.
+    # The vocabulary of structural-tag nodes that backend takes.
     structural_tag_vocabulary_entry(args_dict, grammar_backend)
     try:
         from sglang.version import __version__ as sglang_version
@@ -1014,6 +1013,7 @@ def launch_scheduler_ranks(
     ensure_spawn_start_method("SGLang scheduler")
     load_plugins()
     server_args.check_server_args()
+    resolve_auto_parsers(server_args)
     # This process fills the tokenizer manager's role for argument resolution
     # only; the ranks publish their own records when they start.
     publish(server_args, role="tokenizer")
@@ -1376,8 +1376,10 @@ class SglangLauncher(RustLauncher):
     def facts(self, args: Any) -> dict[str, Any]:
         """Share the resolved model config between model facts and the wire dtype label."""
         # Resolve after kv_events_default mutated args (if unsealed) so both
-        # advertised facts and warmup_inputs see SGLang's resolved values.
+        # advertised facts and warmup_inputs see SGLang's resolved values,
+        # an ``auto`` parser's detected name among them.
         resolve_server_args(args)
+        resolve_auto_parsers(args)
         model_config = _model_config(args)
         return {**model_facts(args, model_config), **server_facts(args, model_config)}
 

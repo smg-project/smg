@@ -1,9 +1,18 @@
 # The picker draws a worker by its score under a temperature, among the
-# workers the overload verdict leaves open.
+# workers under the load limit of 8 waiting requests.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   tempered:
     filter: [has-capacity]
     score: [least-load]
     pick:
       best-with-temperature: { temperature: 1 }
+bindings:
+  - match: { model: "*" }
+    profile: tempered
+    admission: worker_load

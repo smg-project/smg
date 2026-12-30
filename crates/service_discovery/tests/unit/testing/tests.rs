@@ -1,7 +1,5 @@
 use super::*;
 
-/// The double refuses an addition as the job port says a host's queue
-/// does: under a registration of the address, and under no other job.
 #[tokio::test]
 async fn an_addition_is_refused_under_a_registration_alone() {
     let (_host, jobs) = TestHost::recording();
@@ -53,7 +51,6 @@ async fn delayed_create_only_registration_preserves_manual_worker_at_release() {
     );
     assert!(host.registry.get_by_url(url).is_none());
 
-    // Manual operator claims the URL while the CreateOnly discovery job is delayed.
     let mut manual_spec = WorkerSpec::new(url);
     manual_spec
         .labels
@@ -62,7 +59,6 @@ async fn delayed_create_only_registration_preserves_manual_worker_at_release() {
         .register(Arc::new(BasicWorkerBuilder::from_spec(manual_spec).build()))
         .expect("manual worker registers");
 
-    // Releasing the delayed CreateOnly job must NOT overwrite the manual worker.
     jobs.release(url);
     let kept = host.registry.get_by_url(url).expect("worker present");
     assert_eq!(

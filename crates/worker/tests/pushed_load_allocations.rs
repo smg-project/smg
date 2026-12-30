@@ -1,6 +1,3 @@
-//! Allocation calls made while a load report is taken in: a pushed record
-//! converted, a report copied, a polled answer read.
-
 #![cfg(feature = "proto")]
 #![expect(
     unsafe_code,
@@ -62,9 +59,6 @@ fn an_unnamed_record_converts_without_allocating() {
     assert_eq!(calls, 0);
 }
 
-/// The load monitor copies a worker's report at each publish. A copy of a
-/// rank's report takes the list's own block and no string: the names and
-/// the units are shared.
 #[test]
 fn a_copy_of_a_named_report_allocates_its_list_alone() {
     let value = |name: &str, unit: &str, value: f64| NamedValue {
@@ -91,8 +85,6 @@ fn a_copy_of_a_named_report_allocates_its_list_alone() {
     assert_eq!(calls, 1);
 }
 
-/// The load monitor reads a polled answer's named values where they lie
-/// in its text: a value costs its two strings, and the list its one block.
 #[test]
 fn a_read_of_a_polled_answer_allocates_its_strings_and_its_list() {
     let answer = r#"{"dp_rank":0,"num_running_reqs":13,"values":[

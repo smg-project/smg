@@ -1,6 +1,3 @@
-//! Shared fixtures for an in-process `PolicyPlugin` (`support::grpc_plugin`).
-//! To force a miss without racing the deadline, tests can silence the plugin
-//! or delay its answer by several frames.
 #![expect(
     clippy::expect_used,
     reason = "the served plugin, the certificates and the loads run inside the tests; a failure there is the test's failure"
@@ -62,9 +59,7 @@ mod stages;
 #[path = "grpc_plugin_cases/stream.rs"]
 mod stream;
 
-/// Allow ample time for a round trip under load, both at connect and for expected answers.
 const BUDGET_MICROS: u32 = 5_000_000;
-/// The 20 ms decision budget for tests that deliberately miss a deadline.
 const SHORT_MICROS: u32 = 20_000;
 
 fn runtime() -> Arc<Runtime> {
@@ -83,7 +78,6 @@ fn spec(served: &TestPlugin, name: &str) -> GrpcPluginSpec {
     spec.connect_micros = BUDGET_MICROS;
     // An unset plugin budget would select the default frame.
     spec.budget_micros = BUDGET_MICROS;
-    // Lifecycle tests send these events. Decisions read none of them.
     spec.observes = EventSet::ALL;
     spec
 }
@@ -92,7 +86,6 @@ fn load(runtime: &Arc<Runtime>, served: &TestPlugin, name: &str) -> Arc<Plugin> 
     Plugin::load(runtime, spec(served, name)).expect("the plugin loads")
 }
 
-/// Report each retry so runs affected by a possible runner delay can be counted.
 #[expect(
     clippy::print_stdout,
     reason = "a try that is made again reports it on stdout under --nocapture"
@@ -101,8 +94,7 @@ fn made_again(case: &str, why: &str) {
     println!("{case}: made again in this run: {why}");
 }
 
-/// A passing test can skip a count if the runner delayed it. Write directly to stderr
-/// so the harness cannot capture the only record of the skipped assertion.
+/// Write directly to stderr so the harness cannot capture the only record of the skipped assertion.
 fn excused(case: &str, why: &str) {
     use std::io::Write as _;
 
@@ -112,19 +104,14 @@ fn excused(case: &str, why: &str) {
     ));
 }
 
-/// Match the I/O thread's sleep between timestamps while a frame is in flight.
+/// These two match the host's `WITNESS_TICK` and `PROMISE_MICROS` in `plugins/grpc/runtime.rs`.
 const A_TICK: Duration = Duration::from_millis(1);
 
-/// A wake this late matches the I/O thread's stall threshold.
 const A_HOLD: Duration = Duration::from_millis(4);
 
-/// Between rounds the deciding thread sleeps one tick, like the I/O thread, and measures
-/// how late it wakes. This checks for runner delays independently of the plugin counts under
-/// test. Time off CPU during a decision includes the normal wait for the plugin.
 #[derive(Debug, Default)]
 struct Wakes {
     slept: u32,
-    /// Ticks that woke at least [`A_HOLD`] late.
     late: u32,
     latest: Duration,
 }
@@ -139,9 +126,6 @@ impl Wakes {
         self.latest = self.latest.max(late);
     }
 
-    /// The 10% cutoff lies between two observations on one core. With heavier neighbours,
-    /// I/O stalled on nearly every frame and at least a quarter of ticks woke late.
-    /// With peers, I/O seldom stalled and fewer than one in thirty ticks woke late.
     fn of_a_held_runner(&self) -> bool {
         self.late > 0 && self.late * 10 >= self.slept
     }
@@ -150,9 +134,8 @@ impl Wakes {
 #[cfg(feature = "wasm")]
 const GUEST_LOADS: u32 = 10;
 
-/// As in `wasm_plugin::loaded`, these tests require a successful load but do not time it.
-/// The host uses wall time for `init` without watching CPU time, so a runner delay
-/// can interrupt even an idle guest. The final attempt must succeed.
+/// The host uses wall time for `init`, so a runner delay can interrupt even an idle guest; the
+/// final attempt must succeed.
 #[cfg(feature = "wasm")]
 fn guest_loaded(runtime: &Arc<wasm::Runtime>, spec: &wasm::PluginSpec) -> Arc<wasm::Plugin> {
     use smg_grand_central::plugins::wasm;
@@ -176,7 +159,6 @@ fn guest_loaded(runtime: &Arc<wasm::Runtime>, spec: &wasm::PluginSpec) -> Arc<wa
 }
 
 /// Use only if this is the sole profile binding the plugin in this build.
-/// With `fallbacks`, selected stages fall back to the built-ins used elsewhere.
 fn profile_of(plugin: &Arc<Plugin>, stages: u32, fallbacks: bool) -> Profile {
     bound_profile(plugin.bind(), stages, fallbacks)
 }
@@ -210,7 +192,6 @@ fn profile(plugin: &Arc<Plugin>, stages: u32) -> Profile {
     profile_of(plugin, stages, true)
 }
 
-/// The picker sends its frame at pick time with the decision budget remaining then.
 fn filter_then_picker(filter: &Arc<Plugin>, picker: &Arc<Plugin>) -> Profile {
     let healthy: Option<Box<dyn Filter>> = Some(Box::new(Healthy));
     let best: Option<Box<dyn Picker>> = Some(Box::new(Best));
@@ -291,8 +272,6 @@ fn decide_short(engine: &Engine, candidates: &[Candidate], seed: u64) -> Decisio
     decide_with(engine, &short, candidates)
 }
 
-/// Count answers and misses, including `unread` misses too short to tell whether I/O ran.
-/// Cold streams, window refusals and I/O stalls provide no sample.
 fn decide_until_judged(
     engine: &Engine,
     plugin: &Plugin,

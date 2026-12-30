@@ -38,8 +38,6 @@ fn request(uri: &str) -> Request<Body> {
         .expect("request")
 }
 
-/// The response `build`'s router streams at `uri`, its first chunk `first`
-/// already sent; the sender keeps the stream open until the test drops it.
 async fn streamed(
     build: fn(Body) -> Router,
     uri: &str,
@@ -52,7 +50,6 @@ async fn streamed(
     (response, tx)
 }
 
-/// `/stream` hands out `body` once; `/slow` never answers.
 fn app(body: Body) -> Router {
     let slot = Arc::new(Mutex::new(Some(body)));
     Router::new()
@@ -78,8 +75,6 @@ fn app(body: Body) -> Router {
         .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()))
 }
 
-/// `/relay` answers with `body` under a `Content-Length` of nine bytes,
-/// as the HTTP relay answers an upstream that declared one.
 fn relay_app(body: Body) -> Router {
     let slot = Arc::new(Mutex::new(Some(body)));
     Router::new()
@@ -105,9 +100,8 @@ fn relay_app(body: Body) -> Router {
 
 #[tokio::test]
 async fn a_body_under_a_content_length_dropped_after_its_declared_bytes_logs_no_client_close() {
-    // On HTTP/1.1 the server stops asking for frames once the declared
-    // bytes are out and drops the body: sent in full, not a client that
-    // left.
+    // On HTTP/1.1 the server stops asking for frames once the declared bytes are out and drops the
+    // body: sent in full, not a client that left.
     let sink = ResponseLines::default();
     let _subscriber = test_subscriber(sink.clone());
     let (response, tx) = streamed(relay_app, "/relay", b"data: x\n\n").await;
@@ -124,8 +118,6 @@ async fn a_body_under_a_content_length_dropped_after_its_declared_bytes_logs_no_
 
 #[tokio::test]
 async fn a_body_under_a_content_length_dropped_before_its_declared_bytes_logs_a_client_close() {
-    // The other side of the declared-length rule: the client left with
-    // the body short of its declared bytes.
     let sink = ResponseLines::default();
     let _subscriber = test_subscriber(sink.clone());
     let (response, tx) = streamed(relay_app, "/relay", b"data:").await;

@@ -1,9 +1,9 @@
-//! A queued stop or a closed channel takes priority over an immediate retake after a leave.
 //! Queue the words before startup to keep the test independent of thread scheduling.
+
+use std::io;
 
 use super::*;
 
-/// Dropping the in-process election lets the loop exit through the closed stop channel.
 #[test]
 fn an_election_dropped_without_a_stop_gives_the_lease_up_and_ends() {
     let mut lease = MemoryLease::new();
@@ -105,7 +105,6 @@ fn a_panicking_step_closes_its_fence_and_releases_before_the_thread_ends() {
     );
 }
 
-/// The door holds a weak reference. After shutdown it still checks terms but cannot send them.
 #[test]
 fn an_election_dropped_while_a_door_is_held_gives_the_lease_up_and_ends() {
     let mut lease = MemoryLease::new();
@@ -142,15 +141,11 @@ fn an_election_dropped_while_a_door_is_held_gives_the_lease_up_and_ends() {
 }
 
 struct Stop {
-    /// Release start times relative to the instant before sending the stop. A host pause
-    /// can only increase these offsets.
     releases: Vec<Duration>,
-    /// How long after the stop the thread had ended.
     took: Duration,
     free: bool,
 }
 
-/// The log already followed term 5, so the first take at term 1 must leave in the same step.
 #[test]
 fn a_stop_queued_behind_the_logs_leave_ends_the_loop_with_no_further_take() {
     let name = "a@127.0.0.1:1";
@@ -175,7 +170,6 @@ fn a_stop_queued_behind_the_logs_leave_ends_the_loop_with_no_further_take() {
     assert_eq!(lines_with(&text, ": leading"), 0, "{text}");
 }
 
-/// Term 7 follows the stop and must never reach the standing.
 #[test]
 fn a_stop_queued_behind_a_words_leave_ends_the_loop_with_no_further_take() {
     let name = "a@127.0.0.1:1";
@@ -222,7 +216,6 @@ fn a_stop_queued_behind_a_said_terms_leave_ends_the_loop_with_no_further_take() 
     assert_eq!(lines_with(&text, ": leading"), 1, "{text}");
 }
 
-/// The hand-over leaves no lease for the term 7 word to release, but the term still counts.
 #[test]
 fn a_stop_queued_behind_a_hand_over_and_a_said_term_ends_the_loop_with_no_further_take() {
     let name = "a@127.0.0.1:1";
@@ -270,11 +263,158 @@ fn a_channel_closed_behind_a_hand_over_ends_the_loop_with_no_further_take() {
     assert_eq!(lines_with(&text, ": leading"), 1, "{text}");
 }
 
-/// Log a move under the term held. Stopping empty-handed or releasing successfully logs no move.
+#[test]
+fn a_stop_queued_behind_a_named_successor_ends_the_loop_with_no_take() {
+    let leader = "x@127.0.0.1:9";
+    let held = LeaseRecord {
+        holder: leader.to_owned(),
+        term: 1,
+        acquired_at_micros: 1,
+        renewed_at_micros: 1,
+        duration_ms: 60_000,
+        ..LeaseRecord::default()
+    };
+    let released = LeaseRecord {
+        holder: String::new(),
+        term: 1,
+        acquired_at_micros: 1,
+        renewed_at_micros: 2,
+        duration_ms: 30_000,
+        released_by: Some((leader.to_owned(), 1)),
+    };
+    let take = held.take();
+    for closed in [false, true] {
+        let lease = Losable::default();
+        lease.put(&held);
+        lease.ahead([Ahead::Read(None), Ahead::Read(Some(released.clone()))]);
+        let store = Arc::new(MemoryStore::new());
+        let elector = Elector::new(Box::new(lease.clone()), "a@127.0.0.1:1", unhurried())
+            .expect("the settings are in order");
+        let (standing, stood) = watch::channel(ElectionObservation::default());
+        let mut ahead = vec![Word::Named(true, 1, take.clone())];
+        if !closed {
+            ahead.push(Word::Stop);
+        }
+        let looping = looping_on(elector, Arc::clone(&store), standing, ahead, closed);
+        let text = looping.ended();
+        assert_eq!(store.term(), 0, "closed={closed}: {text}");
+        assert_eq!(lease.landed(), 0, "closed={closed}: {text}");
+        assert_eq!(
+            *stood.borrow(),
+            ElectionObservation {
+                holder: String::new(),
+                term: 1,
+                looked: true,
+                takeovers: [0; 2],
+            },
+            "closed={closed}: {text}"
+        );
+    }
+}
+
+struct LandsAcquireThenErrors {
+    lease: MemoryLease,
+    errored: bool,
+}
+
+impl LeaseBackend for LandsAcquireThenErrors {
+    fn read(&mut self) -> Result<Option<LeaseRecord>, ElectError> {
+        self.lease.read()
+    }
+
+    fn write(
+        &mut self,
+        expected: Option<&LeaseRecord>,
+        record: &LeaseRecord,
+    ) -> Result<ConditionalWriteOutcome, ElectError> {
+        let outcome = self.lease.write(expected, record)?;
+        if !self.errored && outcome == ConditionalWriteOutcome::Done && !record.is_released() {
+            self.errored = true;
+            return Err(ElectError::Io {
+                place: self.place(),
+                source: io::Error::other("reply lost after commit"),
+            });
+        }
+        Ok(outcome)
+    }
+
+    fn place(&self) -> String {
+        self.lease.place()
+    }
+}
+
+#[test]
+fn a_stop_behind_a_delayed_nomination_releases_a_landed_pending_take() {
+    let leader = "x@127.0.0.1:9";
+    let take = Take {
+        holder: leader.to_owned(),
+        stamp: 1,
+    };
+    for (waits_required, expected_term, expected_wait_ms) in
+        [(false, 2_u64, 0_u64), (true, 1, 120_000)]
+    {
+        let mut lease = MemoryLease::new();
+        if !waits_required {
+            let released = LeaseRecord {
+                holder: String::new(),
+                term: 1,
+                acquired_at_micros: 1,
+                renewed_at_micros: 2,
+                duration_ms: 0,
+                released_by: Some((leader.to_owned(), 1)),
+            };
+            assert_eq!(
+                lease.write(None, &released).expect("seed"),
+                ConditionalWriteOutcome::Done
+            );
+        }
+        let store = Arc::new(MemoryStore::new());
+        let elector = Elector::new(
+            Box::new(LandsAcquireThenErrors {
+                lease: lease.clone(),
+                errored: false,
+            }),
+            "a@127.0.0.1:1",
+            unhurried(),
+        )
+        .expect("the settings are in order");
+        let fence = elector.fence();
+        let (standing, _stood) = watch::channel(ElectionObservation::default());
+        let ahead = vec![Word::Named(true, 1, take.clone()), Word::Stop];
+        let looping = looping_behind(elector, Arc::clone(&store), standing, ahead);
+        let text = looping.ended();
+        assert_eq!(store.term(), 0, "waits={waits_required}: {text}");
+        assert_eq!(
+            fence.leader_term(Instant::now()),
+            None,
+            "waits={waits_required}: {text}"
+        );
+        let record = lease.read().expect("read").expect("record");
+        assert!(record.is_released(), "waits={waits_required}: {record:?}");
+        assert_eq!(
+            record.term, expected_term,
+            "waits={waits_required}: {record:?}"
+        );
+        assert_eq!(
+            record.released_by,
+            Some(("a@127.0.0.1:1".to_owned(), expected_term)),
+            "waits={waits_required}: {record:?}"
+        );
+        if waits_required {
+            assert!(
+                (expected_wait_ms.saturating_sub(1_000)..=expected_wait_ms)
+                    .contains(&record.duration_ms),
+                "waits={waits_required}: {record:?}"
+            );
+        } else {
+            assert_eq!(record.duration_ms, 0, "waits={waits_required}: {record:?}");
+        }
+    }
+}
+
 #[test]
 fn a_stop_that_finds_the_lease_moved_says_so_and_releases_nothing() {
     const MOVED: &str = "the lease moved; the fence is closed";
-    // Stop before the next renewal can discover the move.
     let settings = ElectionSettings {
         duration: Duration::from_secs(60),
         renew_period: Duration::from_secs(20),
@@ -325,7 +465,6 @@ fn a_stop_that_finds_the_lease_moved_says_so_and_releases_nothing() {
     assert!(text.contains("the lease is released"), "{text}");
 }
 
-/// A term 9 release wins the race with the stop's write. Only the reread sees that term.
 #[test]
 fn a_release_read_again_at_a_stop_is_counted_by_the_last_standing() {
     let store = Losable::default();
@@ -403,12 +542,10 @@ fn a_release_that_fails_is_tried_again_a_renew_period_after_it_began() {
 }
 
 fn failed_releases_tried_again() {
-    // After three failed releases the loop leaves the lease to expire.
     let period = Duration::from_secs(2);
     let stop = stopped_over(u32::MAX, period, period);
     assert_eq!(stop.releases.len(), 3);
     assert!(!stop.free);
-    // Even on a stalled host, release attempts must start at least one renew period apart.
     assert!(
         stop.releases[1] >= period && stop.releases[2] >= period * 2,
         "the releases began {:?} after the stop",
@@ -480,8 +617,6 @@ fn two_candidates_hand_over_at_a_stop() {
     wait_for("the second's first look", fences, || {
         second_stood.borrow().looked
     });
-    // A pause longer than the lease can let the second candidate take it before we read
-    // its first observation.
     let (holder, term) = {
         let look = second_stood.borrow();
         (look.holder.clone(), look.term)
@@ -493,7 +628,7 @@ fn two_candidates_hand_over_at_a_stop() {
     assert_eq!(second_store.term(), 0, "a follower holds no term");
 
     first_running.stop();
-    // Set the store term before stamping the fence so the log rejects the old leader's events.
+    // The take raises the store term before stamping the fence, so both read 2 once it opens.
     wait_for("the hand-over", fences, || {
         second_fence.leader_term(Instant::now()) == Some(2) && second_store.term() == 2
     });
@@ -510,7 +645,6 @@ fn two_candidates_hand_over_at_a_stop() {
         "a stopped replica names nobody"
     );
 
-    // The stopped replica must never retake the lease.
     second_running.stop();
     ended(second_running);
     assert_eq!(second_fence.leader_term(Instant::now()), None);

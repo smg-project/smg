@@ -1,14 +1,3 @@
-//! Process-wide peak memory pin for Pixtral's one-pass wire under an 8-thread
-//! `Parallelism::Pool`. Lives in its own integration test binary so it owns the
-//! process-wide parallelism mode without racing `alloc_pins` (`Inline`) or
-//! `parallelism_pool` (`Pool(3)`).
-//!
-//! Measures a batch the one-pass road serves while `images[0]` resizes on the
-//! pool (`[3840x2160 RGB8, 1024x576 RGB8]`, both targeting `576x1024`),
-//! asserting the whole-process large-buffer peak stays at or below the two-pass
-//! road's on both `bfloat16` and `float32`. Also confirms that batches with a
-//! resizing or converting trailing image (`2x 3840x2160` RGB8, `2x 150x1000`
-//! grayscale) decline to two-pass (`None`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
 mod common;
@@ -44,13 +33,10 @@ fn pixtral_one_pass_batch_under_eight_thread_pool_stays_within_two_pass_peak() {
     );
 
     let processor = PixtralProcessor::new();
-    // Run a resizing image first so pooled resize tasks execute and build the
-    // lazy 8-thread pool before any measured window begins.
     let warm = DynamicImage::ImageRgb8(RgbImage::new(2048, 1536));
     drop(processor.preprocess(&[&warm]).expect("warm pool"));
-    // The pool does not wait for its workers to start, and each worker names
-    // itself as it starts: give late starters a bounded moment, then require
-    // exactly eight.
+    // The pool does not wait for its workers to start, and each worker names itself as it starts,
+    // so late starters get a bounded moment before requiring exactly eight.
     #[cfg(target_os = "linux")]
     {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -65,8 +51,6 @@ fn pixtral_one_pass_batch_under_eight_thread_pool_stays_within_two_pass_peak() {
         );
     }
 
-    // Confirm the default processor's target shape for 3840x2160 so the
-    // trailing RGB8 image matches it exactly and passes through.
     let rgb4k = DynamicImage::ImageRgb8(RgbImage::new(3840, 2160));
     let single = processor.preprocess(&[&rgb4k]).expect("single 4k resize");
     let target_shape = single.encoder_input.shape();
@@ -111,9 +95,6 @@ fn pixtral_one_pass_batch_under_eight_thread_pool_stays_within_two_pass_peak() {
         );
     }
 
-    // Batches with a resizing or converting trailing image decline to the
-    // two-pass road by `batch_tail_allocates` (routing check only; their peak
-    // is the two-pass road's by construction).
     let gray150 = DynamicImage::ImageLuma8(GrayImage::new(150, 1000));
     for (label, batch) in [
         ("2x 3840x2160 rgb", [&rgb4k, &rgb4k]),

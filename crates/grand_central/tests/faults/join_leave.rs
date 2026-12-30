@@ -1,9 +1,3 @@
-//! An engine listed at the controller's discovery file and taken off it again,
-//! timed from each rename of the file to the first and the last request the
-//! gateway places on it. The engine is unlisted at its first request, so its
-//! leave can overlap the end of its join. `SMG_GC_FAULTS_FAST` runs one round
-//! at the least interval.
-
 use std::{
     ffi::OsStr,
     future::{ready, Future},
@@ -21,12 +15,9 @@ use crate::{
     replicas::ROOM,
 };
 
-/// Two engines stay listed; the last of the fleet joins and leaves.
 const WORKERS: usize = 3;
 const HOLD: Duration = Duration::from_millis(10);
-/// One request every 20 ms.
 const RATE: u32 = 50;
-/// No request may reach the engine this many check intervals after its last.
 const QUIET_INTERVALS: u32 = 3;
 
 const SPEC: &str = r#"apiVersion: smg.policy/v1
@@ -40,8 +31,6 @@ bindings:
     profile: round_robin
 "#;
 
-/// The check intervals in seconds, each with its own controllers and gateway,
-/// and the rounds each runs.
 struct Mode {
     intervals: &'static [u64],
     rounds: usize,
@@ -66,9 +55,6 @@ impl Mode {
         }
     }
 
-    /// Every start and every wait of every round at its limit, so the wait
-    /// that fails names its round and side. A start is two replica binds, the
-    /// leader's term, their agreement and the gateway's readiness.
     fn limit(&self) -> Duration {
         let rounds = u32::try_from(self.rounds).expect("a few rounds");
         self.intervals
@@ -87,7 +73,6 @@ impl Mode {
 async fn an_engine_listed_and_unlisted_at_a_discovery_file_is_timed_to_its_first_and_last_placement(
 ) {
     let mode = Mode::from_env();
-    // Kept unless the case passes: a failure's logs stay to be read.
     let mut dir = tempfile::tempdir().expect("a temp dir");
     dir.disable_cleanup(true);
     let logs = dir.path().display().to_string();
@@ -122,8 +107,6 @@ async fn an_engine_listed_and_unlisted_at_a_discovery_file_is_timed_to_its_first
     dir.disable_cleanup(false);
 }
 
-/// Runs the mode's rounds at one check interval under steady load, and returns
-/// each round's join and leave in seconds, or the round and side whose wait failed.
 async fn timed(interval: u64, mode: &Mode, dir: &Path) -> Result<Vec<[f64; 2]>, String> {
     let failure = |round: usize, side: &str, error: String| {
         format!(
@@ -207,14 +190,11 @@ async fn timed(interval: u64, mode: &Mode, dir: &Path) -> Result<Vec<[f64; 2]>, 
     Ok(rounds)
 }
 
-/// The longest wait for a join or a leave, from the rename.
 fn wait_limit(period: Duration) -> Duration {
     4 * period + Duration::from_secs(10)
 }
 
-/// Where the arrivals are read: the fleet's receipts, or a table in a test.
 trait Source {
-    /// The `slot`th arrival, by its worker's place in the fleet, where it came by `by`.
     fn arrival_by(
         &self,
         slot: usize,
@@ -245,18 +225,15 @@ impl Source for [(usize, Instant)] {
     }
 }
 
-/// The fleet's arrivals in the order they came.
 struct Arrivals<'a, S: ?Sized> {
     source: &'a S,
     next: usize,
-    /// The engine that joins and leaves, by its place in the fleet.
     engine: usize,
     limit: Duration,
     quiet: Duration,
     /// One check interval: a timed window with no arrival anywhere for as long
     /// had no load, so it proves nothing.
     stall: Duration,
-    /// The last arrival in the timed window, or its start; none outside one.
     latest: Option<Instant>,
 }
 
@@ -273,7 +250,6 @@ impl<'a, S: Source + ?Sized> Arrivals<'a, S> {
         }
     }
 
-    /// The next arrival, where it came by `deadline`.
     async fn next_by(&mut self, deadline: Instant) -> Result<Option<(usize, Instant)>, String> {
         let by = self
             .latest
@@ -289,7 +265,6 @@ impl<'a, S: Source + ?Sized> Arrivals<'a, S> {
         Ok(Some((worker, arrived)))
     }
 
-    /// When the first request reached the engine the file listed at `listed`.
     async fn first(&mut self, listed: Instant) -> Result<Instant, String> {
         self.latest = Some(listed);
         loop {
@@ -309,9 +284,6 @@ impl<'a, S: Source + ?Sized> Arrivals<'a, S> {
         }
     }
 
-    /// When the last request reached the engine the file stopped listing at
-    /// `unlisted`, once a request reached another engine `quiet` after it and
-    /// after the rename. `served` is the latest arrival read, on the engine.
     async fn last(&mut self, mut served: Instant, unlisted: Instant) -> Result<Instant, String> {
         self.latest = Some(served);
         let deadline = unlisted + self.limit + self.quiet;
@@ -347,8 +319,6 @@ impl<'a, S: Source + ?Sized> Arrivals<'a, S> {
         }
     }
 
-    /// Reads the arrivals left by `drained`, once the load stopped: none may be
-    /// on the engine.
     async fn none_on_engine(&mut self, drained: Instant) -> Result<(), String> {
         self.latest = None;
         while let Some((worker, _)) = self.next_by(drained).await? {
@@ -360,8 +330,7 @@ impl<'a, S: Source + ?Sized> Arrivals<'a, S> {
     }
 }
 
-/// Replaces the discovery file whole, so its source never reads half of it,
-/// and returns when the new version took its place, or just before.
+/// Replaces the discovery file whole, so its source never reads half of it.
 fn list(file: &Path, urls: &[&str]) -> Instant {
     let workers: Vec<_> = urls.iter().map(|url| json!({ "url": url })).collect();
     let next = file.with_extension("next");
@@ -375,7 +344,6 @@ fn list(file: &Path, urls: &[&str]) -> Instant {
     listed
 }
 
-/// Seconds from `from` to `to`, below zero where `to` came first.
 fn after(from: Instant, to: Instant) -> f64 {
     match to.checked_duration_since(from) {
         Some(later) => later.as_secs_f64(),
@@ -387,13 +355,11 @@ fn say(line: &str) {
     writeln!(io::stdout().lock(), "{line}").expect("stdout");
 }
 
-/// Worker 2 is the engine, under a 1 s interval: a 14 s limit, a 3 s quiet window.
 #[tokio::test]
 async fn a_round_is_timed_only_on_its_own_steady_arrivals() {
     enum Wait {
         Join,
         Leave,
-        /// The leave, then the drain on the same cursor.
         LeaveThenDrain,
         Drain,
     }

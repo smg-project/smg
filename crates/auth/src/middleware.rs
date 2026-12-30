@@ -1,5 +1,3 @@
-//! Control plane authentication and authorization with JWT/OIDC tokens and API keys.
-
 use std::sync::Arc;
 
 use axum::{
@@ -20,10 +18,8 @@ use crate::{
 
 #[derive(Debug, Clone)]
 pub struct Principal {
-    /// JWT subject (possibly an email, preferred username or `unknown`) or API key ID.
     pub id: String,
 
-    /// Display name if available
     pub name: Option<String>,
 
     pub auth_method: AuthMethod,
@@ -33,9 +29,7 @@ pub struct Principal {
 
 #[derive(Debug, Clone)]
 pub enum AuthMethod {
-    /// JWT/OIDC token from external IDP
     Jwt { issuer: String },
-    /// API key for service accounts
     ApiKey { key_id: String },
 }
 
@@ -49,7 +43,6 @@ impl std::fmt::Display for AuthMethod {
 }
 
 impl AuthMethod {
-    /// The method's name in the audit lines and logs: `jwt` or `api_key`.
     fn kind(&self) -> &'static str {
         match self {
             AuthMethod::Jwt { .. } => "jwt",
@@ -71,21 +64,16 @@ impl<B> PrincipalExt for http::Request<B> {
 
 #[derive(Clone)]
 pub struct ControlPlaneAuthState {
-    /// Configuration at startup.
     pub config: ControlPlaneAuthConfig,
 
-    /// Starts with the configured keys and follows key file reloads.
     pub keys: ApiKeySet,
 
-    /// [`Self::try_init`] leaves this unset if JWT is unconfigured or fails to initialize.
     pub jwt_validator: Option<Arc<JwtValidator>>,
 
     pub audit_logger: AuditLogger,
 
-    /// Reads that expose information reserved for admins. See [`Self::with_admin_only_reads`].
     pub admin_only_reads: &'static [&'static str],
 
-    /// Optional hold for each audited mutation. See [`Self::with_mutation_hold`].
     pub mutation_hold: Option<Arc<dyn Fn() -> MutationHold + Send + Sync>>,
 }
 
@@ -113,7 +101,6 @@ impl ControlPlaneAuthState {
         self
     }
 
-    /// Each admitted, audited mutation keeps the guard from `take` through outcome logging.
     /// Supply a guard on the in-flight count so shutdown waits even if the client disconnects.
     #[must_use]
     pub fn with_mutation_hold(
@@ -142,10 +129,8 @@ impl ControlPlaneAuthState {
         Ok(Self::new(config, jwt_validator))
     }
 
-    /// Returns `None` only for absent or disabled authentication. If JWT initialization
-    /// fails, authentication stays mandatory and configured control plane API keys still work.
-    /// JWT initialization is not retried. Restart after fixing the configuration or
-    /// restoring the identity provider.
+    /// If JWT initialization fails, authentication stays mandatory and API keys still work; it is
+    /// not retried.
     pub async fn try_init(config: Option<&ControlPlaneAuthConfig>) -> Option<Self> {
         let config = config.filter(|c| c.is_enabled())?;
 
@@ -212,8 +197,7 @@ fn log_auth_success(
     audit_logger.log_success(&ctx, None);
 }
 
-/// Extract a nonempty token after a case-insensitive `Bearer` scheme (RFC 7235)
-/// and one or more spaces in `Authorization`. Otherwise return `None`.
+/// Accepts a case-insensitive `Bearer` scheme (RFC 7235) followed by one or more spaces.
 pub fn bearer_token(header_value: &str) -> Option<&str> {
     let (scheme, rest) = header_value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
@@ -223,7 +207,6 @@ pub fn bearer_token(header_value: &str) -> Option<&str> {
     (!token.is_empty()).then_some(token)
 }
 
-/// Keep audit facts available after the request moves into the handler.
 struct Attempt {
     method: String,
     path: String,
@@ -272,7 +255,6 @@ impl Attempt {
         )
     }
 
-    /// If enabled, log `reason` before returning the control plane challenge and `detail` in a 401.
     fn unauthorized(&self, audit_logger: &AuditLogger, reason: &str, detail: &str) -> Response {
         audit_logger.log_auth_failure(&self.method, &self.path, reason, self.request_id.as_deref());
         (
@@ -374,10 +356,8 @@ impl OutcomeFacts {
     }
 }
 
-/// Record the handler's status and any named resource. Dropping an unwritten record
-/// during panic unwinding logs 500 without a resource. If the runtime drops it in
-/// flight without a panic, only admission is logged. No 500 went to the client and
-/// blocking work may still complete.
+/// If the runtime drops the record in flight without a panic, only admission is logged: no 500
+/// went to the client and blocking work may still complete.
 struct OutcomeRecord {
     facts: OutcomeFacts,
     written: bool,
@@ -408,16 +388,8 @@ impl Drop for OutcomeRecord {
     }
 }
 
-/// Without configured authentication, pass requests through unchanged for compatibility.
-/// Otherwise require a Bearer token and try JWT validation first when available.
-/// If that check fails on a token with three dot-separated parts, return 401 because
-/// it is likely a JWT. For other JWT failures or no validator, try configured API keys.
-///
-/// Authentication failure returns 401. A [`Role`] violation returns 403, including a
-/// `User` read restricted by [`ControlPlaneAuthState::with_admin_only_reads`].
-/// Handlers receive the authenticated [`Principal`] in request extensions. When enabled,
-/// [`AuditLogger`] records admission or denial before the handler and logs mutation
-/// responses through [`AuditLogger::log_outcome`].
+/// Without configured authentication, pass requests through unchanged. If JWT validation fails on a
+/// token with three dot-separated parts, return 401 instead of trying API keys.
 pub async fn control_plane_auth_middleware(
     State(auth_state): State<ControlPlaneAuthState>,
     request: Request<Body>,

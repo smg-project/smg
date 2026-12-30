@@ -1,5 +1,3 @@
-//! fastokens-tok: the adapter of the fastokens stack, the open-source Rust tokenizer crate that puts `fastokens`,
-//! `riptoken`, `tekken` and `tokenizers` behind one trait (a path dependency on a checkout at the pinned commit).
 #![allow(clippy::expect_used)]
 
 #[path = "../../cells.rs"]

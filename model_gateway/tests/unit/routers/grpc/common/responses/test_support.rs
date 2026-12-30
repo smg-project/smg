@@ -1,9 +1,6 @@
-//! What the responses modules' tests share.
-
 use openai_protocol::responses::{ResponseStatus, ResponsesRequest, ResponsesResponse};
 use serde_json::json;
 
-/// The terminal object of `request` with one output message.
 pub(crate) fn completed_response(id: &str, request: &ResponsesRequest) -> ResponsesResponse {
     let message = serde_json::from_value(json!({
         "type": "message",
@@ -22,10 +19,8 @@ pub(crate) fn completed_response(id: &str, request: &ResponsesRequest) -> Respon
         .build()
 }
 
-/// `impl ResponseStorage` for a test double that wraps another store: the
-/// methods written in the block as they are, and every method named after
-/// `passes` handed to the wrapped store (`Double.field`), so a double spells
-/// only the calls it takes.
+/// Implements `ResponseStorage` for a wrapper test double; methods named after `passes` are
+/// forwarded to the wrapped store, the rest are written in the block or keep the trait's default.
 macro_rules! response_storage_over {
     ($double:ident . $inner:tt; passes $($pass:ident),* $(,)?; $($own:tt)*) => {
         response_storage_over!(@build $double, $inner, [$($pass)*], [] $($own)*);

@@ -1,28 +1,7 @@
-//! Compare SMG image outputs with smg-project/bellwether fixtures by file name (`name`).
-//! Use the same images and processor family. Flags override the variables listed by `--help`.
-//! Give `--list` one path per line and `--config` the family's `preprocessor_config.json`.
-//! Transparency defaults to `keep_alpha`. Use `composite_over_white` for vLLM reference lines.
-//! Set `SMG_MM_THREADS=1` when splitting the list across processes.
-//!
-//! In `hash` mode (default), diff the JSON Lines in `--out` against the recorded lines.
-//! Each successful image has SHA-256 digests of decoded RGB, unnormalized u8 patches (null
-//! for float output) and the gateway's bf16 and f32 wire bytes. The grid is t, h, w or empty
-//! if absent. Dimensions describe decoded pixels. Alpha refers to the input file.
-//!
-//! In `raw` mode, inspect the first differing element in the files under `--out`.
-//! `meta.json` records the processor and replaces digests with each successful image's
-//! `artifact` stem (see `artifact_stems`). Suffixes are `.rgb.raw`, `.bf16.raw`, `.f32.raw`
-//! and, for u8 patches, `.u8.raw`.
-//!
-//! Per-image errors, including caught processing panics and raw artifact write failures,
-//! yield `name`, `path` and `error` and processing continues. A completed dump exits 0.
-//! Its last stderr line is `DUMP_DONE mode=<mode> processor=<name> ok=<n> err=<n>`.
-//! Setup failures and errors writing JSON Lines or `meta.json` exit 1 with a stderr diagnostic.
-//!
-//! ```text
-//! cargo run --release -p llm-multimodal --example bellwether_dump -- \
-//!     --list corpus-50.txt --processor qwen3_vl --config preprocessor_config.json --out dump.jsonl
-//! ```
+//! Compare SMG image outputs with smg-project/bellwether fixtures by file name; use
+//! `composite_over_white` transparency for vLLM reference lines. Run: `cargo run --release -p
+//! llm-multimodal --example bellwether_dump -- --list corpus-50.txt --processor qwen3_vl --config
+//! preprocessor_config.json --out dump.jsonl`.
 
 use std::{
     collections::HashSet,
@@ -98,7 +77,6 @@ struct Options {
 }
 
 impl Options {
-    /// `None` when `--help` was asked for and printed.
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, Fault> {
         let mut given: [Option<String>; 6] = Default::default();
         while let Some(arg) = args.next() {
@@ -178,24 +156,20 @@ fn build_processor(
         "qwen2_vl" => Box::new(Qwen2VLProcessor::from_preprocessor_config(config)),
         "qwen3_vl" => Box::new(Qwen3VLProcessor::from_preprocessor_config(config)),
         "minimax_m3" => Box::new(MiniMaxM3VisionProcessor::from_preprocessor_config(config)?),
-        // Muse Spark uses its default config here.
         "muse_spark" => Box::new(MuseSparkVisionProcessor::new()),
         other => return Err(format!("unknown processor {other:?}: one of {PROCESSORS}").into()),
     })
 }
 
-/// SHA-256 of `bytes` as lowercase hex, the digest the recorded fixtures carry.
 fn sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .fold(String::with_capacity(64), |mut hex, byte| {
-            // Writing to a String cannot fail.
             let _ = write!(hex, "{byte:02x}");
             hex
         })
 }
 
-/// Match inline gateway decoding on first access, with EXIF orientation and no long-side cap.
 /// Read alpha from the header before applying the transparency policy, which may drop it.
 fn decode(
     bytes: Vec<u8>,

@@ -1,6 +1,3 @@
-//! CRDT batches and acknowledgments for `Gossip::sync_stream`. Per-key acknowledgments let
-//! senders skip operations the peer already holds.
-
 use crate::{
     crdt_kv::{CrdtWatermark, Operation, ReplicaId},
     kv::MeshKV,
@@ -10,7 +7,6 @@ use crate::{
     },
 };
 
-/// The wire uses UUID text and distinguishes a removal from an empty insert by `tombstone`.
 fn op_to_proto(op: &Operation) -> CrdtOp {
     match op {
         Operation::Insert {
@@ -48,14 +44,12 @@ fn proto_to_op(op: CrdtOp) -> Option<Operation> {
     })
 }
 
-/// Allow 24 bytes for protobuf tags, length varints, timestamp, tombstone and batch framing.
 fn estimated_op_size(op: &CrdtOp) -> usize {
     op.key.len() + op.value.len() + op.replica_id.len() + 24
 }
 
-/// Budget `max_bytes` per batch by estimated encoded size. Reserve space for the envelope
-/// because tonic can reject frames above `MAX_MESSAGE_SIZE` and tear down the stream.
-/// An op estimated over budget goes alone as a best effort. An empty log yields no batches.
+/// Reserve space for the envelope: tonic can reject frames above `MAX_MESSAGE_SIZE` and tear down
+/// the stream.
 pub fn build_crdt_batches(ops: &[Operation], max_bytes: usize) -> Vec<CrdtBatch> {
     let mut out = Vec::new();
     let mut current: Vec<CrdtOp> = Vec::new();
@@ -101,10 +95,8 @@ pub fn watermark_to_crdt_ack(watermark: &CrdtWatermark) -> CrdtAck {
     }
 }
 
-/// Drop entries with malformed nonempty replica IDs. A legacy ack omits the ID, which
-/// decodes as `""`. Use `ReplicaId::MAX` to suppress every op for that key at or below the
-/// acked timestamp. Dropping the entry would stall that key's watermark during upgrades.
-/// A nil ID would still allow resends of winners with higher replica IDs at that timestamp.
+/// An empty replica ID is a legacy ack; `ReplicaId::MAX` suppresses every op at or below the acked
+/// timestamp so the key's watermark does not stall during upgrades.
 pub fn crdt_ack_to_watermark(ack: CrdtAck) -> CrdtWatermark {
     ack.entries
         .into_iter()
@@ -128,9 +120,8 @@ pub fn wrap_crdt_ack(watermark: &CrdtWatermark, sequence: u64, self_name: &str) 
     }
 }
 
-/// Skip ops with invalid replica UUIDs. `MeshKV::merge_crdt_ops` handles change notifications.
-/// Return the highest valid version received per key, including replays. Empty or all-invalid
-/// batches yield an empty watermark. The caller should try to ack only nonempty watermarks.
+/// Returns the highest valid version per key, including replays; the caller should ack only
+/// nonempty watermarks.
 pub fn dispatch_crdt_batch(mesh_kv: &MeshKV, batch: CrdtBatch) -> CrdtWatermark {
     let ops: Vec<Operation> = batch.ops.into_iter().filter_map(proto_to_op).collect();
     if ops.is_empty() {

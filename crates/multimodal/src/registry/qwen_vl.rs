@@ -13,30 +13,17 @@ use crate::{
     vision::{PreProcessorConfig, Qwen2VLProcessor, VisionPreProcessor},
 };
 
-/// The image placeholder the chat template writes once per image, the one
-/// token the expansion repeats; `image_token_id` in the config names its id.
-/// Qwen3-Omni (`super::qwen3_omni`) answers the same spelling.
 pub(super) const IMAGE_PAD_TOKEN: &str = "<|image_pad|>";
 
-/// The video placeholder the chat template writes once per video, the one
-/// token the expansion repeats; `video_token_id` in the config names its id.
 const VIDEO_PAD_TOKEN: &str = "<|video_pad|>";
 
-/// Frames per temporal group of the family's own video loader: the default of
-/// the loader's sampling kwargs, which the servicer refuses to override for
-/// this family. The loader never reads the processor config's
-/// `temporal_patch_size`; that one groups the frames the loader hands on, in
-/// the processor, padding the last group.
+/// The loader's default frames per temporal group, which the servicer refuses to override; the
+/// loader never reads the processor config's `temporal_patch_size`.
 const LOADER_TEMPORAL_PATCH_SIZE: usize = 2;
 
 /// The most frames the family's own video loader hands its processor.
 const LOADER_MAX_FRAMES: usize = 768;
 
-/// The frames the Qwen2-VL line's own video loader hands its processor
-/// ([`FrameSampling::SteppedGroups`]): `total / fps x 2` frames clamped to
-/// [4, 768] in whole temporal groups of two, at a constant step from the
-/// first frame. Qwen3-Omni (`super::qwen3_omni`) is served by the same
-/// loader and answers the same rule.
 pub(super) fn loader_frame_sampling() -> FrameSampling {
     FrameSampling::SteppedGroups {
         temporal_patch_size: LOADER_TEMPORAL_PATCH_SIZE,
@@ -51,8 +38,7 @@ impl QwenVLVisionSpec {
         metadata.config_token_id("image_token_id")
     }
 
-    /// A checkpoint serves video when its config names the video placeholder's
-    /// id; one that names none keeps video unsupported on every surface.
+    /// A config that names no video token id keeps video unsupported on every surface.
     fn names_a_video_token(config: &Value) -> bool {
         config
             .get("video_token_id")
@@ -72,8 +58,8 @@ impl ModelProcessorSpec for QwenVLVisionSpec {
 
     fn matches(&self, metadata: &ModelMetadata) -> bool {
         let id = metadata.model_id.to_ascii_lowercase();
-        // An `exaone4_5` checkpoint names this family's image processor, its
-        // patch, merge and pixel bounds, and its pad ids in its config.
+        // An `exaone4_5` config names this family's image processor, its patch, merge and
+        // pixel bounds, and its pad ids.
         id.contains("qwen") && id.contains("vl")
             || metadata
                 .config_model_type()
@@ -85,9 +71,8 @@ impl ModelProcessorSpec for QwenVLVisionSpec {
     }
 
     fn placeholder_token_id(&self, metadata: &ModelMetadata) -> RegistryResult<TokenId> {
-        // Must match pad_token_id (image_token_id) — this is the repeated token
-        // in the expanded sequence. vision_token_id (<|vision_pad|>) is a distinct
-        // token the chat template never emits.
+        // Must match image_token_id, the repeated token of the expanded sequence; vision_token_id
+        // (<|vision_pad|>) is distinct and the chat template never emits it.
         Self::pad_token_id(metadata)
     }
 
@@ -119,28 +104,8 @@ impl ModelProcessorSpec for QwenVLVisionSpec {
         }
     }
 
-    /// The family sets no per-request image count of its own: its serving
-    /// engines read the image count as unlimited (the family's processing
-    /// info declares `image: None`), the checkpoints' processor configs bound
-    /// an image's pixels, not the number of images, and the context length is
-    /// the practical bound. Images stay declared (an undeclared modality is
-    /// refused as unsupported) without a bound of the spec's, so the effective
-    /// limit is the engine's advertised one, else the deployment's
-    /// `--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`. A checkpoint
-    /// whose config names a video token serves video too, likewise without a
-    /// count of the spec's (the same processing info declares `video: None`),
-    /// so `SMG_VIDEO_MAX_COUNT` or the engine's advertised limit bounds it.
-    ///
-    /// What still bounds such a request, and where it lives. Before any
-    /// fetch: the per-request limit the model's workers advertise for their
-    /// engine, which caps the router's own limit in the gateway's limit
-    /// resolution, and the deployment's `SMG_IMAGE_MAX_COUNT` /
-    /// `SMG_VIDEO_MAX_COUNT` / `SMG_AUDIO_MAX_COUNT` (and
-    /// `--mm-per-request-image-limit` for images), read in the same
-    /// resolution. At or after the fetch: the gateway's cap on media bytes
-    /// in flight (`multimodal_max_inflight_bytes`), the engine's advertised
-    /// encoder budget and the context length. A number of the spec's own
-    /// would be a declared default again, not a bound of the family's.
+    /// No per-request image count: the serving engines read it as unlimited (`image: None`); a
+    /// number of the spec's own would be a declared default, not a bound.
     fn modality_limits(
         &self,
         metadata: &ModelMetadata,
@@ -181,8 +146,8 @@ impl ModelProcessorSpec for QwenVLVisionSpec {
     ) -> RegistryResult<Vec<PromptReplacement>> {
         let pad_token_id = Self::pad_token_id(metadata)?;
         let placeholder_token = self.placeholder_token(metadata)?;
-        // The chat template already wraps each image with <|vision_start|> ... <|vision_end|>,
-        // so we only expand the single <|image_pad|> placeholder to N pad tokens.
+        // The chat template already wraps each image in <|vision_start|> ... <|vision_end|>, so
+        // only the single <|image_pad|> expands, to N pad tokens.
         Ok(PromptReplacement::repeated_per_item(
             Modality::Image,
             &placeholder_token,
@@ -191,11 +156,6 @@ impl ModelProcessorSpec for QwenVLVisionSpec {
         ))
     }
 
-    /// A video's `<|video_pad|>` expands to one pad token per merged patch
-    /// of its grid, as the serving engine's own prompt update does
-    /// (`grid_t x grid_h x grid_w / merge_size^2`, the processor's token
-    /// count per clip); the chat template wraps it in the vision markers
-    /// already, and the family's prompt carries no frame stamps.
     fn prompt_replacements_for(
         &self,
         metadata: &ModelMetadata,
@@ -216,17 +176,12 @@ impl ModelProcessorSpec for QwenVLVisionSpec {
         }
     }
 
-    /// The family's own video loader samples a clip before its processor sees
-    /// it ([`loader_frame_sampling`]), whatever the processor config states.
     fn video_frame_sampling(&self) -> FrameSampling {
         loader_frame_sampling()
     }
 
-    /// One layout per modality for the gateway's assembly: a video batch
-    /// carries `patches_per_video` and `video_grid_thw` and no image tensor,
-    /// so its patches are sliced by its own sizes key; the image batch keeps
-    /// the image layout. The entry declares no legacy field map: the trait's
-    /// default reads one, and this override replaces that default.
+    /// No legacy field map is declared: the trait's default reads one, and this override replaces
+    /// it.
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
         grid_patch_layouts_for(modality)
     }
@@ -263,8 +218,6 @@ mod tests {
         };
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata).expect("qwen spec");
-        // The chat template emits <|image_pad|>; it is the prompt anchor and the
-        // token the expansion repeats.
         let placeholder_token = spec.placeholder_token(&metadata).unwrap();
         assert_eq!(metadata.token_id(&placeholder_token).unwrap(), 151655);
         assert_eq!(spec.placeholder_token_id(&metadata).unwrap(), 151655);
@@ -275,17 +228,11 @@ mod tests {
                 &test_preprocessed_with_tokens(&[ImageSize::new(448, 448)], &[256]),
             )
             .unwrap();
-        // Only pad tokens — vision_start/vision_end are already in the chat template
         assert_eq!(replacements[0].tokens.len(), 256);
         assert_eq!(replacements[0].tokens[0], 151655); // pad (image_token_id)
         assert_eq!(*replacements[0].tokens.last().unwrap(), 151655);
     }
 
-    /// The family bounds its images by context, not by count: the spec
-    /// declares the modality without a limit of its own (the ten it carried
-    /// was the first registry's default, never a count of the family's), so
-    /// a deployment knob is the only router-side bound; a config that names
-    /// no video token keeps video unsupported.
     #[test]
     fn qwen_vl_declares_images_without_a_count_of_its_own() {
         use std::collections::HashMap;
@@ -317,8 +264,6 @@ mod tests {
             spec.validate_media_request(&metadata, &[(Modality::Image, count)])
                 .unwrap_or_else(|error| panic!("{count} images: {error}"));
         }
-        // A deployment's own cap (the flag, else the environment override)
-        // still binds.
         let capped = HashMap::from([(Modality::Image, 10)]);
         assert_eq!(
             spec.validate_media_request_with_limits(&metadata, &[(Modality::Image, 11)], &capped),
@@ -338,11 +283,6 @@ mod tests {
         ));
     }
 
-    /// A checkpoint whose config names a video token serves video: clips
-    /// without a count of the spec's own (a deployment cap still binds), each
-    /// clip's `<|video_pad|>` expanded to the processor's token count, the
-    /// family's own loader rule for the frames, and the video tensors
-    /// declared beside the image ones.
     #[test]
     fn qwen_vl_serves_video_when_the_config_names_a_video_token() {
         use std::collections::HashMap;
@@ -377,8 +317,6 @@ mod tests {
             spec.validate_media_request(&metadata, &[(Modality::Video, count)])
                 .unwrap_or_else(|error| panic!("{count} clips: {error}"));
         }
-        // A deployment's own cap (the environment override, or the engine's
-        // advertised limit the gateway passes in) still binds.
         let capped = HashMap::from([(Modality::Video, 1)]);
         assert_eq!(
             spec.validate_media_request_with_limits(&metadata, &[(Modality::Video, 2)], &capped),
@@ -416,9 +354,8 @@ mod tests {
                 max_frames: 768,
             }
         );
-        // The processor config's temporal group does not reach the loader's
-        // rule: the loader groups by its own default and the processor pads
-        // the frames it is handed to the config's group.
+        // The processor config's temporal group does not reach the loader's rule: the loader
+        // groups by its own default and the processor pads its frames to the config's group.
         let config = PreProcessorConfig {
             temporal_patch_size: Some(4),
             ..PreProcessorConfig::default()

@@ -2,21 +2,26 @@ use std::borrow::Cow;
 
 use super::super::*;
 
+fn rgb_4px_chunks() -> usize {
+    RGB_4PX_CHUNKS.with(std::cell::Cell::get)
+}
+
+fn rgb_pack_tables() -> usize {
+    RGB_PACK_TABLES.with(std::cell::Cell::get)
+}
+
 const POLICIES: [TransparencyPolicy; 3] = [
     TransparencyPolicy::KeepAlpha,
     TransparencyPolicy::DropAlpha,
     TransparencyPolicy::CompositeOverWhite,
 ];
 
-/// A palette of `colors` entries, each of its own colour.
 fn palette(colors: u8) -> Vec<u8> {
     (0..colors)
         .flat_map(|index| [index.wrapping_mul(37), !index, index ^ 0x5A])
         .collect()
 }
 
-/// A frame of `width` by `height` pixels at (`left`, `top`) whose pixels
-/// name the indices of `pattern` in turn.
 fn frame(left: u16, top: u16, width: u16, height: u16, pattern: &[u8]) -> gif::Frame<'static> {
     let pixels = usize::from(width) * usize::from(height);
     gif::Frame {
@@ -29,8 +34,6 @@ fn frame(left: u16, top: u16, width: u16, height: u16, pattern: &[u8]) -> gif::F
     }
 }
 
-/// A GIF of a `width` by `height` screen with the colour table `global`
-/// (a table of two black entries where it is empty) and `frames`.
 fn encoded(width: u16, height: u16, global: &[u8], frames: &[gif::Frame<'_>]) -> Vec<u8> {
     let mut file = Vec::new();
     let mut encoder = gif::Encoder::new(&mut file, width, height, global).expect("a screen");
@@ -41,7 +44,6 @@ fn encoded(width: u16, height: u16, global: &[u8], frames: &[gif::Frame<'_>]) ->
     file
 }
 
-/// `file` with its screen's colour table taken out.
 fn without_global_table(mut file: Vec<u8>) -> Vec<u8> {
     let flags = file[10];
     if flags & 0x80 != 0 {
@@ -52,13 +54,11 @@ fn without_global_table(mut file: Vec<u8>) -> Vec<u8> {
     file
 }
 
-/// Every pixel of a 64 by 48 screen in one frame, sixteen colours.
 fn whole() -> Vec<u8> {
     let indices: Vec<u8> = (0..16).collect();
     encoded(64, 48, &palette(16), &[frame(0, 0, 64, 48, &indices)])
 }
 
-/// The files of the hostile set, each named by what it holds.
 fn hostile() -> Vec<(String, Vec<u8>)> {
     let sixteen: Vec<u8> = (0..16).collect();
     let mut files = vec![("a whole frame".to_owned(), whole())];
@@ -242,9 +242,6 @@ fn hostile() -> Vec<(String, Vec<u8>)> {
             &[frame(0, 0, 16_385, 1, &sixteen)],
         )
     });
-    // First frames of no pixels: each size of none, interlaced or not, at
-    // three places, with a global, a local or no colour table, alone or
-    // ahead of a second frame.
     for (width, height) in [(0, 0), (0, 5), (40, 0), (0, 50), (55, 0)] {
         for interlaced in [false, true] {
             for (left, top) in [(0, 0), (5, 7), (45, 60)] {
@@ -275,8 +272,6 @@ fn hostile() -> Vec<(String, Vec<u8>)> {
             }
         }
     }
-    // First frames of one column or one row: they have pixels, so they are
-    // read, not refused as a frame of none.
     for (width, height) in [(1, 1), (1, 50), (40, 1), (1, 7), (9, 1)] {
         for interlaced in [false, true] {
             for (left, top) in [(0, 0), (5, 7)] {
@@ -289,8 +284,6 @@ fn hostile() -> Vec<(String, Vec<u8>)> {
             }
         }
     }
-    // Every cut of a whole and of an interlaced file, and every byte of the
-    // whole one set to each of three values.
     let interlaced = {
         let mut shot = frame(0, 0, 37, 29, &[5, 1, 9, 14, 2]);
         shot.interlaced = true;
@@ -318,9 +311,6 @@ fn hostile() -> Vec<(String, Vec<u8>)> {
     files
 }
 
-/// The general arm's road for a GIF without the decode by indices: the
-/// `image` crate's decoder behind the same reservation, into the crate's own
-/// zeroed vector, then the policy.
 fn by_the_image_decoder(
     file: &[u8],
     policy: TransparencyPolicy,
@@ -336,7 +326,6 @@ fn by_the_image_decoder(
     Ok(apply_transparency(image, file, policy))
 }
 
-/// `read` is `expected`: the same width, height, colour type and bytes.
 fn assert_same_image(read: &image::DynamicImage, expected: &image::DynamicImage, what: &str) {
     assert_eq!(
         (read.width(), read.height()),
@@ -347,8 +336,6 @@ fn assert_same_image(read: &image::DynamicImage, expected: &image::DynamicImage,
     assert!(read.as_bytes() == expected.as_bytes(), "{what}: the bytes");
 }
 
-/// The texts of a refusal and of each of its sources, as `{:#}` prints them
-/// on the gateway's worker path.
 fn chain(error: &MediaConnectorError) -> Vec<String> {
     std::iter::successors(Some(error as &dyn std::error::Error), |error| {
         error.source()
@@ -357,8 +344,6 @@ fn chain(error: &MediaConnectorError) -> Vec<String> {
     .collect()
 }
 
-/// Every file of the hostile set decodes under each policy to the layout and
-/// the bytes of the `image` crate's decoder, or is refused with its error.
 #[test]
 fn every_gif_decodes_as_the_image_decoder_decodes_it() {
     let mut refused = 0;
@@ -396,7 +381,6 @@ fn every_gif_decodes_as_the_image_decoder_decodes_it() {
             }
         }
     }
-    // The set reaches both roads, and refusals on each.
     assert!(refused > 100, "{refused} refusals");
     assert!(
         read_by_indices > 100,
@@ -404,9 +388,6 @@ fn every_gif_decodes_as_the_image_decoder_decodes_it() {
     );
 }
 
-/// The files whose first frame has pixels are read by their indices,
-/// refusals aside, wherever the frame stands; a frame of no pixels is
-/// answered as the general arm's decoder answers it, without that decoder.
 #[test]
 fn a_gif_is_read_by_its_indices_and_a_frame_of_no_pixels_answers_as_the_image_decoder() {
     let by_indices = [
@@ -479,15 +460,10 @@ fn a_gif_is_read_by_its_indices_and_a_frame_of_no_pixels_answers_as_the_image_de
     }
 }
 
-/// A frame read apart from the screen is reserved against what the screen
-/// left of the allocation limit, as the general arm's decoder reserves it:
-/// a screen and a frame each under the limit, together over it, are refused
-/// before the frame's pixels are read.
 #[test]
 fn a_frame_past_what_the_screen_left_of_the_limit_is_refused() {
-    // A screen of 9,000 by 9,000 (324 MB of RGBA) and a frame one pixel off
-    // its left edge of 8,999 by 9,000 (324 MB): the frame's pixels are never
-    // read, so its descriptor states the size over a frame of two pixels.
+    // A 9,000 by 9,000 screen and an 8,999 by 9,000 frame are each 324 MB of RGBA; the frame's
+    // pixels are never read, so its descriptor states the size over a two-pixel frame.
     let mut file = encoded(9_000, 9_000, &palette(16), &[frame(1, 0, 2, 1, &[1])]);
     let descriptor = 13 + 3 * 16 + 8;
     assert_eq!(file[descriptor], 0x2C, "the frame's descriptor");
@@ -507,9 +483,8 @@ fn a_frame_past_what_the_screen_left_of_the_limit_is_refused() {
     }
 }
 
-/// A screen whose RGBA image is past the allocation limit is refused by the
-/// reservation, as the general arm refuses it, ahead of the frame: the frame
-/// here has no colour table, which the frame read refuses.
+/// The frame has no colour table, which the frame read refuses, so only the reservation before it
+/// can produce this error.
 #[test]
 fn a_gif_past_the_allocation_limit_is_refused_before_its_frame_is_read() {
     let file = without_global_table(encoded(
@@ -533,14 +508,6 @@ fn a_gif_past_the_allocation_limit_is_refused_before_its_frame_is_read() {
     }
 }
 
-/// The crate's `gif` requirement (its `Cargo.toml`) resolves to the `gif`
-/// `image` resolves, so the decode by indices and the `image` crate's decoder
-/// it reproduces run the same `gif`: the workspace's lock holds one `gif`,
-/// and that one meets the requirement. A bump of `image` or of the
-/// requirement that leaves two `gif`s, or one the requirement does not
-/// accept, fails here, as does a lock that cannot be read or holds no `gif`.
-/// Built outside the workspace the crate has no lock beside it (the file is
-/// not found), and the test passes.
 #[test]
 fn the_gif_requirement_resolves_to_the_one_gif_of_the_lock() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -573,8 +540,6 @@ fn the_gif_requirement_resolves_to_the_one_gif_of_the_lock() {
     );
 }
 
-/// The version of the `gif` requirement in a manifest, written as a string
-/// (`gif = "0.14.2"`) or as an inline table (`gif = { version = "0.14.2" }`).
 fn gif_requirement(manifest: &str) -> Option<String> {
     manifest.lines().find_map(|line| {
         let value = line
@@ -597,8 +562,6 @@ fn gif_requirement(manifest: &str) -> Option<String> {
     })
 }
 
-/// A version's three numbers, a missing one read as 0, as Cargo reads a
-/// requirement of fewer components.
 fn version_numbers(version: &str) -> [u64; 3] {
     let mut numbers = [0; 3];
     for (number, part) in numbers.iter_mut().zip(version.split('.')) {
@@ -607,8 +570,6 @@ fn version_numbers(version: &str) -> [u64; 3] {
     numbers
 }
 
-/// Whether Cargo's caret requirement `requirement` accepts `version`: at
-/// least the requirement, and the same left-most number that is not zero.
 fn caret_accepts(requirement: &str, version: &str) -> bool {
     let wanted = version_numbers(requirement);
     let found = version_numbers(version);
@@ -616,8 +577,6 @@ fn caret_accepts(requirement: &str, version: &str) -> bool {
     found[..=fixed] == wanted[..=fixed] && found >= wanted
 }
 
-/// The lock test's own helpers: both forms of the requirement, and a
-/// requirement of two components read as Cargo reads it.
 #[test]
 fn the_lock_test_reads_both_forms_of_a_requirement() {
     assert_eq!(
@@ -637,16 +596,10 @@ fn the_lock_test_reads_both_forms_of_a_requirement() {
     assert!(!caret_accepts("0.14", "0.13.3"));
 }
 
-/// A first frame of no pixels whose screen is `width` by `height`.
 fn empty_frame(width: u16, height: u16) -> Vec<u8> {
     encoded(width, height, &palette(16), &[frame(0, 0, 0, 1, &[])])
 }
 
-/// Refusals of frames of no pixels, again and again on one thread, after a
-/// good decode and before one: each is the `image` crate's decoder's
-/// refusal of that file (`Debug` and the texts of its sources), and the good
-/// decodes beside them give that decoder's bytes. The refusal is held once
-/// for the process, so a wrong one shows on every call after the first.
 #[test]
 fn a_refusal_of_a_frame_of_no_pixels_repeats_and_leaves_good_decodes_alone() {
     let refused = [empty_frame(40, 50), empty_frame(1, 1), empty_frame(300, 7)];
@@ -677,8 +630,6 @@ fn a_refusal_of_a_frame_of_no_pixels_repeats_and_leaves_good_decodes_alone() {
     }
 }
 
-/// The same on several threads at once, each meeting the refusal first or a
-/// good decode first.
 #[test]
 fn a_refusal_of_a_frame_of_no_pixels_is_the_same_on_every_thread() {
     std::thread::scope(|scope| {
@@ -704,14 +655,10 @@ fn a_refusal_of_a_frame_of_no_pixels_is_the_same_on_every_thread() {
     });
 }
 
-/// The decode by indices returns its image already under the policy, and the
-/// general arm applies the policy to it again: under every policy that second
-/// application returns the image as it is, on files with and without a
-/// transparent index. The `match` stops compiling when a policy is added, so
-/// the list beside it cannot be left short.
 #[test]
 fn every_policy_leaves_its_own_output_as_it_is() {
     for policy in POLICIES {
+        // Exhaustive on purpose: a new policy breaks the build here, by the `POLICIES` it joins.
         match policy {
             TransparencyPolicy::KeepAlpha
             | TransparencyPolicy::CompositeOverWhite
@@ -738,8 +685,6 @@ fn every_policy_leaves_its_own_output_as_it_is() {
     }
 }
 
-/// The image comparison sees dimensions that bytes cannot show: two images of
-/// no pixels, 10 by 0 and 0 by 0, hold the same (no) bytes and differ.
 #[test]
 #[should_panic(expected = "the dimensions")]
 fn the_image_comparison_tells_a_10x0_image_from_a_0x0_one() {
@@ -747,4 +692,249 @@ fn the_image_comparison_tells_a_10x0_image_from_a_0x0_one() {
     let none = image::DynamicImage::ImageRgb8(image::RgbImage::new(0, 0));
     assert_eq!(wide.as_bytes(), none.as_bytes(), "no bytes either way");
     assert_same_image(&wide, &none, "10x0 against 0x0");
+}
+
+#[test]
+fn rgb_packed_run_matches_palette_across_widths_tails_bounds_and_palettes() {
+    let make_colors = |live: usize| -> [[u8; 3]; 257] {
+        std::array::from_fn(|i| {
+            if i < live {
+                [
+                    (i.wrapping_mul(37) & 0xff) as u8,
+                    (!i & 0xff) as u8,
+                    ((i ^ 0x5A) & 0xff) as u8,
+                ]
+            } else {
+                [0xFF, 0xFF, 0xFF]
+            }
+        })
+    };
+
+    for (label, colors) in [("2-color", make_colors(2)), ("256-color", make_colors(256))] {
+        let palette = PackedRgbPalette::new(&colors);
+        for width in 0..=70_usize {
+            let idxs: Vec<u8> = (0..width)
+                .map(|i| match i % 5 {
+                    0 => 0,
+                    1 => 1,
+                    2 => 2,
+                    3 => 255,
+                    _ => ((i * 29 + 7) & 0xff) as u8,
+                })
+                .collect();
+            let mut got = vec![0xA5_u8; width * 3];
+            let before = rgb_4px_chunks();
+            palette.write_run(&mut got, &idxs);
+            let chunks = rgb_4px_chunks() - before;
+            assert_eq!(
+                chunks,
+                width / 4,
+                "{label} width={width}: 4-pixel chunk count must match width / 4"
+            );
+            let expected: Vec<u8> = idxs
+                .iter()
+                .flat_map(|&idx| colors[usize::from(idx)])
+                .collect();
+            assert_eq!(got, expected, "{label} width={width}: RGB bytes");
+        }
+
+        for (case, dst_len, idx_len) in [
+            ("short_dst", 7 * 3, 19),
+            ("oversized_dst", 8 * 3, 7),
+            ("misaligned_dst", 7 * 3 + 1, 7),
+        ] {
+            let mut dst = vec![0xA5_u8; dst_len];
+            let idxs: Vec<u8> = (0..idx_len).map(|i| i as u8).collect();
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                palette.write_run(&mut dst, &idxs);
+            }));
+            assert!(
+                unwound.is_err(),
+                "{label} {case} (dst={dst_len}, idxs={idx_len}): write_run must panic"
+            );
+        }
+    }
+}
+
+#[test]
+fn rgb_pack_threshold_and_compose_offset_match_scalar_at_511_and_512_pixels() {
+    let table: Vec<u8> = (0..257_usize)
+        .flat_map(|i| {
+            [
+                (i.wrapping_mul(41) & 0xff) as u8,
+                (i.wrapping_mul(73).wrapping_add(13) & 0xff) as u8,
+                ((i ^ 0xA5) & 0xff) as u8,
+            ]
+        })
+        .collect();
+
+    for (count, want_chunks) in [(511_usize, 0_usize), (512, 127), (571, 142), (574, 143)] {
+        let idxs: Vec<u8> = (0..count).map(|i| ((i * 17 + 3) & 0xff) as u8).collect();
+        let mut fast = vec![0xA5_u8; count * 3];
+        let mut slow = vec![0xA5_u8; count * 3];
+        fast[count * 2..].copy_from_slice(&idxs);
+        slow[count * 2..].copy_from_slice(&idxs);
+        let (mut fa, mut fb) = (vec![0x11_u8; 9], vec![0x22_u8; 15]);
+        let (mut sa, mut sb) = (vec![0x11_u8; 9], vec![0x22_u8; 15]);
+
+        let before = rgb_4px_chunks();
+        spread_indices_in_place_rgb(&table, &mut fast, [&mut fa, &mut fb]);
+        let chunks = rgb_4px_chunks() - before;
+        spread_indices_in_place::<3>(&table, &mut slow, [&mut sa, &mut sb]);
+
+        assert_eq!(fast, slow, "in-place spread count={count}");
+        assert_eq!((fa, fb), (sa, sb), "outside blank fill count={count}");
+        assert_eq!(chunks, want_chunks, "in-place 4-px chunks count={count}");
+    }
+
+    for (screen_w, screen_h, left, top, w, rows, want_tables, want_chunks) in [
+        (
+            80_usize, 20_usize, 1_usize, 1_usize, 73_usize, 7_usize, 0_usize, 0_usize,
+        ),
+        (10, 180, 2, 3, 3, 171, 0, 0),
+        (10, 40, 7, 2, 17, 32, 0, 0),
+        (10, 140, 2, 3, 4, 128, 1, 128),
+        (12, 40, 7, 2, 17, 32, 1, 32),
+        (10, 20, 15, 2, 32, 16, 0, 0),
+        (40, 10, 2, 5, 32, 16, 1, 40),
+        (0, 10, 0, 0, 32, 16, 0, 0),
+    ] {
+        let idxs: Vec<u8> = (0..w * rows).map(|i| ((i * 31 + 5) & 0xff) as u8).collect();
+        let place = FramePlace {
+            left,
+            top,
+            width: w,
+            rows,
+        };
+        let mut fast = vec![0xA5_u8; screen_w * screen_h * 3];
+        let mut slow = vec![0xA5_u8; screen_w * screen_h * 3];
+        let tables_before = rgb_pack_tables();
+        let before = rgb_4px_chunks();
+        compose_indices_rgb(&table, &idxs, &mut fast, screen_w, place);
+        let tables = rgb_pack_tables() - tables_before;
+        let chunks = rgb_4px_chunks() - before;
+        compose_indices::<3>(&table, &idxs, &mut slow, screen_w, place);
+        assert_eq!(
+            fast, slow,
+            "compose {screen_w}x{screen_h} frame {w}x{rows}@({left},{top})"
+        );
+        assert_eq!(
+            tables, want_tables,
+            "compose packed table build count for {screen_w}x{screen_h} frame {w}x{rows}@({left},{top})"
+        );
+        assert_eq!(
+            chunks, want_chunks,
+            "compose 4-px chunks for {screen_w}x{screen_h} frame {w}x{rows}@({left},{top})"
+        );
+    }
+
+    let composed_sub = {
+        let mut shot = frame(3, 2, 32, 16, &(0..16).collect::<Vec<_>>());
+        shot.transparent = Some(3);
+        encoded(40, 20, &palette(16), &[shot])
+    };
+    for (name, bytes) in [
+        (
+            "2-color out-of-range 32x16",
+            encoded(
+                32,
+                16,
+                &palette(2),
+                &[frame(0, 0, 32, 16, &[0, 1, 2, 3, 255])],
+            ),
+        ),
+        (
+            "256-color 33x17 last-row end",
+            encoded(
+                33,
+                17,
+                &palette(255)
+                    .into_iter()
+                    .chain([9, 8, 7])
+                    .collect::<Vec<_>>(),
+                &[frame(0, 0, 33, 17, &(0..=u8::MAX).collect::<Vec<_>>())],
+            ),
+        ),
+        ("composed transparent 32x16 on 40x20", composed_sub),
+    ] {
+        for policy in POLICIES {
+            let before = rgb_4px_chunks();
+            let got = gif_by_palette_indices(&bytes, policy)
+                .unwrap_or_else(|e| panic!("{name} {policy:?} decode failed: {e}"))
+                .unwrap_or_else(|| panic!("{name} {policy:?} expected indexed decode"));
+            let chunks = rgb_4px_chunks() - before;
+            let want = apply_transparency(
+                image::load_from_memory_with_format(&bytes, image::ImageFormat::Gif)
+                    .unwrap_or_else(|e| panic!("{name} {policy:?} ref decode failed: {e}")),
+                &bytes,
+                policy,
+            );
+            assert_same_image(&got, &want, &format!("{name} {policy:?}"));
+            if matches!(policy, TransparencyPolicy::KeepAlpha) {
+                assert_eq!(chunks, 0, "{name} {policy:?} must stay on RGBA road");
+            } else {
+                assert!(chunks > 0, "{name} {policy:?} must enter packed 4-px road");
+            }
+        }
+    }
+}
+
+#[test]
+fn outside_fill_uses_blank_slot_256_not_palette_entry_255_on_both_roads_and_gates() {
+    let mut pal = palette(255);
+    pal.extend_from_slice(&[0x10, 0x90, 0xE0]);
+
+    let cases: [(&str, u16, u16, u16, u16, u16, u16); 4] = [
+        ("in-place <512", 16, 14, 0, 2, 16, 10),
+        ("in-place >=512", 32, 20, 0, 2, 32, 16),
+        ("composed <512", 16, 14, 2, 2, 10, 10),
+        ("composed >=512", 40, 20, 3, 2, 32, 16),
+    ];
+
+    for (name, sw, sh, left, top, fw, fh) in cases {
+        let bytes = encoded(
+            sw,
+            sh,
+            &pal,
+            &[frame(left, top, fw, fh, &(0..=u8::MAX).collect::<Vec<_>>())],
+        );
+        for policy in POLICIES {
+            let got = gif_by_palette_indices(&bytes, policy)
+                .unwrap_or_else(|e| panic!("{name} {policy:?} decode failed: {e}"))
+                .unwrap_or_else(|| panic!("{name} {policy:?} expected indexed decode"));
+            let want_outside: &[u8] = match policy {
+                TransparencyPolicy::KeepAlpha => &[0, 0, 0, 0],
+                TransparencyPolicy::DropAlpha => &[0, 0, 0],
+                TransparencyPolicy::CompositeOverWhite => &[255, 255, 255],
+            };
+            let stride = want_outside.len();
+            let raw = got.as_bytes();
+            let (sw_u, sh_u) = (usize::from(sw), usize::from(sh));
+            let (l_u, t_u, r_u, b_u) = (
+                usize::from(left),
+                usize::from(top),
+                usize::from(left + fw),
+                usize::from(top + fh),
+            );
+            for y in 0..sh_u {
+                for x in 0..sw_u {
+                    if y < t_u || y >= b_u || x < l_u || x >= r_u {
+                        let off = (y * sw_u + x) * stride;
+                        assert_eq!(
+                            &raw[off..off + stride],
+                            want_outside,
+                            "{name} {policy:?} outside pixel ({x},{y}) must equal policy blank, not palette[255]"
+                        );
+                    }
+                }
+            }
+            let want = apply_transparency(
+                image::load_from_memory_with_format(&bytes, image::ImageFormat::Gif)
+                    .unwrap_or_else(|e| panic!("{name} {policy:?} ref decode failed: {e}")),
+                &bytes,
+                policy,
+            );
+            assert_same_image(&got, &want, &format!("{name} {policy:?}"));
+        }
+    }
 }

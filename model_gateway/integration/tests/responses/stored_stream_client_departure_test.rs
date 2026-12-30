@@ -1,7 +1,3 @@
-//! A stored streamed response whose client leaves mid-stream is retrievable
-//! afterwards under the id `response.created` announced, with its status, and
-//! a chain on that id is served.
-
 use std::{
     sync::{Arc, OnceLock},
     time::Duration,
@@ -30,17 +26,11 @@ use tower::ServiceExt;
 use crate::common;
 
 const MODEL: &str = "responses-departure-model";
-/// The model of the test that reads the tool-call count: a series no other
-/// test of the binary touches.
+/// A label no other test of the binary uses: the shared recorder's count is read as a delta.
 const METRICS_MODEL: &str = "responses-departure-metrics-model";
-/// The scripted engine's first generation: a call of the MCP server's search
-/// tool; its second answers plainly.
 const TOOL_CALL: &str =
     "<tool_call>\n{\"name\":\"brave_web_search\",\"arguments\":{\"query\":\"test\"}}\n</tool_call>";
 
-/// The production route wrapper over one gRPC worker that answers its stream
-/// at once and its first token two seconds later (the shape of a prompt
-/// still being read when the client leaves), with the memory stores.
 async fn app() -> (Router, tokio::task::AbortHandle) {
     app_with(
         HeldWorker {
@@ -53,9 +43,6 @@ async fn app() -> (Router, tokio::task::AbortHandle) {
     .await
 }
 
-/// The route wrapper over the given held worker; with a scripted text, the
-/// engine's generations decode to it (a tool call first, a plain answer
-/// after one tool result) under the `qwen` tool-call parser.
 #[expect(
     clippy::unwrap_used,
     clippy::disallowed_methods,
@@ -119,7 +106,6 @@ async fn app_with(
     (app, engine.abort_handle())
 }
 
-/// One request to the app: the status and the body's JSON.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
     let request = Request::builder()
@@ -136,14 +122,10 @@ async fn call(app: &Router, method: Method, uri: &str, body: Option<Value>) -> (
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
 }
-/// The id the stream announces in `response.created`; the body is dropped
-/// once it is read, which is the client's leaving.
 async fn announced_id(response: axum::response::Response) -> String {
     leave_when(response, |event| event["type"] == "response.created").await
 }
 
-/// The client reads the stream until an event `leave` names and drops the
-/// body there; the id `response.created` announced comes back.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -174,7 +156,6 @@ async fn leave_when(response: axum::response::Response, leave: impl Fn(&Value) -
     id.unwrap()
 }
 
-/// The record under `id`, polled while the departure is being written.
 #[expect(clippy::panic, reason = "test helper: failures should panic")]
 async fn record_of(app: &Router, id: &str) -> Value {
     for _ in 0..50 {
@@ -202,14 +183,12 @@ async fn a_stored_stream_whose_client_leaves_is_retrievable_with_its_status() {
     let response = app.clone().oneshot(request).await.unwrap();
     let id = announced_id(response).await;
 
-    // The record is written when the departure is met; the GET answers from it.
     let stored = record_of(&app, &id).await;
     assert_eq!(stored["id"], id.as_str());
     assert_eq!(stored["status"], "cancelled", "{stored}");
     assert!(stored["error"].is_null(), "{stored}");
     assert_eq!(stored["store"], true, "{stored}");
 
-    // A chain on the id is served, not refused as a missing previous response.
     let (status, next) = call(
         &app,
         Method::POST,
@@ -222,9 +201,6 @@ async fn a_stored_stream_whose_client_leaves_is_retrievable_with_its_status() {
     engine.abort();
 }
 
-/// The MCP tool-loop stream (a request with an MCP tool) records the same
-/// departure the same way: `cancelled`, no error, under the id it announced,
-/// where it used to record `failed` with a `stream_error`.
 #[tokio::test]
 async fn a_stored_tool_loop_stream_whose_client_leaves_is_recorded_as_cancelled() {
     let (app, engine) = app().await;
@@ -250,15 +226,11 @@ async fn a_stored_tool_loop_stream_whose_client_leaves_is_recorded_as_cancelled(
     assert_eq!(stored["status"], "cancelled", "{stored}");
     assert!(stored["error"].is_null(), "{stored}");
     assert_eq!(stored["store"], true, "{stored}");
-    // The tool list streamed before the departure is kept.
     assert_eq!(stored["output"][0]["type"], "mcp_list_tools", "{stored}");
     mcp.stop().await;
     engine.abort();
 }
 
-/// A departure in the generation after a tool call is recorded as `cancelled`
-/// (the earlier generation's finish does not stand for this one), with the
-/// tool list and the completed call kept.
 #[tokio::test]
 async fn a_departure_in_the_generation_after_a_tool_call_is_recorded_as_cancelled() {
     let (app, engine) = app_with(
@@ -294,9 +266,6 @@ async fn a_departure_in_the_generation_after_a_tool_call_is_recorded_as_cancelle
     engine.abort();
 }
 
-/// A departure while the tool executes keeps the executed call, with its
-/// output, in the record and in the tool-call count: the item is stored and
-/// the call recorded before the sends that fail.
 #[tokio::test]
 async fn a_departure_during_the_tool_call_keeps_the_executed_call_in_the_record() {
     let handle = recorder();
@@ -346,7 +315,6 @@ async fn a_departure_during_the_tool_call_keeps_the_executed_call_in_the_record(
     engine.abort();
 }
 
-/// A stored streamed request with the MCP server as a tool.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 fn tool_loop_request(server_url: &str, model: &str) -> Request<Body> {
     Request::builder()
@@ -362,9 +330,7 @@ fn tool_loop_request(server_url: &str, model: &str) -> Request<Body> {
         .unwrap()
 }
 
-/// The binary's recorder, installed on the first call (a second install
-/// panics) and shared by every test of the binary; the test that reads it owns
-/// its series (a model label of its own).
+/// Installed on the first call because a second install panics; shared by every test of the binary.
 fn recorder() -> PrometheusHandle {
     static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
     HANDLE
@@ -378,8 +344,6 @@ fn recorder() -> PrometheusHandle {
         .clone()
 }
 
-/// The successful calls of the MCP server's tool counted under the given
-/// model, summed over the rendered series (0 before the first).
 fn counted_tool_calls(handle: &PrometheusHandle, model: &str) -> u64 {
     let model = format!("model=\"{model}\"");
     handle

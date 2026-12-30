@@ -1,7 +1,3 @@
-//! Shared context for /v1/responses endpoint handlers
-//!
-//! This context is used by the Responses implementation of the regular pipeline.
-
 use std::sync::Arc;
 
 use smg_data_connector::{
@@ -16,28 +12,18 @@ use crate::routers::{
     grpc::{context::SharedComponents, pipeline::RequestPipeline},
 };
 
-/// Context for /v1/responses endpoint
-///
-/// Used by the regular implementation.
-/// All fields are Arc/shared references, so cloning this context is cheap.
 #[derive(Clone)]
 pub(crate) struct ResponsesContext {
-    /// Chat pipeline for executing requests
     pub pipeline: Arc<RequestPipeline>,
 
-    /// Shared components (tokenizer, parsers)
     pub components: Arc<SharedComponents>,
 
-    /// Response storage backend
     pub response_storage: Arc<dyn ResponseStorage>,
 
-    /// Conversation storage backend
     pub conversation_storage: Arc<dyn ConversationStorage>,
 
-    /// Conversation item storage backend
     pub conversation_item_storage: Arc<dyn ConversationItemStorage>,
 
-    /// MCP orchestrator for tool support
     pub mcp_orchestrator: Arc<McpOrchestrator>,
 
     pub mcp_format_registry: FormatRegistry,
@@ -53,7 +39,6 @@ pub(crate) struct ResponsesContext {
 }
 
 impl ResponsesContext {
-    /// Create a new responses context.
     #[expect(
         clippy::too_many_arguments,
         reason = "responses context assembles shared pipeline + storage handles in one place"

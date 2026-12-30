@@ -1,7 +1,3 @@
-//! `--upstream-http2` resolves the HTTP version per worker at registration:
-//! a worker that answers HTTP/2 prior knowledge is spoken to over h2c, one
-//! that does not (or is pinned via `http_pool.http2`) stays on HTTP/1.1.
-
 use axum::{
     body::Body,
     extract::Request,

@@ -1,5 +1,3 @@
-//! Control plane roles, identity providers and service account keys.
-
 use std::{collections::HashMap, sync::Arc};
 
 use arc_swap::ArcSwap;
@@ -10,7 +8,6 @@ use subtle::ConstantTimeEq;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    /// All control plane methods.
     Admin,
     /// GET and HEAD only, except for admin-only paths. All mutations require `Admin`.
     /// Tokens without a matching role default to `User`.
@@ -52,10 +49,8 @@ pub struct JwtConfig {
     /// with a different `issuer` and tokens with a different `iss` are rejected.
     pub issuer: String,
 
-    /// Expected audience claim (usually the client ID or API identifier)
     pub audience: String,
 
-    /// Optional explicit JWKS URI. If not provided, discovered from issuer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jwks_uri: Option<String>,
 
@@ -64,8 +59,6 @@ pub struct JwtConfig {
     #[serde(default = "default_role_claim")]
     pub role_claim: String,
 
-    /// Maps identity provider roles or groups to gateway roles. With no mapping, the configured
-    /// claim can supply `admin` or `user` directly.
     #[serde(default)]
     pub role_mapping: HashMap<String, Role>,
 
@@ -120,19 +113,16 @@ fn hash_api_key(key: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// [`ApiKeyEntry::new`] hashes the service account key at once and keeps only its SHA-256 hash.
+/// A service account API key with its id, name and role; it keeps only the SHA-256 hash of the key.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ApiKeyEntry {
-    /// Unique identifier for this key
     pub id: String,
 
-    /// Human-readable name/description
     pub name: String,
 
     #[serde(skip)]
     key_hash: [u8; 32],
 
-    /// Defaults to [`Role::User`] when omitted during deserialization.
     #[serde(default)]
     pub role: Role,
 }
@@ -164,7 +154,7 @@ impl ApiKeyEntry {
         }
     }
 
-    /// Compare hashes in constant time to prevent timing attacks.
+    /// Whether `key` is this entry's key, comparing hashes in constant time.
     pub fn verify(&self, key: &str) -> bool {
         let provided_hash = hash_api_key(key);
         self.key_hash.ct_eq(&provided_hash).into()
@@ -180,7 +170,6 @@ pub struct ControlPlaneAuthConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_keys: Vec<ApiKeyEntry>,
 
-    /// Defaults to true when omitted during deserialization.
     #[serde(default = "default_audit_enabled")]
     pub audit_enabled: bool,
 }
@@ -202,7 +191,7 @@ impl ControlPlaneAuthConfig {
         !self.api_keys.is_empty()
     }
 
-    /// Uses [`ApiKeyEntry::verify`] for every entry.
+    /// The entry whose key is `key`, or `None`; every entry is checked whatever matches.
     pub fn find_api_key(&self, key: &str) -> Option<&ApiKeyEntry> {
         matching_index(&self.api_keys, key).and_then(|index| self.api_keys.get(index))
     }
@@ -220,7 +209,6 @@ fn matching_index(entries: &[ApiKeyEntry], key: &str) -> Option<usize> {
 }
 
 /// Clones share reloads, including the middleware's copy. Take one snapshot per request.
-/// The file reader rejects empty key files so a reload cannot remove the key requirement.
 #[derive(Clone, Default)]
 pub struct ApiKeySet {
     entries: Arc<ArcSwap<Vec<ApiKeyEntry>>>,
@@ -233,7 +221,7 @@ impl ApiKeySet {
         }
     }
 
-    /// The entries in force, one snapshot.
+    /// A snapshot of the entries in force; a later reload does not change it.
     pub fn load(&self) -> Arc<Vec<ApiKeyEntry>> {
         self.entries.load_full()
     }
@@ -246,7 +234,7 @@ impl ApiKeySet {
         self.entries.load().is_empty()
     }
 
-    /// If found, the [`ApiKeyMatch`] retains the lookup snapshot.
+    /// The entry whose key is `key` in the current snapshot, or `None`; a match keeps the snapshot.
     pub fn find(&self, key: &str) -> Option<ApiKeyMatch> {
         let entries = self.entries.load_full();
         let index = matching_index(&entries, key)?;
@@ -265,7 +253,7 @@ impl std::fmt::Debug for ApiKeySet {
     }
 }
 
-/// Keeps the matched entry readable across reloads without copying it.
+/// A matched [`ApiKeyEntry`], readable through `Deref` across reloads without copying it.
 pub struct ApiKeyMatch {
     entries: Arc<Vec<ApiKeyEntry>>,
     index: usize,

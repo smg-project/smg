@@ -1,7 +1,3 @@
-//! Keep-alive frames protect silent SSE streams from idle proxy timeouts during long prefills.
-//! Run the request on wall time, then pause Tokio's clock at the headers for exact timing.
-//! Resume shortly before the engine responds because its frames cross a real socket.
-
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -11,7 +7,6 @@ use crate::support;
 
 const COMMENT: &str = ": ping\n\n";
 const PING: &str = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
-/// The engine's silence before its first token.
 const SILENCE: Duration = Duration::from_millis(3500);
 const INTERVAL: Duration = Duration::from_secs(1);
 const BUDGET: Duration = Duration::from_secs(20);
@@ -51,7 +46,6 @@ fn endpoints() -> Vec<Endpoint> {
                 "input": "Hello",
                 "stream": true,
                 "store": false,
-                // The API's minimum; the held worker stops after three tokens anyway.
                 "max_output_tokens": 16,
             }),
             keep_alive: COMMENT,
@@ -71,9 +65,6 @@ fn endpoints() -> Vec<Endpoint> {
     ]
 }
 
-/// Early events accompany the headers, before any keep-alive. The first non-keep-alive
-/// after a keep-alive marks the engine's first frame. Use order because the engine's
-/// silence starts at the request, up to `slack` before the arrival clock starts at headers.
 fn split_at_first_engine_frame<'a>(
     arrivals: &'a [Arrival],
     keep_alive: &str,
@@ -119,7 +110,6 @@ async fn every_streaming_endpoint_carries_a_keep_alive_through_the_engine_s_sile
         let arrivals = &read.arrivals;
         let (silence, flowing) = split_at_first_engine_frame(arrivals, endpoint.keep_alive);
         let during = keep_alives(silence, endpoint.keep_alive);
-        // Count every whole interval before resumption, allowing for the rest of the silence.
         let at_least = read.resumed_at.as_millis() / INTERVAL.as_millis();
         let at_most = SILENCE.as_millis() / INTERVAL.as_millis();
         assert!(
@@ -131,7 +121,6 @@ async fn every_streaming_endpoint_carries_a_keep_alive_through_the_engine_s_sile
             read.resumed_at,
             read.slack
         );
-        // On the paused clock, measure from the previous frame even if it carried data.
         for pair in silence.windows(2) {
             if pair[1].text() == endpoint.keep_alive && pair[1].at < read.resumed_at {
                 let gap = pair[1].at.saturating_sub(pair[0].at);
@@ -174,7 +163,6 @@ async fn every_streaming_endpoint_carries_a_keep_alive_through_the_engine_s_sile
             endpoint.path,
             read.eof
         );
-        // A keep-alive must never split a data frame.
         for data in whole.lines().filter_map(|line| line.strip_prefix("data: ")) {
             assert!(
                 data == "[DONE]" || serde_json::from_str::<Value>(data).is_ok(),
@@ -198,7 +186,6 @@ async fn an_interval_of_zero_sends_nothing_through_the_silence() {
         keep_alives(arrivals, chat.keep_alive).is_empty(),
         "a keep-alive with the interval at zero: {arrivals:#?}"
     );
-    // With keep-alive frames disabled, chat's first frame is due at the end of the engine's silence.
     let first = arrivals
         .first()
         .unwrap_or_else(|| {

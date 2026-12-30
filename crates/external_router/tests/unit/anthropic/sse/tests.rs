@@ -1,5 +1,8 @@
 use super::*;
-use crate::error::HEADER_X_SMG_ERROR_CODE;
+use crate::{
+    error::HEADER_X_SMG_ERROR_CODE,
+    test_support::{a_line_holds, only_debug_quotes},
+};
 
 #[test]
 fn build_sse_response_drops_smg_owned_error_code() {
@@ -37,8 +40,6 @@ fn build_sse_response_drops_the_upstream_server_header() {
     );
 }
 
-/// Decode `bytes` through the shared `SseDecoder` and resolve each frame
-/// to `(event_type, data)` the way `consume_and_forward` does.
 fn decode_events(bytes: &[u8]) -> Vec<(String, String)> {
     let mut decoder = SseDecoder::new();
     decoder.push(bytes).unwrap();
@@ -64,7 +65,6 @@ fn test_resolve_event_basic() {
 
 #[test]
 fn test_resolve_event_no_event_type_infers() {
-    // No `event:` line -> infer the type from the payload's "type" field.
     let frame = SseFrame {
         event_type: None,
         data: Cow::Borrowed("{\"type\":\"ping\"}"),
@@ -75,7 +75,6 @@ fn test_resolve_event_no_event_type_infers() {
 
 #[test]
 fn test_resolve_event_uninferable_is_none() {
-    // No event type and no "type" field in the payload -> skipped.
     let frame = SseFrame {
         event_type: None,
         data: Cow::Borrowed("{\"foo\":1}"),
@@ -104,7 +103,6 @@ fn test_decode_events_content_block() {
 
 #[test]
 fn test_decode_events_infers_event_type() {
-    // A `data:`-only frame (no `event:` line) infers its type from the payload.
     let events = decode_events(b"data: {\"type\":\"ping\"}\n\n");
     assert_eq!(
         events,
@@ -125,7 +123,6 @@ fn test_format_sse_event() {
 
 #[test]
 fn test_decode_events_split_across_chunks() {
-    // A multi-byte-safe decoder must reassemble frames split mid-stream.
     let mut decoder = SseDecoder::new();
     decoder
         .push(b"event: content_block_delta\ndata: {\"type\":\"content_block_de")
@@ -139,4 +136,37 @@ fn test_decode_events_split_across_chunks() {
     assert_eq!(event_type.as_ref(), "content_block_delta");
     let parsed: Value = serde_json::from_str(&data).unwrap();
     assert_eq!(parsed["index"], 1);
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn a_tool_input_cut_short_is_logged_without_its_text() {
+    let block = BlockAccumulator::ToolUse {
+        id: "toolu_1".to_string(),
+        name: "lookup".to_string(),
+        input_json: r#"{"q": "my private argument"#.to_string(),
+    };
+
+    let (_, tool_use) = block.finalize();
+
+    assert_eq!(tool_use.expect("a tool call").input, serde_json::json!({}));
+    assert!(logs_contain("Failed to parse tool input JSON"));
+    assert!(logs_contain("json_bytes=26"));
+    logs_assert(only_debug_quotes("my private argument"));
+}
+
+#[tracing_test::traced_test]
+#[test]
+fn a_block_that_does_not_deserialize_is_logged_without_its_text() {
+    let block = BlockAccumulator::Passthrough {
+        content_block: serde_json::json!("my private answer"),
+    };
+
+    block.finalize();
+
+    logs_assert(a_line_holds(
+        "WARN",
+        &["Failed to deserialize passthrough content block", "Data"],
+    ));
+    assert!(!logs_contain("my private answer"));
 }

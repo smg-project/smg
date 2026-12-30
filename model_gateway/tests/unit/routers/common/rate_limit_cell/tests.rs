@@ -39,9 +39,6 @@ fn admitted_cell(backend: &Arc<CountingBackend>) -> RateLimitCell {
     cell
 }
 
-/// Simulates preemption: the cell is dropped while still holding an
-/// open, un-handed-off reservation (no streaming response body ever
-/// took it over) -- `Drop` must abandon it rather than leak it.
 #[tokio::test]
 async fn drop_without_handoff_abandons_the_reservation() {
     let backend = Arc::new(CountingBackend::default());
@@ -53,11 +50,8 @@ async fn drop_without_handoff_abandons_the_reservation() {
     assert_eq!(backend.abandon_calls.load(AtomicOrdering::SeqCst), 1);
 }
 
-/// Simulates a streaming response taking ownership via
-/// `take_for_streaming_handoff`: the cell's own `Drop` must not also
-/// abandon, or it would win the CAS race against the real, later
-/// settle and permanently abandon a reservation that should have been
-/// trued up with real usage instead.
+/// After `take_for_streaming_handoff` the cell's `Drop` must not abandon, or it would win the CAS
+/// race against the later settle and abandon a reservation that should be settled with real usage.
 #[tokio::test]
 async fn drop_after_streaming_handoff_does_not_abandon() {
     let backend = Arc::new(CountingBackend::default());
@@ -75,19 +69,12 @@ async fn drop_after_streaming_handoff_does_not_abandon() {
         "a cell that handed off must not also abandon on drop"
     );
 
-    // The handed-off handle is still independently resolvable (e.g. via
-    // the streaming path's own later settle, or -- as production code
-    // does -- by wrapping it in a `ReservationAttachment`, whose own
-    // Drop is the actual cleanup trigger; a bare handle alone does not
-    // self-abandon).
     let handle = handed_off.expect("handed off");
     drop(ReservationAttachment::new(handle));
     tokio::task::yield_now().await;
     assert_eq!(backend.abandon_calls.load(AtomicOrdering::SeqCst), 1);
 }
 
-/// A denied reservation never reaches `Admitted`, so `Drop` has nothing
-/// to abandon.
 #[tokio::test]
 async fn drop_after_denial_does_not_abandon() {
     let backend = Arc::new(CountingBackend::default());
@@ -100,8 +87,6 @@ async fn drop_after_denial_does_not_abandon() {
     assert_eq!(backend.abandon_calls.load(AtomicOrdering::SeqCst), 0);
 }
 
-/// The cell of an admitted reservation, on a backend that records what
-/// the cell does with it.
 fn recorded_cell() -> (RateLimitCell, Arc<RecordingBackend>) {
     let (handle, backend) = RecordingBackend::reservation();
     let cell = RateLimitCell::new();
@@ -109,9 +94,6 @@ fn recorded_cell() -> (RateLimitCell, Arc<RecordingBackend>) {
     (cell, backend)
 }
 
-/// `settle` resolves an admitted reservation with the counts it is
-/// given, once: a second settle and the cell's own `Drop` change
-/// nothing. An empty cell (feature off) settles nothing.
 #[tokio::test]
 async fn settle_resolves_an_admitted_reservation_once() {
     let (cell, backend) = recorded_cell();
@@ -133,9 +115,6 @@ async fn settle_resolves_an_admitted_reservation_once() {
     RateLimitCell::new().settle(usage).await;
 }
 
-/// `close_unsettled` closes an admitted reservation with its debit kept,
-/// once, and leaves nothing for `Drop` to abandon; a cell that was never
-/// admitted has nothing to close.
 #[tokio::test]
 async fn close_unsettled_closes_an_admitted_reservation_once() {
     let (cell, backend) = recorded_cell();
@@ -155,8 +134,6 @@ async fn close_unsettled_closes_an_admitted_reservation_once() {
     RateLimitCell::new().close_unsettled().await;
 }
 
-/// A manager over the in-memory backend: one tenant budget of
-/// `tokens_per_minute` under a request budget nothing here spends.
 fn local_manager(tokens_per_minute: u32) -> Arc<RateLimitManager> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rate_limit.yaml");
@@ -175,8 +152,6 @@ fn local_manager(tokens_per_minute: u32) -> Arc<RateLimitManager> {
     RateLimitManager::from_config(&config).unwrap().unwrap()
 }
 
-/// `reserve` keeps an admission for the cell's resolvers, and answers a
-/// denial with the tenant's 429 and keeps it as the cell's outcome.
 #[tokio::test]
 async fn reserve_keeps_the_outcome_and_answers_a_denial_with_429() {
     let manager = local_manager(5);

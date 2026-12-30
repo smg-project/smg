@@ -1,25 +1,15 @@
 //! Prefix hashing groups requests for KV cache reuse without tracking exact radix-tree matches.
-//! Use a validated `x-smg-routing-key` first, then nonempty token IDs, then nonempty routing text.
-//! Hashing text gives chat, completions and text-form generate requests a stable key without IDs.
-//! With nothing to hash, no ring or no target found, try the least loaded healthy, eligible worker.
-//!
-//! For keyed requests, selection scans the pool for eligibility and sums eligible loads.
-//! Hashing costs O(prefix length) per level. The ring's O(log n) search only finds the start.
-//! Each probe can scan the eligible URLs. Finding the least loaded worker takes a linear scan.
 
 use std::{cell::Cell, sync::Arc};
 
-use smg_grand_central::policies::consistent_hashing::Head;
 use smg_worker::identity::basic::Worker;
 use tracing::debug;
 
-use super::{hash_ring::HashRing, LoadBalancingPolicy, SelectWorkerInfo};
-use crate::observability::metrics::Metrics;
+use super::{LoadBalancingPolicy, SelectWorkerInfo};
+use crate::{engine_host::hash_ring::ring_key, observability::metrics::Metrics};
 
 #[derive(Debug, Clone)]
 pub struct PrefixHashConfig {
-    /// When no boundary is configured or reached, hash up to this many tokens (default 256)
-    /// or `CHARS_PER_TOKEN` times as many characters. Longer prefixes trade grouping for precision.
     pub prefix_token_count: usize,
 
     /// Relative threshold as a multiple of average load (default 1.25). As in `cache_aware`,
@@ -31,7 +21,6 @@ pub struct PrefixHashConfig {
     pub balance_abs_threshold: usize,
 
     /// Resolved shared token positions where engines retain prefix state, in ascending order.
-    /// Hash at the deepest boundary reached so matching heads can share a key across lengths.
     pub cache_boundaries: Vec<usize>,
 }
 
@@ -68,7 +57,6 @@ impl Branch {
     }
 }
 
-/// For English text, four characters roughly match the span of one token.
 const CHARS_PER_TOKEN: usize = 4;
 
 /// Consistent hashing of prefixes for KV cache locality, with load-based fallback.
@@ -116,7 +104,6 @@ impl PrefixHashPolicy {
             .collect()
     }
 
-    /// One pass finds text boundaries at `CHARS_PER_TOKEN` characters per token.
     fn text_boundary_prefixes<'a>(&self, text: &'a str) -> Vec<(usize, &'a [u8])> {
         let mut prefixes = Vec::new();
         let mut chars = text.char_indices();
@@ -143,37 +130,9 @@ impl PrefixHashPolicy {
         workers
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.is_healthy_and_eligible())
+            .filter(|(_, w)| super::is_pre_admitted() || w.is_healthy_and_eligible())
             .min_by_key(|(_, w)| w.load())
             .map(|(idx, _)| idx)
-    }
-
-    /// The ring hashes all 16 lowercase hex digits, including leading zeros.
-    /// Inline at both call sites to avoid a call on the lookup path.
-    #[expect(
-        clippy::expect_used,
-        reason = "sixteen hex digits are ASCII, so the buffer is always a str"
-    )]
-    #[inline(always)]
-    fn ring_key(prefix_hash: u64, buf: &mut [u8; 16]) -> &str {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        for (i, byte) in buf.iter_mut().enumerate() {
-            *byte = DIGITS[((prefix_hash >> (60 - 4 * i)) & 0xf) as usize];
-        }
-        std::str::from_utf8(buf).expect("hex digits are ASCII")
-    }
-
-    /// Grand Central's `LentRing::head_position` must agree with this policy's ring lookup.
-    /// Apply XXH3 to token IDs cast in place or to text bytes (including routing keys).
-    /// Encode the hash with `ring_key` and hash that key to get the starting position.
-    pub(crate) fn head_position(head: Head<'_>) -> u64 {
-        let bytes: &[u8] = match head {
-            Head::Tokens(ids) => bytemuck::cast_slice(ids),
-            Head::Text(text) => text.as_bytes(),
-        };
-        let mut buf = [0u8; 16];
-        let key = Self::ring_key(xxhash_rust::xxh3::xxh3_64(bytes), &mut buf);
-        HashRing::hash_position(key)
     }
 
     /// The extra request in the average represents the incoming request.
@@ -190,9 +149,9 @@ impl PrefixHashPolicy {
         (worker_load as f64) <= threshold
     }
 
-    /// Supply `(level, key bytes)` deepest first. Use level 0 for fixed depth or a routing key.
-    /// The first ring target that passes the load check wins. If all targets found are overloaded,
-    /// try the least loaded acceptable worker, then the deepest target found.
+    /// Supply `(level, key bytes)` deepest first; level 0 means fixed depth or a routing key.
+    /// If all targets found are overloaded, take the least loaded acceptable worker, else the
+    /// deepest target found.
     fn find_worker_with_load_balance(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -202,7 +161,7 @@ impl PrefixHashPolicy {
         let healthy_workers: Vec<(usize, &Arc<dyn Worker>)> = workers
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.is_healthy_and_eligible())
+            .filter(|(_, w)| super::is_pre_admitted() || w.is_healthy_and_eligible())
             .collect();
 
         if healthy_workers.is_empty() {
@@ -224,9 +183,8 @@ impl PrefixHashPolicy {
             let mut key_buf = [0u8; 16];
             for &(level, key_bytes) in candidates {
                 let prefix_hash = xxhash_rust::xxh3::xxh3_64(key_bytes);
-                let key = Self::ring_key(prefix_hash, &mut key_buf);
+                let key = ring_key(prefix_hash, &mut key_buf);
 
-                // Keep the accepted entry to avoid scanning for its URL a second time.
                 let found = Cell::new(None);
                 if ring
                     .find_healthy_url(key, |url| {

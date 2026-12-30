@@ -1,7 +1,3 @@
-//! When a prefill worker joins, `bucket` must split sizes across all prefill workers as
-//! it would at startup. Pinning all sizes to the first worker would leave a single queue.
-//! Each `test` is one mock token, so the policy sees the prompt's word count.
-
 use std::{sync::Arc, time::Duration};
 
 use llm_tokenizer::{traits::Tokenizer, MockTokenizer, TokenizerRegistry};
@@ -21,7 +17,6 @@ use crate::common;
 
 const MODEL: &str = "pd-prefill-addition-test-model";
 /// The initial 4096 units split at 2048 for two workers and at 1365 and 2730 for three.
-/// Each boundary starts the next bucket. The last bucket has no upper limit.
 const SMALL: usize = 100;
 const MID: usize = 2000;
 const LARGE: usize = 3000;
@@ -63,7 +58,6 @@ async fn start_mock_grpc_worker() -> u16 {
     port
 }
 
-/// Match the canned mock's TokenSpeed rendezvous runtime.
 fn worker(port: u16, worker_type: WorkerType) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
@@ -122,7 +116,6 @@ async fn build_bed(prefill_ports: &[u16], decode_port: u16) -> Bed {
             prefill_urls: vec![],
             decode_urls: vec![],
             prefill_policy: Some(PolicyConfig::Bucket {
-                // Keep load spill and boundary changes out of this size test.
                 balance_abs_threshold: usize::MAX,
                 balance_rel_threshold: 1.0001,
                 bucket_adjust_interval_secs: 3600,

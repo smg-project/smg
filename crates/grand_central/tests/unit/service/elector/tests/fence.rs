@@ -1,18 +1,8 @@
-//! What a reader of the fence sees: the lead's window at a take's step,
-//! behind a renewal, across a slow read, from other threads and among
-//! several candidates.
-
 use super::*;
 
-/// A take's step runs behind the take's stamp and reads the fence as
-/// any reader does: the take's term where its window is open, and no
-/// term where the lead still waits to open. A renewal is no take and
-/// runs no step.
 #[test]
 fn a_takes_step_runs_behind_its_stamp() {
     let t0 = Instant::now() + AHEAD;
-    // The steps a candidate ran, and whether the last was shown the
-    // first term.
     let stepping = |elector: &mut Elector| {
         let fence = elector.fence();
         let (steps, shown) = (
@@ -46,8 +36,6 @@ fn a_takes_step_runs_behind_its_stamp() {
     );
     assert_eq!(steps.load(Ordering::Relaxed), 1, "a renewal is no take");
 
-    // A take with no holder to wait for leads one renew deadline
-    // later: its step is shown no term.
     let lease = MemoryLease::new();
     let mut waiting = candidate(&lease, "b@host:1");
     let (steps, shown) = stepping(&mut waiting);
@@ -102,9 +90,6 @@ fn two_electors_under_one_identity_never_both_lead() {
         a.tick(t0).expect("acquire"),
         TickOutcome::Acquired { term: 1 }
     );
-    // The twin sees a live record under its own name: it waits for the
-    // record's duration of stillness, and the holder's renewal turns the
-    // wait into a refusal, never a take.
     assert!(matches!(
         twin.tick(t0 + S / 2).expect("look"),
         TickOutcome::Following { .. }
@@ -132,11 +117,6 @@ fn two_electors_under_one_identity_never_both_lead() {
         assert_eq!(a.fence().leader_term(now), Some(1));
         assert_eq!(twin.fence().leader_term(now + S / 2), None);
     }
-    // The holder stalls after its renewal at `last`. Its fence is open to
-    // the renew deadline; the twin keeps its distance for the record's
-    // duration from its first sight of that renewal, then takes the
-    // term above with the earlier fence closed: the refusal was not for
-    // life.
     let last = t0 + 5 * S;
     let first_sight = last + S / 2;
     twin.tick(last + 2 * S)
@@ -151,7 +131,6 @@ fn two_electors_under_one_identity_never_both_lead() {
     );
     assert_eq!(a.fence().leader_term(first_sight + 3 * S), None);
     assert_eq!(twin.fence().leader_term(first_sight + 3 * S), Some(2));
-    // The stalled holder wakes to a record that moved under it.
     assert_eq!(
         a.tick(first_sight + 4 * S).expect("look"),
         TickOutcome::Lost {
@@ -162,13 +141,10 @@ fn two_electors_under_one_identity_never_both_lead() {
     assert_eq!(a.fence().leader_term(first_sight + 4 * S), None);
 }
 
-/// A backend whose first read stalls while the holder renews inside the
-/// stall: the record it returns is newer than the instant the read began.
 struct SlowRead {
     lease: MemoryLease,
     holder: Arc<Mutex<Elector>>,
     stall: Option<Duration>,
-    /// The record goes after the holder's renewal, inside the stall.
     loses: bool,
 }
 
@@ -226,10 +202,8 @@ fn a_slow_read_dates_the_followers_first_sight_when_the_read_returns() {
         loses: false,
     };
     let mut b = Elector::new(Box::new(backend), "b@host:2", fast).expect("settings");
-    // b's first look begins now; 90 ms into the read the holder renews,
-    // so its fence runs 80 ms from that renewal; then the holder stalls
-    // for good. Dated before the read, b's wait would end inside that
-    // window.
+    // The holder renews 90 ms into the read, so its fence runs 80 ms from that renewal; dated
+    // before the read, b's wait would end inside that window.
     assert!(matches!(
         b.tick(Instant::now()).expect("look"),
         TickOutcome::Following { .. }
@@ -255,11 +229,8 @@ fn a_slow_read_dates_the_followers_first_sight_when_the_read_returns() {
 
 #[test]
 fn a_slow_read_dates_the_takers_opening_when_the_read_returns() {
-    // Real instants and a tenth of the design's settings, as above. The
-    // holder renews 90 ms into b's first read and its record goes before
-    // that read returns: b never saw the lease held, reads no record and
-    // takes at once. The holder's fence runs 80 ms from that renewal, so
-    // an opening dated before the read would end inside it.
+    // Real instants and a tenth of the design's settings. An opening dated before the read would
+    // end inside the holder's fence.
     let fast = ElectionSettings {
         duration: Duration::from_millis(120),
         renew_period: Duration::from_millis(40),
@@ -353,9 +324,8 @@ fn a_shared_records_duration_outlasts_its_fence() {
 
 #[test]
 fn a_read_that_finds_a_lead_finds_the_end_of_its_window() {
-    // An elector that takes and leaves the lead as fast as it can, under
-    // a reader of the pair. One read of the fence never shows a lead
-    // beside no turn, as two reads astride a release would.
+    // One read of the fence never shows a lead beside no turn, as two reads astride a release
+    // would.
     let fence = Arc::new(Fence::new());
     let t0 = Instant::now();
     let until = t0 + 3_600 * S;
@@ -401,9 +371,6 @@ fn the_fence_is_read_from_other_threads_without_the_elector() {
 
 #[test]
 fn four_candidates_never_lead_at_once() {
-    // Every round is four seconds later, so every follower's sight of the
-    // record is expired and all four write for it; the compare-and-swap
-    // lets one through per round, and the fences agree.
     let lease = MemoryLease::new();
     let mut electors: Vec<Elector> = (0..4)
         .map(|i| candidate(&lease, &format!("c{i}@host:{i}")))

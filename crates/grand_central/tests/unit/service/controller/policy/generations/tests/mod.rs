@@ -1,15 +1,17 @@
-mod audit;
 mod dry_run;
-mod enforce;
+mod event_signals;
 mod follow;
 mod lead;
 mod overload_switch;
 mod read;
-mod rollback;
+mod ring_warm;
 mod start;
 
+pub(super) fn after_outside_warm() {
+    ring_warm::after_outside_warm();
+}
+
 use std::{
-    path::Path,
     sync::atomic::AtomicU64,
     thread,
     time::{Duration, Instant},
@@ -28,7 +30,6 @@ use crate::{
 };
 
 impl Generations {
-    /// Use controller validation without a worker holder hook.
     pub(in crate::service::controller) fn new(
         store: Arc<MemoryStore>,
         catalog: Arc<StageRegistry>,
@@ -40,7 +41,6 @@ impl Generations {
         )
     }
 
-    /// Tests can inject a failing or stalling validator and a shared lease's fence.
     pub(crate) fn validating(
         store: Arc<MemoryStore>,
         catalog: Arc<StageRegistry>,
@@ -54,16 +54,6 @@ impl Generations {
     /// An unfenced source can always write. Under a shared lease the fence must show a term.
     pub(crate) fn source_writes(&self) -> bool {
         self.lead().is_some()
-    }
-
-    /// Assumes the caller has the turn and the replica leads with a document. No digest guard.
-    pub(crate) fn audit_now(
-        &self,
-        document: impl Into<Vec<u8>>,
-    ) -> Result<(u64, Digest), SpecRejected> {
-        self.audited("", document.into(), Format::Yaml)
-            .expect("no guard, a lead and a standing document")
-            .ran
     }
 }
 
@@ -85,12 +75,10 @@ fn yaml(
     generations.apply(document.into(), Format::Yaml)
 }
 
-/// The hour-long deadline keeps this lone candidate's fence open from take to release in tests.
 pub(crate) fn election() -> Elector {
     election_under(Duration::from_secs(3_600))
 }
 
-/// A short deadline lets the fence expire between renewals of the same term.
 pub(crate) fn election_under(deadline: Duration) -> Elector {
     let settings = ElectionSettings {
         duration: 2 * deadline,
@@ -144,7 +132,6 @@ impl Gate {
         self.entered.load(Ordering::SeqCst)
     }
 
-    /// Give a concurrent pass time to enter while the first waits.
     pub(crate) async fn entered_a_pace_on(&self) -> u64 {
         let started = Instant::now();
         while self.entered() == 0 {
@@ -159,7 +146,6 @@ impl Gate {
     }
 }
 
-/// A validator is a plain function, so each test selects its gate by type.
 pub(crate) trait Gated {
     fn gate() -> &'static Gate;
 }
@@ -177,7 +163,6 @@ macro_rules! gate {
 }
 pub(crate) use gate;
 
-/// Limit the wait to 10,000 one-millisecond sleeps if the test never releases the gate.
 fn stalling<G: Gated>(
     document: &PolicySpec,
     digest: Digest,
@@ -202,41 +187,14 @@ pub(crate) fn gated<G: Gated>() -> Arc<Generations> {
     Arc::new(Generations::validating(store, stock(), stalling::<G>, None))
 }
 
-fn bind(generations: &Generations, dir: &Path) {
-    let opened = SpecStore::open(dir.to_owned()).expect("the directory opens");
-    generations.bind_store(opened).expect("the store binds");
-}
-
-fn stored() -> (tempfile::TempDir, Arc<MemoryStore>, Arc<Generations>) {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let (store, generations) = generations();
-    bind(&generations, dir.path());
-    (dir, store, Arc::new(generations))
-}
-
-fn enforce(
-    generations: &Generations,
-    document: impl Into<Vec<u8>>,
-) -> Result<(u64, Digest), SpecRejected> {
-    generations
-        .enforce("", document.into(), Format::Yaml)
-        .expect("no guard")
-        .ran
-}
-
 fn applied(applied: u64, rejected: u64) -> ApplyCounts {
     ApplyCounts { applied, rejected }
 }
 
-fn roll_back(generations: &Generations, wanted: u64) -> Result<(u64, Digest), SpecRejected> {
-    generations.roll_back(wanted).expect("on file").ran
-}
-
 fn sent(leader: &Generations) -> proto::GenerationEvent {
-    leader.standing_sent().expect("a held document")
+    leader.standing_sent()
 }
 
-/// A restore follows the generation without a log position.
 fn followed(standby: &Generations, told: &proto::GenerationEvent) -> Result<(), Unfollowed> {
     standby.following(told)?.land(None)
 }

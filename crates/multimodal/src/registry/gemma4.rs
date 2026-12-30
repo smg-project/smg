@@ -1,19 +1,4 @@
-//! Gemma 4 prompt contract.
-//!
-//! Mirrors the serving engine's Gemma 4 multimodal processor, which is what the engine
-//! expects around the tensors [`crate::vision::Gemma4Processor`] produces.
-//! The chat template renders one `<|image|>` per image and one `<|video|>`
-//! per video. An image's anchor becomes `<|image>` (begin), one `<|image|>`
-//! per soft token the pooled patch grid yields, and `<image|>` (end): 258
-//! tokens for a square image. A video's anchor becomes one group per sampled
-//! frame, `MM:SS <|image> <|video|> x n <image|>` with the frames' timestamps
-//! (the source frame index over the source rate) and the groups separated by
-//! spaces, the first timestamp encoded as `"MM:SS "` and the later ones as
-//! `" MM:SS "`, as the engine tokenizes them. The begin/end markers and timestamps
-//! are structural; only the soft tokens are feature positions.
-//!
-//! Frames are sampled as the engine's default loader samples them: every
-//! frame of a clip with at most 32, else 32 spread evenly across the clip.
+//! Gemma 4 prompt contract, mirroring the serving engine's multimodal processor.
 
 use std::collections::HashMap;
 
@@ -55,7 +40,6 @@ impl Gemma4Spec {
         ModelRegistryError::unsupported("gemma4", modality)
     }
 
-    /// One replacement per image: `[begin] + n x <|image|> + [end]`.
     fn image_replacements(
         metadata: &ModelMetadata,
         preprocessed: &PreprocessedEncoderInputs,
@@ -71,7 +55,6 @@ impl Gemma4Spec {
             .collect())
     }
 
-    /// The sampling the decoder reported per clip, where its rate is usable.
     fn usable_sampling(media: &[MediaItemInfo]) -> Vec<Option<&VideoSamplingInfo>> {
         media
             .iter()
@@ -83,7 +66,6 @@ impl Gemma4Spec {
             .collect()
     }
 
-    /// `[begin] + n x token + [end]`, the soft tokens as the feature span.
     fn wrapped(
         placeholder: &str,
         modality: Modality,
@@ -99,7 +81,6 @@ impl Gemma4Spec {
         PromptReplacement::sequence(modality, placeholder, tokens).with_feature_span(1, count)
     }
 
-    /// Frames per clip, as the paired processor emits them.
     fn frame_counts(preprocessed: &PreprocessedEncoderInputs) -> RegistryResult<Vec<usize>> {
         let invalid = || ModelRegistryError::InvalidPreprocessedField {
             field: "video_frame_counts".to_string(),
@@ -130,9 +111,8 @@ impl Gemma4Spec {
         format!("{minutes:02}:{seconds:02}")
     }
 
-    /// The seconds of each sampled frame: its source index over the source
-    /// rate, or the frame's ordinal at the fallback rate when the decoder
-    /// reported no sampling, as the engine falls back.
+    /// Without reported sampling, a frame's time is its ordinal at the fallback rate, as the engine
+    /// falls back.
     fn frame_seconds(frames: usize, sampling: Option<&VideoSamplingInfo>) -> Vec<f64> {
         (0..frames)
             .map(|frame| match sampling {
@@ -209,18 +189,12 @@ impl ModelProcessorSpec for Gemma4Spec {
             || id.contains("gemma4")
     }
 
-    /// The family's renderer is positional: a string template of it gets the
-    /// media parts where the request put them. Its own template takes the
-    /// parts and places them itself, whatever this says.
     fn media_part_order(&self) -> MediaPartOrder {
         MediaPartOrder::Authored
     }
 
-    /// The per-modality table: image, video and native audio anchors are
-    /// expanded by the serving engine; audio is worker-only (the router has
-    /// no Gemma 4 audio tensor processor), so its replacements are refused;
-    /// video frames travel as `pixel_values_videos`, flat over the batch and
-    /// sliced per clip by `video_frame_counts`, which stays on the CPU.
+    /// Audio is worker-only (the router has no Gemma 4 audio tensor processor), so its replacements
+    /// are refused.
     fn hooks(&self, modality: Modality) -> Option<ModalityHooks> {
         let image_layouts = || {
             EncoderFieldLayouts::new(
@@ -283,35 +257,13 @@ impl ModelProcessorSpec for Gemma4Spec {
         metadata.config_token_id("image_token_id")
     }
 
-    /// The family sets no per-request media count of its own for any of its
-    /// three modalities: its serving engines read all three as unlimited (the
-    /// family's processing info declares `image: None` and `video: None`, and
-    /// `audio: None` for a checkpoint with an audio tower), the checkpoint's
-    /// processor config bounds an image's soft tokens, a clip's sampled
-    /// frames and a recording's length, not how many of each, and the context
-    /// length is the practical bound. Each modality the checkpoint carries
-    /// stays declared (an undeclared modality is refused as unsupported)
-    /// without a bound of the spec's, so the effective limit per modality is
-    /// the engine's advertised one, else the deployment's
-    /// `--mm-per-request-image-limit` / `SMG_IMAGE_MAX_COUNT`,
-    /// `SMG_VIDEO_MAX_COUNT` or `SMG_AUDIO_MAX_COUNT`.
-    ///
-    /// What still bounds such a request, and where it lives. Before any
-    /// fetch: the per-request limit the model's workers advertise for their
-    /// engine, which caps the router's own limit in the gateway's limit
-    /// resolution, and the deployment's `SMG_IMAGE_MAX_COUNT` /
-    /// `SMG_VIDEO_MAX_COUNT` / `SMG_AUDIO_MAX_COUNT` (and
-    /// `--mm-per-request-image-limit` for images), read in the same
-    /// resolution. At or after the fetch: the gateway's cap on media bytes
-    /// in flight (`multimodal_max_inflight_bytes`), the engine's advertised
-    /// encoder budget and the context length. A number of the spec's own
-    /// would be a declared default again, not a bound of the family's.
+    /// The family sets no per-request media count; `usize::MAX` leaves the bound to the engine's
+    /// advertised limit or the deployment's limit.
     fn modality_limits(
         &self,
         metadata: &ModelMetadata,
     ) -> RegistryResult<HashMap<Modality, usize>> {
-        // Images need their token ids in the config; video additionally its
-        // own token, which a text-and-image derivative may lack.
+        // Video additionally needs its own token id, which a text-and-image derivative may lack.
         let mut limits = HashMap::new();
         if metadata.config_u32(&["image_token_id"]).is_some()
             && metadata.config_u32(&["boi_token_id"]).is_some()
@@ -455,9 +407,6 @@ mod tests {
             )
     }
 
-    /// The table says what the per-method matches said: three served
-    /// modalities, video's frames flat over the batch under their own key,
-    /// nothing for image embeddings.
     #[test]
     fn hooks_table_serves_image_video_and_audio() {
         let spec = Gemma4Spec;
@@ -577,12 +526,12 @@ mod tests {
         let tokenizer = tokenizer();
         let config = config();
         let metadata = metadata(&tokenizer, &config);
-        // 16 frames of a 2 s clip at 8 fps, 63 soft tokens each.
         let media = vec![MediaItemInfo {
             video_sampling: Some(VideoSamplingInfo {
                 source_fps: 8.0,
                 frame_indices: (0..16).collect(),
             }),
+            ..MediaItemInfo::default()
         }];
         let replacement = Gemma4Spec
             .prompt_replacements_with_media(
@@ -600,7 +549,6 @@ mod tests {
         let tokens = &replacement.tokens;
         let ranges = replacement.feature_ranges.as_ref().unwrap();
         assert_eq!(ranges.len(), 16);
-        // First group: "00:00 " then begin, 63 soft tokens, end.
         let first_stamp = text("00:00 ");
         assert_eq!(&tokens[..first_stamp.len()], first_stamp.as_slice());
         assert_eq!(tokens[first_stamp.len()], BEGIN_ID as TokenId);
@@ -608,13 +556,11 @@ mod tests {
         assert_eq!(ranges[0].length, 63);
         let first_end = ranges[0].offset + 63;
         assert_eq!(tokens[first_end], END_ID as TokenId);
-        // Second group starts with " 00:00 " (frame 1 at 0.125 s).
         let second_stamp = text(" 00:00 ");
         assert_eq!(
             &tokens[first_end + 1..first_end + 1 + second_stamp.len()],
             second_stamp.as_slice()
         );
-        // Frame 8 is at 1.0 s.
         let eighth = ranges[8].offset - 1 - text(" 00:01 ").len();
         assert_eq!(
             &tokens[eighth..ranges[8].offset - 1],
@@ -657,6 +603,7 @@ mod tests {
                 source_fps: 30.0,
                 frame_indices: vec![0, 30, 60],
             }),
+            ..MediaItemInfo::default()
         }];
         let sampled = Gemma4Spec
             .prompt_replacements_with_media(
@@ -684,13 +631,11 @@ mod tests {
         let tokenizer = tokenizer();
         let config = config();
         let metadata = metadata(&tokenizer, &config);
-        // No frame counts.
         let missing = test_preprocessed_with_tokens(&[ImageSize::new(320, 240)], &[126]);
         assert!(matches!(
             Gemma4Spec.prompt_replacements_for(&metadata, &missing, Modality::Video),
             Err(ModelRegistryError::InvalidPreprocessedField { .. })
         ));
-        // Tokens not divisible by the frame count.
         assert!(matches!(
             Gemma4Spec.prompt_replacements_for(
                 &metadata,
@@ -704,7 +649,6 @@ mod tests {
             Gemma4Spec.prompt_replacements_for(&metadata, &video_input(2, 63), Modality::Audio),
             Err(ModelRegistryError::UnsupportedModality { .. })
         ));
-        // Missing config ids.
         let bare = json!({"model_type": "gemma4"});
         let bare_metadata = metadata_for(&tokenizer, &bare);
         assert!(matches!(
@@ -782,11 +726,6 @@ mod tests {
         ));
     }
 
-    /// The family bounds its images and video by context, not by count: the
-    /// spec declares both without a limit of its own (the 128 images and 8
-    /// clips it carried were declared defaults, never counts of the family's),
-    /// so a deployment knob or the engine's advertised limit is the only
-    /// router-side bound for each; audio was already declared that way.
     #[test]
     fn gemma4_declares_images_and_video_without_a_count_of_its_own() {
         let tokenizer = tokenizer();
@@ -803,8 +742,6 @@ mod tests {
                 spec.validate_media_request(&metadata, &[(modality, count)])
                     .unwrap_or_else(|error| panic!("{count} {modality} items: {error}"));
             }
-            // A deployment's own cap (the flag or the environment override, or
-            // the engine's advertised limit the gateway passes in) still binds.
             let capped = HashMap::from([(modality, cap)]);
             assert_eq!(
                 spec.validate_media_request_with_limits(&metadata, &[(modality, cap + 1)], &capped),

@@ -37,11 +37,17 @@ from smg_grpc_servicer.constrained_decoding import (
     VLLM_SCHEMA_BACKENDS,
     answer_schema_in_place_of_tag,
     answer_schema_the_engine_judges,
-    structural_tag_vocabulary,
     warn_not_a_refusal,
 )
 from smg_grpc_servicer.kv_relay import Engine, relay
-from smg_grpc_servicer.load_record import engine_load_from
+from smg_grpc_servicer.load_record import (
+    LoadSource,
+    SnapshotLoadSource,
+    dp_rank_mask,
+    engine_load_from,
+    stamp_dp_ranks,
+    stream_load_records,
+)
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
 from smg_grpc_servicer.trace_context import trace_headers
 from smg_grpc_servicer.vllm import attach_vllm_logging, settle_logging
@@ -94,8 +100,15 @@ from smg_grpc_servicer.vllm.model_info import (
     mm_item_limits,
     model_facts,
     server_facts,
+    tag_vocabulary,
 )
-from smg_grpc_servicer.vllm.scheduler_loads import build_loads_response, managed_ranks
+from smg_grpc_servicer.vllm.ready_capacity import install_ready_capacity_hook
+from smg_grpc_servicer.vllm.scheduler_loads import (
+    build_loads_response,
+    load_record_lookup,
+    managed_ranks,
+    supports_load_records,
+)
 from smg_grpc_servicer.vllm.warmup import WARMUP_ENV, start_engine_warmup
 
 from .mm_keys import (
@@ -109,6 +122,7 @@ from .mm_keys import (
 )
 
 install_launcher_switch()
+install_ready_capacity_hook()
 
 logger = init_logger(__name__)
 attach_vllm_logging()
@@ -1149,12 +1163,11 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         if "cache_partition_fields" in info.DESCRIPTOR.fields_by_name:
             info.cache_partition_fields = "cache_salt"
         # The vocabulary of structural-tag nodes the engine's grammar backend
-        # takes, as the Rust launcher reports it: the Router spells an older
-        # xgrammar's structural tags in the older vocabulary.
+        # takes. Unlike the Rust servicer, this one does not pin xgrammar, so it
+        # reports only an older one under `auto`.
         if "structural_tag_vocabulary" in info.DESCRIPTOR.fields_by_name:
-            view = EngineConfigView(self.engine.vllm_config)
-            info.structural_tag_vocabulary = structural_tag_vocabulary(
-                str(view.structured_outputs.backend or "auto")
+            info.structural_tag_vocabulary = tag_vocabulary(
+                self.engine.vllm_config, pins_xgrammar=False
             )
         ec_config = getattr(self.engine.vllm_config, "ec_transfer_config", None)
         if "supports_ec_transfer" in info.DESCRIPTOR.fields_by_name:
@@ -1214,9 +1227,15 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         if not response.loads:
             return None
         record = engine_load_from(response.loads[0], queued_token_work=self._loads is not None)
-        if "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-            record.dp_rank_count = len(ranks)
+        stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
         return record
+
+    def _load_snapshot(self) -> LoadSource:
+        """Read every managed rank's scheduler stats once and convert lazily per rank."""
+        return load_record_lookup(self.engine, trackers=self._loads)
+
+    def _load_source(self) -> LoadSource:
+        return SnapshotLoadSource(self._load_record, self._load_snapshot)
 
     async def GetTokenizer(
         self,
@@ -1842,7 +1861,23 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[common_pb2.KvEventBatch]:
         """Relay vLLM's ZMQ KV cache events, every DP rank's publisher, as one
-        gRPC stream (see ``smg_grpc_servicer.kv_relay``)."""
+        gRPC stream (see ``smg_grpc_servicer.kv_relay``), or stream load
+        records alone when ``request.loads_only`` is set."""
+        if request.loads_only:
+            if not supports_load_records(self.engine):
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records unavailable: vLLM scheduler statistics are disabled "
+                    "or incompatible",
+                )
+                return
+            async for proto_batch in stream_load_records(
+                self._load_source(),
+                context,
+                ranks=lambda: managed_ranks(self.engine),
+            ):
+                yield proto_batch
+            return
         if self._kv_events_config is None:
             await context.abort(
                 grpc.StatusCode.UNIMPLEMENTED,
@@ -1850,6 +1885,7 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                 "--kv-events-config "
                 '\'{"enable_kv_cache_events": true, "publisher": "zmq"}\'',
             )
+            return
 
         config = self._kv_events_config
         async for proto_batch in relay(
@@ -1859,6 +1895,8 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             context,
             topic=str(getattr(config, "topic", "") or ""),
             hwm=getattr(config, "hwm", None),
-            load_source=self._load_record,
+            load_source=self._load_source(),
+            load_records_before_first_batch=request.load_records_before_first_batch,
+            requested_incarnation=getattr(request, "publisher_incarnation", 0),
         ):
             yield proto_batch

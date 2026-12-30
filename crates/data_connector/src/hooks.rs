@@ -1,16 +1,8 @@
-//! A single pair of hooks dispatches on [`StorageOperation`] for auditing, validation,
-//! tenancy and field population. This keeps the trait small and maps to WASM guest exports.
-
-use std::collections::HashMap;
-
 use async_trait::async_trait;
 use serde_json::Value;
 
+pub use crate::context::ExtraColumns;
 use crate::context::RequestContext;
-
-/// Hooks can supply values for schema-defined extra columns on writes.
-/// On reads, `after` receives the values from `before`.
-pub type ExtraColumns = HashMap<String, Value>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StorageOperation {
@@ -27,8 +19,6 @@ pub enum StorageOperation {
     IsItemLinked,
     DeleteItem,
 
-    /// Both full writes and status transitions use this operation. See [`StorageHook::before`]
-    /// for payloads and [`StorageHook::after`] for conditional writes.
     StoreResponse,
     GetResponse,
     DeleteResponse,
@@ -39,7 +29,6 @@ pub enum StorageOperation {
 
 #[derive(Debug)]
 pub enum BeforeHookResult {
-    /// On writes, the backend can persist these values alongside core data.
     Continue(ExtraColumns),
 
     Reject(String),
@@ -60,14 +49,12 @@ pub enum HookError {
     Internal(String),
 }
 
-/// Only `Ok(BeforeHookResult::Reject(_))` from `before` signals a refusal. Wrappers
-/// normally return an error to the caller. A rejected output-item lookup returns a miss.
-/// An `Err` from either hook logs a warning and lets the operation continue.
+/// Only `Ok(BeforeHookResult::Reject(_))` signals a refusal; an `Err` from either hook logs a
+/// warning and the operation continues.
 #[async_trait]
 pub trait StorageHook: Send + Sync + 'static {
-    /// Receives the operation arguments as JSON. For [`StorageOperation::StoreResponse`],
-    /// a full write sends `StoredResponse`, but `update_response_object_if_open` sends only
-    /// `{id, raw_response}`. Both conditional writes run `before` on every attempt.
+    /// For [`StorageOperation::StoreResponse`], a full write sends `StoredResponse` but
+    /// `update_response_object_if_open` sends only `{id, raw_response}`.
     async fn before(
         &self,
         operation: StorageOperation,
@@ -75,10 +62,8 @@ pub trait StorageHook: Send + Sync + 'static {
         payload: &Value,
     ) -> Result<BeforeHookResult, HookError>;
 
-    /// On success, receives the same `payload` and `extra` from `before` plus the JSON result.
-    /// For `StoreResponse`, the result is the response ID. Conditional stores and status
-    /// transitions run `after` only for `ConditionalStore::Stored`. Callers may use the
-    /// returned columns in responses.
+    /// Conditional stores and status transitions run `after` only for `ConditionalStore::Stored`;
+    /// for `StoreResponse` the result is the response ID.
     async fn after(
         &self,
         operation: StorageOperation,

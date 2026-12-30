@@ -100,7 +100,6 @@ impl Fixture {
                 let mut items = body["input"].as_array().cloned().unwrap_or_default();
                 let rewrites = items.iter().any(|item| item["content"] == "rewrite-fixture");
                 if rewrites {
-                    // Simulate a whole-request hook that prepends a policy message.
                     items.insert(0, json!({"role":"developer","content":"fixture-policy"}));
                 }
                 let mut response = json!({
@@ -538,8 +537,6 @@ async fn a_reassigned_key_cannot_replay_another_tenants_retained_history() {
     );
     assert!(tracker.wait_for_drain(Duration::from_secs(1)).await);
 
-    // A fresh HTTP call still uses the new tenant; only the retained
-    // history is bound to the identity under which it was accepted.
     let request = Request::builder()
         .method("POST")
         .uri("/v1/responses")

@@ -1,7 +1,3 @@
-//! The policy registry holds Grand Central's [`LentTrees`] owner. [`EngineCaches`] combines
-//! its trees and placement maps with the cache-event monitor's indexes for the engine.
-//! The gateway handles logging and metrics for the owner.
-
 use std::time::{Duration, Instant};
 
 use kv_index::{ModelPlacements, ModelTrees};
@@ -10,30 +6,43 @@ use tracing::{debug, error, warn};
 
 use super::{
     cache_aware::{evict_trees, CacheAwarePolicy},
-    kv_index::event_monitor::KvEventMonitor,
     normalize_model_key,
 };
-use crate::observability::metrics::Metrics;
+use crate::{kv_events::event_monitor::KvEventMonitor, observability::metrics::Metrics};
 
 pub(crate) type LentTrees = engine::LentTrees<Host>;
 
+/// The copies' trees: no gauge shows their size, for each is the live trees' own.
+pub(crate) type CopyTrees = engine::LentTrees<Host<false>>;
+
 pub(crate) type EngineCaches = engine::EngineCaches<KvEventMonitor, Host>;
 
-/// Classic eviction updates tree gauges. The classic sweep expires holders and updates map gauges.
 #[derive(Debug, Default)]
-pub(crate) struct Host;
+pub(crate) struct Host<const SHOWN: bool = true>;
 
-impl TreeHost for Host {
-    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize) {
-        evict_trees(trees, max_size);
+impl<const SHOWN: bool> TreeHost for Host<SHOWN> {
+    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize, ttl: Duration) {
+        if SHOWN {
+            return evict_trees(trees, max_size, ttl);
+        }
+        trees.evict_idle(ttl, Instant::now());
+        trees.evict_string_trees(max_size, |_, _| {});
+        trees.evict_token_trees(max_size, |_, _| {});
     }
 
     fn sweep(&self, maps: &ModelPlacements, ttl: Duration, now: Instant) {
-        CacheAwarePolicy::sweep_placement_index(maps, ttl, now);
+        if SHOWN {
+            CacheAwarePolicy::sweep_placement_index(maps, ttl, now);
+        } else {
+            maps.sweep(ttl, now, |_, _| {});
+        }
     }
 
     /// Retiring a store stops the pass that refreshed its gauges. Clear them on retirement.
     fn tree_let_go(&self, model: &str, tree: LentTree) {
+        if !SHOWN {
+            return;
+        }
         match tree {
             LentTree::Token => {
                 Metrics::set_cache_tree_tokens(model, 0);
@@ -43,12 +52,14 @@ impl TreeHost for Host {
                 Metrics::set_cache_tree_chars(model, 0);
                 Metrics::set_cache_tree_tenants(model, "string", 0);
             }
-            // The gateway keeps no gauges for unknown tree kinds.
             _ => {}
         }
     }
 
     fn map_let_go(&self, model: &str) {
+        if !SHOWN {
+            return;
+        }
         Metrics::set_cache_placement_entries(model, 0);
     }
 
@@ -86,7 +97,6 @@ impl TreeHost for Host {
             TreeWord::Unheard { events, .. } => warn!(
                 "{events} events of the worker registry went unheard: the lent trees are emptied and the placement maps lose every holder touched before this purge, and cache_aware fills them again from the requests that follow"
             ),
-            // Log unrecognized variants in debug format so new events aren't silently lost.
             later => warn!(
                 word = ?later,
                 "The lent trees and placement maps say a word this gateway has no line of its own for"

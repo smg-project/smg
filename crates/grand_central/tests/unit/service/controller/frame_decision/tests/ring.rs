@@ -1,8 +1,3 @@
-//! For plain and prefix hashing, the replica walks its model generation's ring from the
-//! gateway's `RequestFacts.ring_positions`. Plain hashing uses a routing value's position.
-//! Prefix hashing takes head positions deepest first. With no position, both presets here
-//! use the key regardless of seed.
-
 use super::{
     encode::{encoders_of, served_encode},
     *,
@@ -36,7 +31,6 @@ fn placed(frame: proto::DecideRequest, place: Option<u64>) -> proto::DecideReque
     stated(frame, place.as_slice())
 }
 
-/// Keep the key fixed to isolate the effect of the gateway's positions.
 fn stated(frame: proto::DecideRequest, places: &[u64]) -> proto::DecideRequest {
     let mut frame = keyed(frame, 17);
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
@@ -44,7 +38,6 @@ fn stated(frame: proto::DecideRequest, places: &[u64]) -> proto::DecideRequest {
     frame
 }
 
-/// `fleet` includes one worker of each other role. The returned IDs follow `w0`, `w1`, `w2`.
 fn ringed(name: &str) -> (Arc<MemoryStore>, Arc<Objects<Members>>, Vec<WorkerId>) {
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
@@ -89,7 +82,6 @@ fn walked(objects: &Objects<Members>, model: &str, place: u64) -> Vec<String> {
 
 type Decodes = [(String, WorkerId); 3];
 
-/// The last two fields list prefills by index and decodes by address and ID.
 type RingedPair = (
     Arc<MemoryStore>,
     Arc<Objects<Members>>,
@@ -97,7 +89,6 @@ type RingedPair = (
     Decodes,
 );
 
-/// The contract's three workers serve as prefills here.
 fn ringed_pair(name: &str) -> RingedPair {
     let mut document = PolicySpec::pair_presets(name, name).expect("presets of this build");
     document.generation = 1;
@@ -140,7 +131,6 @@ fn a_frames_place_takes_the_worker_its_gateways_ring_gives_it() {
     }
 }
 
-/// Shallower heads are for bounded load. Here the deepest head's owner is within the bound.
 #[test]
 fn a_frames_heads_take_the_worker_its_gateways_ring_gives_the_deepest() {
     let (store, objects, singles) = ringed(HEADS);
@@ -175,7 +165,6 @@ fn keyed_frames_that_state_no_place_spread_over_the_replicas_own_ring() {
     assert!(owners.len() > 1, "32 keys on one of three: {owners:?}");
 }
 
-/// The next generation must agree with the gateway's walk after removal for both ring forms.
 #[test]
 fn a_place_whose_owner_left_takes_the_next_worker_of_its_walk() {
     for word in WORDS {
@@ -225,8 +214,6 @@ fn ringed_naming(
     (store, objects, singles)
 }
 
-/// A plain-ring binding treats a supplied position as a routing value's. A named prefix profile
-/// must then fall back to the key. For prefix or round robin, the named profile sets the rule.
 #[test]
 fn a_frame_that_names_its_profile_is_lent_the_ring_by_the_deciding_documents_word() {
     for own in [RING, HEADS, TURNS] {
@@ -254,7 +241,6 @@ fn a_frame_that_names_its_profile_is_lent_the_ring_by_the_deciding_documents_wor
     }
 }
 
-/// Using the model's first profile would reverse both results for these short prompts.
 #[test]
 fn a_named_frame_is_lent_the_ring_by_its_own_bindings_word_under_two_ring_rules() {
     for (long, short) in [(RING, HEADS), (HEADS, RING)] {
@@ -281,7 +267,6 @@ fn a_named_frame_is_lent_the_ring_by_its_own_bindings_word_under_two_ring_rules(
     }
 }
 
-/// Round robin borrows no ring, so stating a position must leave the rotation unchanged.
 #[test]
 fn a_frames_place_is_not_read_under_a_profile_that_reads_no_ring() {
     let (store, objects, _) = ringed("round_robin");
@@ -294,7 +279,6 @@ fn a_frames_place_is_not_read_under_a_profile_that_reads_no_ring() {
     assert_eq!((distinct(&first), distinct(&again)), (3, 3));
 }
 
-/// Each side takes the first worker of its role on the same walk under either ring form.
 #[test]
 fn a_pairs_frame_places_both_its_sides_by_its_one_place() {
     for word in WORDS {
@@ -310,7 +294,6 @@ fn a_pairs_frame_places_both_its_sides_by_its_one_place() {
     }
 }
 
-/// Repeating the position must give the same decode as the pair's first decision.
 #[test]
 fn a_decode_calls_frame_places_its_decode_by_its_pairs_place() {
     for word in WORDS {
@@ -329,8 +312,6 @@ fn a_decode_calls_frame_places_its_decode_by_its_pairs_place() {
     }
 }
 
-/// Hex text maps to the contract's encoders regardless of seed. A hash alone gives no position,
-/// so the encode stage uses its own ring. No side of this binding reads the worker number.
 #[test]
 fn an_items_key_that_carries_its_text_takes_the_encoder_the_ring_gives_it() {
     let document = r#"{

@@ -3,12 +3,14 @@
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
 profiles:
   rr:
     pick: round-robin
 sessions:
   sticky:
-    sticky_header: x-session-id
     inflight_cap: 3
 bindings:
   - match: { model: "*" }

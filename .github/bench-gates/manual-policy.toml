@@ -1,4 +1,4 @@
-# Regression gate for `cargo bench -p smg --bench manual_policy_benchmark`, run by
+# Regression gate for `cargo bench -p smg-gateway-benches --bench manual_policy_benchmark`, run by
 # .github/workflows/benchmark-manual-policy.yml on pull requests through scripts/bench_gate.py.
 #
 # The gate runs the single-threaded selection groups of the sticky-session policy: the fast path
@@ -41,7 +41,7 @@ filter = "^manual_policy/(fast_path|slow_path_vacant|no_routing_key|cache_size)/
 # pull request has them (bench_gate.py build --sources-from), so a row added here cannot move the
 # gated rows through the binary's inlining (symphony.toml records the case). A new row goes to a
 # bench target of its own.
-sources = ["model_gateway/benches/manual_policy_benchmark.rs"]
+sources = ["model_gateway/benches/manual_policy_benchmark.rs", "model_gateway/benches/Cargo.toml"]
 
 [[gate]]
 pattern = "^manual_policy/"

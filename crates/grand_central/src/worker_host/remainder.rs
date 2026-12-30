@@ -1,5 +1,3 @@
-//! See [`crate::worker_host`] (“The one table”) for how each row field maps to an object.
-
 use std::{sync::Arc, time::Instant};
 
 use smg_worker::identity::basic::Worker;
@@ -13,34 +11,22 @@ use crate::{
     },
 };
 
-/// [`Objects::row_of`](super::Objects::row_of) combines this remainder with the object.
-/// Remove a fact here once the object holds it as stated.
-///
-/// Keep registered models even though the object holds cards. A gateway can refresh
-/// cards without writing the row, so [`Self::row`] and [`Self::row_before`] can differ.
-/// A health loop can also change the KV engine ID before writing the row. Only the
-/// object needs the labels because the store makes no decision from the old labels.
+/// Keep registered models even though the object holds cards: a gateway can refresh cards without
+/// writing the row, so [`Self::row`] and [`Self::row_before`] can differ.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RowRemainder {
     pub standing: RowRevision,
     pub maker: Registrant,
-    /// When the row was created on the host's clock.
     pub admitted_at: Instant,
-    /// The store's number for this life of the key.
     pub incarnation: u64,
-    /// An omitted engine and an explicit engine equal to the key dial the same address.
     pub names_engine: bool,
-    /// The object omits rank for a whole engine and for widths of zero or one.
     pub dp_rank: u16,
     /// The object cannot distinguish an unstated width from one.
     pub dp_size: u16,
     pub wire_modes: WireModes,
-    /// Preserve the handshake's spelling even for unknown runtimes.
     pub engine_kind: String,
-    /// Policy times are in milliseconds. Objects use whole seconds and disable checks
-    /// when the host cannot dial the worker.
+    /// Policy times are in milliseconds; objects use whole seconds.
     pub health: HealthPolicy,
-    /// Registered thresholds exclude [host defaults](super::Objects::with_overload_thresholds).
     pub overload: Overload,
     /// Without the row, an explicit window equal to the object's default reads back as absent.
     pub drain_settle_secs: Option<u32>,
@@ -55,11 +41,9 @@ pub(crate) struct RowRemainder {
     pub reachable_from: Reachability,
     pub signals: Signals,
     pub demand_facts: DemandFacts<()>,
-    /// The registered version distinguishes HTTP/1.1 from unknown. The host may dial another.
     pub http_version: HttpVersion,
     /// The controller's runtime and transport number on followed rows, zero otherwise.
     pub wire_number: u32,
-    /// Registered model IDs in row order.
     pub models: Box<[String]>,
 }
 
@@ -134,9 +118,6 @@ impl RowRemainder {
         }
     }
 
-    /// Reconstruct the original row if the object is unchanged. Refreshed model IDs
-    /// read back under the saved revision. Every registration writer uses the current
-    /// cards to decide whether a key's next life inherits the standing row's status.
     pub(super) fn row(&self, worker: &dyn Worker) -> WorkerRow {
         let Self {
             standing,
@@ -207,9 +188,7 @@ impl RowRemainder {
         }
     }
 
-    /// Use registered models for the store's decisions about session pins across lives
-    /// and which model lists lose this worker. Card refreshes leave those lists unchanged.
-    /// All other fields come from [`Self::row`].
+    /// The row a write hands the store as before: its registered models, not a card refresh's.
     pub(super) fn row_before(&self, worker: &dyn Worker) -> WorkerRow {
         let mut row = self.row(worker);
         row.facts.models = self.models.to_vec();

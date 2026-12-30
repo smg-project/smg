@@ -50,7 +50,9 @@ Grand Central reads three kinds of number about a worker:
 | Requests sent since that report | `sent.requests`, `sent.tokens` | Counted by Grand Central as its gateway sends. |
 | Requests in flight | `candidate.in_flight` | Counted by the gateway. |
 
-The gateway polls each worker's load every 10 seconds by default; `--load-monitor-interval` sets it in seconds, and `--load-monitor-interval-ms` in milliseconds, 100 at the least.
+gRPC workers push their load on the `SubscribeKvEvents` stream.
+The gateway polls HTTP workers every 10 seconds by default.
+Set the HTTP interval in seconds with `--load-monitor-interval` or in milliseconds with `--load-monitor-interval-ms` (minimum 100 ms).
 `load.resident_tokens` is there only when the worker's report counts it.
 
 A few words on this page need explaining:
@@ -79,14 +81,8 @@ Two names work with no change to a worker: `kv_tokens_used` and `kv_tokens_capac
 
 ### Old reports
 
-Set `view.max_report_age_ms` to stop counting reports older than that many milliseconds.
-A report exactly at the limit still counts.
-For an older report, `least-load`, `resident-work`, `least-cost` and a `has-room` rule each treat the worker as unreported.
-`least-load` and `resident-work` then start it at the best reported worker's cost, and add the cost of its own requests in flight.
-`least-cost` follows its `unreported` setting, and a `has-room` rule finds no room.
-
-The overload check, [below](#the-overload-check-is-separate), can still use an older report.
-[The age of a load report](policy-spec.md#the-age-of-a-load-report) lists every stage that reads it.
+A spec sets no age limit on a load report.
+A stage and a [load limit](#the-overload-check-is-separate) read the latest report a worker holds, at any age.
 
 ## Choose a scorer
 
@@ -106,7 +102,7 @@ A request whose prompt size is not known when it is sent counts as `mean_prefill
 | Parameter | Default |
 |---|---|
 | `kv_pressure_weight` | 0.15 |
-| `mean_prefill_tokens` | 1024 |
+| `mean_prefill_tokens` | 1024; on `single` workers, reported running and unreported in-flight requests beside reporting peers count a quarter of this, while unsized queued or sent requests and other roles count it whole |
 | `default_throughput` | 2000 tokens a second, always used for `single` and `decode` workers; other roles without a live rate use the eligible peer mean, falling back to this default |
 
 **`resident-work`** adds a worker's resident tokens and `request_tokens` for each of its requests.
@@ -163,7 +159,12 @@ It stops at the first of these:
 
 A send does not stop counting when its request ends.
 So where requests end sooner than reports come, the count still includes requests that have ended.
-A shorter load monitor interval narrows that gap, and `sent_ttl_ms` bounds it.
+A shorter poll interval narrows that gap for HTTP workers.
+`sent_ttl_ms` bounds it for both transports.
+
+The standalone service narrows a second gap for `least-load`: a request that has ended while the worker's last complete report still counts it.
+`least-load` subtracts it on `single` workers (after any reported queue) and on count-priced `decode` workers (from unsized queued work, then running).
+The gateway's own engine does not do this.
 
 Two profile fields tune the count:
 
@@ -205,11 +206,8 @@ The filter is soft: where no worker has room, every worker stays, and nothing is
 
 ## The overload check is separate
 
-`not-overloaded` removes a worker at 8 queued requests or 0.8 active KV usage, unless its registration or its host sets other thresholds.
-A worker's registration is the step that adds it to the pool, with its settings.
-The host is the program that runs Grand Central: an SMG gateway, or the standalone service.
-
-No spec can set those thresholds.
-A binding's `overload` block only switches the host's default thresholds on or off, and says whether to refuse when every worker is overloaded.
-A worker's own thresholds stay on either way.
+`not-overloaded` removes a worker that is over a load limit of its role, in the admission its binding names.
+By default the gateway writes limits of 8 queued requests and 800 permille of active KV use.
+The gateway drops worker thresholds on local registration and update.
+The standalone service still judges a worker that no load limit covers by its registration's thresholds.
 [Overload](policy-spec.md#overload) has the rules for each host.

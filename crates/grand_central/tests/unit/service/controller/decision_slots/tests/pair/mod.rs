@@ -6,7 +6,6 @@ use crate::engine::decision::Target;
 mod decode;
 mod kept;
 
-/// Generation 1 shares a profile across singles and both sides of a pair.
 fn pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
     let document = format!(
         r#"{{
@@ -26,7 +25,6 @@ fn pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
         .expect("the catalog holds the stage")
 }
 
-/// Here the gateway handles a decode with no lease or an encode missing `DecideRequest.encode`.
 #[tokio::test]
 async fn a_request_of_a_decode_or_an_encode_phase_and_a_prompt_as_text_have_no_decision() {
     let spec = pair_plan(&StageRegistry::builtin(), "random");
@@ -40,7 +38,6 @@ async fn a_request_of_a_decode_or_an_encode_phase_and_a_prompt_as_text_have_no_d
             "{phase:?}"
         );
     }
-    // Text awaiting hashing cannot be treated as an absent prefix.
     let mut text = frame(4, 77);
     text.facts
         .as_mut()
@@ -76,7 +73,6 @@ async fn a_request_of_a_decode_or_an_encode_phase_and_a_prompt_as_text_have_no_d
     assert_eq!(counted(&bed.counts.pair_sides), 2);
 }
 
-/// Wire order, with the session key for each side.
 fn leases_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u64)> {
     match &answer.answer {
         Some(Answer::Decision(decision)) => {
@@ -88,11 +84,10 @@ fn leases_of(answer: &proto::DecideAnswer) -> Vec<(u64, proto::Side, u64)> {
     }
 }
 
-/// One prefill decision chooses both workers even if only the prefill lease is returned.
 #[tokio::test]
 async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
     let spec = pair_plan(&StageRegistry::builtin(), "random");
-    let mut bed = bed(Some(spec), true, (2, 8), []);
+    let mut bed = bed(Some(spec), true, (1, 8), []);
     let (prefill, decode) = (side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode));
     let id = |count: u64| 1 << 32 | count;
     let on_file = |bed: &Bed, lease: u64| {
@@ -100,7 +95,6 @@ async fn a_pair_at_its_prefill_is_answered_a_lease_a_side_under_one_id() {
         let sides = store.sides(GATEWAY, LeaseId(lease)).expect("on file");
         (sides.record.decode, sides.decode.map(|side| side.state))
     };
-    // Use the frame reader for each phase to derive both expected keys from one plain key.
     let keyed = |phase: proto::Phase| {
         let mut keyed = phased(frame(1, 1), phase);
         let facts = keyed.facts.as_mut().expect("the case's frame has facts");
@@ -163,7 +157,7 @@ async fn a_pair_whose_decode_is_still_to_register_is_answered_busy_under_an_unpr
     // Take leadership with no rows so the worker list starts unproven.
     let prefill_alone = || {
         let journaled = journaled_at(&LeasePlace::Process, 0, 1);
-        journaled.0.lead_taken();
+        journaled.0.lead_taken(1, true);
         journaled.0.lead_opened(Instant::now());
         let spec = pair_plan(&StageRegistry::builtin(), "random");
         let bed = bed_over(journaled, Some(spec), true, (1, 8), []);
@@ -194,8 +188,6 @@ async fn a_pair_whose_decode_is_still_to_register_is_answered_busy_under_an_unpr
     assert_eq!(sheds(&bed.store).len(), 1);
 }
 
-/// `row_taken_out` keeps the missing worker selectable. As in `leases`, a newer store term
-/// takes precedence over the membership failure.
 fn pair_bed_less_the_row_of(role: Role) -> Bed {
     let spec = pair_plan(&StageRegistry::builtin(), "random");
     let bed = bed(Some(spec), true, (2, 8), []);
@@ -203,7 +195,6 @@ fn pair_bed_less_the_row_of(role: Role) -> Bed {
     bed
 }
 
-/// The prefill must pass membership checks even when decode is deferred.
 #[tokio::test]
 async fn a_pair_whose_prefill_is_no_member_of_the_store_gets_no_lease() {
     let mut bed = pair_bed_less_the_row_of(Role::Prefill);
@@ -222,7 +213,6 @@ async fn a_pair_whose_prefill_is_no_member_of_the_store_gets_no_lease() {
     assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
 }
 
-/// A chosen decode can lack store membership because it books nothing at prefill issue.
 #[tokio::test]
 async fn a_pair_whose_decode_is_no_member_of_the_store_gets_no_lease_where_the_side_is_issued() {
     let mut bed = pair_bed_less_the_row_of(Role::Decode);
@@ -243,7 +233,6 @@ async fn a_pair_whose_decode_is_no_member_of_the_store_gets_no_lease_where_the_s
     assert_eq!(bed.counts.no_member.load(Ordering::Relaxed), 1);
 }
 
-/// Standalone frames use the single-worker lease issue path.
 #[tokio::test]
 async fn a_frame_that_stands_alone_and_picks_no_member_of_the_store_gets_no_lease() {
     let mut bed = leading([]);
@@ -264,7 +253,6 @@ async fn a_frame_that_stands_alone_and_picks_no_member_of_the_store_gets_no_leas
     assert_eq!(bed.store.live(GATEWAY), 0, "a lease went on file");
 }
 
-/// Both workers lack the requested wire. Each counts, but truncated hashes count once per frame.
 #[tokio::test]
 async fn a_pairs_frame_counts_the_workers_its_wires_take_on_both_sides_and_its_cut_hashes() {
     let spec = pair_plan(&StageRegistry::builtin(), "random");
@@ -278,10 +266,9 @@ async fn a_pairs_frame_counts_the_workers_its_wires_take_on_both_sides_and_its_c
     assert_eq!((bed.counts.undialed(), bed.counts.hashes_cut()), (2, 1));
 }
 
-/// Without a pair plan, prefill and decode frames naming no lease use single leases on a pick.
 #[tokio::test]
 async fn a_prefill_or_a_decode_frame_that_stands_alone_is_decided_over_its_own_phases_list() {
-    let mut bed = leading([]);
+    let mut bed = bed(Some(preset("random", 1)), true, (1, 8), []);
     let id = |count: u64| 1 << 32 | count;
     let sides = [
         (proto::Phase::Prefill, Role::Prefill),
@@ -325,7 +312,6 @@ async fn a_prefill_or_a_decode_frame_that_stands_alone_is_decided_over_its_own_p
     assert_eq!(bed.store.live(GATEWAY), 2);
 }
 
-/// The model has workers in each role. Only another model has a pair binding.
 #[tokio::test]
 async fn a_prefill_or_a_decode_frame_of_a_model_no_binding_matches_is_declined_as_its_single_is() {
     let document = r#"{
@@ -352,7 +338,6 @@ async fn a_prefill_or_a_decode_frame_of_a_model_no_binding_matches_is_declined_a
     }
     assert_eq!(bed.counts.pair_sides.load(Ordering::Relaxed), 0);
     assert_eq!(bed.store.live(GATEWAY), 0);
-    // A document's shed is its decision: none is counted as no decision.
     assert_eq!(bed.counts.awaited.load(Ordering::Relaxed), 0);
 }
 
@@ -391,7 +376,6 @@ impl Picker for Sided {
     }
 }
 
-/// A deferred decode gets no release notification here because it had no issue notification.
 #[tokio::test]
 async fn a_pairs_answer_that_does_not_leave_gives_up_both_sides_of_its_lease() {
     let late = Some(ReleaseReason::LateDecision);
@@ -425,12 +409,10 @@ async fn a_pairs_answer_that_does_not_leave_gives_up_both_sides_of_its_lease() {
     }
 }
 
-/// Each side's profile places a new key and claims the worker it picks for that side.
 fn ruled_pair_plan(catalog: &StageRegistry, pick: &str) -> AppliedSpec {
     ruled_pair_plan_under(catalog, pick, |_| {})
 }
 
-/// [`ruled_pair_plan`] with the rule as `turned` leaves it.
 fn ruled_pair_plan_under(
     catalog: &StageRegistry,
     pick: &str,
@@ -440,9 +422,9 @@ fn ruled_pair_plan_under(
         r#"{{
               "apiVersion": "smg.policy/v1",
               "generation": 1,
-              "view": {{ "headers": ["x-session-id"] }},
+              "view": {{ "headers": ["x-session-id"], "routing_key": {{ "sources": [{{ "header": "x-session-id" }}] }} }},
               "profiles": {{ "p": {{ "pick": "{pick}" }} }},
-              "sessions": {{ "sticky": {{ "sticky_header": "x-session-id", "inflight_cap": 65535 }} }},
+              "sessions": {{ "sticky": {{ "inflight_cap": 65535 }} }},
               "bindings": [
                 {{ "plan": "pd-pair",
                   "profile": {{ "prefill": "p", "decode": "p" }},
@@ -462,7 +444,6 @@ fn ruled_pair_plan_under(
         .expect("the catalog holds the stage")
 }
 
-/// Pass a keyed prefill frame. Even a hashed key identifies a session within its phase.
 fn side_keys(frame: &proto::DecideRequest) -> [view::Session; 2] {
     let request = checked(frame.clone());
     let mut lists = wire::Lists::default();
@@ -540,11 +521,9 @@ impl Picker for BurstsAtPrefill {
     }
 }
 
-/// A release naming no side reaches the session table for both live sides before stage callbacks.
 #[tokio::test]
 async fn a_stage_that_panics_at_a_pairs_give_up_is_held_and_both_claims_go() {
     let short = Duration::from_secs(1);
-    // A panic on prefill release stops the remaining stage callbacks for that event.
     let heard = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&heard);
     let mut catalog = StageRegistry::builtin();
@@ -619,7 +598,6 @@ impl Picker for Worded {
     }
 }
 
-/// `untold` hides issue and dispatch only for rule-placed sides. The stage hears both releases.
 #[tokio::test]
 async fn the_service_tells_no_stage_the_issue_of_a_pairs_side_its_rule_keeps() {
     use crate::{
@@ -673,7 +651,6 @@ async fn the_service_tells_no_stage_the_issue_of_a_pairs_side_its_rule_keeps() {
             assert_eq!(*told.lock(), whole, "{kept:?}, sides {sides:?}: a new key");
             told.lock().clear();
 
-            // In both modes (default `told`), covered sides follow pins, others use profiles.
             let next = bed.ask(pair(1_002)).await;
             let id = id_of(&next);
             let keeps = |side: usize| kept == RulePlaced::Untold && covered[side];
@@ -695,7 +672,6 @@ async fn the_service_tells_no_stage_the_issue_of_a_pairs_side_its_rule_keeps() {
     }
 }
 
-/// The view's 16-token default would count whole blocks in 48 tokens and miss the block in 12.
 #[tokio::test]
 async fn a_served_pairs_side_counts_a_whole_block_by_its_frames_own_size() {
     let pair = PolicySpec::pair_presets("cache_aware", "cache_aware");
@@ -704,7 +680,6 @@ async fn a_served_pairs_side_counts_a_whole_block_by_its_frames_own_size() {
     let mut bed = bed(Some(applied(&document)), true, (1, 8), []);
     let mut sides = [side_of(&bed, Role::Prefill), side_of(&bed, Role::Decode)];
     sides.sort_unstable();
-    // Workers register no block size here. The frame gives the size the gateway hashed with.
     let stating = |id: u8, tokens: u32, size: u32| {
         let mut frame = pair_frame(id, false);
         let facts = frame.facts.as_mut().expect("the case's frame has facts");

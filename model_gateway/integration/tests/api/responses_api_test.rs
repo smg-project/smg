@@ -1,5 +1,3 @@
-// Integration test for Responses API
-
 use axum::http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode};
 use openai_protocol::{
     common::{GenerationRequest, UsageInfo},
@@ -31,10 +29,6 @@ fn test_tenant_meta() -> smg::middleware::TenantRequestMeta {
     RouteRequestMeta::new(TenantKey::from("test-tenant"))
 }
 
-/// What every router of these tests shares: OpenAI mode over `worker_urls`,
-/// the random policy, the loopback host on an ephemeral port, an 8 MiB
-/// payload cap, a one-minute request timeout, a one-second startup check
-/// interval and a five-second queue timeout.
 fn router_builder(worker_urls: Vec<String>) -> RouterConfigBuilder {
     RouterConfig::builder()
         .openai_mode(worker_urls)
@@ -48,8 +42,6 @@ fn router_builder(worker_urls: Vec<String>) -> RouterConfigBuilder {
         .queue_timeout_secs(5)
 }
 
-/// The router of a test that drives a mock worker at `worker_url`: five
-/// seconds for the worker to come up, 32 requests in flight.
 fn worker_router_config(worker_url: String) -> RouterConfig {
     router_builder(vec![worker_url])
         .worker_startup_timeout_secs(5)
@@ -57,8 +49,6 @@ fn worker_router_config(worker_url: String) -> RouterConfig {
         .build_unchecked()
 }
 
-/// The router of the conversation tests: a worker address nothing calls, one
-/// second for it to come up, 8 requests in flight.
 fn conversation_router_config() -> RouterConfig {
     router_builder(vec!["http://localhost".to_string()])
         .worker_startup_timeout_secs(1)
@@ -68,10 +58,8 @@ fn conversation_router_config() -> RouterConfig {
 
 #[tokio::test]
 async fn test_non_streaming_mcp_minimal_e2e_with_persistence() {
-    // Start mock MCP server
     let mut mcp = MockMCPServer::start().await.expect("start mcp");
 
-    // Write a temp MCP config file
     let mcp_yaml = format!(
         "servers:\n  - name: mock\n    protocol: streamable\n    url: {}\n",
         mcp.url()
@@ -80,7 +68,6 @@ async fn test_non_streaming_mcp_minimal_e2e_with_persistence() {
     let cfg_path = dir.path().join("mcp.yaml");
     std::fs::write(&cfg_path, mcp_yaml).expect("write mcp cfg");
 
-    // Start mock OpenAI worker
     let mut worker = MockWorker::new(MockWorkerConfig {
         port: 0,
         worker_type: WorkerType::Regular,
@@ -92,11 +79,9 @@ async fn test_non_streaming_mcp_minimal_e2e_with_persistence() {
 
     let router_cfg = worker_router_config(worker_url);
 
-    // Create router and context with MCP config from file
     let ctx = create_test_context_with_mcp_config(router_cfg, cfg_path.to_str().unwrap()).await;
     let router = RouterFactory::create_router(&ctx).await.expect("router");
 
-    // Build a simple ResponsesRequest that will trigger the tool call
     let req = ResponsesRequest {
         include: None,
         background: None,
@@ -174,7 +159,6 @@ async fn test_non_streaming_mcp_minimal_e2e_with_persistence() {
         .expect("response output missing");
     assert!(!output.is_empty(), "expected at least one output item");
 
-    // Verify mcp_list_tools item is present
     let list_tools_item = output
         .iter()
         .find(|entry| {
@@ -196,7 +180,6 @@ async fn test_non_streaming_mcp_minimal_e2e_with_persistence() {
         "mcp_list_tools should contain at least one tool"
     );
 
-    // Verify mcp_call item is present
     let mcp_call_item = output
         .iter()
         .find(|entry| entry.get("type") == Some(&serde_json::Value::String("mcp_call".into())))
@@ -263,7 +246,6 @@ async fn test_non_streaming_mcp_minimal_e2e_with_persistence() {
         Some("mock")
     );
 
-    // Cleanup
     worker.stop().await;
     mcp.stop().await;
 }
@@ -540,8 +522,6 @@ async fn test_non_streaming_mcp_returns_approval_request_when_required() {
     mcp.stop().await;
 }
 
-/// One server under two labels: each tool is attributed to one of them, and
-/// the approval the other label asks for still holds the call.
 #[tokio::test]
 async fn test_non_streaming_mcp_approval_holds_for_a_tool_listed_under_another_label() {
     let mut mcp = MockMCPServer::start().await.expect("start mcp");
@@ -1045,13 +1025,11 @@ async fn test_final_response_hides_internal_mcp_error_details() {
 
 #[tokio::test]
 async fn test_conversations_crud_basic() {
-    // Router in OpenAI mode (no actual upstream calls in these tests)
     let router_cfg = conversation_router_config();
 
     let ctx = create_test_context(router_cfg).await;
     let _router = RouterFactory::create_router(&ctx).await.expect("router");
 
-    // Create
     let create_body = serde_json::json!({ "metadata": { "project": "alpha" } });
     let create_resp = conversations::create_conversation(
         &ctx.conversation_storage,
@@ -1069,7 +1047,6 @@ async fn test_conversations_crud_basic() {
     assert!(conv_id.starts_with("conv_"));
     assert_eq!(create_json["object"], "conversation");
 
-    // Get
     let get_resp = conversations::get_conversation(&ctx.conversation_storage, None, conv_id).await;
     assert_eq!(get_resp.status(), StatusCode::OK);
     let get_bytes = axum::body::to_bytes(get_resp.into_body(), usize::MAX)
@@ -1078,7 +1055,6 @@ async fn test_conversations_crud_basic() {
     let get_json: serde_json::Value = serde_json::from_slice(&get_bytes).unwrap();
     assert_eq!(get_json["metadata"]["project"], serde_json::json!("alpha"));
 
-    // Update (merge)
     let update_body = serde_json::json!({ "metadata": { "owner": "alice" } });
     let upd_resp = conversations::update_conversation(
         &ctx.conversation_storage,
@@ -1095,7 +1071,6 @@ async fn test_conversations_crud_basic() {
     assert_eq!(upd_json["metadata"]["project"], serde_json::json!("alpha"));
     assert_eq!(upd_json["metadata"]["owner"], serde_json::json!("alice"));
 
-    // Delete
     let del_resp =
         conversations::delete_conversation(&ctx.conversation_storage, None, conv_id).await;
     assert_eq!(del_resp.status(), StatusCode::OK);
@@ -1105,12 +1080,10 @@ async fn test_conversations_crud_basic() {
     let del_json: serde_json::Value = serde_json::from_slice(&del_bytes).unwrap();
     assert_eq!(del_json["deleted"], serde_json::json!(true));
 
-    // Get again -> 404
     let not_found = conversations::get_conversation(&ctx.conversation_storage, None, conv_id).await;
     assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
 }
 
-/// The JSON body of a response that must be a 200.
 async fn ok_json(
     response: axum::response::Response,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
@@ -1125,8 +1098,6 @@ async fn ok_json(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// The public API answers a conversation created without metadata with
-/// `"metadata": {}` on creation and on retrieval; the field is never omitted.
 #[tokio::test]
 async fn a_conversation_without_metadata_answers_an_empty_metadata_object(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1152,10 +1123,6 @@ async fn a_conversation_without_metadata_answers_an_empty_metadata_object(
     Ok(())
 }
 
-/// A message added with a plain string content is stored, answered and
-/// listed with the typed `input_text` part the public API makes of it, the
-/// same shape a message added with typed parts has; the list carries the item
-/// objects alone, without a gateway-only `created_at` on them.
 #[tokio::test]
 async fn items_added_with_string_content_are_listed_as_typed_parts(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1210,9 +1177,8 @@ async fn items_added_with_string_content_are_listed_as_typed_parts(
     .await?;
     let listed_items = listed["data"].as_array().expect("data");
     assert_eq!(listed_items.len(), 2, "{listed}");
-    // The two items of one add call share their `added_at`, and the stores
-    // order such ties by the item id, so the list may answer them in either
-    // order: each item is looked up by its id.
+    // The two items of one add call share their `added_at` and the stores order such ties by item
+    // id, so the list may answer them in either order; each item is looked up by its id.
     let listed_content = |id: &str| {
         listed_items
             .iter()
@@ -1253,12 +1219,6 @@ async fn items_added_with_string_content_are_listed_as_typed_parts(
     Ok(())
 }
 
-/// An assistant message added with a plain string content becomes the one
-/// `output_text` part (empty `annotations`) the public API makes of it, not
-/// an `input_text` part, which the public API refuses on an assistant message
-/// when the conversation's history is replayed; the add, the item GET and the
-/// list answer that part, and it deserializes as the typed content parts the
-/// history loaders replay upstream.
 #[tokio::test]
 async fn an_assistant_message_added_as_a_string_is_stored_as_an_output_text_part(
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1325,8 +1285,6 @@ async fn an_assistant_message_added_as_a_string_is_stored_as_an_output_text_part
     assert_eq!(listed["data"].as_array().map(Vec::len), Some(1), "{listed}");
     assert_eq!(listed["data"][0]["content"], output_part, "{listed}");
 
-    // The parse both history loaders apply to a stored message before they
-    // replay it upstream: the typed parts, an `output_text` one here.
     let parts: Vec<ResponseContentPart> = serde_json::from_value(fetched["content"].clone())?;
     assert!(
         matches!(
@@ -1397,15 +1355,12 @@ fn test_responses_request_creation() {
 
     assert!(!request.is_stream());
     assert_eq!(request.get_model(), Some("test-model"));
-    // The instructions lead the routing text, as the worker renders them
-    // ahead of the input.
     let routing_text = request.extract_text_for_routing();
     assert_eq!(routing_text, "Be helpful Hello, world!");
 }
 
 #[test]
 fn test_responses_request_sglang_extensions() {
-    // Test that SGLang-specific sampling parameters are present and serializable
     let request = ResponsesRequest {
         background: None,
         include: None,
@@ -1446,19 +1401,16 @@ fn test_responses_request_sglang_extensions() {
         image: None,
         access_programs: None,
         client_metadata: None,
-        // SGLang-specific extensions:
         top_k: 10,
         min_p: 0.05,
         repetition_penalty: 1.1,
         conversation: None,
     };
 
-    // Verify SGLang extensions are present
     assert_eq!(request.top_k, 10);
     assert_eq!(request.min_p, 0.05);
     assert_eq!(request.repetition_penalty, 1.1);
 
-    // Verify serialization works with SGLang extensions
     let json = serde_json::to_string(&request).expect("Serialization should work");
     let parsed: ResponsesRequest =
         serde_json::from_str(&json).expect("Deserialization should work");
@@ -1470,7 +1422,6 @@ fn test_responses_request_sglang_extensions() {
 
 #[test]
 fn test_usage_conversion() {
-    // Construct UsageInfo directly with cached token details
     let usage_info = UsageInfo {
         prompt_tokens: 15,
         completion_tokens: 25,
@@ -1490,7 +1441,6 @@ fn test_usage_conversion() {
     assert_eq!(response_usage.output_tokens, 25);
     assert_eq!(response_usage.total_tokens, 40);
 
-    // Check details are converted correctly (both blocks are always present)
     assert_eq!(response_usage.input_tokens_details.cached_tokens, 3);
     assert_eq!(response_usage.output_tokens_details.reasoning_tokens, 8);
 
@@ -1504,7 +1454,6 @@ fn test_usage_conversion() {
 fn test_usage_cached_tokens_propagated_to_input_tokens_details() {
     use openai_protocol::responses::InputTokensDetails;
 
-    // Usage (not UsageInfo) -> InputTokensDetails via the From trait
     let usage = openai_protocol::common::Usage::from_counts(100, 50).with_cached_tokens(30);
     let details = usage
         .prompt_tokens_details
@@ -1542,7 +1491,6 @@ fn test_reasoning_param_default() {
     assert!(matches!(parsed.effort, Some(ReasoningEffort::Medium)));
 }
 
-/// Every OpenAI `reasoning.effort` tier deserializes at the request boundary.
 #[test]
 fn test_reasoning_effort_accepts_every_openai_tier() {
     for tier in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
@@ -1629,17 +1577,8 @@ fn test_json_serialization() {
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 #[tokio::test]
 async fn test_multi_turn_loop_with_mcp() {
-    // This test verifies the multi-turn loop functionality:
-    // 1. Initial request with MCP tools
-    // 2. Mock worker returns function_call
-    // 3. Router executes MCP tool and resumes
-    // 4. Mock worker returns final answer
-    // 5. Verify the complete flow worked
-
-    // Start mock MCP server
     let mut mcp = MockMCPServer::start().await.expect("start mcp");
 
-    // Write a temp MCP config file
     let mcp_yaml = format!(
         "servers:\n  - name: mock\n    protocol: streamable\n    url: {}\n",
         mcp.url()
@@ -1649,7 +1588,6 @@ async fn test_multi_turn_loop_with_mcp() {
     std::fs::write(&cfg_path, mcp_yaml).expect("write mcp cfg");
     std::env::set_var("SGLANG_MCP_CONFIG", cfg_path.to_str().unwrap());
 
-    // Start mock OpenAI worker
     let mut worker = MockWorker::new(MockWorkerConfig {
         port: 0,
         worker_type: WorkerType::Regular,
@@ -1664,7 +1602,6 @@ async fn test_multi_turn_loop_with_mcp() {
     let ctx = create_test_context(router_cfg).await;
     let router = RouterFactory::create_router(&ctx).await.expect("router");
 
-    // Build request with MCP tools
     let req = ResponsesRequest {
         include: None,
         background: None,
@@ -1723,16 +1660,13 @@ async fn test_multi_turn_loop_with_mcp() {
         conversation: None,
     };
 
-    // Execute the request (this should trigger the multi-turn loop)
     let tenant_meta = test_tenant_meta();
     let response = router
         .route_responses(None, &tenant_meta, req.clone(), req.model.as_str())
         .await;
 
-    // Check status
     assert_eq!(response.status(), StatusCode::OK, "Request should succeed");
 
-    // Read the response body
     use axum::body::to_bytes;
     let response_body = response.into_body();
     let body_bytes = to_bytes(response_body, usize::MAX).await.unwrap();
@@ -1743,22 +1677,18 @@ async fn test_multi_turn_loop_with_mcp() {
         serde_json::to_string_pretty(&response_json).unwrap()
     );
 
-    // Verify the response structure
     assert_eq!(response_json["object"], "response");
     assert_eq!(response_json["status"], "completed");
-    // Note: mock worker generates its own ID, so we just verify it exists
     assert!(
         response_json["id"].is_string(),
         "Response should have an id"
     );
 
-    // Check that output contains final message
     let output = response_json["output"]
         .as_array()
         .expect("output should be array");
     assert!(!output.is_empty(), "output should not be empty");
 
-    // Find the final message with text
     let has_final_text = output.iter().any(|item| {
         item.get("type")
             .and_then(|t| t.as_str())
@@ -1780,7 +1710,6 @@ async fn test_multi_turn_loop_with_mcp() {
 
     assert!(has_final_text, "Should have final text output");
 
-    // Verify tools are masked back to MCP format
     let tools = response_json["tools"]
         .as_array()
         .expect("tools should be array");
@@ -1788,7 +1717,6 @@ async fn test_multi_turn_loop_with_mcp() {
     assert_eq!(tools[0]["type"], "mcp");
     assert_eq!(tools[0]["server_label"], "mock");
 
-    // Clean up
     std::env::remove_var("SGLANG_MCP_CONFIG");
     worker.stop().await;
     mcp.stop().await;
@@ -1797,10 +1725,6 @@ async fn test_multi_turn_loop_with_mcp() {
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 #[tokio::test]
 async fn test_max_tool_calls_limit() {
-    // This test verifies that max_tool_calls is respected
-    // Note: The mock worker returns a final answer after one tool call,
-    // so with max_tool_calls=1, it completes normally (doesn't exceed the limit)
-
     let mut mcp = MockMCPServer::start().await.expect("start mcp");
     let mcp_yaml = format!(
         "servers:\n  - name: mock\n    protocol: streamable\n    url: {}\n",
@@ -1899,31 +1823,22 @@ async fn test_max_tool_calls_limit() {
         serde_json::to_string_pretty(&response_json).unwrap()
     );
 
-    // With max_tool_calls=1, the mock returns a final answer after 1 call
-    // So it completes normally without exceeding the limit
     assert_eq!(response_json["status"], "completed");
 
-    // Verify the basic response structure
     assert!(response_json["id"].is_string());
     assert_eq!(response_json["object"], "response");
 
-    // The response should have tools masked back to MCP format
     let tools = response_json["tools"]
         .as_array()
         .expect("tools should be array");
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0]["type"], "mcp");
 
-    // Note: To test actual limit exceeding, we would need a mock that keeps
-    // calling tools indefinitely, which would hit max_iterations (safety limit)
-
     std::env::remove_var("SGLANG_MCP_CONFIG");
     worker.stop().await;
     mcp.stop().await;
 }
 
-/// Helper function to set up common test infrastructure for streaming MCP tests
-/// Returns (mcp_server, worker, router, temp_dir)
 #[expect(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -1961,7 +1876,6 @@ async fn setup_streaming_mcp_test() -> (
     (mcp, worker, router, dir)
 }
 
-/// Parse SSE (Server-Sent Events) stream into structured events
 fn parse_sse_events(body: &str) -> Vec<(Option<String>, serde_json::Value)> {
     let mut events = Vec::new();
     let blocks: Vec<&str> = body
@@ -1978,7 +1892,6 @@ fn parse_sse_events(body: &str) -> Vec<(Option<String>, serde_json::Value)> {
                 event_name = Some(rest.trim().to_string());
             } else if let Some(rest) = line.strip_prefix("data:") {
                 let data = rest.trim_start();
-                // Skip [DONE] marker
                 if data != "[DONE]" {
                     data_lines.push(data.to_string());
                 }
@@ -1999,17 +1912,8 @@ fn parse_sse_events(body: &str) -> Vec<(Option<String>, serde_json::Value)> {
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 #[tokio::test]
 async fn test_streaming_with_mcp_tool_calls() {
-    // This test verifies that streaming works with MCP tool calls:
-    // 1. Initial streaming request with MCP tools
-    // 2. Mock worker streams text, then function_call deltas
-    // 3. Router buffers function call, executes MCP tool
-    // 4. Router resumes streaming with tool results
-    // 5. Mock worker streams final answer
-    // 6. Verify SSE events are properly formatted
-
     let (mut mcp, mut worker, router, _dir) = setup_streaming_mcp_test().await;
 
-    // Build streaming request with MCP tools
     let req = ResponsesRequest {
         include: None,
         background: None,
@@ -2073,14 +1977,12 @@ async fn test_streaming_with_mcp_tool_calls() {
         .route_responses(None, &tenant_meta, req.clone(), req.model.as_str())
         .await;
 
-    // Verify streaming response
     assert_eq!(
         response.status(),
         StatusCode::OK,
         "Streaming request should succeed"
     );
 
-    // Check Content-Type is text/event-stream
     let content_type = response
         .headers()
         .get("content-type")
@@ -2091,7 +1993,6 @@ async fn test_streaming_with_mcp_tool_calls() {
         "Should have SSE content type"
     );
 
-    // Read the streaming body
     use axum::body::to_bytes;
     let response_body = response.into_body();
     let body_bytes = to_bytes(response_body, usize::MAX).await.unwrap();
@@ -2099,17 +2000,14 @@ async fn test_streaming_with_mcp_tool_calls() {
 
     println!("Streaming SSE response:\n{body_text}");
 
-    // Parse all SSE events into structured format
     let events = parse_sse_events(&body_text);
 
     assert!(!events.is_empty(), "Should have at least one SSE event");
     println!("Total parsed SSE events: {}", events.len());
 
-    // Check for [DONE] marker
     let has_done_marker = body_text.contains("data: [DONE]");
     assert!(has_done_marker, "Stream should end with [DONE] marker");
 
-    // Track which events we've seen
     let mut found_mcp_list_tools = false;
     let mut found_mcp_list_tools_in_progress = false;
     let mut found_mcp_list_tools_completed = false;
@@ -2120,9 +2018,6 @@ async fn test_streaming_with_mcp_tool_calls() {
     let mut found_mcp_call_arguments_done = false;
     let mut found_mcp_call_done = false;
     let mut found_response_completed = false;
-    // The one change a client sees from the kept items: the `mcp_list_tools`
-    // item the stream announces and the item in the final response are the
-    // same item, with the same id.
     let mut announced_list_tools_ids: Vec<String> = Vec::new();
     let mut completed_list_tools_ids: Vec<String> = Vec::new();
 
@@ -2131,7 +2026,6 @@ async fn test_streaming_with_mcp_tool_calls() {
 
         match event_type {
             "response.output_item.added" => {
-                // Check if it's an mcp_list_tools item
                 if let Some(item) = data.get("item") {
                     if item.get("type").and_then(|v| v.as_str()) == Some("mcp_list_tools") {
                         found_mcp_list_tools = true;
@@ -2143,7 +2037,6 @@ async fn test_streaming_with_mcp_tool_calls() {
                                 .to_string(),
                         );
 
-                        // Verify tools array is present (should be empty in added event)
                         assert!(
                             item.get("tools").is_some(),
                             "mcp_list_tools should have tools array"
@@ -2152,7 +2045,6 @@ async fn test_streaming_with_mcp_tool_calls() {
                         found_mcp_call_added = true;
                         println!("✓ Found mcp_call added event");
 
-                        // Verify mcp_call has required fields
                         assert!(item.get("name").is_some(), "mcp_call should have name");
                         assert_eq!(
                             item.get("server_label").and_then(|v| v.as_str()),
@@ -2166,7 +2058,6 @@ async fn test_streaming_with_mcp_tool_calls() {
                 found_mcp_list_tools_in_progress = true;
                 println!("✓ Found mcp_list_tools.in_progress event");
 
-                // Verify it has output_index and item_id
                 assert!(
                     data.get("output_index").is_some(),
                     "mcp_list_tools.in_progress should have output_index"
@@ -2180,7 +2071,6 @@ async fn test_streaming_with_mcp_tool_calls() {
                 found_mcp_list_tools_completed = true;
                 println!("✓ Found mcp_list_tools.completed event");
 
-                // Verify it has output_index and item_id
                 assert!(
                     data.get("output_index").is_some(),
                     "mcp_list_tools.completed should have output_index"
@@ -2194,7 +2084,6 @@ async fn test_streaming_with_mcp_tool_calls() {
                 found_mcp_call_in_progress = true;
                 println!("✓ Found mcp_call.in_progress event");
 
-                // Verify it has output_index and item_id
                 assert!(
                     data.get("output_index").is_some(),
                     "mcp_call.in_progress should have output_index"
@@ -2208,7 +2097,6 @@ async fn test_streaming_with_mcp_tool_calls() {
                 found_mcp_call_arguments = true;
                 println!("✓ Found mcp_call_arguments.delta event");
 
-                // Delta should include arguments payload
                 assert!(
                     data.get("delta").is_some(),
                     "mcp_call_arguments.delta should include delta text"
@@ -2229,7 +2117,6 @@ async fn test_streaming_with_mcp_tool_calls() {
                         found_mcp_call_done = true;
                         println!("✓ Found mcp_call done event");
 
-                        // Verify mcp_call.done has output
                         assert!(
                             item.get("output").is_some(),
                             "mcp_call done should have output"
@@ -2241,7 +2128,6 @@ async fn test_streaming_with_mcp_tool_calls() {
                 found_response_created = true;
                 println!("✓ Found response.created event");
 
-                // Verify response has required fields
                 assert!(
                     data.get("response").is_some(),
                     "response.created should have response object"
@@ -2269,7 +2155,6 @@ async fn test_streaming_with_mcp_tool_calls() {
         }
     }
 
-    // Verify key events were present
     println!("\n=== Event Summary ===");
     println!("MCP list_tools added: {found_mcp_list_tools}");
     println!("MCP list_tools in_progress: {found_mcp_list_tools_in_progress}");
@@ -2291,7 +2176,6 @@ async fn test_streaming_with_mcp_tool_calls() {
         "the mcp_list_tools item in response.completed carries the id the stream announced"
     );
 
-    // Assert critical events are present
     assert!(
         found_mcp_list_tools,
         "Should send mcp_list_tools added event at the start"
@@ -2321,7 +2205,6 @@ async fn test_streaming_with_mcp_tool_calls() {
         "Should send mcp_call_arguments.done event"
     );
 
-    // Verify no error events
     let has_error = body_text.contains("event: error");
     assert!(!has_error, "Should not have error events");
 
@@ -2332,7 +2215,6 @@ async fn test_streaming_with_mcp_tool_calls() {
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 #[tokio::test]
 async fn test_streaming_multi_turn_with_mcp() {
-    // Test streaming with multiple tool call rounds
     let (mut mcp, mut worker, router, _dir) = setup_streaming_mcp_test().await;
 
     let req = ResponsesRequest {
@@ -2405,11 +2287,9 @@ async fn test_streaming_multi_turn_with_mcp() {
 
     println!("Multi-turn streaming response:\n{body_text}");
 
-    // Verify streaming completed successfully
     assert!(body_text.contains("data: [DONE]"));
     assert!(!body_text.contains("event: error"));
 
-    // Count events
     let event_count = body_text
         .split("\n\n")
         .filter(|s| !s.trim().is_empty())
@@ -2424,13 +2304,11 @@ async fn test_streaming_multi_turn_with_mcp() {
 
 #[tokio::test]
 async fn test_conversation_items_create_and_get() {
-    // Test creating items and getting a specific item
     let router_cfg = conversation_router_config();
 
     let ctx = create_test_context(router_cfg).await;
     let _router = RouterFactory::create_router(&ctx).await.expect("router");
 
-    // Create conversation
     let create_conv = serde_json::json!({});
     let conv_resp = conversations::create_conversation(
         &ctx.conversation_storage,
@@ -2446,7 +2324,6 @@ async fn test_conversation_items_create_and_get() {
     let conv_json: serde_json::Value = serde_json::from_slice(&conv_bytes).unwrap();
     let conv_id = conv_json["id"].as_str().unwrap();
 
-    // Create items
     let create_items = serde_json::json!({
         "items": [
             {
@@ -2476,11 +2353,9 @@ async fn test_conversation_items_create_and_get() {
         .unwrap();
     let items_json: serde_json::Value = serde_json::from_slice(&items_bytes).unwrap();
 
-    // Verify response structure
     assert_eq!(items_json["object"], "list");
     assert!(items_json["data"].is_array());
 
-    // Get first item
     let item_id = items_json["data"][0]["id"].as_str().unwrap();
     let get_resp = conversations::get_conversation_item(
         &ctx.conversation_storage,
@@ -2497,13 +2372,11 @@ async fn test_conversation_items_create_and_get() {
         .unwrap();
     let get_json: serde_json::Value = serde_json::from_slice(&get_bytes).unwrap();
 
-    // Verify item structure
     assert_eq!(get_json["id"], item_id);
     assert_eq!(get_json["type"], "message");
     assert_eq!(get_json["role"], "user");
 }
 
-/// The JSON body of a handler's 200 response.
 async fn conversation_json(
     resp: axum::response::Response,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
@@ -2512,7 +2385,6 @@ async fn conversation_json(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-/// The ids of a list response's `data[]`, in the order answered.
 fn conversation_item_ids(list: &serde_json::Value) -> Vec<String> {
     list["data"]
         .as_array()
@@ -2570,7 +2442,6 @@ async fn items_of_one_add_call_are_listed_in_request_order(
             "round {round}: the add answers both items"
         );
 
-        // A second call right after the first: its item follows the first call's items.
         let third = conversation_json(
             conversations::create_conversation_items(
                 &ctx.conversation_storage,
@@ -2715,8 +2586,6 @@ async fn a_reference_to_an_item_already_in_the_conversation_is_refused(
     assert_eq!(ids.len(), 2, "the add answers both items");
     let reference = serde_json::json!([{ "type": "item_reference", "id": ids[0] }]);
 
-    // A reference to an item the conversation already has is refused, like an item arriving
-    // under an id the conversation already has, and the conversation is left as it was.
     let refused = add_items(conv_id.clone(), reference.clone()).await;
     assert_eq!(
         refused.status(),
@@ -2733,7 +2602,6 @@ async fn a_reference_to_an_item_already_in_the_conversation_is_refused(
         "the refused reference changes nothing: each item once, in order"
     );
 
-    // The same reference into another conversation links the item there, once.
     let other = conversation_json(
         conversations::create_conversation(
             &ctx.conversation_storage,
@@ -2754,7 +2622,6 @@ async fn a_reference_to_an_item_already_in_the_conversation_is_refused(
         "the second reference into the other conversation is refused too"
     );
 
-    // One link per item: deleting the item takes it out of the conversation.
     let deleted = conversations::delete_conversation_item(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -2775,13 +2642,11 @@ async fn a_reference_to_an_item_already_in_the_conversation_is_refused(
 
 #[tokio::test]
 async fn test_conversation_items_delete() {
-    // Test deleting an item from a conversation
     let router_cfg = conversation_router_config();
 
     let ctx = create_test_context(router_cfg).await;
     let _router = RouterFactory::create_router(&ctx).await.expect("router");
 
-    // Create conversation
     let create_conv = serde_json::json!({});
     let conv_resp = conversations::create_conversation(
         &ctx.conversation_storage,
@@ -2796,7 +2661,6 @@ async fn test_conversation_items_delete() {
     let conv_json: serde_json::Value = serde_json::from_slice(&conv_bytes).unwrap();
     let conv_id = conv_json["id"].as_str().unwrap();
 
-    // Create item
     let create_items = serde_json::json!({
         "items": [
             {
@@ -2821,7 +2685,6 @@ async fn test_conversation_items_delete() {
     let items_json: serde_json::Value = serde_json::from_slice(&items_bytes).unwrap();
     let item_id = items_json["data"][0]["id"].as_str().unwrap();
 
-    // List items (should have 1)
     let list_resp = conversations::list_conversation_items(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -2838,7 +2701,6 @@ async fn test_conversation_items_delete() {
     let list_json: serde_json::Value = serde_json::from_slice(&list_bytes).unwrap();
     assert_eq!(list_json["data"].as_array().unwrap().len(), 1);
 
-    // Delete item
     let del_resp = conversations::delete_conversation_item(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -2849,7 +2711,6 @@ async fn test_conversation_items_delete() {
     .await;
     assert_eq!(del_resp.status(), StatusCode::OK);
 
-    // List items again (should have 0)
     let list_resp2 = conversations::list_conversation_items(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -2866,7 +2727,6 @@ async fn test_conversation_items_delete() {
     let list_json2: serde_json::Value = serde_json::from_slice(&list_bytes2).unwrap();
     assert_eq!(list_json2["data"].as_array().unwrap().len(), 0);
 
-    // Item should NOT be gettable from this conversation after deletion (link removed)
     let get_resp = conversations::get_conversation_item(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -2881,13 +2741,11 @@ async fn test_conversation_items_delete() {
 
 #[tokio::test]
 async fn test_conversation_items_max_limit() {
-    // Test that creating > 20 items returns error
     let router_cfg = conversation_router_config();
 
     let ctx = create_test_context(router_cfg).await;
     let _router = RouterFactory::create_router(&ctx).await.expect("router");
 
-    // Create conversation
     let create_conv = serde_json::json!({});
     let conv_resp = conversations::create_conversation(
         &ctx.conversation_storage,
@@ -2902,7 +2760,6 @@ async fn test_conversation_items_max_limit() {
     let conv_json: serde_json::Value = serde_json::from_slice(&conv_bytes).unwrap();
     let conv_id = conv_json["id"].as_str().unwrap();
 
-    // Try to create 21 items (over limit)
     let mut items = Vec::new();
     for i in 0..21 {
         items.push(serde_json::json!({
@@ -2932,13 +2789,11 @@ async fn test_conversation_items_max_limit() {
 
 #[tokio::test]
 async fn test_conversation_items_unsupported_type() {
-    // Test that unsupported item types return error
     let router_cfg = conversation_router_config();
 
     let ctx = create_test_context(router_cfg).await;
     let _router = RouterFactory::create_router(&ctx).await.expect("router");
 
-    // Create conversation
     let create_conv = serde_json::json!({});
     let conv_resp = conversations::create_conversation(
         &ctx.conversation_storage,
@@ -2953,7 +2808,6 @@ async fn test_conversation_items_unsupported_type() {
     let conv_json: serde_json::Value = serde_json::from_slice(&conv_bytes).unwrap();
     let conv_id = conv_json["id"].as_str().unwrap();
 
-    // Try to create item with completely unsupported type
     let create_items = serde_json::json!({
         "items": [
             {
@@ -2982,13 +2836,11 @@ async fn test_conversation_items_unsupported_type() {
 
 #[tokio::test]
 async fn test_conversation_items_multi_conversation_sharing() {
-    // Test that items can be shared across conversations via soft delete
     let router_cfg = conversation_router_config();
 
     let ctx = create_test_context(router_cfg).await;
     let _router = RouterFactory::create_router(&ctx).await.expect("router");
 
-    // Create two conversations
     let conv_a_resp = conversations::create_conversation(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -3015,7 +2867,6 @@ async fn test_conversation_items_multi_conversation_sharing() {
     let conv_b_json: serde_json::Value = serde_json::from_slice(&conv_b_bytes).unwrap();
     let conv_b_id = conv_b_json["id"].as_str().unwrap();
 
-    // Create item in conversation A
     let create_items = serde_json::json!({
         "items": [
             {
@@ -3040,7 +2891,6 @@ async fn test_conversation_items_multi_conversation_sharing() {
     let items_a_json: serde_json::Value = serde_json::from_slice(&items_a_bytes).unwrap();
     let item_id = items_a_json["data"][0]["id"].as_str().unwrap();
 
-    // Reference the same item in conversation B
     let reference_items = serde_json::json!({
         "items": [
             {
@@ -3060,7 +2910,6 @@ async fn test_conversation_items_multi_conversation_sharing() {
     .await;
     assert_eq!(items_b_resp.status(), StatusCode::OK);
 
-    // Verify item appears in both conversations
     let list_a = conversations::list_conversation_items(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -3093,7 +2942,6 @@ async fn test_conversation_items_multi_conversation_sharing() {
     let list_b_json: serde_json::Value = serde_json::from_slice(&list_b_bytes).unwrap();
     assert_eq!(list_b_json["data"].as_array().unwrap().len(), 1);
 
-    // Delete from conversation A
     conversations::delete_conversation_item(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -3103,7 +2951,6 @@ async fn test_conversation_items_multi_conversation_sharing() {
     )
     .await;
 
-    // Should be removed from A
     let list_a2 = conversations::list_conversation_items(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -3120,7 +2967,6 @@ async fn test_conversation_items_multi_conversation_sharing() {
     let list_a2_json: serde_json::Value = serde_json::from_slice(&list_a2_bytes).unwrap();
     assert_eq!(list_a2_json["data"].as_array().unwrap().len(), 0);
 
-    // Should still exist in B (soft delete)
     let list_b2 = conversations::list_conversation_items(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -3137,7 +2983,6 @@ async fn test_conversation_items_multi_conversation_sharing() {
     let list_b2_json: serde_json::Value = serde_json::from_slice(&list_b2_bytes).unwrap();
     assert_eq!(list_b2_json["data"].as_array().unwrap().len(), 1);
 
-    // Item should still be directly gettable
     let get_resp = conversations::get_conversation_item(
         &ctx.conversation_storage,
         &ctx.conversation_item_storage,
@@ -3150,23 +2995,14 @@ async fn test_conversation_items_multi_conversation_sharing() {
     assert_eq!(get_resp.status(), StatusCode::OK);
 }
 
-// ============================================================================
-// A failed Responses stream on the external router ends with the one error
-// event every router writes: the API's typed event on a data line alone.
-// ============================================================================
-
-/// The frames of an SSE body, each with its trailing blank line removed.
 fn sse_frames(body: &str) -> Vec<&str> {
     body.split("\n\n").filter(|f| !f.is_empty()).collect()
 }
 
-/// A streaming request through the tool loop, its response not stored.
 fn streaming_mcp_request(mcp_url: &str, max_tool_calls: Option<u32>) -> ResponsesRequest {
     mcp_request(mcp_url, max_tool_calls, true, false)
 }
 
-/// A request that routes through the tool loop: one MCP tool at `mcp_url`,
-/// the mock server's `brave_web_search` behind it.
 fn mcp_request(
     mcp_url: &str,
     max_tool_calls: Option<u32>,
@@ -3196,8 +3032,6 @@ fn mcp_request(
     }
 }
 
-/// An upstream that answers `/v1/responses` with `responses`, and the model
-/// list and health probes a worker needs; returns its base URL.
 #[expect(
     clippy::disallowed_methods,
     clippy::expect_used,
@@ -3229,8 +3063,6 @@ async fn stub_upstream(
     (format!("http://{addr}"), server)
 }
 
-/// The `function_call` item of turn `turn`: the model asks for
-/// `brave_web_search`; the ids carry the turn's number.
 fn function_call_turn_item(turn: usize) -> serde_json::Value {
     serde_json::json!({
         "id": format!("fc_stub_{turn}"), "type": "function_call",
@@ -3239,10 +3071,6 @@ fn function_call_turn_item(turn: usize) -> serde_json::Value {
     })
 }
 
-/// The response object of function-call turn `turn`, as an upstream of the
-/// Responses API answers it unstreamed. An upstream that answers every turn
-/// with it asks again after the call's output comes back, so with
-/// `max_tool_calls` 1 the second turn's call is one over the limit.
 fn function_call_turn_response(turn: usize) -> serde_json::Value {
     serde_json::json!({
         "id": format!("resp_stub_{turn}"), "object": "response", "created_at": 1_700_000_000,
@@ -3250,8 +3078,6 @@ fn function_call_turn_response(turn: usize) -> serde_json::Value {
     })
 }
 
-/// The SSE body of function-call turn `turn`, as an upstream of the
-/// Responses API streams it.
 fn function_call_turn_events(turn: usize) -> String {
     let response = serde_json::json!({
         "id": format!("resp_stub_{turn}"), "object": "response", "created_at": 1_700_000_000,
@@ -3295,9 +3121,6 @@ fn function_call_turn_events(turn: usize) -> String {
         .collect()
 }
 
-/// An upstream that asks for the tool on every turn, streamed or not: the
-/// turn's SSE body for a streaming request, its response object otherwise,
-/// the turns numbered in order.
 fn always_calling_upstream() -> axum::routing::MethodRouter {
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -3325,8 +3148,6 @@ fn always_calling_upstream() -> axum::routing::MethodRouter {
     })
 }
 
-/// An upstream that asks for two calls in one turn, unstreamed: the two
-/// `function_call` items in one response object.
 fn two_call_turn_upstream() -> axum::routing::MethodRouter {
     axum::routing::post(|| async {
         axum::Json(serde_json::json!({
@@ -3342,8 +3163,6 @@ fn two_call_turn_upstream() -> axum::routing::MethodRouter {
     })
 }
 
-/// The frames' data as JSON, in order; the sentinel is no JSON and is left
-/// out.
 fn frame_events(body: &str) -> Vec<serde_json::Value> {
     sse_frames(body)
         .iter()
@@ -3352,7 +3171,6 @@ fn frame_events(body: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// What a response's items say: type, status and name, in order.
 fn item_shapes(response: &serde_json::Value) -> Vec<(String, String, String)> {
     let field =
         |item: &serde_json::Value, name: &str| item[name].as_str().unwrap_or_default().to_string();
@@ -3370,7 +3188,6 @@ fn item_shapes(response: &serde_json::Value) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// The items' errors, in order.
 fn item_errors(response: &serde_json::Value) -> Vec<serde_json::Value> {
     response["output"]
         .as_array()
@@ -3380,9 +3197,6 @@ fn item_errors(response: &serde_json::Value) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The router of an OpenAI-mode gateway over `upstream`, with the mock MCP
-/// server in its MCP configuration, and the context it was built from (its
-/// storage, for the records a request leaves).
 async fn external_router_with_mcp(
     upstream: &str,
     mcp: &MockMCPServer,
@@ -3399,8 +3213,6 @@ async fn external_router_with_mcp(
     external_router_with_mcp_yaml(upstream, &mcp_yaml, startup_timeout_secs).await
 }
 
-/// The router of an OpenAI-mode gateway over `upstream`, with `mcp_yaml` as
-/// its MCP configuration, and the context it was built from.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -3423,9 +3235,8 @@ async fn external_router_with_mcp_yaml(
         .build_unchecked();
     let cfg_path = cfg_path.to_str().expect("a utf-8 path");
     let ctx = create_test_context_with_mcp_config(router_cfg, cfg_path).await;
-    // A running gateway's registration job populates the format registry as
-    // it connects each configured server; the test context connects them
-    // itself, so the registry is populated here the same way.
+    // A running gateway's registration job populates the format registry as it connects each
+    // server; the test context connects them itself, so the registry is populated here.
     let mcp_config = smg_mcp::McpConfig::from_file(cfg_path)
         .await
         .expect("the mcp config");
@@ -3436,7 +3247,6 @@ async fn external_router_with_mcp_yaml(
     (router, ctx, dir)
 }
 
-/// The body of a streaming request through `router`, as the client reads it.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -3459,14 +3269,6 @@ async fn stream_body(router: &dyn smg::routers::RouterTrait, req: ResponsesReque
     String::from_utf8(bytes.to_vec()).expect("utf-8")
 }
 
-/// A tool that runs longer than the request timeout does not fail the
-/// request: the timeout is the deadline of one upstream request, and no
-/// upstream request waits on a tool. The search here takes longer than the
-/// client's deadline for the turn that asked for it, and the stream ends as
-/// the same request ends with a fast tool: the call that fit ran, the one
-/// over the limit is closed, then the terminal. A loop that left the turn's
-/// upstream stream unread while the tool ran would read it again past its
-/// deadline and end the stream with the stream's error.
 #[tokio::test]
 async fn a_tool_that_outruns_the_request_timeout_does_not_fail_the_stream() {
     use std::{sync::Arc, time::Duration};
@@ -3509,15 +3311,6 @@ async fn a_tool_that_outruns_the_request_timeout_does_not_fail_the_stream() {
     mcp.stop().await;
 }
 
-/// A turn whose rest is larger than the loop's read-ahead while its tool
-/// runs past the client's deadline: the loop stops reading ahead at its
-/// bound, and the first read behind the call meets the deadline, so the
-/// turn is cut there (its rest and its terminal are never read) and the
-/// upstream is asked again. The stream ends as the same request ends
-/// without the padding: the call that fit ran, the one over the limit is
-/// closed, then the terminal; the case does not tell the two apart on the
-/// wire. The padding is nine mebibytes of comment blocks, which the relay
-/// drops, behind the first turn's call.
 #[tokio::test]
 async fn a_turn_larger_than_the_read_ahead_is_cut_at_the_deadline_and_asked_again() {
     use std::{
@@ -3528,6 +3321,8 @@ async fn a_turn_larger_than_the_read_ahead_is_cut_at_the_deadline_and_asked_agai
         time::Duration,
     };
 
+    // 9 MiB of SSE comments, past the relay's 8 MiB `READ_AHEAD_BOUND`: the wire looks the same
+    // whether or not the turn is cut.
     let padding = format!(": {}\n\n", "x".repeat(1020)).repeat(9 * 1024);
     let turns = Arc::new(AtomicUsize::new(0));
     let padded_first_turn = axum::routing::post(move || {
@@ -3589,9 +3384,6 @@ async fn a_turn_larger_than_the_read_ahead_is_cut_at_the_deadline_and_asked_agai
     mcp.stop().await;
 }
 
-/// An upstream status answered before the first byte of the first turn: the
-/// stream is the one typed error event, the upstream's own code and message,
-/// at sequence number 0; no event name, no sentinel.
 #[tokio::test]
 async fn a_failed_upstream_status_ends_the_stream_with_the_typed_error_event() {
     let mut mcp = MockMCPServer::start().await.expect("start mcp");
@@ -3617,14 +3409,6 @@ async fn a_failed_upstream_status_ends_the_stream_with_the_typed_error_event() {
     mcp.stop().await;
 }
 
-/// A tool call that fails, streamed (the tool server that always fails behind
-/// an upstream that asks for the tool on every turn, a limit of one): the
-/// call that ran and failed and the call past the limit close alike, each
-/// under `response.mcp_call.failed` and then its `response.output_item.done`
-/// with a `failed` item. No `response.mcp_call.completed` is sent for a call
-/// that failed. The gateway's own tool loop closes a failed call under the
-/// same event (`a_failed_mcp_call_closes_under_the_failed_event` in the
-/// Responses stream contract tests).
 #[tokio::test]
 async fn a_streamed_mcp_call_that_failed_closes_under_the_failed_event() {
     let mut mcp = MockFailingMCPServer::start("the tool is down")
@@ -3644,7 +3428,6 @@ async fn a_streamed_mcp_call_that_failed_closes_under_the_failed_event() {
     .await;
 
     let events = frame_events(&body);
-    // Each call's close: its sub-event, and the status of the item behind it.
     let closes: Vec<(&str, &str)> = events
         .windows(2)
         .filter(|pair| {
@@ -3670,15 +3453,6 @@ async fn a_streamed_mcp_call_that_failed_closes_under_the_failed_event() {
     mcp.stop().await;
 }
 
-/// The tool-call limit reached mid-stream (an upstream that asks for the
-/// tool on every turn, a limit of one, the response stored): the stream
-/// ends the way the non-streamed loop ends the same stop. The call that fit
-/// ran; the one over the limit is closed as not executed
-/// (`response.mcp_call.failed`, then its `response.output_item.done`, so no
-/// item the stream announced stays open); then `response.completed`, the
-/// response `completed` with `incomplete_details.reason` `max_tool_calls`
-/// and both calls among its items; no error event, no `response.failed`;
-/// and the record says what the terminal said.
 #[tokio::test]
 async fn the_tool_call_limit_ends_the_stream_as_the_non_streamed_loop_ends_its_response() {
     let mut mcp = MockMCPServer::start().await.expect("start mcp");
@@ -3787,10 +3561,6 @@ async fn the_tool_call_limit_ends_the_stream_as_the_non_streamed_loop_ends_its_r
     mcp.stop().await;
 }
 
-/// The same stop, streamed and not (the same upstream, the same limit, both
-/// stored): the terminal's response and the non-streamed response say the
-/// same thing (status, `incomplete_details`, the items in order with their
-/// statuses and errors), and so do their records.
 #[tokio::test]
 async fn a_streamed_and_a_non_streamed_tool_call_limit_leave_the_same_record() {
     let mut mcp = MockMCPServer::start().await.expect("start mcp");
@@ -3853,14 +3623,6 @@ async fn a_streamed_and_a_non_streamed_tool_call_limit_leave_the_same_record() {
     mcp.stop().await;
 }
 
-/// The same stop for a tool answered in a hosted format (the request's
-/// `web_search_preview` tool, routed to the mock server's `brave_web_search`
-/// by its `builtin_type`): the stream announces the call as a
-/// `web_search_call`, so the call over the limit closes as one too: its
-/// `response.output_item.done` carries a `web_search_call` with the status
-/// `failed`, no `mcp_call` event names its index, and every item announced
-/// is closed under the type it was announced with; the terminal's items and
-/// the record say the same.
 #[tokio::test]
 async fn a_hosted_format_call_over_the_limit_closes_as_the_item_the_stream_announced() {
     let mut mcp = MockMCPServer::start().await.expect("start mcp");
@@ -3962,9 +3724,6 @@ async fn a_hosted_format_call_over_the_limit_closes_as_the_item_the_stream_annou
     mcp.stop().await;
 }
 
-/// An unstreamed turn of two calls over an allowance of one: the first call
-/// runs, the second is the stop. Each call is rendered once, under its own
-/// id: the one that ran `completed`, the other not executed.
 #[tokio::test]
 async fn an_unstreamed_turn_the_allowance_cuts_renders_each_call_once() {
     let mut mcp = MockMCPServer::start().await.expect("start mcp");
@@ -4014,9 +3773,6 @@ async fn an_unstreamed_turn_the_allowance_cuts_renders_each_call_once() {
     mcp.stop().await;
 }
 
-/// A streamed request holds a call under `require_approval: always` as a
-/// non-streamed request does: the tool does not run, and the call the stream
-/// announced closes as failed.
 #[tokio::test]
 async fn a_streamed_call_that_waits_for_approval_does_not_run() {
     let (mut mcp, mut worker, router, _dir) = setup_streaming_mcp_test().await;
@@ -4056,8 +3812,6 @@ async fn a_streamed_call_that_waits_for_approval_does_not_run() {
     mcp.stop().await;
 }
 
-/// An upstream nothing listens on: the stream is the one typed error event
-/// with the request's failure, at sequence number 0.
 #[tokio::test]
 async fn an_unreachable_upstream_ends_the_stream_with_the_typed_error_event() {
     let mut mcp = MockMCPServer::start().await.expect("start mcp");
@@ -4083,11 +3837,8 @@ async fn an_unreachable_upstream_ends_the_stream_with_the_typed_error_event() {
     mcp.stop().await;
 }
 
-/// The most the gateway reads of an upstream's error body.
 const ERROR_BODY_BOUND: usize = smg_external_router::upstream_body::MAX_ERROR_RESPONSE_SIZE;
 
-/// The API's error envelope as an upstream writes it, its message `len` bytes
-/// long.
 fn refusal_with_a_message_of(len: usize) -> String {
     format!(
         r#"{{"error":{{"message":"{}","type":"invalid_request_error","code":"invalid_prompt"}}}}"#,
@@ -4095,10 +3846,6 @@ fn refusal_with_a_message_of(len: usize) -> String {
     )
 }
 
-/// What a client reads of one request through an OpenAI-mode gateway whose
-/// upstream answers every request with status 400 and `refusal`: the status,
-/// the content type and the whole body. The request carries an MCP tool (the
-/// tool loop) or none (the plain path), and is streamed or not.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -4154,7 +3901,6 @@ async fn answer_to_a_refusal(
     )
 }
 
-/// The gateway's own error envelope in `body`: its type, code and message.
 #[expect(
     clippy::expect_used,
     reason = "test helper - panicking on failure is intentional"
@@ -4170,8 +3916,6 @@ fn envelope_of(body: &str) -> (String, String, String) {
     (field("type"), field("code"), field("message"))
 }
 
-/// The gateway's own envelope where an upstream error body past the bound
-/// would have stood, under the upstream's status 400.
 fn too_large_envelope() -> (String, String, String) {
     (
         "invalid_request_error".to_string(),
@@ -4180,9 +3924,6 @@ fn too_large_envelope() -> (String, String, String) {
     )
 }
 
-/// The plain non-streamed path passes an upstream's error body on under the
-/// upstream's status, as it came. A body past the bound is not passed on: the
-/// client reads the upstream's status with the gateway's own error envelope.
 #[tokio::test]
 async fn the_plain_path_passes_on_an_upstream_error_body_within_the_bound_only() {
     let within = refusal_with_a_message_of(16);
@@ -4215,9 +3956,6 @@ async fn the_plain_path_passes_on_an_upstream_error_body_within_the_bound_only()
     );
 }
 
-/// The plain streamed path answers an upstream's refusal before any stream
-/// begins, the same way: the body as it came within the bound, the gateway's
-/// own error envelope past it.
 #[tokio::test]
 async fn the_plain_streamed_path_passes_on_an_upstream_error_body_within_the_bound_only() {
     let within = refusal_with_a_message_of(16);
@@ -4250,9 +3988,6 @@ async fn the_plain_streamed_path_passes_on_an_upstream_error_body_within_the_bou
     );
 }
 
-/// The non-streamed tool loop fails on an upstream error status with a
-/// message that names the status and carries the body. Past the bound the
-/// message says the error body was too large, where the body stood.
 #[tokio::test]
 async fn the_tool_loop_carries_an_upstream_error_body_within_the_bound_only() {
     let within = refusal_with_a_message_of(16);
@@ -4291,10 +4026,6 @@ async fn the_tool_loop_carries_an_upstream_error_body_within_the_bound_only() {
     );
 }
 
-/// The streamed tool loop ends the stream with the one typed error event on
-/// an upstream error status: the upstream's own code and message when the
-/// body carries them. Past the bound the event names the status and says the
-/// error body was too large, where the body stood.
 #[tokio::test]
 async fn the_streamed_tool_loop_carries_an_upstream_error_body_within_the_bound_only() {
     let (status, _, body) = answer_to_a_refusal(refusal_with_a_message_of(16), true, true).await;
@@ -4326,9 +4057,6 @@ async fn the_streamed_tool_loop_carries_an_upstream_error_body_within_the_bound_
     );
 }
 
-/// The Conversations routes refuse a body the way the typed routes do: in
-/// the gateway's envelope with a code, not with the framework's text/plain
-/// answer.
 mod conversation_body_refusals {
     use axum::{
         body::Body,
@@ -4341,10 +4069,6 @@ mod conversation_body_refusals {
         AppTestContext,
     };
 
-    /// The status, the content type and the body of `body` posted to `path`
-    /// under `content_type` (no header when `None`); a body that is not JSON
-    /// is kept under `not_json`, so an assertion names it. A request that
-    /// cannot be built or a body that cannot be read is the caller's error.
     async fn post(
         app: &axum::Router,
         path: &str,
@@ -4372,11 +4096,6 @@ mod conversation_body_refusals {
         Ok((status, response_type, answer))
     }
 
-    /// Create, update and create-items each refuse a truncated object, an
-    /// empty body, a body that is not UTF-8 and a body under another or no
-    /// content type with 400 in the envelope: `invalid_json` for a body that
-    /// does not parse, `json_parse_error` for the content type, the codes
-    /// the typed routes carry.
     #[tokio::test]
     async fn the_posting_routes_refuse_a_malformed_body_in_the_envelope() {
         let ctx = AppTestContext::new(vec![MockWorkerConfig {
@@ -4431,10 +4150,6 @@ mod conversation_body_refusals {
         ctx.shutdown().await;
     }
 
-    /// Create, update and create-items refuse a body with a repeated key at
-    /// the door, before a conversation is looked up: 400 `json_parse_error`
-    /// with serde's `duplicate field` words and the place as `param`. The
-    /// keys of `metadata` keep the last value.
     #[tokio::test]
     async fn the_posting_routes_refuse_a_repeated_key_outside_metadata() {
         let ctx = AppTestContext::new(vec![]).await;

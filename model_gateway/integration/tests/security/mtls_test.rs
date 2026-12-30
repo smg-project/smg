@@ -1,6 +1,3 @@
-//! Clients need the test CA to verify the worker. Only the mTLS worker also requires a
-//! client certificate, which it verifies against the same CA.
-
 use std::time::Duration;
 
 use rustls::{

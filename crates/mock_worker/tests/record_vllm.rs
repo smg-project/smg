@@ -1,8 +1,5 @@
-//! The recorder on the vLLM wire, the model of a recording on another wire,
-//! a recorded line posted through the admin API, the metadata a recorder
-//! hands on and what it says of a call it cannot hand on. A file of its own:
-//! a script is loaded for every worker of a
-//! process, so this replay shares none with the tests of `record.rs`.
+//! A file of its own: a script is loaded for every worker of a process, so this replay shares none
+//! with the tests of `record.rs`.
 
 use std::{sync::Arc, time::Duration};
 
@@ -24,7 +21,6 @@ use tonic_health::pb::{
     health_server::{Health, HealthServer},
 };
 
-/// A canned worker of `wire` with no tokenizer files, named `model`.
 fn config(model: &str, wire: SchedulerWire, replay: ReplayConfig) -> Config {
     Config {
         model_id: model.to_string(),
@@ -36,7 +32,6 @@ fn config(model: &str, wire: SchedulerWire, replay: ReplayConfig) -> Config {
     }
 }
 
-/// Serve `cfg` as a gRPC worker on a free port: its address.
 async fn start(cfg: Config) -> anyhow::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -48,8 +43,6 @@ async fn start(cfg: Config) -> anyhow::Result<String> {
     )]
     let _server = tokio::spawn(grpc::serve_with_listener(Arc::new(cfg), listener));
     let address = format!("http://127.0.0.1:{port}");
-    // A connection made, as `start` of `record.rs` makes one: the worker
-    // runs by then, and the script store knows it.
     TokenSpeedSchedulerClient::connect(&address)
         .await
         .map_err(anyhow::Error::from_boxed)
@@ -57,7 +50,6 @@ async fn start(cfg: Config) -> anyhow::Result<String> {
     Ok(address)
 }
 
-/// A vLLM client of the worker at `address`.
 async fn vllm_client(address: &str) -> anyhow::Result<VllmEngineClient> {
     VllmEngineClient::connect(address)
         .await
@@ -65,7 +57,6 @@ async fn vllm_client(address: &str) -> anyhow::Result<VllmEngineClient> {
         .context("connect to the worker")
 }
 
-/// The frames the worker behind `client` answers `req` with.
 async fn frames(
     client: &VllmEngineClient,
     req: vllm::GenerateRequest,
@@ -79,21 +70,14 @@ async fn frames(
     Ok(frames)
 }
 
-/// A call through the recorder on the vLLM wire reads at the replay, frame
-/// for frame, what it read at the recording, and the two info calls read the
-/// engine's answers; a replay on another wire states what shapes a request
-/// (here the vision flag) as the recording has it, under its own name.
 #[tokio::test]
 async fn a_recording_on_the_vllm_wire_replays_and_shapes_the_model_of_another_wire(
 ) -> anyhow::Result<()> {
     let dir = tempfile::tempdir().context("temp dir")?;
     let record = dir.path().join("session.jsonl");
-    // Ahead of everything else, while the process holds no recorded line: a
-    // line that states what its request asked is a recorded line however it
-    // came. Posted through the admin API it makes a request that finds
-    // nothing fail on the gRPC workers of the process, where a line of a
-    // prompt alone leaves it to the engine, and dropping the queue does not
-    // take that back.
+    // A line that states what its request asked is a recorded line however it came: posted through
+    // the admin API it makes a miss fail on the process's gRPC workers, and dropping the queue does
+    // not undo that.
     let plain = start(config(
         "plain",
         SchedulerWire::Vllm,
@@ -138,16 +122,11 @@ async fn a_recording_on_the_vllm_wire_replays_and_shapes_the_model_of_another_wi
         assert_eq!(failed.code(), tonic::Code::Internal, "{failed}");
     }
 
-    // The engine reads pictures and the replays are started without the
-    // flag: the vision flag a replay states is the recording's.
     let engine = start(Config {
         supports_vision: Some(true),
         ..config("the-engine", SchedulerWire::Vllm, ReplayConfig::default())
     })
     .await?;
-    // The engine says a scripted answer, as the engine of `record.rs` does:
-    // a canned stream states a count of one in every chunk, which no
-    // recorded line keeps.
     let answer = script::Answer::parse(&serde_json::json!({"output_ids": [7, 8, 9]}))
         .map_err(anyhow::Error::msg)
         .context("an answer")?;
@@ -228,8 +207,6 @@ async fn a_recording_on_the_vllm_wire_replays_and_shapes_the_model_of_another_wi
         "what shapes a request is the recording's on another wire: {stated:?}"
     );
 
-    // The TensorRT-LLM wire states the recorded bounds in its own entries,
-    // whatever context length its start names.
     let bounded = start(Config {
         context_length: 77,
         ..config("the-replay", SchedulerWire::Trtllm, script)
@@ -252,8 +229,6 @@ async fn a_recording_on_the_vllm_wire_replays_and_shapes_the_model_of_another_wi
     Ok(())
 }
 
-/// An engine that answers every call with an empty stream and states the
-/// `x-asked` header of the call as `x-answered`.
 async fn echo(request: axum::extract::Request) -> axum::response::Response {
     let mut response = axum::response::Response::new(axum::body::Body::empty());
     let headers = response.headers_mut();
@@ -266,8 +241,6 @@ async fn echo(request: axum::extract::Request) -> axum::response::Response {
     response
 }
 
-/// The recorder hands the metadata of a call on to the engine and the
-/// metadata of the engine's answer back to the caller.
 #[tokio::test]
 async fn a_recorder_hands_the_metadata_of_a_call_both_ways() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -326,9 +299,6 @@ async fn a_recorder_hands_the_metadata_of_a_call_both_ways() -> anyhow::Result<(
     Ok(())
 }
 
-/// A channel to a recorder in front of the engine on `upstream`, its record
-/// file in `dir`; `limit` is the size of the largest message it reads where
-/// one is given.
 async fn recorder(
     upstream: u16,
     limit: Option<usize>,
@@ -362,20 +332,15 @@ async fn recorder(
         .context("connect to the recorder")
 }
 
-/// A health check that names `service`.
 fn check(service: String) -> tonic_health::pb::HealthCheckRequest {
     tonic_health::pb::HealthCheckRequest { service }
 }
 
-/// A request message over the recorder's size limit is answered with the
-/// status of that message, as a worker answers it itself, and the recorder
-/// serves the next call.
 #[test]
 fn a_request_message_over_the_size_limit_reads_its_status_through_the_recorder(
 ) -> anyhow::Result<()> {
-    // A runtime of the test's own, let go without waiting for its threads:
-    // a recorder that did not end the forwarded request would keep one busy
-    // for ever, and the test would not come back to say so.
+    // A runtime of the test's own, let go without waiting for its threads: a recorder that did not
+    // end the forwarded request would keep one busy forever.
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -417,13 +382,10 @@ fn a_request_message_over_the_size_limit_reads_its_status_through_the_recorder(
     told
 }
 
-/// A recorder whose engine does not listen says so at the first call: the
-/// failed connect reads as the recorder's upstream, unavailable.
 #[tokio::test]
 async fn a_recorder_whose_engine_does_not_listen_says_so_at_the_first_call() -> anyhow::Result<()> {
-    // A port nothing listens on, held to the end of the case: bound and
-    // never listening, so a connect to it is refused and no other test of
-    // the process draws it as a free port to answer in the engine's place.
+    // A port bound and never listening, so a connect is refused and no other test of the process
+    // draws it as a free port.
     let held = TcpSocket::new_v4().context("a TCP socket")?;
     held.bind("127.0.0.1:0".parse()?)
         .context("bind a free port")?;
@@ -446,18 +408,11 @@ async fn a_recorder_whose_engine_does_not_listen_says_so_at_the_first_call() -> 
     Ok(())
 }
 
-/// One connection of an engine that resets every call ahead of its first
-/// message with `reason`: ahead of its headers, or behind them where it
-/// `answers`. It speaks the frames of HTTP/2 by hand: its settings, the
-/// acknowledgement of the caller's, and a reset of the stream of each
-/// request's headers. It ends with the error of its connection.
 async fn resets(listener: &TcpListener, reason: u32, answers: bool) -> std::io::Result<()> {
     let (mut engine, _) = listener.accept().await?;
-    // The caller's preface, answered with settings of no entry.
     engine.read_exact(&mut [0; 24]).await?;
     engine.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await?;
     loop {
-        // A frame: three bytes of length, its kind, its flags, its stream.
         let mut head = [0; 9];
         engine.read_exact(&mut head).await?;
         let [high, mid, low, kind, flags, stream @ ..] = head;
@@ -465,10 +420,7 @@ async fn resets(listener: &TcpListener, reason: u32, answers: bool) -> std::io::
         let mut payload = vec![0; usize::try_from(length).unwrap_or(usize::MAX)];
         engine.read_exact(&mut payload).await?;
         match (kind, flags & 1) {
-            // Settings that acknowledge nothing: acknowledged.
             (4, 0) => engine.write_all(&[0, 0, 0, 4, 1, 0, 0, 0, 0]).await?,
-            // The headers of a request: its stream is reset, behind the
-            // headers of an answer where the engine answers.
             (1, _) => {
                 let mut frames = Vec::new();
                 if answers {
@@ -489,9 +441,6 @@ async fn resets(listener: &TcpListener, reason: u32, answers: bool) -> std::io::
     }
 }
 
-/// The status a health check over `channel` reads of the engine behind
-/// `listener`, which resets it with `reason`, behind its headers where it
-/// `answers`.
 async fn reset(
     channel: tonic::transport::Channel,
     listener: &TcpListener,
@@ -500,8 +449,6 @@ async fn reset(
 ) -> anyhow::Result<tonic::Status> {
     let mut client = HealthClient::new(channel);
     let call = client.check(check(String::new()));
-    // A bound: were the connection the engine accepts not the one of the
-    // call, neither would end.
     let told = tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
             told = call => told.err().context("a call the engine reset was answered"),
@@ -514,10 +461,6 @@ async fn reset(
         .context("neither the call nor the engine ended")?
 }
 
-/// A health check the engine resets with ENHANCE_YOUR_CALM (the reset of an
-/// engine that pushes back on load), behind its headers where it `answers`:
-/// read through the recorder, it holds the code a caller of the engine
-/// itself reads, the recorder's upstream ahead of the words.
 async fn a_reset_reads_its_code_through_the_recorder(answers: bool) -> anyhow::Result<()> {
     const CALM: u32 = 0xb;
     let engine = TcpListener::bind("127.0.0.1:0")
@@ -540,23 +483,16 @@ async fn a_reset_reads_its_code_through_the_recorder(answers: bool) -> anyhow::R
     Ok(())
 }
 
-/// A stream the engine resets ahead of its headers reads through the
-/// recorder with the code a caller of the engine itself reads, the
-/// recorder's upstream ahead of the words.
 #[tokio::test]
 async fn a_call_the_engine_resets_reads_its_code_through_the_recorder() -> anyhow::Result<()> {
     a_reset_reads_its_code_through_the_recorder(false).await
 }
 
-/// A stream the engine resets behind its headers, ahead of its first
-/// message, reads through the recorder as one reset ahead of them.
 #[tokio::test]
 async fn a_call_reset_behind_the_engines_headers_reads_alike() -> anyhow::Result<()> {
     a_reset_reads_its_code_through_the_recorder(true).await
 }
 
-/// An engine whose `Watch` states one answer and ends well with a trailer
-/// of its own, `x-ended`.
 struct Trailing;
 
 #[tonic::async_trait]
@@ -581,7 +517,6 @@ impl Health for Trailing {
         let mut trailers = tonic::metadata::MetadataMap::new();
         let ended = tonic::metadata::MetadataValue::from_static("well");
         trailers.insert("x-ended", ended);
-        // A status of the code OK ends the call well with these trailers.
         let ended = tonic::Status::with_metadata(tonic::Code::Ok, "", trailers);
         let answer = tonic_health::pb::HealthCheckResponse { status: 1 };
         Ok(tonic::Response::new(futures::stream::iter(vec![
@@ -591,8 +526,6 @@ impl Health for Trailing {
     }
 }
 
-/// The trailers an engine sends with a call that ended well reach the caller
-/// behind the last message.
 #[tokio::test]
 async fn a_recorder_hands_on_the_trailers_of_a_call_that_ended_well() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")

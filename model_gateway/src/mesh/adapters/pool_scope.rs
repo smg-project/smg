@@ -9,9 +9,7 @@ use smg_worker::inference_pool::InferencePoolKey;
 /// control characters in model IDs, so scoped and unscoped keys for registered IDs cannot collide.
 pub const POOL_MODEL_SEPARATOR: char = '\x1f';
 
-/// A borrowed `td:` key. `Display` writes `{namespace}/{name}\x1f{model_id}` for a pool
-/// or just `model_id` without one. Hash the view or format into a reused buffer to avoid
-/// allocating a string per insert.
+/// A tree-sync model key borrowed from its parts: a model ID, alone or scoped to an InferencePool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScopedTreeModelKey<'a> {
     pool: Option<&'a InferencePoolKey>,
@@ -27,12 +25,11 @@ impl<'a> ScopedTreeModelKey<'a> {
         self.pool
     }
 
-    /// The unscoped model ID.
     pub fn model_id(&self) -> &'a str {
         self.model_id
     }
 
-    /// Borrows the unscoped ID or allocates the scoped wire key.
+    /// Returns the wire key, borrowing the model ID when unscoped and allocating it when scoped.
     pub fn to_cow(self) -> Cow<'a, str> {
         match self.pool {
             None => Cow::Borrowed(self.model_id),
@@ -50,8 +47,8 @@ impl fmt::Display for ScopedTreeModelKey<'_> {
     }
 }
 
-/// Returns the wire key, borrowing `model_id` unchanged for `None`. For per-insert use,
-/// prefer [`ScopedTreeModelKey`] to avoid allocating a scoped key.
+/// Returns the wire key of `model_id` scoped to `pool`, or `model_id` unchanged when `pool` is
+/// `None`.
 pub fn scoped_tree_model_key<'a>(
     pool: Option<&InferencePoolKey>,
     model_id: &'a str,
@@ -64,9 +61,7 @@ pub fn scoped_tree_model_key<'a>(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParsedTreeModelKey<'a> {
-    /// No [`POOL_MODEL_SEPARATOR`]: the whole key is an unscoped `model_id`.
     Unscoped(&'a str),
-    /// A valid `{namespace}/{name}` prefix and a non-empty `model_id`.
     Scoped {
         pool: InferencePoolKey,
         model_id: &'a str,
@@ -76,8 +71,7 @@ pub enum ParsedTreeModelKey<'a> {
     Malformed(&'a str),
 }
 
-/// Parses the wire format of [`scoped_tree_model_key`]. See [`ParsedTreeModelKey`]
-/// for the distinction between unscoped and malformed keys.
+/// Parses the wire format of [`scoped_tree_model_key`].
 pub fn parse_scoped_tree_model_key(key: &str) -> ParsedTreeModelKey<'_> {
     let Some((pool_part, model_id)) = key.split_once(POOL_MODEL_SEPARATOR) else {
         return ParsedTreeModelKey::Unscoped(key);

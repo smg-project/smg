@@ -1,8 +1,5 @@
-//! The TensorRT-LLM wire (`--grpc-wire trtllm`): the engine's `TrtllmService`
-//! over the same canned and scripted answers, realistic engine and ranks as
-//! the other wires. A request on this wire names no rank and carries no
-//! media here, and the start refuses a role with it, so a worker of this wire
-//! answers whole requests alone.
+//! The TensorRT-LLM wire (`--grpc-wire trtllm`): the engine's `TrtllmService` over canned and
+//! scripted answers.
 
 use std::pin::Pin;
 
@@ -28,7 +25,6 @@ const TOKENIZER_CALL: &str = "/trtllm.TrtllmService/GetTokenizer";
 pub(super) type Server = TrtllmServiceServer<MockScheduler>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<trt::GenerateResponse, Status>> + Send>>;
 
-/// What a scripted call on this wire asked, under the keys every wire writes.
 pub(super) fn asked(request: &trt::GenerateRequest) -> serde_json::Value {
     let unset = trt::SamplingConfig::default();
     let sampling = request.sampling_config.as_ref().unwrap_or(&unset);
@@ -60,8 +56,6 @@ pub(super) fn asked(request: &trt::GenerateRequest) -> serde_json::Value {
     }))
 }
 
-/// The constraint a request's guided decoding names, as the other wires
-/// write theirs; an unspecified guide is none.
 fn guide(params: &trt::GuidedDecodingParams) -> Option<serde_json::Value> {
     use trt::guided_decoding_params::GuideType;
     let guide = params.guide.as_str();
@@ -124,7 +118,6 @@ impl TrtllmService for MockScheduler {
         &self,
         _request: Request<trt::EmbedRequest>,
     ) -> Result<Response<trt::EmbedResponse>, Status> {
-        // Neither servicer of the engine serves embeddings on this wire.
         Err(Status::unimplemented("mock-worker"))
     }
 
@@ -165,8 +158,6 @@ impl TrtllmService for MockScheduler {
             vocab_size: 32000,
             ..Default::default()
         };
-        // A replay states the bounds of the recorded engine, whichever wire
-        // recorded them; this answer has no entry for the rest.
         if let Some(model) = super::recorded_model() {
             info.max_input_len = model.max_req_input_len;
             info.max_seq_len = model.max_context_length;
@@ -230,9 +221,7 @@ impl TrtllmService for MockScheduler {
         &self,
         _request: Request<smg_grpc_client::common_proto::GetTokenizerRequest>,
     ) -> Result<Response<Self::GetTokenizerStream>, Status> {
-        // A replay hands back the fetch its record holds; the mock has no
-        // tokenizer artifacts of its own to serve.
-        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL)? {
+        match super::recorded_tokenizer(&self.cfg, TOKENIZER_CALL).await? {
             Some(chunks) => Ok(Response::new(chunks)),
             None => Err(Status::unimplemented("mock-worker")),
         }
@@ -252,8 +241,6 @@ impl TrtllmService for MockScheduler {
     }
 }
 
-/// A frame in this wire's shape: a chunk carries its new ids and the running
-/// counts, a completion the whole output under its sequence index.
 fn response(request_id: &str, frame: Frame) -> trt::GenerateResponse {
     let response = match frame {
         Frame::Chunk(chunk) => GenResp::Chunk(trt::GenerateStreamChunk {
@@ -287,8 +274,6 @@ fn response(request_id: &str, frame: Frame) -> trt::GenerateResponse {
     }
 }
 
-/// The frame's logprobs in this wire's shape: one entry per token, its
-/// alternatives inside it.
 fn logprobs(logprobs: LogProbs) -> Vec<trt::TokenLogprob> {
     let mut top = logprobs.top.into_iter();
     logprobs
@@ -354,7 +339,6 @@ mod tests {
         frames
     }
 
-    /// A scripted call keeps the `traceparent` its metadata carries.
     #[tokio::test]
     async fn a_scripted_call_keeps_its_trace_context() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_525);
@@ -376,10 +360,6 @@ mod tests {
         assert_eq!(asked[0]["traceparent"], traceparent, "TensorRT-LLM");
     }
 
-    /// A scripted answer streams as this wire's chunks (one per token, the
-    /// running counts on each) and ends with its completion; each token's
-    /// logprob carries the alternatives the output config asks for, and the
-    /// matched stop text comes back in the proto's `oneof`.
     #[tokio::test]
     async fn a_scripted_answer_takes_this_wires_shape() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_521);
@@ -431,8 +411,6 @@ mod tests {
         }
     }
 
-    /// A request for several sequences completes each under its own index,
-    /// each with the answer scripted for it.
     #[tokio::test]
     async fn a_request_for_several_sequences_completes_each_under_its_index() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_522);
@@ -462,9 +440,6 @@ mod tests {
         assert_eq!(completions, vec![(0, vec![11]), (1, vec![12, 13])]);
     }
 
-    /// The info answers name the model and its bounds, one width of each
-    /// parallel kind, and a load row for the worker's one rank; `Embed` is
-    /// refused, as the engine refuses it.
     #[tokio::test]
     async fn the_info_loads_and_embed_answers_take_this_wires_shape() {
         let (service, _stop) = MockScheduler::for_tests(Config::default(), 65_523);
@@ -508,8 +483,6 @@ mod tests {
         assert_eq!(refused.code(), Code::Unimplemented);
     }
 
-    /// An event subscription is refused, as the engine relays no KV events
-    /// on this wire; a `loads_only` one streams the load records alone.
     #[tokio::test]
     async fn a_loads_only_subscription_streams_the_load_records_alone() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -543,10 +516,6 @@ mod tests {
         assert!(batch.events.is_empty());
     }
 
-    /// The served worker answers this wire's health check with the status
-    /// the gateway reads as healthy and names its service on the standard
-    /// health service; another wire's check is unimplemented there, which is
-    /// how the gateway tells the runtime.
     #[tokio::test]
     async fn the_served_worker_answers_this_wires_health_check_alone() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

@@ -1,21 +1,5 @@
-//! A response template may accept many spellings of a call. Structural tags need the
-//! one the chat template renders so constraints follow the model's training text.
-//! [`learn`] infers that [`Layout`] from probe conversations for tagged parameters.
-//! Without a layout the table has no structural tag for calls.
-//!
-//! - Read each selected turn through the table after its prompt, up to the first stop.
-//!   Require the probe's calls (names and typed arguments) or its answer, plus the
-//!   probe's thought when requested, with no extra content or reasoning.
-//! - Use events and shape captures to locate the parts, including the actual closing
-//!   terminals when the template allows several. Calls and parameters must agree
-//!   apart from tool names, keys and values. Parameters follow schema order.
-//! - The parts must reproduce the calls byte for byte and agree across the applicable
-//!   one-call, thought and answer probes. If the two-call probe is absent or reads as
-//!   just its first call, learning from one call limits a tag to one call.
-//!   The layout must pass [`Layout::check`].
-//!
-//! See [`Learned`] for when tags must write a thought first and [`NoLayout::code`]
-//! for stable failure codes.
+//! [`learn`] infers the [`Layout`] a chat template renders for tagged-parameter calls, so
+//! structural tags follow the model's training text.
 
 #[cfg(test)]
 #[path = "../../tests/unit/to_symphony/layout/tests.rs"]
@@ -40,8 +24,7 @@ const ANSWER: &str = "{\"probe\": 1}";
 /// The keys of `fn_alpha`'s parameters, in the order of its schema.
 const ALPHA_KEYS: [&str; 7] = ["s", "i", "n", "b", "a", "o", "z"];
 
-/// Request `tools` for the probe. `fn_alpha` covers every JSON type and `fn_beta`
-/// takes one string.
+/// The request `tools` the chat template renders every case of the probe with.
 pub fn tools() -> Value {
     json!([
         {
@@ -124,19 +107,12 @@ impl ThoughtField {
 /// One conversation of the probe, which the chat template renders with the probe's [`tools`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Case {
-    /// The user's message, with the generation prompt: the prompt every turn below follows.
     Prompt,
-    /// The user's message and an assistant turn with the probe's two calls.
     Calls,
-    /// The same turn with its first call alone.
     OneCall,
-    /// The user's message and an assistant turn with the probe's JSON answer.
     Answer,
-    /// [`Case::Calls`] with the probe's thought in a field.
     ThoughtCalls(ThoughtField),
-    /// [`Case::OneCall`] with the probe's thought in a field.
     ThoughtOneCall(ThoughtField),
-    /// [`Case::Answer`] with the probe's thought in a field.
     ThoughtAnswer(ThoughtField),
 }
 
@@ -158,7 +134,8 @@ impl Case {
         Self::ThoughtAnswer(ThoughtField::Thinking),
     ];
 
-    /// Cases with a thought append the field name, e.g. `calls+reasoning_content`.
+    /// The case's name for logs, such as `calls`; a case with a thought appends the field name, as
+    /// in `calls+reasoning_content`.
     pub fn name(self) -> String {
         match self {
             Self::Prompt => "prompt".to_owned(),
@@ -218,38 +195,26 @@ impl fmt::Display for Case {
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum NoLayout {
-    /// Layouts only support shaped calls with tagged parameters.
     #[error("the table's calls are not tagged parameters given as data")]
     Calls,
-    /// An invalid table cannot run in the engine.
     #[error("the table is not valid: {0}")]
     Table(String),
-    /// A case the layout needs has no rendering: the chat template raised, or it was not rendered.
     #[error("the chat template has no rendering of {0}")]
     Unrendered(Case),
-    /// Without the prompt prefix, the model's part of the rendering is unknown.
     #[error("the rendering of {0} does not begin with the prompt's")]
     Prompt(Case),
-    /// The table failed to read the turn or read a different message than the probe sent.
     #[error("the rendering of {case} reads back as {read}, not as the probe's message")]
     ReadBack { case: Case, read: String },
-    /// A part varies between calls, parameters or probe turns.
     #[error("the {0} is not written alike in every call and turn")]
     Uneven(&'static str),
-    /// Text shared across tools contains a probe tool's name outside a name slot.
     #[error("the {0} names a tool where the layout has no place for its name")]
     Named(&'static str),
-    /// The parameter order differs from the tool schema.
     #[error("the parameters are not written in the order of the tool's schema")]
     Order,
-    /// Numbers, lists and objects must be JSON. The pair `true`, `null` must use JSON or Python.
     #[error("the {0} is spelled in a way a layout does not write")]
     Spelling(&'static str),
-    /// The events cannot be split into parts that reproduce the turn. Tags write transitions,
-    /// so thought suffixes and prefixes before answer openers must contain no table markers.
     #[error("the parts taken from the rendering of {0} do not write it again")]
     Unexplained(Case),
-    /// The inferred layout failed [`Layout::check`].
     #[error("the layout does not fit the table: {0}")]
     Unfit(LayoutError),
 }
@@ -274,14 +239,9 @@ impl NoLayout {
 }
 
 /// If `thinks_first` is set, tags write a thought first unless the prompt opened one.
-/// Set it when neither plain call turn renders, or when the template opens its own
-/// thought before plain calls and either does the same for the plain answer or leaves
-/// that answer unrendered. When both plain turns render, they must agree on whether
-/// to open a thought.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Learned {
     pub layout: Layout,
-    /// Whether to start with a thought, as described on [`Learned`].
     pub thinks_first: bool,
 }
 
@@ -297,10 +257,8 @@ impl Learned {
     }
 }
 
-/// Learn a layout for `format`. Render each [`Case`] with [`tools`], [`Case::messages`]
-/// and a generation prompt only for [`Case::Prompt`]. Return `None` from `render` if
-/// the template raised or the case was not rendered. Supply stop token texts as for
-/// [`compile`](super::compile). The first nonempty stop in a turn ends it.
+/// Return `None` from `render` if the template raised or the case was not rendered; use a
+/// generation prompt only for [`Case::Prompt`]. The first nonempty stop in a turn ends it.
 pub fn learn(
     format: &Format,
     stops: &[&str],
@@ -329,7 +287,8 @@ pub fn learn(
     .learn()
 }
 
-/// One line for logs and pinned lists, with `{name}`, `{key}` and `{value}` placeholders.
+/// Describe `layout` on one line for logs and tests, with `{name}`, `{key}` and `{value}` as
+/// placeholders.
 pub fn summary(layout: &Layout) -> String {
     let call = &layout.call;
     let message = |message: Option<&Message>| match message {
@@ -444,7 +403,6 @@ struct Call {
     close: Range<usize>,
 }
 
-/// `span` includes the tag through the matched end of the value.
 struct Param {
     span: Range<usize>,
     key: Range<usize>,
@@ -472,8 +430,6 @@ impl Answer {
     }
 }
 
-/// `region` runs from the answer's opener (or text) to the turn's end. `plain` means
-/// no probe thought was supplied. `opened` means the turn opened a thought itself.
 struct Answered {
     message: Message,
     region: String,
@@ -487,7 +443,6 @@ struct Calls {
     thought: Option<Thought>,
 }
 
-/// `many` distinguishes both calls from just the first. `field` identifies the probe thought.
 struct Turn {
     calls: Calls,
     many: bool,
@@ -548,8 +503,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         })
     }
 
-    /// If neither plain call turn renders, try thought fields in order until the
-    /// thought and calls read back together.
     fn calls(&self) -> Result<Turn, NoLayout> {
         if let Some(turn) = self.calls_in(None)? {
             return Ok(turn);
@@ -562,9 +515,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         Err(NoLayout::Unrendered(Case::Calls))
     }
 
-    /// Try one call when the two-call turn is absent or reads back as just the first.
-    /// With a thought, `Prompt` and `ReadBack` errors also allow a one-call attempt.
-    /// Skip fields that do not yield the probe thought and calls.
     fn calls_in(&self, field: Option<ThoughtField>) -> Result<Option<Turn>, NoLayout> {
         let thought = field.is_some();
         let case = |case: Case| field.map_or(case, |field| case.thinking(field));
@@ -653,7 +603,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
                 read: error.to_string(),
             });
         }
-        // Events account for every output byte once, in order, so their spans are contiguous.
         if out.text() != output {
             return Err(NoLayout::Unexplained(case));
         }
@@ -683,9 +632,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         })
     }
 
-    /// The dropped bytes directly before a call start must be its terminal.
-    /// Start, argument and end events supply the header, tagged parameters (with key
-    /// and value captures) and close. Return `None` if the events cannot be split this way.
     fn cut_calls(&self, reading: &Reading) -> Option<Vec<Call>> {
         let output = reading.output.as_str();
         let mut calls: Vec<Call> = Vec::new();
@@ -771,8 +717,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         })
     }
 
-    /// Earliest trailer in `from..close` ending at the closing terminal or output end at a stop.
-    /// Without a trailer, return `close`.
     fn trailer_start(&self, output: &str, from: usize, close: usize) -> Option<usize> {
         let trailer = &self.shape.trailer;
         if trailer.0.is_empty() {
@@ -785,8 +729,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         Some(from + start)
     }
 
-    /// If both calls were learned and the one-call turn renders, it must reproduce
-    /// the first call followed by the layout's suffix for the last call.
     fn check_one_call(&self, turn: &Turn, layout: &Layout) -> Result<(), NoLayout> {
         let case = turn
             .field
@@ -810,9 +752,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         Ok(())
     }
 
-    /// Try fields in order for a thought that reads back with the calls. Its close and
-    /// following text up to the first lead must agree with any thought in the base turn.
-    /// The calls must match the layout. Fall back to the base turn's thought, if any.
     fn thought(
         &self,
         calls: &Calls,
@@ -861,9 +800,6 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         Ok((held, None))
     }
 
-    /// Only an unrendered plain answer permits fallback to the learned thought field.
-    /// After a thought, its suffix must come before the answer's prefix. The answer's
-    /// suffix starts after its close, or after its text if the stream stop ends it.
     fn answer(&self, layout: &Layout, field: Option<ThoughtField>) -> Result<Answered, NoLayout> {
         let (reading, plain) = match (self.read(Case::Answer), field) {
             (Ok(reading), _) => (reading, true),
@@ -916,16 +852,12 @@ impl<R: Fn(Case) -> Option<String>> Learner<'_, R> {
         })
     }
 
-    /// Whether `text` holds a terminal of the table: a marker its rows move on, or one it ignores.
     fn marked(&self, text: &str) -> bool {
         self.format
             .terminal_texts()
             .any(|terminal| !terminal.is_empty() && text.contains(terminal))
     }
 
-    /// When the turn reads with reasoning, require the probe's thought and answer.
-    /// The gap must equal the thought suffix plus the answer prefix. From the answer
-    /// region onward, the bytes must match the plain turn.
     fn check_thought_answer(
         &self,
         field: ThoughtField,
@@ -973,7 +905,6 @@ fn call_layout(turn: &Calls) -> Result<Layout, NoLayout> {
     } = turn;
     let output = reading.output.as_str();
     let first = &calls[0];
-    // After a thought, the gap to the first call's terminal belongs to the thought.
     let lead = match thought {
         Some(_) => Written::default(),
         None => named(&output[..first.terminal.start], &first.name),
@@ -1117,8 +1048,6 @@ fn expect(reading: &Reading, wanted: &Said) -> Result<(), NoLayout> {
     })
 }
 
-/// The first thought must close by byte offset `before`. Dropped bytes immediately
-/// before reasoning start and end supply the opener (if present) and close.
 fn thought_of(reading: &Reading, before: usize) -> Option<Thought> {
     let events = &reading.events;
     let start = events
@@ -1142,7 +1071,6 @@ fn thought_of(reading: &Reading, before: usize) -> Option<Thought> {
     })
 }
 
-/// A prompt-opened thought has no prefix. The suffix extends to the call terminal.
 fn around(output: &str, thought: &Thought, call: usize) -> Message {
     let before = thought
         .open
@@ -1170,8 +1098,6 @@ fn held(calls: &Calls) -> Option<Message> {
     Some(around(&calls.reading.output, thought, first))
 }
 
-/// Look outward from the content for nonempty dropped bytes on each side.
-/// Skip whitespace drops and stop at the first event that isn't a drop.
 fn answer_of(reading: &Reading) -> Option<Answer> {
     let events = &reading.events;
     let first = events
@@ -1194,7 +1120,6 @@ fn answer_of(reading: &Reading) -> Option<Answer> {
     })
 }
 
-/// Answer text must touch its opening and closing terminals when present.
 /// Tags cannot reproduce a gap such as a trimmed newline.
 fn whole(reading: &Reading, answer: &Answer) -> Result<(), NoLayout> {
     let opens = answer
@@ -1212,7 +1137,6 @@ fn whole(reading: &Reading, answer: &Answer) -> Result<(), NoLayout> {
     }
 }
 
-/// `before` is the character preceding `text`. Match at the start, including any required end.
 fn matched(
     pattern: &Pattern,
     ends: &[End],
@@ -1231,7 +1155,6 @@ fn matched(
     }
 }
 
-/// The text of `output` at `range`, with the places at `places`: sorted, inside it, apart.
 fn written(output: &str, range: Range<usize>, places: &[(Range<usize>, Slot)]) -> Written {
     let mut segments = Vec::new();
     let mut at = range.start;
@@ -1280,7 +1203,6 @@ fn alike<T: PartialEq>(
     }
 }
 
-/// Must reproduce the turn from the first lead onward using the rendered names, keys and values.
 fn write_calls(output: &str, layout: &Layout, calls: &[Call]) -> String {
     let call = &layout.call;
     let mut text = String::new();
@@ -1340,7 +1262,6 @@ fn spellings(output: &str, call: &Call) -> Result<Spellings, NoLayout> {
     })
 }
 
-/// A probe name in shared text would hard-code one tool's name for all tools.
 fn unnamed(layout: &Layout) -> Result<(), NoLayout> {
     let literals = |written: &Written| -> String {
         written

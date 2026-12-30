@@ -1,6 +1,3 @@
-//! A scorer registered by its host: the parameters a document supplies it,
-//! and the stream it draws from.
-
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -101,12 +98,9 @@ profiles:
         .targets
         .first()
         .expect("a target");
-    // The configured preference outweighs the busier row's load.
     assert_eq!(target.id, WorkerId(89));
 }
 
-/// A scorer that scores every row alike, draws one of two from the stream
-/// of its own name and keeps what it drew.
 #[derive(Debug)]
 struct Coin {
     drew: Arc<AtomicUsize>,
@@ -133,12 +127,6 @@ impl Scorer for Coin {
     }
 }
 
-/// A registered scorer that draws from the stream of its own name: what it
-/// draws does not follow the picker's draw from the same seed. The scorer
-/// draws one of two, and the `best` picker draws between two rows the
-/// scorer leaves tied: over the seeds the two draws fall four ways, each
-/// about as often. Drawn from the seed's own stream, the scorer's value
-/// would be the picker's, and the draws would fall two ways.
 #[test]
 fn a_registered_scorer_draws_apart_from_the_picker() {
     let drew = Arc::new(AtomicUsize::new(0));

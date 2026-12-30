@@ -1,9 +1,18 @@
-# One profile and no bindings: its picker draws two workers and takes the
-# one with fewer requests in flight. The filter leaves out a worker over
-# the overload thresholds.
+# One profile: its picker draws two workers and takes the one with fewer
+# requests in flight. The filter leaves out a worker at its load limit of
+# 8 waiting requests.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   two:
     filter: [not-overloaded]
     score: [least-load]
     pick: power-of-two-count-first
+bindings:
+  - match: { model: "*" }
+    profile: two
+    admission: worker_load

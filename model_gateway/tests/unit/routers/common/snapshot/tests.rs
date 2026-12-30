@@ -1,8 +1,3 @@
-//! The gateway's cases over the registry: the routing pools of its value and
-//! their window floors, what the workers of a generation say together, what a
-//! refresh of a worker's cards leaves a reader, and the end of a ZMQ worker's
-//! handshake at its removal (the handshake is the gateway's connector's).
-
 use std::{
     collections::HashSet,
     sync::atomic::{AtomicUsize, Ordering},
@@ -21,8 +16,6 @@ use crate::routers::{
     grpc::backend_client::BasicWorkerBuilder,
 };
 
-/// A gRPC worker of `model` whose card names `window` as its context
-/// window.
 fn worker_with_a_window(url: &str, model: &str, window: u32) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -33,7 +26,6 @@ fn worker_with_a_window(url: &str, model: &str, window: u32) -> Arc<dyn Worker> 
     )
 }
 
-/// The floor of a regular pool whose narrowest window is `window`.
 fn a_regular_floor_of(window: u32) -> WindowFloor {
     WindowFloor {
         budget: Some(window),
@@ -41,9 +33,6 @@ fn a_regular_floor_of(window: u32) -> WindowFloor {
     }
 }
 
-/// A reader of a pool's floor for `model_id`: the narrowest window any
-/// worker names, as the budget's. The pipeline's own rule is its context
-/// check's to hold; these cases hold what the snapshot keeps of a reading.
 fn the_narrowest_window(model_id: &str) -> impl Fn(&[Arc<dyn Worker>]) -> WindowFloor + '_ {
     move |workers| WindowFloor {
         budget: workers
@@ -75,8 +64,6 @@ fn a_refresh_that_changes_a_card_is_read_by_the_next_kept_answer() {
         &worker,
         vec![ModelCard::new("qwen").with_context_length(4_096)],
     ));
-    // The snapshots drawn before the refresh keep what they answered; the
-    // ones a request draws now read the cards again.
     assert_eq!(floor(&model), Some(a_regular_floor_of(8_192)));
     assert_eq!(floor(&global), Some(a_regular_floor_of(8_192)));
     let model = registry.model_routing_snapshot("qwen").unwrap();
@@ -87,10 +74,6 @@ fn a_refresh_that_changes_a_card_is_read_by_the_next_kept_answer() {
     );
 }
 
-/// A reader of what a list's workers say together for qwen: the reasoning
-/// parser the first card names, with nothing else said, counted in
-/// `readings`. The stage's own rules are its to hold; the case below holds
-/// what the snapshot keeps of a reading.
 fn the_reasoning_parser_named(
     readings: &AtomicUsize,
 ) -> impl Fn(&[Arc<dyn Worker>]) -> ModelLabels + '_ {
@@ -132,8 +115,6 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
         assert_eq!(parser(&model, "qwen"), Some(Some("qwen3".to_string())));
     }
     assert_eq!(readings.load(Ordering::Relaxed), 1);
-    // A spelling no card answers to is read once and kept; the snapshot
-    // every unknown model shares is the caller's to read.
     for _request in 0..2 {
         assert_eq!(parser(&model, "Qwen"), Some(Some("qwen3".to_string())));
     }
@@ -147,8 +128,6 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
         &worker,
         vec![ModelCard::new("qwen").with_reasoning_parser("olmo3")],
     ));
-    // The snapshot drawn before the refresh keeps what it answered; the one
-    // a request draws now reads the cards again, once.
     assert_eq!(parser(&model, "qwen"), Some(Some("qwen3".to_string())));
     let model = registry.model_routing_snapshot("qwen").unwrap();
     for _request in 0..3 {
@@ -157,9 +136,6 @@ fn what_the_workers_say_together_is_read_once_for_a_membership() {
     assert_eq!(readings.load(Ordering::Relaxed), 3);
 }
 
-/// A reader that counts the workers it is given in `walked` and says the
-/// spelling it was asked for as the reasoning parser, so a snapshot that
-/// answers one spelling with another's cell shows.
 fn the_spelling_read<'a>(
     spelling: &'a str,
     walked: &'a AtomicUsize,
@@ -190,7 +166,6 @@ fn a_second_spelling_reads_its_labels_without_walking_the_workers() {
         registry.register(Arc::new(worker)).unwrap();
     }
     let walked = AtomicUsize::new(0);
-    // As the stage asks: the kept answer, or the workers read again.
     let parser = |snapshot: &ModelWorkerSnapshot, spelling: &str| {
         let read = the_spelling_read(spelling, &walked);
         let labels = snapshot.labels(spelling, &read).cloned();
@@ -207,8 +182,7 @@ fn a_second_spelling_reads_its_labels_without_walking_the_workers() {
     }
     assert_eq!(walked.load(Ordering::Relaxed), 0, "workers walked");
 
-    // The kept spellings are a fixed few: one past them is the caller's to
-    // read, so what a client writes cannot grow the snapshot.
+    // The kept spellings are a fixed few, so what a client writes cannot grow the snapshot.
     let others = (KEPT_SPELLINGS - 2..KEPT_SPELLINGS).map(|at| format!("qwen-{at}"));
     for spelling in others {
         let read = the_spelling_read(&spelling, &walked);
@@ -251,8 +225,6 @@ fn a_refresh_publishes_the_snapshot_of_every_model_that_holds_the_worker() {
     }
 
     assert!(registry.refresh_models(&worker, cards(4_096)));
-    // One worker under two models: each model's snapshot is published
-    // again, so the next answer of each is read from the new cards.
     for model_id in ["qwen", "llama"] {
         assert_eq!(
             floor(model_id),
@@ -284,8 +256,6 @@ fn a_pools_window_floor_is_kept_with_the_spelling_it_was_read_for() {
         snapshot.window_floor(pool, "qwen", the_narrowest_window("qwen")),
         Some(a_regular_floor_of(8_192))
     );
-    // Another spelling of the model is not answered from the kept figure,
-    // and takes no place: the first spelling stays.
     assert_eq!(
         snapshot.window_floor(pool, "qwen-latest", the_narrowest_window("qwen-latest")),
         None
@@ -294,15 +264,12 @@ fn a_pools_window_floor_is_kept_with_the_spelling_it_was_read_for() {
         snapshot.window_floor(pool, "qwen", the_narrowest_window("qwen")),
         Some(a_regular_floor_of(8_192))
     );
-    // Kept, not read again: cards written past the registry leave this
-    // snapshot's figure as it was read.
     worker.set_models(vec![card(4_096)]);
     assert_eq!(worker.context_length("qwen"), Some(4_096));
     assert_eq!(
         snapshot.window_floor(pool, "qwen", the_narrowest_window("qwen")),
         Some(a_regular_floor_of(8_192))
     );
-    // A pool with no worker binds nothing under any spelling, and keeps none.
     for spelling in ["qwen", "qwen-latest"] {
         assert_eq!(
             snapshot.window_floor(
@@ -323,7 +290,6 @@ fn a_refresh_that_repeats_the_cards_publishes_nothing() {
     let model = registry.model_routing_snapshot("qwen").unwrap();
     let global = registry.global_generation();
 
-    // The cards of its registration, then the cards of an earlier refresh.
     for window in [8_192, 4_096, 4_096] {
         let changed = worker.context_length("qwen") != Some(window);
         let model = registry.model_routing_snapshot("qwen").unwrap();
@@ -366,9 +332,6 @@ fn a_refresh_keeps_the_list_its_order_and_its_handles() {
     let list = registry.get_by_model("qwen");
     let fleet = registry.get_routing_workers();
 
-    // The first and the middle worker: neither moves to the list's end. The
-    // second refresh renames the model: the worker stays where its
-    // registration indexed it and is found there by its handle.
     for (refreshed, card) in [
         (
             &workers[1],
@@ -398,11 +361,6 @@ fn a_refresh_keeps_the_list_its_order_and_its_handles() {
         .all(|(listed, registered)| Arc::ptr_eq(listed, registered)));
 }
 
-/// A pool's list is lent to Grand Central with what the gateway states
-/// of each worker, in the list's order ([`stated_facts`]): the number of
-/// its runtime and transport among it. The list, its cell and its facts
-/// are made at the pool's first lending and handed again at every later
-/// one, and each pool has its own.
 #[test]
 fn a_pool_is_lent_with_the_wire_each_of_its_workers_is_on() {
     let registry = WorkerRegistry::new();
@@ -628,12 +586,8 @@ fn concurrent_global_snapshot_updates_preserve_all_workers() {
     );
 }
 
-/// The writer replaces the prefill worker before the decode worker on
-/// every generation, so in every membership state that ever truly
-/// existed, generation(prefill) >= generation(decode). A rebuild scan
-/// that interleaved with the writer could publish the reverse — an old
-/// prefill paired with a newer decode — which is exactly the torn pair a
-/// live PD selection must never draw from.
+/// The writer replaces the prefill worker before the decode worker, so generation(prefill) >=
+/// generation(decode) in every real state; a torn pair must never be published.
 #[test]
 fn global_snapshot_never_publishes_a_torn_generation() {
     use std::sync::atomic::AtomicBool;
@@ -812,10 +766,8 @@ fn routing_pools_filter_regular_workers_by_transport() {
         urls(RoutingPool::GrpcPipelineRegular),
         HashSet::from(["grpc://regular".to_string(), "zmq://regular".to_string()])
     );
-    // The disaggregated pools hold gRPC workers and the direct-ZMQ engines
-    // whose wire carries the rendezvous and the encode request: a ZMQ
-    // prefill worker on another wire that slipped past registration
-    // must not appear.
+    // The disaggregated pools hold gRPC workers and direct-ZMQ engines whose wire carries the
+    // rendezvous and the encode request.
     assert_eq!(
         urls(RoutingPool::GrpcPrefill),
         HashSet::from(["grpc://prefill".to_string(), "zmq://ts-prefill".to_string()])
@@ -881,9 +833,8 @@ fn connecting_zmq_worker(dir: &std::path::Path) -> Arc<BasicWorker> {
     worker
 }
 
-/// A removed worker's ZMQ handshake driver must not outlive its registry
-/// entry: it holds the worker's socket binds until it lands, which would
-/// fail a re-registration at the same URL.
+/// A removed worker's ZMQ handshake driver must not outlive its registry entry: it holds the
+/// worker's socket binds until it lands, which would fail a re-registration at the same URL.
 #[tokio::test]
 async fn remove_aborts_the_zmq_handshake_driver() {
     let dir = tempfile::tempdir().unwrap();
@@ -901,8 +852,6 @@ async fn remove_aborts_the_zmq_handshake_driver() {
     );
 }
 
-/// Same for a replacement: it brings its own backend-client slot, so the
-/// old instance's driver could only collide with the new worker's connect.
 #[tokio::test]
 async fn replace_aborts_the_replaced_workers_zmq_handshake_driver() {
     let dir = tempfile::tempdir().unwrap();
@@ -927,9 +876,6 @@ async fn replace_aborts_the_replaced_workers_zmq_handshake_driver() {
     );
 }
 
-/// The registry holds no generation for a model it never saw, where the
-/// routing read answers the empty one: a reader that asks whether a model
-/// has a generation is told of none that nobody published.
 #[test]
 fn a_model_the_registry_never_saw_has_no_generation() {
     let registry = WorkerRegistry::new();
@@ -940,4 +886,426 @@ fn a_model_the_registry_never_saw_has_no_generation() {
     assert!(registry.model_routing_snapshot("qwen").is_some());
     assert!(registry.model_routing_snapshot("never-seen").is_none());
     assert!(registry.get_routing_snapshot("never-seen").is_empty());
+}
+
+#[test]
+fn encode_columns_prepared_input_reads_do_not_grow_with_encoders() {
+    let make_encoder = |url: &str, runtime: RuntimeType| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Encode)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(runtime)
+                .health_config(no_health_check())
+                .model(ModelCard::new("qwen"))
+                .build(),
+        )
+    };
+    let reads = AtomicUsize::new(0);
+    let offer = |worker: &dyn Worker| {
+        reads.fetch_add(1, Ordering::Relaxed);
+        let mut of = EncodeOffer::default();
+        of.handoff = match worker.metadata().spec.runtime_type {
+            RuntimeType::Sglang => EncodeHandoff::PreparedInput,
+            _ => EncodeHandoff::Rendezvous,
+        };
+        of
+    };
+    for encoders in [4usize, 64] {
+        let registry = WorkerRegistry::new();
+        for at in 0..encoders {
+            let url = format!("grpc://127.0.0.1:{}", 18_000 + at);
+            registry
+                .register(make_encoder(&url, RuntimeType::TokenSpeed))
+                .unwrap();
+        }
+        reads.store(0, Ordering::Relaxed);
+        let snap = registry.get_routing_snapshot("qwen");
+        let cols = snap.encode_columns(false, false, offer);
+        assert!(!cols.prepared_input, "encoders={encoders}");
+        assert_eq!(reads.swap(0, Ordering::Relaxed), encoders);
+
+        for _ in 0..32 {
+            assert!(!snap.encode_columns(false, false, offer).prepared_input);
+        }
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "encoders={encoders}: cached reads touch no worker"
+        );
+
+        let prep_id = registry
+            .register(make_encoder("grpc://127.0.0.1:19999", RuntimeType::Sglang))
+            .unwrap();
+        let next = registry.get_routing_snapshot("qwen");
+        assert!(next.encode_columns(false, false, offer).prepared_input);
+        reads.store(0, Ordering::Relaxed);
+        for _ in 0..32 {
+            assert!(next.encode_columns(false, false, offer).prepared_input);
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 0);
+
+        registry.remove(&prep_id).expect("prepared encoder removed");
+        let after = registry.get_routing_snapshot("qwen");
+        assert!(!after.encode_columns(false, false, offer).prepared_input);
+    }
+}
+
+#[derive(Debug)]
+struct OpenPairAdmission;
+
+impl smg_grand_central::engine::PairAdmission for OpenPairAdmission {
+    fn has_capacity(&self, _: usize) -> bool {
+        true
+    }
+
+    fn has_room(&self, _: usize) -> bool {
+        true
+    }
+}
+
+fn ready_grpc_worker(url: &str, model: &str, worker_type: WorkerType) -> Arc<dyn Worker> {
+    ready_grpc_worker_models(url, &[model], worker_type)
+}
+
+fn ready_grpc_worker_models(
+    url: &str,
+    models: &[&str],
+    worker_type: WorkerType,
+) -> Arc<dyn Worker> {
+    let cards: Vec<ModelCard> = models.iter().map(|&m| ModelCard::new(m)).collect();
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(url)
+            .models(cards)
+            .worker_type(worker_type)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .health_config(no_health_check())
+            .build(),
+    );
+    worker.set_status(WorkerStatus::Ready);
+    worker
+}
+
+#[test]
+fn cold_list_on_request_path_takes_no_routing_summaries_lock_and_builds_no_summary() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{InProcess, PairLists, PlaceRequest, WorkerLists},
+    };
+
+    let registry = WorkerRegistry::new();
+    let workers = [
+        ready_grpc_worker("grpc://reg-1:8000", "llama-3", WorkerType::Regular),
+        ready_grpc_worker("grpc://reg-2:8000", "llama-3", WorkerType::Regular),
+        ready_grpc_worker("grpc://pre-1:8000", "llama-3", WorkerType::Prefill),
+        ready_grpc_worker("grpc://dec-1:8000", "llama-3", WorkerType::Decode),
+    ];
+    for w in &workers {
+        registry.register(Arc::clone(w)).expect("register worker");
+    }
+
+    let snapshot = registry.get_routing_snapshot("llama-3");
+    let pairs = snapshot.pd_pairs(PdWire::Grpc, PdPairingMode::Off);
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+    let counts_before: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.live_routing_summary_count())
+        .collect();
+    assert!(
+        counts_before.iter().all(|&c| c > 0),
+        "RoutingSnapshot::of must build summaries off the request path: {counts_before:?}"
+    );
+
+    let guards: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.lock_routing_summaries_for_test())
+        .collect();
+    let (tx, rx) = mpsc::channel();
+    let snap_t = Arc::clone(&snapshot);
+    let pairs_t = Arc::clone(&pairs);
+    let handle = thread::spawn(move || {
+        let single_spec =
+            AppliedSpec::validate(&PolicySpec::preset("round_robin").expect("preset"))
+                .expect("validates");
+        let pair_spec = AppliedSpec::validate(
+            &PolicySpec::pair_presets("round_robin", "round_robin").expect("pair preset"),
+        )
+        .expect("validates");
+        let single_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(single_spec)));
+        let pair_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(pair_spec)));
+
+        let reg_lent = snap_t.lent(RoutingPool::GrpcPipelineRegular);
+        let reg_sum = reg_lent
+            .summary()
+            .expect("cold regular list must carry snapshot summary");
+        assert!(Arc::ptr_eq(
+            reg_sum,
+            snap_t
+                .routing()
+                .pool_summary(RoutingPool::GrpcPipelineRegular)
+                .expect("regular pool summary"),
+        ));
+        assert!(Arc::ptr_eq(
+            reg_lent.member_index().expect("regular member index"),
+            snap_t
+                .routing()
+                .pool_member_index(RoutingPool::GrpcPipelineRegular)
+                .expect("regular pool member index"),
+        ));
+        assert!(reg_sum.all_available());
+        let single_req = PlaceRequest::of("llama-3", WorkerLists::Single(reg_lent));
+        assert!(single_engine.place(&single_req).is_ok());
+
+        let ([prefill_lent, decode_lent], classes) = pairs_t.lent();
+        let prefill_sum = prefill_lent
+            .summary()
+            .expect("cold prefill list must carry snapshot summary");
+        let decode_sum = decode_lent
+            .summary()
+            .expect("cold decode list must carry snapshot summary");
+        assert!(Arc::ptr_eq(
+            prefill_sum,
+            snap_t
+                .routing()
+                .pool_summary(RoutingPool::GrpcPrefill)
+                .expect("prefill pool summary"),
+        ));
+        assert!(Arc::ptr_eq(
+            decode_sum,
+            snap_t
+                .routing()
+                .pool_summary(RoutingPool::GrpcDecode)
+                .expect("decode pool summary"),
+        ));
+        assert!(Arc::ptr_eq(
+            prefill_lent.member_index().expect("prefill member index"),
+            snap_t
+                .routing()
+                .pool_member_index(RoutingPool::GrpcPrefill)
+                .expect("prefill pool member index"),
+        ));
+        assert!(Arc::ptr_eq(
+            decode_lent.member_index().expect("decode member index"),
+            snap_t
+                .routing()
+                .pool_member_index(RoutingPool::GrpcDecode)
+                .expect("decode pool member index"),
+        ));
+        let pair_req = PlaceRequest::of(
+            "llama-3",
+            WorkerLists::Pair(PairLists::of(
+                prefill_lent,
+                decode_lent,
+                classes,
+                &OpenPairAdmission,
+            )),
+        );
+        assert!(pair_engine.place(&pair_req).is_ok());
+
+        tx.send(()).expect("send completion");
+    });
+
+    let completed = rx.recv_timeout(Duration::from_secs(2));
+    drop(guards);
+    handle.join().expect("request-path thread panicked");
+    completed.expect("cold list on request path must not acquire routing_summaries lock");
+
+    let counts_after: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.live_routing_summary_count())
+        .collect();
+    assert_eq!(
+        counts_after, counts_before,
+        "cold list on request path must build no new summary"
+    );
+}
+
+#[test]
+fn repeated_spec_reloads_on_unchanged_snapshot_keep_one_summary_per_worker() {
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{InProcess, PairLists, PlaceRequest, WorkerLists},
+    };
+
+    let registry = WorkerRegistry::new();
+    let workers = [
+        ready_grpc_worker("grpc://r-1:8000", "llama-3", WorkerType::Regular),
+        ready_grpc_worker_models(
+            "grpc://r-2:8000",
+            &["llama-3", "llama-3-chat"],
+            WorkerType::Regular,
+        ),
+        ready_grpc_worker_models(
+            "grpc://r-4:8000",
+            &["m1", "m2", "m3", "m4"],
+            WorkerType::Regular,
+        ),
+        ready_grpc_worker("grpc://p-1:8000", "llama-3", WorkerType::Prefill),
+        ready_grpc_worker("grpc://d-1:8000", "llama-3", WorkerType::Decode),
+    ];
+    for w in &workers {
+        registry.register(Arc::clone(w)).expect("register worker");
+    }
+
+    let snapshot = registry.get_routing_snapshot("llama-3");
+    let runtimes: Vec<_> = workers
+        .iter()
+        .map(|w| w.runtime_state().expect("basic worker runtime"))
+        .collect();
+    let steady_counts: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.live_routing_summary_count())
+        .collect();
+    assert_eq!(steady_counts, vec![2, 3, 5, 2, 2]);
+    let steady_overflow: Vec<_> = runtimes
+        .iter()
+        .map(|rt| rt.routing_summary_overflow_len())
+        .collect();
+    assert_eq!(steady_overflow, vec![0, 0, 1, 0, 0]);
+
+    let reg_summary = Arc::clone(
+        snapshot
+            .lent(RoutingPool::GrpcPipelineRegular)
+            .summary()
+            .expect("snapshot carries regular pool summary"),
+    );
+    let prefill_summary = Arc::clone(
+        snapshot.pd_pairs(PdWire::Grpc, PdPairingMode::Off).lent().0[0]
+            .summary()
+            .expect("pair index carries prefill summary"),
+    );
+
+    let first_single = AppliedSpec::validate(&PolicySpec::preset("round_robin").expect("preset"))
+        .expect("validates");
+    let first_pair = AppliedSpec::validate(
+        &PolicySpec::pair_presets("round_robin", "round_robin").expect("pair preset"),
+    )
+    .expect("validates");
+    let single_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(first_single)));
+    let pair_engine: &'static InProcess = Box::leak(Box::new(InProcess::new(first_pair)));
+
+    let mut prev_cell = std::ptr::null();
+    for gen in 1..=9u64 {
+        if gen > 1 {
+            let mut next_single = PolicySpec::preset("round_robin").expect("preset");
+            next_single.generation = gen;
+            single_engine
+                .apply(AppliedSpec::validate(&next_single).expect("validates"))
+                .expect("apply single reload");
+            let mut next_pair =
+                PolicySpec::pair_presets("round_robin", "round_robin").expect("pair preset");
+            next_pair.generation = gen;
+            pair_engine
+                .apply(AppliedSpec::validate(&next_pair).expect("validates"))
+                .expect("apply pair reload");
+            registry.publish_again();
+        }
+        let current = registry.get_routing_snapshot("llama-3");
+        let reg_lent = current.lent(RoutingPool::GrpcPipelineRegular);
+        let cell_ptr: *const _ = reg_lent.cell;
+        if gen > 1 {
+            assert_ne!(
+                cell_ptr, prev_cell,
+                "publish_again must install a fresh ListCell"
+            );
+        }
+        prev_cell = cell_ptr;
+        assert!(Arc::ptr_eq(
+            reg_lent.summary().expect("summary kept across reload"),
+            &reg_summary,
+        ));
+        let single_req = PlaceRequest::of("llama-3", WorkerLists::Single(reg_lent));
+        assert!(single_engine.place(&single_req).is_ok());
+
+        let current_pairs = current.pd_pairs(PdWire::Grpc, PdPairingMode::Off);
+        let ([prefill_lent, decode_lent], classes) = current_pairs.lent();
+        assert!(Arc::ptr_eq(
+            prefill_lent
+                .summary()
+                .expect("prefill summary kept across reload"),
+            &prefill_summary,
+        ));
+        let pair_req = PlaceRequest::of(
+            "llama-3",
+            WorkerLists::Pair(PairLists::of(
+                prefill_lent,
+                decode_lent,
+                classes,
+                &OpenPairAdmission,
+            )),
+        );
+        assert!(pair_engine.place(&pair_req).is_ok());
+    }
+
+    for ((rt, expected), expected_overflow) in
+        runtimes.iter().zip(steady_counts).zip(steady_overflow)
+    {
+        assert_eq!(
+            rt.live_routing_summary_count(),
+            expected,
+            "spec reloads and publish_again must not attach additional summaries per worker"
+        );
+        assert_eq!(
+            rt.routing_summary_overflow_len(),
+            expected_overflow,
+            "spec reloads and publish_again must not increase routing summary overflow"
+        );
+    }
+}
+
+#[test]
+fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
+    let registry = WorkerRegistry::new();
+    let w1 = ready_grpc_worker("grpc://mc-1:8000", "llama-3", WorkerType::Regular);
+    let w2 = ready_grpc_worker("grpc://mc-2:8000", "llama-3", WorkerType::Regular);
+    let rt1 = w1.runtime_state().expect("rt1");
+    let id1 = registry.register(Arc::clone(&w1)).expect("register w1");
+    let snap1 = registry.get_routing_snapshot("llama-3");
+    let sum1 = snap1
+        .lent(RoutingPool::GrpcPipelineRegular)
+        .summary()
+        .expect("snap1 summary");
+    assert_eq!(sum1.len(), 1);
+    assert!(sum1.all_available());
+
+    let id2 = registry.register(Arc::clone(&w2)).expect("register w2");
+    let snap2 = registry.get_routing_snapshot("llama-3");
+    let sum2 = snap2
+        .lent(RoutingPool::GrpcPipelineRegular)
+        .summary()
+        .expect("snap2 summary");
+    assert!(!Arc::ptr_eq(sum1, sum2));
+    assert_eq!(sum2.len(), 2);
+    assert!(sum2.all_available());
+
+    assert!(w1.set_overloaded(true));
+    assert!(!sum2.all_available());
+    assert!(w1.set_overloaded(false));
+    assert!(sum2.all_available());
+
+    registry.remove(&id1).expect("remove w1");
+    drop(snap1);
+    drop(snap2);
+    assert_eq!(rt1.live_routing_summary_count(), 0);
+
+    let snap3 = registry.get_routing_snapshot("llama-3");
+    let sum3 = snap3
+        .lent(RoutingPool::GrpcPipelineRegular)
+        .summary()
+        .expect("snap3 summary");
+    assert_eq!(sum3.len(), 1);
+    assert!(sum3.all_available());
+
+    registry.remove(&id2).expect("remove w2");
+    let snap4 = registry.get_routing_snapshot("llama-3");
+    assert!(snap4
+        .lent(RoutingPool::GrpcPipelineRegular)
+        .summary()
+        .is_none());
 }

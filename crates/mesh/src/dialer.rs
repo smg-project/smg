@@ -1,9 +1,5 @@
-//! Probes, relayed probes, status broadcasts and the sync stream share a gRPC channel
-//! per peer address. Reuse avoids a TCP handshake and, under mTLS, TLS setup per probe.
-//! A channel reconnects after failure, including when a peer restarts at the same address.
-//!
-//! A pair of members shares one connection per direction. The listener gives the connection
-//! more flow-control credit than one stream can hold so the sync stream leaves room for probes.
+//! Probes, relayed probes, status broadcasts and the sync stream share one gRPC channel per peer
+//! address; the listener gives the connection extra credit so probes have room.
 
 use std::{collections::HashMap, net::SocketAddr, str::FromStr, sync::Arc, time::Duration};
 
@@ -44,7 +40,6 @@ impl std::fmt::Debug for Dialer {
 }
 
 impl Dialer {
-    /// Presents the manager's mTLS identity or uses cleartext if no manager was supplied.
     pub(crate) fn new(mtls_manager: Option<Arc<MTLSManager>>) -> Arc<Self> {
         Arc::new(Self {
             mtls_manager,
@@ -52,7 +47,6 @@ impl Dialer {
         })
     }
 
-    /// The node's TLS identity, for the listener's server configuration.
     pub(crate) fn mtls_manager(&self) -> Option<&Arc<MTLSManager>> {
         self.mtls_manager.as_ref()
     }
@@ -94,8 +88,6 @@ impl Dialer {
         Ok(self.channels.lock().entry(addr).or_insert(channel).clone())
     }
 
-    /// For mTLS, derive the server name from the URL host. The `peer_name` fallback
-    /// applies only to hostless URLs, which a socket address cannot produce.
     async fn endpoint(&self, peer_name: &str, addr: SocketAddr) -> Result<Endpoint, tonic::Status> {
         let scheme = if self.mtls_manager.is_some() {
             "https"
@@ -136,7 +128,6 @@ impl Dialer {
         Ok(endpoint)
     }
 
-    /// Pass a membership check as `keep` to evict channels for departed peers.
     pub(crate) fn retain(&self, keep: impl Fn(&SocketAddr) -> bool) {
         self.channels.lock().retain(|addr, _| keep(addr));
     }

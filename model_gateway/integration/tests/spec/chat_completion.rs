@@ -9,7 +9,6 @@ use openai_protocol::{
 use serde_json::json;
 use validator::Validate;
 
-/// A function tool named `name` with an empty parameter schema.
 fn function_tool(name: &str, description: &str) -> Tool {
     Tool {
         tool_type: "function".to_string(),
@@ -23,8 +22,6 @@ fn function_tool(name: &str, description: &str) -> Tool {
     }
 }
 
-/// A request with one user message, `tools` and `tool_choice`: what the
-/// tool-choice rules look at.
 fn tool_choice_request(tools: Vec<Tool>, tool_choice: ToolChoice) -> ChatCompletionRequest {
     ChatCompletionRequest {
         model: "test-model".to_string(),
@@ -39,15 +36,12 @@ fn tool_choice_request(tools: Vec<Tool>, tool_choice: ToolChoice) -> ChatComplet
     }
 }
 
-/// `tool_choice_request` over the one `get_weather` tool.
 fn weather_tool_request(tool_choice: ToolChoice) -> ChatCompletionRequest {
     tool_choice_request(
         vec![function_tool("get_weather", "Get weather")],
         tool_choice,
     )
 }
-
-// Deprecated fields normalization tests
 
 #[test]
 fn test_max_tokens_stays_as_the_client_wrote_it() {
@@ -272,8 +266,6 @@ fn test_min_tokens_zero_is_valid() {
     assert!(req.validate().is_ok());
 }
 
-// Stream options validation tests
-
 #[test]
 fn test_stream_options_requires_stream_enabled() {
     let req = ChatCompletionRequest {
@@ -372,7 +364,6 @@ fn test_stream_options_continuous_usage_stats_valid() {
         "Should accept continuous_usage_stats in stream_options"
     );
 
-    // Verify the field survives a full serialise → deserialise round-trip
     let opts = req.stream_options.unwrap();
     let json = serde_json::to_string(&opts).unwrap();
     assert!(
@@ -392,7 +383,6 @@ fn test_stream_options_continuous_usage_stats_valid() {
     );
 }
 
-// Tool choice validation tests
 #[test]
 fn test_tool_choice_function_not_found() {
     let req = weather_tool_request(ToolChoice::Function {

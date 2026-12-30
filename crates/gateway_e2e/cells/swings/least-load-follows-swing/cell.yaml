@@ -17,8 +17,7 @@ script:
   # A million waiting tokens outweigh the ten sends of a phase, which the
   # scorer counts at 1,024 tokens each until a report shows them. The
   # engine restates the load limit as it takes a report. Its workers less
-  # its use, 2 - 2/128, holds only once both reports are read: an aged-out
-  # report drops its worker.
+  # its use, 2 - 2/128, holds only once both reports are read.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
   - until:

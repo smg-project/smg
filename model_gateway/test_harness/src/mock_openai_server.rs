@@ -1,5 +1,3 @@
-//! Mock servers for testing
-
 #![allow(dead_code, clippy::allow_attributes)]
 
 use std::{net::SocketAddr, sync::Arc};
@@ -19,7 +17,6 @@ use futures_util::stream::{self, StreamExt};
 use serde_json::json;
 use tokio::net::TcpListener;
 
-/// Mock OpenAI API server for testing
 pub struct MockOpenAIServer {
     addr: SocketAddr,
     _handle: tokio::task::JoinHandle<()>,
@@ -32,12 +29,10 @@ struct MockServerState {
 }
 
 impl MockOpenAIServer {
-    /// Create and start a new mock OpenAI server
     pub async fn new() -> Self {
         Self::new_with_auth(None).await
     }
 
-    /// Create and start a new mock OpenAI server with optional auth requirement
     #[expect(
         clippy::unwrap_used,
         clippy::disallowed_methods,
@@ -62,7 +57,6 @@ impl MockOpenAIServer {
             axum::serve(listener, app).await.unwrap();
         });
 
-        // Give the server a moment to start
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
 
         Self {
@@ -71,13 +65,11 @@ impl MockOpenAIServer {
         }
     }
 
-    /// Get the base URL for this mock server
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
 }
 
-/// Mock chat completions endpoint
 async fn mock_chat_completions(req: Request<Body>) -> Response {
     let (_, body) = req.into_parts();
     let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
@@ -90,14 +82,12 @@ async fn mock_chat_completions(req: Request<Body>) -> Response {
         Err(_) => return StatusCode::BAD_REQUEST.into_response(),
     };
 
-    // Extract model from request or use default (owned String to satisfy 'static in stream)
     let model: String = request
         .get("model")
         .and_then(|v| v.as_str())
         .unwrap_or("gpt-3.5-turbo")
         .to_string();
 
-    // If stream requested, return SSE
     let is_stream = request
         .get("stream")
         .and_then(|v| v.as_bool())
@@ -105,7 +95,6 @@ async fn mock_chat_completions(req: Request<Body>) -> Response {
 
     if is_stream {
         let created = 1677652288u64;
-        // Single chunk then [DONE]
         let model_chunk = model.clone();
         let event_stream = stream::once(async move {
             let chunk = json!({
@@ -129,7 +118,6 @@ async fn mock_chat_completions(req: Request<Body>) -> Response {
             .keep_alive(KeepAlive::default())
             .into_response()
     } else {
-        // Create a mock non-streaming response
         let response = json!({
             "id": "chatcmpl-123456789",
             "object": "chat.completion",
@@ -154,7 +142,6 @@ async fn mock_chat_completions(req: Request<Body>) -> Response {
     }
 }
 
-/// Mock completions endpoint (legacy)
 async fn mock_completions(req: Request<Body>) -> Response {
     let (_, body) = req.into_parts();
     let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
@@ -190,9 +177,7 @@ async fn mock_completions(req: Request<Body>) -> Response {
     Json(response).into_response()
 }
 
-/// Mock models endpoint
 async fn mock_models(State(state): State<Arc<MockServerState>>, req: Request<Body>) -> Response {
-    // Optionally enforce Authorization header
     if state.require_auth {
         let auth = req
             .headers()

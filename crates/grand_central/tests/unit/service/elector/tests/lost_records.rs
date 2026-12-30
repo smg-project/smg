@@ -1,13 +1,7 @@
-//! A record gone by no holder's release: deleted, emptied or cleared in
-//! place under its holder, and how long a candidate waits it out.
-
 use super::*;
 
 #[test]
 fn a_take_of_a_record_that_vanished_leads_a_renew_deadline_later() {
-    // The wait before the take covers the holder this run saw. A record
-    // taken by another and removed again inside that wait had a holder
-    // this run never saw, so this take's fence opens late as well.
     let mut lease = MemoryLease::new();
     let held = held_by("x@host:8", 1, 3_000);
     assert_eq!(
@@ -47,9 +41,6 @@ fn a_replica_started_while_a_live_holders_record_is_gone_leads_after_that_holder
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
     a.lead_at(t0);
-    // The record goes right after the holder's renewal, and the holder
-    // stalls: its fence is open to its renew deadline. A replica that
-    // starts now never saw the lease held and takes at once.
     lease.lose();
     let mut c = candidate(&lease, "c@host:3");
     let took = t0 + S / 10;
@@ -62,11 +53,8 @@ fn a_replica_started_while_a_live_holders_record_is_gone_leads_after_that_holder
         c.tick(took + S).expect("renew"),
         TickOutcome::Renewed { term: 1 }
     );
-    // The holder's fence at its last open instant, the taker's closed.
     assert_eq!(holders.leader_term(t0 + 2 * S), Some(1));
     assert_eq!(takers.leader_term(t0 + 2 * S), None);
-    // One renew deadline after the take: the taker's opens, the holder's
-    // closed a tenth of a second before.
     assert_eq!(
         c.tick(took + 2 * S).expect("renew"),
         TickOutcome::Renewed { term: 1 }
@@ -98,9 +86,6 @@ fn a_record_removed_again_before_a_waiter_saw_its_taker_has_one_leader() {
             TickOutcome::Gone { term: 1 }
         );
     }
-    // Both waits end at the same instant. b takes; the record goes again
-    // before c looks, so c never saw b's record and takes under the same
-    // term: a wait before the take cannot see that holder.
     let took = t0 + 4 * S;
     assert_eq!(
         b.tick(took).expect("take"),
@@ -112,8 +97,6 @@ fn a_record_removed_again_before_a_waiter_saw_its_taker_has_one_leader() {
         c.tick(again).expect("take"),
         TickOutcome::Acquired { term: 2 }
     );
-    // Neither take opened a fence, and b's first renewal reads its loss:
-    // one leader under the term, a renew deadline after its own take.
     assert_eq!(b.fence().leader_term(again), None);
     assert_eq!(c.fence().leader_term(again), None);
     assert_eq!(
@@ -155,12 +138,6 @@ fn a_record_that_vanished_is_waited_out_and_taken_at_the_term_after_the_highest_
         a.tick(t0 + S + S / 2).expect("follow"),
         TickOutcome::Following { term: 2, .. }
     ));
-    // The record is deleted under the holder (an operator forcing a
-    // re-election). No release made it so, and the holder's fence is
-    // open until its own next step reads the lease: a candidate that saw
-    // the record held waits that record's duration from its own first
-    // sight of the loss, the old holder as well, and follows nobody. The
-    // take then counts from the highest term either saw, never from one.
     std::fs::remove_file(&path).expect("the deletion");
     let a_saw = t0 + S + 3 * S / 4;
     assert_eq!(a.tick(a_saw).expect("look"), TickOutcome::Gone { term: 2 });
@@ -211,8 +188,6 @@ fn an_emptied_lease_file_is_waited_out_as_a_deleted_one() {
         b.tick(t0 + S / 2).expect("follow"),
         TickOutcome::Following { term: 1, .. }
     ));
-    // The file is emptied in place: it reads as no lease, as a deleted
-    // one does, and no release wrote it.
     std::fs::write(&path, b"").expect("the emptying");
     let b_saw = t0 + 3 * S / 4;
     assert_eq!(b.tick(b_saw).expect("look"), TickOutcome::Gone { term: 1 });
@@ -237,8 +212,6 @@ fn an_emptied_lease_file_is_waited_out_as_a_deleted_one() {
     );
 }
 
-/// The record of `holder` with its holder cleared in place, as a hand's
-/// patch leaves it: the term, the stamps and the duration kept.
 fn cleared(lease: &MemoryLease, holder: &Elector) {
     let held = holder.observed().expect("the holder's record").clone();
     let cleared = LeaseRecord {
@@ -254,10 +227,6 @@ fn cleared(lease: &MemoryLease, holder: &Elector) {
 
 #[test]
 fn a_record_cleared_in_place_under_a_live_holder_is_waited_out() {
-    // A holder's release says no duration. A record whose holder another
-    // hand cleared keeps its term and its duration, and that holder
-    // leads until its next step reads the lease: the record is waited
-    // out for the duration it says, from the first sight of it.
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let t0 = Instant::now() + AHEAD;
@@ -272,8 +241,6 @@ fn a_record_cleared_in_place_under_a_live_holder_is_waited_out() {
     assert_eq!(b.tick(saw).expect("look"), TickOutcome::Gone { term: 1 });
     assert_eq!(a.fence().leader_term(saw), Some(1));
     assert_eq!(b.fence().leader_term(saw), None);
-    // The holder reads its loss at its next step and waits as every
-    // candidate does.
     assert_eq!(
         a.tick(t0 + S).expect("the renewal"),
         TickOutcome::Lost {
@@ -304,10 +271,6 @@ fn a_candidate_that_never_saw_the_lease_held_waits_out_a_record_cleared_in_place
     let t0 = Instant::now() + AHEAD;
     a.lead_at(t0);
     cleared(&lease, &a);
-    // A replica that starts now never saw the lease held, and the holder
-    // stalls with its fence open. The record still says its duration:
-    // it is waited out from this first sight, and the holder's fence has
-    // closed by itself before the take.
     let mut c = candidate(&lease, "c@host:3");
     let saw = t0 + S / 2;
     assert_eq!(c.tick(saw).expect("look"), TickOutcome::Gone { term: 1 });
@@ -328,10 +291,6 @@ fn a_candidate_that_never_saw_the_lease_held_waits_out_a_record_cleared_in_place
 
 #[test]
 fn a_record_cleared_in_place_under_a_passed_term_is_waited_out_for_its_own_duration() {
-    // The wait is the cleared record's own whatever its term. One under
-    // a term this run saw pass is a late writer's, and that writer may
-    // lead for the duration its record says: here two seconds past the
-    // wait for the holder seen last.
     let held = held_by("x@host:9", 4, 3_000);
     let mut lease = MemoryLease::new();
     assert_eq!(
@@ -364,9 +323,6 @@ fn a_record_cleared_in_place_under_a_passed_term_is_waited_out_for_its_own_durat
         b.tick(saw + 5 * S).expect("take"),
         TickOutcome::Acquired { term: 5 }
     );
-    // No holder's release leaves a record under a passed term, so this
-    // take waits as the take of an absent record does: its fence opens
-    // one renew deadline later.
     let took = saw + 5 * S;
     assert_eq!(b.fence().leader_term(took), None);
     assert_eq!(
@@ -378,9 +334,6 @@ fn a_record_cleared_in_place_under_a_passed_term_is_waited_out_for_its_own_durat
 
 #[test]
 fn a_lease_replaced_by_an_empty_one_is_waited_out() {
-    // A `Lease` replaced by a manifest with no record reads as released
-    // under term zero. No release lowers its holder's term, so one under a
-    // term below the record last seen held is no holder's release.
     let held = held_by("x@host:9", 4, 3_000);
     let mut lease = MemoryLease::new();
     assert_eq!(
@@ -409,11 +362,7 @@ fn a_lease_replaced_by_an_empty_one_is_waited_out() {
         b.tick(saw + 3 * S).expect("take"),
         TickOutcome::Acquired { term: 5 }
     );
-    // An empty record has no holder to wait for either: the take opens
-    // no fence, as over an absent one.
     assert_eq!(b.fence().leader_term(saw + 3 * S), None);
-    // The taker's own record, replaced again before its next look, is
-    // one it saw held: the wait counts anew from that look.
     let own = b.observed().expect("the take's record").clone();
     assert_eq!(
         lease.write(Some(&own), &empty).expect("a write"),
@@ -440,8 +389,6 @@ fn a_lease_replaced_by_an_empty_one_is_waited_out() {
 
 #[test]
 fn a_take_past_a_record_lost_under_its_holder_takes_over_by_the_standbys_sync() {
-    // Deleted or emptied, the record had a holder this run saw. A replica
-    // that runs no standby is not synced.
     let held = held_by("x@host:8", 1, 3_000);
     for emptied in [false, true] {
         for (unsynced, over) in [
@@ -486,7 +433,6 @@ fn a_take_past_a_record_lost_under_its_holder_takes_over_by_the_standbys_sync() 
     }
 }
 
-/// Ticks `b` a minute apart from `from` until it takes, and says whether it did.
 fn takes_within_minutes(b: &mut Elector, from: Instant) -> bool {
     (0..4).any(|minute| {
         let now = from + 60 * S * minute;
@@ -510,7 +456,6 @@ fn a_take_counts_as_a_takeover_only_over_a_record_another_replica_wrote() {
         term: 0,
         ..held_by(other, 1, 1_000)
     };
-    // Whether the take is counted, with the record it replaces.
     let cases = [
         (true, held_by(other, 3, 1_000)),
         (false, held_by(own, 3, 1_000)),
@@ -537,8 +482,6 @@ fn a_take_counts_as_a_takeover_only_over_a_record_another_replica_wrote() {
 
 #[test]
 fn a_take_counts_only_when_the_last_record_read_was_another_replicas() {
-    // The writer of the last record this run read decides, whatever has
-    // become of the record since: lost, emptied, or cleared in place.
     type Change = fn(&MemoryLease, &LeaseRecord, &mut Elector, Instant);
     fn overwrite(lease: &MemoryLease, held: &LeaseRecord, record: &LeaseRecord) {
         let mut hand = lease.clone();
@@ -609,7 +552,6 @@ fn a_take_counts_only_when_the_last_record_read_was_another_replicas() {
 
 #[test]
 fn a_take_after_another_replicas_release_vanished_while_waiting_counts() {
-    // A run that never held saw the release and waited for its standby's sync.
     let released = LeaseRecord {
         term: 3,
         acquired_at_micros: 1,
@@ -643,7 +585,6 @@ fn a_take_after_another_replicas_release_vanished_while_waiting_counts() {
         }
         assert!(takes_within_minutes(&mut b, t0 + S), "emptied: {emptied}");
         assert_eq!(b.took_over(), Some(false), "emptied: {emptied}");
-        // Its own record lost before its next read: the re-take is no second takeover.
         lease.lose();
         assert!(
             takes_within_minutes(&mut b, t0 + 300 * S),
@@ -663,7 +604,6 @@ fn a_release_without_a_term_that_names_this_replica_is_its_own() {
         released_by: Some((holder.to_owned(), term)),
         ..LeaseRecord::default()
     };
-    // The record's writer, and whether this replica's take of it counts.
     for (writer, counted) in [("b@host:2", false), ("x@host:8", true)] {
         let mut lease = MemoryLease::new();
         let other = release("x@host:8", 3);
@@ -677,7 +617,6 @@ fn a_release_without_a_term_that_names_this_replica_is_its_own() {
             b.tick(t0).expect("read the release"),
             TickOutcome::Acquired { .. }
         ));
-        // A restore dropped the term annotation and kept the name and its term.
         let restored = LeaseRecord {
             term: 0,
             ..release(writer, 3)
@@ -704,8 +643,6 @@ fn a_take_of_the_lease_this_replica_released_is_no_takeover() {
 
 #[test]
 fn a_candidate_that_never_saw_the_lease_held_takes_an_empty_one_at_once() {
-    // A first start over the empty `Lease` a chart renders, or over a
-    // new lease file: there is no record to wait out, and no takeover.
     let mut lease = MemoryLease::new();
     assert_eq!(
         lease.write(None, &LeaseRecord::default()).expect("a write"),
@@ -719,9 +656,6 @@ fn a_candidate_that_never_saw_the_lease_held_takes_an_empty_one_at_once() {
 
 #[test]
 fn a_release_at_the_held_term_is_taken_at_once_by_a_run_that_saw_a_higher_term() {
-    // The rule is keyed on the record last seen held, not on the highest
-    // term: a store put back to a lower term, then released by the holder
-    // it names, shows that holder's own release.
     let mut lease = MemoryLease::new();
     let (first, fallen) = (held_by("x@host:8", 5, 3_000), held_by("y@host:9", 3, 3_000));
     assert_eq!(
@@ -761,9 +695,6 @@ fn a_release_at_the_held_term_is_taken_at_once_by_a_run_that_saw_a_higher_term()
 
 #[test]
 fn a_held_record_under_a_lower_term_is_no_loss_and_its_own_loss_is_waited_from_that_sight() {
-    // A store put back to a held record under a lower term shows a
-    // holder, not a loss: the wait for the record lost after it is dated
-    // at the first sight of that loss, never at the sight of the holder.
     let mut lease = MemoryLease::new();
     let (first, fallen) = (held_by("x@host:8", 5, 3_000), held_by("y@host:9", 3, 3_000));
     assert_eq!(
@@ -802,9 +733,6 @@ fn a_held_record_under_a_lower_term_is_no_loss_and_its_own_loss_is_waited_from_t
 
 #[test]
 fn a_lost_record_is_waited_out_for_its_own_duration_not_the_waiters() {
-    // Two replicas may run two durations. The wait covers the lost
-    // holder's fence, so it is that record's duration, longer or shorter
-    // than the three seconds this replica runs.
     let mut lease = MemoryLease::new();
     let long = held_by("x@host:8", 1, 6_000);
     assert_eq!(
@@ -830,8 +758,6 @@ fn a_lost_record_is_waited_out_for_its_own_duration_not_the_waiters() {
         b.tick(saw + 6 * S).expect("take"),
         TickOutcome::Acquired { term: 2 }
     );
-    // A holder with a one second lease writes over this replica's
-    // record, and that record is lost in turn.
     let own = b.observed().expect("the take's record").clone();
     let short = held_by("z@host:9", 3, 1_000);
     assert_eq!(
@@ -859,9 +785,6 @@ fn a_lost_record_is_waited_out_for_its_own_duration_not_the_waiters() {
 
 #[test]
 fn a_record_taken_while_it_was_gone_ends_the_wait_and_is_followed() {
-    // A replica that starts while the record is gone never saw it held
-    // and takes at once; a candidate waiting the old record out follows
-    // the new holder as it follows any.
     let lease = MemoryLease::new();
     let mut a = candidate(&lease, "a@host:1");
     let mut b = candidate(&lease, "b@host:2");
@@ -888,8 +811,6 @@ fn a_record_taken_while_it_was_gone_ends_the_wait_and_is_followed() {
             term: 1
         }
     );
-    // The new record is lost in turn: the wait for it counts from b's
-    // first sight of this loss, never from the one before it.
     lease.lose();
     let again = t0 + 2 * S + S / 2;
     assert_eq!(b.tick(again).expect("look"), TickOutcome::Gone { term: 1 });
@@ -923,13 +844,6 @@ fn a_record_under_this_identity_that_came_back_lower_is_taken_above_the_highest_
         a.tick(t0 + S + S / 2).expect("follow"),
         TickOutcome::Following { term: 2, .. }
     ));
-    // The record is deleted, and a second process under a's identity (a
-    // restart racing the first) takes the empty lease at term one and
-    // stalls. The first process saw term two: once that record has been
-    // still for its duration it takes above the highest term it saw, a
-    // take in every field, never one under the lower term. Its next
-    // take after a deletion is above that again, once it waited its own
-    // lost record out as every candidate that saw it does.
     std::fs::remove_file(&path).expect("the deletion");
     let mut again =
         Elector::new(Box::new(FileLease::new(&path)), "a@host:1", settings()).expect("settings");
@@ -969,9 +883,6 @@ fn a_record_under_this_identity_that_came_back_lower_is_taken_above_the_highest_
     );
 }
 
-/// Past a lost record a take's acquire stamp is above every stamp the run
-/// saw, whatever the wall clock reads: a record stamped an hour ahead of
-/// this host's clock, then lost, is not followed by a take under its stamp.
 #[test]
 fn a_take_past_a_lost_record_stamps_above_every_stamp_the_run_saw() {
     let mut lease = MemoryLease::new();
@@ -1007,7 +918,6 @@ fn a_take_past_a_lost_record_stamps_above_every_stamp_the_run_saw() {
     assert!(took > ahead, "{took} not above {ahead}");
 }
 
-/// A run that saw the last stamp a record counts takes no lease: no renewal would move its record.
 #[test]
 fn a_take_past_the_last_stamp_is_an_error() {
     let mut lease = MemoryLease::new();
@@ -1026,7 +936,6 @@ fn a_take_past_the_last_stamp_is_an_error() {
         b.tick(t0).expect("follow"),
         TickOutcome::Following { term: 1, .. }
     ));
-    // The record is removed by hand: the run still counts the stamp it saw.
     lease.lose();
     let took = (1..10u32)
         .map(|k| b.tick(t0 + k * S))
@@ -1037,9 +946,6 @@ fn a_take_past_the_last_stamp_is_an_error() {
     );
 }
 
-/// Every stamp a run writes counts toward the floor its next take's stamp
-/// stands above, before any read of it: a take, a renewal, a release, and
-/// a release written again under a higher term.
 #[test]
 fn every_stamp_a_run_writes_counts_toward_its_next_takes_floor() {
     let lease = MemoryLease::new();

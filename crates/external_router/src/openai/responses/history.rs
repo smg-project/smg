@@ -14,13 +14,11 @@ use smg_data_connector::{
     ConversationId, ConversationItem, ListParams, ResponseId, ResponseStorageError, SortOrder,
     StorageFailure, StoredResponse,
 };
-use tracing::warn;
+use tracing::{debug, warn};
 
 use super::super::context::ResponsesComponents;
 use crate::{error, metrics::metrics_labels, persistence_utils::split_stored_message_content};
 
-/// A request replays a conversation's newest items, oldest first; older ones are not sent.
-/// A cut window begins at its first turn boundary (see `conversation_window_items`).
 const MAX_CONVERSATION_HISTORY_ITEMS: usize = 100;
 
 pub(crate) struct LoadedInputHistory {
@@ -28,10 +26,8 @@ pub(crate) struct LoadedInputHistory {
     pub existing_mcp_list_tools_labels: Vec<String>,
 }
 
-/// Prepend history to `request_body.input` before forwarding. The caller must pass its
-/// tenant and enforce that `conversation` and `previous_response_id` are mutually
-/// exclusive. A requested conversation or previous response belonging to another
-/// tenant appears missing.
+/// The caller must pass its tenant and enforce that `conversation` and `previous_response_id` are
+/// mutually exclusive. A conversation or previous response of another tenant appears missing.
 pub(crate) async fn load_input_history(
     components: &ResponsesComponents,
     conversation: Option<&str>,
@@ -93,10 +89,7 @@ fn storage_failed(
     error::storage_failure(code, context, err)
 }
 
-/// The previous-response chain up to the first record of another tenant, which ends it as a
-/// missing record would. A chain ending in a record its client asked not to store (a background
-/// run's, kept for its polling window only) breaks when that record goes: no previous response,
-/// as for an unstored id.
+/// A record of another tenant ends the chain as a missing record would.
 async fn visible_previous_chain(
     components: &ResponsesComponents,
     prev_id_str: &str,
@@ -130,7 +123,6 @@ async fn visible_previous_chain(
     }
 }
 
-/// Every record's input items followed by its output items, in chain order.
 fn chain_input_items(responses: &[Arc<StoredResponse>]) -> Vec<ResponseInputOutputItem> {
     responses
         .iter()
@@ -179,10 +171,7 @@ async fn check_conversation_visible(
     }
 }
 
-/// Fetch one extra item to avoid cutting a conversation exactly at the limit.
-/// Replay the newest window oldest first. A cut can split a turn, so use
-/// [`from_turn_boundary`] to find a client message or, failing that, an answered call.
-/// After a cut or with hidden rows, omit outputs whose calls are missing.
+/// The extra item fetched tells a cut window from a conversation of exactly the limit.
 async fn conversation_window_items(
     components: &ResponsesComponents,
     conv_id: &ConversationId,
@@ -215,7 +204,6 @@ async fn conversation_window_items(
         stored_items.drain(..stored_items.len() - MAX_CONVERSATION_HISTORY_ITEMS);
     }
     let mut hidden = false;
-    // `without_calls_answered_by` drops calls answered only by hidden outputs.
     let mut skipped = Vec::new();
     let items: Vec<ResponseInputOutputItem> = stored_items
         .into_iter()
@@ -255,7 +243,11 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
                     phase: stored_phase,
                 }),
                 Err(e) => {
-                    tracing::error!("Failed to deserialize message content: {}", e);
+                    tracing::error!(
+                        item_id = error::shown(&item.id.0),
+                        "Failed to deserialize message content"
+                    );
+                    debug!(item_id = error::shown(&item.id.0), error = %e, "Deserialization error text");
                     None
                 }
             }
@@ -264,7 +256,11 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
             match serde_json::from_value::<ResponseInputOutputItem>(item.content) {
                 Ok(func_call) => Some(func_call),
                 Err(e) => {
-                    tracing::error!("Failed to deserialize function_call: {}", e);
+                    tracing::error!(
+                        item_id = error::shown(&item.id.0),
+                        "Failed to deserialize function_call"
+                    );
+                    debug!(item_id = error::shown(&item.id.0), error = %e, "Deserialization error text");
                     None
                 }
             }
@@ -280,7 +276,11 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
                     Some(func_output)
                 }
                 Err(e) => {
-                    tracing::error!("Failed to deserialize function_call_output: {}", e);
+                    tracing::error!(
+                        item_id = error::shown(&item.id.0),
+                        "Failed to deserialize function_call_output"
+                    );
+                    debug!(item_id = error::shown(&item.id.0), error = %e, "Deserialization error text");
                     None
                 }
             }
@@ -290,14 +290,22 @@ fn stored_item_as_input(item: ConversationItem) -> Option<ResponseInputOutputIte
             match serde_json::from_value::<ResponseInputOutputItem>(item.content) {
                 Ok(replayed) => Some(replayed),
                 Err(e) => {
-                    tracing::error!("Failed to deserialize {}: {}", item.item_type, e);
+                    tracing::error!(
+                        item_id = error::shown(&item.id.0),
+                        "Failed to deserialize {}",
+                        item.item_type
+                    );
+                    debug!(item_id = error::shown(&item.id.0), error = %e, "Deserialization error text");
                     None
                 }
             }
         }
         "reasoning" => None,
         _ => {
-            warn!("Unknown item type in conversation: {}", item.item_type);
+            warn!(
+                "Unknown item type in conversation: {}",
+                error::shown(&item.item_type)
+            );
             None
         }
     }
@@ -310,7 +318,14 @@ fn deserialize_items_from_array(array: &Value) -> Vec<ResponseInputOutputItem> {
             arr.iter()
                 .filter_map(|item| {
                     ResponseInputOutputItem::deserialize(item)
-                        .map_err(|e| warn!("Failed to deserialize item: {}. Item: {}", e, item))
+                        .map_err(|_| {
+                            warn!(
+                                item_id = item["id"].as_str().map(error::shown),
+                                item_type = item["type"].as_str().map(error::shown),
+                                "Failed to deserialize item"
+                            );
+                            debug!(%item, "Item that does not deserialize");
+                        })
                         .ok()
                 })
                 .collect()

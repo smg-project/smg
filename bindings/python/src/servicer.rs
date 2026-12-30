@@ -474,8 +474,7 @@ impl AsRef<[u8]> for PyBacked {
         if self.len == 0 {
             return &[];
         }
-        // SAFETY: `ptr`/`len` describe the owner's contiguous storage, which
-        // outlives this value (see the struct doc).
+        // SAFETY: `ptr`/`len` describe the owner's contiguous storage, which outlives this value.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 }
@@ -600,7 +599,6 @@ impl MediaDone {
             .lock()
             .map_err(|_| PyRuntimeError::new_err("media completion poisoned"))?
             .take();
-        // A request whose caller gave up has no receiver; nothing to report.
         if let Some(sender) = sender {
             let _ = sender.send(outcome);
         }
@@ -685,7 +683,6 @@ impl MediaProcessor for SmgMediaProcessor {
     }
 
     fn probe(&self) -> BoxFuture<bool> {
-        // In-process and stateless between requests: serving whenever up.
         Box::pin(async { true })
     }
 
@@ -836,7 +833,6 @@ impl SglangMediaProcessor for SmgSglangMediaProcessor {
                     || !request.extra_mm_inputs.is_empty() {
                     return Err(tonic::Status::invalid_argument("SGLang references require images or videos without tensors or raw media"));
                 }
-                // The shared pipeline matches anchors per modality, preserving URL order.
                 let items = mm.image_urls.into_iter().map(|url| (Modality::Image, url))
                     .chain(mm.video_urls.into_iter().map(|url| (Modality::Video, url)))
                     .map(|(modality, url)| WorkerMediaItem::new(modality, url))
@@ -894,25 +890,17 @@ fn native_media_options(
             })?,
         None => serde_json::Map::new(),
     };
-    // The engine's own video frame budget (`0`: every frame); absent when
-    // the launcher could not tell, which leaves each spec to its constant.
-    // `video_loader_rule` carries the engine's loader rules as the launcher
-    // reported them; the pipeline refuses the entries that reach the family
-    // (every rule the default loader reads for a family on that loader, the
-    // flag rules for a family whose loader the engine registers for its
-    // processor class, none for a sampler that never followed a loader) and
-    // takes a `video.fps` entry as the rate of the interval walk.
+    // The engine's video frame budget (`0`: every frame); absent when the launcher could not tell,
+    // which leaves each spec to its constant.
     let video_frame_budget = count("video_frame_budget")?;
-    // The engine's encoder budget, the most feature tokens one item may
-    // carry; absent when the launcher could not tell, which leaves an item's
-    // size to the engine, as before.
+    // The most feature tokens one item may carry; absent when the launcher could not tell, which
+    // leaves an item's size to the engine.
     let encoder_budget = count("engine_encoder_budget")?.filter(|&budget| budget > 0);
     let fetch_timeout_ms: u64 = item("fetch_timeout_ms")?
         .map(|v| v.extract())
         .transpose()?
         .unwrap_or(10_000);
-    // A video gets the budget the engine's own loader gives one (30 s, against
-    // 5 s for an image): a clip is many times an image's size.
+    // A video gets the budget the engine's own loader gives one (30 s, against 5 s for an image).
     let video_fetch_timeout_ms: u64 = item("video_fetch_timeout_ms")?
         .map(|v| v.extract())
         .transpose()?
@@ -946,8 +934,6 @@ fn native_media_options(
         max_backoff_ms: fetch_max_backoff_ms,
         ..MediaFetchRetryConfig::default()
     };
-    // The engine's per-prompt limits by modality name; one the pipeline does
-    // not fetch is of no consequence here.
     let engine_item_limits = item("engine_item_limits")?
         .map(|v| v.extract::<HashMap<String, usize>>())
         .transpose()?
@@ -963,15 +949,45 @@ fn native_media_options(
             Some((modality, limit))
         })
         .collect();
-    // The TurboJPEG policy as the launcher resolved it (flag > env >
-    // `prefer`); a launcher without the setting leaves it to the pipeline's
-    // own fallback (`SMG_MM_TURBOJPEG`).
+    // Resolved by the launcher as flag > env > `prefer`; absent, the pipeline falls back to
+    // `SMG_MM_TURBOJPEG`.
     let turbojpeg = string("turbojpeg")?
         .map(|raw| {
             raw.parse::<TurboJpegPolicy>()
                 .map_err(PyValueError::new_err)
         })
         .transpose()?;
+    let positive_int_opt = |key: &str| -> PyResult<Option<usize>> {
+        let Some(value) = item(key)? else {
+            return Ok(None);
+        };
+        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+            return Err(PyValueError::new_err(format!(
+                "{key} must be a positive integer"
+            )));
+        }
+        let parsed = value
+            .extract::<usize>()
+            .map_err(|_| PyValueError::new_err(format!("{key} must be a positive integer")))?;
+        if parsed == 0 {
+            return Err(PyValueError::new_err(format!(
+                "{key} must be a positive integer"
+            )));
+        }
+        Ok(Some(parsed))
+    };
+    let expected_vision_geometry = match (
+        positive_int_opt("vision_patch_size")?,
+        positive_int_opt("vision_downsample_ratio")?,
+    ) {
+        (Some(patch_size), Some(downsample_ratio)) => Some((patch_size, downsample_ratio)),
+        (None, None) => None,
+        _ => {
+            return Err(PyValueError::new_err(
+                "vision_patch_size and vision_downsample_ratio must both be set",
+            ));
+        }
+    };
     Ok(NativeMediaOptions {
         settings: WorkerMediaSettings {
             model_dir: required("model_dir")?,
@@ -996,6 +1012,7 @@ fn native_media_options(
             video_loader_rule: string("video_loader_rule")?,
             encoder_budget,
             turbojpeg,
+            expected_vision_geometry,
         },
         source: string("source")?.unwrap_or_else(|| "default".to_string()),
         max_inflight: count("max_inflight")?.unwrap_or(4).max(1),
@@ -1072,6 +1089,7 @@ impl PyVllmGrpcServer {
         engine_prefill_tokens_per_sec = None,
         metrics_bind_address = None,
         warmup_nonce = None,
+        otlp_traces_endpoint = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -1134,6 +1152,7 @@ impl PyVllmGrpcServer {
         engine_prefill_tokens_per_sec: Option<i64>,
         metrics_bind_address: Option<String>,
         warmup_nonce: Option<String>,
+        otlp_traces_endpoint: Option<String>,
     ) -> PyResult<Self> {
         if media_processor.is_some() && smg_media_processor.is_some() {
             return Err(PyValueError::new_err(
@@ -1194,6 +1213,7 @@ impl PyVllmGrpcServer {
             constrained_decoding_start,
             structural_tag_vocabulary,
             log_stats,
+            otlp_traces_endpoint,
         };
         let servicer = ServicerConfig {
             bind_address,
@@ -1682,9 +1702,8 @@ impl SglangEncodeDispatcher for PythonEncodeDispatcher {
                     },
                 on_error,
             } = request;
-            // The release becomes its guard inside the blocking task: a
-            // handler gone before this task ends drops the task's output
-            // with it, and the guard still releases the receiver's thread.
+            // The release becomes its `EncodeRelease` guard inside this task: a handler gone before
+            // the task ends drops its output, and the guard still releases the receiver's thread.
             let runtime = tokio::runtime::Handle::current();
             let answer = tokio::task::spawn_blocking(move || {
                 let (need_wait_for_mm_inputs, num_items_assigned, encoder_urls, release) =
@@ -2307,6 +2326,20 @@ fn encoder_items_to_worker_items(
         .collect()
 }
 
+/// Apply the worker media pipeline's effective image item limit onto `EncoderConfig`,
+/// tightening any pre-configured bound without relaxing it.
+fn apply_effective_image_limit(config: &mut EncoderConfig, limit: Option<(usize, String)>) {
+    if let Some((limit, source)) = limit {
+        if config
+            .max_image_items
+            .is_none_or(|configured| limit <= configured)
+        {
+            config.max_image_items = Some(limit);
+            config.max_image_items_source = Some(source);
+        }
+    }
+}
+
 /// Keeps a native CPU buffer charged until its Python owners drop the reservation.
 #[pyclass(name = "EncoderCpuMemory")]
 struct PyEncoderMemory {
@@ -2418,6 +2451,10 @@ impl PyManagedEncoderServer {
                         )
                     })?;
             }
+            apply_effective_image_limit(
+                &mut config,
+                pipeline.effective_item_limit(Modality::Image),
+            );
             let tp_size = config.capabilities.tp_size as usize;
             let process: EncoderProcessor = Arc::new(
                 move |modality: EncoderModality,
@@ -2466,6 +2503,7 @@ impl PyManagedEncoderServer {
                                     placeholder_lengths: batch.placeholder_lengths,
                                     second_per_grid_ts,
                                     second_per_grid_shape,
+                                    video_timestamps: batch.video_timestamps,
                                     item_hashes: batch.item_hashes,
                                 }
                             })
@@ -2750,5 +2788,53 @@ mod managed_encoder_tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    /// Applying the pipeline's effective image limit tightens `EncoderConfig` without relaxing it.
+    #[test]
+    fn apply_effective_image_limit_populates_and_tightens_config() {
+        let mut config: EncoderConfig = serde_json::from_str(
+            r#"{
+                "max_active": 4,
+                "max_cpu": 2,
+                "execution_capacity": 1,
+                "max_images": 1024,
+                "max_control_bytes": 1024,
+                "role": "encoder",
+                "model_revision": "rev1",
+                "processor_contract": "smg-image-grid-v1",
+                "embedding_dtype": "bfloat16",
+                "kv_backend": "mooncake",
+                "embedding_backend": "mooncake",
+                "topology_contract": "single-host-tp1",
+                "receive_endpoint": "http://127.0.0.1:9000",
+                "tp_size": 1
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.max_image_items, None);
+        assert!(!config.partial_cache_hit);
+
+        apply_effective_image_limit(&mut config, Some((4, "the model spec".into())));
+        assert_eq!(config.max_image_items, Some(4));
+        assert_eq!(
+            config.max_image_items_source.as_deref(),
+            Some("the model spec")
+        );
+
+        apply_effective_image_limit(&mut config, Some((1, "SMG_IMAGE_MAX_COUNT".into())));
+        assert_eq!(config.max_image_items, Some(1));
+        assert_eq!(
+            config.max_image_items_source.as_deref(),
+            Some("SMG_IMAGE_MAX_COUNT")
+        );
+
+        // A looser limit must not relax a stricter configured bound.
+        apply_effective_image_limit(&mut config, Some((8, "the model spec".into())));
+        assert_eq!(config.max_image_items, Some(1));
+        assert_eq!(
+            config.max_image_items_source.as_deref(),
+            Some("SMG_IMAGE_MAX_COUNT")
+        );
     }
 }

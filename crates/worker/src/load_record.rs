@@ -1,9 +1,5 @@
-//! The engine load record (`common_proto::EngineLoad`, pushed on
-//! `KvEventBatch.load`) read as the per-rank snapshot of a load report, and
-//! as the record the worker's load report and its liveness read
-//! ([`LoadRecord`]). `smg-grpc-client` holds the other direction, each
-//! engine's `GetLoads` shape into the record, and the cases that hold the two
-//! together.
+//! The engine load record read as the per-rank snapshot of a load report and as the record the
+//! worker's load report and liveness read.
 
 use std::{sync::Arc, time::Duration};
 
@@ -16,11 +12,6 @@ use crate::{
     },
 };
 
-/// The record's named values under the report's bounds: of the record's
-/// first `MAX_VALUES` entries, those that stand by the test every list is
-/// held to, in a list sized for them once. What is left out here is
-/// counted where the record is taken: the record's list less this one
-/// ([`LoadRecord::values_sent`]).
 fn read_values(values: &[common::NamedValue]) -> Vec<NamedValue> {
     let mut named: Vec<NamedValue> = Vec::with_capacity(values.len().min(MAX_VALUES));
     for sample in values.iter().take(MAX_VALUES) {
@@ -31,11 +22,6 @@ fn read_values(values: &[common::NamedValue]) -> Vec<NamedValue> {
     named
 }
 
-/// A named value as a wire states it, field for field: the one read of an
-/// entry, for a pushed record's list and for a polled answer's. A polled
-/// answer's list is read whole by it, and the load monitor holds that list
-/// to the report's bounds and counts what leaves it, as it does the list
-/// of a poll over HTTP.
 impl From<&common::NamedValue> for NamedValue {
     fn from(stated: &common::NamedValue) -> Self {
         Self {
@@ -47,21 +33,10 @@ impl From<&common::NamedValue> for NamedValue {
     }
 }
 
-/// A record's fixed fields take the shape of a poll's. The two
-/// disaggregation queue depths roll up the per-stage counters, utilization
-/// is KV usage, and the request total is the sum of running and waiting
-/// requests. The caller sets the rank and can merge fixed telemetry the
-/// record omitted with the last figures it received.
-///
-/// The fields alone: a part the record left out is at the type's default
-/// and bears no mark, so the named values of this shape offer a count the
-/// record did not state. A reader of named values takes the record's entry
-/// from [`LoadRecord::snapshot`], which marks it.
+/// A part the record left out is at the type's default and bears no mark; a reader of named values
+/// takes the record's entry from [`LoadRecord::snapshot`], which marks it.
 impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
-    /// Read input capacity directly, including absence after the samples expire.
     fn from(record: &common::EngineLoad) -> Self {
-        // Read first: no fixed field below is then held across this
-        // read's calls, and each is written to its place once.
         let values = read_values(&record.values);
         let signed = |value: u32| i32::try_from(value).unwrap_or(i32::MAX);
         let disagg = record.disaggregation.as_ref();
@@ -125,11 +100,8 @@ impl From<&common::EngineLoad> for SchedulerLoadSnapshot {
     }
 }
 
-/// The record as the worker's load report and its liveness read it.
-///
-/// The readers are named apart from the record's fields: a generated
-/// accessor of a field's name would shadow the trait's method on this type
-/// and answer the field's default where the trait says absent.
+/// Readers are named apart from the record's fields: a generated accessor of a field's name would
+/// shadow the trait's method and answer the field's default where the trait says absent.
 impl LoadRecord for common::EngineLoad {
     #[inline]
     fn age(&self) -> Duration {
@@ -180,6 +152,11 @@ impl LoadRecord for common::EngineLoad {
     #[inline]
     fn dp_rank_count(&self) -> Option<u32> {
         self.dp_rank_count
+    }
+
+    #[inline]
+    fn managed_rank_mask(&self) -> Option<u64> {
+        self.dp_rank_mask
     }
 }
 
@@ -238,9 +215,6 @@ mod tests {
         assert!(decoded.values.is_empty());
     }
 
-    /// The record's own entry bears the mark of what the record did not
-    /// state: a count it left out is not offered as a zero, and neither
-    /// count is where the record states no capacity.
     #[test]
     fn a_records_snapshot_is_marked_with_what_the_record_did_not_state() {
         let offered = |snapshot: &SchedulerLoadSnapshot| -> Vec<(String, f64)> {
@@ -256,20 +230,16 @@ mod tests {
             ..Default::default()
         };
         let capacity = ("kv_tokens_capacity".to_owned(), 8_192.0);
-        // Both stated beside a capacity: both offered, the zero held too.
         let idle = record(Some(0), Some(8_192)).snapshot();
         assert_eq!(
             offered(&idle),
             [("kv_tokens_used".to_owned(), 0.0), capacity.clone()]
         );
-        // The sections the record left out are marked with the counts.
         assert!(idle
             .kept
             .contains(LoadTelemetry::MEMORY | LoadTelemetry::QUEUES));
-        // The held count left out: the capacity alone.
         let core = record(None, Some(8_192)).snapshot();
         assert_eq!(offered(&core), [capacity]);
-        // No capacity: neither, stated as zeros or beside a held count.
         for (held, capacity) in [
             (Some(0), Some(0)),
             (Some(211), Some(-1)),
@@ -373,9 +343,6 @@ mod tests {
         assert_eq!((kept.len(), kept[0].value), (1, 5.0));
     }
 
-    /// A polled answer's list and a pushed record's are held to one test:
-    /// of the same entries the same ones stand, in the same order, and as
-    /// many leave.
     #[test]
     fn a_polled_list_keeps_what_a_pushed_record_of_its_entries_keeps() {
         let mut values: Vec<_> = (0..70)
@@ -402,5 +369,55 @@ mod tests {
         };
         assert_eq!(polled.bound_values(), values.len() - pushed.len());
         assert_eq!(polled.values, pushed);
+    }
+
+    #[test]
+    fn a_pushed_record_round_trips_dp_rank_mask_and_leaves_absent_as_none() {
+        struct Unstated;
+        impl LoadRecord for Unstated {
+            fn age(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn telemetry(&self) -> LoadTelemetry {
+                LoadTelemetry::empty()
+            }
+            fn fields(&self) -> SchedulerLoadSnapshot {
+                SchedulerLoadSnapshot::default()
+            }
+            fn values_sent(&self) -> usize {
+                0
+            }
+            fn engine_silence(&self) -> Option<Duration> {
+                None
+            }
+            fn reports_every_step(&self) -> bool {
+                false
+            }
+            fn prefill_pending(&self) -> Option<u64> {
+                None
+            }
+        }
+
+        let stated = common::EngineLoad {
+            dp_rank_count: Some(2),
+            dp_rank_mask: Some((1 << 4) | (1 << 5)),
+            ..Default::default()
+        };
+        let wire = stated.encode_to_vec();
+        let decoded = common::EngineLoad::decode(wire.as_slice()).unwrap();
+        assert_eq!(decoded.managed_rank_mask(), Some((1 << 4) | (1 << 5)));
+
+        let zero = common::EngineLoad {
+            dp_rank_mask: Some(0),
+            ..Default::default()
+        };
+        let zero_wire = zero.encode_to_vec();
+        assert_eq!(zero_wire, [0xe0, 0x01, 0x00]);
+        let decoded_zero = common::EngineLoad::decode(zero_wire.as_slice()).unwrap();
+        assert_eq!(decoded_zero.managed_rank_mask(), Some(0));
+
+        let older = common::EngineLoad::decode([].as_slice()).unwrap();
+        assert_eq!(older.managed_rank_mask(), None);
+        assert_eq!(Unstated.managed_rank_mask(), None);
     }
 }

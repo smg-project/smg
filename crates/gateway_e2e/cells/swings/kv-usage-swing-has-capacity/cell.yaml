@@ -1,11 +1,11 @@
-shows: A bare has-capacity passes over the worker whose stated KV usage is past the overload threshold, and takes it in turn again once its usage falls under.
+shows: A bare has-capacity passes over the worker whose stated KV usage is past its load limit, and takes it in turn again once its usage falls under.
 
 workers:
   - name: a
   - name: b
 
 script:
-  # 950 thousandths of KV is past the gateway's default ceiling of 800.
+  # 950 thousandths of KV is past the spec's load limit of 800.
   # The running counts mark each phase's reports.
   - state_load: { worker: a, load: { num_running_reqs: 1, token_usage: 0.95 } }
   - state_load: { worker: b, load: { num_running_reqs: 1, token_usage: 0.1 } }
@@ -13,17 +13,15 @@ script:
       report_read: { worker: a, running: 1, waiting: 0 }
   - until:
       report_read: { worker: b, running: 1, waiting: 0 }
-  - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
   # Decisions read a report a moment after the worker list shows it.
   - wait: { ms: 200 }
   - send: { as: kv-past, count: 6 }
   - state_load: { worker: a, load: { num_running_reqs: 2, token_usage: 0.5 } }
   - until:
       report_read: { worker: a, running: 2, waiting: 0 }
+  # The engine reads the report after the gateway shows it: 600 of 1600.
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 0 }
-  - wait: { ms: 200 }
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, load_limit: "0" }, is: 0.375 }
   - send: { as: kv-under, count: 6 }
 
 expect:

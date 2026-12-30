@@ -13,8 +13,8 @@ script:
   - until:
       report_read: { worker: a, running: 0, waiting: 0 }
   - send: { as: first, headers: { x-session-id: talk-1 } }
-  # The swing: `a` the busier now, its 7 waiting one short of the default
-  # overload threshold of 8, so the pin stays routable.
+  # The swing: `a` the busier now, its 7 waiting one short of the spec's
+  # load limit of 8, so the pin stays routable.
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 7 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }
   - until:

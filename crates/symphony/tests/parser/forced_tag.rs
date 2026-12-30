@@ -1,16 +1,3 @@
-//! Every table that reads tool calls writes a structural tag for a forced or required call in
-//! every configuration a request and an engine present: `tool_choice` naming a function or
-//! `required`, parallel calls on or off, the prompt's thought closed or left open, the engine's
-//! grammar started where it does not say, after its reasoning parser, at the first token, or on
-//! an engine of either kind (the engines a request may run on name different starts). A
-//! table that writes none leaves the request to the gateway's older path, a JSON-schema
-//! constraint whose output the table never reads, so the forced call comes back as raw text. The
-//! gaps known today are listed with their cause and checked both ways: a listed gap that closes
-//! fails the test until its entry goes, so the list stays what is true. Every tag written passes
-//! the rule the engines' structural-tag parsers hold it to (`Grammar::check`), as does every tag a
-//! table writes for `tool_choice: auto` and every answer grammar, so a tag the engines would refuse
-//! fails here and not at the first request.
-
 use std::sync::Arc;
 
 use openai_protocol::common::{Function, Tool};
@@ -21,10 +8,8 @@ use symphony::{
     CallSyntax,
 };
 
-/// Where a table writes no tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gap {
-    /// With the prompt's thought open and the grammar started at the first token.
     OpenThoughtAtFirstToken,
 }
 
@@ -56,7 +41,6 @@ fn tool(name: &str, parameters: serde_json::Value) -> Tool {
     }
 }
 
-/// Two tools: one with parameters, one with none.
 fn tools() -> Vec<Tool> {
     vec![
         tool(
@@ -71,11 +55,6 @@ fn tools() -> Vec<Tool> {
     ]
 }
 
-/// Every configuration: the request's ask, the tools the gateway passes for it (a named function
-/// narrows the list to that one tool, `ToolChoice::narrow_tools`: the one with parameters or the
-/// one without; `required` passes both), and where the prompt and the engine leave the model.
-/// The forced asks owe a tag (`at_least_one`); `auto` is listed for the rule alone, since a table
-/// may write no tag for it.
 fn configurations() -> Vec<(String, Options, std::ops::Range<usize>)> {
     let mut all = Vec::new();
     for (ask, at_least_one, one_call, passed) in [
@@ -141,7 +120,6 @@ fn every_table_that_reads_calls_writes_a_forced_tag_in_every_configuration() {
             };
             let tag = format.grammar_for(&tools[passed], options);
             if !options.at_least_one {
-                // `auto`: a table may write no tag; one it writes passes the engines' rule.
                 if let Some(tag) = tag {
                     tag.check().unwrap_or_else(|why| {
                         panic!(
@@ -180,7 +158,6 @@ fn every_table_that_reads_calls_writes_a_forced_tag_in_every_configuration() {
     assert!(checked > 0, "no table reads calls");
 }
 
-/// Every text a tag in `node` begins with or is triggered by, at any depth.
 fn ways_in(node: &serde_json::Value) -> Vec<&str> {
     let mut texts = Vec::new();
     let mut nodes = vec![node];
@@ -204,11 +181,8 @@ fn ways_in(node: &serde_json::Value) -> Vec<&str> {
     texts
 }
 
-/// Behind a close of the thought the model writes, a call the request owes follows at once.
-/// Where no start is named, the free text that leads the tag cannot write a close of the thought
-/// (the closes the first-token tag ends its thought with): the close follows the text, once or
-/// not at all, and the text behind the close and the calls follow that, no way into the calls
-/// writing a close again.
+/// Where no start is named, the free text that leads the tag cannot write a close of the thought;
+/// the close follows the text, once or not at all, and the calls follow it.
 #[test]
 fn an_owed_call_follows_the_close_of_the_thought_at_once() {
     let tools = tools();
@@ -235,7 +209,6 @@ fn an_owed_call_follows_the_close_of_the_thought_at_once() {
             };
             let elements = &tag["format"]["elements"];
             if elements[0]["type"] != "any_text" {
-                // A tag that takes no prefix: its ways in close the thought themselves.
                 continue;
             }
             let first = payload(GrammarStart::FirstToken).expect("a first-token tag");
@@ -281,9 +254,6 @@ fn an_owed_call_follows_the_close_of_the_thought_at_once() {
 
 #[test]
 fn every_answer_grammar_a_table_writes_passes_the_engines_rule() {
-    // An answer held to a JSON schema (`response_format`), with the prompt's thought closed or
-    // open and the engine's grammar started where it does not say, after its reasoning parser or
-    // at the first token: a table may write none; one it writes passes the engines' rule.
     let schema = Arc::new(json!({
         "type": "object",
         "properties": {"answer": {"type": "string"}},

@@ -6,7 +6,7 @@ use tonic::Request;
 use tracing::{debug, warn};
 
 use crate::{
-    channel::Channel,
+    channel::{Channel, ENCODE_CONNS_PER_ENDPOINT},
     framed::{call_with_frames, sglang_frames},
     request_fields::{
         body_format, completion_constraint, logit_bias_by_token_text, plain_constraint,
@@ -16,7 +16,6 @@ use crate::{
     BoxedTraceInjector,
 };
 
-// Include the generated protobuf code
 #[expect(
     clippy::allow_attributes,
     reason = "the generator decides which lints fire, so these allows cannot be expects"
@@ -26,8 +25,7 @@ pub mod proto {
     tonic::include_proto!("sglang.grpc.scheduler");
 }
 
-/// Streaming `generate()` response that auto-aborts on drop. Concrete
-/// alias for the generic `crate::AbortOnDropStream`.
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, SglangSchedulerClient>;
 
@@ -35,12 +33,11 @@ pub type AbortOnDropStream =
 /// `GenerateResponse.prepared_input` and can exceed tonic's 4 MiB default limit.
 const GENERATE_MAX_DECODING_MESSAGE_SIZE: usize = 36 * 1024 * 1024;
 
-/// gRPC client for SGLang scheduler
+/// gRPC client for SGLang scheduler.
 #[derive(Clone)]
 pub struct SglangSchedulerClient {
     client: proto::sglang_scheduler_client::SglangSchedulerClient<Channel>,
     trace_injector: BoxedTraceInjector,
-    /// The client's own channel, the one its generated stub rides.
     channel: Channel,
 }
 
@@ -57,8 +54,7 @@ pub struct SglangGenerateRequestOptions {
 
 crate::impl_abort_for_drop_with_reason!(SglangSchedulerClient);
 
-/// The worker resolves a preloaded adapter's name or internal ID. Never turn
-/// an explicitly empty or conflicting selection into base-model inference.
+/// Never turn an explicitly empty or conflicting selection into base-model inference.
 fn lora_selector(path: Option<&str>, id: Option<&str>) -> Result<String, String> {
     if path.is_some_and(|value| value.trim().is_empty())
         || id.is_some_and(|value| value.trim().is_empty())
@@ -83,23 +79,30 @@ impl SglangSchedulerClient {
 
     crate::impl_embed!(proto);
 
-    /// Reuse the registered encoder's connection for native SGLang control.
+    fn encode_channel(&self) -> Channel {
+        self.channel.next_sibling(ENCODE_CONNS_PER_ENDPOINT)
+    }
+
+    /// Sends an SGLang `Encode` request over a pooled sibling HTTP/2 channel, failing with
+    /// `DeadlineExceeded` once `timeout` passes.
     pub async fn encode_native(
         &self,
         request: crate::sglang_encoder_proto::EncodeRequest,
         timeout: std::time::Duration,
     ) -> Result<(), tonic::Status> {
         let mut request = Request::new(request);
+        if let Err(e) = self.trace_injector.inject(request.metadata_mut()) {
+            warn!("Failed to inject trace context: {}", e);
+        }
         request.set_timeout(timeout);
         let mut client =
-            SglangEncoderClient::new(self.channel.clone()).max_encoding_message_size(usize::MAX);
+            SglangEncoderClient::new(self.encode_channel()).max_encoding_message_size(usize::MAX);
         tokio::time::timeout(timeout, client.encode(request))
             .await
             .map_err(|_| tonic::Status::deadline_exceeded("encoder deadline expired"))??;
         Ok(())
     }
 
-    /// Abort a request
     pub async fn abort_request(
         &self,
         request_id: String,
@@ -125,7 +128,7 @@ impl SglangSchedulerClient {
         Ok(())
     }
 
-    /// Get load metrics from the scheduler
+    /// Get load metrics from the scheduler.
     pub async fn get_loads(
         &self,
         include: Vec<String>,
@@ -146,7 +149,7 @@ impl SglangSchedulerClient {
     crate::impl_subscribe_kv_events!();
     crate::impl_admin_ops!();
 
-    /// Build a single SGLang EmbedRequest
+    /// Build a single SGLang EmbedRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -197,7 +200,7 @@ impl SglangSchedulerClient {
         }
     }
 
-    /// Build a single SGLang GenerateRequest from OpenAI ChatCompletionRequest
+    /// Build a single SGLang GenerateRequest from OpenAI ChatCompletionRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -219,8 +222,8 @@ impl SglangSchedulerClient {
         )
     }
 
-    /// [`Self::build_generate_request_from_chat`] without a receiver, for
-    /// callers that hold no client (the ZMQ lane builds the same proto).
+    /// [`Self::build_generate_request_from_chat`] without a receiver, for callers that hold no
+    /// client.
     pub fn build_generate_request_from_chat_parts(
         request_id: String,
         body: &ChatCompletionRequest,
@@ -228,7 +231,6 @@ impl SglangSchedulerClient {
         token_ids: Vec<u32>,
         options: SglangGenerateRequestOptions,
     ) -> Result<proto::GenerateRequest, String> {
-        // Build sampling params
         let sampling_params = Self::build_grpc_sampling_params_from_chat(
             body,
             OutputConstraint {
@@ -258,7 +260,7 @@ impl SglangSchedulerClient {
         Ok(grpc_request)
     }
 
-    /// Build a basic GenerateRequest from the SGLang spec GenerateRequest
+    /// Build a basic GenerateRequest from the SGLang spec GenerateRequest.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -310,7 +312,6 @@ impl SglangSchedulerClient {
         Ok(grpc_request)
     }
 
-    /// Build gRPC SamplingParams from ChatCompletionRequest
     fn build_grpc_sampling_params_from_chat(
         request: &ChatCompletionRequest,
         constraint: OutputConstraint,
@@ -346,7 +347,6 @@ impl SglangSchedulerClient {
         })
     }
 
-    /// Build constraint for structured generation
     fn build_constraint_for_chat(
         request: &ChatCompletionRequest,
         OutputConstraint { tool, set_aside }: OutputConstraint,
@@ -368,9 +368,8 @@ impl SglangSchedulerClient {
             constraints.push(proto::sampling_params::Constraint::Regex(regex.to_string()));
         }
 
-        // Handle tool call constraint from preparation stage.
-        // If response_format already set a constraint, drop the tool constraint
-        // (matches SGLang HTTP behavior where response_format takes priority).
+        // If response_format already set a constraint, drop the tool constraint (matches SGLang
+        // HTTP behavior where response_format takes priority).
         if let Some((constraint_type, constraint_value)) = tool {
             if constraints.is_empty() {
                 let tool_constraint = match constraint_type.as_str() {
@@ -397,19 +396,12 @@ impl SglangSchedulerClient {
         }
     }
 
-    /// Build the constraint of a Messages request
-    ///
-    /// Handles the constraint its preparation hands over as a kind and a value (a structural
-    /// tag, a JSON schema, a grammar or a regex).
-    ///
-    /// Note: Regular gRPC models use Chat API path with response_format, not this function.
     fn build_constraint_for_responses(
         constraint: Option<(String, String)>,
     ) -> Result<Option<proto::sampling_params::Constraint>, String> {
         if let Some((constraint_type, constraint_value)) = constraint {
             let parsed_constraint = match constraint_type.as_str() {
                 "structural_tag" => {
-                    // A structural tag from the preparation stage
                     proto::sampling_params::Constraint::StructuralTag(constraint_value)
                 }
                 "json_schema" => proto::sampling_params::Constraint::JsonSchema(constraint_value),
@@ -476,14 +468,12 @@ impl SglangSchedulerClient {
         Ok(grpc_request)
     }
 
-    /// Build gRPC SamplingParams from CreateMessageRequest
     fn build_grpc_sampling_params_from_messages(
         request: &CreateMessageRequest,
         tool_call_constraint: Option<(String, String)>,
     ) -> Result<proto::SamplingParams, String> {
         let stop_sequences = request.stop_sequences.clone().unwrap_or_default();
 
-        // Hardcode to true: gRPC backends return raw token IDs, not decoded text.
         let skip_special_tokens = true;
 
         Ok(proto::SamplingParams {
@@ -507,7 +497,6 @@ impl SglangSchedulerClient {
         })
     }
 
-    /// Build a GenerateRequest from CompletionRequest (`/v1/completions`)
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API"
@@ -587,7 +576,6 @@ impl SglangSchedulerClient {
         })
     }
 
-    /// The engine's variant for the structured constraint a request names.
     fn constraint_of(
         constraint: Option<(ConstraintKind, String)>,
     ) -> Option<proto::sampling_params::Constraint> {
@@ -631,15 +619,10 @@ impl SglangSchedulerClient {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Proto → protocol type conversions
-// ---------------------------------------------------------------------------
-
 impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapshot {
     fn from(load: proto::SchedulerLoad) -> Self {
-        // Disaggregation queue depths roll the per-stage SGLang counters into
-        // the two canonical totals: prefill = prealloc + inflight, decode =
-        // prealloc + transfer + retracted.
+        // Disaggregation queue depths: prefill = prealloc + inflight, decode = prealloc + transfer
+        // + retracted.
         let disagg = load.disaggregation;
         let memory =
             load.memory.map(
@@ -673,7 +656,7 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             num_used_tokens: load.num_used_tokens,
             max_total_num_tokens: load.max_total_num_tokens,
             token_usage: load.token_usage,
-            active_token_usage: None,
+            active_token_usage: load.active_token_usage,
             num_resident_tokens: None,
             estimated_running_prefill_tokens: None,
             estimated_prefill_token_rate: None,
@@ -697,12 +680,11 @@ impl From<proto::SchedulerLoad> for openai_protocol::worker::SchedulerLoadSnapsh
             }),
             disagg_mode: disagg.map(|d| d.mode),
             values: crate::stated_values(&load.values),
-            // A polled answer states its own figures: none is kept from an
-            // older record.
             kept: Default::default(),
             kept_used_tokens_age_ms: None,
             kept_total_tokens_age_ms: None,
             sampled_at: None,
+            verdict_excluded: false,
         }
     }
 }
@@ -727,18 +709,14 @@ impl From<proto::GetLoadsResponse> for openai_protocol::worker::WorkerLoadRespon
             aggregate,
             sampled_at: None,
             dp_rank_count_unverified: !resp.dp_rank_count_verified,
+            source: openai_protocol::worker::LoadReportSource::Poll,
         }
     }
 }
 
 impl SglangSchedulerClient {
-    /// `generate` with the request's large inline tensors as body frames of
-    /// their own (the crate's private `framed` module): no encode buffer of
-    /// the message's size, the same message on the wire. A plain fn like
-    /// `generate`, for the same reason: the request becomes its frames before
-    /// the future exists, so the boxed future holds the frame list and the
-    /// request id, not the request; the trace context is injected at the
-    /// first poll, as there.
+    /// The request becomes its frames before the future exists, so the future holds the frame list,
+    /// not the request; the trace context is injected at the first poll.
     pub fn generate_framed(
         &self,
         req: proto::GenerateRequest,
@@ -772,9 +750,8 @@ mod tests {
     use super::*;
     use crate::channel::testing::refused_endpoint;
 
-    /// The future of each generate call holds a request, inside jemalloc's
-    /// 640-byte size class. A field that needs more room goes in a box (see
-    /// `build.rs`).
+    /// The future of each generate call holds a request, inside jemalloc's 640-byte size class; a
+    /// field that needs more room is boxed in `build.rs`.
     #[test]
     fn the_request_stays_in_the_640_byte_allocator_class() {
         let bytes = size_of::<proto::GenerateRequest>();
@@ -881,8 +858,6 @@ mod tests {
         .is_empty());
     }
 
-    /// A chat or completion request's `logit_bias` reaches the proto keyed by
-    /// the token id's text; a request without one sends an empty map.
     #[test]
     fn chat_and_completion_sampling_params_carry_logit_bias() {
         let bias = json!({"1": -100, "2": 100});
@@ -913,9 +888,6 @@ mod tests {
         assert!(params.logit_bias.is_empty());
     }
 
-    /// A chat request's `min_tokens` reaches the proto as `min_new_tokens`, as
-    /// a completion request's does; a request without one sends the proto's
-    /// zero, which the engine reads as no minimum.
     #[test]
     fn chat_and_completion_sampling_params_carry_min_tokens() {
         let chat: ChatCompletionRequest = serde_json::from_value(json!({
@@ -947,9 +919,7 @@ mod tests {
         assert_eq!(params.min_new_tokens, 0);
     }
 
-    /// A completions `max_tokens` of zero reaches the proto as `Some(0)`, a
-    /// prefill-only turn (the prompt-scoring request, `echo` with `logprobs`),
-    /// not as an unset limit.
+    /// An explicit zero is a prefill-only turn, not an unset limit.
     #[test]
     fn completion_max_tokens_zero_reaches_the_proto_as_zero() {
         let scoring: CompletionRequest = serde_json::from_value(json!({
@@ -1055,21 +1025,17 @@ mod tests {
     #[test]
     fn test_sampling_params_defaults() {
         let params = proto::SamplingParams::default();
-        // Numeric fields have proto defaults (0)
         assert_eq!(params.temperature, 0.0);
         assert_eq!(params.top_p, 0.0);
         assert_eq!(params.top_k, 0);
         assert_eq!(params.repetition_penalty, 0.0);
         assert_eq!(params.n, 0);
-        // Bool fields have proto defaults (false)
         assert!(!params.skip_special_tokens);
         assert!(!params.spaces_between_special_tokens);
         assert!(!params.ignore_eos);
         assert!(!params.no_stop_trim);
-        // Optional int fields should be None
         assert_eq!(params.max_new_tokens, None);
         assert_eq!(params.stream_interval, None);
-        // Other non-optional fields
         assert_eq!(params.min_p, 0.0);
         assert_eq!(params.frequency_penalty, 0.0);
         assert_eq!(params.presence_penalty, 0.0);
@@ -1093,8 +1059,6 @@ mod tests {
         assert_eq!(mm_inputs.image_urls[0], "http://example.com/image.jpg");
         assert_eq!(mm_inputs.modalities[0], "image");
     }
-
-    // TODO: SessionParams not in current proto - skip test
 
     #[test]
     fn test_plain_generate_request_forwards_require_reasoning_bool_only() {
@@ -1249,11 +1213,6 @@ mod tests {
         assert_eq!(chunk.cached_tokens, 3);
     }
 
-    // TODO: ModelInfo not in current proto - skip test
-
-    /// A `response_format` set aside for the builder reads as absent: the tag
-    /// stays the one constraint, where the body's schema wins when nothing is
-    /// set aside.
     #[test]
     fn a_response_format_set_aside_leaves_the_tag_as_the_one_constraint() {
         let request: ChatCompletionRequest = serde_json::from_value(json!({
@@ -1277,7 +1236,6 @@ mod tests {
             .constraint
         };
 
-        // The body's own format wins over a tool constraint on this engine.
         assert_eq!(
             constraint_of(SglangGenerateRequestOptions {
                 tool_call_constraint: tag.clone(),
@@ -1287,7 +1245,6 @@ mod tests {
                 r#"{"type":"object"}"#.to_string()
             ))
         );
-        // Set aside, it is not read, and the tag that answers it is the constraint.
         assert_eq!(
             constraint_of(SglangGenerateRequestOptions {
                 tool_call_constraint: tag,
@@ -1303,7 +1260,6 @@ mod tests {
         );
     }
 
-    /// Each constraint kind reaches the engine as its own variant; none stays none.
     #[test]
     fn constraint_of_maps_each_kind_to_the_engines_variant() {
         use crate::request_fields::ConstraintKind;
@@ -1369,5 +1325,198 @@ mod tests {
         let verified_converted = openai_protocol::worker::WorkerLoadResponse::from(verified);
         assert!(!verified_converted.dp_rank_count_unverified);
         assert_eq!(verified_converted.verified_dp_rank_count(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn encode_native_lazily_pools_four_sibling_connections_while_keeping_control_plane_on_primary(
+    ) {
+        use std::{
+            collections::{HashMap, HashSet},
+            sync::{
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+                Arc, Mutex,
+            },
+            time::Duration,
+        };
+
+        use smg_worker::worker::EngineDial;
+        use tokio::{net::TcpListener, sync::Notify};
+        use tonic::codegen::{http, Bytes};
+
+        use crate::NoopTraceInjector;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener address");
+        let next_conn = Arc::new(AtomicUsize::new(0));
+        let paths_by_conn: Arc<Mutex<HashMap<usize, Vec<String>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let held_encode_conns: Arc<Mutex<HashSet<usize>>> = Arc::new(Mutex::new(HashSet::new()));
+        let hold_encodes = Arc::new(AtomicBool::new(true));
+        let all_four_in_flight = Arc::new(Notify::new());
+        let release_encodes = Arc::new(Notify::new());
+        let conn_tasks = Arc::new(Mutex::new(Vec::new()));
+
+        let server = {
+            let next_conn = Arc::clone(&next_conn);
+            let paths_by_conn = Arc::clone(&paths_by_conn);
+            let held_encode_conns = Arc::clone(&held_encode_conns);
+            let hold_encodes = Arc::clone(&hold_encodes);
+            let all_four_in_flight = Arc::clone(&all_four_in_flight);
+            let release_encodes = Arc::clone(&release_encodes);
+            let conn_tasks = Arc::clone(&conn_tasks);
+            #[expect(clippy::disallowed_methods, reason = "test-only peer, aborted on exit")]
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.expect("accept");
+                    let conn_id = next_conn.fetch_add(1, Ordering::SeqCst);
+                    let paths = Arc::clone(&paths_by_conn);
+                    let held = Arc::clone(&held_encode_conns);
+                    let hold = Arc::clone(&hold_encodes);
+                    let ready = Arc::clone(&all_four_in_flight);
+                    let release = Arc::clone(&release_encodes);
+                    #[expect(clippy::disallowed_methods, reason = "test-only peer connection")]
+                    let task = tokio::spawn(async move {
+                        let mut conn = h2::server::handshake(stream).await.expect("h2 handshake");
+                        while let Some(Ok((req, mut respond))) = conn.accept().await {
+                            let path = req.uri().path().to_owned();
+                            paths
+                                .lock()
+                                .expect("paths lock")
+                                .entry(conn_id)
+                                .or_default()
+                                .push(path.clone());
+                            let should_hold =
+                                path.ends_with("/Encode") && hold.load(Ordering::Acquire);
+                            if should_hold {
+                                let notified = release.notified();
+                                tokio::pin!(notified);
+                                notified.as_mut().enable();
+                                let count = {
+                                    let mut set = held.lock().expect("held lock");
+                                    set.insert(conn_id);
+                                    set.len()
+                                };
+                                if count == 4 {
+                                    ready.notify_waiters();
+                                }
+                                if hold.load(Ordering::Acquire) {
+                                    notified.await;
+                                }
+                            }
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("response");
+                            let mut send = respond.send_response(response, false).expect("headers");
+                            send.send_data(Bytes::from_static(&[0, 0, 0, 0, 0]), false)
+                                .expect("body");
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            send.send_trailers(trailers).expect("trailers");
+                        }
+                    });
+                    conn_tasks.lock().expect("conn_tasks lock").push(task);
+                }
+            })
+        };
+
+        let client = SglangSchedulerClient::connect_with(
+            &format!("grpc://{addr}"),
+            Arc::new(NoopTraceInjector),
+            &EngineDial::default(),
+        )
+        .await
+        .expect("connect primary channel");
+        let pre_init_clone = client.clone();
+
+        client.health_check().await.expect("health_check #1");
+        pre_init_clone
+            .health_check()
+            .await
+            .expect("health_check #2");
+        assert!(!client.channel().sibling_pool_initialized());
+        assert_eq!(next_conn.load(Ordering::SeqCst), 1);
+
+        let make_req = |idx: usize| crate::sglang_encoder_proto::EncodeRequest {
+            mm_items: vec![format!("https://example.com/img-{idx}.png")],
+            req_id: format!("req-{idx}"),
+            num_parts: 1,
+            part_idx: 0,
+            prefill_host: "127.0.0.1".to_string(),
+            modality: "image".to_string(),
+            ..Default::default()
+        };
+        let timeout = Duration::from_secs(5);
+        let ready = all_four_in_flight.notified();
+        tokio::pin!(ready);
+        ready.as_mut().enable();
+
+        let inflight: Vec<_> = (0..4)
+            .map(|idx| {
+                let target = if idx % 2 == 0 {
+                    client.clone()
+                } else {
+                    pre_init_clone.clone()
+                };
+                #[expect(clippy::disallowed_methods, reason = "test-only concurrent encode")]
+                tokio::spawn(async move { target.encode_native(make_req(idx), timeout).await })
+            })
+            .collect();
+
+        tokio::time::timeout(timeout, ready)
+            .await
+            .expect("four distinct sibling connections accept concurrent encodes");
+        assert_eq!(held_encode_conns.lock().expect("held lock").len(), 4);
+
+        tokio::time::timeout(timeout, client.health_check())
+            .await
+            .expect("primary health_check completes while all four encodes are held")
+            .expect("health_check #3");
+
+        hold_encodes.store(false, Ordering::Release);
+        release_encodes.notify_waiters();
+        for task in inflight {
+            tokio::time::timeout(timeout, task)
+                .await
+                .expect("encode finishes after release")
+                .expect("join")
+                .expect("encode ok");
+        }
+
+        for idx in 4..8 {
+            let target = if idx % 2 == 0 {
+                &client
+            } else {
+                &pre_init_clone
+            };
+            target
+                .encode_native(make_req(idx), timeout)
+                .await
+                .expect("reused sibling encode");
+        }
+        assert!(client.channel().sibling_pool_initialized());
+        assert!(pre_init_clone.channel().sibling_pool_initialized());
+        assert_eq!(next_conn.load(Ordering::SeqCst), 5);
+
+        let recorded = paths_by_conn.lock().expect("paths lock").clone();
+        assert_eq!(recorded.len(), 5);
+        assert_eq!(recorded.get(&0).map(Vec::len), Some(3));
+        assert!(recorded[&0].iter().all(|p| p.ends_with("/HealthCheck")));
+        for sibling_id in 1..=4 {
+            let sibling_paths = &recorded[&sibling_id];
+            assert_eq!(sibling_paths.len(), 2);
+            assert!(sibling_paths.iter().all(|p| p.ends_with("/Encode")));
+        }
+
+        server.abort();
+        let _ = server.await;
+        let tasks = std::mem::take(&mut *conn_tasks.lock().expect("conn_tasks lock"));
+        for task in tasks {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }

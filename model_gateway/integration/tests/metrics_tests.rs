@@ -1,6 +1,5 @@
-//! Metrics integration tests that drive the recorder `start_prometheus` installs: one binary, the
-//! recorder installed once per process (a second install panics), every test taking the handle from
-//! `recorder()` and reading series of its own.
+//! Metrics tests share one binary because the recorder is installed once per process (a second
+//! install panics); a test reads series of its own or holds the `serial` key of a row it shares.
 
 pub use smg_test_harness as common;
 
