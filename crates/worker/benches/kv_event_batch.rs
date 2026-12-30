@@ -12,7 +12,8 @@ use std::{hint::black_box, sync::Arc};
 
 use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use kv_index::{
-    ApplyError, ChainBlockMap, ChainIndex, GroupViews, SequenceHash, StoredBlock, WorkerGroups,
+    ApplyError, ChainBlockMap, GroupViews, SequenceHash, ShardedChainIndex, StoredBlock,
+    WorkerGroups,
 };
 use prost::{bytes::Bytes, Message};
 use smg_worker::{
@@ -27,16 +28,16 @@ const BLOCKS: u64 = 88;
 /// Chains the batches go round; each batch stores one and removes the one half a round behind.
 const RING: u64 = 32;
 /// Other workers that hold every chain, so a turn joins and leaves their runs and creates or frees
-/// none. Without them, in `gateway_apply_sole_holder`, each turn creates one run and frees one.
+/// none. Without them, in `gateway_apply_sole_holder`, a turn frees a run and builds one.
 const HOLDERS: usize = 19;
 /// Indexes the applied batches go round. Each draws its own hash seeds, and a batch's cost moves
 /// with them.
 const LANES: usize = 32;
-/// Tokens a block, and the encoded batch's bytes: `engine-servicer`'s bench sends a batch of this size.
-const SIZES: [(u64, usize); 2] = [(16, 6_419), (64, 18_826)];
+/// Tokens a block, and the bytes of a batch as sent: `engine-servicer`'s bench writes this size.
+const SIZES: [(u64, usize); 2] = [(16, 6_430), (64, 18_837)];
 
 struct Index {
-    chains: ChainIndex,
+    chains: ShardedChainIndex,
     groups: GroupViews,
 }
 
@@ -138,6 +139,7 @@ fn batch(chain: u64, block_size: u64) -> KvEventBatch {
             },
         ],
         dp_rank: Some(0),
+        publisher_incarnation: mix(0),
         ..KvEventBatch::default()
     }
 }
@@ -167,7 +169,7 @@ struct Lane {
 impl Lane {
     fn new(batches: &[KvEventBatch], holders: usize) -> Self {
         let index = Index {
-            chains: ChainIndex::with_max_workers(64),
+            chains: ShardedChainIndex::new(1, 1024),
             groups: GroupViews::default(),
         };
         let worker = |name: &str| index.chains.intern_worker(name).expect("a worker id");
@@ -230,7 +232,12 @@ fn benches(c: &mut Criterion) {
                 "a round leaves the index as it was"
             );
             let freed = lane.index.chains.stats().runs_died - freed;
-            assert_eq!(freed, if holders == 0 { batches.len() } else { 0 });
+            // A store that meets a full slot table throws its new run back, which counts as freed too.
+            if holders == 0 {
+                assert!(freed >= batches.len(), "{freed} runs freed");
+            } else {
+                assert_eq!(freed, 0);
+            }
             let mut at = 0;
             group.bench_function(format!("{row}/{block_size}_tokens"), |b| {
                 b.iter(|| {

@@ -25,8 +25,8 @@ use smg_grpc_client::common_proto::KvEventBatch;
 const BLOCKS: u64 = 88;
 /// Chains the batches go round; each batch stores one and removes the one half a round behind.
 const RING: u64 = 32;
-/// Tokens a block, and the encoded batch's bytes: `smg-worker`'s bench reads a batch of this size.
-const SIZES: [(u64, usize); 2] = [(16, 6_419), (64, 18_826)];
+/// Tokens a block, and the bytes of a batch as sent: `smg-worker`'s bench reads this size.
+const SIZES: [(u64, usize); 2] = [(16, 6_430), (64, 18_837)];
 
 fn mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
@@ -87,7 +87,6 @@ fn benches(c: &mut Criterion) {
             .map(|payload| batch(&mut normalizer, payload))
             .collect();
         let first = &batches[0];
-        assert_eq!(first.encoded_len(), wire_bytes);
 
         let mut group = c.benchmark_group("kv_event_batch");
         group.throughput(Throughput::Elements(BLOCKS * 2));
@@ -120,12 +119,17 @@ fn benches(c: &mut Criterion) {
         });
         assert_eq!(state.blocks(), held);
 
-        // As the stream's codec does: it measures a batch, for its buffer, and then writes it.
+        // As sent: the relay stamps the batch, and the stream's codec measures it and then writes it.
+        let sent = KvEventBatch {
+            publisher_incarnation: mix(0),
+            ..first.clone()
+        };
+        assert_eq!(sent.encoded_len(), wire_bytes);
         let mut frame = BytesMut::with_capacity(wire_bytes);
         group.bench_function(row("stream_encode"), |b| {
             b.iter(|| {
                 frame.clear();
-                first.encode(&mut frame).expect("fits");
+                sent.encode(&mut frame).expect("fits");
                 black_box(&frame[..]);
             });
         });

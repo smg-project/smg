@@ -3235,6 +3235,7 @@ async fn connect_dynamic_server_listing_logs_use_sanitized_label_across_outcomes
         for (name, expected_label) in [
             ("dyn-secret", "dyn-secret"),
             (secret_url.as_str(), "unnamed"),
+            ("mF_9.B5f-4.1JqM", "unnamed"),
         ] {
             let mut orchestrator = McpOrchestrator::new_test();
             orchestrator.reconnect_attempt_bound = match outcome {
@@ -3603,4 +3604,66 @@ async fn configured_static_servers_track_unconnected_and_retrying_labels() {
     assert!(res.is_err());
     assert!(!orchestrator.has_static_server("retrying"));
     assert!(orchestrator.has_configured_static_server("retrying"));
+}
+
+#[tokio::test]
+async fn connect_static_server_listing_failure_sanitizes_url_shaped_name() {
+    let server = DynamicListServer::start(ListToolsOutcome::Error("catalog unavailable"));
+    let secret_name = format!("http://user:s3cr3t@{}/mcp?api_key=tok123", server.addr);
+    let logs = LogCapture::default();
+    let _guard = logs.install();
+
+    for (name, expected_label) in [
+        (secret_name.as_str(), "unnamed"),
+        ("user:s3cr3t@docs.internal", "unnamed"),
+        (
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.s3cr3t-sig_0123456789abcdef",
+            "unnamed",
+        ),
+        ("docs.internal", "docs.internal"),
+        ("context7.com", "context7.com"),
+        ("1mcp", "1mcp"),
+    ] {
+        let orchestrator = McpOrchestrator::new_test();
+        logs.clear();
+
+        orchestrator
+            .connect_static_server(&streamable(name, &server.url))
+            .await
+            .expect("static server connects even when tool listing fails");
+
+        assert!(orchestrator.has_static_server(name));
+        let warnings: Vec<_> = logs
+            .smg_mcp_events()
+            .into_iter()
+            .filter_map(|(level, message)| (level == tracing::Level::WARN).then_some(message))
+            .collect();
+        assert_eq!(warnings.len(), 1, "unexpected warnings: {warnings:?}");
+        assert!(
+            warnings[0].starts_with(&format!("Failed to list tools from '{expected_label}': ")),
+            "unexpected warning: {}",
+            warnings[0]
+        );
+        assert!(
+            !warnings[0].contains("s3cr3t")
+                && !warnings[0].contains("tok123")
+                && !warnings[0].contains("api_key"),
+            "warning leaked credential: {}",
+            warnings[0]
+        );
+    }
+}
+
+#[test]
+fn io_failure_reads_uncategorized_io_as_missing_host_only_without_os_code() {
+    let socket = std::io::Error::from_raw_os_error(9999);
+    assert_eq!(socket.kind().to_string(), "uncategorized error");
+    assert!(socket.raw_os_error().is_some());
+
+    let resolver = std::io::Error::new(socket.kind(), "failed to lookup address information");
+    assert_eq!(resolver.kind().to_string(), "uncategorized error");
+    assert!(resolver.raw_os_error().is_none());
+
+    assert_eq!(io_failure(&resolver), "the host was not found");
+    assert_eq!(io_failure(&socket), "no answer: uncategorized error");
 }
