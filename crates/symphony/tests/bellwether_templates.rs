@@ -1484,6 +1484,14 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
             }
         }
     }
+    let direct = symphony::formats::Table::Qwen3TaggedDirect.format();
+    let bad = "<tool_call>\n<function=get_weather>\n<parameter=bad>1</parameter>\n</function>\n</tool_call>";
+    for (ro, lead) in [(true, "t</think>"), (false, "")] {
+        let auto = direct.grammar(&tools, false, ro).expect("a tag");
+        assert!(!accepts(&auto, &format!("{lead}{bad}")), "ro={ro}");
+        assert!(accepts(&auto, &format!("{lead}Sure.{CALL}")), "ro={ro}");
+        assert!(accepts(&auto, &format!("{lead}Yes.")), "ro={ro}");
+    }
 }
 
 const ONE_CALL_OF: &[(&str, &str, &str)] = &[

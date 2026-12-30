@@ -453,7 +453,7 @@ mod tests {
     #[test]
     fn ling_with_the_reasoning_open_takes_the_prefix_as_glm_does() {
         let payload = formats::ling()
-            .grammar(&weather_tools(), false, true)
+            .grammar(&weather_tools(), true, true)
             .expect("a grammar")
             .payload();
         assert_eq!(payload["format"]["type"], "sequence");
@@ -467,9 +467,14 @@ mod tests {
                 "</arg_key>",
                 "<arg_value>",
                 "</arg_value>",
+                "</think>",
             ])
         );
-        assert_eq!(payload["format"]["elements"][1]["at_least_one"], false);
+        let auto = formats::ling()
+            .grammar(&weather_tools(), false, true)
+            .expect("a grammar")
+            .payload();
+        assert_eq!(auto["format"]["type"], "triggered_tags");
     }
 
     #[test]

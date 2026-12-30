@@ -950,6 +950,19 @@ impl Format {
             };
             return Some(self.bounded(tag));
         }
+        // With no call owed a triggered tag already takes free text before its trigger: an
+        // `AnyText` prefix ahead of it lets a call's opening marker split across the seam and
+        // escape the tag's schema. Where a close of the thought leads a way into the block, that
+        // close is a trigger too, and only the prefix lets an answer close the thought without a
+        // call.
+        let closes_into_block = markers
+            .and_then(|markers| markers.block.as_ref())
+            .is_some_and(|block| {
+                self.ways_into(block.state)
+                    .iter()
+                    .any(|way| way.close.is_some())
+            });
+        let prefixed = prefixed && (options.at_least_one || closes_into_block);
         let after = self.around(|layout| layout.thought.as_ref()).1;
         let tag = self.led(
             calls,
@@ -2518,6 +2531,15 @@ mod tests {
                 ],
                 "{start:?} {reasoning_open} {one_call}"
             );
+            if reasoning_open && matches!(start, GrammarStart::Unknown | GrammarStart::Either) {
+                let starts_free = |f: &Format| matches!(f.grammar_for(&tools, options), Some(Grammar::Sequence(p)) if matches!(p.first(), Some(Grammar::AnyText { .. })));
+                // A close of the thought leads their block, so the prefix stays.
+                assert_eq!(
+                    names(&starts_free),
+                    ["deepseek_v3", "deepseek_v3.1"],
+                    "{start:?}"
+                );
+            }
         }
         assert_eq!(
             names(&|format| !format.takes_every_value()),
@@ -3097,14 +3119,13 @@ mod tests {
                     .grammar(&tools, false, true)
                     .expect("a grammar")
                     .payload();
-                let calls = "/format/elements/1";
-                let stopping = stopping_at(owed_at(open, calls, at_least_one), calls);
+                let stopping = stopping_at(owed_at(open, "/format", at_least_one), "/format");
                 let expected = if at_least_one {
                     let mut owed = format
                         .grammar(&tools, true, true)
                         .expect("a grammar")
                         .payload();
-                    owed["format"]["elements"][2] = stopping["format"]["elements"][1].clone();
+                    owed["format"]["elements"][2] = stopping["format"].clone();
                     owed
                 } else {
                     stopping
