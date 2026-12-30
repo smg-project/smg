@@ -985,26 +985,41 @@ fn single_over_by_engine<'k, const COUNTED: bool>(
     )
 }
 
+use crate::routers::grpc::common::stages::{
+    cache_partition::CachePartitionDemand, ContextRequirements,
+};
+
+pub(crate) type CopyWire = (WireConstraint, CachePartitionDemand, ContextRequirements);
+
 /// Asks `engine` for a request's copy: it writes none of the series of the live placements.
 pub(crate) fn with_copy_request<R>(
     engine: &'static InProcess,
     registry: &WorkerRegistry,
     policies: &PolicyRegistry,
-    (model_id, wire): (&str, Option<WireConstraint>),
+    (model_id, grpc): (&str, Option<CopyWire>),
     inputs: &PlacementInputs<'_>,
     stated: Stated,
     ask: impl FnOnce(&PlaceRequest<'_>) -> R,
 ) -> R {
     use RoutingPool::{GrpcPipelineRegular, HttpRegular};
+    let wire = grpc.map(|g| g.0);
     let list = match wire {
         Some(_) => registry.get_canonical_routing_snapshot(model_id),
         None => registry.get_routing_snapshot(model_id),
     };
     let pool = wire.map_or(HttpRegular, |_| GrpcPipelineRegular);
+    let left = grpc.map(|(_, _, ctx)| ctx.left_by(&list, &[pool], model_id));
+    let accepts = |w: &dyn Worker| {
+        grpc.is_none_or(|(_, part, _)| part.met_by(w)) && left.is_none_or(|l| l.admits(w, model_id))
+    };
+    let mut inputs = *inputs;
+    if grpc.is_some_and(|(_, p, _)| p.any()) || left.is_some_and(|l| !l.binds_nobody()) {
+        inputs.candidate_filter = Some(&accepts);
+    }
     let ring = ModelRing::of(engine, policies, model_id, &list, &[Phase::Single]);
     let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
     with_single_request::<false, _>(
-        engine, model_id, &list, pool, ring, wire, inputs, stated, ask, no_id,
+        engine, model_id, &list, pool, ring, wire, &inputs, stated, ask, no_id,
     )
 }
 

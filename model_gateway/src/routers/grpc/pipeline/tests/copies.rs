@@ -672,7 +672,7 @@ fn grpc_router_keeps_body_model_and_messages_tools_out_of_copies() {
                 .status(),
             http::StatusCode::OK
         );
-        // Server tools stay on CreateMessageRequest for second_send when shadow copies are active.
+        // gRPC /v1/messages is excluded from copies in this part (#15034).
         let search: CreateMessageRequest = serde_json::from_value(json!({
             "model": MODEL, "max_tokens": 4, "messages": [{ "role": "user", "content": "hi" }],
             "tools": [{ "type": "web_search_20250305", "name": "web_search" }]
@@ -794,16 +794,54 @@ fn trial_copy_restamps_sampling_defaults_and_rejects_empty_stream() {
             !h.registry.get_by_url(&url).expect("trial").is_available(),
             "empty stream without Complete must fail breaker"
         );
+        assert!(
+            trial
+                .aborted_request_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty(),
+            "clean EOF without Complete must not send a spurious Abort RPC"
+        );
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+
+    // The engine's own error report counts as send_failed without tripping the trial breaker.
+    let page = page_of(async {
+        let trial = GatedScheduler {
+            fail_engine_report: true,
+            ..Default::default()
+        };
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let brk_w = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        h.registry.register_or_replace(Arc::new(brk_w));
+        assert_eq!(
+            chat_with(&h, None, plain_chat(), None).await,
+            http::StatusCode::OK
+        );
+        until("engine report ended", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        let url = format!("grpc://127.0.0.1:{}", h.trial_port);
+        assert!(
+            h.registry.get_by_url(&url).expect("trial").is_available(),
+            "engine's own error report must not trip trial breaker"
+        );
     });
     assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
 }
 
 #[test]
 fn trial_copy_filters_by_context_window_and_cache_partition() {
-    use openai_protocol::common::CachePartition;
     use smg_worker::labels::CACHE_PARTITION_FIELDS_LABEL;
-
-    use crate::routers::grpc::common::stages::cache_partition::CachePartitionDemand;
+    use vllm_proto::vllm_engine_server::VllmEngineServer;
 
     let page = page_of(async {
         let trial = GatedScheduler::default();
@@ -835,20 +873,74 @@ fn trial_copy_filters_by_context_window_and_cache_partition() {
         })
         .await;
         assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+
+        // When every worker's window fits, left_by elides the filter and the copy succeeds.
+        let big_trial = worker_builder(h.trial_port, RuntimeType::TokenSpeed, "trial")
+            .models(vec![ModelCard::new(MODEL).with_context_length(65536)])
+            .build();
+        h.registry.register_or_replace(Arc::new(big_trial));
+        assert_eq!(
+            generate_as(
+                &h,
+                MODEL,
+                json!({ "model": MODEL, "input_ids": [1, 2, 3, 4, 5, 6] })
+            )
+            .await,
+            http::StatusCode::OK
+        );
+        until("compatible trial copied", || {
+            trial.started.load(Ordering::SeqCst) == 1 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
     });
     assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
 
-    let demand = CachePartitionDemand::of(&CachePartition {
-        cache_salt: Some("s1"),
-        extra_key: None,
-        lora_path: None,
+    // End-to-end salted vLLM request: live supports cache_salt, trial does not -> no_worker.
+    let page = page_of(async {
+        let (live, trial) = (GatedScheduler::default(), GatedScheduler::default());
+        let lp =
+            serve_on_loopback(Server::builder().add_service(VllmEngineServer::new(live.clone())))
+                .await
+                .0
+                .port();
+        let tp =
+            serve_on_loopback(Server::builder().add_service(VllmEngineServer::new(trial.clone())))
+                .await
+                .0
+                .port();
+        let h = setup(
+            GatedScheduler::default(),
+            GatedScheduler::default(),
+            Duration::from_secs(10),
+        )
+        .await;
+        h.registry
+            .remove_by_url(&format!("grpc://127.0.0.1:{}", h.live_port));
+        h.registry
+            .remove_by_url(&format!("grpc://127.0.0.1:{}", h.trial_port));
+        let salted_live = worker_builder(lp, RuntimeType::Vllm, "live")
+            .models(vec![ModelCard::new(MODEL).with_context_length(65536)])
+            .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt")
+            .build();
+        let unsalted_trial = worker_builder(tp, RuntimeType::Vllm, "trial")
+            .models(vec![ModelCard::new(MODEL).with_context_length(65536)])
+            .build();
+        h.registry.register_or_replace(Arc::new(salted_live));
+        h.registry.register_or_replace(Arc::new(unsalted_trial));
+        let mut salted = plain_chat();
+        salted["cache_salt"] = json!("s1");
+        assert_eq!(
+            chat_with(&h, None, salted, None).await,
+            http::StatusCode::OK
+        );
+        until("unsalted trial dropped", || {
+            free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(live.started.load(Ordering::SeqCst), 1);
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
     });
-    let plain_vllm = worker_builder(9991, RuntimeType::Vllm, "trial").build();
-    let salted_vllm = worker_builder(9992, RuntimeType::Vllm, "trial")
-        .label(CACHE_PARTITION_FIELDS_LABEL, "cache_salt")
-        .build();
-    assert!(!demand.met_by(&plain_vllm));
-    assert!(demand.met_by(&salted_vllm));
+    assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
 }
 
 #[test]
@@ -894,13 +986,35 @@ fn grpc_copy_charges_non_token_plus_token_bytes_and_retains_request_id_until_str
         .await;
         let mut body = plain_chat();
         body["rid"] = json!("r".repeat(64 << 10));
-        assert_eq!(chat_with(&h, None, body, None).await, http::StatusCode::OK);
-        // Once the RPC opens, drop(bytes) frees the prompt/proto while AbortOnDropStream keeps the
-        // 64 KiB request_id reservation until the stream ends.
+        let req: Arc<ChatCompletionRequest> = Arc::new(serde_json::from_value(body).expect("chat"));
+        let weak_plain = Arc::downgrade(&req);
+        let prov = ProviderProfile::for_model(&req.model);
+        let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("chat");
+        assert_eq!(
+            p.execute_chat(
+                req,
+                None,
+                None,
+                MODEL.into(),
+                prov,
+                Arc::clone(&h.comps),
+                None,
+                None,
+                None
+            )
+            .await
+            .status(),
+            http::StatusCode::OK
+        );
+        // Once the RPC opens, no Arc<ChatCompletionRequest> survives and only request_id stays held.
         until("exact request_id bytes retained while stream open", || {
             trial.started.load(Ordering::SeqCst) == 1 && (64 << 20) - free(h.copies).1 == (64 << 10)
         })
         .await;
+        assert!(
+            weak_plain.upgrade().is_none(),
+            "live ChatCompletionRequest must not stay alive during open trial stream"
+        );
         gate.store(true, Ordering::SeqCst);
         until("permit freed when stream ends", || {
             free(h.copies) == (1024, 64 << 20)
@@ -908,4 +1022,89 @@ fn grpc_copy_charges_non_token_plus_token_bytes_and_retains_request_id_until_str
         .await;
     });
     assert!(dropped(&page).is_empty(), "{page}");
+
+    // Worst case of held.md: a tool-calling chat under constrained_decoding=always produces an
+    // AutoTag holding Arc<ChatCompletionRequest>. It must not keep the live request alive or copy.
+    let page = page_of(async {
+        const QWEN: &str = "Qwen/Qwen2.5-7B-Instruct";
+        let gate = Arc::new(AtomicBool::new(false));
+        let trial = GatedScheduler {
+            gate_after_first: Some(Arc::clone(&gate)),
+            ..Default::default()
+        };
+        let h = setup(
+            GatedScheduler::default(),
+            trial.clone(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let qwen_worker = |port, lane| {
+            BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::TokenSpeed)
+                .model(ModelCard::new(QWEN))
+                .health_config(HealthCheckConfig {
+                    disable_health_check: true,
+                    ..Default::default()
+                })
+                .label("lane", lane)
+                .label("constrained_decoding", "always")
+                .build()
+        };
+        h.registry
+            .register_or_replace(Arc::new(qwen_worker(h.live_port, "live")));
+        h.registry
+            .register_or_replace(Arc::new(qwen_worker(h.trial_port, "trial")));
+        h.comps
+            .tokenizer_registry
+            .load("qwen-tok", QWEN, "test", || async {
+                Ok(Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>)
+            })
+            .await
+            .expect("qwen tok");
+        let req: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": QWEN,
+                "messages": [{ "role": "user", "content": "hello" }],
+                "max_tokens": 4,
+                "tool_choice": "auto",
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "strict": true,
+                        "parameters": { "type": "object", "properties": {} }
+                    }
+                }]
+            }))
+            .expect("tool chat"),
+        );
+        let weak_req = Arc::downgrade(&req);
+        let prov = ProviderProfile::for_model(QWEN);
+        let p = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &h.deps).expect("chat");
+        assert_eq!(
+            p.execute_chat(
+                req,
+                None,
+                None,
+                QWEN.into(),
+                prov,
+                Arc::clone(&h.comps),
+                None,
+                None,
+                None
+            )
+            .await
+            .status(),
+            http::StatusCode::OK
+        );
+        assert!(
+            weak_req.upgrade().is_none(),
+            "AutoTag / CopyStamp must not retain Arc<ChatCompletionRequest> after live request ends"
+        );
+        assert_eq!(trial.started.load(Ordering::SeqCst), 0);
+        gate.store(true, Ordering::SeqCst);
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
 }

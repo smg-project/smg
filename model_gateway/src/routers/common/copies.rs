@@ -31,8 +31,10 @@ use crate::{
     policies::{CopyTrees, PolicyRegistry},
     routers::{
         grpc::{
-            backend_client, common::stages::helpers::CopyStamp, context, proto_wrapper as proto,
-            utils::tonic_ext::TonicStatusExt,
+            backend_client,
+            common::stages::helpers::CopyStamp,
+            context, proto_wrapper as proto,
+            utils::tonic_ext::{is_the_engines_own_report as own_err, TonicStatusExt},
         },
         http::router::untraced,
         inference_pool::{scope_of_meta, Outbound},
@@ -139,9 +141,10 @@ impl Copies {
         let (headers, rid) = (ctx.input.headers.as_ref(), ctx.input.request_type.rid());
         (ask.headers, ask.rid) = (headers, rid);
         let f = |r: &PlaceRequest<'_>| live.copied_under(r);
-        let to = (model, Some(wire));
+        let to = (model, Some((wire, Default::default(), Default::default())));
         let b = placement::with_copy_request(live, &self.workers, policies, to, &ask, s, f)?;
         let eligible = ctx.input.message_index_map.is_none()
+            && stamp.tool_constraint.is_none()
             && *worker.connection_mode() == basic::ConnectionMode::Grpc
             && ctx.input.request_type.copy_ok(Some(model));
         let reason = match (scope_of_meta(ctx.input.tenant_request_meta.as_ref()), plan) {
@@ -151,24 +154,27 @@ impl Copies {
                 let head = headers.into_iter().flatten();
                 let head = head.map(|(k, v)| k.as_str().len() + v.len()).sum::<usize>();
                 let text = routing.routing_text.as_deref();
+                let rk = policies.derive_rid_key(rid);
                 let held = head + text.map_or(0, str::len) + rid.map_or(0, str::len);
-                let held = held + req.wire_len() + size_of_val(req.token_ids());
+                let held = held + rk.map_or(0, str::len) + req.wire_len();
+                let held = held + size_of_val(req.token_ids());
                 self.send(b, held, policies, || {
                     let ok = !req.has_mm_inputs() && !req.has_vllm_media_refs();
+                    let s = CopyStamp(
+                        routing.cache_partition,
+                        routing.context_requirements,
+                        stamp.sampling_mask,
+                        stamp.sampling_baseline.clone(),
+                    );
                     (ok && ctx.input.request_type.copy_ok(None)).then(|| RequestCopy {
                         model: model.to_owned(),
                         route: "",
                         headers: headers.cloned().unwrap_or_default(),
                         body: Bytes::new(),
-                        grpc: Some(Box::new(GrpcCopy(
-                            req.clone(),
-                            wire,
-                            CopyStamp::of(stamp, routing),
-                            timeout,
-                        ))),
+                        grpc: Some(Box::new(GrpcCopy(req.clone(), wire, s, timeout))),
                         routing: RoutingDerivatives {
                             text: text.map(str::to_owned),
-                            rid_key: policies.derive_rid_key(rid).map(str::to_owned),
+                            rid_key: rk.map(str::to_owned),
                             cache_namespace: routing.cache_namespace,
                             ..Default::default()
                         },
@@ -188,54 +194,63 @@ impl Copies {
         &self,
         placed: &Placed,
         GrpcCopy(mut req, _, stamp, timeout): GrpcCopy,
+        sticky: Option<String>,
         mut bytes: SemaphorePermit<'static>,
     ) -> Result<(), &'static str> {
         let worker = placed.worker();
-        if !stamp.restamp(&mut req, worker) {
-            return Err("refused");
-        }
-        let limit = timeout.unwrap_or(Duration::from_secs(1800));
-        let answered = tokio::time::timeout(limit, async {
-            let client = untraced(backend_client::get_backend_client(worker.as_ref())).await;
-            let mut client = (*client.ok().flatten().ok_or(Some(None))?).clone();
-            self.workers
-                .with_current_worker(worker, || ())
-                .ok_or(None::<Option<tonic::Status>>)?;
-            let _kept = bytes.split(req.request_id().len());
-            writers::Metrics::record_worker_request(worker.as_ref());
-            let call = client.generate_with_cache_session(req, None, placed.take_count());
-            let mut stream = untraced(call).await.map_err(|s| Some(Some(s)))?;
-            drop(bytes);
-            let mut ok = false;
-            while let Some(item) = stream.next().await {
-                let f = item.map_err(|s| Some(Some(s)))?;
-                ok |= matches!(f.into_response(), proto::ProtoResponseVariant::Complete(_));
-            }
-            ok.then_some(()).ok_or(Some(None))?;
-            stream.mark_completed();
-            Ok::<_, Option<Option<tonic::Status>>>(())
-        });
-        let replaced = async {
+        stamp.restamp(&mut req, worker);
+        let deadline = tokio::time::Instant::now() + timeout.unwrap_or(Duration::from_secs(1800));
+        let replaced = || async {
             let now = || self.workers.get_by_url(worker.url());
             while now().is_some_and(|n| Arc::ptr_eq(&n, worker)) {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         };
+        let dial = untraced(backend_client::get_backend_client(worker.as_ref()));
+        let client = tokio::select! {
+            r = tokio::time::timeout_at(deadline, dial) => r,
+            () = replaced() => return Err("worker_changed"),
+        };
+        let cur = |f: &dyn Fn()| self.workers.with_current_worker(worker, f);
+        let mut client = match client {
+            Ok(Ok(Some(c))) => (*c).clone(),
+            err => {
+                let code = if err.is_err() { 504 } else { 502 };
+                cur(&|| worker.record_outcome(code)).ok_or("worker_changed")?;
+                return Err("send_failed");
+            }
+        };
+        cur(&|| ()).ok_or("worker_changed")?;
+        let _load = placed.guard_keeping_end(sticky.as_deref());
+        drop(sticky);
+        let answered = tokio::time::timeout_at(deadline, async {
+            let _kept = bytes.split(req.request_id().len());
+            writers::Metrics::record_worker_request(worker.as_ref());
+            let call = client.generate_with_cache_session(req, None, placed.take_count());
+            let mut stream = untraced(call).await.map_err(Some)?;
+            drop(bytes);
+            let mut ok = false;
+            while let Some(item) = stream.next().await {
+                let f = item.map_err(Some)?;
+                ok |= matches!(f.into_response(), proto::ProtoResponseVariant::Complete(_));
+            }
+            stream.mark_completed();
+            ok.then_some(()).ok_or(None::<tonic::Status>)
+        });
         let outcome = tokio::select! {
             answered = answered => answered,
-            () = replaced => return Err("worker_changed"),
+            () = replaced() => return Err("worker_changed"),
         };
         let end = match &outcome {
-            Ok(Ok(())) => Some((200, true)),
-            Ok(Err(None)) => return Err("worker_changed"),
-            Ok(Err(Some(Some(s)))) => s.end_status(),
-            Ok(Err(Some(None))) => Some((502, false)),
-            Err(_) => Some((504, false)),
+            Ok(Ok(())) => Some((200, true, true)),
+            Ok(Err(Some(s))) => s.end_status().map(|(c, ok)| (c, ok, !own_err(s))),
+            Ok(Err(None)) => Some((500, true, true)),
+            Err(_) => Some((504, false, true)),
         };
-        let record = || end.into_iter().for_each(|(c, _)| worker.record_outcome(c));
-        let current = self.workers.with_current_worker(worker, record);
-        current.ok_or("worker_changed")?;
-        end.into_iter().for_each(|(c, ok)| placed.ended(c, || ok));
+        let ch = end.filter(|e| e.2).map(|e| e.0);
+        cur(&|| ch.into_iter().for_each(|c| worker.record_outcome(c))).ok_or("worker_changed")?;
+        end.into_iter()
+            .for_each(|(c, ok, _)| placed.ended(c, || ok));
         outcome.ok().and_then(Result::ok).ok_or("send_failed")
     }
 }
@@ -266,17 +281,13 @@ impl RequestCopy {
             self.headers.remove(left_out);
         }
         let headers = Some(&self.headers);
-        let g = self.grpc.as_deref();
-        let (wire, tokens) = match g {
+        let (grpc, tokens) = match self.grpc.as_deref() {
             None => (None, self.routing.tokens.as_deref()),
-            Some(g) => (Some(g.1), Some(g.0.token_ids()).filter(|t| !t.is_empty())),
+            Some(g) => (
+                Some((g.1, g.2 .0, g.2 .1)),
+                Some(g.0.token_ids()).filter(|t| !t.is_empty()),
+            ),
         };
-        let accepts = |w: &dyn basic::Worker| {
-            g.is_none_or(|g| g.2 .0.met_by(w) && g.2 .1.admits(w, &self.model))
-        };
-        let candidate_filter = g
-            .is_some_and(|g| g.2 .0.any() || !g.2 .1.binds_nobody())
-            .then_some(&accepts as placement::CandidateFilter<'_>);
         let inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
             tokens,
@@ -284,7 +295,6 @@ impl RequestCopy {
             rid_key: self.routing.rid_key.as_deref(),
             rid: self.rid.as_deref(),
             cache_namespace: self.routing.cache_namespace,
-            candidate_filter,
             ..PlacementInputs::default()
         };
         // Reads the worker list as it is now: a worker that turned live since the live send gets
@@ -293,7 +303,7 @@ impl RequestCopy {
             copies.engine,
             &copies.workers,
             policies,
-            (&self.model, wire),
+            (&self.model, grpc),
             &inputs,
             self.stated,
             |request| match copies.engine.place(request) {
@@ -310,17 +320,20 @@ impl RequestCopy {
             },
         )?;
         let worker = placed.worker();
-        if wire.is_none() && worker.mutates_request() {
+        if grpc.is_none() && worker.mutates_request() {
             return Err("worker_edit");
         }
         if !basic::is_tls_policy_current(worker.as_ref()) {
             return Err("stale_tls");
         }
-        let _load = placed.guard_keeping_end(policies.sticky_key(headers, inputs.rid_key));
+        let s = policies
+            .sticky_key(headers, inputs.rid_key)
+            .map(str::to_owned);
         if let Some(g) = self.grpc {
-            drop((self.routing, self.rid, self.headers));
-            return copies.send_grpc(&placed, *g, bytes).await;
+            drop((self.model, self.routing, self.rid, self.headers));
+            return copies.send_grpc(&placed, *g, s, bytes).await;
         }
+        let _load = placed.guard_keeping_end(s.as_deref());
         let outbound = Outbound::worker(worker.as_ref(), self.route);
         let request = outbound.client().post(outbound.url());
         let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));

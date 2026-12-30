@@ -24,13 +24,12 @@ use super::pd_protocol::{DpPlacement, PdProtocol, PdRendezvous};
 use crate::{
     middleware::{RequestId, TenantRequestMeta},
     routers::{
-        common::placement::Placed,
         error,
         grpc::{
             backend_client::{connected_backend_client, BackendClient},
             context::{
                 stage_output, AttemptStamp, ClientSelection, EncodeOutputs, ExecutionPlan,
-                RequestContext, RequestType, RoutingSnapshot, WorkerSelection,
+                RequestContext, RequestType, WorkerSelection,
             },
             multimodal::{
                 assemble_media_refs, assemble_multimodal_data,
@@ -559,36 +558,23 @@ impl ToolConstraintStamp {
 pub(crate) struct CopyStamp(
     pub(crate) super::cache_partition::CachePartitionDemand,
     pub(crate) super::ContextRequirements,
-    Option<SamplingDefaultsMask>,
-    Option<SamplingBaseline>,
-    Option<ToolConstraintStamp>,
+    pub(crate) Option<SamplingDefaultsMask>,
+    pub(crate) Option<SamplingBaseline>,
 );
 
 impl CopyStamp {
-    pub(crate) fn of(s: &AttemptStamp, r: &RoutingSnapshot) -> Self {
-        Self(
-            r.cache_partition,
-            r.context_requirements,
-            s.sampling_mask,
-            s.sampling_baseline.clone(),
-            s.tool_constraint.clone(),
-        )
-    }
-
-    pub(crate) fn restamp(&self, req: &mut ProtoGenerateRequest, w: &Arc<dyn Worker>) -> bool {
+    pub(crate) fn restamp(self, req: &mut ProtoGenerateRequest, w: &Arc<dyn Worker>) {
         if let Some(r) = w.dp_rank() {
             req.set_data_parallel_rank(r as i32);
         }
-        let ws = WorkerSelection::Single {
-            worker: Placed::from(Arc::clone(w)),
-        };
         if let (Some(m), Some(b)) = (self.2, &self.3) {
-            if b.restore_masked(req, m).is_err() {
-                return false;
+            if b.restore_masked(req, m).is_ok() {
+                let ws = WorkerSelection::Single {
+                    worker: Arc::clone(w).into(),
+                };
+                apply_sampling_defaults_with_mask(req, m, Some(&ws));
             }
-            apply_sampling_defaults_with_mask(req, m, Some(&ws));
         }
-        self.4.as_ref().is_none_or(|t| t.restamp(req, &ws).is_ok())
     }
 }
 

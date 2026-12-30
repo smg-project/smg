@@ -2737,7 +2737,7 @@ bindings[0].shadow: sending a request's copy to other workers is not in this bui
 
 An SMG gateway sends the copies of requests that it places on single workers, over HTTP or over gRPC.
 The words above are what a program that sends none answers.
-That is a gateway under a controller, one whose only router serves pairs or a provider, and the standalone controller.
+That is a gateway under a controller, one whose only router serves pairs, direct ZMQ or a provider, and the standalone controller.
 A program that embeds the engine can send copies too: [The embedding page](embedding.md#keys-and-compare-profiles-a-hosts-calls) says how.
 
 With `--api-key`, a worker that the gateway's flags or its discovery name is registered with that key, which is the one that clients send.
@@ -2813,10 +2813,11 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - A request whose body names no model or resolves to `unknown`, as a `/generate` without `model`, gets none, and counts as `unjudged`.
   Copying a model-less request where one model is served is tracked in #14988.
 
-- Embeddings, rerank, classify, Responses, decisions, `/v1/systemone`, gRPC `/v1/messages`, multi-prompt gRPC batches, gRPC audio transcriptions and token counts get none, and neither does a request of an `InferencePool`.
+- Embeddings, rerank, classify, Responses, decisions, `/v1/systemone`, gRPC `/v1/messages`, multi-prompt gRPC batches, gRPC audio transcriptions and token counts get none.
+  Neither does an `InferencePool` request, a gRPC request with a grammar constraint, or a direct-ZMQ request under `--enable-igw` (#15034).
   Each is counted.
 
-- Realtime sessions, direct-ZMQ gateways and HTTP audio uploads get none, and are not counted yet.
+- Realtime sessions and HTTP audio uploads get none, and are not counted yet.
   Nor is an HTTP body over `--max-buffered-request-bytes`, which the gateway passes on unread.
 
 - Over HTTP, under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
