@@ -10636,15 +10636,7 @@ fn woken_defers_reentrant_load_panic_past_file_lock() {
 
 #[test]
 fn wake_deferred_orders_defers_reentrant_load_panic_past_file_lock() {
-    let load_limits = json!({
-        "single": [{
-            "limit": 100,
-            "metrics": [
-                { "name": "sent.tokens", "multiplier": 1.0 },
-                { "name": "candidate.in_flight", "multiplier": 10.0 },
-            ],
-        }]
-    });
+    let load_limits = first_fit_tokens_in_flight_limits();
     let queues = json!([
         {
             "priority": -50,
@@ -10807,15 +10799,7 @@ fn waited_defers_reentrant_load_panic_past_file_lock() {
 
 #[test]
 fn handed_defers_reentrant_load_panic_past_file_lock() {
-    let load_limits = json!({
-        "single": [{
-            "limit": 100,
-            "metrics": [
-                { "name": "sent.tokens", "multiplier": 1.0 },
-                { "name": "candidate.in_flight", "multiplier": 10.0 },
-            ],
-        }]
-    });
+    let load_limits = first_fit_tokens_in_flight_limits();
     let queues = json!([
         {
             "priority": -100,
@@ -11510,12 +11494,13 @@ fn assert_reload_defers_load_panic<P: Send + 'static>(
 
         let staffing = staff_reloaded_document_behind_store(engine, Arc::clone(&list));
         let dropped_unlocked = Arc::new(AtomicBool::new(false));
-        let payload =
-            parking_lot::Mutex::new(Some(make_payload(engine, Arc::clone(&dropped_unlocked))));
+        let dropped_cb = Arc::clone(&dropped_unlocked);
+        // Built only inside the hook so an unfired hook leaves `dropped_unlocked` false.
+        let make_payload = std::cell::Cell::new(Some(make_payload));
         let hook = on_worker_load(move |_| {
             if engine.tickets.file_locked() {
-                if let Some(p) = payload.lock().take() {
-                    panic_any(p);
+                if let Some(make) = make_payload.take() {
+                    panic_any(make(engine, Arc::clone(&dropped_cb)));
                 }
             }
         });
