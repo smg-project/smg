@@ -55,7 +55,7 @@ pub struct MeshServerHandler {
 
 impl MeshServerHandler {
     /// Whether the gossip loop has sought its peers: the first dial of every
-    /// join peer's socket has ended, answered or failed, or the table holds another
+    /// join peer (a name's lookup too) has ended, answered or failed, or the table holds another
     /// live member. True from the start with no join peer.
     pub fn peers_sought(&self) -> bool {
         self.peers_sought.load(Ordering::Acquire)
@@ -163,6 +163,7 @@ pub struct MeshServerBuilder {
     bind_addr: SocketAddr,
     advertise_addr: SocketAddr,
     init_peers: Vec<SocketAddr>,
+    init_peer_names: Vec<String>,
     mtls_manager: Option<Arc<MTLSManager>>,
 }
 
@@ -189,8 +190,16 @@ impl MeshServerBuilder {
             bind_addr,
             advertise_addr,
             init_peers,
+            init_peer_names: Vec::new(),
             mtls_manager: None,
         }
+    }
+
+    /// Adds join peers by `host:port` name. Each is looked up again and again, and the addresses
+    /// that no live member holds are dialed.
+    pub fn with_init_peer_names(mut self, names: Vec<String>) -> Self {
+        self.init_peer_names = names;
+        self
     }
 
     pub fn with_mtls(mut self, mtls_config: MTLSConfig) -> Self {
@@ -203,7 +212,8 @@ impl MeshServerBuilder {
         let partition_detector = Arc::new(PartitionDetector::default());
         let mesh_kv = Arc::new(MeshKV::new(self.self_name.clone()));
         let dialer = Dialer::new(self.mtls_manager.clone());
-        let peers_sought = Arc::new(AtomicBool::new(self.init_peers.is_empty()));
+        let no_join_peer = self.init_peers.is_empty() && self.init_peer_names.is_empty();
+        let peers_sought = Arc::new(AtomicBool::new(no_join_peer));
         let (membership_tx, _) = watch::channel(0u64);
         let membership_tx = Arc::new(membership_tx);
         (
@@ -213,6 +223,7 @@ impl MeshServerBuilder {
                 bind_addr: self.bind_addr,
                 advertise_addr: self.advertise_addr,
                 init_peers: self.init_peers.clone(),
+                init_peer_names: self.init_peer_names.clone(),
                 signal_rx,
                 partition_detector: Some(partition_detector.clone()),
                 dialer: Arc::clone(&dialer),
@@ -255,6 +266,7 @@ pub struct MeshServer {
     bind_addr: SocketAddr,
     advertise_addr: SocketAddr,
     init_peers: Vec<SocketAddr>,
+    init_peer_names: Vec<String>,
     signal_rx: watch::Receiver<bool>,
     partition_detector: Option<Arc<PartitionDetector>>,
     dialer: Arc<Dialer>,
@@ -284,6 +296,7 @@ impl MeshServer {
             Arc::clone(&self.dialer),
             Arc::clone(&self.peers_sought),
         )
+        .with_init_peer_names(self.init_peer_names.clone())
         .with_mesh_kv(self.mesh_kv.clone())
         .with_membership_watch(Arc::clone(&self.membership_tx))
     }
