@@ -1375,6 +1375,11 @@ fn keep_telemetry(
 /// A pushed record is sampled this much before its receipt on top of its own
 /// `age_ms`: the servicer-to-gateway one-way latency.
 pub(crate) const PUSHED_ONE_WAY_MARGIN: Duration = Duration::from_millis(20);
+pub(crate) fn pushed_count_at(w: &dyn Worker, at: Instant, sent_by: Instant) -> Instant {
+    let m = PUSHED_ONE_WAY_MARGIN * u32::from(*w.connection_mode() != ConnectionMode::Zmq);
+    let b = at.min(sent_by);
+    b.checked_sub(m).unwrap_or(b)
+}
 const PUSHED_PUBLISH_WINDOW: Duration = Duration::from_millis(20);
 const POLLED_PUBLISH_WINDOW: Duration = PUSHED_PUBLISH_WINDOW;
 
@@ -1631,9 +1636,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 .then_some(observe_at)
                 .filter(|&obs| obs != sampled_at);
             stated.alone = alone;
-            let pending = record.prefill_pending().filter(|_| alone);
-            let pending = pending.map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
-            report.loads[at].prefill_pending = pending.map(|tokens| (tokens, base, received_at));
+            if let Some(s) = &runtime {
+                let at = pushed_count_at(worker.as_ref(), received_at, sent_by);
+                s.state_unread(record.prefill_pending().filter(|_| alone).map(|t| (t, at)));
+            }
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
@@ -1704,18 +1710,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 .iter_mut()
                 .for_each(|s| s.verification = RankVerification::Unattested);
             file.sync_rank_count();
-        }
-    }
-
-    /// Forgets, for the next poll's report, what `worker` stated in its pushes alone on a stream
-    /// whose last record was received at `last`. What a later stream stated stands.
-    pub fn end_pushed_stream(&self, worker: &Arc<dyn Worker>, last: Instant) {
-        let mut reports = self.pushed_reports.lock();
-        let file = reports
-            .get_mut(worker.url())
-            .filter(|file| file.pushed_by(worker));
-        for row in file.into_iter().flat_map(|file| &mut file.report.loads) {
-            row.prefill_pending = row.prefill_pending.filter(|&(.., at)| at > last);
         }
     }
 
@@ -2017,9 +2011,7 @@ impl<G: Generation> WorkerMonitor<G> {
             let keep_excluded = slot.is_some() && sample.excluded.is_some_and(|(v, _)| v > version);
             if !keep_excluded && !sample.keeps_rank(version, newer) {
                 if let Some(i) = slot {
-                    let polled_row = &mut load.loads[i];
-                    // Pushed at each change and in no answer: it stands while its stream is up.
-                    polled_row.prefill_pending = row.prefill_pending;
+                    let polled_row = &load.loads[i];
                     row.clone_from(polled_row);
                     let at = *row.sampled_at.get_or_insert(received);
                     let pushed_width =
@@ -2302,6 +2294,9 @@ impl<G: Generation> WorkerMonitor<G> {
                     outcomes.push((worker, LoadOutcome::Empty));
                     continue;
                 }
+                if let Some(s) = worker.runtime_state().filter(|_| load.dp_rank_count > 1) {
+                    s.state_unread(None);
+                }
                 let load = Arc::new(load);
                 let mut report =
                     LoadOutcome::report_with_observe(Arc::clone(&load), &merge.placeholder_observe)
@@ -2512,7 +2507,6 @@ impl<G: Generation> WorkerMonitor<G> {
                         }
                         has_pushed =
                             file.is_some() && (merged.pushed > 0 || pushed_count || file_floored);
-                        has_pushed |= load.loads[0].prefill_pending.is_some();
                     }
                 }
             }

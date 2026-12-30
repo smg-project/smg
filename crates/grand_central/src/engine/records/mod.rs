@@ -11,7 +11,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::BTreeMap,
     mem,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64},
     ptr,
     rc::Rc,
     sync::{
@@ -27,7 +27,7 @@ use rustc_hash::FxHashMap;
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
-    runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
+    runtime::{any_unread, DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
 
@@ -399,7 +399,31 @@ impl<'a> Live<'a> {
             .loads
             .is_some_and(|loads| report_into(worker, loads, self.clock, row, window));
         self.stamp(row);
+        self.stamp_unread(worker.runtime_state().as_ref(), row);
         reported
+    }
+    fn stamp_unread(&self, state: Option<&Arc<WorkerRuntime>>, row: &mut Candidate) {
+        if any_unread() {
+            self.write_unread(state, row);
+        }
+    }
+    #[cold]
+    fn write_unread(&self, state: Option<&Arc<WorkerRuntime>>, row: &mut Candidate) {
+        if let Some(load) = row.load.as_mut().filter(|_| row.role == Role::Single) {
+            load.unread = state.and_then(|s| s.unread()).and_then(|(t, at)| {
+                let c = self.clock.micros_from_anchor(at)?;
+                let lead = c.saturating_sub(row.load_sampled_at_micros) >> 12;
+                let low = (lead as u32).max(u32::from(t == 0));
+                (lead < 256).then(|| NonZeroU32::new(t.min(0xFF_FFFF) << 8 | low))?
+            });
+        }
+    }
+    fn stamp_all(&self, rows: &mut [Candidate], states: &[Arc<WorkerRuntime>]) {
+        if any_unread() {
+            for (r, s) in rows.iter_mut().zip(states) {
+                self.write_unread(Some(s), r);
+            }
+        }
     }
 
     #[inline(always)]
@@ -553,7 +577,6 @@ fn apply_scored_row(scored: &ScoredRow, sampled_at_micros: u64, row: &mut Candid
     ));
     row.load_sampled_at_micros = sampled_at_micros;
     row.load_publication = scored.publication.get();
-    row.unread_lead = scored.summary.unread_lead;
 }
 
 #[inline(always)]
@@ -571,7 +594,6 @@ fn apply_scored_row_regular<const STAMPS: bool>(
     row.load = Some(load_row_regular(&scored.summary, report_age_ms));
     row.load_sampled_at_micros = sampled_at_micros;
     row.load_publication = scored.publication.get();
-    row.unread_lead = scored.summary.unread_lead;
 }
 
 /// `worker`'s scored row. The running window its snapshot keeps, scored or not, goes into `row`.
@@ -711,8 +733,6 @@ struct Reported {
     since_micros: u64,
     rows: Box<[Candidate]>,
     all: bool,
-    /// A `single` worker's report leaves its unread prompts out, so no whole pass compares by them.
-    silent: bool,
     cells: SignalCells,
     /// The number these rows are known by ([`serial`]): what a thread's
     /// rows name them by where they were copied from them ([`Standing`]).
@@ -1393,7 +1413,7 @@ impl PoolRecords {
         kept: &'a mut KeptRows,
         prep: KeptPrep,
     ) -> (&'a mut [Candidate], bool) {
-        if let KeptPrep::Standing(reported) = prep {
+        if let (false, KeptPrep::Standing(reported)) = (any_unread(), prep) {
             if live.rest && kept.rested && (live.loads.is_none() || !live.stamps()) {
                 return (kept.rows.as_mut_slice(), reported);
             }
@@ -1450,6 +1470,7 @@ impl PoolRecords {
                 }),
             }
         }
+        live.stamp_all(rows, &self.states);
         (rows.as_mut_slice(), reported)
     }
 
@@ -1516,6 +1537,7 @@ impl PoolRecords {
                                 workers, live, rows, stands, counted, reported, of,
                             );
                         }
+                        live.stamp_all(rows, &self.states);
                         reported.all
                     }
                     None => {
@@ -1625,11 +1647,6 @@ impl PoolRecords {
                     row
                 }));
             }
-            if reported.silent {
-                rows.iter_mut()
-                    .filter_map(|row| row.load.as_mut())
-                    .for_each(|load| load.unread = None);
-            }
         }
     }
 
@@ -1690,6 +1707,7 @@ impl PoolRecords {
                     if stamps {
                         live.stamp(row);
                     }
+                    live.stamp_unread(Some(state), row);
                 }
             }
             None => {
@@ -1737,7 +1755,6 @@ impl PoolRecords {
             return None;
         }
         let mut all = true;
-        let mut silent = false;
         let scored_table = loads.scored_rows();
         let rows = self
             .fixed
@@ -1764,8 +1781,6 @@ impl PoolRecords {
                 } else {
                     all = false;
                 }
-                let leaves_out = |load: LoadRow| load.unread.is_none();
-                silent |= row.role == Role::Single && row.load.is_some_and(leaves_out);
                 row
             })
             .collect();
@@ -1778,7 +1793,6 @@ impl PoolRecords {
             since_micros: live.now_micros,
             rows,
             all,
-            silent,
             cells,
             serial: serial(),
         });
@@ -1882,6 +1896,7 @@ impl PoolRecords {
                 }
             }
         }
+        live.stamp_unread(self.states.get(at), &mut row);
         Some(row)
     }
 
@@ -2087,7 +2102,7 @@ impl<'a> Singly<'a> {
 
     #[inline(always)]
     fn held_simple_rows(&self) -> Option<&[Candidate]> {
-        if !self.live.rest && self.simple && !self.live.stamps() {
+        if !self.live.rest && self.simple && !self.live.stamps() && !any_unread() {
             self.held
                 .as_deref()
                 .and_then(|held| held.as_deref())
@@ -2136,6 +2151,7 @@ impl<'a> Singly<'a> {
             && !self.live.row.window()
             && self.handles.len() == self.workers.len()
             && origin != i64::MIN
+            && !any_unread()
         {
             self.scored_table.map(|table| (table, origin))
         } else {
@@ -2379,6 +2395,7 @@ impl<'a> Singly<'a> {
             *row = *reported;
             self.write_live::<REST>(at, worker, row);
             self.live.age(row);
+            self.live.stamp_unread(self.handles.get(at), row);
         } else {
             *row = *fixed;
             self.write_live::<REST>(at, worker, row);
@@ -2425,6 +2442,7 @@ impl<'a> Singly<'a> {
             } else {
                 self.apply_slow_report(worker, row);
             }
+            self.live.stamp_unread(self.handles.get(at), row);
         }
     }
 }

@@ -9,6 +9,12 @@ use std::{
 };
 
 use parking_lot::{Mutex, MutexGuard};
+#[cfg(feature = "in-process")]
+pub(crate) use smg_worker::runtime::any_unread;
+#[cfg(not(feature = "in-process"))]
+pub(crate) const fn any_unread() -> bool {
+    true
+}
 
 use crate::{
     engine::view::{tokens_or_text, WorkerId},
@@ -170,7 +176,7 @@ impl Dispatches {
 /// another lane. Spare 24 bytes (`ended`) hold, in lanes 0..7: ended sends ([`Ended`]), what the
 /// far bound let go ([`RankCredit::gone`]), copy mark (`RankCredit::copied`),
 /// [`RankCredit::released_through`], ended-request test words (`RankCredit::told`), and the told
-/// delay (`RankCredit::told_delay`) and generation; in lane 7, [`RankCredit::holds_behind`]'s word.
+/// delay (`RankCredit::told_delay`) and generation. A send/end reads `copied` after `copy_told`.
 #[derive(Debug, Default)]
 #[repr(align(64))]
 struct DispatchLane {
@@ -403,9 +409,10 @@ impl RankCredit {
         let at = lane_of_this_thread();
         let mut dispatches = self.lanes[at].dispatches.lock();
         dispatches.hold(at_micros, size);
-        // Ahead of the held word, so a reader that finds the send there finds its instant.
-        let newest = &self.lanes[7].ended.since;
-        newest.fetch_max(at_micros, Ordering::Release);
+        if any_unread() {
+            let w = &self.lanes[7].ended.since;
+            w.fetch_max(at_micros, Ordering::Release);
+        }
         // `SeqCst`: a load limit reads this word behind its store of its table of senders, and a
         // send reads that table behind this add, so one side finds the other's write.
         let held = self
@@ -784,14 +791,12 @@ impl RankCredit {
             self.hold_lane(at, sends);
         }
         self.hold_ended(*ended);
-        let newest = &self.lanes[7].ended.since;
-        newest.store(self.newest_held(), Ordering::Release);
+        let w = &self.lanes[7].ended.since;
+        w.store(self.newest_held(), Ordering::Release);
     }
-
-    /// `false` if no send that the row holds was made later than `at_micros`.
-    #[inline(always)]
     pub(crate) fn holds_behind(&self, at_micros: u64) -> bool {
-        self.lanes[7].ended.since.load(Ordering::Acquire) > at_micros
+        let newest = self.lanes[7].ended.since.load(Ordering::Acquire);
+        newest == 0 || newest > at_micros
     }
 
     #[inline(always)]

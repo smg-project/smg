@@ -1,4 +1,4 @@
-use std::{num::NonZeroU32, time::Duration};
+use std::time::Duration;
 
 use smg_worker::worker::SchedulerLoadSnapshot;
 
@@ -916,19 +916,4 @@ async fn equal_age_buffered_burst_reports_carry_distinct_revisions() {
         "equal-age report with new running count must not be deduplicated"
     );
     assert_eq!(r2.loads[0].num_running_reqs, 5);
-}
-
-#[test]
-fn both_writers_of_a_single_row_hand_on_its_unread_prompts() {
-    let mut summary = ScoredSummary::default();
-    for stated in [None, NonZeroU32::new(1), NonZeroU32::new(9_001)] {
-        summary.unread = stated;
-        let row = |role| load_row_of(&summary, role, SignalSource::Events).unread;
-        assert_eq!(row(Role::Single), stated);
-        assert_eq!(load_row_regular(&summary, 0).unread, stated);
-        assert_eq!(
-            [Role::Prefill, Role::Decode, Role::Encode].map(row),
-            [None; 3]
-        );
-    }
 }

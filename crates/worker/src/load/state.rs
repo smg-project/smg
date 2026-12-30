@@ -2606,7 +2606,6 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
                         && o.sampled_at == n.sampled_at
                         && o.verdict_excluded == n.verdict_excluded
                         && o.is_placeholder == n.is_placeholder
-                        && o.prefill_pending == n.prefill_pending
                         && o.num_running_reqs == n.num_running_reqs
                         && o.num_waiting_reqs == n.num_waiting_reqs
                         && o.num_waiting_uncached_tokens == n.num_waiting_uncached_tokens

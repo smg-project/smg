@@ -1901,34 +1901,3 @@ async fn pushed_records_forwards_stream_retired_to_withdraw_pushed_load() {
     assert!(replica.stopped().await);
     replica.pushed.stream_retired(&worker);
 }
-
-#[tokio::test(start_paused = true)]
-async fn what_a_worker_states_in_its_pushes_alone_stands_until_their_stream_ends() {
-    let mut replica = Replica::new();
-    replica.register(facts(A));
-    replica.role.send_replace(Some(1));
-    replica.poll_queue(Some(1)).await;
-    let registry = replica.workers.objects().registry();
-    let worker = registry.get_by_url(A).expect("the row's object");
-    let record = EngineLoad {
-        waiting_requests: 2,
-        dp_rank_count: Some(1),
-        dp_rank_mask: Some(0b1),
-        prefill_pending_tokens: Some(9_000),
-        ..EngineLoad::default()
-    };
-    let now = time::Instant::now().into_std();
-    Arc::clone(&replica.pushed).push_load(&worker, 0, &record, now);
-    let pending = |replica: &Replica| {
-        let loads = replica.loads.borrow();
-        let row = loads.scored_row_for(worker.as_ref()).expect("a scored row");
-        let more = row.summary.unread;
-        more.map(|more| more.get() - 1)
-    };
-    replica.poll_queue(Some(3)).await;
-    assert_eq!(pending(&replica), Some(9_000));
-    replica.pushed.stream_ended(&worker, now);
-    replica.poll_queue(Some(4)).await;
-    assert_eq!(pending(&replica), None);
-    assert!(replica.stopped().await);
-}

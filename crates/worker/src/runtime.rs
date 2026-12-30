@@ -151,7 +151,7 @@ use crate::{
         port::ResyncReason,
         stats::{KvBatchDisposition, KvEventStats, KvEventTotals, KvGapOutcome},
     },
-    load::state::{decode_member_tag, LoadKey},
+    load::state::{decode_member_tag, load_clock_packed, LoadKey},
     worker::{WorkerStatus, WorkerType},
 };
 
@@ -957,6 +957,11 @@ impl LoadTimeline {
     }
 }
 
+static ANY_UNREAD: AtomicBool = AtomicBool::new(false);
+#[inline(always)]
+pub fn any_unread() -> bool {
+    ANY_UNREAD.load(Ordering::Acquire)
+}
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
@@ -982,6 +987,7 @@ pub struct WorkerRuntime {
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     drained_at: AtomicU64,
+    unread: AtomicU64,
     /// Serializes liveness's moves of the veto and `engine_stalled`. Taken inside the load
     /// monitor's reports lock, the registry's mutation lock, and the collector's slot lock,
     /// outside `publish_lock` and `prefill`.
@@ -1674,6 +1680,7 @@ impl WorkerRuntime {
             worker_routing_key_load: WorkerRoutingKeyLoad::new(url),
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
+            unread: AtomicU64::new(0),
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
             published_state: AtomicU8::new(0),
@@ -3185,6 +3192,27 @@ impl WorkerRuntime {
         self.processed_counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn state_unread(&self, stated: Option<(u64, Instant)>) {
+        let w = stated.map_or(0, |(t, at)| {
+            let ms = load_clock_packed(at).map_or(0, |p| (p >> 10).max(0) as u64 / 1_000);
+            ms.min(u64::MAX >> 26) << 26 | (t.min((1 << 26) - 2) + 1)
+        });
+        if w != 0 && !ANY_UNREAD.load(Ordering::Relaxed) {
+            ANY_UNREAD.store(true, Ordering::Release);
+        }
+        self.unread.store(w, Ordering::Release);
+    }
+    pub fn forget_unread_through(&self, at: Instant) {
+        let cut = load_clock_packed(at).map_or(0, |p| (p >> 10).max(0) as u64 / 1_000);
+        let ok = |w: u64| (w >> 26 <= cut).then_some(0);
+        let u = &self.unread;
+        let _ = u.try_update(Ordering::Release, Ordering::Relaxed, ok);
+    }
+    pub fn unread(&self) -> Option<(u32, i64)> {
+        let w = self.unread.load(Ordering::Acquire);
+        let t = (w % (1 << 26)).checked_sub(1)?;
+        Some((t as u32, ((w >> 26) as i64 * 1_000) << 10))
+    }
     pub fn is_overloaded(&self) -> bool {
         self.facts().overloaded()
     }

@@ -7931,7 +7931,6 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "schemars 1.2.2",
- "scopeguard",
  "serde",
  "serde_json",
  "serde_with",

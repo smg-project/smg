@@ -1,6 +1,10 @@
 use super::*;
 use crate::{
-    load::{scored::ScoredSummary, state::LoadUpdate},
+    load::{
+        monitor::PUSHED_ONE_WAY_MARGIN,
+        state::{load_clock_packed, LoadUpdate},
+    },
+    runtime::WorkerRuntime,
     test_support::no_health_check,
 };
 
@@ -1136,6 +1140,59 @@ async fn stale_busy_push_with_fresh_idle_push_demotes_to_admission_only_on_failu
     );
 }
 
+/// A one-rank worker with a count of 9,000 unread prompt tokens pushed at `received`.
+fn counted_worker(received: Instant) -> (Arc<WorkerMonitor>, Arc<dyn Worker>, Arc<WorkerRuntime>) {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode("grpc://unread.invalid:50051", "m", ConnectionMode::Grpc);
+    registry.register(Arc::clone(&worker)).expect("register");
+    let record = common::EngineLoad {
+        dp_rank_count: Some(1),
+        dp_rank_mask: Some(0b1),
+        prefill_pending_tokens: Some(9_000),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &record, received);
+    let state = worker.runtime_state().expect("a runtime");
+    (monitor, worker, state)
+}
+
+#[tokio::test]
+async fn a_pushed_count_of_unread_prompts_is_dated_as_the_sample_beside_it() {
+    let received = Instant::now() + Duration::from_secs(1);
+    let (monitor, worker, state) = counted_worker(received);
+    let packed = load_clock_packed(received - PUSHED_ONE_WAY_MARGIN).expect("an instant");
+    let ms = (packed >> 10) / 1_000;
+    assert_eq!(state.unread(), Some((9_000, (ms * 1_000) << 10)));
+    let record = common::EngineLoad {
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b11),
+        prefill_pending_tokens: Some(9_000),
+        ..Default::default()
+    };
+    monitor.apply_pushed_load(&worker, 0, &record, received + Duration::from_millis(1));
+    assert_eq!(state.unread(), None, "a servicer of two ranks");
+}
+
+#[tokio::test]
+async fn a_poll_answer_of_several_ranks_forgets_the_count_of_one() {
+    let asked = Instant::now() + Duration::from_secs(1);
+    let (monitor, worker, state) = counted_worker(asked);
+    for (at, listed) in [(5, vec![0]), (10, vec![0, 1])] {
+        state.state_unread(Some((9_000, asked)));
+        let rank = |dp_rank| SchedulerLoadSnapshot {
+            dp_rank,
+            ..Default::default()
+        };
+        let answer = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: listed.iter().map(|&at| rank(at)).collect(),
+            ..Default::default()
+        };
+        publish_poll_at(&monitor, &worker, asked + Duration::from_millis(at), answer);
+        assert_eq!(state.unread(), None, "ranks {listed:?} of two");
+    }
+}
+
 #[tokio::test]
 async fn remap_poll_merge_recomputes_sampled_at_after_final_exclusions() {
     let (registry, monitor) = build_monitor();
@@ -1737,151 +1794,4 @@ async fn an_estimate_of_no_waiting_tokens_does_not_say_when_it_was_observed() {
     });
     let margin = PUSHED_ONE_WAY_MARGIN.as_millis() as u8;
     assert_eq!(leads, [margin, 0, margin, 0]);
-}
-
-fn unread_record(tokens: Option<u32>) -> common::EngineLoad {
-    common::EngineLoad {
-        running_requests: 3,
-        dp_rank_count: Some(1),
-        dp_rank_mask: Some(0b1),
-        prefill_pending_tokens: tokens,
-        ..Default::default()
-    }
-}
-
-/// The unread prompt tokens of `worker`'s scored row, and how long after its sample they were read.
-fn unread_of(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>) -> Option<(u32, u8)> {
-    let snap = monitor.load_snapshot();
-    let row = snap.scored_row_for(worker.as_ref()).expect("a scored row");
-    let ScoredSummary {
-        unread,
-        unread_lead,
-        ..
-    } = row.summary;
-    unread.map(|more| (more.get() - 1, unread_lead))
-}
-
-/// A complete answer of one rank, sampled when it was asked.
-fn one_rank_poll(asked: Instant) -> WorkerLoadResponse {
-    WorkerLoadResponse {
-        dp_rank_count: 1,
-        sampled_at: Some(asked),
-        loads: vec![SchedulerLoadSnapshot::default()],
-        ..Default::default()
-    }
-}
-
-#[tokio::test]
-async fn a_row_states_the_unread_prompts_of_a_rank_stated_alone() {
-    let (registry, monitor) = build_monitor();
-    let masked = |ranks, tokens| common::EngineLoad {
-        dp_rank_mask: ranks,
-        ..unread_record(Some(tokens))
-    };
-    let alone = |tokens| (0, unread_record(tokens));
-    type Case = (Vec<(i32, common::EngineLoad)>, Option<u32>);
-    let cases: [Case; 8] = [
-        (vec![alone(Some(9_000))], Some(9_000)),
-        (vec![alone(Some(0))], Some(0)),
-        (vec![alone(Some(u32::MAX))], Some(u32::MAX - 1)),
-        (vec![alone(None)], None),
-        // The servicer counts over all its ranks.
-        (vec![(0, masked(Some(0b11), 9_000))], None),
-        (vec![(0, masked(None, 9_000))], None),
-        (
-            vec![alone(Some(9_000)), (1, masked(Some(0b10), 9_000))],
-            Some(9_000),
-        ),
-        (vec![alone(Some(9_000)), alone(None)], None),
-    ];
-    let t0 = Instant::now();
-    for (i, (pushes, stated)) in cases.into_iter().enumerate() {
-        let url = format!("grpc://unread-{i}.invalid:50051");
-        let worker = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
-        registry.register(Arc::clone(&worker)).expect("register");
-        for (at, (rank, record)) in (0..).zip(&pushes) {
-            monitor.apply_pushed_load(&worker, *rank, record, t0 + Duration::from_millis(at));
-        }
-        monitor.flush_pushed();
-        let unread = unread_of(&monitor, &worker).map(|(tokens, _)| tokens);
-        assert_eq!(unread, stated, "case {i}: {pushes:?}");
-    }
-}
-
-#[tokio::test]
-async fn unread_prompts_stand_across_polls_until_the_stream_that_stated_them_ends() {
-    let (registry, monitor) = build_monitor();
-    let worker = worker_with_mode(
-        "grpc://unread-stands.invalid:50051",
-        "llama-3",
-        ConnectionMode::Grpc,
-    );
-    registry.register(Arc::clone(&worker)).expect("register");
-    let first = Instant::now();
-    let [polled, second] = [5, 10].map(|ms| first + Duration::from_millis(ms));
-    let poll = |asked| publish_poll_at(&monitor, &worker, asked, one_rank_poll(asked));
-    let tokens = || unread_of(&monitor, &worker).map(|(tokens, _)| tokens);
-
-    monitor.apply_pushed_load(&worker, 0, &unread_record(Some(9_000)), first);
-    monitor.flush_pushed();
-    monitor.apply_pushed_load(&worker, 0, &unread_record(Some(5_000)), second);
-    poll(polled);
-    assert_eq!(tokens(), Some(5_000), "pushed behind the poll's ask");
-    poll(second + Duration::from_millis(20));
-    assert_eq!(
-        unread_of(&monitor, &worker),
-        Some((5_000, 0)),
-        "no push says that it changed, and the poll's sample is the later one"
-    );
-    monitor.end_pushed_stream(&worker, first);
-    poll(second + Duration::from_millis(40));
-    assert_eq!(tokens(), Some(5_000), "a later stream stated it");
-    monitor.end_pushed_stream(&worker, second);
-    poll(second + Duration::from_millis(60));
-    assert_eq!(tokens(), None, "its own stream ended");
-}
-
-#[tokio::test]
-async fn a_replayed_push_does_not_bring_back_the_unread_prompts_of_an_ended_stream() {
-    let (registry, monitor) = build_monitor();
-    let worker = worker_with_mode(
-        "grpc://unread-replay.invalid:50051",
-        "llama-3",
-        ConnectionMode::Grpc,
-    );
-    registry.register(Arc::clone(&worker)).expect("register");
-    let asked = Instant::now() + Duration::from_secs(1);
-    let received = asked + Duration::from_millis(5);
-    monitor.apply_pushed_load(&worker, 0, &unread_record(Some(9_000)), received);
-    monitor.flush_pushed();
-    assert!(unread_of(&monitor, &worker).is_some());
-    // The poll was asked ahead of the push, so its answer publishes that push again.
-    monitor.end_pushed_stream(&worker, received);
-    publish_poll_at(&monitor, &worker, asked, one_rank_poll(asked));
-    assert_eq!(unread_of(&monitor, &worker), None);
-}
-
-#[tokio::test]
-async fn retiring_behind_an_eviction_withdraws_a_poll_that_kept_the_pushed_unread_prompts() {
-    let (registry, monitor) = build_monitor();
-    for (stated, withdrawn) in [(Some(9_000), true), (None, false)] {
-        let url = format!("grpc://unread-evicted-{withdrawn}.invalid:50051");
-        let worker = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
-        registry.register(Arc::clone(&worker)).expect("register");
-        let pushed = Instant::now();
-        monitor.apply_pushed_load(&worker, 0, &unread_record(stated), pushed);
-        monitor.flush_pushed();
-        let asked = pushed + Duration::from_secs(1);
-        publish_poll_at(&monitor, &worker, asked, one_rank_poll(asked));
-        let kept = unread_of(&monitor, &worker).map(|(tokens, _)| tokens);
-        assert_eq!(kept, stated);
-
-        worker.set_status(WorkerStatus::NotReady);
-        monitor.evict_worker_loads(&worker);
-        worker.set_status(WorkerStatus::Ready);
-        monitor.flush_pending_evictions();
-        monitor.retire_pushed_loads(&worker);
-        let gone = monitor.load_snapshot().sample_for(&worker).is_none();
-        assert_eq!(gone, withdrawn, "{stated:?}");
-    }
 }

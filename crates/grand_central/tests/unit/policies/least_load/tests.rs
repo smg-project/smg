@@ -2871,18 +2871,25 @@ fn owed(ll: &LeastLoad, row: &Candidate) -> f32 {
     let (facts, report) = (RequestFacts::default(), row.load.expect("a report"));
     let pass = ll.sent.pass(&facts);
     let sends = pass.rows();
-    let (Ok(owed) | Err(owed)) = ll.owed_for::<false>(&facts, (row, &report), sends.entry(row), 256.0, None);
+    let (Ok(owed) | Err(owed)) =
+        ll.owed_for::<true>(&facts, (row, &report), sends.entry(row), 256.0, None);
     owed
 }
 
 /// A row sampled at 1,000 microseconds, whose unread prompts were counted at 41,960.
 fn reading(running: u32, unread: Option<u32>, in_flight: u32) -> Candidate {
+    #[cfg(feature = "in-process")]
+    {
+        use smg_worker::{runtime::WorkerRuntime, worker::WorkerStatus};
+        WorkerRuntime::new("grpc://unread-unit", WorkerStatus::Ready)
+            .state_unread(Some((1, std::time::Instant::now())));
+    }
     let mut row = candidate(0, in_flight);
     row.load = Some(LoadRow {
-        unread: unread.map(|tokens| std::num::NonZeroU32::MIN.saturating_add(tokens)),
+        unread: unread.and_then(|tokens| std::num::NonZeroU32::new(tokens << 8 | 10)),
         ..report(running, 0)
     });
-    (row.load_sampled_at_micros, row.unread_lead) = (1_000, 10);
+    row.load_sampled_at_micros = 1_000;
     row
 }
 
@@ -3006,6 +3013,24 @@ fn rows_are_compared_by_their_unread_prompts_only_if_each_with_a_report_states_t
         unread[at as usize] = None;
         let ll = LeastLoad::new(0.15, 1024, 2000.0);
         assert!(!as_silent(&ll, &pool(&ll, &unread), &all), "row {at}");
+    }
+}
+
+#[test]
+fn a_front_keeps_the_rule_of_the_whole_pass_behind_it() {
+    let (facts, ll) = (RequestFacts::default(), LeastLoad::new(0.15, 1024, 2000.0));
+    // The first reads 20,000 tokens and runs one answer; the second reads none and runs three.
+    let mut pool = [(1, Some(20_000)), (3, Some(0)), (1, None)].map(|(r, u)| reading(r, u, 0));
+    for (at, row) in (0..).zip(&mut pool) {
+        (row.position, row.id) = (at, candidate(at, 0).id);
+    }
+    for kept in [&[0, 1][..], &[0, 1, 2]] {
+        let mut whole = vec![0.0f32; kept.len()];
+        ll.score(&facts, &pool, kept, &mut whole);
+        let mut front = [0.0f32; 2];
+        ll.score_front(&facts, &pool, kept, &[0, 1], &mut front);
+        assert_eq!(front[0] > front[1], whole[0] > whole[1], "{kept:?}");
+        assert_eq!(front[1] > front[0], kept.len() == 2, "{kept:?}");
     }
 }
 

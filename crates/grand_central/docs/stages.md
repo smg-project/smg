@@ -220,7 +220,7 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 - A send made between the engine's sample and that count is in it already: it adds only what those tokens are too few to hold.
   A worker that holds sends on both sides of the count adds them all.
 
-- Workers are compared by it only if each one with a report states it: in a pass over the whole pool each `single` worker, in a draw each worker drawn.
+- Workers are compared by it only if each one compared that has a report states it: in a whole pass each worker it keeps, in a draw each worker drawn.
   Otherwise all of them are priced as if none stated it.
 
 - To that work each running request adds a quarter of `mean_prefill_tokens`, and so does each of this gateway's that neither the report nor those sends hold.

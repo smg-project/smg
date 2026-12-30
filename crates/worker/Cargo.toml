@@ -56,7 +56,6 @@ runtime = [
     "dep:quanta",
     "dep:reqwest",
     "dep:rustls",
-    "dep:scopeguard",
     "dep:thiserror",
     "dep:tokio",
     "dep:tonic",
@@ -96,7 +95,6 @@ reqwest = { workspace = true, optional = true, features = ["blocking", "http2", 
 rustc-hash = { version = "2", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 schemars.workspace = true
-scopeguard = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 serde_with.workspace = true

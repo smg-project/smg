@@ -160,11 +160,6 @@ pub struct ScoredSummary {
     /// How long after the sample instant a placeholder of a worker's only rank was observed, in
     /// milliseconds, if it holds waiting tokens and no count of requests; 0 for any other report.
     pub lone_estimate_lead_ms: u8,
-    /// One more than the prompt tokens of every request that has no output yet, from all clients of
-    /// the worker. `None` where its one rank's servicer does not state that rank alone.
-    pub unread: Option<NonZeroU32>,
-    /// How long after the sample they were counted, in whole steps of 4,096 microseconds up to 255.
-    pub unread_lead: u8,
 }
 
 impl ScoredSummary {
@@ -253,13 +248,6 @@ impl ScoredSummary {
             0
         };
         let ranks = counted.max(1) as f64;
-        let pending = match report.loads.as_slice() {
-            [rank] if counted == 1 => rank.prefill_pending,
-            _ => None,
-        };
-        let from = oldest.unwrap_or(sampled_at);
-        let read_at = pending.map_or(from, |(_, at, _)| at);
-        let lead = read_at.saturating_duration_since(from).as_micros();
         let summary = Self {
             running: narrow(running),
             queued: narrow(queued),
@@ -275,8 +263,6 @@ impl ScoredSummary {
             resident_counted: resident.is_some(),
             source: report.source,
             lone_estimate_lead_ms: 0,
-            unread: pending.map(|(tokens, ..)| NonZeroU32::MIN.saturating_add(tokens)),
-            unread_lead: (lead >> 12).min(255) as u8,
         };
         (summary, oldest.unwrap_or(sampled_at))
     }
@@ -316,17 +302,15 @@ pub struct ScoredRow {
 }
 
 #[derive(Clone, Copy)]
-#[repr(align(128))]
+#[repr(align(64))]
 pub(super) struct ScoredRowCell {
     pub(super) source_addr: usize,
     pub(super) row: ScoredRow,
 }
 
-// Keep every cell in one aligned pair of cache lines, which a core fetches together, so page
-// indexing shifts by 7 instead of multiplying.
-const _: () = assert!(
-    size_of::<Option<ScoredRowCell>>() == 128 && align_of::<Option<ScoredRowCell>>() == 128
-);
+// Keep every cell in one 64-byte cache line so page indexing shifts by 6 instead of multiplying.
+const _: () =
+    assert!(size_of::<Option<ScoredRowCell>>() == 64 && align_of::<Option<ScoredRowCell>>() == 64);
 
 impl ScoredRowCell {
     #[inline(always)]
