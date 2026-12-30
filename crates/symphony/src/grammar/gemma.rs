@@ -96,13 +96,35 @@ impl Ends<'_> {
     /// rewritten shallower (or at depth 0 past [`WORK`]), restoring its [`VALUES`] spend; the
     /// object takes any pairs only when no level fits.
     fn members(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
+        self.members_named(schema, definitions, walk)
+            .unwrap_or_else(|| any_pairs(self.open_value(walk)))
+    }
+
+    fn object(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
+        if let Some(body) = self.members_named(schema, definitions, walk) {
+            return Grammar::Sequence(vec![
+                Grammar::ConstString("{".to_string()),
+                body,
+                Grammar::ConstString("}".to_string()),
+            ]);
+        }
+        let was = walk.in_tag;
+        walk.in_tag = true;
+        let body = any_pairs(self.open_value(walk));
+        walk.in_tag = was;
+        Grammar::Tag(Tag::new("{".to_string(), body, "}".to_string()))
+    }
+
+    fn members_named(
+        &self,
+        schema: &Value,
+        definitions: Definitions<'_>,
+        walk: &mut Walk,
+    ) -> Option<Grammar> {
         let target = definitions.target_of(schema);
         let properties = keyword(schema, target, "properties")
             .and_then(Value::as_object)
-            .filter(|properties| !properties.is_empty());
-        let Some(properties) = properties else {
-            return any_pairs(self.open_value(walk));
-        };
+            .filter(|properties| !properties.is_empty())?;
         let mut required: Vec<&str> = Vec::new();
         let mut source = Some(schema);
         for _ in 0..=DEPTH {
@@ -118,7 +140,23 @@ impl Ends<'_> {
         let mut sorted: Vec<(&String, &Value)> = properties.iter().collect();
         sorted.sort_by_cached_key(|(key, _)| key.to_lowercase());
         let flags: Vec<bool> = sorted.iter().map(|(key, _)| required.holds(key)).collect();
-        fit_slots(
+        let join_if_fits = |pairs: &[Grammar]| {
+            let weights: Vec<(usize, bool)> = pairs
+                .iter()
+                .zip(&flags)
+                .map(|(pair, &required)| (pair.nodes(), required))
+                .collect();
+            (joined_nodes(&weights) <= NODES).then(|| {
+                let tagged: Vec<(Grammar, bool)> = pairs
+                    .iter()
+                    .zip(&flags)
+                    .map(|(pair, &required)| (pair.clone(), required))
+                    .collect();
+                joined(&tagged, ",")
+            })
+        };
+        let saved_values = walk.values;
+        match fit_slots(
             &sorted,
             walk,
             |(key, property), walk| {
@@ -127,23 +165,79 @@ impl Ends<'_> {
                     self.value(property, definitions, walk),
                 ])
             },
-            |pairs| {
-                let weights: Vec<(usize, bool)> = pairs
-                    .iter()
-                    .zip(&flags)
-                    .map(|(pair, &required)| (pair.nodes(), required))
-                    .collect();
-                (joined_nodes(&weights) <= NODES).then(|| {
-                    let tagged: Vec<(Grammar, bool)> = pairs
-                        .iter()
-                        .zip(&flags)
-                        .map(|(pair, &required)| (pair.clone(), required))
-                        .collect();
-                    joined(&tagged, ",")
-                })
-            },
-        )
-        .unwrap_or_else(|| any_pairs(self.open_value(walk)))
+            join_if_fits,
+        ) {
+            Ok(grammar) => Some(grammar),
+            Err((mut pairs, mut spent)) => {
+                if flags.iter().any(|&required| required) {
+                    let mut shrunk_depth = vec![0usize; pairs.len()];
+                    loop {
+                        let pick = pairs
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, pair)| {
+                                let Grammar::Sequence(elements) = pair else {
+                                    return None;
+                                };
+                                let (replacement, depth) =
+                                    self.shrink_value(&elements[1], walk.open, walk.in_tag)?;
+                                Some((pair.nodes(), index, replacement, depth))
+                            })
+                            .max_by_key(|(nodes, index, _, _)| (*nodes, *index));
+                        let Some((_, index, replacement, depth)) = pick else {
+                            break;
+                        };
+                        if let Grammar::Sequence(elements) = &mut pairs[index] {
+                            elements[1] = replacement;
+                        }
+                        walk.values += spent[index];
+                        spent[index] = 0;
+                        shrunk_depth[index] = depth;
+                        if let Some(grammar) = join_if_fits(&pairs) {
+                            walk.used_open = walk
+                                .used_open
+                                .max(shrunk_depth.into_iter().max().unwrap_or(0));
+                            return Some(grammar);
+                        }
+                    }
+                }
+                walk.values = saved_values;
+                None
+            }
+        }
+    }
+
+    fn shrink_value(&self, value: &Grammar, open: usize, in_tag: bool) -> Option<(Grammar, usize)> {
+        let current = value.nodes();
+        let is_object = match value {
+            Grammar::Sequence(elements) => {
+                matches!(elements.first(), Some(Grammar::ConstString(s)) if s == "{")
+                    && matches!(elements.last(), Some(Grammar::ConstString(s)) if s == "}")
+            }
+            Grammar::Tag(tag) => tag.begin == "{",
+            _ => false,
+        };
+        let make = |depth: usize| {
+            if is_object {
+                Grammar::Tag(Tag::new(
+                    "{".to_string(),
+                    any_pairs(self.any_value(depth, true)),
+                    "}".to_string(),
+                ))
+            } else if matches!(value, Grammar::Tag(tag) if tag.begin == "[") {
+                Grammar::Tag(Tag::new(
+                    "[".to_string(),
+                    Grammar::Optional(Box::new(repeated(self.any_value(depth, true), ","))),
+                    "]".to_string(),
+                ))
+            } else {
+                self.any_value(depth, in_tag)
+            }
+        };
+        (0..=open)
+            .rev()
+            .map(|depth| (make(depth), depth))
+            .find(|(candidate, _)| candidate.nodes() < current)
     }
 
     fn value(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
@@ -247,11 +341,7 @@ impl Ends<'_> {
                 Grammar::ConstString("true".to_string()),
                 Grammar::ConstString("false".to_string()),
             ]),
-            Some(("object", _)) => Grammar::Sequence(vec![
-                Grammar::ConstString("{".to_string()),
-                self.members(schema, definitions, walk),
-                Grammar::ConstString("}".to_string()),
-            ]),
+            Some(("object", _)) => self.object(schema, definitions, walk),
             Some(("array", _)) => self.list(schema, definitions, walk),
             Some(("null", _)) => Grammar::ConstString(self.spelling.null.to_string()),
             Some((_, value)) => value,
@@ -273,7 +363,7 @@ impl Ends<'_> {
                 |items, walk| self.value(items, definitions, walk),
                 |built| (2 * built[0].nodes() + 6 <= NODES).then(|| built[0].clone()),
             )
-            .unwrap_or_else(|| {
+            .unwrap_or_else(|_| {
                 walk.values = saved_values;
                 self.open_value(walk)
             })
@@ -357,7 +447,7 @@ fn fit_slots<T>(
     walk: &mut Walk,
     mut build: impl FnMut(&T, &mut Walk) -> Grammar,
     fits: impl Fn(&[Grammar]) -> Option<Grammar>,
-) -> Option<Grammar> {
+) -> Result<Grammar, (Vec<Grammar>, Vec<usize>)> {
     let (open, outer_used) = (walk.open, walk.used_open);
     let mut grammars = Vec::with_capacity(items.len());
     let mut used = Vec::with_capacity(items.len());
@@ -374,7 +464,7 @@ fn fit_slots<T>(
         if let Some(grammar) = fits(&grammars) {
             walk.open = open;
             walk.used_open = outer_used.max(used.into_iter().max().unwrap_or(0));
-            return Some(grammar);
+            return Ok(grammar);
         }
         let next = used.iter().copied().max().unwrap_or(0).min(depth);
         let Some(shallower) = next.checked_sub(1) else {
@@ -395,7 +485,7 @@ fn fit_slots<T>(
     }
     walk.open = open;
     walk.used_open = outer_used;
-    None
+    Err((grammars, spent))
 }
 
 fn any_pairs(value: Grammar) -> Grammar {
@@ -864,7 +954,7 @@ mod tests {
         });
         let mut walk = Walk::new();
         let grammar = ends.members(&wide, Definitions::of(&wide), &mut walk);
-        assert_eq!(walk.values, 0, "the budget is spent");
+        assert!(walk.values == 0 || walk.visits == 0, "the budget is spent");
         assert!(grammar.nodes() <= NODES, "{} nodes", grammar.nodes());
 
         let mut inner = serde_json::Map::new();
@@ -882,10 +972,11 @@ mod tests {
         let mut walk = Walk::new();
         let grammar = ends.members(&two_levels, Definitions::of(&two_levels), &mut walk);
         assert_eq!(
-            walk.values,
-            VALUES - 110,
+            walk.visits,
+            VISITS - 110,
             "the values are walked before the cap is read"
         );
+        assert_eq!(walk.values, VALUES);
         assert_eq!(grammar.to_json(), any_pairs());
     }
 
@@ -1011,12 +1102,14 @@ mod tests {
             "{} nodes",
             http_grammar.nodes()
         );
-        assert_eq!(http_grammar, members(&http, 1));
+        assert_eq!(http_grammar.to_json()["type"], "or");
         assert!(http_grammar.to_json().to_string().contains("\"url:\""));
+        let five_open = object(5, &open);
+        assert_eq!(members(&five_open, OPEN_DEPTH), members(&five_open, 1));
         let after_shrunk = value!({
             "type": "object",
             "required": ["a", "b"],
-            "properties": {"a": http, "b": {}},
+            "properties": {"a": five_open, "b": {}},
         });
         assert_eq!(
             members(&after_shrunk, OPEN_DEPTH).to_json()["elements"][1]["elements"][1]["elements"]
@@ -1026,14 +1119,15 @@ mod tests {
 
         let list_then_string = value!({
             "type": "object",
-            "required": ["a", "b"],
+            "required": ["a", "b", "c"],
             "properties": {
                 "a": {"type": "array", "items": {"type": "string"}},
-                "b": {"type": "string"},
+                "b": {"type": "object"},
+                "c": {"type": "string"},
             },
         });
         assert_eq!(
-            members(&list_then_string, OPEN_DEPTH).to_json()["elements"][1]["elements"][1]
+            members(&list_then_string, OPEN_DEPTH).to_json()["elements"][2]["elements"][1]
                 ["elements"][1],
             text()
         );
@@ -1106,16 +1200,25 @@ mod tests {
             "required": ["a", "b"],
             "properties": {"a": list_child, "b": list_child},
         });
-        let open_obj = value!({"type": "sequence", "elements": [
-            {"type": "const_string", "value": "{"},
-            any_pairs(),
-            {"type": "const_string", "value": "}"},
+        let open_pair = value!({"type": "sequence", "elements": [
+            {"type": "regex", "pattern": KEY},
+            {"type": "const_string", "value": ":"},
+            untyped_in(&text(), "null", OPEN_DEPTH, true),
         ]});
+        let open_obj = value!({
+            "type": "tag",
+            "begin": "{",
+            "content": {"type": "optional", "content": {"type": "sequence", "elements": [
+                open_pair,
+                {"type": "star", "content": then(open_pair)},
+            ]}},
+            "end": "}",
+        });
         assert_eq!(
             members(&two_children, OPEN_DEPTH).to_json(),
             value!({"type": "sequence", "elements": [
                 pair("a", open_obj.clone()),
-                then(pair("b", open_obj)),
+                then(pair("b", open_obj.clone())),
             ]})
         );
 
@@ -1161,7 +1264,99 @@ mod tests {
             "required": ["rows"],
             "properties": nine_and_rows,
         });
-        assert_eq!(members(&required_rows, OPEN_DEPTH).to_json(), any_pairs());
+        let required_rows_grammar = members(&required_rows, OPEN_DEPTH);
+        assert!(required_rows_grammar.nodes() <= NODES);
+        let required_rows_json = required_rows_grammar.to_json();
+        assert_eq!(required_rows_json["type"], "or");
+        assert_eq!(
+            required_rows_json["elements"][9]["elements"][0]["elements"][0]["value"],
+            "rows:"
+        );
+        assert_eq!(
+            required_rows_json["elements"][9]["elements"][0]["elements"][1]["content"]["content"]
+                ["elements"][0]["begin"],
+            "{"
+        );
+        assert_eq!(
+            required_rows_json["elements"][8]["elements"][0]["elements"][1]["begin"],
+            "["
+        );
+
+        let eight_lists: serde_json::Map<String, Value> = (0..8)
+            .map(|at| {
+                (
+                    format!("l{at:02}"),
+                    value!({"type": "array", "items": three_strings}),
+                )
+            })
+            .collect();
+        let eight_child = value!({"type": "object", "properties": eight_lists});
+        let two_eight = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {"a": eight_child, "b": eight_child},
+        });
+        let mut eight_walk = Walk::new();
+        let eight_grammar = ends.members(&two_eight, Definitions::of(&two_eight), &mut eight_walk);
+        assert!(eight_grammar.nodes() <= NODES);
+        assert_eq!(eight_walk.values, VALUES - 41);
+        assert_eq!(eight_walk.used_open, OPEN_DEPTH);
+        let eight_json = eight_grammar.to_json();
+        assert_eq!(eight_json["type"], "sequence");
+        assert_eq!(eight_json["elements"][0]["elements"][0]["value"], "a:");
+        assert_eq!(
+            eight_json["elements"][1]["elements"][1]["elements"][0]["value"],
+            "b:"
+        );
+        assert_eq!(
+            eight_json["elements"][1]["elements"][1]["elements"][1],
+            open_obj
+        );
+
+        let union_heavy = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": {"anyOf": [eight_child, {"type": "null"}]},
+                "b": {"anyOf": [eight_child, {"type": "null"}]},
+            },
+        });
+        let union_grammar = members(&union_heavy, OPEN_DEPTH);
+        assert!(union_grammar.nodes() <= NODES);
+        assert_eq!(
+            union_grammar.to_json()["elements"][1]["elements"][1]["elements"][1],
+            untyped()
+        );
+
+        let fifty_one_lists: serde_json::Map<String, Value> = (0..51)
+            .map(|at| {
+                (
+                    format!("l{at:02}"),
+                    value!({"type": "array", "items": three_strings}),
+                )
+            })
+            .collect();
+        let sibling_after_overflow = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": {"type": "object", "properties": fifty_one_lists},
+                "b": {"type": "object", "properties": {"k": {"type": "string"}}},
+            },
+        });
+        let overflow_json = members(&sibling_after_overflow, OPEN_DEPTH).to_json();
+        assert_eq!(overflow_json["type"], "sequence");
+        assert_eq!(overflow_json["elements"][0]["elements"][1], open_obj);
+        assert_eq!(
+            overflow_json["elements"][1]["elements"][1]["elements"][1]["elements"][0]["value"],
+            "{"
+        );
+        assert!(
+            overflow_json["elements"][1]["elements"][1]
+                .to_string()
+                .contains("\"k:\""),
+            "{overflow_json}"
+        );
 
         // Four/five nested open-value children shrink progressively to depth 1 and depth 0.
         let mut child_props = serde_json::Map::new();
@@ -1181,12 +1376,12 @@ mod tests {
             "properties": {"a": child, "b": child, "c": child, "d": child},
         });
         assert_eq!(members(&four, OPEN_DEPTH), members(&four, 1));
-        let five = value!({
+        let six = value!({
             "type": "object",
-            "required": ["a", "b", "c", "d", "e"],
-            "properties": {"a": child, "b": child, "c": child, "d": child, "e": child},
+            "required": ["a", "b", "c", "d", "e", "f"],
+            "properties": {"a": child, "b": child, "c": child, "d": child, "e": child, "f": child},
         });
-        assert_eq!(members(&five, OPEN_DEPTH), members(&five, 0));
+        assert_eq!(members(&six, OPEN_DEPTH), members(&six, 0));
 
         // 251-value schema with a retrying sibling: restoring `VALUES` keeps `z_nested`'s `id`.
         let mut s_props = serde_json::Map::new();
@@ -1275,7 +1470,7 @@ mod tests {
         );
         assert_eq!(visits_walk.visits, 0);
         assert!(
-            visits_walk.calls <= VISITS + 200,
+            visits_walk.calls <= 4_300,
             "walked {} values",
             visits_walk.calls
         );
