@@ -228,6 +228,18 @@ impl RlWorkerView for RegistryRlView {
         let worker = self.registry.get(&WorkerId::from_string(id.to_string()))?;
         self.info(&worker)
     }
+
+    fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+        use smg_worker::registry::RoutingPool::*;
+        let snap = self.registry.global_generation();
+        [HttpRegular, HttpPrefill, HttpDecode, GrpcPipelineRegular]
+            .into_iter()
+            .chain([GrpcPrefill, GrpcDecode, GrpcEncode])
+            .flat_map(|p| snap.routing().ranks_at(p, base_url))
+            .filter(|w| w.is_dp_aware())
+            .map(|w| w.url().to_owned())
+            .collect()
+    }
 }
 
 /// The RL state over the workers of `registry`, or `None` when `config.rl.enabled` is false.
