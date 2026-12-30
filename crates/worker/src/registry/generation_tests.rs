@@ -2271,7 +2271,9 @@ fn healthy_external_urls_follow_the_fleet_and_readiness_and_read_no_worker() {
     assert_eq!(urls(anthropic.clone()), [NAMED]);
     let builds = registry.fleet_builds();
     registry.batch_membership(2, || {
-        join(BY_URL, RuntimeType::External, None);
+        let by_url = join(BY_URL, RuntimeType::External, None);
+        registry.transition_status(&by_url, WorkerStatus::NotReady);
+        registry.transition_status(&by_url, WorkerStatus::Ready);
         join("https://eu.anthropic.com", RuntimeType::External, None);
         assert_eq!(
             urls(anthropic.clone()),

@@ -742,6 +742,7 @@ pub(crate) struct ProbeSnapshot {
 }
 
 type ExternalUrls = [Arc<Vec<Arc<str>>>; ANY_PROV];
+type PublishedExternalUrls = FxHashMap<Arc<str>, (Weak<dyn Worker>, usize)>;
 
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
@@ -795,7 +796,7 @@ pub struct WorkerRegistry<G> {
     external_readiness_generation: Box<[AtomicU64; READINESS_SLOTS]>,
 
     healthy_external_urls: ArcSwap<ExternalUrls>,
-    external_urls_update: parking_lot::Mutex<()>,
+    external_urls_update: parking_lot::Mutex<PublishedExternalUrls>,
 
     model_retry_configs: Arc<DashMap<String, ModelRetry, FxBuildHasher>>,
 
@@ -1251,27 +1252,42 @@ impl<G: Generation> WorkerRegistry<G> {
             .map(move |p| Arc::clone(&urls[p]))
     }
 
-    /// Lists `workers` as their status is now, `anew` for the members of a published fleet. Called
-    /// behind each write of either, so the last call has seen every write.
-    fn list_external_urls<'w>(&self, workers: impl Iterator<Item = &'w dyn Worker>, anew: bool) {
-        let _one_at_a_time = self.external_urls_update.lock();
+    /// Lists the published fleet's external workers anew and indexes them by URL for readiness
+    /// updates.
+    fn list_external_urls(&self, fleet: &[Arc<dyn Worker>]) {
+        let mut published = self.external_urls_update.lock();
+        published.clear();
         let mut urls = ExternalUrls::default();
-        if !anew {
-            urls.clone_from(&self.healthy_external_urls.load());
-        }
-        for worker in workers {
+        for worker in fleet {
             let spec = &worker.metadata().spec;
             if spec.runtime_type == RuntimeType::External {
-                let listed = Arc::make_mut(&mut urls[prov_slot(spec.reached_provider().as_ref())]);
-                if !anew {
-                    listed.retain(|url| **url != *worker.url());
-                }
+                let slot = prov_slot(spec.reached_provider().as_ref());
+                let url: Arc<str> = worker.url().into();
+                published.insert(Arc::clone(&url), (Arc::downgrade(worker), slot));
                 if worker.is_healthy() {
-                    listed.push(worker.url().into());
+                    Arc::make_mut(&mut urls[slot]).push(url);
                 }
             }
         }
         self.healthy_external_urls.store(Arc::new(urls));
+    }
+
+    /// Updates `url` in its published provider slot from the published worker's status now.
+    fn update_external_url(&self, url: &str) {
+        let published = self.external_urls_update.lock();
+        if let Some((key, (worker, slot))) = published.get_key_value(url) {
+            if let Some(worker) = worker.upgrade() {
+                let mut urls = ExternalUrls::clone(&self.healthy_external_urls.load());
+                let listed = Arc::make_mut(&mut urls[*slot]);
+                listed.retain(|listed_url| &**listed_url != url);
+                if worker.is_healthy() {
+                    listed.push(Arc::clone(key));
+                }
+                self.healthy_external_urls.store(Arc::new(urls));
+                drop(published);
+                drop(worker);
+            }
+        }
     }
 
     /// Every status write to a registered worker goes through here, or the external readiness
@@ -1314,8 +1330,8 @@ impl<G: Generation> WorkerRegistry<G> {
                 ReadinessTransitionGuard(&self.external_readiness_generation, touched, len)
             });
         worker.set_status(new_status);
-        if guard.is_some_and(|guard| guard.2 > 0) {
-            self.list_external_urls([worker].into_iter().chain(predecessor), false);
+        if guard.as_ref().is_some_and(|guard| guard.2 > 0) {
+            self.update_external_url(worker.url());
         }
     }
 
@@ -3912,7 +3928,7 @@ impl<G: Generation> WorkerRegistry<G> {
         }
         if members_changed {
             let fleet = self.global_generation();
-            self.list_external_urls(fleet.members().iter().map(|worker| &**worker), true);
+            self.list_external_urls(fleet.members());
         }
         previous
     }
