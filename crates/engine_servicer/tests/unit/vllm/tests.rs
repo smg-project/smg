@@ -767,7 +767,7 @@ async fn launched_harness(launched: Option<(&str, VllmLayout)>, reported: &str) 
     started_with(dir, handshake, config, None, ready).await
 }
 
-const UNTAGGED: &str = "0.8.3.dev381+g0123abcde";
+const UNTAGGED: &str = "0.9.0.dev12+g0123abcde";
 
 /// The prompt is the second field of the positional add-request: a list of ids, or the
 /// `(dtype, shape, data)` triple an engine that decodes an array takes.

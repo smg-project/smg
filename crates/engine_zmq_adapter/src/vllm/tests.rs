@@ -2470,7 +2470,7 @@ async fn only_a_vllm_connection_is_held_to_the_stop_id_cap() {
 
 #[tokio::test]
 async fn a_build_whose_version_names_another_layout_is_held_to_the_stop_id_cap() {
-    let version = "0.8.3.dev381+g0123abcde";
+    let version = "0.9.0.dev12+g0123abcde";
     let dir = tempfile::tempdir().unwrap();
     let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
     let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
