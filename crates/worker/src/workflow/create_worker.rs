@@ -221,6 +221,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             .map(|dp| {
                 let mut builder: BasicWorkerBuilder = BasicWorkerBuilder::from_spec(spec.clone())
                     .model(model_card.clone())
+                    .declared_models(&config.models)
                     .connection_mode(*connection_mode)
                     .engine_connector(host.engine_connector())
                     .runtime_type(runtime_type)
