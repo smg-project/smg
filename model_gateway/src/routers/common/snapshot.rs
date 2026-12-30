@@ -1,14 +1,11 @@
 use std::{
     ops::Deref,
-    sync::{Arc, OnceLock, Weak},
+    sync::{Arc, OnceLock},
 };
 
 use openai_protocol::{worker::TagVocabulary, UNKNOWN_MODEL_ID};
 use smg_grand_central::{
-    engine::{
-        EncodeClasses, EncodeMember, EncoderFacts, LentList, ModelLists, Phase, PublishedList,
-        RuleCell,
-    },
+    engine::{EncodeClasses, EncodeMember, EncoderFacts, LentList, PublishedList, RuleCell},
     store::{EncodeHandoff, EncodeOffer},
 };
 pub(crate) use smg_worker::registry::RoutingPool;
@@ -23,15 +20,12 @@ use symphony::grammar::GrammarStart;
 use crate::{
     endpoints::models::ServedModels,
     engine_host::hash_ring::HashRing,
-    policies::PolicyRegistry,
     routers::{
         common::{
             pair_index::{PdPairIndex, PdWire},
             place_request::stated_facts,
         },
-        factory::{router_ids, RouterId},
         grpc::multimodal::MediaFacts,
-        http::pd_router::PDRouter,
     },
 };
 
@@ -385,52 +379,6 @@ impl WorkerRegistryExt for WorkerRegistry {
         // A registry that never published a fleet holds a generation of no worker.
         let fleet = self.global_generation().served_models.clone();
         fleet.unwrap_or_else(|| Arc::new(ServedModels::of(&[], &[])))
-    }
-}
-
-/// The lists that this gateway's requests lend, for the engine's upkeep. Last, the one router that
-/// is mounted; `None` where one of each kind is.
-#[derive(Debug)]
-pub(crate) struct RegistryLists(
-    pub(crate) Arc<WorkerRegistry>,
-    pub(crate) Weak<PolicyRegistry>,
-    pub(crate) Option<RouterId>,
-);
-
-impl ModelLists for RegistryLists {
-    fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
-
-    fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
-        use router_ids::{GRPC_EPD, GRPC_PD, GRPC_REGULAR, HTTP_PD, HTTP_REGULAR};
-        use RoutingPool::{GrpcEncode, GrpcPipelineRegular, HttpRegular};
-        let Self(registry, policies, only) = self;
-        let snapshot = registry.get_canonical_routing_snapshot(model);
-        // Nobody serves it. The name can be another model's alias now, which the pairs' look-up takes.
-        if snapshot.is_empty() {
-            return;
-        }
-        let stands = |pool| !snapshot.pool(pool).is_empty();
-        let mounted = |router| only.as_ref().is_none_or(|only| *only == router);
-        let routers = [HTTP_REGULAR, GRPC_REGULAR];
-        for (pool, router) in [HttpRegular, GrpcPipelineRegular].into_iter().zip(routers) {
-            if stands(pool) && mounted(router) {
-                hand(Phase::Single, &[snapshot.lent(pool)]);
-            }
-        }
-        let policies = policies.upgrade();
-        let mode = policies.map_or_else(Default::default, |of| of.pd_pairing_mode());
-        let http = PDRouter::pairs_of(registry, mode, model);
-        let grpc = snapshot.pd_pairs(PdWire::Grpc, mode);
-        // The routers refuse half a pair ahead of the engine.
-        if mounted(HTTP_PD) && http.can_pair() {
-            hand(Phase::Prefill, &http.lent().0);
-        }
-        if (mounted(GRPC_PD) || mounted(GRPC_EPD)) && grpc.can_pair() {
-            let ([prefills, decodes], _) = grpc.lent();
-            let pools = [prefills, decodes, snapshot.lent(GrpcEncode)];
-            let encodes = mounted(GRPC_EPD) && stands(GrpcEncode);
-            hand(Phase::Prefill, &pools[..2 + usize::from(encodes)]);
-        }
     }
 }
 

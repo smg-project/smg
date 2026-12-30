@@ -18,8 +18,6 @@ use crate::{
     },
 };
 
-mod handed_lists;
-
 #[derive(Debug)]
 struct StubRouter;
 

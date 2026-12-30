@@ -56,7 +56,7 @@ use crate::{
             placement::NO_PLAN_BOUND_CODE,
             prefill_admission::PrefillAdmission,
             realtime::RealtimeRegistry,
-            snapshot::{ModelWorkerSnapshot, RegistryLists, WorkerMonitor, WorkerRegistry},
+            snapshot::{ModelWorkerSnapshot, WorkerMonitor, WorkerRegistry},
         },
         gateway::Gateway,
         grpc::{
@@ -879,7 +879,7 @@ impl AppContextBuilder {
             .await?
             .with_wasm_manager(&router_config)
             .with_kv_event_monitor()
-            .with_engine(&router_config, policy, respec, under_controller)?
+            .with_engine(policy, respec, under_controller)?
             .with_worker_follower(&router_config, pushed_stages, caps)?
             .webrtc_bind_addr(
                 webrtc_bind_addr.or_else(|| Some(default_bind_addr(&router_config.host))),
@@ -1145,7 +1145,6 @@ impl AppContextBuilder {
 
     fn with_engine(
         self,
-        config: &RouterConfig,
         policy: Option<(PolicySpec, AppliedSpec)>,
         respec: Option<Respec>,
         pushed: bool,
@@ -1178,12 +1177,6 @@ impl AppContextBuilder {
             Self::engine_caches(&document, &spec, events, policies, registry, later),
         );
         Self::start_engine(spec, data, policies, registry, respec)?;
-        if let Some(engine) = policies.engine() {
-            let router = || Gateway::determine_router_id(&config.mode, config.connection_mode);
-            let only = (!config.enable_igw).then(router);
-            let lists = RegistryLists(Arc::clone(registry), Arc::downgrade(policies), only);
-            engine.set_lists(Arc::new(lists));
-        }
         Ok(self)
     }
 

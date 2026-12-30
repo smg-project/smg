@@ -263,25 +263,19 @@ async fn a_held_request_waits_on_across_an_edit_and_goes_where_an_edit_ends_the_
     let file = spec_file("routing.json", &holding.to_string());
     let app = started_with(&file.path).await;
     register(&app, "http://127.0.0.1:9");
-    // The engine's task hears the join here: heard behind a send, it takes that send's count.
-    tokio::task::yield_now().await;
 
     let ahead = ask(&app, None).expect("the load limit has room");
-    let ahead = ahead.into_guard(None);
     let hold = RequestHold::default();
     assert!(ask(&app, Some(&hold)).is_none(), "the load limit is full");
     let wait = placement::turn(hold, &app.policy_registry).expect("the request waits");
     tokio::pin!(wait);
-    let still = tokio::time::timeout(Duration::from_millis(300), &mut wait).await;
-    assert!(still.is_err(), "the request waits ahead of the edit");
 
     let mut edited = holding.clone();
     edited["profiles"]["p"]["pick"] = "random".into();
     file.replace(&edited.to_string());
     until_applied(&app, "the edit takes force", 2).await;
-    // The engine's check, once a second, falls inside this wait.
-    let still = tokio::time::timeout(Duration::from_millis(1_500), &mut wait).await;
-    assert!(still.is_err(), "the request waits on across the edit");
+    let still = tokio::time::timeout(Duration::from_millis(300), &mut wait).await;
+    assert!(still.is_err(), "the request waits on");
 
     edited["admissions"]["batch"]
         .as_object_mut()

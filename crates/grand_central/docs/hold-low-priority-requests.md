@@ -740,7 +740,7 @@ It writes one warning for each worker that states no running window under `limit
 |---|---|
 | The load reports stop. | The last report counts at any age, so a load limit keeps reading it. Only a mixed limit can hold requests for a report. |
 | A load limit counts no worker. | No worker qualified (unready, missing report field or fresh signal, or a `limit` signal at most 0). Alert on `smg_policy_admission_load_limit_workers` at 0 with `smg_policy_admission_load_limit_use_ratio` at 1. |
-| A `single`, `prefill` or `decode` load limit has no gauge after a worker joined or left. | A controller's gauges return with the next request. While a pair's prefill or decode role is empty, neither role has any. The alert above stays silent. |
+| A `single`, `prefill` or `decode` load limit has no gauge after a worker joined or left. | The next request brings the pool's new list, and the gauges return. While a pair's prefill or decode role is empty, neither role has any. The alert above stays silent. |
 | A gateway under a controller shows no gauge of a load limit. | It hears no load report, so a load limit that reads one counts nothing there: its page shows no gauge, its log no warning. Alert on the controller's series. |
 | Requests end sooner than reports come. | Sends can outlast requests when the host reports no end or the profile sets `sent_ttl_ms`. For HTTP workers, shorten `--load-monitor-interval`. |
 | A load limit adds `load.running` to `sent.requests`, and requests end sooner than reports come. | `load.running` still counts recently ended requests beside `sent.requests` in flight: roughly twice active work, more as load falls. Tune without a scheduler. |

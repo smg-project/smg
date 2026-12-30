@@ -962,6 +962,102 @@ fn two_panicking_outgoing_workers_from_one_list_do_not_abort() {
     assert!(kept.workers.get(&(id2, 0)).expect("id2").holds(&new2));
 }
 
+/// The upkeep joins a list that replaces two workers whose last drops panic. They drop with its
+/// drops, behind its pass: one panic reaches the caller, and the process does not abort.
+#[test]
+fn two_panicking_workers_that_the_upkeep_replaces_drop_behind_its_pass() {
+    let f = Fixture::new();
+    let old = [1, 2].map(|at| ready_worker(&format!("http://ahead-old-{at}:8000"), MODEL));
+    let ids = old.each_ref().map(|worker| worker_id(&**worker));
+    let armed = old.each_ref().map(arm_drop_panic);
+    let old_list: Arc<[Arc<dyn Worker>]> = Arc::from(old);
+    f.admitted
+        .staffed(&f.plain, 0, (&old_list, &ids, None), None, &f.clock, f.now);
+    drop(old_list);
+
+    let new = [1, 2].map(|at| ready_worker(&format!("http://ahead-new-{at}:8000"), MODEL));
+    let new_list: Arc<[Arc<dyn Worker>]> = Arc::from(new.clone());
+    let join = [Some((0, (&new_list, None, &ids[..], None, 0)))];
+    armed
+        .iter()
+        .for_each(|(armed, _)| armed.store(true, SeqCst));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut drops = DeferredDrops::default();
+        f.admitted
+            .joined_ahead(&f.plain, &join, (Some(&mut drops), None));
+        f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    }));
+    armed
+        .iter()
+        .for_each(|(armed, _)| armed.store(false, SeqCst));
+
+    assert!(result.is_err(), "the first drop panic reaches the caller");
+    assert!(
+        armed.iter().all(|(_, fired)| fired.load(SeqCst)),
+        "both drops ran"
+    );
+    let kept = f.admitted.kept.lock();
+    assert!(kept
+        .workers
+        .get(&(ids[0], 0))
+        .expect("bound")
+        .holds(&new[0]));
+}
+
+/// A worker's read failed and left a request's newer report pending. The upkeep joins a new list
+/// of that worker with no report of its own, and its pass still reads the pending one.
+#[test]
+fn a_list_that_the_upkeep_joins_keeps_a_pending_report_for_its_pass() {
+    let room = super::room(vec![queued_and_sent(4.0)], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    let later = start + Duration::from_secs(1);
+    room.admitted
+        .reported(&room.loads(&[(0, 4)], later), &room.clock, later);
+    assert!(!room.load_limits.open(), "the worker is full");
+    let pending = room.loads(&[(0, 0)], later + Duration::from_millis(500));
+    room.admitted
+        .kept
+        .lock()
+        .retry
+        .insert((room.ids[0], 0), Some(pending));
+
+    let list: Arc<[Arc<dyn Worker>]> = room.workers.iter().cloned().collect();
+    let join = [Some((0, (&list, None, &room.ids[..], None, 0)))];
+    let mut drops = DeferredDrops::default();
+    room.admitted
+        .joined_ahead(&room.load_limits, &join, (Some(&mut drops), None));
+    room.admitted
+        .swept(&room.clock, later + Duration::from_secs(1));
+    assert!(
+        room.load_limits.open(),
+        "the pending report opens the load limit"
+    );
+}
+
+/// A request learns by one read whether a pass has judged a list that the upkeep joined: while any
+/// key waits for a pass it runs its own, so it walks no key of its list under the lock.
+#[test]
+fn a_request_reads_one_word_to_learn_that_its_list_is_judged() {
+    let f = Fixture::new();
+    let workers = ["judged", "pending"].map(|of| ready_worker(&format!("http://{of}:8000"), MODEL));
+    let ids = workers.each_ref().map(|worker| worker_id(&**worker));
+    let [mine, theirs] = workers.map(|worker| Arc::<[Arc<dyn Worker>]>::from([worker]));
+    let mine = [Some((0, (&mine, None, &ids[..1], None, 0)))];
+    let theirs = [Some((0, (&theirs, None, &ids[1..], None, 0)))];
+    let asked = || f.admitted.joined_ahead(&f.plain, &mine, (None, None));
+    let mut drops = DeferredDrops::default();
+
+    f.admitted
+        .joined_ahead(&f.plain, &mine, (Some(&mut drops), None));
+    assert_eq!(asked(), 0, "its pass is still to run");
+    f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(asked(), 1, "its pass ran");
+    f.admitted
+        .joined_ahead(&f.plain, &theirs, (Some(&mut drops), None));
+    assert_eq!(asked(), 0, "another list's pass is still to run");
+}
+
 type RebindStep = Box<dyn FnOnce(&Arc<dyn Worker>)>;
 type BetweenPoolsStep = Box<dyn FnOnce(usize)>;
 

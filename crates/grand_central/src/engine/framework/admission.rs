@@ -3595,14 +3595,14 @@ impl Admitted {
     }
 
     /// The pools of `joins` whose list a pass has judged: a request with it needs no pass of its
-    /// own. `ahead` joins every other list, which the caller's pass judges by `loads`.
+    /// own. Given the upkeep's drops it joins every other list, for its pass to judge by `loads`.
     pub(crate) fn joined_ahead(
         &self,
         load_limits: &Arc<LoadLimits>,
         joins: &[Option<PoolJoin<'_>>],
-        (ahead, loads): (bool, Option<&Arc<LoadSnapshot>>),
+        (mut ahead, loads): (Option<&mut DeferredDrops>, Option<&Arc<LoadSnapshot>>),
     ) -> u8 {
-        let (mut replaced, mut payloads) = (Vec::new(), DeferredPayloads::default());
+        let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
         let mut kept = self.kept.lock();
         let Some(&at) = kept.known_by_number.get(&load_limits.number()) else {
@@ -3610,22 +3610,21 @@ impl Admitted {
         };
         let mut judged = 0;
         for &(pool, list) in joins.iter().flatten() {
-            let mut standing = kept.known[at].lists[pool].iter();
-            let same = |(workers, token, labels, _): &&Listed| {
+            let same = |(workers, token, labels, _): &Listed| {
                 std::ptr::addr_eq(workers.as_ptr(), Arc::as_ptr(list.0))
                     && token.as_ref().map(Weak::as_ptr) == list.1.map(Arc::as_ptr)
                     && *labels == list.4
             };
-            if let Some((.., keys)) = standing.find(same) {
-                let owed = keys.iter().any(|(_, key)| kept.retry.contains_key(key));
-                judged |= u8::from(!owed) << pool;
-            } else if ahead {
+            if kept.known[at].lists[pool].iter().any(same) {
+                // Its keys stay pending until a pass reads them, so one read answers.
+                judged |= u8::from(kept.retry.is_empty()) << pool;
+            } else if let Some(drops) = ahead.as_deref_mut() {
                 kept.latch_all = true;
-                let drops = (&mut replaced, &mut false);
+                let drops = (&mut drops.workers, &mut drops.reopened);
                 self.join_pool(&mut kept, at, load_limits, pool, list, drops);
-                let Kept { known, retry, .. } = &mut *kept;
-                if let Some((.., keys)) = known[at].lists[pool].last() {
-                    retry.extend(keys.iter().map(|&(_, key)| (key, loads.cloned())));
+                let kept = &mut *kept;
+                for &(_, key) in kept.known[at].lists[pool].last().map_or(&[][..], |l| &*l.3) {
+                    retain_retry(&mut kept.retry, key, &kept.workers[&key], loads);
                 }
             }
         }

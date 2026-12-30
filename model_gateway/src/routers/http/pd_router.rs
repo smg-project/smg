@@ -41,7 +41,6 @@ use smg_worker::{
         endpoint::Endpoint,
     },
     metrics::writers::Metrics as WorkerMetrics,
-    pd::pairing::PdPairingMode,
 };
 use tracing::{debug, error, warn};
 
@@ -2787,25 +2786,19 @@ impl PDRouter {
         asking.ask_decode(call, first, Default::default())
     }
 
-    fn pd_pairs(&self, model_id: &str) -> Arc<PdPairIndex> {
-        let mode = self.policy_registry.pd_pairing_mode();
-        Self::pairs_of(&self.worker_registry, mode, model_id)
-    }
-
     /// Both pools derive from one snapshot's pair index; separate lookups could pair workers that
     /// never coexisted. A gRPC or ZMQ worker must never be selectable.
-    pub(crate) fn pairs_of(
-        registry: &WorkerRegistry,
-        mode: PdPairingMode,
-        model_id: &str,
-    ) -> Arc<PdPairIndex> {
+    fn pd_pairs(&self, model_id: &str) -> Arc<PdPairIndex> {
         let is_unknown_model = model_id == UNKNOWN_MODEL_ID;
-        let by_model = registry
+        let mode = self.policy_registry.pd_pairing_mode();
+        let by_model = self
+            .worker_registry
             .model_routing_snapshot(model_id)
             .map(|snapshot| snapshot.pd_pairs(PdWire::Http, mode));
         match by_model {
             Some(index) if !is_unknown_model || index.can_pair() => index,
-            _ if is_unknown_model => registry
+            _ if is_unknown_model => self
+                .worker_registry
                 .get_routing_snapshot(UNKNOWN_MODEL_ID)
                 .pd_pairs(PdWire::Http, mode),
             _ => Arc::new(PdPairIndex::empty(PdWire::Http)),

@@ -11,12 +11,9 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::{
-    config::PolicyConfig,
-    routers::{
-        common::place_request::{stated_facts, wire_number},
-        grpc::backend_client::BasicWorkerBuilder,
-    },
+use crate::routers::{
+    common::place_request::{stated_facts, wire_number},
+    grpc::backend_client::BasicWorkerBuilder,
 };
 
 fn worker_with_a_window(url: &str, model: &str, window: u32) -> Arc<dyn Worker> {
@@ -1311,106 +1308,4 @@ fn snapshot_pool_summaries_stay_correct_across_membership_changes() {
         .lent(RoutingPool::GrpcPipelineRegular)
         .summary()
         .is_none());
-}
-
-/// The very lists that a request lends at each phase, for the router that is mounted; none where it
-/// finds no worker. The engine joins those of the phases that its document places.
-#[test]
-fn the_engine_is_handed_the_lists_that_a_mounted_routers_requests_lend() {
-    use router_ids::{GRPC_EPD, GRPC_PD, GRPC_REGULAR, HTTP_PD, HTTP_REGULAR};
-    use ConnectionMode::{Grpc, Http};
-    use RoutingPool::{
-        GrpcDecode, GrpcEncode, GrpcPipelineRegular, GrpcPrefill, HttpDecode, HttpPrefill,
-        HttpRegular,
-    };
-    use WorkerType::{Decode, Encode, Prefill, Regular};
-
-    let registry = Arc::new(WorkerRegistry::new());
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
-    let kinds = [
-        (Http, Regular, HttpRegular),
-        (Grpc, Regular, GrpcPipelineRegular),
-        (Http, Prefill, HttpPrefill),
-        (Http, Decode, HttpDecode),
-        (Grpc, Prefill, GrpcPrefill),
-        (Grpc, Decode, GrpcDecode),
-        (Grpc, Encode, GrpcEncode),
-    ];
-    for (at, (connection, role, _)) in kinds.into_iter().enumerate() {
-        let worker = BasicWorkerBuilder::new(format!("http://127.0.0.1:{}", 8_500 + at))
-            .models(vec![ModelCard::new("qwen")])
-            .worker_type(role)
-            .connection_mode(connection)
-            .runtime_type(RuntimeType::Sglang)
-            .health_config(no_health_check())
-            .build();
-        registry.register(Arc::new(worker)).unwrap();
-    }
-    type Handed = Vec<(Phase, Vec<RoutingPool>)>;
-    let handed = |model: &str, router: Option<RouterId>| {
-        let lists = RegistryLists(Arc::clone(&registry), Arc::downgrade(&policies), router);
-        let snapshot = registry.get_canonical_routing_snapshot(model);
-        let mut handed = Handed::new();
-        lists.pools_of(model, &mut |phase, lent| {
-            let pools = lent.iter().map(|lent| {
-                let mut pools = kinds.iter().map(|(.., pool)| *pool);
-                let pool = pools.find(|pool| Arc::ptr_eq(snapshot.pool(*pool), lent.workers));
-                let pool = pool.expect("a pool's own list");
-                if phase == Phase::Single {
-                    let asked = snapshot.lent(pool).cell;
-                    assert!(std::ptr::eq(asked, lent.cell), "a request's cell");
-                }
-                pool
-            });
-            handed.push((phase, pools.collect()));
-        });
-        handed
-    };
-    let one = |pool| (Phase::Single, vec![pool]);
-    let http = (Phase::Prefill, vec![HttpPrefill, HttpDecode]);
-    let grpc = (Phase::Prefill, vec![GrpcPrefill, GrpcDecode]);
-    let encodes = (Phase::Prefill, vec![GrpcPrefill, GrpcDecode, GrpcEncode]);
-    let singles = vec![one(HttpRegular), one(GrpcPipelineRegular)];
-    let all = [singles.clone(), vec![http.clone(), encodes.clone()]];
-    for (router, expected) in [
-        (None, all.concat()),
-        (Some(HTTP_REGULAR), vec![one(HttpRegular)]),
-        (Some(GRPC_REGULAR), vec![one(GrpcPipelineRegular)]),
-        // Its token counts are single requests of the prefills: they bring that list themselves.
-        (Some(HTTP_PD), vec![http]),
-        (Some(GRPC_PD), vec![grpc]),
-        (Some(GRPC_EPD), vec![encodes]),
-    ] {
-        assert_eq!(handed("qwen", router.clone()), expected, "{router:?}");
-    }
-    assert_eq!(handed("no-such-model", None), []);
-
-    for decode in [3, 5] {
-        let url = format!("http://127.0.0.1:{}", 8_500 + decode);
-        registry.remove_by_url(&url).expect("it stands");
-    }
-    let halves = handed("qwen", None);
-    assert_eq!(halves, singles, "the routers refuse half a pair");
-}
-
-/// A load limit's model is the name that its requests were placed under: it counts no worker of
-/// another model, single or of a pair, that has the name as an alias.
-#[test]
-fn the_engine_is_handed_no_list_of_a_model_that_took_the_name_over_as_an_alias() {
-    let registry = Arc::new(WorkerRegistry::new());
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
-    let own = worker_with_a_window("grpc://127.0.0.1:8601", "qwen", 8_192);
-    let id = registry.register(own).unwrap();
-    registry.remove(&id).expect("its last worker");
-    let roles = [WorkerType::Regular, WorkerType::Prefill, WorkerType::Decode];
-    for (at, role) in roles.into_iter().enumerate() {
-        let url = format!("http://127.0.0.1:{}", 8_602 + at);
-        let other = worker_with_model_aliases(&url, "llama", &["qwen"], role);
-        registry.register(other).unwrap();
-    }
-    let snapshot = registry.get_routing_snapshot("qwen");
-    assert_eq!(snapshot.len(), 3, "a request of the name goes to the other");
-
-    let lists = RegistryLists(Arc::clone(&registry), Arc::downgrade(&policies), None);
-    lists.pools_of("qwen", &mut |phase, _| panic!("{phase:?}"));
 }
