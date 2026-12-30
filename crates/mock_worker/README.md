@@ -1139,12 +1139,16 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   prefill answers as zero-token `"stop"` (including when `kv_transfer_params`
   is also present), keeps vLLM gRPC prefill answers at 0 output tokens and
   `"stop"` (the gateway's sequential PD path ignores those fields and reads
-  `cached_tokens` and `kv_transfer_params_json`), serves a malformed or
-  non-object `kv_transfer_params_json` on vLLM gRPC without parameters where
-  SMG's vLLM servicer refuses it with `INVALID_ARGUMENT`, emits MoRI-IO
+  `cached_tokens` and `kv_transfer_params_json`), emits MoRI-IO
   parameters on vLLM gRPC as the engine does even though the gateway refuses MoRI-IO on gRPC
   with HTTP 501 (so no gateway gRPC test reaches it), omits NIXL push mode,
-  and does not yet emit `kv_transfer_params` on ZMQ prefill ranks.
+  and does not yet emit `kv_transfer_params` on ZMQ prefill ranks. A vLLM gRPC
+  worker of any role (prefill, decode, encode, or regular) refuses a set
+  `kv_transfer_params_json` that is empty, malformed JSON, or valid JSON other
+  than an object with `InvalidArgument` before the encode branch, rendezvous
+  checks, fault hooks, or engine see the request (without falling back to the
+  legacy `kv_transfer_params` field); inner field types inside a valid JSON
+  object are not validated, matching SMG's vLLM servicers.
 
 No KV moves between the two: the decode side has the prompt. One process
 gives the role to its HTTP workers alone or to its gRPC workers and ZMQ ranks
