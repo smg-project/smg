@@ -63,8 +63,8 @@ use crate::{
         ROUTING_STATE_SERIES, SERIES_MASK, STALE_BIT,
     },
     worker::{
-        EngineDial, ProviderType, TransportState, TransportStateHook, WorkerInfo,
-        WorkerLoadResponse, WorkerModels, WorkerStatus,
+        EngineConnectError, EngineDial, ProviderType, TransportState, TransportStateHook,
+        WorkerInfo, WorkerLoadResponse, WorkerModels, WorkerStatus,
     },
 };
 pub use crate::{
@@ -2422,10 +2422,8 @@ impl Worker for BasicWorker {
         match self.metadata.spec.connection_mode {
             ConnectionMode::Http => Ok(None),
             ConnectionMode::Grpc => {
-                let refused = |reason: &str| WorkerError::ConnectionFailed {
-                    url: self.metadata.spec.url.clone(),
-                    reason: reason.to_owned(),
-                };
+                let refused =
+                    |reason: &str| WorkerError::refused_connect(&self.metadata.spec.url, reason);
                 self.key_check.result().map_err(refused)?;
                 let stale_err = || refused(STALE_POOL_TLS_POLICY);
                 if !self.http_client.is_policy_current() {
@@ -2464,7 +2462,7 @@ impl Worker for BasicWorker {
                                         .connect_grpc_with(self.metadata.base_url(), runtime, &dial)
                                         .await
                                 }
-                                None => Err(NO_ENGINE_CONNECTOR.to_string()),
+                                None => Err(EngineConnectError::not_dialed(NO_ENGINE_CONNECTOR)),
                             };
                             if !self.http_client.is_policy_current() {
                                 return Err(stale_err());
@@ -2483,7 +2481,14 @@ impl Worker for BasicWorker {
                                         self.metadata.redacted_url,
                                         e
                                     );
-                                    Err(failure(&self.engine_connection.failed.record(e)))
+                                    match e {
+                                        EngineConnectError::NotDialed(reason) => {
+                                            Err(refused(&format!("{GRPC_CONNECT_FAILED}{reason}")))
+                                        }
+                                        EngineConnectError::Failed(reason) => Err(failure(
+                                            &self.engine_connection.failed.record(reason),
+                                        )),
+                                    }
                                 }
                             }
                         })
