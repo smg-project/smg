@@ -1,4 +1,4 @@
-use kv_index::compute_content_hash;
+use kv_index::{compute_content_hash, request_prefix_hashes};
 
 use super::*;
 
@@ -295,10 +295,30 @@ fn score_into_and_cap_scores_by_groups_match_allocating_paths_and_zero_alloc() {
         v3.group_stored(1, &seqs_a[..1]);
         v3.group_removed(1, &seqs_a[..1]);
 
-        let mut want_overlap = index.find_matches(&req_a, false);
-        let mut want_caps = index.cap_by_groups(&req_a, 4, &mut want_overlap);
-        want_caps.sort_unstable_by_key(|c| c.worker);
-        let want_scores: BTreeMap<u32, u32> = want_overlap.scores.into_iter().collect();
+        // What the groups above leave of each worker's depth.
+        let cut = |worker: u32, uncapped: u32, capped: u32, group: u32| GroupCap {
+            worker,
+            uncapped,
+            capped,
+            group,
+        };
+        let want_scores = BTreeMap::from([
+            (ids[0], 1),
+            (ids[1], 3),
+            (ids[2], 2),
+            (ids[4], 3),
+            (ids[5], 2),
+        ]);
+        let want_caps = vec![
+            cut(ids[1], 6, 3, 1),
+            cut(ids[2], 4, 2, 2),
+            cut(ids[3], 5, 0, 1),
+        ];
+        let mut overlap = index.find_matches(&req_a, false);
+        let mut map_caps = index.cap_by_groups(&req_a, 4, &mut overlap);
+        map_caps.sort_unstable_by_key(|c| c.worker);
+        assert_eq!(BTreeMap::from_iter(overlap.scores), want_scores, "{name}");
+        assert_eq!(map_caps, want_caps, "{name}: cap_by_groups");
 
         // Feed ascending, peak, then descending depths into cap_scores_by_groups.
         scores.clear();
@@ -327,9 +347,8 @@ fn score_into_and_cap_scores_by_groups_match_allocating_paths_and_zero_alloc() {
             .unwrap();
         v1.main_stored(None, &pairs_b);
         v1.group_stored(1, &seqs_b[..2]);
-        let mut want_b = index.find_matches(&req_b, false);
-        let want_caps_b = index.cap_by_groups(&req_b, 4, &mut want_b);
-        let want_scores_b: BTreeMap<u32, u32> = want_b.scores.into_iter().collect();
+        let want_scores_b = BTreeMap::from([(ids[1], 2)]);
+        let want_caps_b = vec![cut(ids[1], 3, 2, 1)];
         scores.clear();
         index.score_into(&req_b, false, |w, s| scores.push((w, s)));
         // Include a synthetic depth > req_b.len() to exercise clamping without panic.

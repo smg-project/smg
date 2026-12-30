@@ -1,9 +1,9 @@
 use std::{collections::BTreeSet, fmt, sync::Arc};
 
 use kv_index::{
-    chain_prefix_hash, request_prefix_hashes, ApplyError, ChainBlockMap, ChainIndexStats,
-    ContentHash, GroupCap, GroupViews, OverlapScores, SequenceHash, ShardedChainIndex, StoredBlock,
-    WorkerGroups, WorkerIdExhausted,
+    chain_prefix_hash, ApplyError, ChainBlockMap, ChainIndexStats, ContentHash, GroupCap,
+    GroupViews, OverlapScores, SequenceHash, ShardedChainIndex, StoredBlock, WorkerGroups,
+    WorkerIdExhausted,
 };
 use smg_grand_central::engine::{overlap, CacheIndex, PeerGroups};
 use smg_worker::kv_events::apply::{BlockIndex, HeldBlocks};
@@ -249,32 +249,16 @@ impl KvIndex {
         block_size: usize,
         overlap: &mut OverlapScores,
     ) -> Vec<GroupCap> {
-        let views = self.groups();
-        if views.is_empty() {
-            return Vec::new();
-        }
-        let table = views.read();
-        let mut prefixes = Vec::new();
-        let mut caps = Vec::new();
-        overlap.scores.retain(|&worker, depth| {
-            let Some(view) = table.view(worker) else {
-                return true;
-            };
-            if prefixes.is_empty() {
-                prefixes = request_prefix_hashes(content_hashes);
-            }
-            let cap = view.cap(&prefixes, *depth, block_size);
-            if cap.depth < *depth {
-                caps.push(GroupCap {
-                    worker,
-                    uncapped: *depth,
-                    capped: cap.depth,
-                    group: cap.by.unwrap_or(0),
-                });
-                *depth = cap.depth;
-            }
-            cap.depth > 0
-        });
+        let mut scores: Vec<(u32, u32)> = overlap.scores.drain().collect();
+        let (mut prefixes, mut caps) = (Vec::new(), Vec::new());
+        self.cap_scores_by_groups(
+            content_hashes,
+            block_size,
+            &mut scores,
+            &mut prefixes,
+            &mut caps,
+        );
+        overlap.scores.extend(scores);
         caps
     }
 

@@ -27,6 +27,7 @@ use smg::{
     policies::{cost, CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, SelectWorkerInfo},
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
+use smg_grand_central::engine::CacheIndex;
 use smg_grpc_client::common_proto::{
     kv_cache_event, KvBlock, KvBlocksStored, KvCacheEvent, KvEventBatch,
 };
@@ -569,9 +570,24 @@ fn decide(setup: &Setup, tokens: &[u32]) {
     black_box(setup.policy.select_worker(&setup.workers, &info));
 }
 
-fn lookup(setup: &Setup, tokens: &[u32]) {
-    let hashes = compute_request_content_hashes(tokens, BLOCK);
-    black_box(setup.index.find_matches(&hashes, false));
+/// Keeps every holder in a reused vector, as a decision does.
+fn lookup(worker_count: usize) -> impl FnMut(&Setup, &[u32]) {
+    let every = vec![u64::MAX; worker_count.div_ceil(64)];
+    let (mut words, mut holders) = (Vec::new(), Vec::new());
+    move |setup, tokens| {
+        let hashes = compute_request_content_hashes(tokens, BLOCK);
+        words.clear();
+        words.extend(hashes.iter().map(|hash| hash.0));
+        setup.index.deepest_into(
+            &words,
+            BLOCK as u32,
+            &every,
+            worker_count,
+            &mut |_| 0,
+            &mut holders,
+        );
+        black_box(&holders);
+    }
 }
 
 fn hashing(_: &Setup, tokens: &[u32]) {
@@ -584,6 +600,7 @@ fn report(setup: &Setup, variant: &Variant, rate: u64, secs: u64) {
     let lookup = if variant.tree {
         "- | - | -".to_string()
     } else {
+        let lookup = lookup(setup.workers.len());
         let lookup = dist(sustained(setup, rate, secs.min(4), 0, lookup).0);
         format!(
             "{:.2} | {:.2} | {:.0}%",
