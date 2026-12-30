@@ -265,7 +265,7 @@ async fn a_page_that_lists_a_pair_sent_in_part_behind_a_repeat_has_its_other_sid
     assert_eq!(store.remember(listed, [false; 2], later), Listed::Laid);
     assert!(store.dispatched(GATEWAY, pair, sent(Side::Prefill), later));
 
-    // Point 2: Hello([true, true]) past 120 s (DueEnded::Held) leaves no orphan on Released(None)
+    // Hello([true, true]) past 120 s (DueEnded::Held) leaves no orphan on Released(None)
     // or when the live side ends first.
     let (mut bed, _, _) = later_bed();
     let (pair, listed, at) = sent_in_part(&mut bed, 5, false, Side::Decode).await;
@@ -304,7 +304,7 @@ async fn a_page_that_lists_a_pair_sent_in_part_behind_a_repeat_has_its_other_sid
         "held entry entered order and was evicted, not leaked"
     );
 
-    // Point 1: a second side-end or drop_gateways on a zero-live Relisted pair clears records cleanly.
+    // A second side-end or drop_gateways on a zero-live Relisted pair clears records cleanly.
     for second in [Side::Prefill, Side::Decode] {
         let (mut bed, _, _) = later_bed();
         let (pair, listed, at) = sent_in_part(&mut bed, 7, false, Side::Decode).await;
@@ -494,6 +494,10 @@ async fn a_page_gives_a_side_that_waits_behind_a_repeat_its_whole_wait_again() {
     assert_eq!(store.expire(end).len(), REMEMBERED + 2);
     assert!(!store.dispatched(GATEWAY, middle, Dispatch::default(), end));
     assert!(store.dispatched(GATEWAY, pair, sent(Side::Prefill), end));
+    assert!(matches!(
+        states(store, pair)[0],
+        LeaseState::Dispatched { .. }
+    ));
 }
 
 #[tokio::test]
@@ -518,15 +522,100 @@ async fn a_page_that_lists_the_decode_alone_behind_a_repeat_remembers_it_from_th
     let (pair, mut listed, at) = sent_in_part(&mut bed, 2, false, Side::Decode).await;
     let store = &bed.store;
     let later = at + DISPATCH_TTL;
-    let past = later + REMEMBERED_FOR;
+    let inside = later + Duration::from_secs(1);
     assert_eq!(store.expire(later).len(), 2);
     listed.record.state = LeaseState::Released(expired);
-    assert_eq!(store.remember(listed, [false, true], past), Listed::OnFile);
-    assert!(store.dispatched(GATEWAY, pair, sent(Side::Prefill), past));
+    assert_eq!(
+        store.remember(listed, [false, true], inside),
+        Listed::OnFile
+    );
+    assert!(store.dispatched(GATEWAY, pair, sent(Side::Prefill), inside));
     assert!(
         !states(store, pair)[0].is_live(),
-        "omitted prefill stays ended"
+        "omitted prefill stays ended inside 120 s"
     );
+
+    // While the owning decider is at work, a decode-only Hello defers abandoning the decode
+    // instead of running lifecycle callbacks concurrently with that decider.
+    let (mut bed, told, _) = later_bed();
+    let (pair, mut listed, at) = sent_in_part(&mut bed, 4, false, Side::Prefill).await;
+    let store = &bed.store;
+    assert!(store.released(GATEWAY, pair, Some(Side::Prefill), expired));
+    listed.record.state = LeaseState::Released(expired);
+    let heard = told.lock().len();
+    let (hold_tx, hold_rx) = std_mpsc::sync_channel::<()>(0);
+    let (drop_tx, drop_rx) = std_mpsc::sync_channel::<()>(0);
+    let worker_store = Arc::clone(store);
+    let holder = thread::spawn(move || {
+        let _at_work = worker_store.at_work();
+        hold_tx.send(()).expect("main waits");
+        drop_rx.recv().expect("main releases");
+    });
+    hold_rx.recv().expect("worker holds at_work");
+    assert_eq!(store.remember(listed, [false; 2], at), Listed::OnFile);
+    assert_eq!(
+        told.lock().len(),
+        heard,
+        "no concurrent callback while working"
+    );
+    drop_tx.send(()).expect("worker exits");
+    holder.join().expect("worker joined");
+    assert_eq!(
+        store.expire(at).len(),
+        1,
+        "deferred decode expires at page time"
+    );
+    let dispatch = Dispatch {
+        side: Side::Decode,
+        ..Dispatch::default()
+    };
+    assert!(store.dispatched(
+        GATEWAY,
+        pair,
+        dispatch,
+        at + REMEMBERED_FOR - Duration::from_secs(1)
+    ));
+
+    // A Hello([true, true]) listing protects a waiting side from an intervening marked retry
+    // until the reported dispatch lands, even when deadlines hold every remembered place.
+    for first in [Side::Prefill, Side::Decode] {
+        let (mut bed, _, _) = later_bed();
+        let at = bed.script.taken;
+        let (_, sides) = pair_of(&bed.ask(pair_frame(5, false)).await);
+        let pair = LeaseId(sides[0].0);
+        let (_, rep) = pair_of(&bed.ask(again(pair_frame(5, false))).await);
+        let store = &bed.store;
+        assert!(store.released(GATEWAY, LeaseId(rep[0].0), None, ReleaseReason::ClientGone));
+        say(store, pair, first, at);
+        settled(|| bed.store.working() == 0).await;
+        let mut listed = store.sides(GATEWAY, pair).expect("on file");
+        listed.record.state = LeaseState::ISSUED;
+        listed.decode.as_mut().expect("a pair").state = LeaseState::ISSUED;
+        let later = at + DISPATCH_TTL - Duration::from_secs(1);
+        for request in 0..REMEMBERED as u64 {
+            issued(store, GatewayId(2), 20_000 + request, at - DISPATCH_TTL);
+        }
+        assert_eq!(store.expire(at).len(), REMEMBERED);
+        let want = if first == Side::Prefill {
+            Listed::Sent([None, Some(0)])
+        } else {
+            Listed::Sent([Some(0), None])
+        };
+        assert_eq!(store.remember(listed, [true; 2], later), want);
+        assert!(
+            !store.asked_again(GATEWAY, listed.record.request, later),
+            "reported side stays protected until dispatch lands"
+        );
+        let other = if first == Side::Prefill {
+            Side::Decode
+        } else {
+            Side::Prefill
+        };
+        say(store, pair, other, later);
+        assert!(states(store, pair)
+            .iter()
+            .all(|s| matches!(s, LeaseState::Dispatched { .. })));
+    }
 
     let (mut bed, _told, _) = later_bed();
     let (pair, listed, at) = sent_in_part(&mut bed, 3, false, Side::Decode).await;
@@ -593,6 +682,10 @@ async fn a_page_makes_no_place_for_a_side_that_waits_again() {
         assert!(store.asked_again(GatewayId(2), 10_000 + request, later + DISPATCH_TTL));
     }
     assert!(store.dispatched(GATEWAY, pair, sent(Side::Prefill), later + DISPATCH_TTL));
+    assert!(matches!(
+        states(store, pair)[0],
+        LeaseState::Dispatched { .. }
+    ));
 
     let (mut bed, _told, _) = later_bed();
     let oldest = issued(&bed.store, GATEWAY, 7, bed.script.taken - DISPATCH_TTL);

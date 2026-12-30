@@ -1673,6 +1673,86 @@ fn jinja(template: &str) -> llm_tokenizer::TiktokenTokenizer {
 }
 
 #[test]
+fn qwen4_messages_preserves_explicit_between_tools_and_disabled_toggles() {
+    use crate::routers::grpc::utils::messages_reasoning_starts_in_prefill;
+    let tokenizer = jinja(chat_utils::QWEN4_TEMPLATE);
+    for (body, expected) in [
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "minimal"}
+            }),
+            Some("effort=low:<think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "none"}
+            }),
+            Some("effort=off:<think></think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "medium"}
+            }),
+            Some("effort=high:<think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "output_config": {"effort": "max"}
+            }),
+            Some("effort=xhigh:<think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "between_tools"},
+                "output_config": {"effort": "high"}
+            }),
+            None,
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "disabled"},
+                "output_config": {"effort": "high"}
+            }),
+            None,
+        ),
+    ] {
+        let req: CreateMessageRequest = serde_json::from_value(body).unwrap();
+        let res = process_messages(
+            &req,
+            &tokenizer,
+            None,
+            None,
+            MediaPartOrder::MediaFirst,
+            ProviderProfile::Generic,
+        );
+        match expected {
+            Some(want) => {
+                assert_eq!(res.unwrap().0.text, want);
+                assert_eq!(
+                    messages_reasoning_starts_in_prefill(&req, true, false, &tokenizer),
+                    !want.ends_with("</think>"),
+                    "{want}"
+                );
+            }
+            None => assert!(res.is_err(), "{res:?}"),
+        }
+    }
+}
+
+#[test]
 fn several_tool_uses_reach_a_template_that_refuses_them_as_one_message_a_call() {
     let tokenizer = jinja(chat_utils::ONE_CALL_TEMPLATE);
     let mut media = PlaceholderTokens::default();

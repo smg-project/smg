@@ -494,7 +494,7 @@ A pick carries a **lease** that books its worker.
   One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
 
 - Each side that waited then books its worker again, a chosen decode books its worker at its dispatch, and the request is counted until its end.
-  No later repeat ends a side that waits so, unless a `Hello`'s page has listed the lease since.
+  Where a repeat ended it, no later repeat ends a side that waits so, unless a `Hello`'s page listed it since.
 
 - A pair with a side in flight stays on file and is remembered too: a decode a call issued, or a prefill whose decode was sent first.
   A dispatch of the side given up, said in that time, takes that side up again on file.

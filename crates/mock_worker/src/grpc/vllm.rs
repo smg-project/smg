@@ -129,6 +129,7 @@ pub(super) type Server = VllmEngineServer<MockScheduler>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<vllm::GenerateResponse, Status>> + Send>>;
 
 const SERVER_TYPE: &str = "vllm-grpc";
+#[cfg(test)]
 const KV_CONNECTOR: &str = "MooncakeConnector";
 const EC_CONNECTOR: &str = "ECCPUConnector";
 const MOCK_PROCESSOR: &str = "mock";
@@ -399,7 +400,7 @@ impl VllmEngine for MockScheduler {
                 Role::Encode => None,
             };
             if let Some(kv_role) = kv_role {
-                info.kv_connector = KV_CONNECTOR.to_string();
+                info.kv_connector = self.cfg.kv_connector.vllm_name().to_string();
                 info.kv_role = kv_role.to_string();
             }
             let ec_role = match role {
@@ -1270,6 +1271,30 @@ mod tests {
             !info.supports_ec_transfer && info.ec_connector.is_empty() && info.ec_role.is_empty(),
             "a decode worker takes no part in the encoder-cache handoff"
         );
+        for (connector, want, port) in [
+            (crate::config::KvConnector::Nixl, "NixlConnector", 65_209),
+            (
+                crate::config::KvConnector::MoriIo,
+                "MoRIIOConnector",
+                65_210,
+            ),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Prefill),
+                    kv_connector: connector,
+                    ..Config::default()
+                },
+                port,
+            );
+            let info = worker
+                .get_server_info(Request::new(vllm::GetServerInfoRequest {}))
+                .await
+                .expect("info")
+                .into_inner();
+            assert_eq!(info.kv_connector, want);
+            assert_eq!(info.kv_role, "kv_producer");
+        }
         let (encode, _stop) = MockScheduler::for_tests(
             Config {
                 role: Some(Role::Encode),

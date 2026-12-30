@@ -2651,20 +2651,27 @@ impl Leases {
         key: &Key,
         page: &Sides,
         sent: [bool; 2],
+        acts: bool,
         now: Instant,
     ) -> Option<Sides> {
         let held = self.records.get(key).filter(|held| held.again)?;
         let current = self.sides(key, held);
         listed_places(&current, page)?;
         let (old_due, keyed, decode_at) = (held.record.dispatch_deadline, held.keyed, held.decode);
-        let waiting = self.waits(key, held);
+        let (waits_own, deadline) = (current.record.state.is_issued(), now + DISPATCH_TTL);
+        let waits_decode = current.decode.is_some_and(|side| side.state.is_issued());
+        let sent_waiting = (waits_own && sent[0]) || (waits_decode && sent[1]);
         let held = self.records.get_mut(key)?;
-        held.again = false;
+        if !sent_waiting {
+            held.again = false;
+        }
         let decode = self.decodes.get_mut(decode_at, key);
         if let Some(on) = decode.filter(|on| on.due_ended != DueEnded::No) {
             let abandoned = LeaseState::Released(ReleaseReason::Abandoned);
             let prefill_ended = held.record.state == abandoned;
             if prefill_ended && !page.record.state.is_issued() {
+                on.due_ended = DueEnded::No;
+                self.remembered.forget(key);
                 return None;
             }
             let sent_side = if prefill_ended { sent[0] } else { sent[1] };
@@ -2679,17 +2686,23 @@ impl Leases {
                 on.due_ended = DueEnded::Held;
             } else {
                 on.due_ended = DueEnded::Relisted;
-                let deadline = now + DISPATCH_TTL;
                 held.record.dispatch_deadline = deadline;
-                self.requeue(old_due, deadline, *key);
+                self.queue(deadline, *key);
             }
             return None;
         }
-        if waiting {
+        if waits_own || waits_decode {
             if !held.record.state.is_live() && !sent[1] {
-                return self.abandon_due(key, false, now);
+                if acts {
+                    return self.abandon_due(key, false, now);
+                }
+                if let Some(on) = self.decodes.get_mut(decode_at, key) {
+                    on.own_deadline = true;
+                }
+                held.record.dispatch_deadline = now;
+                self.requeue(old_due, now, *key);
+                return None;
             }
-            let deadline = now + DISPATCH_TTL;
             held.record.dispatch_deadline = deadline;
             self.requeue(old_due, deadline, *key);
         }
@@ -3688,7 +3701,8 @@ impl MemoryStore {
             return Listed::Refused;
         }
         let key = (record.gateway, id);
-        if let Some(found) = leases.relisted(&key, &page, sent, now) {
+        let acts = self.applied(at, &mut leases);
+        if let Some(found) = leases.relisted(&key, &page, sent, acts, now) {
             self.tell_abandoned(at, turn::OneLoad::default().world(self), &found);
         }
         let on_file = leases.records.get(&key);
