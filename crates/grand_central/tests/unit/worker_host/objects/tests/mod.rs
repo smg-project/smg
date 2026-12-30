@@ -552,7 +552,12 @@ fn a_lent_worker_says_its_rows_revision_while_its_object_stands_for_the_row() {
     let stood = says(&generation(), Role::Prefill, a.id);
     assert_eq!(stood, RowLent::At(a.revision), "a status writes no row");
 
-    replica.patch(A, labels("gold"));
+    let layout = BTreeMap::from([("kv_cache_dtype".to_owned(), "fp8".to_owned())]);
+    let layout = WorkerPatch {
+        labels: Some(layout),
+        ..WorkerPatch::default()
+    };
+    replica.patch(A, layout);
     let patched = replica.row(A);
     assert!(patched.revision > a.revision, "the patch moved the row");
     assert_eq!(says(&ahead, Role::Prefill, a.id), RowLent::Moved);

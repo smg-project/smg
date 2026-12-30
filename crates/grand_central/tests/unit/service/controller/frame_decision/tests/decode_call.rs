@@ -921,7 +921,7 @@ fn a_decode_call_after_a_departed_prefill_reaches_prefill_gone_without_walking_p
         let moved_p = pairs_of(&moved_first)[0].0;
         let moved_row = objects.read_row(moved_p).expect("the moved prefill's row");
         let patch = WorkerPatch {
-            priority: Some(7),
+            labels: Some([("kv_cache_dtype".to_owned(), "fp8".to_owned())].into()),
             ..WorkerPatch::default()
         };
         assert!(objects

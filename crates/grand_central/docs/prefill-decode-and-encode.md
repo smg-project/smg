@@ -126,7 +126,7 @@ Under a controller the gateway waits up to `--grand-central-answer-wait-ms` for 
 With no controller, or where the gateway's own engine made the first decision, the gateway makes the second pick itself.
 If the second answer picks no decode, or no answer comes within the wait, the route uses the decode from the first answer.
 
-A controller picks no second decode if the prefill worker's registration changed after the first pick.
+A controller picks no second decode if a fact that pairs the prefill worker changed after the first pick, such as its runtime or a pairing label.
 Nor does a controller that became leader after the first pick: it does not know the registration that pick read.
 The route then uses the decode from the first answer, which matched the prefill worker as it was.
 The gateway's own second pick is held the same way: it picks no second decode if the prefill worker was registered again after the first pick.

@@ -181,8 +181,9 @@ pub(crate) struct PairBooked {
 /// No row's word equals it, so the pair's decode call is refused.
 const ROW_MOVED: u64 = u64::MAX;
 
-/// The word is the row's revision plus one, so no word is `0`, a lease's "none"; [`ROW_MOVED`]
-/// where another object stands for the row; `None` where the list lends no worker under the id.
+/// The word is one past the row's revision at its last write of a fact its pair class reads, so no
+/// word is `0`, a lease's "none"; [`ROW_MOVED`] where another object stands for the row; `None`
+/// where the list lends no worker under the id.
 fn row_word(
     objects: &Objects<Members>,
     generation: &Members,

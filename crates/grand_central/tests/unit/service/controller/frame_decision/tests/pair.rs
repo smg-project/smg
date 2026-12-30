@@ -661,13 +661,16 @@ fn a_decode_call_is_held_to_the_row_its_pairs_first_decision_read_of_the_prefill
     let (store, objects, [_, first], lease) = bed();
     assert_eq!(call(&store, &objects, lease), (vec![first], None, true));
 
-    let (store, objects, [p, _], lease) = bed();
-    let priority = WorkerPatch {
+    let (store, objects, [p, first], lease) = bed();
+    let mut labels = objects.read_row(p).expect("the prefill's row").facts.labels;
+    labels.insert("max_running_requests".to_owned(), "8".to_owned());
+    let window = WorkerPatch {
+        labels: Some(labels),
         priority: Some(7),
         ..WorkerPatch::default()
     };
-    patched(&store, &objects, p, priority);
-    assert_eq!(call(&store, &objects, lease), (vec![], gone, false));
+    patched(&store, &objects, p, window);
+    assert_eq!(call(&store, &objects, lease), (vec![first], None, true));
 
     let (store, objects, [p, first], lease) = bed();
     stand(&objects, &store, p, WorkerStatus::NotReady);

@@ -130,6 +130,19 @@ struct Laid {
     outgoing: Option<Weak<dyn Worker>>,
     #[cfg(feature = "in-process")]
     stated: Stated,
+    /// The row's revision at the last write of a fact its pair class reads.
+    #[cfg(feature = "controller")]
+    paired: u64,
+}
+
+/// What a pair class reads of a worker: its wire modes, runtime and stated descriptor, and the
+/// pairing its object offers.
+#[cfg(feature = "controller")]
+fn pairs_alike(old: &Laid, new: &Laid) -> bool {
+    let (was, is) = (&old.remainder, &new.remainder);
+    (was.wire_modes, &was.engine_kind, &was.pairing)
+        == (is.wire_modes, &is.engine_kind, &is.pairing)
+        && old.object.pd_pairing() == new.object.pd_pairing()
 }
 
 #[cfg(all(feature = "in-process", feature = "follower"))]
@@ -354,6 +367,15 @@ impl Held {
                 self.unindex_discovery(row, &key);
             }
             return self.rows.remove(&id);
+        };
+        #[cfg(feature = "controller")]
+        let laid = {
+            let stood = self.objects.get(&row).map(|(_, stood)| stood);
+            let paired = match stood {
+                Some(stood) if pairs_alike(stood, &laid) => stood.paired,
+                _ => laid.remainder.standing.revision,
+            };
+            Laid { paired, ..laid }
         };
         let stood = self.objects.insert(row, (id.clone(), laid.clone()));
         if let Some((_, stood)) = &stood {
@@ -1009,9 +1031,7 @@ impl<G: Generation> Objects<G> {
         };
         let held = self.held.read();
         match held.objects.get(&id) {
-            Some((_, laid)) if Arc::ptr_eq(&laid.object, worker) => {
-                RowLent::At(laid.remainder.standing.revision)
-            }
+            Some((_, laid)) if Arc::ptr_eq(&laid.object, worker) => RowLent::At(laid.paired),
             _ => RowLent::Moved,
         }
     }
@@ -1532,6 +1552,8 @@ impl<G: Generation> Objects<G> {
                 outgoing,
                 #[cfg(feature = "in-process")]
                 stated,
+                #[cfg(feature = "controller")]
+                paired: row.revision,
             };
             let first = Laid {
                 count: Arc::clone(old_count.or(left.as_ref()).unwrap_or(&laid.count)),
@@ -1612,6 +1634,8 @@ impl<G: Generation> Objects<G> {
             outgoing: None,
             #[cfg(feature = "in-process")]
             stated,
+            #[cfg(feature = "controller")]
+            paired: row.revision,
         };
         self.held.write().replace(row.id, Some((id, laid)));
     }

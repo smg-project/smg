@@ -364,7 +364,7 @@ Where the object states none the worker has none, whatever its row's descriptor 
 So a descriptor can neither hide, replace nor outlive the contract its worker states.
 A decode decided behind its prefill pairs by the class its prefill's worker has at that call.
 So a pairing fact patched between the two can pair the held prefill with a decode that it could not pair with when it was sent.
-A controller's lease keeps the revision of its prefill's row, as the pair's first decision read it, and a decode call that finds another takes no worker.
+A controller's lease keeps the revision of its prefill's row at its last write of a fact that the pair class reads, as the pair's first decision read it, and a decode call that finds another takes no worker.
 A gateway's page states no revision, so a lease that a new leader restores from one keeps none, and its decode call takes no worker either.
 Either call is shed under `prefill-gone` with no stage asked, and the pair keeps its first decode.
 A host's placement keeps the worker object that its first pick placed the prefill on.

@@ -1064,9 +1064,11 @@ The call takes no principal.
 
 - A decode call its lease refuses gives `Busy` under a reason of its own.
 
-- Under `plans.pd-pair.decode: after-prefill` the pair's lease keeps the revision of its prefill worker's row, as the first decision read it.
-  A decode call that finds the row at another revision is shed `NoEndpoints` under `prefill-gone`, and no stage is asked.
-  A status change moves no revision.
+- Under `plans.pd-pair.decode: after-prefill` the pair's lease keeps the revision of its prefill worker's row at its last pairing change, as the first decision read it.
+  A decode call that finds another revision is shed `NoEndpoints` under `prefill-gone`, and no stage is asked.
+
+- A pairing change writes the row's wire modes, runtime or pairing descriptor, or a label its pairing is read from.
+  A status change is none, nor is a change of the running window, the priority or the overload thresholds.
 
 - A lease restored from a gateway's page keeps no such revision.
   Its decode call is shed the same way, and the pair keeps its first decode.

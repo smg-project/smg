@@ -480,7 +480,7 @@ A pair's refusal names the side it is for (`Shed::side`): the role the gateway's
 It is the prefill side where the prefill's picker declined, and where the prefills stand at their admission limit.
 It is the decode side where the prefill was picked and the decode's own run refused.
 A decode decided again names the decode side where its own run refused, and the prefill side where the held prefill left its list.
-At a controller it names the prefill side too where the held prefill's row was written again since the pair's first decision, or the lease keeps no revision of it.
+At a controller it names the prefill side too where a fact of the held prefill's row that its pair class reads was written again since the pair's first decision, or the lease keeps no revision of it.
 
 Where the prefill side places nobody else, the side is the first of these that holds, in that selection's order (`pair_pass` in `model_gateway/src/routers/common/placement.rs`):
 
