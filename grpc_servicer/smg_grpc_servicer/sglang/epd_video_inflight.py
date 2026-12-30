@@ -290,12 +290,17 @@ def _prefix_mm_cache_enabled(encoder) -> bool:
         return True
 
 
+def _ephemeral_video_tp_supported(encoder) -> bool:
+    from .epd_encoder import _resolve_encoder_tp_size, _resolve_tp_video_cpu_sync
+
+    tp_size = _resolve_encoder_tp_size(encoder)
+    return tp_size == 1 or _resolve_tp_video_cpu_sync(encoder, tp_size) is not None
+
+
 def _get_ephemeral_video_store(encoder, *, create: bool = False):
     if encoder is None or getattr(encoder, "rank", 0) != 0:
         return None
-    from .epd_encoder import _resolve_encoder_tp_size
-
-    if _resolve_encoder_tp_size(encoder) != 1:
+    if not _ephemeral_video_tp_supported(encoder):
         return None
     if (store := getattr(encoder, "_smg_ephemeral_video_store", None)) is None and create:
         store = encoder._smg_ephemeral_video_store = _EphemeralVideoEmbeddingStore()
@@ -332,12 +337,9 @@ def _derive_compact_video_item_keys(encoder, modality_name, artifact_v2):
 
 
 def _register_ephemeral_video_interest(encoder, modality_name, artifact_v2, item_count, rid):
-    from .epd_encoder import _resolve_encoder_tp_size
-
-    if (
-        _resolve_encoder_tp_size(encoder) != 1
-        or getattr(encoder, "transfer_backend", None) != "mooncake"
-    ):
+    if getattr(
+        encoder, "transfer_backend", None
+    ) != "mooncake" or not _ephemeral_video_tp_supported(encoder):
         return None, None
     keys = _derive_compact_video_item_keys(encoder, modality_name, artifact_v2)
     if not keys or len(keys) != item_count:

@@ -624,36 +624,74 @@ async fn a_take_back_tells_whether_its_mark_still_stood() {
     let id = WorkerId::new();
 
     queue.set_cancel_mark(&id);
-    assert!(queue.take_back_cancel_mark(&id), "the mark stood");
+    assert!(queue.take_back_cancel_mark(&id, false), "the mark stood");
     assert!(marks.is_empty() && queue.mark_holders.is_empty());
 
     queue.set_cancel_mark(&id);
     queue.set_cancel_mark(&id);
-    assert!(queue.take_back_cancel_mark(&id));
+    assert!(queue.take_back_cancel_mark(&id, false));
     assert!(marks.contains(&id));
     Queue::end_mark(&DashMap::new(), marks, &id);
-    assert!(!queue.take_back_cancel_mark(&id), "the mark was taken");
+    assert!(
+        !queue.take_back_cancel_mark(&id, false),
+        "the mark was taken"
+    );
     assert!(queue.mark_holders.is_empty());
-    assert!(!queue.take_back_cancel_mark(&id), "no hold is left");
+    assert!(!queue.take_back_cancel_mark(&id, false), "no hold is left");
 
     queue.set_cancel_mark(&id);
     queue.set_cancel_mark(&id);
     Queue::end_mark(&DashMap::new(), marks, &id);
     assert!(
-        !queue.take_back_cancel_mark(&id),
+        !queue.take_back_cancel_mark(&id, false),
         "the first of two holders learns that the mark was taken"
     );
-    assert!(!queue.take_back_cancel_mark(&id), "and so does the second");
+    assert!(
+        !queue.take_back_cancel_mark(&id, false),
+        "and so does the second"
+    );
     assert!(queue.mark_holders.is_empty());
 
     queue.set_cancel_mark(&id);
     queue.set_cancel_mark(&id);
-    assert!(queue.take_back_cancel_mark(&id));
+    assert!(queue.take_back_cancel_mark(&id, false));
     assert!(
-        queue.take_back_cancel_mark(&id),
+        queue.take_back_cancel_mark(&id, false),
         "the last holder takes back a mark that stood"
     );
     assert!(marks.is_empty() && queue.mark_holders.is_empty());
+}
+
+#[tokio::test]
+async fn a_mark_taken_back_takes_the_failure_along_if_one_holder_was_accepted() {
+    type Queue = JobQueue<Script<Work>>;
+    let queue = ScriptQueue::<Work>::new(false).queue;
+    let (statuses, marks) = (&queue.status_map, &queue.cancelled_before_start);
+    let id = WorkerId::new();
+    for (first, last) in [(true, false), (false, true), (true, true), (false, false)] {
+        Queue::keep_own_failure(statuses, marks, &id, false, "Other", "one-key", "refused");
+        queue.set_cancel_mark(&id);
+        queue.set_cancel_mark(&id);
+        assert!(queue.take_back_cancel_mark(&id, first));
+        assert!(
+            statuses.contains_key(id.as_str()),
+            "another `DELETE` still holds the mark"
+        );
+        assert!(queue.take_back_cancel_mark(&id, last));
+        let kept = statuses.remove(id.as_str()).is_some();
+        assert_eq!(kept, !first && !last, "accepted: {first}, then {last}");
+        assert!(marks.is_empty() && queue.mark_holders.is_empty());
+    }
+
+    // A holder joins after an accepted take-back: the last holder still takes the failure along.
+    Queue::keep_own_failure(statuses, marks, &id, false, "Other", "one-key", "refused");
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, true));
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, false));
+    assert!(queue.take_back_cancel_mark(&id, false));
+    assert!(statuses.is_empty() && marks.is_empty());
 }
 
 #[tokio::test(start_paused = true)]

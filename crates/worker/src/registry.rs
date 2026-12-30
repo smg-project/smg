@@ -741,6 +741,9 @@ pub(crate) struct ProbeSnapshot {
     pub(crate) origin: Option<WorkerOrigin>,
 }
 
+type ExternalUrls = [Arc<Vec<Arc<str>>>; ANY_PROV];
+type PublishedExternalUrls = FxHashMap<Arc<str>, (Weak<dyn Worker>, usize)>;
+
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
     workers: Arc<DashMap<WorkerId, Arc<dyn Worker>>>,
@@ -791,6 +794,9 @@ pub struct WorkerRegistry<G> {
 
     /// Per-scope external readiness epochs with an in-flight writer count in the low 20 bits.
     external_readiness_generation: Box<[AtomicU64; READINESS_SLOTS]>,
+
+    healthy_external_urls: ArcSwap<ExternalUrls>,
+    external_urls_update: parking_lot::Mutex<PublishedExternalUrls>,
 
     model_retry_configs: Arc<DashMap<String, ModelRetry, FxBuildHasher>>,
 
@@ -868,6 +874,8 @@ impl<G: Generation> WorkerRegistry<G> {
             overload_transitions: Arc::default(),
             overload_edges: Arc::new(AtomicU64::new(0)),
             external_readiness_generation: Box::new(std::array::from_fn(|_| AtomicU64::new(0))),
+            healthy_external_urls: ArcSwap::default(),
+            external_urls_update: parking_lot::Mutex::default(),
             model_imports: Arc::new(DashMap::with_hasher_and_shard_amount(
                 FxBuildHasher,
                 capped_shards,
@@ -1232,6 +1240,55 @@ impl<G: Generation> WorkerRegistry<G> {
             .try_fold(0u64, |sum, p| Some(sum.wrapping_add(load(p)?)))
     }
 
+    /// URLs of the healthy external workers that reach a provider of `scope`: one shared list for
+    /// each kind of provider in it. Reads no worker.
+    pub fn healthy_external_urls(
+        &self,
+        scope: ExternalReadinessScope,
+    ) -> impl Iterator<Item = Arc<Vec<Arc<str>>>> {
+        let urls = self.healthy_external_urls.load_full();
+        (0..ANY_PROV)
+            .filter(move |p| scope.1 & (1 << p) != 0)
+            .map(move |p| Arc::clone(&urls[p]))
+    }
+
+    /// Lists the published fleet's external workers anew and indexes them by URL for readiness
+    /// updates, under the lock that the publication took before the swap.
+    fn list_external_urls(&self, mut published: MutexGuard<'_, PublishedExternalUrls>) {
+        published.clear();
+        let mut urls = ExternalUrls::default();
+        for worker in self.global_generation().members().iter() {
+            let spec = &worker.metadata().spec;
+            if spec.runtime_type == RuntimeType::External {
+                let slot = prov_slot(spec.reached_provider().as_ref());
+                let url: Arc<str> = worker.url().into();
+                published.insert(Arc::clone(&url), (Arc::downgrade(worker), slot));
+                if worker.is_healthy() {
+                    Arc::make_mut(&mut urls[slot]).push(url);
+                }
+            }
+        }
+        self.healthy_external_urls.store(Arc::new(urls));
+    }
+
+    /// Updates `url` in its published provider slot from the published worker's status now.
+    fn update_external_url(&self, url: &str) {
+        let published = self.external_urls_update.lock();
+        if let Some((key, (worker, slot))) = published.get_key_value(url) {
+            if let Some(worker) = worker.upgrade() {
+                let mut urls = ExternalUrls::clone(&self.healthy_external_urls.load());
+                let listed = Arc::make_mut(&mut urls[*slot]);
+                listed.retain(|listed_url| &**listed_url != url);
+                if worker.is_healthy() {
+                    listed.push(Arc::clone(key));
+                }
+                self.healthy_external_urls.store(Arc::new(urls));
+                drop(published);
+                drop(worker);
+            }
+        }
+    }
+
     /// Every status write to a registered worker goes through here, or the external readiness
     /// token misses a `Ready` edge.
     fn set_worker_status(
@@ -1240,10 +1297,10 @@ impl<G: Generation> WorkerRegistry<G> {
         predecessor: Option<&dyn Worker>,
         new_status: WorkerStatus,
     ) {
-        let _guard = ((worker.status() == WorkerStatus::Ready)
+        let guard = ((worker.status() == WorkerStatus::Ready)
             != (new_status == WorkerStatus::Ready))
             .then(|| {
-                let (mut touched, mut len) = ([0u16; 32], 0usize);
+                let (mut touched, mut len) = ([0u16; 48], 0usize);
                 for w in [Some(worker), predecessor].into_iter().flatten() {
                     if w.metadata().spec.runtime_type != RuntimeType::External {
                         continue;
@@ -1253,10 +1310,12 @@ impl<G: Generation> WorkerRegistry<G> {
                         cm_slot(*w.connection_mode()),
                         prov_slot(w.default_provider()),
                     );
+                    let registered = w.registered_provider();
+                    let registered = registered.map_or(UNREGISTERED_PROV, |p| prov_slot(Some(p)));
                     for wi in [wt, ANY_WT] {
                         for ci in [cm, ANY_CM] {
                             for ri in 0..=usize::from(w.is_realtime_capable()) {
-                                for pi in [prov, ANY_PROV] {
+                                for pi in [prov, registered, ANY_PROV] {
                                     let idx = readiness_slot(wi, ci, ri, pi);
                                     if !touched[..len].contains(&(idx as u16)) {
                                         touched[len] = idx as u16;
@@ -1272,6 +1331,11 @@ impl<G: Generation> WorkerRegistry<G> {
                 ReadinessTransitionGuard(&self.external_readiness_generation, touched, len)
             });
         worker.set_status(new_status);
+        // The token's guard ends here, ahead of the list's update, which can wait for a publication.
+        let touched = guard.is_some_and(|guard| guard.2 > 0);
+        if touched {
+            self.update_external_url(worker.url());
+        }
     }
 
     /// Whether `worker` is still the live registered instance at its URL (`Arc::ptr_eq`).
@@ -3854,7 +3918,15 @@ impl<G: Generation> WorkerRegistry<G> {
             Some(generation) => generation,
             None => G::of(members),
         };
+        // Held from before the swap through the listing, so that no readiness update lists a URL
+        // by the outgoing fleet's entry after the swap.
+        let published = update.changed.then(|| self.external_urls_update.lock());
         let previous = self.global_routing_snapshot.swap(Arc::new(next));
+        #[cfg(test)]
+        generation_tests::run_after_fleet_swap_hook();
+        if let Some(published) = published {
+            self.list_external_urls(published);
+        }
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
@@ -4420,8 +4492,9 @@ const NAMED_PROVIDERS: [ProviderType; 4] = [
     ProviderType::Gemini,
 ];
 const CUSTOM_PROV: usize = NAMED_PROVIDERS.len() + 1;
-const ANY_PROV: usize = CUSTOM_PROV + 1;
-const ALL_PROVIDERS_MASK: u8 = (1 << ANY_PROV) - 1;
+const UNREGISTERED_PROV: usize = CUSTOM_PROV + 1;
+const ANY_PROV: usize = UNREGISTERED_PROV + 1;
+const ALL_PROVIDERS_MASK: u8 = (1 << UNREGISTERED_PROV) - 1;
 const READINESS_SLOTS: usize = (ANY_WT + 1) * (ANY_CM + 1) * RT_SLOTS * (ANY_PROV + 1);
 
 const fn readiness_slot(wt: usize, cm: usize, rt: usize, prov: usize) -> usize {
@@ -4453,6 +4526,11 @@ impl ExternalReadinessScope {
             providers,
         )
     }
+
+    /// The same scope with "no provider" read as [`Worker::registered_provider`] has it.
+    pub fn by_registered_provider(self) -> Self {
+        Self(self.0, (self.1 & !1) | ((self.1 & 1) << UNREGISTERED_PROV))
+    }
 }
 
 const fn wt_slot(wt: WorkerType) -> usize {
@@ -4483,7 +4561,7 @@ const fn prov_slot(provider: Option<&ProviderType>) -> usize {
     }
 }
 
-struct ReadinessTransitionGuard<'a>(&'a [AtomicU64; READINESS_SLOTS], [u16; 32], usize);
+struct ReadinessTransitionGuard<'a>(&'a [AtomicU64; READINESS_SLOTS], [u16; 48], usize);
 
 impl Drop for ReadinessTransitionGuard<'_> {
     fn drop(&mut self) {

@@ -27,6 +27,14 @@ thread_local! {
     static STANDING: Cell<usize> = const { Cell::new(0) };
     static WATCHED: RefCell<Option<Watched>> = const { RefCell::new(None) };
     static FELL_LOCKED: Cell<usize> = const { Cell::new(0) };
+    static AFTER_FLEET_SWAP_HOOK: RefCell<Option<Box<dyn FnOnce()>>> =
+        const { RefCell::new(None) };
+}
+
+pub(super) fn run_after_fleet_swap_hook() {
+    if let Some(hook) = AFTER_FLEET_SWAP_HOOK.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
 }
 
 #[derive(Debug)]
@@ -1947,6 +1955,40 @@ fn external_readiness_generation_tracks_external_readiness_edges_only() {
 }
 
 #[test]
+fn a_proxy_that_names_no_provider_moves_the_readiness_of_its_declared_cards_provider() {
+    let of = |provider: Option<ProviderType>| {
+        ExternalReadinessScope::new(None, None, false, |p| p == provider.as_ref(), false)
+    };
+    let declared = || {
+        let card = ModelCard::new("claude-x").with_provider(ProviderType::Anthropic);
+        crate::test_support::BasicWorkerBuilder::new("http://proxy:8000")
+            .runtime_type(RuntimeType::External)
+            .label("realtime", "true")
+            .model(card)
+            .health_config(crate::test_support::no_health_check())
+    };
+    let cards = declared().build().metadata().spec.models.clone();
+    let discovered = declared().discovered_models(true);
+    let both = declared().discovered_models(true).declared_models(&cards);
+    let moved = [declared(), discovered, both].map(|proxy| {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let proxy = Arc::new(proxy.build());
+        let id = registry.register(proxy).expect("registered");
+        registry.transition_status(&id, WorkerStatus::NotReady);
+        [
+            of(None),
+            of(None).by_registered_provider(),
+            of(Some(ProviderType::Anthropic)),
+            of(Some(ProviderType::Gemini)),
+        ]
+        .map(|scope| registry.external_readiness_generation(scope))
+    });
+    let by_its_cards = [Some(1), Some(0), Some(1), Some(0)];
+    let by_none = [Some(1), Some(1), Some(0), Some(0)];
+    assert_eq!(moved, [by_its_cards, by_none, by_its_cards]);
+}
+
+#[test]
 fn cross_runtime_replacement_demoting_external_worker_bumps_token_before_publish() {
     use std::time::Duration;
 
@@ -2173,6 +2215,11 @@ fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flig
     let id2 = registry.register(w2).expect("register w2");
     let g0 = registry.external_readiness_generation(scope);
     assert_eq!(g0, Some(0));
+    let healthy = || {
+        let lists = registry.healthy_external_urls(scope);
+        lists.map(|urls| urls.len()).sum::<usize>()
+    };
+    assert_eq!(healthy(), 2);
 
     let t1 = {
         let registry = Arc::clone(&registry);
@@ -2190,15 +2237,160 @@ fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flig
         .recv_timeout(Duration::from_secs(5))
         .expect("writer 2 entered set_status");
     assert_eq!(registry.external_readiness_generation(scope), None);
+    assert_eq!(healthy(), 2);
 
     release1.send(()).expect("release writer 1");
     t1.join().expect("writer 1 finished");
     assert_eq!(registry.external_readiness_generation(scope), None);
+    assert_eq!(healthy(), 1);
 
     release2.send(()).expect("release writer 2");
     t2.join().expect("writer 2 finished");
+    assert_eq!(healthy(), 0);
     let g_after = registry.external_readiness_generation(scope);
     assert!(g_after > g0);
+}
+
+#[test]
+fn healthy_external_urls_follow_the_fleet_and_readiness_and_read_no_worker() {
+    use std::{sync::atomic::AtomicU8, thread};
+
+    use crate::{
+        test_support::{
+            no_health_check, panicking_reads, BasicWorkerBuilder, PANIC_METADATA, PANIC_STATUS,
+        },
+        worker::WorkerSpec,
+    };
+
+    let barred = Arc::new(AtomicU8::new(0));
+    let free = Arc::new(AtomicU8::new(0));
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    let join_as = |url: &str, runtime, provider, reads: &Arc<AtomicU8>| {
+        let mut spec = WorkerSpec::new(url);
+        spec.runtime_type = runtime;
+        spec.provider = provider;
+        let worker = BasicWorkerBuilder::from_spec(spec)
+            .health_config(no_health_check())
+            .build();
+        let worker = panicking_reads(Arc::new(worker), Arc::clone(reads));
+        registry.register(worker).expect("registered")
+    };
+    let join = |url: &str, runtime, provider| join_as(url, runtime, provider, &barred);
+    let bar = |reads| barred.store(reads, Ordering::SeqCst);
+    let urls = |provider: Option<ProviderType>| {
+        let scope =
+            ExternalReadinessScope::new(None, None, false, |p| p == provider.as_ref(), false);
+        bar(PANIC_STATUS | PANIC_METADATA);
+        let lists = registry.healthy_external_urls(scope);
+        let mut urls: Vec<_> = lists.flat_map(|urls| urls.to_vec()).collect();
+        bar(0);
+        urls.sort_unstable();
+        urls.iter().map(|url| url.to_string()).collect::<Vec<_>>()
+    };
+    const NAMED: &str = "http://claude-proxy:8000";
+    const BY_URL: &str = "https://api.anthropic.com";
+    let anthropic = Some(ProviderType::Anthropic);
+
+    join("http://engine:8000", RuntimeType::Sglang, None);
+    join("http://proxy:8000", RuntimeType::External, None);
+    let named = join_as(NAMED, RuntimeType::External, anthropic.clone(), &free);
+    assert_eq!(urls(anthropic.clone()), [NAMED]);
+    let by_url = join(BY_URL, RuntimeType::External, None);
+    assert_eq!(urls(anthropic.clone()), [NAMED, BY_URL]);
+    assert_eq!(urls(None), ["http://proxy:8000"]);
+
+    // A readiness change reads the worker it is about and no other.
+    let turn = |status| {
+        bar(PANIC_STATUS | PANIC_METADATA);
+        registry.transition_status(&named, status);
+        bar(0);
+    };
+    turn(WorkerStatus::NotReady);
+    assert_eq!(urls(anthropic.clone()), [BY_URL]);
+    turn(WorkerStatus::Ready);
+    assert_eq!(urls(anthropic.clone()), [NAMED, BY_URL]);
+    registry.remove(&by_url).expect("removed");
+    assert_eq!(urls(anthropic.clone()), [NAMED]);
+    let builds = registry.fleet_builds();
+    registry.batch_membership(2, || {
+        let by_url = join(BY_URL, RuntimeType::External, None);
+        registry.transition_status(&by_url, WorkerStatus::NotReady);
+        registry.transition_status(&by_url, WorkerStatus::Ready);
+        join("https://eu.anthropic.com", RuntimeType::External, None);
+        assert_eq!(
+            urls(anthropic.clone()),
+            [NAMED],
+            "the batch is not published"
+        );
+    });
+    assert_eq!(registry.fleet_builds(), builds + 1);
+    assert_eq!(
+        urls(anthropic.clone()),
+        [NAMED, BY_URL, "https://eu.anthropic.com"]
+    );
+
+    // A batch replaces a worker that is not ready by one of another provider at its URL: right
+    // behind the swap of the fleet, the publication holds the lock that a readiness update takes.
+    turn(WorkerStatus::NotReady);
+    let mut spec = WorkerSpec::new(NAMED);
+    spec.runtime_type = RuntimeType::External;
+    let unnamed = BasicWorkerBuilder::from_spec(spec)
+        .health_config(no_health_check())
+        .status(WorkerStatus::NotReady)
+        .build();
+    let unnamed = panicking_reads(Arc::new(unnamed), Arc::clone(&free));
+    let published = || {
+        let fleet = registry.global_generation();
+        fleet.members().iter().any(|w| Arc::ptr_eq(w, &unnamed))
+    };
+    thread::scope(|threads| {
+        let (reached, at_swap) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let pause = move || {
+            let _ = reached.send(());
+            let _ = resumed.recv();
+        };
+        let replacing = threads.spawn(|| {
+            registry.batch_membership_atomic(2, || {
+                registry.register_or_replace(Arc::clone(&unnamed));
+                AFTER_FLEET_SWAP_HOOK.set(Some(Box::new(pause)));
+            });
+        });
+        at_swap.recv().expect("the batch publishes the fleet");
+        assert!(published());
+        assert!(
+            registry.external_urls_update.try_lock().is_none(),
+            "the lists' lock is free behind the swap of the fleet"
+        );
+        resume.send(()).expect("the batch goes on");
+        replacing.join().expect("replaced");
+    });
+    assert_eq!(urls(None), ["http://proxy:8000"]);
+    turn(WorkerStatus::Ready);
+    assert_eq!(urls(anthropic), [BY_URL, "https://eu.anthropic.com"]);
+    assert_eq!(urls(None), [NAMED, "http://proxy:8000"]);
+}
+
+#[test]
+fn healthy_external_urls_of_any_number_of_custom_providers_are_one_list() {
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    for n in 0..40 {
+        let mut spec = crate::worker::WorkerSpec::new(format!("http://custom-{n}:8000"));
+        spec.runtime_type = RuntimeType::External;
+        spec.provider = Some(ProviderType::Custom(format!("custom-{n}")));
+        let worker = crate::test_support::BasicWorkerBuilder::from_spec(spec)
+            .health_config(crate::test_support::no_health_check())
+            .build();
+        registry.register(Arc::new(worker)).expect("registered");
+    }
+    let lists = |provider: ProviderType, custom| {
+        let takes = |p: Option<&ProviderType>| p == Some(&provider);
+        let scope = ExternalReadinessScope::new(None, None, false, takes, custom);
+        let lists = registry.healthy_external_urls(scope);
+        lists.map(|urls| urls.len()).collect::<Vec<_>>()
+    };
+    assert_eq!(lists(ProviderType::Anthropic, false), [0]);
+    assert_eq!(lists(ProviderType::OpenAI, true), [0, 40]);
 }
 
 #[test]

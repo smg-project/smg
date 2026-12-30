@@ -985,6 +985,25 @@ fn single_over_by_engine<'k, const COUNTED: bool>(
     )
 }
 
+/// Asks `engine` for a request's copy: it writes none of the series of the live placements.
+pub(crate) fn with_copy_request<R>(
+    engine: &'static InProcess,
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+    ask: impl FnOnce(&PlaceRequest<'_>) -> R,
+) -> R {
+    let list = registry.get_routing_snapshot(model_id);
+    let pool = RoutingPool::HttpRegular;
+    let ring = ModelRing::of(engine, policies, model_id, &list, &[Phase::Single]);
+    let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
+    with_single_request::<false, _>(
+        engine, model_id, &list, pool, ring, None, inputs, stated, ask, no_id,
+    )
+}
+
 #[inline(always)]
 pub(crate) fn select_single(
     registry: &WorkerRegistry,
@@ -3080,13 +3099,15 @@ fn relaxed_pair(
     if !overload::all_vetoed(failed_pool) || (shedding && overload::all_overloaded(failed_pool)) {
         return None;
     }
-    let eligible = |w: &Arc<dyn Worker>| {
-        w.is_healthy()
-            && w.circuit_breaker_can_execute()
+    let eligible = |w: &Arc<dyn Worker>, takes: &dyn Fn(_) -> bool| {
+        let state = overload::live_routing_state(w.as_ref());
+        state.healthy
+            && state.can_execute
             && WireConstraint::admits(wire, w.as_ref())
             && inputs
                 .candidate_filter
                 .is_none_or(|accepts| accepts(w.as_ref()))
+            && takes(state)
     };
     let mut rng = rand::rng();
     let mut search = |routable: &dyn Fn(&Arc<dyn Worker>) -> bool| {
@@ -3120,12 +3141,12 @@ fn relaxed_pair(
         best
     };
     let overloaded_first = (!shedding)
-        .then(|| search(&|w| eligible(w) && w.stall_reason().is_none()))
+        .then(|| search(&|w| eligible(w, &|state| !state.stalled)))
         .flatten();
     let ((prefill, decode), branch) = match overloaded_first {
         Some(pair) => (pair, BRANCH_ALL_OVERLOADED_FALLBACK),
         None => (
-            search(&|w| eligible(w) && !(shedding && w.is_overloaded()))?,
+            search(&|w| eligible(w, &|state| !(shedding && state.overloaded)))?,
             BRANCH_ALL_STALLED_FALLBACK,
         ),
     };
