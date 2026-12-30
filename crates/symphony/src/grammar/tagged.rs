@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use super::{
     calls,
+    pythonic::{self, PythonWalk},
     schema::{self, shape, Definitions},
     CallMarkers, Count, Grammar, Tag, WayIn,
 };
@@ -94,21 +95,32 @@ impl Values<'_> {
         self.spelling == Spelling::Json && self.placement == Placement::Direct
     }
 
-    /// A parameter's opener ends the value at its word, before its `=`: a model that runs on writes
-    /// the word first, and a stop at the `=` would leave the word in the value.
-    fn text(&self) -> Slot {
+    fn text_excludes(&self) -> Vec<String> {
         let mut excludes = vec![
             PARAMETER_CLOSE.to_string(),
             PARAMETER_OPEN.trim_end_matches('=').to_string(),
         ];
         excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
+        excludes
+    }
+
+    /// A parameter's opener ends the value at its word, before its `=`: a model that runs on writes
+    /// the word first, and a stop at the `=` would leave the word in the value.
+    fn text(&self) -> Slot {
         Slot {
-            value: Grammar::AnyText { excludes },
+            value: Grammar::AnyText {
+                excludes: self.text_excludes(),
+            },
             newlines: false,
         }
     }
 
-    fn of(&self, property: &Value, definitions: &Definitions<'_>) -> Slot {
+    fn of<'a>(
+        &self,
+        property: &'a Value,
+        definitions: &Definitions<'a>,
+        walk: &mut PythonWalk<'a>,
+    ) -> Slot {
         let pinned = |value| Slot {
             value,
             newlines: true,
@@ -125,9 +137,18 @@ impl Values<'_> {
             Some(("null", _)) => pinned(words_only(["null", "None"])),
             Some(("object" | "array", value)) => match self.spelling {
                 Spelling::Json => pinned(value),
-                Spelling::Python => self.text(),
+                Spelling::Python => {
+                    pythonic::python_container(property, definitions, &self.text_excludes(), walk)
+                        .map_or_else(|| self.text(), pinned)
+                }
             },
             Some((_, value)) => pinned(value),
+            None if self.spelling == Spelling::Python
+                && pythonic::is_python_container_ref(property, definitions) =>
+            {
+                pythonic::python_container(property, definitions, &self.text_excludes(), walk)
+                    .map_or_else(|| self.text(), pinned)
+            }
             None => self.text(),
         }
     }
@@ -170,12 +191,13 @@ fn call(
     )
 }
 
-fn arguments(values: &Values<'_>, parameters: &Value) -> Grammar {
+fn arguments<'a>(values: &Values<'_>, parameters: &'a Value) -> Grammar {
     let framing_optional = values.framing_optional();
-    let parameter = |key: &str, property: &Value, definitions: &Definitions<'_>| {
+    let mut walk = PythonWalk::with_budget(schema::NODES);
+    let parameter = |key: &str, property: &'a Value, definitions: &Definitions<'a>| {
         argument(
             Grammar::ConstString(key.to_string()),
-            values.of(property, definitions),
+            values.of(property, definitions, &mut walk),
             framing_optional,
         )
     };
@@ -330,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_oss_writes_objects_as_pythons_text_under_its_own_markers() {
+    fn seed_oss_writes_objects_as_python_under_its_own_markers() {
         let payload = formats::seed_oss()
             .grammar(&weather_tools(), false, false)
             .expect("a grammar")
@@ -361,10 +383,410 @@ mod tests {
             slots[2]["elements"][4]["type"], "or",
             "a boolean, newlines allowed"
         );
+        let place = value!({
+            "type": "tag",
+            "begin": "{",
+            "content": {"type": "optional", "content": {"type": "sequence", "elements": [
+                {"type": "sequence", "elements": [
+                    {"type": "const_string", "value": "'lat': "},
+                    {"type": "regex", "pattern": r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?"},
+                ]},
+            ]}},
+            "end": "}",
+        });
         assert_eq!(
-            slots[3]["content"]["elements"][3], text,
-            "an object as Python's text"
+            slots[3]["content"],
+            slot("where", place),
+            "an object in Python's form, newlines allowed"
         );
+    }
+
+    #[test]
+    fn seed_oss_keeps_markers_out_of_nested_values_and_bounds_expansion() {
+        let save = formats::seed_oss()
+            .grammar(
+                &[tool(
+                    "save",
+                    value!({
+                        "type": "object",
+                        "properties": {
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "meta": {"type": "object"},
+                            "open_obj": {"type": "object", "properties": {}, "additionalProperties": true},
+                            "open_arr": {"type": "array", "items": true, "minItems": 0},
+                            "open_ref": {"$ref": "#/$defs/Open"},
+                            "closed_empty": {"type": "object", "properties": {}, "additionalProperties": false},
+                            "non_empty_arr": {"type": "array", "minItems": 1},
+                            "min_props": {"type": "object", "minProperties": 1},
+                            "bad_ref": {"$ref": "#/$defs/Open", "minProperties": 1},
+                            "with_id": {"type": "object", "$id": "https://example.com/a", "properties": {"x": {"type": "string"}}},
+                            "with_local_defs": {
+                                "type": "object",
+                                "$defs": {"S": {"type": "string"}},
+                                "properties": {"x": {"$ref": "#/$defs/S"}},
+                            },
+                            "marker_key": {"type": "object", "properties": {"</parameter>": {"type": "string"}}},
+                            "marker_const": {"type": "array", "items": {"type": "string", "const": "a</parameter>b"}},
+                        },
+                        "required": ["tags"],
+                        "$defs": {"Open": {"type": "object"}},
+                    }),
+                )],
+                false,
+                false,
+            )
+            .expect("a grammar");
+        assert!(save.check().is_ok());
+        assert!(save.clone().in_older_vocabulary().check().is_ok());
+        let slots = save.payload()["format"]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("thirteen slots")
+            .clone();
+        let tags_str = slots[0].to_string();
+        assert!(
+            tags_str.contains(
+                r#""excludes":["\n","\r","</parameter>","<parameter","</seed:tool_call>","<seed:tool_call>"]"#
+            ),
+            "tags must exclude line breaks and call markers: {tags_str}"
+        );
+        let esc_pattern = slots[0]["elements"][4]["content"]["content"]["elements"][0]["elements"]
+            [0]["content"]["tags"][0]["content"]["pattern"]
+            .as_str()
+            .expect("escape regex pattern");
+        let esc_re = regex::Regex::new(&format!("^(?:{esc_pattern})$")).expect("valid regex");
+        for valid in [
+            "n",
+            "t",
+            "x41",
+            "u0041",
+            "uD7FF",
+            r"uD83D\uDE00",
+            "U00000041",
+            "U0000D7FF",
+            "U000f0000",
+            "U0010ffff",
+        ] {
+            assert!(esc_re.is_match(valid), "should match escape \\{valid}");
+        }
+        for invalid in ["xZZ", "uD800", "uDC00", "U00110000", "U0000D800", "<"] {
+            assert!(
+                !esc_re.is_match(invalid),
+                "should refuse escape \\{invalid}"
+            );
+        }
+        assert!(!save.payload_text().contains(r#""type":"json_schema""#));
+        for (at, slot) in slots[1..=12].iter().enumerate() {
+            assert_eq!(
+                slot["content"]["elements"][3]["type"],
+                "any_text",
+                "slot {} falls back to marker-safe any_text",
+                at + 1
+            );
+        }
+
+        let cured = formats::seed_oss()
+            .grammar(
+                &[tool(
+                    "check",
+                    value!({
+                        "type": "object",
+                        "properties": {
+                            "empty_items": {"type": "array", "items": {}},
+                            "empty_addl": {"type": "object", "additionalProperties": {}},
+                            "zero_min_props": {"type": "object", "minProperties": 0},
+                            "pat_dot_star": {"type": "array", "items": {"type": "string", "pattern": ".*"}},
+                            "pat_escaped_lt": {"type": "array", "items": {"type": "string", "pattern": r"a\u003c/parameter\u003eb"}},
+                            "ref_sibling_closed": {"$ref": "#/$defs/ClosedA", "properties": {"b": {"type": "string"}}},
+                            "records": {"type": "array", "items": {"type": "object"}},
+                            "request": {
+                                "type": "object",
+                                "properties": {
+                                    "url": {"type": "string"},
+                                    "headers": {"type": "object"},
+                                    "ref_open": {"$ref": "#/$defs/Open"},
+                                },
+                                "required": ["url"],
+                            },
+                            "nested_open_arr": {
+                                "type": "object",
+                                "properties": {"xs": {"type": "array"}},
+                                "required": ["xs"],
+                            },
+                            "alias2": {"$ref": "#/$defs/A1"},
+                            "alias3": {"$ref": "#/$defs/B1"},
+                            "dangling_hop": {"$ref": "#/$defs/Dangling"},
+                            "ctrl_key": {"type": "object", "properties": {"a\nb": {"type": "string"}}},
+                            "ctrl_const": {"type": "array", "items": {"type": "string", "const": "a\tb"}},
+                            "marker_enum": {"type": "array", "items": {"type": "string", "enum": ["ok", "x<parameter=y"]}},
+                        },
+                        "$defs": {
+                            "Open": {"type": "object"},
+                            "ClosedA": {"type": "object", "properties": {"a": {"type": "integer"}}, "additionalProperties": false},
+                            "A1": {"$ref": "#/$defs/A2"},
+                            "A2": {"type": "array", "items": {"type": "integer"}},
+                            "B1": {"$ref": "#/$defs/B2"},
+                            "B2": {"$ref": "#/$defs/B3"},
+                            "B3": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]},
+                            "Dangling": {"type": "array", "items": {"$ref": "#/$defs/Missing"}},
+                        },
+                    }),
+                )],
+                false,
+                false,
+            )
+            .expect("a grammar");
+        assert!(cured.check().is_ok());
+        assert!(cured.clone().in_older_vocabulary().check().is_ok());
+        assert!(
+            !cured.payload_text().contains(r#""type":"json_schema""#),
+            "Seed-OSS Python containers never emit json_schema"
+        );
+        let cslots = cured.payload()["format"]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("fifteen slots")
+            .clone();
+        for idx in [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14] {
+            assert_eq!(
+                cslots[idx]["content"]["elements"][3]["type"], "any_text",
+                "slot {idx} stays marker-safe any_text"
+            );
+        }
+        assert_eq!(
+            cslots[9]["content"]["elements"][4]["type"], "tag",
+            "2-hop $ref array resolves to Python array tag"
+        );
+        assert_eq!(
+            cslots[9]["content"]["elements"][4]["begin"], "[",
+            "2-hop $ref array starts with ["
+        );
+        assert_eq!(
+            cslots[10]["content"]["elements"][4]["type"], "tag",
+            "3-hop $ref object resolves to Python object tag"
+        );
+        assert_eq!(
+            cslots[10]["content"]["elements"][4]["begin"], "{",
+            "3-hop $ref object starts with {{"
+        );
+
+        let nested_open_forms = formats::seed_oss()
+            .grammar(
+                &[tool(
+                    "forms",
+                    value!({
+                        "type": "object",
+                        "properties": {
+                            "wrap": {
+                                "type": "object",
+                                "properties": {
+                                    "a": {"type": "array", "items": {}},
+                                    "b": {"type": "object", "additionalProperties": {}},
+                                    "c": {"type": "object", "minProperties": 0},
+                                },
+                                "required": ["a", "b", "c"],
+                            }
+                        },
+                        "required": ["wrap"],
+                    }),
+                )],
+                true,
+                false,
+            )
+            .expect("nested open forms grammar");
+        let forms_str = nested_open_forms.payload_text();
+        assert!(
+            forms_str.contains(r#""type":"any_text""#)
+                && !forms_str.contains(r#""type":"json_schema""#),
+            "nested open containers fall back cleanly to marker-safe any_text: {forms_str}"
+        );
+
+        let mut four_open = value!({"type": "array", "items": true});
+        for _ in 0..4 {
+            four_open = value!({"type": "array", "items": four_open});
+        }
+        let four_open_g = formats::seed_oss()
+            .grammar(
+                &[tool(
+                    "deep_open",
+                    value!({"type": "object", "properties": {"a": four_open}, "required": ["a"]}),
+                )],
+                true,
+                false,
+            )
+            .expect("four_open grammar");
+        let four_open_str = four_open_g.payload_text();
+        assert!(
+            four_open_str.contains(r#""type":"any_text""#)
+                && !four_open_str.contains(r#""type":"json_schema""#),
+            "4-wrapped open array declines scalar-only fallback to any_text: {four_open_str}"
+        );
+
+        let hop_tool = tool(
+            "hop",
+            value!({
+                "type": "object",
+                "properties": {"a": {"$ref": "#/$defs/H1"}},
+                "$defs": {"H1": {"$ref": "#/$defs/H2"}, "H2": {"type": "array", "items": {"type": "integer"}}},
+            }),
+        );
+        let qwen_hop = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::OwnLine))
+            .grammar(&[hop_tool], false, false)
+            .expect("qwen hop")
+            .payload();
+        assert_eq!(
+            qwen_hop["format"]["tags"][0]["content"]["elements"][0]["content"]["elements"][3]
+                ["type"],
+            "any_text",
+            "Spelling::Json multi-hop $ref behavior stays unchanged"
+        );
+
+        // Sibling-$ref DAG D0..D29 terminates immediately without exponential expansion.
+        let mut dag_defs = serde_json::Map::new();
+        for i in 0..29 {
+            let next = format!("#/$defs/D{}", i + 1);
+            dag_defs.insert(
+                format!("D{i}"),
+                value!({
+                    "type": "object",
+                    "properties": {
+                        "l": {"$ref": next, "minProperties": 1},
+                        "r": {"$ref": next, "minProperties": 1},
+                    },
+                }),
+            );
+        }
+        dag_defs.insert("D29".to_string(), value!({"type": "object"}));
+        let dag_tool = tool(
+            "dag",
+            value!({
+                "type": "object",
+                "properties": {"root": {"$ref": "#/$defs/D0", "minProperties": 1}},
+                "required": ["root"],
+                "$defs": dag_defs,
+            }),
+        );
+        let dag_g = formats::seed_oss()
+            .grammar(&[dag_tool], true, false)
+            .expect("dag grammar");
+        assert!(dag_g.payload_text().contains(r#""type":"any_text""#));
+        assert!(!dag_g.payload_text().contains(r#""type":"json_schema""#));
+
+        // Optional 110-nested-array x + required integer y stays far below serde_json's 128 cap
+        // across every vocabulary and start/reasoning option.
+        let mut deep110 = value!({"type": "integer", "multipleOf": 2});
+        for _ in 0..110 {
+            deep110 = value!({"type": "array", "items": deep110});
+        }
+        let deep_tool = tool(
+            "forecast",
+            value!({
+                "type": "object",
+                "properties": {"x": deep110, "y": {"type": "integer"}},
+                "required": ["y"],
+            }),
+        );
+        for at_least_one in [false, true] {
+            for reasoning_open in [false, true] {
+                let deep_g = formats::seed_oss()
+                    .grammar(
+                        std::slice::from_ref(&deep_tool),
+                        at_least_one,
+                        reasoning_open,
+                    )
+                    .expect("deep110 grammar");
+                for text in [
+                    deep_g.payload_text(),
+                    deep_g.in_older_vocabulary().payload_text(),
+                ] {
+                    let _: Value = serde_json::from_str(&text)
+                        .expect("110-nested Seed-OSS payload stays below serde_json 128 cap");
+                }
+            }
+        }
+
+        let mut cyc_props = serde_json::Map::new();
+        cyc_props.insert("val".to_string(), value!({"type": "string"}));
+        for at in 0..4 {
+            cyc_props.insert(format!("b{at}"), value!({"$ref": "#/$defs/Node"}));
+        }
+        let cyclic = value!({
+            "type": "object",
+            "$defs": {"Node": {"type": "object", "properties": cyc_props}},
+            "properties": {"root": {"$ref": "#/$defs/Node"}},
+            "required": ["root"],
+        });
+        let fan_level = |next: Option<&str>| {
+            let mut props = serde_json::Map::new();
+            for at in 0..12 {
+                props.insert(
+                    format!("k{at}"),
+                    next.map_or_else(
+                        || value!({"type": "string"}),
+                        |target| value!({"$ref": format!("#/$defs/{target}")}),
+                    ),
+                );
+            }
+            value!({"type": "object", "properties": props})
+        };
+        let fan12 = value!({
+            "type": "object",
+            "$defs": {
+                "L1": fan_level(Some("L2")),
+                "L2": fan_level(Some("L3")),
+                "L3": fan_level(Some("L4")),
+                "L4": fan_level(None),
+            },
+            "properties": {"a": {"$ref": "#/$defs/L1"}},
+            "required": ["a"],
+        });
+        let mut req37_props = serde_json::Map::new();
+        for at in 0..36 {
+            req37_props.insert(format!("o{at}"), value!({"type": "string"}));
+        }
+        req37_props.insert("must".to_string(), value!({"type": "string"}));
+        let req37 = value!({
+            "type": "object",
+            "properties": {"box": {
+                "type": "object",
+                "properties": req37_props,
+                "required": ["must"],
+                "additionalProperties": false,
+            }},
+            "required": ["box"],
+        });
+        let mut wide_tool_props = serde_json::Map::new();
+        let big_str = "x".repeat(20 * 1024);
+        for at in 0..8 {
+            wide_tool_props.insert(
+                format!("p{at}"),
+                value!({"type": "object", "properties": {"s": {"type": "string", "const": big_str}}}),
+            );
+        }
+        let shared_budget = value!({"type": "object", "properties": wide_tool_props});
+        for (name, schema, max_bytes) in [
+            ("cyclic_4", cyclic, 512 * 1024),
+            ("fan_12", fan12, 512 * 1024),
+            ("req37", req37, 512 * 1024),
+            ("shared_budget", shared_budget, 128 * 1024),
+        ] {
+            let grammar = formats::seed_oss()
+                .grammar(&[tool("f", schema)], true, false)
+                .expect("a grammar");
+            assert!(grammar.check().is_ok(), "{name}");
+            assert!(
+                grammar.clone().in_older_vocabulary().check().is_ok(),
+                "{name}"
+            );
+            assert!(
+                grammar.nodes() <= 3 * schema::NODES,
+                "{name}: {} nodes",
+                grammar.nodes()
+            );
+            assert!(
+                grammar.payload_len() < max_bytes,
+                "{name}: {} bytes >= {max_bytes}",
+                grammar.payload_len()
+            );
+        }
     }
 
     #[test]

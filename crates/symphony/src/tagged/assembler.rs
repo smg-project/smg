@@ -27,7 +27,7 @@ pub const TAGS: [&str; 4] = ["<function=", "<parameter=", "</parameter>", "</fun
 /// How a family's template writes a value that is not a string. Qwen 3.5, Qwen3-Coder and their
 /// kin write an object or a list as JSON (`tojson`) and a boolean or null as Python's word
 /// (`True`, `None`); Seed-OSS writes every value with Python's `str`, an object or a list as its
-/// repr (`{'size': 'large'}`). The grammar pins an object's or a list's shape only under `Json`.
+/// repr (`{'size': 'large'}`). The grammar pins an object's or a list's shape under both spellings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Spelling {
     Json,
