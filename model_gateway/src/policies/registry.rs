@@ -45,6 +45,7 @@ use crate::{
     mesh::adapters::TreeSyncAdapter,
     observability::{cache_trace, metrics::Metrics},
     routers::common::{
+        copies::Copies,
         header_utils::{
             extract_routing_key_hint_named, parse_routing_tokens_hint, ROUTING_KEY_HINT_MAX_BYTES,
         },
@@ -282,6 +283,7 @@ pub struct EngineHost {
     default_policy_config: PolicyConfig,
 
     engine: Arc<OnceLock<&'static InProcess>>,
+    pub(crate) copies: Arc<OnceLock<&'static Copies>>,
 
     controller: Arc<OnceLock<UnderControllerCell<ModelWorkerSnapshot>>>,
     controller_answer_wait: Duration,
@@ -503,6 +505,7 @@ impl EngineHost {
             pair_text_needs: Arc::default(),
             default_policy_config,
             engine: Arc::new(OnceLock::new()),
+            copies: Arc::default(),
             controller: Arc::new(OnceLock::new()),
             controller_answer_wait: Duration::from_millis(
                 DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS as u64,

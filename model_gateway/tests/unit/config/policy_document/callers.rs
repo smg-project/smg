@@ -542,7 +542,8 @@ fn local_flags_and_preset_keep_no_priority_table_while_controller_load_limits_do
 }
 
 #[test]
-fn a_gateway_takes_a_shadow_from_no_catalog() {
+fn a_gateway_takes_a_shadow_where_its_http_router_serves_single_workers_and_no_controller_decides()
+{
     let text = r#"{"apiVersion":"smg.policy/v1","view":{"labels":["lane=live","lane=trial"]},
                    "profiles":{"p":{"pick":"random"}},
                    "bindings":[{"labels":["lane=live"],"profile":"p",
@@ -552,12 +553,34 @@ fn a_gateway_takes_a_shadow_from_no_catalog() {
         path: "bindings[0].shadow".to_owned(),
         what: "sending a request's copy to other workers",
     };
-    let mut config = gateway(false, false);
-    for address in [None, Some("http://127.0.0.1:50051")] {
-        config.grand_central_address = address.map(str::to_owned);
-        let own = StageRegistry::builtin().sending_copies();
-        let hosted = config.hosted_policy(&document, &config.stage_table(Some(own)));
-        assert_eq!(hosted.err().as_ref(), Some(&refused), "{address:?}");
+    let pairs = || RoutingMode::PrefillDecode {
+        prefill_urls: Vec::new(),
+        decode_urls: Vec::new(),
+        prefill_policy: None,
+        decode_policy: None,
+    };
+    let (http, grpc) = (ConnectionMode::Http, ConnectionMode::Grpc);
+    for (mode, connection, igw, address, takes) in [
+        (None, http, false, false, true),
+        (None, http, false, true, false),
+        (None, grpc, false, false, false),
+        (None, grpc, true, false, true),
+        (None, grpc, true, true, false),
+        (Some(pairs()), http, false, false, false),
+        (Some(pairs()), http, true, false, true),
+    ] {
+        let mut config = gateway(false, false);
+        let case = format!("{mode:?} {connection:?} {igw} {address}");
+        config.mode = mode.unwrap_or(config.mode);
+        config.connection_mode = connection;
+        config.enable_igw = igw;
+        config.grand_central_address = address.then(|| "http://127.0.0.1:50051".to_owned());
+        // Whatever a host's own catalog says.
+        for own in [None, Some(StageRegistry::builtin().sending_copies())] {
+            let hosted = config.hosted_policy(&document, &config.stage_table(own));
+            let expected = (!takes).then_some(&refused);
+            assert_eq!(hosted.err().as_ref(), expected, "{case}");
+        }
     }
 }
 

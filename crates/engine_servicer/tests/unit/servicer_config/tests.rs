@@ -177,3 +177,32 @@ fn tcp_ipc_base_url_validates_host_port_and_matches_handshake() {
         );
     }
 }
+
+#[test]
+fn ipc_endpoints_with_empty_paths_or_reserved_smg_names_are_rejected() {
+    for invalid_base in [
+        "ipc://",
+        "ipc:///tmp/.smg-engine",
+        "ipc:///tmp/.smg",
+        "ipc:///tmp/.smg-",
+    ] {
+        let config = ServicerConfig::new("127.0.0.1:0", invalid_base, "tcp://127.0.0.1:1");
+        assert!(
+            matches!(config.validate(), Err(ServicerError::InvalidConfig(_))),
+            "expected base {invalid_base} to be rejected"
+        );
+    }
+    for invalid_hs in ["ipc://", "ipc:///tmp/.smg-handshake"] {
+        let config = ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/engine", invalid_hs);
+        assert!(
+            matches!(config.validate(), Err(ServicerError::InvalidConfig(_))),
+            "expected handshake {invalid_hs} to be rejected"
+        );
+    }
+    let allowed = ServicerConfig::new(
+        "127.0.0.1:0",
+        "ipc:///tmp/.smg-dir/engine",
+        "ipc:///tmp/.smg-dir/handshake",
+    );
+    allowed.validate().expect("parent directory name is free");
+}

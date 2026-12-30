@@ -39,7 +39,7 @@ use tokio::{
 
 use crate::{
     bootstrap::{accept_and_close, bind},
-    config::{Config, Role},
+    config::{Config, Role, ZmqWire},
     drain::InFlight,
     engine::{Engine, GenEvent, Injected, LoadSnapshot, NewRequest, SchedEvent, SchedKind},
     kv_zmq,
@@ -52,16 +52,16 @@ use crate::{
 // frontend can consume it before input EOF fails the frontend's requests.
 // This is best-effort transport linger, not a delivery acknowledgement; the
 // process-wide drain deadline still bounds shutdown if the frontend is stuck.
-const OUTPUT_LINGER: Duration = Duration::from_secs(1);
+pub(crate) const OUTPUT_LINGER: Duration = Duration::from_secs(1);
 
 /// A gateway binds a worker's handshake at its first health probe, up to one check interval (60 s
 /// by default) after start; three 30 s rounds outlive that.
-const DIAL_ROUNDS: u32 = 3;
+pub(crate) const DIAL_ROUNDS: u32 = 3;
 
 #[derive(Default)]
 pub struct OutputCounts {
-    batch_messages: AtomicU64,
-    outputs: AtomicU64,
+    pub(crate) batch_messages: AtomicU64,
+    pub(crate) outputs: AtomicU64,
     parks: AtomicU64,
     wakes: AtomicU64,
     wave: AtomicU64,
@@ -104,7 +104,7 @@ impl OutputCounts {
 
 static OUTPUT_COUNTS: OnceLock<Mutex<HashMap<String, Arc<OutputCounts>>>> = OnceLock::new();
 
-fn output_counts(name: &str) -> Arc<OutputCounts> {
+pub(crate) fn output_counts(name: &str) -> Arc<OutputCounts> {
     OUTPUT_COUNTS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -125,7 +125,7 @@ pub fn rank_output_counts(name: &str) -> Option<Arc<OutputCounts>> {
 
 static LIVE_RANKS: OnceLock<Mutex<HashMap<String, watch::Sender<bool>>>> = OnceLock::new();
 
-fn register_live_rank(name: &str, trigger: watch::Sender<bool>) {
+pub(crate) fn register_live_rank(name: &str, trigger: watch::Sender<bool>) {
     LIVE_RANKS
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -146,7 +146,7 @@ pub fn send_engine_dead(name: &str) -> bool {
     trigger.send(true).is_ok()
 }
 
-fn retire_live_rank(name: &str, die_rx: watch::Receiver<bool>) -> bool {
+pub(crate) fn retire_live_rank(name: &str, die_rx: watch::Receiver<bool>) -> bool {
     let Some(ranks) = LIVE_RANKS.get() else {
         return *die_rx.borrow();
     };
@@ -159,7 +159,7 @@ fn retire_live_rank(name: &str, die_rx: watch::Receiver<bool>) -> bool {
     fired
 }
 
-async fn wait_dead(rx: &mut watch::Receiver<bool>) {
+pub(crate) async fn wait_dead(rx: &mut watch::Receiver<bool>) {
     if rx.wait_for(|&dead| dead).await.is_err() {
         pending::<()>().await;
     }
@@ -879,7 +879,7 @@ impl Drop for StopOnDrop {
     }
 }
 
-async fn close_kv(kv: Option<kv_zmq::Bound>) {
+pub(crate) async fn close_kv(kv: Option<kv_zmq::Bound>) {
     if let Some((_, bound)) = kv {
         bound.close().await;
     }
@@ -983,6 +983,12 @@ async fn run_rank_until_with_kv(
     group_size: Option<usize>,
     lockstep_member: Option<(Arc<LockstepGroup>, Membership)>,
 ) {
+    if cfg.zmq_wire == ZmqWire::TokenSpeed {
+        drop(lockstep_member);
+        crate::zmq_tokenspeed::run_rank_until(cfg, handshake_address, engine_index, kv, shutdown)
+            .await;
+        return;
+    }
     let Ok(rank_u16) = u16::try_from(engine_index) else {
         tracing::error!("zmq engine {engine_index}: engine_index exceeds u16::MAX");
         close_kv(kv).await;
@@ -4939,25 +4945,34 @@ mod tests {
 
         let mut rank = RawRank::start(linear_cfg(true, 5.0), 4_349).await;
         let dir = rank._dir.path().to_path_buf();
-        let names = || {
-            let files = std::fs::read_dir(&dir).unwrap();
-            let mut names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
-            names.sort();
-            names
+        let visible_and_sides = || {
+            let mut visible = Vec::new();
+            let mut sides = 0_usize;
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let name = entry.unwrap().file_name().into_string().unwrap();
+                if name.starts_with(".smg-") {
+                    sides += 1;
+                } else {
+                    visible.push(name);
+                }
+            }
+            visible.sort();
+            (visible, sides)
         };
-        let become_names = |want: &'static [&'static str]| async move {
-            while names() != want {
+        let become_state = |want: &'static [&'static str], want_sides: usize| async move {
+            let want: Vec<String> = want.iter().map(|name| (*name).to_string()).collect();
+            while visible_and_sides() != (want.clone(), want_sides) {
                 tokio::task::yield_now().await;
             }
         };
-        within(become_names(&["in.sock", "out.sock"]), "both paths").await;
+        within(become_state(&["in.sock", "out.sock"], 2), "both paths").await;
         for name in ["in.sock", "out.sock"] {
             UnixStream::connect(rank._dir.path().join(name)).expect("a path of a live rank");
         }
         rank.finish_request("after-start", &[1, 2, 3], 1).await;
 
         rank.output_task.abort();
-        within(become_names(&["in.sock"]), "the input's path alone").await;
+        within(become_state(&["in.sock"], 1), "the input's path alone").await;
         assert_eq!(unlink_warnings(), 0);
 
         let plain = rank._dir.path().join("plain.sock");

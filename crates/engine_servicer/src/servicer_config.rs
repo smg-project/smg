@@ -4,7 +4,7 @@
 //! configurations embed it next to the model facts they advertise, and the
 //! per-engine servers validate it the same way before they bind.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use engine_zmq_adapter::{zmq_handshake_address, ZmqEngineClient};
 
@@ -94,6 +94,14 @@ impl ServicerConfig {
             return Err(invalid(
                 "handshake_address must be tcp://host:port or ipc://<path>",
             ));
+        } else if is_invalid_ipc(&self.ipc_base_url, "-in.sock") {
+            return Err(invalid(
+                "ipc_base_url has an empty or reserved '.smg-' socket name",
+            ));
+        } else if is_invalid_ipc(&self.handshake_address, "") {
+            return Err(invalid(
+                "handshake_address has an empty or reserved '.smg-' socket name",
+            ));
         }
         if self.engine_count == 0 {
             return Err(invalid("engine_count must be positive"));
@@ -145,6 +153,16 @@ impl SilenceBounds {
         client.set_silence_death_timeout(self.window);
         client.set_prefill_tokens_per_sec(self.prefill_tokens_per_sec);
     }
+}
+
+fn is_invalid_ipc(address: &str, suffix: &str) -> bool {
+    let Some(path) = address.strip_prefix("ipc://") else {
+        return false;
+    };
+    path.is_empty()
+        || Path::new(&format!("{path}{suffix}"))
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b".smg-"))
 }
 
 #[cfg(test)]

@@ -2,10 +2,10 @@
 
 use std::{
     ffi::OsString,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     future::Future,
     hash::{BuildHasher, RandomState},
-    io::{Error, ErrorKind, Result},
+    io::{Error, ErrorKind, Read, Result, Write},
     mem,
     os::{
         fd::OwnedFd,
@@ -20,24 +20,54 @@ use std::{
 };
 
 use futures::StreamExt;
-use tokio::time::sleep;
 use tracing::warn;
 use zeromq::{Socket, ZmqResult};
 
 /// No engine is given a name that starts so.
 const OWN_NAME: &str = ".smg-";
+const LOCK_MAGIC: &[u8] = b"smg-ipc-lock\n";
 const MAX_SIDE_ATTEMPTS: usize = 16;
-/// How often a name that another bind or removal has is tried, `PAUSE` apart.
 const MAX_WAITS: usize = 100;
 const PAUSE: Duration = Duration::from_millis(1);
+
+// O_NOFOLLOW | O_NONBLOCK per Unix ABI (0x8000|0x800 arm/aarch64/ppc/m68k, 0x20000|0x80 mips,
+// 0x20000|0x4000 sparc, 0x20000|0x800 other Linux/Android, 0x100|0x4 Apple/BSD).
+const LOCK_OPEN_FLAGS: i32 = if cfg!(any(target_os = "linux", target_os = "android")) {
+    if cfg!(any(
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "m68k"
+    )) {
+        0x8800
+    } else if cfg!(any(target_arch = "mips", target_arch = "mips64")) {
+        0x20080
+    } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+        0x24000
+    } else {
+        0x20800
+    }
+} else if cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)) {
+    0x0104
+} else {
+    0
+};
 
 type FileId = (u64, u64);
 
 /// Bind `socket` at `path`, which leads to it until zeromq drops it, whichever task that is in.
 ///
 /// A dropped zeromq socket unlinks the name it bound from a task nothing can wait for, so that
-/// unlink could remove `path` under a later socket. The listener therefore binds a side name,
-/// `path` is a second link to it, and a task closes the listener once `path` is gone.
+/// unlink could remove `path` under a later socket. The listener therefore binds a reserved side
+/// name kept on disk until zeromq closes it, and `path` is a second link removed under a lock.
 pub(crate) async fn bind<S: Socket + 'static>(socket: &mut S, path: &Path) -> ZmqResult<()> {
     let closing = attach(socket, path).await?;
     #[expect(
@@ -70,29 +100,15 @@ async fn attach<S: Socket + 'static>(
     })
 }
 
-async fn close<S: Socket>(held: IpcPath, listening: S) {
-    let side = held.side.clone();
-    drop(held);
-    let _side = placeholder(side).await;
+async fn close<S: Socket>(mut held: IpcPath, listening: S) {
+    held.unlink_path();
     listening.close().await;
+    drop(held);
 }
 
-/// zeromq unlinks whatever has the side name, and warns if nothing does. This file keeps the name
-/// from every other bind until then; without it, as in a directory that is gone, zeromq warns.
-async fn placeholder(side: PathBuf) -> Option<OwnFile> {
-    for _ in 0..MAX_WAITS {
-        match File::create_new(&side) {
-            Ok(file) => return Some(OwnFile { path: side, file }),
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => sleep(PAUSE).await,
-            Err(_) => break,
-        }
-    }
-    None
-}
-
-/// A path that leads to one bound socket; dropping it removes the path if it still leads there.
+/// A path and its reserved side name for one bound socket; drop removes both if still ours.
 struct IpcPath {
-    path: PathBuf,
+    path: Option<PathBuf>,
     side: PathBuf,
     /// The socket file's device and inode numbers, which `_pin` keeps from a later file.
     file: FileId,
@@ -121,7 +137,6 @@ fn listen_beside(
         match listen_by(side_name()?, path, |name| fs::remove_file(name)) {
             Ok(bound) => return Ok(bound),
             Err(error) => match error.kind() {
-                // Another bind has the side name, or a stopping runtime's unlink took it.
                 ErrorKind::AddrInUse | ErrorKind::NotFound => last = error,
                 ErrorKind::AlreadyExists => return Err(ErrorKind::AddrInUse.into()),
                 _ => return Err(error),
@@ -142,25 +157,23 @@ fn listen_by(
         fs::hard_link(&side, path)?;
         Ok((file, pin))
     });
-    if let Err(error) = or_missing(unlink(&side)) {
-        if let Ok((file, _)) = &linked {
-            if let Err(error) = or_missing(unlink_own(path, *file, &unlink)) {
-                warn!(path = %path.display(), %error, "the path of a refused ipc bind stays");
+    match linked {
+        Ok((file, _pin)) => Ok((
+            listener,
+            IpcPath {
+                path: Some(path.to_path_buf()),
+                side,
+                file,
+                _pin,
+            },
+        )),
+        Err(error) => {
+            if let Err(cleanup) = or_missing(unlink(&side)) {
+                warn!(path = %side.display(), error = %cleanup, "the side name of a refused ipc bind stays");
             }
+            Err(error)
         }
-        return Err(error);
     }
-    let (file, _pin) = linked?;
-    let path = path.to_path_buf();
-    Ok((
-        listener,
-        IpcPath {
-            path,
-            side,
-            file,
-            _pin,
-        },
-    ))
 }
 
 /// A random name beside `path`, as long as a socket's path has room for.
@@ -178,16 +191,25 @@ fn side_name(path: &Path) -> Result<PathBuf> {
 }
 
 impl IpcPath {
-    fn remove(&self, pause: impl FnMut()) -> Result<()> {
-        let _lock = lock(&self.path, pause)?;
-        unlink_own(&self.path, self.file, |path| fs::remove_file(path))
+    fn unlink_path(&mut self) {
+        if let Some(path) = self.path.take() {
+            if let Err(error) = or_missing(remove_at(&path, self.file, || thread::sleep(PAUSE))) {
+                warn!(path = %path.display(), %error, "the path of a closed ipc socket stays");
+            }
+        }
     }
+}
+
+fn remove_at(path: &Path, file: FileId, pause: impl FnMut()) -> Result<()> {
+    let _lock = lock(path, pause)?;
+    unlink_own(path, file, |p| fs::remove_file(p))
 }
 
 impl Drop for IpcPath {
     fn drop(&mut self) {
-        if let Err(error) = or_missing(self.remove(|| thread::sleep(PAUSE))) {
-            warn!(path = %self.path.display(), %error, "the path of a closed ipc socket stays");
+        self.unlink_path();
+        if let Err(error) = or_missing(unlink_own(&self.side, self.file, |p| fs::remove_file(p))) {
+            warn!(path = %self.side.display(), %error, "the side name of a closed ipc socket stays");
         }
     }
 }
@@ -199,24 +221,80 @@ fn lock(path: &Path, mut pause: impl FnMut()) -> Result<OwnFile> {
     name.push("lock-");
     name.push(path.file_name().unwrap_or_default());
     let name = path.with_file_name(name);
-    let mut options = File::options();
-    options.read(true).write(true).mode(0o600);
-    options.create(true).truncate(false);
-    let mut last = Error::from(ErrorKind::WouldBlock);
     for _ in 0..MAX_WAITS {
-        let file = options.open(&name)?;
-        match file.try_lock() {
-            Ok(()) if file_at(&name).ok() == Some(id_of(&file.metadata()?)) => {
-                return Ok(OwnFile { path: name, file });
+        match lock_options().open(&name) {
+            Ok(file) => {
+                if let Some(own) = adopt_lock(&name, file)? {
+                    return Ok(own);
+                }
             }
-            // Its last holder took the file away after it was opened here.
-            Ok(()) => {}
-            Err(error) => last = error.into(),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if let Some(own) = create_lock(&name)? {
+                    return Ok(own);
+                }
+            }
+            Err(error) => return Err(error),
         }
         pause();
     }
-    let refusal = format!("no lock on {}: {last}", name.display());
-    Err(Error::new(last.kind(), refusal))
+    let refusal = format!("no lock on {}: resource busy", name.display());
+    Err(Error::new(ErrorKind::WouldBlock, refusal))
+}
+
+fn lock_options() -> fs::OpenOptions {
+    let mut options = File::options();
+    options.read(true).write(true).custom_flags(LOCK_OPEN_FLAGS);
+    options
+}
+
+fn adopt_lock(name: &Path, file: File) -> Result<Option<OwnFile>> {
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(None),
+        Err(TryLockError::Error(error)) => return Err(error),
+    }
+    let meta = file.metadata()?;
+    if file_at(name).ok() != Some(id_of(&meta)) {
+        return Ok(None);
+    }
+    if !meta.is_file() {
+        let refusal = format!("{} is not a regular lock file", name.display());
+        return Err(Error::new(ErrorKind::AlreadyExists, refusal));
+    }
+    let mut tag = Vec::with_capacity(LOCK_MAGIC.len() + 1);
+    (&file)
+        .take(LOCK_MAGIC.len() as u64 + 1)
+        .read_to_end(&mut tag)?;
+    if tag != LOCK_MAGIC {
+        let refusal = format!("{} is not a lock file of this gateway", name.display());
+        return Err(Error::new(ErrorKind::AlreadyExists, refusal));
+    }
+    Ok(Some(OwnFile {
+        path: name.to_path_buf(),
+        file,
+    }))
+}
+
+fn create_lock(name: &Path) -> Result<Option<OwnFile>> {
+    let random = RandomState::new().hash_one(std::process::id());
+    let tmp = name.with_file_name(format!("{OWN_NAME}tmp-{random:016x}"));
+    let mut file = lock_options().create_new(true).mode(0o600).open(&tmp)?;
+    let linked = (|| {
+        file.write_all(LOCK_MAGIC)?;
+        file.try_lock().map_err(Error::from)?;
+        fs::hard_link(&tmp, name)
+    })();
+    if let Err(error) = or_missing(fs::remove_file(&tmp)) {
+        warn!(path = %tmp.display(), %error, "a temp lock file beside an ipc socket stays");
+    }
+    match linked {
+        Ok(()) => Ok(Some(OwnFile {
+            path: name.to_path_buf(),
+            file,
+        })),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// A file with a name of this module's own. It goes before `file` closes and lets go of a lock.

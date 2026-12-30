@@ -5,6 +5,7 @@ use std::{
         net::UnixStream,
     },
     pin::pin,
+    process::Command,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Barrier, Mutex,
@@ -38,7 +39,19 @@ fn names(dir: &Path) -> Vec<String> {
     names
 }
 
-/// A path named `name` in a new directory below `dir`, as long as a socket's path can be.
+fn visible_and_sides(dir: &Path) -> (Vec<String>, usize) {
+    let mut visible = Vec::new();
+    let mut sides = 0;
+    for name in names(dir) {
+        if name.starts_with(OWN_NAME) {
+            sides += 1;
+        } else {
+            visible.push(name);
+        }
+    }
+    (visible, sides)
+}
+
 fn longest_path(dir: &Path, name: &str) -> PathBuf {
     let filled = |fill: usize| dir.join("d".repeat(fill)).join(name);
     let fits = |path: &PathBuf| SocketAddr::from_pathname(path).is_ok();
@@ -47,7 +60,6 @@ fn longest_path(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
-/// Whether a dial of `path` reaches `listener`, and not another one.
 fn leads_to(path: &Path, listener: &UnixListener) -> bool {
     listener.set_nonblocking(true).unwrap();
     let dialed = UnixStream::connect(path);
@@ -92,7 +104,6 @@ impl Visit for Fields {
     }
 }
 
-/// The lines `run` writes to the log.
 fn logged(run: impl FnOnce()) -> Vec<String> {
     let lines = Arc::new(Mutex::new(Vec::new()));
     tracing::subscriber::with_default(Log(Arc::clone(&lines)), run);
@@ -108,7 +119,6 @@ fn assert_one_warning(lines: &[String], of: &[&str]) {
     }
 }
 
-/// `first_closing` ends once zeromq has run the first socket's own unlink.
 #[tokio::test]
 async fn an_earlier_sockets_unlink_leaves_the_path_a_later_socket_bound() {
     let dir = tempfile::tempdir().unwrap();
@@ -121,7 +131,7 @@ async fn an_earlier_sockets_unlink_leaves_the_path_a_later_socket_bound() {
     drop(first);
     first_closing.await;
     assert!(answers(&path), "the later socket's path is gone");
-    assert_eq!(names(dir.path()), ["in.sock"]);
+    assert_eq!(visible_and_sides(dir.path()), (vec!["in.sock".into()], 1));
 
     drop(second);
     second_closing.await;
@@ -146,7 +156,6 @@ async fn a_path_lasts_until_the_last_part_of_its_socket_is_dropped() {
     assert!(names(dir.path()).is_empty());
 }
 
-/// Dropped with its runtime, a socket has no task left that could close it.
 #[test]
 fn a_runtime_that_stops_takes_its_paths_along() {
     let dir = tempfile::tempdir().unwrap();
@@ -198,7 +207,6 @@ async fn connected() -> Connected {
     connected
 }
 
-/// Every task that can go on has gone on.
 async fn settle() {
     for _ in 0..100 {
         yield_now().await;
@@ -245,12 +253,13 @@ async fn a_clients_paths_lead_to_its_sockets_until_it_is_dropped() {
 }
 
 #[test]
-fn a_path_is_the_only_name_of_its_socket_and_goes_with_it() {
+fn a_path_and_its_side_name_share_one_socket_and_go_with_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("in.sock");
     let (listener, held) = listen(&path).unwrap();
-    assert_eq!(names(dir.path()), ["in.sock"]);
-    assert_eq!(fs::symlink_metadata(&path).unwrap().nlink(), 1);
+    assert_eq!(visible_and_sides(dir.path()), (vec!["in.sock".into()], 1));
+    assert_eq!(fs::symlink_metadata(&path).unwrap().nlink(), 2);
+    assert_eq!(file_at(&path).unwrap(), file_at(&held.side).unwrap());
     assert!(leads_to(&path, &listener));
     assert!(logged(|| drop(held)).is_empty());
     assert!(names(dir.path()).is_empty());
@@ -287,7 +296,6 @@ fn a_path_that_exists_is_refused_and_left_as_it_was() {
     }
 }
 
-/// A closing socket whose side name is `side`.
 async fn closing_beside(side: &Path, path: &Path) -> impl Future<Output = ()> {
     let (listener, held) = listen_beside(|| Ok(side.to_path_buf()), path).unwrap();
     let mut listening = PullSocket::new();
@@ -298,62 +306,67 @@ async fn closing_beside(side: &Path, path: &Path) -> impl Future<Output = ()> {
 #[tokio::test]
 async fn no_path_can_be_a_side_name_that_zeromq_still_unlinks() {
     let dir = tempfile::tempdir().unwrap();
-    let [side, one, other] = [".smg-a", "one", "other"].map(|name| dir.path().join(name));
+    let [side, one, other, other_side] =
+        [".smg-a", "one", "other", ".smg-b"].map(|name| dir.path().join(name));
     let closing = closing_beside(&side, &one).await;
 
     let refused = listen(&side).err().unwrap();
     assert_eq!(refused.kind(), ErrorKind::InvalidInput);
     assert!(refused.to_string().contains(OWN_NAME), "{refused}");
 
-    let (second, _other) = listen_beside(|| Ok(side.clone()), &other).unwrap();
+    let (bound, taken) = listen_with(&[side.clone(), other_side.clone()], &other);
+    assert_eq!(taken, 2);
+    let (second, _other) = bound.unwrap();
     closing.await;
     assert!(leads_to(&other, &second));
-    assert_eq!(names(dir.path()), ["other"]);
+    assert_eq!(names(dir.path()), [".smg-b", "other"]);
 }
 
-/// The other bind has bound the side name and not linked its path to it yet.
-#[tokio::test(start_paused = true)]
-async fn a_side_name_that_another_bind_has_is_left_to_it() {
+/// Keeps colliding sockets live past `MAX_WAITS` turns to prove neither bind nor close steals one.
+#[tokio::test]
+async fn a_live_collision_beyond_the_wait_bound_leaves_the_other_socket_and_never_publishes_it() {
     let dir = tempfile::tempdir().unwrap();
-    let [side, path] = [".smg-a", "in.sock"].map(|name| dir.path().join(name));
-    let mut closing = pin!(closing_beside(&side, &path).await);
-    let other = UnixListener::bind(&side).unwrap();
-    for _ in 0..MAX_WAITS / 2 {
-        assert!(closing.as_mut().now_or_never().is_none());
-        sleep(PAUSE).await;
-    }
-    assert!(leads_to(&side, &other));
-    fs::remove_file(&side).unwrap();
-    closing.await;
-    assert!(names(dir.path()).is_empty());
+    let [side_a, side_b, side_c, one, other] =
+        [".smg-a", ".smg-b", ".smg-c", "one", "other"].map(|name| dir.path().join(name));
 
-    let abandoned = closing_beside(&side, &path).await;
-    drop(UnixListener::bind(&side).unwrap());
-    abandoned.await;
-    assert!(names(dir.path()).is_empty(), "a file no bind takes away");
+    let unrelated = UnixListener::bind(&side_b).unwrap();
+    let closing_one = closing_beside(&side_a, &one).await;
+
+    let (bound, taken) = listen_with(&[side_a.clone(), side_b.clone(), side_c.clone()], &other);
+    assert_eq!(taken, 3);
+    let (second, held_two) = bound.unwrap();
+    assert!(leads_to(&other, &second));
+    assert!(leads_to(&side_b, &unrelated));
+
+    for _ in 0..MAX_WAITS * 2 {
+        yield_now().await;
+    }
+
+    let mut listening_two = PullSocket::new();
+    listening_two.bind_listener(second).await.unwrap();
+    closing_one.await;
+    assert!(!one.exists() && !side_a.exists());
+    assert!(answers(&other) && side_c.exists());
+    assert!(leads_to(&side_b, &unrelated));
+
+    close(held_two, listening_two).await;
+    assert!(!other.exists() && !side_c.exists());
+    assert!(leads_to(&side_b, &unrelated));
+    assert_eq!(names(dir.path()), [".smg-b"]);
 }
 
 #[tokio::test]
-async fn a_placeholder_is_removed_unless_another_file_has_its_name() {
+async fn a_close_waits_for_zeromq_to_unlink_the_side_name() {
     let dir = tempfile::tempdir().unwrap();
-    let side = dir.path().join(".smg-a");
-    let own = placeholder(side.clone()).await.expect("a free name");
-    assert_eq!(names(dir.path()), [".smg-a"]);
-    drop(own);
+    let [side, path] = [".smg-a", "in.sock"].map(|name| dir.path().join(name));
+    closing_beside(&side, &path).await.await;
     assert!(names(dir.path()).is_empty());
 
-    let own = placeholder(side.clone()).await;
-    fs::remove_file(&side).unwrap();
-    let other = UnixListener::bind(&side).unwrap();
-    drop(own);
-    assert!(leads_to(&side, &other));
-
-    let nowhere = dir.path().join("missing").join(".smg-a");
-    let made = placeholder(nowhere).now_or_never();
-    assert!(made.expect("nothing to wait for").is_none());
+    let later = UnixListener::bind(&side).unwrap();
+    settle().await;
+    assert!(leads_to(&side, &later), "zeromq unlinked after close");
 }
 
-/// Binds `path` with the side names `sides` in turn; also says how many of them it took.
 fn listen_with(sides: &[PathBuf], path: &Path) -> (Result<Bound>, usize) {
     let mut taken = 0;
     let side_name = || {
@@ -378,16 +391,14 @@ fn a_side_name_that_is_taken_is_passed_over_and_left_as_it_was() {
     assert!(leads_to(&path, &listener));
     assert!(leads_to(&live, &other));
     assert_eq!(fs::read(&file).unwrap(), b"kept");
-    assert_eq!(names(dir.path()), ["file", "in.sock", "live"]);
+    assert_eq!(names(dir.path()), ["file", "free", "in.sock", "live"]);
 
     let (refused, taken) = listen_with(&vec![live; 99], &dir.path().join("out.sock"));
     assert_eq!(refused.err().unwrap().kind(), ErrorKind::AddrInUse);
     assert_eq!(taken, MAX_SIDE_ATTEMPTS);
-    assert_eq!(names(dir.path()), ["file", "in.sock", "live"]);
+    assert_eq!(names(dir.path()), ["file", "free", "in.sock", "live"]);
 }
 
-/// The path's directory is away for the first link, which then fails as the link of a side name
-/// that a late unlink took does.
 #[test]
 fn a_link_that_finds_a_name_gone_is_tried_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -442,38 +453,21 @@ fn a_bind_that_no_other_side_name_would_help_is_not_tried_again() {
 }
 
 #[test]
-fn a_side_name_that_cannot_be_removed_fails_the_bind_and_the_path_goes() {
+fn a_side_name_that_cannot_be_cleaned_on_failed_bind_warns_and_returns_the_bind_error() {
     let dir = tempfile::tempdir().unwrap();
     let [path, side] = ["in.sock", "side"].map(|name| dir.path().join(name));
-    let denied = || Err(ErrorKind::PermissionDenied.into());
-    let all_but_the_side = |name: &Path| {
-        if name == side {
-            return denied();
-        }
-        fs::remove_file(name)
-    };
-
-    let lines = logged(|| {
-        let failed = listen_by(side.clone(), &path, all_but_the_side);
-        let error = failed.err().expect("the side name stays");
-        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-    });
-    assert_eq!(names(dir.path()), ["side"], "the path was taken back");
-    assert!(lines.is_empty(), "{lines:?}");
-
-    fs::remove_file(&side).unwrap();
-    let lines = logged(|| {
-        let failed = listen_by(side.clone(), &path, |_| denied());
-        assert_eq!(failed.err().unwrap().kind(), ErrorKind::PermissionDenied);
-    });
-    assert_one_warning(&lines, &[path.to_str().unwrap(), "permission denied"]);
-
-    // The path is another socket's here, and the failed bind leaves it alone.
-    fs::remove_file(&side).unwrap();
+    let live = UnixListener::bind(&path).unwrap();
     let before = file_at(&path).unwrap();
-    let failed = listen_by(side.clone(), &path, all_but_the_side);
-    assert_eq!(failed.err().unwrap().kind(), ErrorKind::PermissionDenied);
+    let denied = |_: &Path| Err(ErrorKind::PermissionDenied.into());
+
+    let lines = logged(|| {
+        let failed = listen_by(side.clone(), &path, denied);
+        assert_eq!(failed.err().unwrap().kind(), ErrorKind::AlreadyExists);
+    });
+    assert_one_warning(&lines, &[side.to_str().unwrap(), "permission denied"]);
     assert_eq!(file_at(&path).unwrap(), before);
+    assert!(leads_to(&path, &live));
+    assert_eq!(names(dir.path()), ["in.sock", "side"]);
 }
 
 #[test]
@@ -522,8 +516,6 @@ fn a_removal_that_does_not_get_the_paths_lock_leaves_the_path_and_says_so() {
     assert!(listen(&path).is_ok());
 }
 
-/// The path changes hands while its removal waits, so a removal that looked before it had the lock
-/// would take the new socket's file.
 #[test]
 fn a_removal_looks_at_the_path_once_it_has_the_lock() {
     let dir = tempfile::tempdir().unwrap();
@@ -531,7 +523,7 @@ fn a_removal_looks_at_the_path_once_it_has_the_lock() {
     let (_listener, held) = listen(&path).unwrap();
     let mut taken = Some(lock(&path, || {}).unwrap());
     let mut other = None;
-    let removed = held.remove(|| {
+    let removed = remove_at(&path, held.file, || {
         fs::remove_file(&path).unwrap();
         other = Some(UnixListener::bind(&path).unwrap());
         taken = None;
@@ -562,16 +554,143 @@ fn a_lock_is_tried_100_times_and_the_last_one_counts() {
     assert!(names(dir.path()).is_empty());
 }
 
-/// A lock on a file that is not the one at the lock's name keeps nobody out.
 #[test]
-fn a_lock_on_another_file_than_the_one_at_its_name_is_not_taken() {
+fn a_dangling_symlink_at_the_lock_name_is_refused_without_creating_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.sock");
+    let lock_path = dir.path().join(".smg-lock-in.sock");
+    let target = dir.path().join("missing-target");
+    symlink(&target, &lock_path).unwrap();
+
+    let mut pauses = 0;
+    let err = lock(&path, || pauses += 1).err().unwrap();
+    assert_eq!(pauses, 0);
+    #[cfg(target_os = "linux")]
+    assert_eq!(err.raw_os_error(), Some(40), "{err}");
+    assert_ne!(err.kind(), ErrorKind::WouldBlock, "{err}");
+    assert!(!target.exists(), "dangling symlink target was created");
+    assert!(fs::symlink_metadata(&lock_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(listen(&path).is_err());
+    assert!(!target.exists());
+    assert_eq!(names(dir.path()), [".smg-lock-in.sock"]);
+}
+
+#[test]
+fn a_live_symlink_at_the_lock_name_is_refused_without_following() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("in.sock");
     let target = dir.path().join("target");
-    fs::write(&target, b"").unwrap();
+    fs::write(&target, LOCK_MAGIC).unwrap();
     symlink(&target, dir.path().join(".smg-lock-in.sock")).unwrap();
-    assert!(lock(&path, || {}).is_err());
+
+    let mut pauses = 0;
+    let err = lock(&path, || pauses += 1).err().unwrap();
+    assert_eq!(pauses, 0);
+    #[cfg(target_os = "linux")]
+    assert_eq!(err.raw_os_error(), Some(40), "{err}");
+    assert_ne!(err.kind(), ErrorKind::WouldBlock, "{err}");
+    assert_eq!(fs::read(&target).unwrap(), LOCK_MAGIC);
     assert_eq!(names(dir.path()), [".smg-lock-in.sock", "target"]);
+}
+
+#[test]
+fn a_preexisting_sentinel_file_at_the_lock_name_is_refused_and_kept() {
+    for body in [
+        b"sentinel-bytes".as_slice(),
+        b"".as_slice(),
+        b"smg-ipc-lock\nextra".as_slice(),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.sock");
+        let lock_path = dir.path().join(".smg-lock-in.sock");
+        fs::write(&lock_path, body).unwrap();
+        let before = file_at(&lock_path).unwrap();
+
+        let mut pauses = 0;
+        let err = lock(&path, || pauses += 1).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(pauses, 0);
+        assert_eq!(fs::read(&lock_path).unwrap(), body);
+        assert_eq!(file_at(&lock_path).unwrap(), before);
+
+        let bind_err = listen(&path).err().unwrap();
+        assert_eq!(bind_err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&lock_path).unwrap(), body);
+        assert_eq!(file_at(&lock_path).unwrap(), before);
+        assert_eq!(names(dir.path()), [".smg-lock-in.sock"]);
+    }
+}
+
+#[test]
+fn a_stale_lock_file_with_our_magic_is_adopted_and_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.sock");
+    let lock_path = dir.path().join(".smg-lock-in.sock");
+
+    let created = lock(&path, || {}).unwrap();
+    assert_eq!(fs::read(&lock_path).unwrap(), LOCK_MAGIC);
+    assert_eq!(
+        fs::symlink_metadata(&lock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    drop(created);
+    assert!(names(dir.path()).is_empty());
+
+    fs::write(&lock_path, LOCK_MAGIC).unwrap();
+    let adopted = lock(&path, || {}).unwrap();
+    assert_eq!(names(dir.path()), [".smg-lock-in.sock"]);
+    drop(adopted);
+    assert!(names(dir.path()).is_empty());
+}
+
+#[test]
+fn a_non_regular_file_at_the_lock_name_is_refused_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.sock");
+    let lock_path = dir.path().join(".smg-lock-in.sock");
+    let status = Command::new("mkfifo").arg(&lock_path).status().unwrap();
+    assert!(status.success(), "mkfifo failed: {status}");
+
+    let mut pauses = 0;
+    let err = lock(&path, || pauses += 1).err().unwrap();
+    assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+    assert_eq!(pauses, 0);
+    assert_eq!(names(dir.path()), [".smg-lock-in.sock"]);
+}
+
+#[test]
+fn adopt_lock_ignores_an_unlinked_or_replaced_lock_inode() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock_path = dir.path().join(".smg-lock-in.sock");
+    fs::write(&lock_path, LOCK_MAGIC).unwrap();
+    let stale_fd = lock_options().open(&lock_path).unwrap();
+    fs::remove_file(&lock_path).unwrap();
+    fs::write(&lock_path, LOCK_MAGIC).unwrap();
+    let replacement = file_at(&lock_path).unwrap();
+
+    assert!(adopt_lock(&lock_path, stale_fd).unwrap().is_none());
+    assert_eq!(file_at(&lock_path).unwrap(), replacement);
+}
+
+#[test]
+fn create_lock_handles_race_and_non_collision_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock_path = dir.path().join(".smg-lock-in.sock");
+    fs::write(&lock_path, b"taken").unwrap();
+    assert!(create_lock(&lock_path).unwrap().is_none());
+    assert_eq!(names(dir.path()), [".smg-lock-in.sock"]);
+    assert_eq!(fs::read(&lock_path).unwrap(), b"taken");
+
+    let too_long = dir.path().join("x".repeat(300));
+    assert!(create_lock(&too_long).is_err());
+    assert_eq!(names(dir.path()), [".smg-lock-in.sock"]);
 }
 
 #[test]
@@ -604,17 +723,23 @@ fn a_removal_that_fails_says_so() {
         fs::create_dir(&near).unwrap();
         let path = near.join("in.sock");
         let (listener, held) = listen(&path).unwrap();
+        let side = held.side.clone();
         if case == "Is a directory" {
             fs::create_dir(near.join(".smg-lock-in.sock")).unwrap();
         } else {
             fs::set_permissions(&near, fs::Permissions::from_mode(0o555)).unwrap();
-            // No mode keeps root out.
             if fs::write(near.join("file"), b"").is_ok() {
                 continue;
             }
         }
         let lines = logged(|| drop(held));
-        assert_one_warning(&lines, &[path.to_str().unwrap(), case]);
+        if case == "Is a directory" {
+            assert_one_warning(&lines, &[path.to_str().unwrap(), case]);
+        } else {
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].contains(path.to_str().unwrap()) && lines[0].contains(case));
+            assert!(lines[1].contains(side.to_str().unwrap()) && lines[1].contains(case));
+        }
         assert!(leads_to(&path, &listener), "{case}");
         fs::set_permissions(&near, fs::Permissions::from_mode(0o755)).unwrap();
     }
@@ -630,6 +755,18 @@ fn a_removal_that_fails_says_so() {
 }
 
 #[test]
+fn dropping_ipc_path_leaves_a_replaced_side_name_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("in.sock");
+    let (_listener, held) = listen(&path).unwrap();
+    let side = held.side.clone();
+    fs::remove_file(&side).unwrap();
+    let other = UnixListener::bind(&side).unwrap();
+    assert!(logged(|| drop(held)).is_empty());
+    assert!(leads_to(&side, &other));
+}
+
+#[test]
 fn a_removal_that_finds_the_path_or_its_directory_gone_is_silent() {
     let dir = tempfile::tempdir().unwrap();
     for gone in ["path", "directory"] {
@@ -639,15 +776,13 @@ fn a_removal_that_finds_the_path_or_its_directory_gone_is_silent() {
         let (_listener, held) = listen(&path).unwrap();
         fs::remove_file(&path).unwrap();
         if gone == "directory" {
-            fs::remove_dir(&near).unwrap();
+            fs::remove_dir_all(&near).unwrap();
         }
         assert!(logged(|| drop(held)).is_empty(), "{gone}");
         assert_eq!(near.exists(), gone == "path");
     }
 }
 
-/// Other programs lock `/tmp`, and a directory of mode `0733` cannot be read by other users;
-/// `0o333` leaves its owner what that leaves them.
 #[test]
 fn a_directory_that_is_locked_or_cannot_be_read_takes_a_bind_and_a_removal() {
     let dir = tempfile::tempdir().unwrap();
@@ -662,7 +797,6 @@ fn a_directory_that_is_locked_or_cannot_be_read_takes_a_bind_and_a_removal() {
     assert!(names(dir.path()).is_empty());
 }
 
-/// At the longest path a side name has one random digit, so the siblings' side names collide.
 #[test]
 fn sibling_paths_bound_at_once_lead_each_to_its_own_listener() {
     const SIBLINGS: usize = 4;
@@ -691,7 +825,6 @@ fn sibling_paths_bound_at_once_lead_each_to_its_own_listener() {
     }
 }
 
-/// A bind that loses the race is refused; one that wins it is never undone by another thread.
 #[test]
 fn a_path_that_threads_bind_and_drop_in_turn_leads_to_the_one_that_has_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -718,8 +851,6 @@ fn a_path_that_threads_bind_and_drop_in_turn_leads_to_the_one_that_has_it() {
     assert!(bound.into_inner() > 0);
 }
 
-/// Once its listener is closed, only the pin keeps the first file's inode number from the second
-/// one, and a file system that gives a number out again may give this one to another test's file.
 #[test]
 fn a_path_another_socket_took_is_left_to_it() {
     for round in 0..50 {
@@ -728,6 +859,7 @@ fn a_path_another_socket_took_is_left_to_it() {
         let (listener, held) = listen(&path).unwrap();
         let listener = (round == 0).then_some(listener);
         fs::remove_file(&path).unwrap();
+        fs::remove_file(&held.side).unwrap();
         let other = UnixListener::bind(&path).unwrap();
         assert!(logged(|| drop(held)).is_empty());
         drop(listener);

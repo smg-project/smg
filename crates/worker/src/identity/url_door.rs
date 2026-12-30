@@ -6,7 +6,7 @@
 //! an address that has none. The other ways ask of the address as written,
 //! so `HTTP://` passes from a manifest and is refused from the worker API.
 
-use std::net::IpAddr;
+use std::{net::IpAddr, path::Path};
 
 use super::endpoint::{Endpoint, EndpointError, Host as EndpointHost, Scheme};
 
@@ -108,6 +108,17 @@ pub fn worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<Url
             return Some(UrlRefusal::new(
                 named_in_a_refusal(url),
                 "ipc:// worker URL must include a socket path",
+            ));
+        }
+        let derived = format!("{path}-in.sock");
+        if Path::new(&derived)
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b".smg-"))
+        {
+            return Some(UrlRefusal::new(
+                named_in_a_refusal(url),
+                "ipc:// socket file name must not start with '.smg-' (reserved for internal \
+                 socket files)",
             ));
         }
         return None;
@@ -338,5 +349,35 @@ mod tests {
             "{}",
             upper_tls.reason
         );
+    }
+
+    #[test]
+    fn ipc_urls_with_reserved_smg_socket_prefix_are_refused() {
+        for url in [
+            "ipc:///tmp/.smg-engine",
+            "ipc:///tmp/.smg",
+            "ipc:///tmp/.smg-",
+            "ipc://.smg-engine",
+            "ipc://.smg",
+            "ipc:///tmp/.smg-dir/.smg-engine",
+        ] {
+            let refusal = worker_url_refusal(url).expect("refused");
+            assert!(
+                refusal.reason.contains(".smg-"),
+                "{url}: {}",
+                refusal.reason
+            );
+            let listed = listed_worker_url_refusal(url).expect("refused");
+            assert!(listed.contains(".smg-"), "{url}: {listed}");
+        }
+        for url in [
+            "ipc:///tmp/engine",
+            "ipc:///tmp/.smg-dir/engine",
+            "ipc:///tmp/my.smg-engine",
+            "ipc:///tmp/.smg2",
+        ] {
+            assert_eq!(worker_url_refusal(url), None, "{url}");
+            assert_eq!(listed_worker_url_refusal(url), None, "{url}");
+        }
     }
 }
