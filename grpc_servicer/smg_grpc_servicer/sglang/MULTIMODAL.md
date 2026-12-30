@@ -57,8 +57,23 @@ config is not a `deepseek_v41` one or does not hold both values as integers
 above zero, and on the Rust side also when the scheduler's plugin predates the
 two handshake fields, or when the scheduler ranks of a connection do not all
 declare the same two values (a request without a pin is placed on a rank after
-it is checked). The other checks do not need the geometry. Other families keep
-one item per batch.
+it is checked). The other checks do not need the geometry.
+
+## Image batches with a grid
+
+SGLang fills an item's prompt positions with ids made from the item's hash. If
+all images shared one item, a conversation that gains an image would change the
+ids of every earlier one, and the prefix cache would miss from the first image
+on. So the Rust servicer and a router connected to the scheduler directly cut an
+image batch with `image_grid_thw` or `grid_thws` into one item per image, as
+SGLang's own server does. These stay one item:
+
+- a batch whose grids, placeholders and pixel rows disagree, or with another
+  tensor that has a row for neither each image nor each patch;
+- a batch under prefill/decode reuse (below), because the feature hash that both
+  workers use covers the whole batch;
+- video batches, batches without such a grid, and every batch but a V4.1 one on
+  the deprecated Python servicer.
 
 ## Mixed images and videos
 
