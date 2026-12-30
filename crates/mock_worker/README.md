@@ -385,8 +385,11 @@ steps, and adding those pages back on finishing batches where `Engine` already
 released them), clamped to `kv_total_pages`. When `kv_capacity_tokens == 0`,
 all four load fields stay `0` (`load: None`). Because `--request-overhead-ms`
 above `0` is refused on this wire (a row delivered late would state the load of
-a later pass), the reconstruction is exact for a lone request and approximate
-when requests overlap: a request admitted in the same pass as a finish (or in a
+a later pass), the reconstruction is exact for a lone request while the output
+keeps pace with the engine, and approximate when a row waits behind a slow
+output or when requests overlap: a row stalled behind output backpressure (for
+example when the bounded output channel fills) states the load of a later pass,
+also for a lone request; a request admitted in the same pass as a finish (or in a
 later pass before a slow forwarder reads `LoadSnapshot`) is already counted as
 running instead of waiting, and adding `1` on the finishing row can hit the
 `max_running` cap; when multiple requests finish in one pass, each finishing

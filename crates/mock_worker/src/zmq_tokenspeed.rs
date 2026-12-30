@@ -198,6 +198,14 @@ impl RealisticRank {
     }
 }
 
+struct OracleGuard(RealisticRank);
+
+impl Drop for OracleGuard {
+    fn drop(&mut self) {
+        self.0.retire();
+    }
+}
+
 struct Job {
     idx: u32,
     seq: u64,
@@ -508,6 +516,7 @@ async fn serve_connected(
     let (mut forwarders, mut inflight) = (JoinSet::new(), HashMap::<String, AbortHandle>::new());
     let mut live: HashMap<String, u64> = HashMap::new();
     let realistic = cfg.realistic.then(|| RealisticRank::new(&cfg, name));
+    let _oracle_guard = realistic.as_ref().map(|r| OracleGuard(r.clone()));
 
     loop {
         if *die_rx.borrow() {
@@ -979,5 +988,166 @@ mod tests {
             .await
             .expect("rank must exit after ENGINE_CORE_DEAD")
             .expect("rank join");
+    }
+
+    #[tokio::test]
+    async fn cancelled_rank_task_retires_from_oracle_and_list() {
+        use std::time::Duration;
+
+        use engine_zmq_client::{
+            connect_handshake,
+            protocol::tokenspeed::{
+                request::TokenizedGenerateReqInput,
+                sampling::SamplingParams as TokenSpeedSamplingParams,
+            },
+            TokenSpeedClient,
+        };
+        use futures::StreamExt;
+        use tempfile::TempDir;
+        use tokio::{sync::oneshot, time::timeout};
+
+        const BOUND: Duration = Duration::from_secs(15);
+
+        let dir0 = TempDir::new().expect("tempdir0");
+        let dir1 = TempDir::new().expect("tempdir1");
+        let ep = |d: &TempDir, name: &str| format!("ipc://{}", d.path().join(name).display());
+        let (hs0, inp0, out0) = (
+            ep(&dir0, "hs.sock"),
+            ep(&dir0, "in.sock"),
+            ep(&dir0, "out.sock"),
+        );
+        let (hs1, inp1, out1) = (
+            ep(&dir1, "hs.sock"),
+            ep(&dir1, "in.sock"),
+            ep(&dir1, "out.sock"),
+        );
+        let (idx0, idx1) = (298u32, 299u32);
+        let mk_cfg = |idx| {
+            Arc::new(Config {
+                realistic: true,
+                zmq_wire: crate::config::ZmqWire::TokenSpeed,
+                zmq_count: 1,
+                zmq_start_index: idx,
+                context_length: 4096,
+                output_tokens: 4,
+                model_id: "mock-ts-cancel".into(),
+                engine: crate::engine::EngineParams {
+                    block_size: 16,
+                    kv_capacity_tokens: 16 * 64,
+                    max_running: 4,
+                    pass_time_scale: 0.05,
+                    global_l3_blocks: 0,
+                    ..crate::engine::EngineParams::default()
+                },
+                ..Config::default()
+            })
+        };
+
+        let (_stop0_tx, stop0_rx) = oneshot::channel::<()>();
+        let (stop1_tx, stop1_rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test spawns two ranks and aborts/joins both before returning"
+        )]
+        let rank0 = tokio::spawn(run_rank_until(
+            mk_cfg(idx0),
+            hs0.clone(),
+            idx0,
+            None,
+            async move {
+                let _ = stop0_rx.await;
+            },
+        ));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test spawns two ranks and aborts/joins both before returning"
+        )]
+        let rank1 = tokio::spawn(run_rank_until(
+            mk_cfg(idx1),
+            hs1.clone(),
+            idx1,
+            None,
+            async move {
+                let _ = stop1_rx.await;
+            },
+        ));
+
+        let t0 = timeout(BOUND, connect_handshake(&hs0, 1, &inp0, &out0, BOUND))
+            .await
+            .expect("hs0")
+            .expect("hs0 ok");
+        let t1 = timeout(BOUND, connect_handshake(&hs1, 1, &inp1, &out1, BOUND))
+            .await
+            .expect("hs1")
+            .expect("hs1 ok");
+        let c0 = TokenSpeedClient::new(t0);
+        let c1 = TokenSpeedClient::new(t1);
+
+        async fn run_one(client: &TokenSpeedClient, rid: &str, prompt: Vec<u32>) {
+            let mut sp = TokenSpeedSamplingParams {
+                max_new_tokens: Some(1),
+                ..TokenSpeedSamplingParams::default()
+            };
+            sp.normalize();
+            let req = TokenizedGenerateReqInput {
+                rid: rid.into(),
+                input_ids: prompt,
+                sampling_params: sp,
+                stream: true,
+                ..TokenizedGenerateReqInput::default()
+            };
+            let mut s = client.submit(req).await.expect("submit");
+            let mut finish = None;
+            timeout(BOUND, async {
+                while let Some(item) = s.next().await {
+                    let out = item.expect("output ok");
+                    if let Some(r) = out.finish_reason {
+                        finish = Some(r);
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("stream timeout");
+            assert_eq!(finish.as_deref(), Some("length"));
+        }
+
+        let prompt: Vec<u32> = (93_001..=93_017).collect();
+        run_one(&c0, "cancel-warm", prompt.clone()).await;
+        let name0 = format!("zmq:{idx0}");
+        assert!(
+            crate::engine::oracle_only_engines()
+                .iter()
+                .any(|e| e.name() == name0),
+            "warmed rank0 must be listed in oracle_only_engines before cancellation"
+        );
+
+        rank0.abort();
+        let _ = rank0.await;
+
+        assert!(
+            crate::engine::oracle_only_engines()
+                .iter()
+                .all(|e| e.name() != name0),
+            "cancelled rank0 must be removed from oracle_only_engines by drop guard"
+        );
+
+        run_one(&c1, "cancel-peer-cold", prompt).await;
+        let name1 = format!("zmq:{idx1}");
+        let rec = crate::engine::records_since(0, usize::MAX)
+            .into_iter()
+            .find(|r| r.worker == name1 && r.request_id == "cancel-peer-cold")
+            .expect("peer admission record");
+        assert_eq!(rec.cached_tokens, 0);
+        assert_eq!(
+            rec.oracle_tokens, 0,
+            "cancelled rank0 must no longer contribute cached prefixes to peer oracle_tokens"
+        );
+
+        let _ = stop1_tx.send(());
+        timeout(BOUND, rank1)
+            .await
+            .expect("rank1 stop")
+            .expect("rank1 join");
     }
 }
