@@ -511,8 +511,8 @@ Two rules keep one lease standing for one request.
   No gateway could use them.
 
 - **A request asked again.**
-  A gateway whose stream ended sends each unanswered live request again and marks it `again` (`DecideRequest.again` in [`contracts`](../contracts)).
-  The controller ends the lease of the earlier ask at once, where it still waits for a dispatch, and decides the request anew.
+  After a stream ends, a gateway resends each unanswered request other than a `DecideRequest.mirror` copy with `DecideRequest.again` ([`contracts`](../contracts)).
+  The controller ends any waiting lease and decides anew; a copy keeps no retry marker and ends no lease.
 
 What a gateway must hold to:
 
