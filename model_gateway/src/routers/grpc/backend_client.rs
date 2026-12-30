@@ -22,7 +22,7 @@ use openai_protocol::{
 use smg_grpc_client::{
     common_proto, connect_channel_with_timeout,
     engine_labels::{ModelInfo, ServerInfo},
-    sglang_encoder_proto as sglang_encoder, sglang_proto,
+    is_transport_failure, sglang_encoder_proto as sglang_encoder, sglang_proto,
     tokenizer_bundle::StreamBundle,
     tokenspeed_encoder::{tokenspeed_encoder_proto as tokenspeed_encoder, TokenSpeedEncoderClient},
     tokenspeed_proto, vllm_proto, OutputConstraint, SglangGenerateRequestOptions,
@@ -1068,6 +1068,11 @@ pub(crate) enum EncodeDispatchFailure {
     Status(Box<tonic::Status>),
     /// The gateway's own words.
     Transport(String),
+    LocalRefusal(String),
+    Refused {
+        encoder: String,
+        reason: String,
+    },
     /// A transport failure whose `message` may quote the encoder; `logged` does not.
     Quoting {
         message: String,
@@ -1082,6 +1087,32 @@ impl From<String> for EncodeDispatchFailure {
 }
 
 impl EncodeDispatchFailure {
+    /// Only a prepared part can identify the encoder to exclude on a fresh attempt.
+    pub(crate) fn on_encoder(self, worker: &dyn Worker) -> Self {
+        let refused = match &self {
+            Self::Transport(_) => true,
+            Self::Status(status) => {
+                status.breaker_status().is_some()
+                    && (is_transport_failure(status)
+                        || matches!(
+                            status.code(),
+                            tonic::Code::Unavailable
+                                | tonic::Code::ResourceExhausted
+                                | tonic::Code::Cancelled
+                        ))
+            }
+            Self::Quoting { .. } | Self::LocalRefusal(_) | Self::Refused { .. } => false,
+        };
+        if refused {
+            Self::Refused {
+                encoder: worker.base_url().to_owned(),
+                reason: self.logged(),
+            }
+        } else {
+            self
+        }
+    }
+
     fn call(failed: &str, words: &str, status: &tonic::Status) -> Self {
         Self::Quoting {
             message: format!("{failed}: {words}"),
@@ -1093,7 +1124,8 @@ impl EncodeDispatchFailure {
     pub(crate) fn logged(&self) -> String {
         match self {
             Self::Status(status) => LogStatus(status).to_string(),
-            Self::Transport(message) => message.clone(),
+            Self::Transport(message) | Self::LocalRefusal(message) => message.clone(),
+            Self::Refused { reason, .. } => reason.clone(),
             Self::Quoting { logged, .. } => logged.clone(),
         }
     }
@@ -1103,7 +1135,10 @@ impl std::fmt::Display for EncodeDispatchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Status(status) => std::fmt::Display::fmt(status, f),
-            Self::Transport(message) | Self::Quoting { message, .. } => f.write_str(message),
+            Self::Transport(message)
+            | Self::LocalRefusal(message)
+            | Self::Quoting { message, .. } => f.write_str(message),
+            Self::Refused { reason, .. } => f.write_str(reason),
         }
     }
 }
@@ -1136,6 +1171,7 @@ pub(crate) fn record_sglang_encode_outcome(
                 metrics_labels::ERROR_BACKEND,
             );
         }
+        Err(EncodeDispatchFailure::LocalRefusal(_) | EncodeDispatchFailure::Refused { .. }) => {}
     }
 }
 
@@ -1166,15 +1202,16 @@ pub(crate) async fn send_sglang_encode_rpc(
                 WorkerError::ConnectionFailed { reason, .. }
                     if reason == STALE_POOL_TLS_POLICY || reason == NOT_THE_GATEWAYS_REASON
             );
-            let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
-            if !is_local_refusal {
-                record_sglang_encode_outcome(worker, &outcome, charges);
+            if is_local_refusal {
+                return Err(EncodeDispatchFailure::LocalRefusal(err.to_string()));
             }
+            let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
+            record_sglang_encode_outcome(worker, &outcome, charges);
             return outcome;
         }
     };
     let BackendClient::Grpc(GrpcClient::Sglang(client)) = backend.as_ref() else {
-        return Err(EncodeDispatchFailure::Transport(
+        return Err(EncodeDispatchFailure::LocalRefusal(
             "encoder requires SGLang gRPC".into(),
         ));
     };
@@ -2417,7 +2454,7 @@ pub(crate) mod tests {
             let refused_by_policy = send_encode(&policy_worker, "policy-1").await;
             assert!(matches!(
                 refused_by_policy,
-                Err(EncodeDispatchFailure::Transport(_))
+                Err(EncodeDispatchFailure::LocalRefusal(_))
             ));
             assert_eq!(policy_worker.circuit_breaker_state(), CircuitState::Closed);
 
@@ -2431,7 +2468,7 @@ pub(crate) mod tests {
                 .build();
             assert!(matches!(
                 send_encode(&non_gateway, "non-gateway-1").await,
-                Err(EncodeDispatchFailure::Transport(_))
+                Err(EncodeDispatchFailure::LocalRefusal(_))
             ));
             assert_eq!(non_gateway.circuit_breaker_state(), CircuitState::Closed);
         });

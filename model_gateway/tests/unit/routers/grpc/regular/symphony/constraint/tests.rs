@@ -514,15 +514,7 @@ fn a_forced_call_on_the_kimi_k2_table_takes_its_tag_and_the_table_reads_the_answ
             "built for the gate behind the reasoning parser"
         );
         let format = serde_json::from_str::<Value>(&tag).expect("JSON");
-        let format = if one_call {
-            &format["format"]
-        } else {
-            assert_eq!(
-                format["format"]["elements"][0],
-                json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
-            );
-            &format["format"]["elements"][1]
-        };
+        let format = &format["format"];
         assert_eq!(
             format["type"],
             if one_call {
@@ -534,7 +526,7 @@ fn a_forced_call_on_the_kimi_k2_table_takes_its_tag_and_the_table_reads_the_answ
         assert_eq!(
             format["triggers"],
             if one_call {
-                json!(["<|tool_calls_section_begin|>", "</think>"])
+                json!(["<|tool_calls_section_begin|>"])
             } else {
                 Value::Null
             }
@@ -599,21 +591,10 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
             "built for the gate behind the reasoning parser"
         );
         let format = serde_json::from_str::<Value>(&tag).expect("JSON");
-        let format = if one_call {
-            &format["format"]
-        } else {
-            assert_eq!(
-                format["format"]["elements"][0],
-                json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
-            );
-            &format["format"]["elements"][1]
-        };
+        let format = &format["format"];
         if one_call {
             assert_eq!(format["type"], "triggered_tags");
-            assert_eq!(
-                format["triggers"],
-                json!(["<｜tool▁calls▁begin｜>", "</think>"])
-            );
+            assert_eq!(format["triggers"], json!(["<｜tool▁calls▁begin｜>"]));
         } else {
             assert_eq!(format["type"], "tags_with_separator");
             assert_eq!(format["separator"], "");
@@ -704,11 +685,7 @@ fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_and_no_free_t
         panic!("the table's tag, not the older registry's schema");
     };
     let format = serde_json::from_str::<Value>(&tag).expect("JSON");
-    assert_eq!(
-        format["format"]["elements"][0],
-        json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
-    );
-    let format = &format["format"]["elements"][1];
+    let format = &format["format"];
     assert_eq!(format["type"], "tags_with_separator");
     assert_eq!(format["separator"], "");
     assert_eq!(format["triggers"], Value::Null);

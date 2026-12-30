@@ -334,7 +334,7 @@ fn a_take_with_no_lease_named_takes_no_lock() {
         let (said, heard) = mpsc::channel();
         let taker = {
             let turned = Arc::clone(turned);
-            thread::spawn(move || said.send(turned.take_named()).is_ok())
+            thread::spawn(move || said.send(turned.named_now()).is_ok())
         };
         let taken = heard.recv_timeout(Duration::from_secs(10));
         drop(held);
@@ -342,12 +342,29 @@ fn a_take_with_no_lease_named_takes_no_lock() {
         taken
     };
     let turned = Arc::new(Turned::default());
-    let none = Ok(Vec::new());
+    let none = Ok(0);
     assert_eq!(taken_under_the_lock(&turned), none, "no lease is named");
 
     turned.tell_named(41);
-    assert_eq!(turned.take_named(), [41], "a lease named is taken");
+    assert_eq!(turned.named_now(), 1);
+    let named = turned.next_named_unless(|| false);
+    assert_eq!(named, Some(41), "a lease named is taken");
     assert_eq!(taken_under_the_lock(&turned), none, "the word is clear");
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_seat_is_asked_under_the_lock_that_a_lease_is_named_under() {
+    let turned = Turned::default();
+    turned.tell_named(41);
+    turned.tell_named(42);
+    let replaced = || {
+        assert!(turned.named.try_lock().is_none(), "the list is not locked");
+        true
+    };
+    assert_eq!(turned.next_named_unless(replaced), None);
+    assert_eq!(turned.next_named_unless(|| false), Some(41));
+    assert_eq!(turned.take_named(), [42]);
 }
 
 #[test]
