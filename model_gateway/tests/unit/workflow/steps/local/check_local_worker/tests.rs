@@ -18,21 +18,70 @@ use crate::{
     workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data},
 };
 
-#[tokio::test]
-async fn the_check_uses_the_created_workers_handshake_address() {
-    let host = make_app_context();
+fn zmq_worker_context(host: Arc<AppContext>) -> WorkflowContext<WorkerWorkflowData> {
     let path = "/tmp/worker-check-step.ipc";
     let mut spec = WorkerSpec::new(path);
     spec.labels.insert("model_id".into(), "m".into());
     let mut data = create_worker_workflow_data(
         spec,
         WorkerRegistrationMode::Upsert,
-        Arc::clone(&host),
+        host,
         WorkerJobAsker::Api,
     );
     data.worker_kind = Some(WorkerKind::Local);
     data.connection_mode = Some(ConnectionMode::Zmq);
-    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    WorkflowContext::new(WorkflowInstanceId::new(), data)
+}
+
+#[tokio::test]
+async fn tokenspeed_checks_child_idle_timeout_before_registration() {
+    const CASE: &str = "SMG_TEST_CHILD_IDLE_REGISTRATION";
+    const TIMEOUT: &str = "SMG_TOKENSPEED_CHILD_IDLE_TIMEOUT_SECS";
+    if let Ok(case) = std::env::var(CASE) {
+        let host = make_app_context();
+        let mut ctx = zmq_worker_context(Arc::clone(&host));
+        ctx.data.detected_runtime_type = Some("tokenspeed".into());
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap();
+        let result = CheckLocalWorkerStep.execute(&mut ctx).await;
+        match case.as_str() {
+            "unset" => {
+                assert_eq!(result.unwrap(), StepResult::Success);
+                assert_eq!(cache_session_config(), Ok(None));
+            }
+            "3" => {
+                assert_eq!(result.unwrap(), StepResult::Success);
+                assert_eq!(cache_session_config(), Ok(Some(Duration::from_secs(3))));
+            }
+            _ => {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains(TIMEOUT), "{error}");
+                assert!(host.worker_registry.is_empty());
+            }
+        }
+        return;
+    }
+
+    let thread = std::thread::current();
+    for case in ["unset", "3", "0", "bad"] {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", thread.name().unwrap(), "--nocapture"])
+            .env(CASE, case)
+            .env("SMG_TOKENSPEED_SESSION_CACHE", "demote")
+            .env_remove("SMG_TOKENSPEED_SESSION_ID_HEADER")
+            .env_remove("SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER")
+            .env_remove(TIMEOUT);
+        if case != "unset" {
+            command.env(TIMEOUT, case);
+        }
+        assert!(command.status().unwrap().success(), "{case}");
+    }
+}
+
+#[tokio::test]
+async fn the_check_uses_the_created_workers_handshake_address() {
+    let host = make_app_context();
+    let mut ctx = zmq_worker_context(Arc::clone(&host));
 
     assert_eq!(
         CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),

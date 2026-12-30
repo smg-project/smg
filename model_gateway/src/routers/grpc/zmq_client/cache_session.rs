@@ -3,7 +3,8 @@
 //! In demote mode a returning parent demotes its idle children. Optionally set
 //! `SMG_TOKENSPEED_CHILD_IDLE_TIMEOUT_SECS` to a positive whole number of seconds to also demote
 //! any child idle that long after its last in-flight request succeeds. The next session request
-//! checks for expiry. This can cost cache hits on late revisits, including for long prompts.
+//! checks for expiry. Nested requests do not reset their parent's timeout. Late revisits can
+//! lose cache hits, including for long prompts.
 
 use std::{env::VarError, ffi::OsString, num::NonZeroU64, sync::LazyLock, time::Duration};
 
