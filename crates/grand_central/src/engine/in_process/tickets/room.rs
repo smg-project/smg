@@ -38,16 +38,13 @@ impl Room for LoadLimits {
         }
     }
 
-    fn turn_stands(&self, ticket: &Ticket, aged: bool, by_size: &mut bool) -> bool {
+    fn turn_stands(&self, ticket: &Ticket, aged: bool) -> bool {
         let (entries, part, band) = (self.entries(), ticket.part, ticket.band);
         let level = if aged { 0 } else { entries.level_of(band) };
         let sized = !aged && entries.sizes(band);
         let part = Under { part, level };
-        if !Self::turn_stands(self, ticket.pools, level) {
-            return false;
-        }
-        *by_size = sized && !self.still_taken(&ticket.takers, part, ticket.pools);
-        !*by_size
+        Self::turn_stands(self, ticket.pools, level)
+            && (!sized || self.still_taken(&ticket.takers, part, ticket.pools))
     }
 
     fn arrives(&self, part: Part, _: u8, band: i32) -> bool {

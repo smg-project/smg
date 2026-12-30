@@ -406,96 +406,251 @@ fn a_sized_turn_that_returns_after_its_worker_filled_up_waits_again() {
 }
 
 #[test]
-fn a_sized_turn_behind_a_full_queue_is_booked_for_another_worker_with_room() {
+fn a_sized_turn_whose_worker_filled_up_gets_another_worker_off_path() {
+    use crate::tracking::Placement;
+
+    let ids = [7_u32; 150];
     for order in ["first-fit", "best-fit"] {
-        returns_behind_a_full_queue(order, false);
+        let engine = ordered(Some(order));
+        let members = PublishedList::new(pool(2));
+        let place = |at: usize, priority: i32, tokens: usize| {
+            let on_one = |worker: &dyn Worker| worker.url() == url(at);
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            let asked = PlaceRequest {
+                prompt,
+                admits: Some(&on_one),
+                ..request(priority, 0, None, lists)
+            };
+            let mut placed = engine.place(&asked).map(Placement::kept).expect("room");
+            placed.sent(Side::Single);
+            placed
+        };
+        let asks = |tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                ..request(-100, 0, ticket, lists)
+            })
+        };
+        let waits = |tokens, ticket| match asks(tokens, ticket).map(|_| ()) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("{order}: it must wait: {other:?}"),
+        };
+        let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+        let (stays, half) = (place(0, -100, 60), place(1, -100, 50));
+        let (ends, goes) = (place(0, -100, 40), place(1, -100, 50));
+        let ticket = waits(40, None);
+        drop(ends);
+        assert!(turned(ticket), "{order}: 40 fit beside 60 on the first");
+
+        let unheld = place(0, 0, 20);
+        drop(goes);
+        assert_eq!(waits(40, Some(ticket)).id, ticket.id, "{order}");
+        assert!(!turned(ticket), "{order}: rebooking is deferred off path");
+        engine.wake_tickets(Instant::now());
+        assert!(
+            turned(ticket),
+            "{order}: the deferred pass books the second"
+        );
+        let placed = asks(40, Some(ticket)).map(Placement::kept).expect("turn");
+        drop((stays, half, unheld, placed));
     }
 }
 
 #[test]
-fn a_sized_turn_behind_a_full_queue_waits_past_its_size_until_a_worker_has_room() {
-    for order in ["first-fit", "best-fit"] {
-        returns_behind_a_full_queue(order, true);
-    }
-}
-
-/// A turn booked for the first of two workers returns after three tickets filled its queue of
-/// three and that worker filled up. The second has room for it unless `both_full`.
-fn returns_behind_a_full_queue(order: &str, both_full: bool) {
+fn a_sized_turn_behind_a_full_queue_is_refused_and_its_ticket_ends() {
     use crate::tracking::Placement;
 
     let ids = [7_u32; 150];
-    let engine = ordered(Some(order));
-    let members = PublishedList::new(pool(2));
-    let place = |at: usize, priority: i32, tokens: usize| {
-        let on_one = |worker: &dyn Worker| worker.url() == url(at);
-        let prompt = Prompt {
-            tokens: Some(&ids[..tokens]),
-            ..Prompt::NONE
+    let cases = ["first-fit", "best-fit"].map(|order| [(order, false), (order, true)]);
+    for (order, both_full) in cases.into_iter().flatten() {
+        let engine = ordered(Some(order));
+        let members = PublishedList::new(pool(2));
+        let place = |at: usize, priority: i32, tokens: usize| {
+            let on_one = |worker: &dyn Worker| worker.url() == url(at);
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            let asked = PlaceRequest {
+                prompt,
+                admits: Some(&on_one),
+                ..request(priority, 0, None, lists)
+            };
+            let mut placed = engine.place(&asked).map(Placement::kept).expect("room");
+            placed.sent(Side::Single);
+            placed
         };
-        let lists = WorkerLists::Single(members.lent());
-        let asked = PlaceRequest {
-            prompt,
-            admits: Some(&on_one),
-            ..request(priority, 0, None, lists)
+        let asks = |tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                ..request(-100, 0, ticket, lists)
+            })
         };
-        let mut placed = engine.place(&asked).map(Placement::kept).expect("room");
-        placed.sent(Side::Single);
-        placed
-    };
-    let asks = |tokens: usize, ticket: Option<Ticket>| {
-        let prompt = Prompt {
-            tokens: Some(&ids[..tokens]),
-            ..Prompt::NONE
+        let waits = |tokens| match asks(tokens, None).map(|_| ()) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("{order}: it must wait: {other:?}"),
         };
-        let lists = WorkerLists::Single(members.lent());
-        engine.place(&PlaceRequest {
-            prompt,
-            ..request(-100, 0, ticket, lists)
-        })
-    };
-    let waits = |tokens, ticket| match asks(tokens, ticket).map(|_| ()) {
-        Err(Unplaced::Held(ticket)) => ticket,
-        other => panic!("{order}, both full {both_full}: it must wait: {other:?}"),
-    };
-    let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
-    let (stays, half) = (place(0, -100, 60), place(1, -100, 50));
-    let (ends, goes) = (place(0, -100, 40), place(1, -100, 50));
-    let ticket = waits(40, None);
-    drop(ends);
-    assert!(
-        turned(ticket),
-        "{order}: 40 fit beside 60 on the first worker"
-    );
+        let (stays, half) = (place(0, -100, 60), place(1, -100, 50));
+        let (ends, goes) = (place(0, -100, 40), place(1, -100, 50));
+        let ticket = waits(40);
+        drop(ends);
+        assert!(engine.tickets.turned_for(ticket.id, MODEL, 1), "{order}");
 
-    let full = [60; 3].map(|tokens| waits(tokens, None));
-    let unheld = place(0, 0, 20);
-    let goes = if both_full {
-        Some(goes)
-    } else {
-        drop(goes);
-        None
-    };
-    assert_eq!(
-        waits(40, Some(ticket)).id,
-        ticket.id,
-        "{order}: it waits again"
-    );
-    if let Some(goes) = goes {
-        let waiting: u32 = engine.tickets.waiting().iter().map(|(_, n)| n).sum();
-        let past = "past the queue's size of three, with no turn out";
-        assert_eq!((waiting, stood(engine).1), (4, 0), "{order}: {past}");
-        drop(goes);
+        let full = [60; 3].map(waits);
+        let unheld = place(0, 0, 20);
+        let second = if both_full {
+            Some(goes)
+        } else {
+            drop(goes);
+            None
+        };
+        let answer = asks(40, Some(ticket)).map(Placement::kept);
+        assert!(
+            matches!(
+                answer,
+                Err(Unplaced::Shed {
+                    reason: ShedReason::FlowLimit,
+                    emptied_by: ADMISSION,
+                    ..
+                })
+            ),
+            "{order}, both full {both_full}: expected full-queue shed, got {:?}",
+            answer.err()
+        );
+        assert!(
+            engine.tickets.waiter(ticket.id).is_none(),
+            "{order}: its ticket ended"
+        );
+        assert_eq!(stood(engine).1, 0, "{order}: no turn stands");
+        drop((stays, half, unheld, full, second));
     }
-    let when = if both_full {
-        "once the second has room"
-    } else {
-        "in the same call"
-    };
-    assert!(turned(ticket), "{order}: booked {when}");
-    let placed = asks(40, Some(ticket)).map(Placement::kept);
-    let placed = placed.expect("its turn came");
-    drop((stays, half, unheld, placed, full));
+}
+
+#[test]
+fn a_returning_sized_turn_reads_only_its_booked_worker_on_the_request_path() {
+    use std::cell::RefCell;
+
+    use crate::{engine::framework::admission::on_worker_load, tracking::Placement};
+
+    let ids = [7_u32; 100];
+    let cases = ["first-fit", "best-fit"].map(|order| [(order, false), (order, true)]);
+    for (order, none_fits) in cases.into_iter().flatten() {
+        let load_limits = json!({
+            "single": [{
+                "limit": 100,
+                "metrics": [
+                    { "name": "sent.tokens", "multiplier": 1.0 },
+                    { "name": "candidate.in_flight", "multiplier": 10.0 },
+                ],
+            }]
+        });
+        let queues = json!([
+            { "priority": -101, "size": 3, "timeout_ms": 1000 },
+            {
+                "priority": -100,
+                "size": 3,
+                "timeout_ms": 600_000,
+                "starvation_threshold_ms": 599_999,
+                "order": order,
+            },
+            { "priority": -1, "size": 3, "timeout_ms": 1000 },
+        ]);
+        let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
+        let catalog = StageRegistry::builtin()
+            .holding_requests()
+            .counting_worker_load()
+            .stating_tenants();
+        let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+            applied.expect("the document validates"),
+        )));
+        let members = PublishedList::new(pool(4));
+        let place = |at: usize, priority: i32, tokens: usize| {
+            let on_one = |worker: &dyn Worker| worker.url() == url(at);
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            let asked = PlaceRequest {
+                prompt,
+                admits: Some(&on_one),
+                ..request(priority, 0, None, lists)
+            };
+            let mut placed = engine.place(&asked).map(Placement::kept).expect("room");
+            placed.sent(Side::Single);
+            placed
+        };
+        let asks = |tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                ..request(-100, 0, ticket, lists)
+            })
+        };
+        let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+
+        let full = [0, 1, 2, 3].map(|at| Some(place(at, -100, 100)));
+        let Err(Unplaced::Held(ticket)) = asks(50, None).map(|_| ()) else {
+            panic!("{order}: must wait while all four workers are full");
+        };
+        let [w0, w1, w2, w3] = full;
+        drop(w0);
+        assert!(turned(ticket), "{order}: booked for worker 0 alone");
+        drop((w1, w2, w3));
+
+        // 50 sent tokens + 10 in_flight = 60 < 100: open, so a scan reads each worker's load.
+        let busy_count = if none_fits { 4 } else { 3 };
+        let busy: Vec<_> = (0..busy_count).map(|at| place(at, 0, 50)).collect();
+
+        let read = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&read);
+        let hook = on_worker_load(move |worker| seen.borrow_mut().push(worker.url().to_owned()));
+        let Err(Unplaced::Held(again)) = asks(50, Some(ticket)).map(|_| ()) else {
+            panic!("{order}, none_fits={none_fits}: worker 0 no longer takes 50");
+        };
+        assert_eq!(again.id, ticket.id, "{order}: keeps its ticket");
+        assert_eq!(
+            read.take(),
+            [url(0)],
+            "{order}, none_fits={none_fits}: only the saved worker is read on return"
+        );
+        assert!(
+            !turned(ticket),
+            "{order}: rebooking stays off the request path"
+        );
+        drop(hook);
+
+        engine.wake_tickets(Instant::now());
+        if none_fits {
+            assert!(!turned(ticket), "{order}: no worker takes 50");
+            assert_eq!(stood(engine).1, 0, "{order}: no turn stands");
+        } else {
+            assert!(turned(ticket), "{order}: deferred pass books worker 3");
+            let placed = asks(50, Some(ticket)).map(Placement::kept).expect("turn");
+            drop(placed);
+        }
+        drop(busy);
+    }
 }
 
 #[test]

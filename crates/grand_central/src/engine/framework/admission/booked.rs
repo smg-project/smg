@@ -600,11 +600,11 @@ impl LoadLimits {
             return true;
         };
         let plain = (self.request_rules == 0).then_some(self.queue_rules);
-        let members = sizing.members();
-        let taken = members
+        *taker = sizing
+            .members()
             .iter()
-            .find(|member| self.takes(member, pool, asked, rejudge, plain));
-        *taker = taken.cloned();
+            .find(|member| self.takes(member, pool, asked, rejudge, plain))
+            .cloned();
         taker.is_some()
     }
 }

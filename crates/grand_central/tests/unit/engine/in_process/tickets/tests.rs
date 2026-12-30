@@ -294,7 +294,7 @@ impl Room for Pool {
         self.fits(part, Some(band))
     }
 
-    fn turn_stands(&self, ticket: &Filed, aged: bool, _: &mut bool) -> bool {
+    fn turn_stands(&self, ticket: &Filed, aged: bool) -> bool {
         let level = if aged {
             0
         } else {

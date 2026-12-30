@@ -84,8 +84,8 @@ pub(crate) trait Room {
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
     /// Whether a returning booked turn still sees an open worker beyond the other turns out, and
-    /// a sized one the worker it was booked for. Sets `by_size` where only that worker refuses.
-    fn turn_stands(&self, ticket: &Ticket, aged: bool, by_size: &mut bool) -> bool;
+    /// a sized one still fits the workers it was booked for.
+    fn turn_stands(&self, ticket: &Ticket, aged: bool) -> bool;
     fn measure(&self, band: i32) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
@@ -143,8 +143,8 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).candidate(part, pools, band)
     }
 
-    fn turn_stands(&self, ticket: &Ticket, aged: bool, by_size: &mut bool) -> bool {
-        (**self).turn_stands(ticket, aged, by_size)
+    fn turn_stands(&self, ticket: &Ticket, aged: bool) -> bool {
+        (**self).turn_stands(ticket, aged)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -250,8 +250,8 @@ impl Room for Handed<'_> {
         self.left.get() && Room::candidate(self.room, part, pools, band)
     }
 
-    fn turn_stands(&self, ticket: &Ticket, aged: bool, by_size: &mut bool) -> bool {
-        Room::turn_stands(self.room, ticket, aged, by_size)
+    fn turn_stands(&self, ticket: &Ticket, aged: bool) -> bool {
+        Room::turn_stands(self.room, ticket, aged)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -2525,6 +2525,17 @@ impl File {
         } else {
             room.unbook_quiet(part, pools);
         }
+        if room.entries().sizes(band) {
+            let file = &mut **locked;
+            if let Some(order) = file
+                .held
+                .get(&*admission)
+                .and_then(|h| h.orders.get(&*model))
+            {
+                file.turned.defer_order(order, &file.tickets);
+            }
+            return None;
+        }
         locked.wake(
             &admission,
             &model,
@@ -2828,12 +2839,11 @@ impl Tickets {
                         _ => None,
                     };
                     if let (Some(at), Some(aged)) = (turned_at, booked) {
-                        let mut by_size = false;
                         if named
                             && !file.closed
                             && asked.holds
                             && !room.unstaffed()
-                            && !room.turn_stands(&ticket, aged, &mut by_size)
+                            && !room.turn_stands(&ticket, aged)
                         {
                             let left = ticket.waiter.deadline.saturating_duration_since(now);
                             let max_wait_micros =
@@ -2841,8 +2851,7 @@ impl Tickets {
                             if max_wait_micros != 0 {
                                 let terms = room.terms();
                                 let entries = room.entries();
-                                // Another worker may take it: the wait's own pass books it there.
-                                let (full, band_alone) = if put_back(id) || by_size {
+                                let (full, band_alone) = if put_back(id) {
                                     (false, false)
                                 } else {
                                     let held = locked.held.get(&*ticket.admission);

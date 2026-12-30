@@ -910,8 +910,8 @@ impl Room for AgedRoom {
         self.0.candidate(part, pools, band)
     }
 
-    fn turn_stands(&self, ticket: &Filed, aged: bool, by_size: &mut bool) -> bool {
-        self.0.turn_stands(ticket, aged, by_size)
+    fn turn_stands(&self, ticket: &Filed, aged: bool) -> bool {
+        self.0.turn_stands(ticket, aged)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
