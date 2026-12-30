@@ -2772,10 +2772,12 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
   A copy past either bound is dropped at once, before its request is judged.
 
-- The copy runs to its end, also after the live answer ends.
-  Over HTTP, when the live client leaves before its first send ends, it is cut, and on a stream both sides count `cut`.
-  At `--request-timeout-secs` over HTTP it ends as `send_failed`, and on a stream as `error` on `shadow`.
-  Over gRPC it runs to `--grpc-request-timeout-secs`, or 30 minutes when that flag is 0, and is not cut with the client yet.
+- Over HTTP, the copy runs to its end, also after the live answer ends.
+  When the live client leaves before its first send ends, it is cut, and on a stream both sides count `cut`.
+  At `--request-timeout-secs`, it ends as `send_failed`, and as `error` on `shadow`.
+
+- Over gRPC, the copy runs to `--grpc-request-timeout-secs`, or 30 minutes when that flag is 0.
+  It is not cut with the client yet.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.

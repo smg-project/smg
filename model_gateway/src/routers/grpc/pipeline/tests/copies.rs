@@ -11,7 +11,7 @@ use smg_grand_central::{
         Candidate, Decision, InProcess, Members, RequestFacts, Scorer, Target, TieBand, WorkerData,
     },
     stages::{Lifecycle, StageRegistry},
-    tracking::{EventSet, Lease, Outcome, ReleaseReason, Side},
+    tracking::{EventSet, Lease, Outcome, ReleaseReason, Side, TransportClass},
 };
 use smg_worker::{
     connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
@@ -44,6 +44,7 @@ struct LeaseEvents {
     dispatched: AtomicUsize,
     completed: AtomicUsize,
     released: AtomicUsize,
+    outcomes: parking_lot::Mutex<Vec<(TransportClass, u16)>>,
 }
 
 impl LeaseEvents {
@@ -54,6 +55,10 @@ impl LeaseEvents {
             self.completed.load(Ordering::SeqCst),
             self.released.load(Ordering::SeqCst),
         )
+    }
+
+    fn outcomes(&self) -> Vec<(TransportClass, u16)> {
+        self.outcomes.lock().clone()
     }
 }
 
@@ -73,9 +78,10 @@ impl Lifecycle for RecordLeases {
         }
     }
 
-    fn on_completed(&self, _: &Lease, _: &Outcome) {
+    fn on_completed(&self, _: &Lease, outcome: &Outcome) {
         if let Some(seen) = &self.0 {
             seen.completed.fetch_add(1, Ordering::SeqCst);
+            seen.outcomes.lock().push((outcome.class, outcome.status));
         }
     }
 
@@ -1297,6 +1303,7 @@ fn grpc_copy_handles_relabel_during_load_and_huge_timeout() {
             (1, 0, 0, 1),
             "relabelled unsent copy must be issued and released without a dispatch (issued, dispatched, completed, released)"
         );
+        assert!(leases.outcomes().is_empty());
     });
     assert_eq!(dropped(&page), [dropped_as("worker_changed", 1)]);
     let trial_reqs: u64 = page
@@ -1310,7 +1317,7 @@ fn grpc_copy_handles_relabel_during_load_and_huge_timeout() {
     );
 
     // A u64::MAX timeout saturates cleanly via RequestDeadline::after instead of panicking,
-    // and its sent copy reports dispatch and completion without release.
+    // its sent copy reports Ok/200 without release, and gRPC copies emit no HTTP comparison series.
     let page = page_of(async {
         let trial = GatedScheduler::default();
         let (h, leases) = setup_observing_leases(
@@ -1332,6 +1339,39 @@ fn grpc_copy_handles_relabel_during_load_and_huge_timeout() {
             (1, 1, 1, 0),
             "sent copy must be issued, dispatched and completed without release (issued, dispatched, completed, released)"
         );
+        assert_eq!(
+            leases.outcomes(),
+            vec![(TransportClass::Ok, 200)],
+            "sent copy must report Ok/200 rather than a drop-synthesized cancellation"
+        );
+        let streamed = json!({
+            "model": MODEL,
+            "messages": [{ "role": "user", "content": "hello" }],
+            "max_tokens": 4,
+            "stream": true
+        });
+        assert_eq!(
+            chat_with(&h, None, streamed, None).await,
+            http::StatusCode::OK
+        );
+        until("streamed grpc copy done", || {
+            trial.started.load(Ordering::SeqCst) == 2 && free(h.copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!(
+            leases.outcomes(),
+            vec![(TransportClass::Ok, 200), (TransportClass::Ok, 200)]
+        );
     });
     assert!(dropped(&page).is_empty(), "{page}");
+    for series in [
+        "smg_mirror_answers_total",
+        "smg_mirror_first_token_seconds",
+        "smg_mirror_duration_seconds",
+    ] {
+        assert!(
+            !page.lines().any(|l| l.starts_with(series)),
+            "gRPC copies must not record HTTP comparison series `{series}`: {page}"
+        );
+    }
 }
