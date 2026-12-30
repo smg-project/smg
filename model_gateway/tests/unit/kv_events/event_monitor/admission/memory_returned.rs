@@ -2648,6 +2648,21 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
             let url1 = "grpc://w1:9000@1";
             let rank = b.dp_rank.unwrap_or(0);
             let before_fresh = self.fresh_ranks.remove(&rank);
+            let before_blocks = self.sim.indexer.worker_block_count(self.sim.worker);
+            let before_rank1_blocks = self
+                .sim
+                .state
+                .targets
+                .as_ref()
+                .map(|t| self.sim.indexer.worker_block_count(t[&1].worker_id));
+            let before_sib_inc: BTreeMap<i32, u64> = self
+                .sim
+                .state
+                .ranks
+                .iter()
+                .filter(|(&r, _)| r != rank)
+                .map(|(&r, c)| (r, c.incarnation()))
+                .collect();
             let before_patch_degraded = self
                 .sim
                 .state
@@ -2811,9 +2826,23 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                                     self.forget(sib);
                                 }
                             }
+                            let gap_inc = if inc != 0 { inc } else { before_patch_inc };
                             for (&sib, cursor) in &self.sim.state.ranks {
                                 if sib != rank {
-                                    if cursor.incarnation() != 0 {
+                                    let prev = before_sib_inc.get(&sib).copied().unwrap_or(0);
+                                    let expected = if prev != 0 && gap_inc != 0 {
+                                        gap_inc
+                                    } else {
+                                        prev
+                                    };
+                                    assert_eq!(
+                                        cursor.incarnation(),
+                                        expected,
+                                        "topo={} seed={} rank={rank} sib={sib}: sibling incarnation after large gap",
+                                        self.topo_idx,
+                                        self.seed
+                                    );
+                                    if expected != 0 {
                                         self.retained_inc.insert(sib, RetainedInc::LargeGap);
                                     } else {
                                         self.retained_inc.remove(&sib);
@@ -2843,7 +2872,21 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                                 }
                                 for (&sib, cursor) in &self.sim.state.ranks {
                                     if sib != rank {
-                                        if cursor.incarnation() != 0 {
+                                        let prev = before_sib_inc.get(&sib).copied().unwrap_or(0);
+                                        let expected =
+                                            if inc != 0 && inc != before_patch_inc && prev == inc {
+                                                inc
+                                            } else {
+                                                0
+                                            };
+                                        assert_eq!(
+                                            cursor.incarnation(),
+                                            expected,
+                                            "topo={} seed={} rank={rank} sib={sib}: sibling incarnation after restart",
+                                            self.topo_idx,
+                                            self.seed
+                                        );
+                                        if expected != 0 {
                                             self.retained_inc.insert(sib, RetainedInc::Restart);
                                         } else {
                                             self.retained_inc.remove(&sib);
@@ -2857,7 +2900,22 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
                             self.forget(rank);
                             // The old life's unranked blocks may be among those the row holds.
                             let held = self.sim.indexer.worker_block_count(self.sim.worker);
-                            if self.main.counts_rank(rank) && held > 0 {
+                            assert_eq!(
+                                held, before_blocks,
+                                "topo={} seed={} rank={rank}: skipped restart changed worker blocks",
+                                self.topo_idx, self.seed
+                            );
+                            if let Some(before) = before_rank1_blocks {
+                                let rank1_id =
+                                    self.sim.state.targets.as_ref().unwrap()[&1].worker_id;
+                                assert_eq!(
+                                    self.sim.indexer.worker_block_count(rank1_id),
+                                    before,
+                                    "topo={} seed={} rank={rank}: skipped restart changed rank-1 blocks",
+                                    self.topo_idx, self.seed
+                                );
+                            }
+                            if self.main.counts_rank(rank) && before_blocks > 0 {
                                 self.oracle_inexact.insert(rank);
                                 self.saw_unindexed_restart.insert(rank);
                                 self.stats.skipped_restart_pinned += 1;
@@ -3649,5 +3707,72 @@ fn has_unsettled_tracks_unfinished_snapshots_across_every_lifecycle_transition()
             ResyncReason::DataLoss,
         );
         assert!(!shared.state.has_unsettled);
+    });
+}
+
+#[test]
+fn an_abandoned_malformed_snapshot_preserves_prior_unranked_life() {
+    let store = |seq, rank, id, inc| batch_inc(seq, rank, vec![stored(None, &[id])], inc);
+
+    // Chunk 1 without chunk 0 signals SnapshotAbandoned with no open snapshot: unranked_life must
+    // keep the old incarnation (7) unless an unranked batch already arrived in life 8.
+    for (unranked_in_new_life, want_degraded) in [(false, false), (true, true)] {
+        with_degraded_gauge(|gauge| {
+            let gauge = || gauge("grpc://w1:9000");
+            let mut sim = Sim::new();
+            sim.state = WorkerStreamState::of_rank(Some(1));
+            assert_eq!(sim.feed(&store(5, None, 1, 7)), BatchOutcome::Applied);
+            assert_eq!(sim.feed(&store(5, Some(1), 2, 7)), BatchOutcome::Applied);
+            assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+            assert_eq!(sim.state.unranked_life, Some(7));
+            assert_eq!(gauge(), Some(0.0));
+
+            assert_eq!(sim.feed(&store(0, Some(0), 3, 8)), BatchOutcome::Skipped);
+            assert_eq!(sim.indexer.worker_block_count(sim.worker), 2);
+            assert_eq!(sim.state.ranks[&0].incarnation(), 8);
+            assert_eq!(sim.state.unranked_life, Some(7));
+            assert_eq!(gauge(), Some(1.0));
+
+            if unranked_in_new_life {
+                assert_eq!(sim.feed(&store(1, None, 4, 8)), BatchOutcome::Applied);
+                assert_eq!(sim.state.unranked_life, Some(8));
+            }
+            let expected_life = if unranked_in_new_life { 8 } else { 7 };
+
+            assert!(!sim.state.abandon_snapshot());
+            assert_eq!(sim.state.unranked_life, Some(expected_life));
+            assert_eq!(sim.state.ranks[&0].incarnation(), 8);
+
+            assert_eq!(sim.feed(&store(0, Some(1), 5, 8)), BatchOutcome::Applied);
+            assert_eq!(sim.indexer.worker_block_count(sim.worker), 1);
+            assert_eq!(sim.state.ranks[&0].is_degraded(), want_degraded);
+            assert!(!sim.state.ranks[&1].is_degraded());
+            assert_eq!(sim.state.degraded_ranks(), usize::from(want_degraded));
+            assert_eq!(
+                sim.state.unranked_life,
+                want_degraded.then_some(8),
+                "unranked_in_new_life={unranked_in_new_life}"
+            );
+            assert_eq!(gauge(), Some(if want_degraded { 1.0 } else { 0.0 }));
+        });
+    }
+
+    // When chunk 0 did clear unranked_life, abandoning still restores it to rank 0's life.
+    with_degraded_gauge(|gauge| {
+        let gauge = || gauge("grpc://w1:9000");
+        let mut after_chunk0 = Sim::new();
+        after_chunk0.state = WorkerStreamState::of_rank(Some(1));
+        assert_eq!(
+            after_chunk0.feed(&store(5, None, 1, 7)),
+            BatchOutcome::Applied
+        );
+        abandon_after_one_chunk(&mut after_chunk0, Some(0), &[6], 8);
+        assert_eq!(after_chunk0.state.unranked_life, Some(8));
+        assert_eq!(
+            after_chunk0.feed(&store(1, Some(1), 7, 8)),
+            BatchOutcome::Applied
+        );
+        assert!(after_chunk0.state.ranks[&0].is_degraded());
+        assert_eq!(gauge(), Some(1.0));
     });
 }

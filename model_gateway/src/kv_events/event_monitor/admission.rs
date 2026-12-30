@@ -148,7 +148,7 @@ impl WorkerStreamState {
         self.has_unsettled = has_unsettled;
         // The first chunk stopped counting unranked batches; what it dropped of them still counts.
         if let Some(zero) = self.ranks.get(&0).filter(|zero| zero.is_unsettled()) {
-            self.unranked_life = Some(zero.incarnation());
+            self.unranked_life.get_or_insert_with(|| zero.incarnation());
         }
         let progress = self.snapshot.take();
         if let Some(progress) = progress {

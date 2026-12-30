@@ -1079,3 +1079,349 @@ fn sequential_keys_spread_across_home_slots() {
         }
     }
 }
+
+/// Verbatim pre-patch `remove_at` used as a differential oracle against the masked version.
+fn reference_remove_at<V: Copy>(
+    keys: &mut [u64],
+    vals: &mut [V],
+    shift: u32,
+    mut hole: usize,
+) -> V {
+    let removed = vals[hole];
+    let mask = keys.len() - 1;
+    let first = (hole + 1) & mask;
+    let first_key = keys[first];
+    if first_key == 0 {
+        keys[hole] = 0;
+        return removed;
+    }
+    if (first_key >> shift) as usize != first {
+        keys[hole] = first_key;
+        vals[hole] = vals[first];
+        hole = first;
+    }
+    let mut next = first;
+    loop {
+        next = (next + 1) & mask;
+        let key = keys[next];
+        if key == 0 {
+            break;
+        }
+        let home = (key >> shift) as usize;
+        if (next.wrapping_sub(home) & mask) >= (next.wrapping_sub(hole) & mask) {
+            keys[hole] = key;
+            vals[hole] = vals[next];
+            hole = next;
+        }
+    }
+    keys[hole] = 0;
+    removed
+}
+
+/// Verbatim pre-patch `iter` ordering using `enumerate` and `val_at`.
+fn reference_iter(map: &ChainBlockMap) -> Vec<(SequenceHash, BlockRef)> {
+    let slot = map.keys.iter().enumerate().filter(|&(_, &k)| k != 0);
+    map.zero
+        .into_iter()
+        .map(|v| (0u64, v))
+        .chain(slot.map(|(i, &k)| (k, map.val_at(i))))
+        .map(|(k, v)| (SequenceHash(map.key(k)), v))
+        .collect()
+}
+
+#[test]
+fn bounds_check_cleanup_matches_main_on_edge_and_random_inputs() {
+    // 1. Empty map and empty internal slices.
+    let mut empty = ChainBlockMap::default();
+    assert_eq!(empty.capacity(), 0);
+    assert_eq!(empty.iter().collect::<Vec<_>>(), reference_iter(&empty));
+    assert!(empty.places().next().is_none());
+    assert_eq!(empty.get(SequenceHash(1)), None);
+    assert_eq!(empty.remove(SequenceHash(1)), None);
+    let mut seen_removed = 0usize;
+    empty.remove_all(&[SequenceHash(1), SequenceHash(2)], |_| seen_removed += 1);
+    assert_eq!(seen_removed, 0);
+    empty.insert_run(std::iter::empty(), at(0), |_, _| {
+        panic!("empty insert_run moved a key")
+    });
+    assert!(empty.is_empty());
+
+    let mut zero = None;
+    let mut len = 0usize;
+    ChainBlockMap::remove_all_in(
+        (&mut [], &mut [] as &mut [u32]),
+        (&mut zero, &mut len, 64, 0),
+        &[SequenceHash(7)],
+        |_| seen_removed += 1,
+    );
+    assert_eq!(seen_removed, 0);
+
+    let zero_mixed = SequenceHash(keyed::unfinalize(0));
+    for empty_batch in [Vec::new(), vec![zero_mixed], vec![SequenceHash(7)]] {
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut z = None;
+            let mut n = 0usize;
+            ChainBlockMap::insert_run_in(
+                (&mut [], &mut [] as &mut [u32]),
+                (&mut z, &mut n, 60, 0),
+                empty_batch.into_iter(),
+                0u32,
+                |_, _| {},
+            );
+        }));
+        assert!(
+            panicked.is_err(),
+            "insert_run_in must panic on empty slices"
+        );
+    }
+
+    // 2. `slot_home` stays within `0..capacity` across power-of-two capacities.
+    for bits in 4u32..=16 {
+        let cap = 1usize << bits;
+        let shift = 64 - bits;
+        assert_eq!(slot_home(0, shift), 0);
+        assert_eq!(slot_home(1u64 << shift, shift), 1);
+        assert_eq!(slot_home(u64::MAX, shift), cap - 1);
+    }
+
+    // 3. One-entry maps (zero key, index 0, and largest index `capacity - 1`) in compact and wide.
+    for wide in [false, true] {
+        let val = if wide {
+            BlockRef {
+                run: 1 << 20,
+                offset: 5000,
+            }
+        } else {
+            BlockRef { run: 9, offset: 3 }
+        };
+        let mut zero_only = ChainBlockMap::default();
+        let zero_key = SequenceHash(zero_only.key(0));
+        zero_only.insert(zero_key, val);
+        assert_eq!(zero_only.len(), 1);
+        assert_eq!(
+            zero_only.iter().collect::<Vec<_>>(),
+            reference_iter(&zero_only)
+        );
+        let mut removed = Vec::new();
+        zero_only.remove_all(&[zero_key], |r| removed.push(r));
+        assert_eq!(removed, vec![val]);
+        assert!(zero_only.is_empty());
+
+        for target_slot in [0usize, MIN_SLOTS - 1] {
+            let mut single = ChainBlockMap::default();
+            single.reserve(1);
+            let k = key_for_home(&single, target_slot, 1);
+            single.insert(k, val);
+            assert_eq!(single.probe(k.0), Ok(target_slot));
+            assert_eq!(single.iter().collect::<Vec<_>>(), reference_iter(&single));
+
+            // Compare `remove_at` against `reference_remove_at` on the single-entry table.
+            let mut k_new = single.keys.clone();
+            let mut k_ref = single.keys.clone();
+            let mut v_new = vec![0u32; k_new.len()];
+            v_new[target_slot] = 77;
+            let mut v_ref = v_new.clone();
+            let r_new = ChainBlockMap::remove_at(&mut k_new, &mut v_new, single.shift, target_slot);
+            let r_ref = reference_remove_at(&mut k_ref, &mut v_ref, single.shift, target_slot);
+            assert_eq!((r_new, &k_new, &v_new), (r_ref, &k_ref, &v_ref));
+        }
+    }
+
+    // 4. Largest valid index with wrapped cluster, and index one past the end.
+    let mut wrap = ChainBlockMap::default();
+    wrap.reserve(1);
+    let last = wrap.capacity() - 1;
+    let cluster = keys_at_home(&wrap, last, 5);
+    for (i, &k) in cluster.iter().enumerate() {
+        wrap.insert(
+            k,
+            BlockRef {
+                run: 3,
+                offset: i as u32,
+            },
+        );
+    }
+    assert_eq!(wrap.iter().collect::<Vec<_>>(), reference_iter(&wrap));
+    let mut k_new = wrap.keys.clone();
+    let mut k_ref = wrap.keys.clone();
+    let mut v_new: Vec<u32> = (0..k_new.len() as u32).collect();
+    let mut v_ref = v_new.clone();
+    let r_new = ChainBlockMap::remove_at(&mut k_new, &mut v_new, wrap.shift, last);
+    let r_ref = reference_remove_at(&mut k_ref, &mut v_ref, wrap.shift, last);
+    assert_eq!((r_new, &k_new, &v_new), (r_ref, &k_ref, &v_ref));
+
+    // One past the end on `remove_at` panics, matching `main`.
+    let oob_new = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut ks = [0u64; MIN_SLOTS];
+        let mut vs = [0u32; MIN_SLOTS];
+        ChainBlockMap::remove_at(&mut ks, &mut vs, 60, MIN_SLOTS);
+    }));
+    let oob_ref = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut ks = [0u64; MIN_SLOTS];
+        let mut vs = [0u32; MIN_SLOTS];
+        reference_remove_at(&mut ks, &mut vs, 60, MIN_SLOTS);
+    }));
+    assert!(oob_new.is_err() && oob_ref.is_err());
+
+    #[cfg(debug_assertions)]
+    {
+        let mismatch = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ks = [0u64; MIN_SLOTS];
+            let mut vs = [0u32; MIN_SLOTS + 1];
+            ChainBlockMap::remove_at(&mut ks, &mut vs, 60, 0);
+        }));
+        assert!(
+            mismatch.is_err(),
+            "remove_at must assert equal slice lengths in debug builds"
+        );
+    }
+
+    // `mix_prefetch` with one-element, empty, and one-past-end home (`home == k.len()`).
+    let raw_key = keyed::unfinalize(8u64 << 60);
+    assert_eq!(slot_home(keyed::finalize(raw_key), 60), 8);
+    assert_eq!(
+        ChainBlockMap::mix_prefetch(&[0u64; 8], &[0u32; 8], 60, 0, raw_key),
+        8u64 << 60
+    );
+    assert_eq!(
+        ChainBlockMap::mix_prefetch(&[1u64], &[2u32], 60, 0, raw_key),
+        8u64 << 60
+    );
+    assert_eq!(
+        ChainBlockMap::mix_prefetch(&[], &[] as &[u32], 60, 0, raw_key),
+        8u64 << 60
+    );
+
+    // 5. Random differential comparison of `remove_at` against `reference_remove_at`.
+    let mut rng = Rng(0x1415_8001);
+    for &bits in &[4u32, 5, 6, 7] {
+        let cap = 1usize << bits;
+        let shift = 64 - bits;
+        let mask = cap - 1;
+        for _ in 0..1_500 {
+            let mut ks = vec![0u64; cap];
+            let mut vs = vec![0u32; cap];
+            let count = 1 + (rng.next() as usize % (cap * 3 / 4));
+            let mut live = Vec::with_capacity(count);
+            for i in 0..count {
+                let mut m = rng.next();
+                if m == 0 {
+                    m = 1;
+                }
+                // Bias toward collisions at 0 and `mask` to stress wraparound shifts.
+                if rng.next().is_multiple_of(3) {
+                    let h = if rng.next().is_multiple_of(2) {
+                        mask
+                    } else {
+                        0
+                    };
+                    m = ((h as u64) << shift) | (m & ((1u64 << shift) - 1)).max(1);
+                }
+                let mut idx = (m >> shift) as usize & mask;
+                let mut dup = false;
+                while ks[idx] != 0 {
+                    if ks[idx] == m {
+                        dup = true;
+                        break;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                if !dup {
+                    ks[idx] = m;
+                    vs[idx] = (i as u32) + 1;
+                    live.push(idx);
+                }
+            }
+            let hole = live[rng.next() as usize % live.len()];
+            let mut k_ref = ks.clone();
+            let mut v_ref = vs.clone();
+            let r_new = ChainBlockMap::remove_at(&mut ks, &mut vs, shift, hole);
+            let r_ref = reference_remove_at(&mut k_ref, &mut v_ref, shift, hole);
+            assert_eq!((r_new, &ks, &vs), (r_ref, &k_ref, &v_ref));
+        }
+    }
+
+    // 6. Random map operations comparing against `FxHashMap` and exact `reference_iter` order.
+    for wide in [false, true] {
+        let mut map = ChainBlockMap::default();
+        let mut model: FxHashMap<SequenceHash, BlockRef> = FxHashMap::default();
+        let zero_key = SequenceHash(map.key(0));
+        let run_base = if wide { 1u32 << 20 } else { 7 };
+        let mut grows = 0usize;
+        for step in 0..20_000u64 {
+            let cap_before = map.capacity();
+            let pick_key = |r: &mut Rng| {
+                let n = r.next() % 256;
+                if n == 0 {
+                    zero_key
+                } else {
+                    SequenceHash(n.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                }
+            };
+            match rng.next() % 10 {
+                0..=2 => {
+                    let k = pick_key(&mut rng);
+                    let v = BlockRef {
+                        run: run_base + (rng.next() % 32) as u32,
+                        offset: (rng.next() % 64) as u32,
+                    };
+                    assert_eq!(map.insert(k, v), model.insert(k, v));
+                }
+                3..=4 => {
+                    let k = pick_key(&mut rng);
+                    assert_eq!(map.remove(k), model.remove(&k));
+                }
+                5..=6 => {
+                    let batch: Vec<SequenceHash> =
+                        (0..(rng.next() % 20)).map(|_| pick_key(&mut rng)).collect();
+                    let first = BlockRef {
+                        run: run_base + (rng.next() % 32) as u32,
+                        offset: (rng.next() % 64) as u32,
+                    };
+                    let mut moved_map = Vec::new();
+                    map.insert_run(batch.iter().copied(), first, |o, n| moved_map.push((o, n)));
+                    let mut moved_model = Vec::new();
+                    for (i, &k) in batch.iter().enumerate() {
+                        let at = BlockRef {
+                            run: first.run,
+                            offset: first.offset + i as u32,
+                        };
+                        if let Some(old) = model.insert(k, at) {
+                            if old != at {
+                                moved_model.push((old, at));
+                            }
+                        }
+                    }
+                    assert_eq!(moved_map, moved_model);
+                }
+                7..=8 => {
+                    let batch: Vec<SequenceHash> =
+                        (0..(rng.next() % 20)).map(|_| pick_key(&mut rng)).collect();
+                    let mut rem_map = Vec::new();
+                    map.remove_all(&batch, |at| rem_map.push(at));
+                    let mut rem_model = Vec::new();
+                    for &k in &batch {
+                        if let Some(at) = model.remove(&k) {
+                            rem_model.push(at);
+                        }
+                    }
+                    assert_eq!(rem_map, rem_model);
+                }
+                _ => {
+                    let k = pick_key(&mut rng);
+                    assert_eq!(map.get(k), model.get(&k).copied());
+                }
+            }
+            assert_eq!(map.len(), model.len());
+            let grew = map.capacity() != cap_before;
+            grows += usize::from(grew);
+            if grew || step % 250 == 0 {
+                assert_eq!(map.iter().collect::<Vec<_>>(), reference_iter(&map));
+                assert_table_invariants(&map);
+            }
+        }
+        assert!(grows > 0, "random map loop must exercise table growth");
+        assert_eq!(map.iter().collect::<Vec<_>>(), reference_iter(&map));
+        assert_table_invariants(&map);
+    }
+}

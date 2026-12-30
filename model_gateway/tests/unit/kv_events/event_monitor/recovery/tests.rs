@@ -493,7 +493,7 @@ fn a_completed_snapshot_forgets_a_rank_it_had_no_chunk_of_and_keeps_the_others()
 }
 
 #[test]
-fn a_sibling_gap_reset_keeps_incarnation_and_marks_counted_live_or_degraded_ranks() {
+fn a_sibling_gap_reset_rebases_incarnation_and_marks_counted_live_or_degraded_ranks() {
     let mut rank = RankState::default();
     rank.reset_after_sibling_gap(true, 8);
     assert_eq!(rank.cursor(), Cursor::Initial);

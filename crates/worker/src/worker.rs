@@ -1257,6 +1257,41 @@ impl std::fmt::Display for GrpcPolicyRefusal {
 
 impl std::error::Error for GrpcPolicyRefusal {}
 
+/// Why a gRPC connect failed: refused by this process, or failed dialing or awaiting the engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineConnectError {
+    /// Refused by this process (before a dial, or by its send policy after one); never charged.
+    NotDialed(String),
+    /// Failed dialing or awaiting the engine (refused socket, timeout, TLS, transport); charged.
+    Failed(String),
+}
+
+impl EngineConnectError {
+    pub fn not_dialed(reason: impl std::fmt::Display) -> Self {
+        Self::NotDialed(reason.to_string())
+    }
+
+    pub fn failed(reason: impl std::fmt::Display) -> Self {
+        Self::Failed(reason.to_string())
+    }
+
+    /// Unwraps a boxed [`EngineConnectError`], or classifies any other error as [`Self::Failed`].
+    pub fn from_boxed(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        error
+            .downcast::<Self>()
+            .map_or_else(|other| Self::Failed(other.to_string()), |typed| *typed)
+    }
+}
+
+impl std::fmt::Display for EngineConnectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::NotDialed(reason) | Self::Failed(reason)) = self;
+        f.write_str(reason)
+    }
+}
+
+impl std::error::Error for EngineConnectError {}
+
 /// Primary HTTP/2 transport transitions reported on an [`EngineDial`] channel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransportState {
