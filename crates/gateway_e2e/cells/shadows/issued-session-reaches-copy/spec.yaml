@@ -1,0 +1,24 @@
+# A binding with issue_session_id and a shadow: a keyless first turn gets
+# x-session-id from the gateway and pins that id on the shadow side too.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  current:
+    filter: [healthy]
+    score: [least-requests]
+    pick: best
+sessions:
+  sticky:
+    issue_session_id: true
+    inflight_cap: 65535
+bindings:
+  - match: { model: "*" }
+    labels: [max_model_len=65536]
+    profile: current
+    sessions: sticky
+    shadow: { labels: [max_model_len=32768], percent: 100 }

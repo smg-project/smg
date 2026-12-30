@@ -1341,22 +1341,30 @@ impl AppContextBuilder {
             return self;
         };
         let pairing = config.pd_pairing_in_force();
-        let for_copies = |spec: &PolicySpec| spec.for_copies().map(|copies| copies.digest().ok());
-        let copied = config.policy_spec.as_ref().and_then(for_copies);
+        let staged: Arc<parking_lot::Mutex<Option<(PolicySpec, AppliedSpec)>>> = Arc::default();
+        let check_copies = Arc::clone(&staged);
         let mut edited = config.clone();
         let check = move |document: PolicySpec| {
             let asks =
                 document.explain.sample != 0 || document.issued_session_headers().next().is_some();
             edited.policy_spec = Some(document);
             let checked = Self::policy_in_force(&edited, stages.as_ref(), caps.as_ref())?;
-            if edited.policy_spec.as_ref().and_then(for_copies) != copied {
-                return Err("Grand Central: the edit changes the workers of a `shadow`, or what its copies are placed by: this gateway reads both at its start alone: restart it".to_owned());
-            }
             if edited.pd_pairing_in_force() != pairing
                 || asks && !engine.keeps_sample() && !engine.issues_session_ids()
             {
                 return Err("Grand Central: the edit turns `plans.pd-pair.pairing`, or turns on `explain.sample` or `issue_session_id` under a spec with neither: this gateway reads each at its start alone: restart it".to_owned());
             }
+            let next_copy = checked
+                .as_ref()
+                .and_then(|(doc, _)| doc.for_copies())
+                .map(|doc| {
+                    let stock = edited.stage_table(None);
+                    let s = stages.as_ref().unwrap_or(&stock);
+                    edited.hosted_policy(&doc, s).map(|spec| (doc, spec))
+                })
+                .transpose()
+                .map_err(|refused| format!("Grand Central: {refused}"))?;
+            *check_copies.lock() = next_copy;
             Ok(checked)
         };
         let streams = self
@@ -1365,7 +1373,22 @@ impl AppContextBuilder {
             .zip(self.worker_monitor.clone());
         let runtime = tokio::runtime::Handle::current();
         let put = move |document, spec| {
-            policies.put_pushed(engine, &workers, document, spec)?;
+            let _entered = runtime.enter();
+            let next = staged.lock().take();
+            let live = || policies.put_pushed(engine, &workers, document, spec);
+            if let Some(copies) = policies.copies.get() {
+                copies.swap(next, live)?;
+            } else {
+                live()?;
+                if let Some((doc, spec)) = next {
+                    let (e, l) = streams
+                        .as_ref()
+                        .map(|(e, l)| (e.clone(), l.subscribe()))
+                        .unzip();
+                    let c = Copies::start(&doc, spec, Arc::clone(&workers), l, e);
+                    policies.copies.get_or_init(|| Box::leak(Box::new(c)));
+                }
+            }
             if let Some((events, loads)) = streams.clone() {
                 let (policies, workers) = (Arc::clone(&policies), Arc::clone(&workers));
                 // No shutdown waits for it: a stream it has not moved yet ends with the process.

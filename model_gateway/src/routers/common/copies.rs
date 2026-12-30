@@ -8,15 +8,17 @@ use axum::http::{
     HeaderMap, HeaderValue,
 };
 use bytes::Bytes;
+use parking_lot::Mutex;
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
+    document::{AppliedSpec, Digest, PolicySpec},
     engine::{
         CacheIndexes, EngineCaches, InProcess, Members, ShedReason, Unplaced, WorkerData,
         TARGET_WORKER,
     },
+    store::StaleGeneration,
 };
 use smg_worker::{identity::basic, load::state::LoadReceiver, metrics::writers};
-use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::sync::{watch, Semaphore, SemaphorePermit};
 
 use super::{
     attach_sized_body,
@@ -27,6 +29,7 @@ use super::{
 };
 use crate::{
     kv_events::event_monitor::KvEventMonitor,
+    middleware::request_id::OWN_REQUEST_ID,
     observability::metrics::Metrics,
     policies::{CopyTrees, PolicyRegistry},
     routers::{http::router::untraced, inference_pool::Outbound},
@@ -38,8 +41,11 @@ const MAX_COPY_BYTES: usize = 64 << 20;
 pub(crate) struct Copies {
     engine: &'static InProcess,
     workers: Arc<WorkerRegistry>,
+    trees: Arc<std::sync::OnceLock<Arc<CopyTrees>>>,
     places: Semaphore,
     bytes: Semaphore,
+    epoch: watch::Sender<(u64, bool)>,
+    digest: Mutex<Option<Digest>>,
 }
 
 pub(crate) struct RequestCopy {
@@ -66,7 +72,7 @@ impl Copies {
         if spec.needs().sent_prefixes {
             CopyTrees::lend(&trees, document, spec.block_size(), &workers);
         }
-        let caches = EngineCaches::of(events, trees, false);
+        let caches = EngineCaches::of(events, Arc::clone(&trees), true);
         let caches = caches.map(|caches| Arc::new(caches) as Arc<dyn CacheIndexes>);
         let members = Arc::clone(&workers) as Arc<dyn Members>;
         let (engine, task) = InProcess::start(spec, WorkerData::of(members, loads, caches));
@@ -74,9 +80,61 @@ impl Copies {
         Self {
             engine,
             workers,
+            trees,
             places: Semaphore::new(MAX_COPIES),
             bytes: Semaphore::new(MAX_COPY_BYTES),
+            epoch: watch::channel((0, true)).0,
+            digest: Mutex::new(document.digest().ok()),
         }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.epoch.borrow().1
+    }
+
+    pub(crate) fn clear_cache(&self, worker_urls: &[String]) {
+        self.engine.forget_prefixes(worker_urls);
+        if let Some(t) = self.trees.get() {
+            t.forget_workers(worker_urls);
+        }
+    }
+
+    /// Pauses copies and swaps the copies' engine around `apply_live` when `next` changes the
+    /// copies' document.
+    pub(crate) fn swap(
+        &self,
+        next: Option<(PolicySpec, AppliedSpec)>,
+        apply_live: impl FnOnce() -> Result<(), StaleGeneration>,
+    ) -> Result<(), StaleGeneration> {
+        let next_digest = next.as_ref().and_then(|(doc, _)| doc.digest().ok());
+        let mut standing = self.digest.lock();
+        if *standing == next_digest {
+            return apply_live();
+        }
+        let was = self.epoch.borrow().1;
+        self.epoch.send_modify(|s| *s = (s.0 + 1, false));
+        if let Err(stale) = apply_live() {
+            self.epoch.send_modify(|s| s.1 = was);
+            return Err(stale);
+        }
+        let on = next.is_some();
+        if let Some((doc, spec)) = next {
+            let reads = spec.needs().sent_prefixes;
+            let prev = CopyTrees::under(&self.trees, doc, reads, spec.block_size(), &self.workers);
+            if self.engine.apply(spec).is_err() {
+                if let Some((d, o)) = prev.zip(self.trees.get()) {
+                    o.follow(d);
+                }
+                return Ok(());
+            }
+            self.workers.publish_again();
+            if let Some(o) = self.trees.get() {
+                o.retire();
+            }
+        }
+        *standing = next_digest;
+        self.epoch.send_modify(|s| *s = (s.0 + 1, on));
+        Ok(())
     }
 
     /// `held` is what the copy keeps, in bytes. Behind both bounds `copy` judges the request.
@@ -87,6 +145,11 @@ impl Copies {
         policies: &Arc<PolicyRegistry>,
         copy: impl FnOnce() -> Option<RequestCopy>,
     ) {
+        let mut changed = self.epoch.subscribe();
+        let (at, on) = *changed.borrow_and_update();
+        if !on {
+            return Metrics::record_copy_dropped(binding, "worker_changed");
+        }
         let Ok(place) = self.places.try_acquire() else {
             return Metrics::record_copy_dropped(binding, "too_many");
         };
@@ -103,7 +166,7 @@ impl Copies {
         )]
         tokio::spawn(async move {
             let _place = place;
-            if let Err(reason) = copy.run(self, &policies, bytes).await {
+            if let Err(reason) = copy.run(self, &policies, bytes, (changed, at)).await {
                 Metrics::record_copy_dropped(binding, reason);
             }
         });
@@ -129,12 +192,17 @@ impl RequestCopy {
         copies: &'static Copies,
         policies: &PolicyRegistry,
         bytes: SemaphorePermit<'static>,
+        (mut changed, at): (watch::Receiver<(u64, bool)>, u64),
     ) -> Result<(), &'static str> {
         use crate::routers::http::stream_failure::UpstreamCut;
+        if changed.borrow().0 != at {
+            return Err("worker_changed");
+        }
         // The client's key may be the live worker's, and the trace is the live request's.
         for left_out in [AUTHORIZATION.as_str(), "traceparent", "tracestate"] {
             self.headers.remove(left_out);
         }
+        self.headers.remove(&OWN_REQUEST_ID);
         let headers = Some(&self.headers);
         let inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
@@ -201,12 +269,13 @@ impl RequestCopy {
         let answered = tokio::select! {
             answered = answered => answered.map_err(|error| UpstreamCut::of(&error).status()),
             () = replaced => return Err("worker_changed"),
+            _ = changed.wait_for(|&(n, _)| n != at) => return Err("worker_changed"),
         };
         let status = answered.unwrap_or_else(|status| status);
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
-        let record = || worker.record_outcome(status.as_u16());
+        let record = || (changed.borrow().0 == at).then(|| worker.record_outcome(status.as_u16()));
         let current = copies.workers.with_current_worker(worker, record);
-        current.ok_or("worker_changed")?;
+        current.flatten().ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
         answered.map(drop).map_err(|_| "send_failed")
     }

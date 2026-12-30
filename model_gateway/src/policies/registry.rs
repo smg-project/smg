@@ -1573,6 +1573,13 @@ impl EngineHost {
         if let Some(trees) = self.lent_trees.get() {
             trees.forget_workers(worker_urls);
         }
+        if let Some(copies) = self.copies.get() {
+            copies.clear_cache(worker_urls);
+        }
+    }
+
+    pub(crate) fn copies_active(&self) -> bool {
+        self.copies.get().is_some_and(|c| c.is_active())
     }
 }
 
