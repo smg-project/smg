@@ -364,7 +364,7 @@ impl LoadLimits {
     /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
     /// restate to recheck on exit and retries if it already finished.
     #[inline(always)]
-    fn takes(
+    pub(super) fn takes(
         &self,
         load: &WorkerLoad,
         pool: usize,
@@ -403,7 +403,7 @@ impl LoadLimits {
     ) -> bool {
         let counted = self.counted(pool, part);
         let mut rules = self.readings(load);
-        rules.all(|(rule, stated)| {
+        let takes = rules.all(|(rule, stated)| {
             if rule.pool != pool {
                 return true;
             }
@@ -429,7 +429,14 @@ impl LoadLimits {
             } else {
                 self.is_back(marks, held, added, 0.0)
             }
-        })
+        });
+        if load.live_worker.is_some()
+            && load.load_panicked.load(SeqCst)
+            && self.close_panicked_in_flight(load, pool)
+        {
+            return false;
+        }
+        takes
     }
 
     #[cold]
