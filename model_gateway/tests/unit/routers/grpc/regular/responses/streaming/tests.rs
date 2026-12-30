@@ -1975,10 +1975,9 @@ async fn build_chat_components(
 ) -> (Arc<RequestPipeline>, Arc<SharedComponents>) {
     use std::time::Duration;
 
-    use crate::{
-        config::PolicyConfig,
-        policies::PolicyRegistry,
-        routers::grpc::{
+    use crate::routers::{
+        common::placement::tests::placing,
+        grpc::{
             mode::Mode,
             pipeline::{Endpoint, PipelineDeps},
             regular::symphony::template::Templates,
@@ -1993,7 +1992,7 @@ async fn build_chat_components(
 
     let deps = PipelineDeps::new(
         Arc::clone(&worker_registry),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        Arc::new(placing("random")),
         None,
         None,
         Duration::from_secs(60),
@@ -2354,21 +2353,21 @@ async fn spawn_mcp_server(call_result: Value) -> (String, tokio::task::AbortHand
         if request.get("id").is_none() {
             return StatusCode::ACCEPTED.into_response();
         }
+        let tools = ["echo", "refuse"].map(|name| json!({ "name": name, "description": "test tool", "inputSchema": { "type": "object" } }));
         let result = match method {
             "initialize" => json!({
                 "protocolVersion": request["params"]["protocolVersion"],
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "test-mcp", "version": "0" },
             }),
-            "tools/list" => json!({
-                "tools": [{
-                    "name": "echo",
-                    "description": "test tool",
-                    "inputSchema": { "type": "object" },
-                }],
-            }),
+            "tools/list" => json!({ "tools": tools }),
             "prompts/list" => json!({ "prompts": [] }),
             "resources/list" => json!({ "resources": [] }),
+            "tools/call" if request["params"]["name"] == "refuse" => {
+                let error = json!({ "code": -32000, "message": "refused over my private reason" });
+                let body = json!({ "jsonrpc": "2.0", "id": request["id"], "error": error });
+                return (StatusCode::OK, Json(body)).into_response();
+            }
             "tools/call" => call_result,
             _ => json!({}),
         };
@@ -2550,6 +2549,28 @@ async fn run_two_turn_streaming_mcp_loop_stored(
         recording,
         background_registry,
     )
+}
+
+#[tokio::test]
+async fn a_streamed_tool_loop_logs_under_its_requests_span() {
+    use std::sync::Mutex;
+
+    use tracing::{info_span, Span};
+
+    use crate::observability::logging::test_support::every_line;
+
+    let _logs = every_line();
+    let request = info_span!("http_request");
+    let seen = Arc::new(Mutex::new(None));
+    let decoding = Arc::clone(&seen);
+    run_two_turn_streaming_mcp_loop_stored("tool-loop-span-model", false, None, |_, _, _| {
+        Box::new(move || *decoding.lock().unwrap() = Span::current().id())
+    })
+    .instrument(request.clone())
+    .await;
+
+    assert!(request.id().is_some());
+    assert_eq!(*seen.lock().unwrap(), request.id());
 }
 
 #[test]
@@ -3216,7 +3237,7 @@ async fn a_failed_mcp_call_is_logged_without_the_tools_text() {
     let mut emitter = ResponseStreamEventEmitter::new("resp_1".to_string(), "m".to_string(), 0);
     let (tx, mut rx) = mpsc::channel(64);
 
-    for name in ["echo", "absent"] {
+    for name in ["echo", "absent", "refuse"] {
         stream_mcp_call(
             &site,
             &mut ToolLoopState::default(),
@@ -3243,6 +3264,7 @@ async fn a_failed_mcp_call_is_logged_without_the_tools_text() {
     for (tool, kind) in [
         ("echo", "error_kind=\"tool_error\""),
         ("absent", "error_kind=\"tool_not_found\""),
+        ("refuse", "error_kind=\"call_failed\""),
     ] {
         let parts = [" WARN ", "resp_1", tool, "error_bytes=", kind];
         logs.assert(|lines| {
@@ -3254,4 +3276,5 @@ async fn a_failed_mcp_call_is_logged_without_the_tools_text() {
         });
     }
     logs.assert_only_debug_quotes("my private argument");
+    logs.assert_only_debug_quotes("my private reason");
 }

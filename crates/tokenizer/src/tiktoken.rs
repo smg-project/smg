@@ -40,7 +40,7 @@ use crate::{
     eos::{load_eos_token_ids, with_tokenizer_eos},
     factory::{discover_chat_template_in_dir, processor_chat_template, Readings},
     kimi_k2_tokenizer,
-    native::{Added, AddedTokens, NativeEncoder},
+    native::{Added, AddedTokens, NativeEncoder, PieceSession},
     python_chat::PythonChatRenderer,
     tekken,
     traits::{
@@ -1397,9 +1397,10 @@ impl TiktokenTokenizer {
             let bpe = Arc::clone(&self.tokenizer);
             let native = self.native.clone();
             PromptEncoding::Deferred(EncodeJob::new(move || {
-                let cap: usize = pieces.iter().map(|(_, t)| t.len()).sum::<usize>() / 3 + 8;
-                let mut ids = Vec::with_capacity(cap);
+                let total_bytes: usize = pieces.iter().map(|(_, t)| t.len()).sum();
+                let mut ids = Vec::with_capacity(ids_capacity(total_bytes));
                 let mut allowed = LazySpecials::new(&bpe);
+                let mut session = native.as_deref().map(|n| n.open_piece_session(total_bytes));
                 let (mut offset, mut cut_idx) = (0usize, 0usize);
                 for (exact_id, piece) in &pieces {
                     if let Some(id) = exact_id {
@@ -1414,9 +1415,9 @@ impl TiktokenTokenizer {
                     let mut local = 0;
                     while let Some(&cut) = cut_offsets.get(cut_idx).filter(|&&c| c < end) {
                         let rel = cut - offset;
-                        encode_piece(
+                        encode_piece_with_session(
                             &mut allowed,
-                            native.as_deref(),
+                            session.as_mut(),
                             &piece[local..rel],
                             false,
                             &mut ids,
@@ -1424,9 +1425,9 @@ impl TiktokenTokenizer {
                         local = rel;
                         cut_idx += 1;
                     }
-                    encode_piece(
+                    encode_piece_with_session(
                         &mut allowed,
-                        native.as_deref(),
+                        session.as_mut(),
                         &piece[local..],
                         false,
                         &mut ids,
@@ -1507,11 +1508,25 @@ impl TiktokenTokenizer {
         let job = EncodeJob::new(move || {
             let native = native.as_deref();
             let mut allowed = LazySpecials::new(&bpe);
-            let mut ids = Vec::with_capacity(ids_capacity(&segments));
+            let total_bytes: usize = segments.iter().map(|s| s.text_ref().len()).sum();
+            let mut ids = Vec::with_capacity(ids_capacity(total_bytes));
+            let mut session = native.map(|n| n.open_piece_session(total_bytes));
             let (before, after) = (&segments[..pending.start], &segments[pending.end..]);
-            encode_segments_into(&mut allowed, native, before, checkpoint_pieces, &mut ids)?;
+            encode_segments_with_session(
+                &mut allowed,
+                session.as_mut(),
+                before,
+                checkpoint_pieces,
+                &mut ids,
+            )?;
             ids.extend_from_slice(&pending_ids);
-            encode_segments_into(&mut allowed, native, after, checkpoint_pieces, &mut ids)?;
+            encode_segments_with_session(
+                &mut allowed,
+                session.as_mut(),
+                after,
+                checkpoint_pieces,
+                &mut ids,
+            )?;
             Ok(Encoding::Tiktoken(ids))
         });
         Ok(ChatTemplateOutput {
@@ -1868,30 +1883,36 @@ fn encode_segments(
     if segments.is_empty() {
         return Ok(Vec::new());
     }
-    let mut ids = Vec::with_capacity(ids_capacity(segments));
+    let total_bytes: usize = segments.iter().map(|s| s.text_ref().len()).sum();
+    let mut ids = Vec::with_capacity(ids_capacity(total_bytes));
     let mut allowed = LazySpecials::new(bpe);
-    encode_segments_into(&mut allowed, native, segments, checkpoint_pieces, &mut ids)?;
+    let mut session = native.map(|n| n.open_piece_session(total_bytes));
+    encode_segments_with_session(
+        &mut allowed,
+        session.as_mut(),
+        segments,
+        checkpoint_pieces,
+        &mut ids,
+    )?;
     Ok(ids)
 }
 
-/// Room for the ids of `segments` before any is encoded: one id per three
-/// bytes of text, the direct encoder's rule for prose and code. A prompt
-/// denser than that grows the buffer once; nothing grows it per segment.
-fn ids_capacity(segments: &[PromptSegment]) -> usize {
-    segments
-        .iter()
-        .map(|segment| segment.text_ref().len())
-        .sum::<usize>()
-        / 3
-        + 8
+/// Room for the ids of a prompt of `total_bytes` before any segment is
+/// encoded: one id per three bytes of text, the direct encoder's rule for
+/// prose and code. A denser prompt grows the buffer once; nothing grows it
+/// per segment.
+fn ids_capacity(total_bytes: usize) -> usize {
+    total_bytes / 3 + 8
 }
 
 /// [`encode_segments`], appending to `ids`, so a caller holding some segments'
 /// ids writes the rest around them into one buffer; pass one `allowed` for
-/// every slice of a prompt.
-fn encode_segments_into(
+/// every slice of a prompt and a `session` opened from this prompt's own
+/// `open_piece_session(total_bytes)` (its byte total drives the read-back and
+/// `calls_to_read` choices).
+fn encode_segments_with_session(
     allowed: &mut LazySpecials<'_>,
-    native: Option<&NativeEncoder>,
+    mut session: Option<&mut PieceSession<'_>>,
     segments: &[PromptSegment],
     checkpoint_pieces: bool,
     ids: &mut Vec<TokenIdType>,
@@ -1908,23 +1929,62 @@ fn encode_segments_into(
                     let (mut out, mut pos) = (Vec::new(), 0usize);
                     for &end in seg.seam_offsets() {
                         let end = usize::from(end);
-                        encode_piece(allowed, native, &text[pos..end], sp, &mut out)?;
+                        encode_piece_with_session(
+                            allowed,
+                            session.as_deref_mut(),
+                            &text[pos..end],
+                            sp,
+                            &mut out,
+                        )?;
                         pos = end;
                     }
-                    encode_piece(allowed, native, &text[pos..], sp, &mut out)?;
+                    encode_piece_with_session(
+                        allowed,
+                        session.as_deref_mut(),
+                        &text[pos..],
+                        sp,
+                        &mut out,
+                    )?;
                     Ok(out)
                 })?,
             };
             ids.extend_from_slice(cached);
         } else if checkpoint_pieces && may_cut(segment.text_ref()) {
             for piece in self::checkpoint_pieces(segment.text_ref()) {
-                encode_piece(allowed, native, piece, segment.allow_special(), ids)?;
+                encode_piece_with_session(
+                    allowed,
+                    session.as_deref_mut(),
+                    piece,
+                    segment.allow_special(),
+                    ids,
+                )?;
             }
         } else {
             let (t, sp) = (segment.text_ref(), segment.allow_special());
-            encode_piece(allowed, native, t, sp, ids)?;
+            encode_piece_with_session(allowed, session.as_deref_mut(), t, sp, ids)?;
         }
     }
+    Ok(())
+}
+
+/// Encodes one piece on `session` when it takes the piece, else via
+/// [`encode_piece_by_bpe`].
+#[inline(always)]
+fn encode_piece_with_session(
+    allowed: &mut LazySpecials<'_>,
+    session: Option<&mut PieceSession<'_>>,
+    piece: &str,
+    allow_special: bool,
+    ids: &mut Vec<TokenIdType>,
+) -> Result<()> {
+    if let Some(session) = session {
+        // The start flag is the sentencepiece front's; no front on this path.
+        match session.encode_into(None, piece, allow_special, false, ids) {
+            Ok(()) => return Ok(()),
+            Err(fallback) => encode_path::note_fallback(fallback),
+        }
+    }
+    ids.extend(encode_piece_by_bpe(allowed, piece, allow_special)?);
     Ok(())
 }
 
@@ -1939,10 +1999,10 @@ fn encode_piece_ids(
     allow_special: bool,
 ) -> Result<Vec<TokenIdType>> {
     if let Some(native) = native {
+        // The start flag is the sentencepiece front's; no front on this path.
         let encoded = if allow_special {
             native.encode(None, piece, false)
         } else {
-            // The start flag is the sentencepiece front's; no front on this path.
             native.encode_plain(None, piece, false)
         };
         match encoded {
@@ -1950,6 +2010,14 @@ fn encode_piece_ids(
             Err(fallback) => encode_path::note_fallback(fallback),
         }
     }
+    encode_piece_by_bpe(allowed, piece, allow_special)
+}
+
+fn encode_piece_by_bpe(
+    allowed: &mut LazySpecials<'_>,
+    piece: &str,
+    allow_special: bool,
+) -> Result<Vec<TokenIdType>> {
     let none = HashSet::new();
     let bpe = allowed.bpe()?;
     let recognized: &HashSet<&str> = if allow_special {
@@ -1963,6 +2031,7 @@ fn encode_piece_ids(
     Ok(ids_of_piece)
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn encode_piece(
     allowed: &mut LazySpecials<'_>,
@@ -1993,8 +2062,9 @@ impl Encoder for TiktokenTokenizer {
                 Some(piece) => encode_piece_ids(&mut allowed, native, piece, true)?,
                 None => Vec::new(),
             };
+            let mut session = native.map(|n| n.open_piece_session(input.len()));
             for piece in pieces {
-                encode_piece(&mut allowed, native, piece, true, &mut ids)?;
+                encode_piece_with_session(&mut allowed, session.as_mut(), piece, true, &mut ids)?;
             }
             ids
         } else {
@@ -6971,5 +7041,348 @@ mod tests {
         let e2 = encode_segments(&bad_enc, None, &all_53[..1], false).unwrap_err();
         assert_eq!(e1.to_string(), e2.to_string());
         assert!(bad_enc.k3_static_tag_ids().get(&all_53[0]).is_none());
+    }
+
+    #[test]
+    fn piece_session_fallback_rollback_in_encode_segments() {
+        let k3 = TiktokenTokenizer::from_dir(k3_byte_dir().path()).unwrap();
+        // Regex-splitting ByteLevel native encoder missing 0x7F so `"ok \x7F"` pushes
+        // `"ok"` into `ids` before declining on `" \x7F"`, exercising mid-piece rollback.
+        let hf = crate::native::byte_level_tokenizer_without_0x7f(Some("<unk>"), false, &[]);
+        let declining = NativeEncoder::from_tokenizer(&hf).unwrap();
+        assert!(declining.encode(None, "ok", false).is_ok());
+        assert!(declining.encode(None, "ok \x7F", false).is_err());
+
+        let cases: [(&str, [PromptSegment; 3], &[u32]); 3] = [
+            (
+                "first",
+                [
+                    PromptSegment::text("ok \x7F"),
+                    PromptSegment::text("ab"),
+                    PromptSegment::text("cd"),
+                ],
+                &[
+                    b'o' as u32,
+                    b'k' as u32,
+                    b' ' as u32,
+                    0x7F,
+                    b'a' as u32,
+                    b'b' as u32,
+                    b'c' as u32,
+                    b'd' as u32,
+                ],
+            ),
+            (
+                "middle",
+                [
+                    PromptSegment::text("ab"),
+                    PromptSegment::text("ok \x7F"),
+                    PromptSegment::text("cd"),
+                ],
+                &[
+                    b'a' as u32,
+                    b'b' as u32,
+                    b'o' as u32,
+                    b'k' as u32,
+                    b' ' as u32,
+                    0x7F,
+                    b'c' as u32,
+                    b'd' as u32,
+                ],
+            ),
+            (
+                "last",
+                [
+                    PromptSegment::text("ab"),
+                    PromptSegment::text("cd"),
+                    PromptSegment::text("ok \x7F"),
+                ],
+                &[
+                    b'a' as u32,
+                    b'b' as u32,
+                    b'c' as u32,
+                    b'd' as u32,
+                    b'o' as u32,
+                    b'k' as u32,
+                    b' ' as u32,
+                    0x7F,
+                ],
+            ),
+        ];
+        for (pos, segs, want_lit) in &cases {
+            let got = encode_segments(&k3.tokenizer, Some(&declining), segs, false).unwrap();
+            let base = encode_segments(&k3.tokenizer, None, segs, false).unwrap();
+            assert_eq!(got, base, "fallback rollback at {pos}: vs fallback base");
+            assert_eq!(got, *want_lit, "fallback rollback at {pos}: vs literals");
+        }
+    }
+
+    #[test]
+    fn piece_session_direct_rollback_and_reentry() {
+        let hf = crate::native::byte_level_tokenizer_without_0x7f(Some("<unk>"), false, &[]);
+        let declining = NativeEncoder::from_tokenizer(&hf).unwrap();
+        let mut ids = Vec::new();
+        let mut session = declining.open_piece_session(32);
+        session
+            .encode_into(None, "ok", false, false, &mut ids)
+            .unwrap();
+        assert_eq!(ids, [b'o' as u32, b'k' as u32]);
+        assert!(session
+            .encode_into(None, "ok \x7F", false, false, &mut ids)
+            .is_err());
+        assert_eq!(ids, [b'o' as u32, b'k' as u32], "exact rollback on Err");
+        let re = declining.encode(None, "ok", false).unwrap();
+        assert_eq!(
+            re,
+            [b'o' as u32, b'k' as u32],
+            "re-entry after Err borrow release"
+        );
+    }
+
+    #[test]
+    fn piece_session_parallel_handoff_in_four_thread_pool() {
+        let cut_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            cut_dir.path().join("tiktoken.model"),
+            full_byte_tiktoken_model(),
+        )
+        .unwrap();
+        std::fs::write(
+            cut_dir.path().join("config.json"),
+            r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cut_dir.path().join("tokenizer_config.json"),
+            serde_json::json!({
+                "pretokenize_regex": r" ?[a-z]+|[^\n]",
+                "added_tokens_decoder": {
+                    "400": {"content": "<|open|>", "special": true},
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let k3_cut = TiktokenTokenizer::from_dir(cut_dir.path()).unwrap();
+        let native = k3_cut.native.as_deref().expect("k3 byte vocab uses native");
+        let long = "a ".repeat(40_000);
+        assert!(
+            native.unit_count_for_test(&long, true, false) >= 2,
+            "long text must cut into >= 2 units so encode_units takes its parallel branch"
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            assert!(NativeEncoder::worth_the_pool(&long));
+            let mut ids = Vec::new();
+            let mut session = native.open_piece_session(long.len() + 4);
+            session
+                .encode_into(None, "hi", false, false, &mut ids)
+                .unwrap();
+            session
+                .encode_into(None, &long, false, false, &mut ids)
+                .unwrap();
+            let mut want = vec![b'h' as u32, b'i' as u32];
+            want.extend(long.bytes().map(u32::from));
+            assert_eq!(ids, want);
+        });
+    }
+
+    #[test]
+    fn piece_session_64_thread_cold_tokenizer_race() {
+        use std::sync::{Arc, Barrier};
+
+        let make_k3_dir = |tag_base: u32, extra_merge: &[u8]| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut model = full_byte_tiktoken_model();
+            model.push_str(&format!("{} 256\n", STANDARD.encode(extra_merge)));
+            std::fs::write(dir.path().join("tiktoken.model"), model).unwrap();
+            let cfg = serde_json::json!({
+                "pretokenize_regex": r"[^\n]+",
+                "added_tokens_decoder": {
+                    tag_base.to_string(): {"content": "<|open|>", "special": false},
+                    (tag_base + 1).to_string(): {"content": "<|close|>", "special": false},
+                    (tag_base + 2).to_string(): {"content": "<|sep|>", "special": false},
+                    (tag_base + 3).to_string(): {"content": "<|end_of_msg|>", "special": true},
+                    (tag_base + 4).to_string(): {"content": "<|media_pad|>", "special": true},
+                }
+            });
+            std::fs::write(
+                dir.path().join("config.json"),
+                r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("tokenizer_config.json"), cfg.to_string()).unwrap();
+            dir
+        };
+        let extra_merges: [&[u8]; 8] = [b"aa", b"bb", b"cc", b"dd", b"ee", b"ff", b"gg", b"hh"];
+        let dirs: Vec<_> = extra_merges
+            .iter()
+            .enumerate()
+            .map(|(i, m)| make_k3_dir(400 + (i as u32) * 10, m))
+            .collect();
+        let msgs1 = vec![serde_json::json!({"role": "user", "content": "aabbccddeeffgghh"})];
+        let msgs2 = vec![
+            serde_json::json!({"role": "user", "content": "call fn"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "function": {"name": "fn_x", "arguments": {"k": "aabb"}},
+                }],
+            }),
+            serde_json::json!({
+                "role": "tool",
+                "tool_call_id": "c1",
+                "tool": "fn_x",
+                "content": "ccdd",
+            }),
+        ];
+        let p = || ChatTemplateParams {
+            add_generation_prompt: true,
+            ..Default::default()
+        };
+        // Oracle IDs come from the session-free CoreBPE path (native = None) on fresh instances.
+        let expected: Vec<(String, Vec<u32>, String, Vec<u32>)> = dirs
+            .iter()
+            .map(|dir| {
+                let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+                let r1 =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs1), &p(), None)
+                        .unwrap();
+                let t1 = join_segments(&r1.segments);
+                let i1 = encode_segments(&tok.tokenizer, None, &r1.segments, false).unwrap();
+                let r2 =
+                    render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs2), &p(), None)
+                        .unwrap();
+                let t2 = join_segments(&r2.segments);
+                let i2 = encode_segments(&tok.tokenizer, None, &r2.segments, false).unwrap();
+                (t1, i1, t2, i2)
+            })
+            .collect();
+        assert_ne!(expected[0].1, expected[1].1, "distinct vocabs must differ");
+        // Fresh cold tokenizers handed to the 64-thread race.
+        let vocabs: Vec<Arc<TiktokenTokenizer>> = dirs
+            .iter()
+            .map(|dir| {
+                let tok = Arc::new(TiktokenTokenizer::from_dir(dir.path()).unwrap());
+                assert!(tok.tokenizer.k3_static_tag_ids.get().is_none());
+                tok
+            })
+            .collect();
+        let barrier = Arc::new(Barrier::new(64));
+        let expected = Arc::new(expected);
+        let handles: Vec<_> = (0..64usize)
+            .map(|tid| {
+                let tok = Arc::clone(&vocabs[tid % 8]);
+                let exp = Arc::clone(&expected);
+                let m1 = msgs1.clone();
+                let m2 = msgs2.clone();
+                let bar = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    bar.wait();
+                    let (t1, i1, t2, i2) = &exp[tid % 8];
+                    for round in 0..3 {
+                        let o1 = tok
+                            .apply_chat_template_with_encoding(&m1, p(), None)
+                            .unwrap();
+                        let PromptEncoding::Deferred(j1) = o1.encoding else {
+                            panic!("deferred")
+                        };
+                        let r1 = j1.run().unwrap().token_ids().to_vec();
+                        assert_eq!(&o1.text, t1, "tid={tid} round={round} m1 text");
+                        assert_eq!(&r1, i1, "tid={tid} round={round} m1 ids");
+                        let o2 = tok
+                            .apply_chat_template_with_encoding(&m2, p(), None)
+                            .unwrap();
+                        let PromptEncoding::Deferred(j2) = o2.encoding else {
+                            panic!("deferred")
+                        };
+                        let r2 = j2.run().unwrap().token_ids().to_vec();
+                        assert_eq!(&o2.text, t2, "tid={tid} round={round} m2 text");
+                        assert_eq!(&r2, i2, "tid={tid} round={round} m2 ids");
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn kimi_k3_warm_cache_untagged_user_content_matches_cold_and_plain() {
+        use crate::encoders::tests::all_static_tag_segments;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tiktoken.model"),
+            full_byte_tiktoken_model(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({
+                "pretokenize_regex": r"[^\n]+",
+                "added_tokens_decoder": {
+                    "400": {"content": "<|open|>", "special": true},
+                    "401": {"content": "<|close|>", "special": true},
+                    "402": {"content": "<|sep|>", "special": true},
+                    "403": {"content": "<|end_of_msg|>", "special": true},
+                    "404": {"content": "<|media_pad|>", "special": true},
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let all_tags = all_static_tag_segments();
+        let warm = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let _ = encode_segments(&warm.tokenizer, warm.native.as_deref(), &all_tags, false).unwrap();
+        assert!(warm.tokenizer.k3_static_tag_ids.get().is_some());
+        let cold = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        assert!(cold.tokenizer.k3_static_tag_ids.get().is_none());
+
+        let run_chat = |tok: &TiktokenTokenizer, content: &str| -> Vec<u32> {
+            let msgs = [serde_json::json!({"role": "user", "content": content})];
+            let params = ChatTemplateParams {
+                add_generation_prompt: true,
+                ..Default::default()
+            };
+            let out = tok
+                .apply_chat_template_with_encoding(&msgs, params, None)
+                .unwrap();
+            let PromptEncoding::Deferred(job) = out.encoding else {
+                panic!("expected deferred encoding");
+            };
+            job.run().unwrap().token_ids().to_vec()
+        };
+        for tag in &all_tags {
+            let text = tag.text_ref().as_str();
+            let plain_ids: Vec<u32> = text.bytes().map(u32::from).collect();
+            let untagged = [PromptSegment::text(text)];
+            let warm_seg =
+                encode_segments(&warm.tokenizer, warm.native.as_deref(), &untagged, false).unwrap();
+            let cold_seg =
+                encode_segments(&cold.tokenizer, cold.native.as_deref(), &untagged, false).unwrap();
+            assert_eq!(warm_seg, plain_ids, "warm untagged segment {text:?}");
+            assert_eq!(warm_seg, cold_seg, "warm vs cold untagged segment {text:?}");
+            let fresh = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+            let warm_chat = run_chat(&warm, text);
+            assert_eq!(warm_chat, run_chat(&fresh, text), "user message {text:?}");
+            assert!(
+                warm_chat.windows(plain_ids.len()).any(|w| w == plain_ids),
+                "user message {text:?} must encode as plain bytes"
+            );
+        }
+        assert!(cold.tokenizer.k3_static_tag_ids.get().is_none());
     }
 }

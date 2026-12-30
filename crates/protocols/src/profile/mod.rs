@@ -446,37 +446,54 @@ impl ProviderProfile {
         }
     }
 
-    /// Map a Responses `reasoning.effort` for a converted Chat prompt under this profile.
+    /// Map a Responses `reasoning.effort` for a converted Chat prompt under this profile. A value
+    /// that [`Self::validate_responses_reasoning_effort`] refuses comes back as sent.
     pub fn responses_reasoning_effort<'a>(
         self,
         requested: &str,
         canonical: Option<&str>,
         effort: &'a str,
     ) -> &'a str {
-        if self == Self::Zai
-            && self.is_resolved_series(requested, canonical, zai::is_forced_thinking_name)
-        {
-            return zai::glm53_level(effort).unwrap_or(effort);
-        }
-        effort
+        self.validate_responses_reasoning_effort(requested, canonical, effort)
+            .unwrap_or(effort)
     }
 
-    /// Validate a Responses `reasoning.effort` for a converted Chat prompt under this profile.
+    /// The level a converted Chat prompt takes for a Responses `reasoning.effort`, or its refusal.
     ///
-    /// GLM-5.4 cannot switch thinking off and refuses `none` on gRPC Responses as well as Chat.
-    pub fn validate_responses_reasoning_effort(
+    /// GLM-5.3 and GLM-5.4 cannot switch thinking off and refuse `none`, as Chat does.
+    pub fn validate_responses_reasoning_effort<'a>(
         self,
         requested: &str,
         canonical: Option<&str>,
-        effort: &str,
-    ) -> Result<(), validator::ValidationError> {
+        effort: &'a str,
+    ) -> Result<&'a str, validator::ValidationError> {
+        self.prompt_effort("reasoning.effort", requested, canonical, effort)
+    }
+
+    /// The level a prompt takes for a Messages `output_config.effort`, or its refusal, by the rule
+    /// of [`Self::validate_responses_reasoning_effort`].
+    pub fn validate_messages_effort<'a>(
+        self,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &'a str,
+    ) -> Result<&'a str, validator::ValidationError> {
+        self.prompt_effort("output_config.effort", requested, canonical, effort)
+    }
+
+    fn prompt_effort<'a>(
+        self,
+        field: &str,
+        requested: &str,
+        canonical: Option<&str>,
+        effort: &'a str,
+    ) -> Result<&'a str, validator::ValidationError> {
         if self == Self::Zai
-            && self.is_resolved_series(requested, canonical, zai::is_glm54_name)
-            && zai::glm53_level(effort).is_none()
+            && self.is_resolved_series(requested, canonical, zai::is_forced_thinking_name)
         {
-            return Err(zai::invalid_responses_effort());
+            return zai::glm53_level(effort).ok_or_else(|| zai::invalid_prompt_effort(field));
         }
-        Ok(())
+        Ok(effort)
     }
 
     /// Recheck `tool_choice`. Live aliases recover original thinking inputs and non-Flash
@@ -1821,14 +1838,16 @@ mod tests {
                     mapped,
                     "resolved {target}"
                 );
-                assert!(
+                assert_eq!(
                     zai.validate_responses_reasoning_effort(target, None, effort)
-                        .is_ok(),
+                        .ok(),
+                    Some(mapped),
                     "{target} {effort}"
                 );
-                assert!(
+                assert_eq!(
                     zai.validate_responses_reasoning_effort(ALIAS, Some(target), effort)
-                        .is_ok(),
+                        .ok(),
+                    Some(mapped),
                     "resolved {target} {effort}"
                 );
             }
@@ -1928,9 +1947,17 @@ mod tests {
         assert!(zai
             .validate_responses_reasoning_effort("glm-5.2", Some(SHADOWED_PROD), "none")
             .is_ok());
-        assert!(zai
-            .validate_responses_reasoning_effort("zai-org/GLM-5.3", None, "none")
-            .is_ok());
+        for model in ["zai-org/GLM-5.3", "zai-org/GLM-5.3-Flash"] {
+            let err = zai
+                .validate_responses_reasoning_effort(model, None, "none")
+                .expect_err("GLM-5.3 must reject Responses effort none");
+            assert_eq!(err.code, "reasoning_effort_not_allowed", "{model}");
+            assert_eq!(zai.responses_reasoning_effort(model, None, "none"), "none");
+            let err = zai
+                .validate_messages_effort(model, None, "none")
+                .expect_err("GLM-5.3 must reject Messages effort none");
+            assert!(err.to_string().contains("output_config.effort"), "{err}");
+        }
 
         let mut req = chat("restore-defaults/glm-5.4", json!({"do_sample": false}));
         zai.normalize_chat(&mut req);

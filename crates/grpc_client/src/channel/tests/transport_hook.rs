@@ -291,8 +291,8 @@ fn a_confirmation_that_waited_is_told_unless_its_connection_has_ended() {
             until_holders(&ch, count).await;
 
             let caller = ch.clone();
-            let redial = async move { arrived_reply(&caller).await };
-            let reply = second.run(redial).await;
+            let redial = async move { (arrived_reply(&caller).await, thread::current().id()) };
+            let (reply, second_id) = second.run(redial).await;
             let reading = if meanwhile == "ended, then read" {
                 end_connection(&peer).await;
                 until_holders(&ch, count + 1).await;
@@ -319,9 +319,8 @@ fn a_confirmation_that_waited_is_told_unless_its_connection_has_ended() {
             if meanwhile == "nothing" {
                 assert_eq!(calls[1], (CONNECTED, reading_id));
             } else {
-                // The second connection's end. The first one's is told in no case.
-                assert_eq!(calls[1].0, FAILED);
-                assert_ne!(calls[1].1, reading_id);
+                // The second connection's end, told by its task. The first one's is told in no case.
+                assert_eq!(calls[1], (FAILED, second_id));
             }
         }
         first.stop();
@@ -400,12 +399,18 @@ fn a_hook_that_waits_for_a_call_hangs_while_another_report_blocks_the_worker() {
             let (recorder, own) = (Recorder::default(), Own::default());
             let (wake, woken) = mpsc::channel();
             let (answered, woken) = (wake.clone(), Arc::new(Mutex::new(woken)));
-            let (told, outcome) = mpsc::channel();
+            let ((told, outcome), (asked, is_asked)) = (mpsc::channel(), mpsc::channel());
             let (hooked, waiting, runtime) = (own.clone(), Arc::clone(&woken), Handle::current());
             let dial = recorder.dial_and(move |_| {
                 let (ch, answered) = (hooked.channel().expect("channel"), answered.clone());
+                let asked = asked.clone();
                 drop(runtime.spawn(async move {
-                    health_check(&ch).await;
+                    let mut check = Box::pin(health_check(&ch));
+                    let is_answered = check.as_mut().now_or_never().is_some();
+                    let _ = asked.send(());
+                    if !is_answered {
+                        check.await;
+                    }
                     let _ = answered.send("answered");
                 }));
                 let _ = told.send(waiting.lock().expect("woken").recv_timeout(PATIENCE));
@@ -424,6 +429,7 @@ fn a_hook_that_waits_for_a_call_hangs_while_another_report_blocks_the_worker() {
             }
             drop(stall);
             if other_reports {
+                assert_eq!(is_asked.recv_timeout(PATIENCE), Ok(()));
                 let hangs = Err(mpsc::RecvTimeoutError::Timeout);
                 assert_eq!(outcome.recv_timeout(WATCHED), hangs);
                 wake.send("gave up").expect("the hook waits");

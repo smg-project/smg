@@ -1,17 +1,16 @@
 use std::{any::Any, fmt, future::Future, panic::AssertUnwindSafe, sync::OnceLock};
 
 use futures::FutureExt;
-use tracing::{error, Span};
+use tokio::task::JoinError;
+use tracing::{debug, error, Span};
 
 use crate::routers::grpc::regular::symphony::telemetry;
 
 pub(crate) const READER_PANICKED_CODE: &str = "reader_panicked";
 
-const MESSAGE_SHOWN: usize = 256;
-
 pub(crate) const TEST_TRAP_VAR: &str = "SMG_TEST_READER_PANIC_ON";
 
-/// Its `Display` is the text a client reads, without the panic's message, which is the log line's.
+/// Its `Display` is the text a client reads, without the panic's message, which is a DEBUG line's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Panicked {
     message: String,
@@ -21,7 +20,7 @@ pub(crate) struct Panicked {
 impl Panicked {
     fn from_payload(payload: &(dyn Any + Send)) -> Self {
         Self {
-            message: sanitized(&panic_message(payload)),
+            message: panic_message(payload),
             table: None,
         }
     }
@@ -47,9 +46,9 @@ impl Panicked {
             request_id,
             model,
             table = self.table.unwrap_or("none"),
-            panic.message = %self.message,
             "The response's reader panicked; the request ends with an error"
         );
+        debug!(request_id, panic.message = %self.message, "Reader panic text");
     }
 }
 
@@ -77,28 +76,14 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// A slice panic quotes between backticks the bytes it indexed: model output, maybe user data.
-fn sanitized(message: &str) -> String {
-    let mut out = String::with_capacity(message.len().min(MESSAGE_SHOWN));
-    let mut rest = message;
-    while let Some(open) = rest.find('`') {
-        out.push_str(&rest[..open]);
-        out.push_str("`...`");
-        match rest[open + 1..].find('`') {
-            Some(close) => rest = &rest[open + 1 + close + 1..],
-            None => rest = "",
-        }
+/// For a log line above DEBUG: `failed` names a panic's message, which may quote model output or a
+/// request.
+pub(crate) fn unfinished(failed: &JoinError) -> &'static str {
+    if failed.is_panic() {
+        "the task panicked"
+    } else {
+        "the task was cancelled"
     }
-    out.push_str(rest);
-    if out.len() > MESSAGE_SHOWN {
-        let mut end = MESSAGE_SHOWN;
-        while !out.is_char_boundary(end) {
-            end -= 1;
-        }
-        out.truncate(end);
-        out.push_str("...");
-    }
-    out
 }
 
 pub(crate) fn test_trap() -> Option<&'static str> {
@@ -132,7 +117,6 @@ pub(crate) fn arm_test_trap(marker: &'static str) -> &'static str {
     reason = "the test trap exists to panic: it drives the request's isolation in tests"
 )]
 pub(crate) fn spring_test_trap(marker: &str) -> ! {
-    // Quoted in backticks like a slice panic's bytes, so `sanitized` elides it.
     panic!("the test trap sprang: the response carried `{marker}`");
 }
 

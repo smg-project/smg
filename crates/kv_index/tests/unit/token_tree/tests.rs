@@ -2843,7 +2843,7 @@ fn a_repaired_path_leaves_a_requests_hash_in_place_and_names_an_unnamed_node() {
         crate::hash_token_path(&base),
     );
     tree.insert_tokens_with_hash(&tailed, "t1", request);
-    tree.insert_tokens_with_hash_unless_named(&base, "t2", aligned);
+    tree.insert_tokens_with_hash_unless_named(&base, "t2", aligned, None);
     assert_eq!(tree.hashed_paths(), 1);
     assert_eq!(tree.tenant_token_size(&tenant("t2")), 2 * PAGE_SIZE);
     assert!(tree.insert_tenant_by_hash(request, "t3"));
@@ -2851,7 +2851,7 @@ fn a_repaired_path_leaves_a_requests_hash_in_place_and_names_an_unnamed_node() {
 
     let other = make_tokens(1_000, 1);
     tree.insert_tokens(&other, "t1");
-    tree.insert_tokens_with_hash_unless_named(&other, "t2", crate::hash_token_path(&other));
+    tree.insert_tokens_with_hash_unless_named(&other, "t2", crate::hash_token_path(&other), None);
     assert_eq!(tree.hashed_paths(), 2);
     assert!(tree.insert_tenant_by_hash(crate::hash_token_path(&other), "t3"));
     assert_hashes_name_live_nodes(&tree);

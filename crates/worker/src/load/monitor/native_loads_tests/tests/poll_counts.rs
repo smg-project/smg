@@ -3,16 +3,20 @@
 
 use std::collections::VecDeque;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::OnceCell,
+};
 
 use super::*;
 use crate::{
     common_proto::KvEventBatch,
     connection::{
-        engine::{AdminAnswer, HealthAnswer, LoadRecordStream},
+        engine::{AdminAnswer, EngineConnectionCache, HealthAnswer, LoadRecordStream},
         http_client::LazyHttpClient,
     },
     load::counts::{FailureTotals, PollTotals},
+    test_support::RefusedAddress,
     worker::ProfileOptions,
 };
 
@@ -175,13 +179,6 @@ async fn spawn_page(status: StatusCode, body: &'static str) -> String {
     format!("http://{addr}")
 }
 
-async fn closed_address() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    format!("http://{}", listener.local_addr().expect("an address"))
-}
-
 fn no_table_worker(url: &str) -> Arc<dyn Worker> {
     worker_on(
         url,
@@ -342,6 +339,140 @@ async fn a_fetch_over_a_connection_counts_its_failure_by_its_reason() {
     assert_eq!(no_client.err(), Some(FetchFailure::Client));
 }
 
+fn rank_on(
+    rank: usize,
+    mode: ConnectionMode,
+    link: impl FnOnce(BasicWorkerBuilder) -> BasicWorkerBuilder,
+) -> Arc<dyn Worker> {
+    let builder = BasicWorkerBuilder::new("grpc://engine-ranks.invalid:50051")
+        .connection_mode(mode)
+        .model(ModelCard::new("a"))
+        .dp_config(rank, 2)
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        });
+    Arc::new(link(builder).build())
+}
+
+fn monitor_of(
+    ranks: &[Arc<dyn Worker>],
+    mode: ConnectionMode,
+) -> (Arc<WorkerMonitor>, WorkerGroupKey) {
+    let registry = Arc::new(WorkerRegistry::new());
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(&registry),
+        Arc::new(LoadReaders::Aware),
+        10,
+        false,
+        false,
+    ));
+    for rank in ranks {
+        rank.set_status(WorkerStatus::Ready);
+        registry.register(Arc::clone(rank)).expect("registered");
+        liveness::on_contact_failed(rank, "before the poll");
+    }
+    let group = WorkerGroupKey {
+        model_id: "a".to_string(),
+        worker_type: WorkerType::Regular,
+        connection_mode: mode,
+    };
+    (monitor, group)
+}
+
+async fn poll_once(ranks: &[Arc<dyn Worker>], mode: ConnectionMode) -> Arc<WorkerMonitor> {
+    let (monitor, group) = monitor_of(ranks, mode);
+    let now = tokio::time::Instant::now().into_std();
+    poll_group_once(&monitor, &group, monitor.interval(), now).await;
+    monitor
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_asks_each_grpc_rank_over_its_own_connection() {
+    for broken in 0..2 {
+        let ranks = [0, 1].map(|rank| {
+            let answer = if rank == broken {
+                Err(tonic::Code::Unavailable)
+            } else {
+                Ok(host_answer(2))
+            };
+            rank_on(rank, ConnectionMode::Grpc, |builder| {
+                builder.engine_connector(scripted([Some(answer)]))
+            })
+        });
+        let monitor = poll_once(&ranks, ConnectionMode::Grpc).await;
+        let snapshot = monitor.load_snapshot();
+        for (rank, worker) in ranks.iter().enumerate() {
+            let runtime = worker.runtime_state().expect("runtime");
+            assert_eq!(
+                runtime.transport_failure_pending(),
+                rank == broken,
+                "rank {rank}, with the connection of rank {broken} broken"
+            );
+            let read = snapshot.get(worker.url()).map(|report| {
+                let running = |load: &SchedulerLoadSnapshot| (load.dp_rank, load.num_running_reqs);
+                report.loads.iter().map(running).collect::<Vec<_>>()
+            });
+            let own = vec![(rank as i32, 41 + 2 * rank as i32)];
+            assert_eq!(read, (rank != broken).then_some(own), "rank {rank}");
+        }
+        assert_eq!(monitor.poll_counts.totals().poll_failures.transport, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_grpc_rank_that_hangs_delays_no_other_rank() {
+    let answers = || Some(Ok(host_answer(2)));
+    let scripts = [vec![], vec![answers(), answers()]];
+    let mut rank = 0..;
+    let ranks = scripts.map(|script| {
+        let rank = rank.next().expect("a rank");
+        rank_on(rank, ConnectionMode::Grpc, |builder| {
+            builder.engine_connector(scripted(script))
+        })
+    });
+    let (monitor, group) = monitor_of(&ranks, ConnectionMode::Grpc);
+    let mut open = OpenFetches::new(&monitor);
+    let tick = Duration::from_millis(100);
+    for asked in [2, 3] {
+        let now = tokio::time::Instant::now();
+        let ends = Some(now + tick);
+        poll_group(
+            &monitor,
+            &group,
+            tick,
+            now.into_std(),
+            &mut open,
+            ends,
+            None,
+        )
+        .await;
+        let snapshot = monitor.load_snapshot();
+        let sampled = snapshot.report(ranks[1].url()).map(|(_, at)| at);
+        assert_eq!(sampled, Some(now.into_std()), "rank 1 is read on this tick");
+        assert!(snapshot.get(ranks[0].url()).is_none());
+        assert_eq!(monitor.poll_totals().polls, asked, "rank 0 is asked once");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_asks_a_zmq_group_once_for_every_rank() {
+    let once = Mutex::new(VecDeque::from([Some(Ok(host_answer(2)))]));
+    let engine: Arc<dyn EngineConnection> = Arc::new(Scripted(once));
+    let shared = Arc::new(EngineConnectionCache::new(OnceCell::from(engine)));
+    let ranks = [0, 1].map(|rank| {
+        rank_on(rank, ConnectionMode::Zmq, |builder| {
+            builder.shared_engine_connection(Arc::clone(&shared))
+        })
+    });
+    let monitor = poll_once(&ranks, ConnectionMode::Zmq).await;
+    for worker in &ranks {
+        let runtime = worker.runtime_state().expect("runtime");
+        assert!(!runtime.transport_failure_pending(), "one connection");
+        assert!(monitor.load_snapshot().get(worker.url()).is_some());
+    }
+}
+
 #[tokio::test]
 async fn a_read_over_http_counts_a_report_or_its_failure_by_its_reason() {
     let counts = PollCounts::default();
@@ -371,7 +502,8 @@ async fn a_read_over_http_counts_a_report_or_its_failure_by_its_reason() {
     fetch(&counts, &gauge_worker(&refusing)).await;
     let bare = spawn_page(StatusCode::OK, "up 1\n").await;
     fetch(&counts, &gauge_worker(&bare)).await;
-    fetch(&counts, &gauge_worker(&closed_address().await)).await;
+    let held = RefusedAddress::reserve();
+    fetch(&counts, &gauge_worker(&held.http_url())).await;
     let second = worker_on(
         &bare,
         ConnectionMode::Http,
@@ -404,7 +536,8 @@ async fn a_read_over_http_counts_a_report_or_its_failure_by_its_reason() {
 #[tokio::test]
 async fn a_native_read_that_fails_counts_its_reason_once_an_engine() {
     let counts = PollCounts::default();
-    let closed = closed_address().await;
+    let held = RefusedAddress::reserve();
+    let closed = held.http_url();
     fetch(&counts, &gauge_dp_worker(&closed, 1, 2)).await;
     fetch(&counts, &no_table_worker(&closed)).await;
     let ranks = two_ranks(&closed);

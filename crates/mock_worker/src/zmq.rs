@@ -575,6 +575,10 @@ impl Admitter {
         let _ = self.out_tx.send(OutMsg::Direct(message));
     }
 
+    fn direct_sender(&self) -> mpsc::UnboundedSender<OutMsg> {
+        self.out_tx.clone()
+    }
+
     fn send_engine_dead(&self) {
         let _ = self.out_tx.send(OutMsg::EngineDead);
     }
@@ -824,6 +828,46 @@ fn wave_complete(engine_index: u32, wave: u64) -> EngineCoreOutputs {
         engine_index,
         timestamp: 0.0,
         control: DpControlMessage::WaveComplete(wave),
+    })
+}
+
+fn msgpack_truthy(value: &OpaqueValue) -> bool {
+    match value {
+        OpaqueValue::Nil => false,
+        OpaqueValue::Boolean(b) => *b,
+        OpaqueValue::Integer(n) => n.as_i64() != Some(0) && n.as_u64() != Some(0),
+        OpaqueValue::F32(f) => *f != 0.0,
+        OpaqueValue::F64(f) => *f != 0.0,
+        OpaqueValue::String(s) => !s.as_bytes().is_empty(),
+        OpaqueValue::Binary(b) => !b.is_empty(),
+        OpaqueValue::Array(a) => !a.is_empty(),
+        OpaqueValue::Map(m) => !m.is_empty(),
+        OpaqueValue::Ext(_, _) => true,
+    }
+}
+
+fn parse_reset_prefix_cache_args(args: &[OpaqueValue]) -> Result<(bool, bool), String> {
+    if args.len() > 2 {
+        return Err(format!(
+            "Call to reset_prefix_cache method failed: expected at most 2 arguments, got {}",
+            args.len()
+        ));
+    }
+    Ok((
+        args.first().is_some_and(msgpack_truthy),
+        args.get(1).is_some_and(msgpack_truthy),
+    ))
+}
+
+fn utility_reply(
+    engine_index: u32,
+    call_id: i64,
+    outcome: Result<OpaqueValue, String>,
+) -> EngineCoreOutputs {
+    EngineCoreOutputs::Utility(UtilityCallOutput {
+        engine_index,
+        timestamp: 0.0,
+        output: UtilityOutput::from_outcome(call_id, outcome),
     })
 }
 
@@ -1277,6 +1321,7 @@ async fn run_rank_until_with_kv(
     }
     let mut stopped = false;
     let mut forwarders = JoinSet::new();
+    let mut utilities = JoinSet::new();
     let mut inflight: HashMap<String, Inflight> = HashMap::new();
     let exit = loop {
         if *die_rx.borrow() {
@@ -1304,6 +1349,14 @@ async fn run_rank_until_with_kv(
                     Some(Err(_)) => continue,
                     None => break RankExit::Drained,
                 }
+            }
+            joined = utilities.join_next(), if !utilities.is_empty() => {
+                if let Some(Err(e)) = joined {
+                    if e.is_panic() {
+                        tracing::error!("zmq engine {engine_index} utility task panicked: {e}");
+                    }
+                }
+                continue;
             }
         };
         if *die_rx.borrow() {
@@ -1560,19 +1613,41 @@ async fn run_rank_until_with_kv(
                 None => tracing::debug!("zmq engine {engine_index} ignoring start of wave {wave}"),
             },
             Ok(EngineInbound::Utility(call)) => {
-                let outcome = if call.method == "reset_prefix_cache" {
-                    Ok(OpaqueValue::from(true))
+                let immediate = if call.method == "reset_prefix_cache" {
+                    match parse_reset_prefix_cache_args(&call.args) {
+                        Ok((reset_running, _)) => match &engine {
+                            Some(engine) => {
+                                let applied = engine.send_reset_prefix_cache(reset_running);
+                                let out_tx = admitter.direct_sender();
+                                utilities.spawn(async move {
+                                    let outcome = applied
+                                        .await
+                                        .map(OpaqueValue::from)
+                                        .map_err(|_| {
+                                            "Call to reset_prefix_cache method failed: engine stopped"
+                                                .to_string()
+                                        });
+                                    let _ = out_tx.send(OutMsg::Direct(utility_reply(
+                                        engine_index,
+                                        call.call_id,
+                                        outcome,
+                                    )));
+                                });
+                                None
+                            }
+                            None => Some(Ok(OpaqueValue::from(true))),
+                        },
+                        Err(message) => Some(Err(message)),
+                    }
                 } else {
-                    Err(format!(
+                    Some(Err(format!(
                         "Call to {} method failed: the mock engine has no such method",
                         call.method
-                    ))
+                    )))
                 };
-                admitter.send_direct(EngineCoreOutputs::Utility(UtilityCallOutput {
-                    engine_index,
-                    timestamp: 0.0,
-                    output: UtilityOutput::from_outcome(call.call_id, outcome),
-                }));
+                if let Some(outcome) = immediate {
+                    admitter.send_direct(utility_reply(engine_index, call.call_id, outcome));
+                }
             }
             // A handshake timeout is the mock module's read bound, not a disconnect; an idle rank
             // must keep waiting, because the process ends when its last rank does.
@@ -4830,6 +4905,70 @@ mod tests {
         cfg
     }
 
+    /// `start` keeps the input's send half and gives the output socket to a task; the rest of the
+    /// transport is dropped as it returns. zeromq's own close warns where its unlink finds no file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_raw_ranks_socket_paths_last_as_long_as_its_sockets_and_go_without_a_warning() {
+        use std::{io::Write, os::unix::net::UnixStream, sync::Mutex};
+
+        use tracing_subscriber::util::SubscriberInitExt;
+        use zeromq::{prelude::Socket, PullSocket};
+
+        #[derive(Clone, Default)]
+        struct Logged(Arc<Mutex<Vec<u8>>>);
+        impl Write for Logged {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(bytes)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let logged = Logged::default();
+        let writer = logged.clone();
+        let _default = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .set_default();
+        let unlink_warnings = || {
+            let bytes = logged.0.lock().unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            text.matches("Could not delete unix socket").count()
+        };
+
+        let mut rank = RawRank::start(linear_cfg(true, 5.0), 4_349).await;
+        let dir = rank._dir.path().to_path_buf();
+        let names = || {
+            let files = std::fs::read_dir(&dir).unwrap();
+            let mut names: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let become_names = |want: &'static [&'static str]| async move {
+            while names() != want {
+                tokio::task::yield_now().await;
+            }
+        };
+        within(become_names(&["in.sock", "out.sock"]), "both paths").await;
+        for name in ["in.sock", "out.sock"] {
+            UnixStream::connect(rank._dir.path().join(name)).expect("a path of a live rank");
+        }
+        rank.finish_request("after-start", &[1, 2, 3], 1).await;
+
+        rank.output_task.abort();
+        within(become_names(&["in.sock"]), "the input's path alone").await;
+        assert_eq!(unlink_warnings(), 0);
+
+        let plain = rank._dir.path().join("plain.sock");
+        let mut socket = PullSocket::new();
+        let address = format!("ipc://{}", plain.display());
+        socket.bind(&address).await.expect("a plain bind");
+        std::fs::remove_file(&plain).unwrap();
+        socket.close().await;
+        assert_eq!(unlink_warnings(), 1, "the log holds zeromq's warnings");
+    }
+
     #[tokio::test]
     async fn frontend_abort_of_paused_waiting_request_drains_engine_silently() {
         let index = 4_350;
@@ -5314,6 +5453,605 @@ mod tests {
                 "{name} served and parked after follow-up prompt"
             );
         }
+    }
+
+    #[test]
+    fn reset_prefix_cache_arg_parser_follows_python_truthiness_and_arity() {
+        use OpaqueValue as V;
+        let single = [
+            (V::Nil, false),
+            (false.into(), false),
+            (true.into(), true),
+            (0i64.into(), false),
+            (0u64.into(), false),
+            (1i64.into(), true),
+            ((-1i64).into(), true),
+            (u64::MAX.into(), true),
+            (0.0f32.into(), false),
+            ((-0.0f32).into(), false),
+            (0.5f32.into(), true),
+            (f32::NAN.into(), true),
+            (0.0f64.into(), false),
+            ((-0.0f64).into(), false),
+            ((-1.5f64).into(), true),
+            (f64::NAN.into(), true),
+            ("".into(), false),
+            ("false".into(), true),
+            (V::Binary(vec![]), false),
+            (V::Binary(vec![0]), true),
+            (V::Array(vec![]), false),
+            (V::Array(vec![false.into()]), true),
+            (V::Map(vec![]), false),
+            (V::Map(vec![(0.into(), false.into())]), true),
+            (V::Ext(1, vec![]), true),
+        ];
+        assert_eq!(parse_reset_prefix_cache_args(&[]), Ok((false, false)));
+        for (v, want) in single {
+            assert_eq!(
+                parse_reset_prefix_cache_args(std::slice::from_ref(&v)),
+                Ok((want, false)),
+                "{v:?}"
+            );
+        }
+        assert_eq!(
+            parse_reset_prefix_cache_args(&[0.into(), "yes".into()]),
+            Ok((false, true))
+        );
+        assert_eq!(
+            parse_reset_prefix_cache_args(&[V::Array(vec![1.into()]), V::Nil]),
+            Ok((true, false))
+        );
+        let err =
+            parse_reset_prefix_cache_args(&[false.into(), false.into(), false.into()]).unwrap_err();
+        assert!(err.contains("reset_prefix_cache"), "{err}");
+    }
+
+    struct ResetRank {
+        _dir: tempfile::TempDir,
+        client: EngineCoreClient,
+        engine: Engine,
+        dealer: zeromq::DealerSocket,
+        stop: Option<oneshot::Sender<()>>,
+        task: Option<tokio::task::JoinHandle<()>>,
+        eid: EngineId,
+    }
+
+    impl ResetRank {
+        async fn start(index: u32, decode_base_ms: f64) -> Self {
+            use zeromq::prelude::Socket;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let bound = kv_zmq::bind_ephemeral(true).await.expect("kv bind");
+            let replay_ep = bound.replay_endpoint().expect("replay").to_string();
+            let kv_cfg = kv_zmq::KvZmqConfig {
+                dp_rank: Some(index as i32),
+                wire: kv_zmq::Wire::Vllm,
+                ..kv_zmq::KvZmqConfig::default()
+            };
+            let mut cfg = linear_cfg(true, decode_base_ms);
+            (cfg.zmq_count, cfg.engine.block_size) = (1, 16);
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stops and joins the rank task"
+            )]
+            let task = tokio::spawn(serve_until_with_kv(
+                Arc::new(cfg),
+                hs.clone(),
+                index,
+                Some((kv_cfg, bound)),
+                async move {
+                    let _ = stop_rx.await;
+                },
+            ));
+            let t = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+                .await
+                .expect("hs");
+            let engine = find_rank_engine(&format!("zmq:{index}")).await;
+            let mut dealer = zeromq::DealerSocket::new();
+            dealer.connect(&replay_ep).await.expect("dealer");
+            Self {
+                _dir: dir,
+                client: EngineCoreClient::new(t),
+                engine,
+                dealer,
+                stop: Some(stop_tx),
+                task: Some(task),
+                eid: EngineId::from_engine_index(index),
+            }
+        }
+
+        async fn submit(&self, id: &str, prompt: &[u32], max: u32) -> EngineCoreStream {
+            self.client
+                .submit(EngineCoreRequest {
+                    request_id: id.into(),
+                    prompt_token_ids: Some(prompt.to_vec()),
+                    sampling_params: Some(EngineCoreSamplingParams {
+                        max_tokens: max,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })
+                .await
+                .expect("submit")
+        }
+
+        async fn cached_for(&self, id: &str, prompt: &[u32]) -> Option<u32> {
+            let mut s = self.submit(id, prompt, 1).await;
+            let out = drain_outputs(&mut s).await;
+            wait_engine_idle(&self.engine).await;
+            out[0].prefill_stats.as_ref().map(|s| s.num_cached_tokens)
+        }
+
+        async fn call_reset(
+            &self,
+            args: Vec<OpaqueValue>,
+        ) -> engine_zmq_client::Result<OpaqueValue> {
+            self.client
+                .call_utility(
+                    &self.eid,
+                    "reset_prefix_cache",
+                    args,
+                    Duration::from_secs(5),
+                )
+                .await
+        }
+
+        async fn cleared_seq(&mut self) -> Option<u64> {
+            use engine_servicer::kv_wire::{WireBatch, WireEvent};
+            use zeromq::{
+                prelude::{SocketRecv, SocketSend},
+                ZmqMessage,
+            };
+            let mut req = ZmqMessage::from(Vec::new());
+            req.push_back(0u64.to_be_bytes().to_vec().into());
+            self.dealer.send(req).await.expect("replay send");
+            let mut found = None;
+            loop {
+                let r = within(self.dealer.recv(), "replay").await.expect("replay");
+                let seq_bytes = r.get(2).expect("seq");
+                if seq_bytes.as_ref() == [0xff; 8] {
+                    break;
+                }
+                let seq = u64::from_be_bytes(seq_bytes.as_ref().try_into().expect("u64"));
+                let wire: WireBatch =
+                    rmp_serde::from_slice(r.get(3).expect("payload")).expect("decode");
+                if wire
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, WireEvent::AllBlocksCleared { .. }))
+                {
+                    found = Some(seq);
+                }
+            }
+            found
+        }
+
+        async fn wait_cleared(&mut self) -> u64 {
+            within(
+                async {
+                    loop {
+                        if let Some(seq) = self.cleared_seq().await {
+                            return seq;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                },
+                "AllBlocksCleared",
+            )
+            .await
+        }
+
+        async fn finish(mut self) {
+            if let Some(stop) = self.stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(task) = self.task.take() {
+                within(task, "rank join").await.expect("join");
+            }
+        }
+    }
+
+    fn assert_utility_failed(res: engine_zmq_client::Result<OpaqueValue>, needle: &str) {
+        match res {
+            Err(Error::UtilityCallFailed { message }) => {
+                assert!(
+                    message.contains(needle),
+                    "expected {needle:?} in {message:?}"
+                );
+            }
+            other => panic!("expected UtilityCallFailed({needle:?}), got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn zmq_reset_prefix_cache_clears_idle_rank_publishes_kv_event_and_checks_args() {
+        let mut r = ResetRank::start(4_911, 0.0).await;
+        let p: Vec<u32> = (1..=64).collect();
+        assert_eq!(r.cached_for("warm", &p).await, Some(0));
+        assert_eq!(r.cached_for("hit", &p).await, Some(48));
+
+        assert_eq!(
+            r.call_reset(vec![false.into(), false.into()])
+                .await
+                .expect("ok"),
+            true.into()
+        );
+        assert_eq!(r.wait_cleared().await, 1);
+        assert_eq!(r.cached_for("cold", &p).await, Some(0));
+
+        assert_eq!(r.call_reset(vec![]).await.expect("0-arg"), true.into());
+        assert_eq!(
+            r.call_reset(vec![0.into()]).await.expect("1-arg"),
+            true.into()
+        );
+        assert_utility_failed(
+            r.call_reset(vec![false.into(), false.into(), false.into()])
+                .await,
+            "expected at most 2 arguments",
+        );
+        assert_utility_failed(
+            r.client
+                .call_utility(&r.eid, "no_such_method", vec![], Duration::from_secs(5))
+                .await,
+            "the mock engine has no such method",
+        );
+        r.finish().await;
+    }
+
+    #[tokio::test]
+    async fn zmq_reset_prefix_cache_refuses_while_running_and_preempts_when_truthy() {
+        use EngineCoreEventType as E;
+        let mut r = ResetRank::start(4_912, 50.0).await;
+        let p: Vec<u32> = (1..=64).collect();
+        assert_eq!(r.cached_for("warm", &p).await, Some(0));
+
+        let mut running = r.submit("r1", &(1001..=1032).collect::<Vec<_>>(), 20).await;
+        let first = within(running.next(), "first")
+            .await
+            .expect("item")
+            .expect("ok");
+        assert!(!first.finished());
+        r.engine.pause();
+
+        assert_eq!(
+            r.call_reset(vec![false.into(), false.into()])
+                .await
+                .expect("refuse"),
+            false.into()
+        );
+        assert_eq!(r.engine.load_truth().num_preemptions, 0);
+        assert_eq!(r.cleared_seq().await, None);
+
+        assert_eq!(
+            r.call_reset(vec![1i64.into(), OpaqueValue::Nil])
+                .await
+                .expect("force"),
+            true.into()
+        );
+        assert_eq!(r.engine.load_truth().num_preemptions, 1);
+        r.wait_cleared().await;
+
+        r.engine.resume();
+        let resumed = within(
+            async {
+                while let Some(item) = running.next().await {
+                    let out = item.expect("ok");
+                    if out.events.is_some() {
+                        return out;
+                    }
+                }
+                panic!("stream ended without Preempted+Scheduled output");
+            },
+            "resumed",
+        )
+        .await;
+        assert_events(
+            &resumed,
+            &[E::Preempted, E::Scheduled],
+            "forced reset resume",
+        );
+        drop(running);
+        wait_engine_idle(&r.engine).await;
+        assert_eq!(r.cached_for("cold", &p).await, Some(0));
+        r.finish().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zmq_reset_prefix_cache_unblocks_read_loop_during_slow_pass_and_stops_on_engine_dead() {
+        let mut r = ResetRank::start(4_913, 0.0).await;
+        let (release_pass, holder) = r.engine.hold_kv_replay().await;
+        let slow = r.submit("slow", &(1..=16).collect::<Vec<_>>(), 3).await;
+        within(
+            async {
+                while r.engine.cache_keys().len() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            },
+            "pass parked at kv_replay barrier",
+        )
+        .await;
+
+        let reset_fut = r.client.call_utility(
+            &r.eid,
+            "reset_prefix_cache",
+            vec![false.into(), false.into()],
+            Duration::from_secs(10),
+        );
+        tokio::pin!(reset_fut);
+        let probe_res = tokio::select! {
+            biased;
+            res = &mut reset_fut => panic!("reset returned while pass held: {res:?}"),
+            res = r.client.call_utility(&r.eid, "probe_unblocked", vec![], Duration::from_secs(2)) => res,
+        };
+        assert_utility_failed(probe_res, "no such method");
+
+        assert!(send_engine_dead("zmq:4913"));
+        let reset_res = within(reset_fut, "dead utility").await;
+        assert!(matches!(reset_res, Err(Error::Shared(_))), "{reset_res:?}");
+        within(r.task.take().expect("task"), "dead rank join")
+            .await
+            .expect("join");
+        drop(release_pass);
+        within(holder, "barrier thread exits")
+            .await
+            .expect("holder join");
+        drop(slow);
+
+        // Raw output socket check: hold pass 1 behind the barrier until ENGINE_CORE_DEAD is
+        // received, reject any utility reply before the sentinel, then release during OUTPUT_LINGER
+        // (1s) and verify no utility reply follows the dead frame.
+        {
+            use engine_zmq_client::protocol::vllm::output::decode_engine_core_outputs;
+            use zeromq::prelude::SocketRecv;
+
+            let raw_index = 4_917u32;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+            let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+            let mut raw_cfg = linear_cfg(true, 0.0);
+            raw_cfg.engine.block_size = 16;
+            let (_stop, mut tasks) = spawn_ranks(Arc::new(raw_cfg), &hs, &[raw_index]);
+            let task = tasks.pop().expect("rank task");
+            let mut transport = connect_handshake(&hs, 1, &inp, &out, Duration::from_secs(10))
+                .await
+                .expect("raw hs");
+            let raw_engine = find_rank_engine("zmq:4917").await;
+            let eid = transport.engines[0].engine_id.clone();
+            let layout = VllmProtocol::read_layout(&transport.engines[0].ready_response);
+            let mut input_recv = transport.input_recv;
+            #[expect(clippy::disallowed_methods, reason = "aborted before test returns")]
+            let recv_driver = tokio::spawn(async move { while input_recv.recv().await.is_ok() {} });
+
+            let (release_raw, raw_holder) = raw_engine.hold_kv_replay().await;
+            send_raw_add(
+                &mut transport.input_send,
+                &eid,
+                &layout,
+                "raw-slow",
+                &(1..=16).collect::<Vec<_>>(),
+                20,
+            )
+            .await;
+            within(
+                async {
+                    while raw_engine.cache_keys().len() != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                },
+                "raw pass parked at kv_replay barrier",
+            )
+            .await;
+            for (cid, method, args) in [
+                (1i64, "reset_prefix_cache", vec![false.into(), false.into()]),
+                (2i64, "probe_unblocked", vec![]),
+            ] {
+                let (frame, payload) = VllmProtocol::encode_utility(cid, method, &args)
+                    .expect("encode")
+                    .expect("utility");
+                send_message(
+                    &mut transport.input_send,
+                    &eid,
+                    frame,
+                    payload.into(),
+                    vec![],
+                )
+                .await
+                .expect("send utility");
+            }
+            let probe_frames = within(transport.output_socket.recv(), "raw probe")
+                .await
+                .expect("recv")
+                .into_vec();
+            match decode_engine_core_outputs(&probe_frames) {
+                Ok(EngineCoreOutputs::Utility(u)) => {
+                    assert_eq!(u.output.call_id, 2, "reset reply arrived while pass held");
+                }
+                other => panic!("expected probe utility reply, got {other:?}"),
+            }
+            assert!(send_engine_dead("zmq:4917"));
+            let dead_frames = within(transport.output_socket.recv(), "dead sentinel")
+                .await
+                .expect("recv")
+                .into_vec();
+            assert_eq!(
+                dead_frames.len(),
+                1,
+                "expected single-frame ENGINE_CORE_DEAD sentinel, got {dead_frames:?}"
+            );
+            assert_eq!(dead_frames[0].as_ref(), ENGINE_CORE_DEAD_SENTINEL);
+            drop(release_raw);
+            within(raw_holder, "raw barrier thread exits")
+                .await
+                .expect("raw holder join");
+            within(task, "dead-utility rank exit")
+                .await
+                .expect("dead-utility rank task");
+            let stray =
+                tokio::time::timeout(Duration::from_millis(150), transport.output_socket.recv())
+                    .await;
+            assert!(
+                stray.is_err(),
+                "no message may follow ENGINE_CORE_DEAD, got {stray:?}"
+            );
+            recv_driver.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zmq_reset_prefix_cache_canned_rank_drain_and_servicer_flush_retry() {
+        use smg_grpc_client::common_proto::FlushCacheRequest;
+
+        let mut canned_cfg = test_config();
+        (canned_cfg.realistic, canned_cfg.gen_delay) = (false, Duration::from_millis(200));
+        let canned = RunningRank::start(canned_cfg, 4_914).await;
+        let ceid = EngineId::from_engine_index(4_914);
+        let open = canned.submit("canned-open", &[1, 2, 3, 4], 4).await;
+        assert_eq!(
+            canned
+                .client
+                .call_utility(&ceid, "reset_prefix_cache", vec![], Duration::from_secs(5))
+                .await
+                .expect("0-arg"),
+            true.into()
+        );
+        assert_eq!(
+            canned
+                .client
+                .call_utility(
+                    &ceid,
+                    "reset_prefix_cache",
+                    vec![false.into(), false.into()],
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("2-arg"),
+            true.into()
+        );
+        assert_utility_failed(
+            canned
+                .client
+                .call_utility(
+                    &ceid,
+                    "reset_prefix_cache",
+                    vec![false.into(); 3],
+                    Duration::from_secs(5),
+                )
+                .await,
+            "expected at most 2 arguments",
+        );
+        drop((open, canned));
+
+        let mut dr = ResetRank::start(4_915, 0.0).await;
+        {
+            let (release_pass, holder) = dr.engine.hold_kv_replay().await;
+            let draining = dr
+                .submit("drain-req", &(1..=16).collect::<Vec<_>>(), 20)
+                .await;
+            within(
+                async {
+                    while dr.engine.cache_keys().len() != 1 {
+                        tokio::task::yield_now().await;
+                    }
+                },
+                "pass parked at kv_replay barrier",
+            )
+            .await;
+            let drain_reset = dr.client.call_utility(
+                &dr.eid,
+                "reset_prefix_cache",
+                vec![false.into(), false.into()],
+                Duration::from_secs(5),
+            );
+            tokio::pin!(drain_reset);
+            let probe_res = tokio::select! {
+                biased;
+                res = &mut drain_reset => panic!("drain reset finished while pass held: {res:?}"),
+                res = dr.client.call_utility(&dr.eid, "probe_unblocked", vec![], Duration::from_secs(2)) => res,
+            };
+            assert_utility_failed(probe_res, "no such method");
+            drop(draining);
+            let _ = dr.stop.take().expect("stop").send(());
+            within(
+                async {
+                    while LIVE_RANKS
+                        .get()
+                        .is_some_and(|ranks| ranks.lock().unwrap().contains_key("zmq:4915"))
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                },
+                "rank commits to drain",
+            )
+            .await;
+            drop(release_pass);
+            within(holder, "barrier thread exits")
+                .await
+                .expect("holder join");
+            let drain_reply = within(drain_reset, "drained utility")
+                .await
+                .expect("pending utility reply delivered before rank exits");
+            assert_eq!(drain_reply, false.into());
+        }
+        dr.finish().await;
+
+        let mut srv_cfg = linear_cfg(true, 40.0);
+        srv_cfg.engine.block_size = 16;
+        let mut srv = ServicerRank::start(srv_cfg, 4_916).await;
+        let srv_engine = find_rank_engine("zmq:4916").await;
+        srv.generate("srv-warm", &(1..=64).collect::<Vec<_>>(), 1)
+            .await;
+        wait_engine_idle(&srv_engine).await;
+
+        let mut gen_client = srv.client.clone();
+        let req = vllm::GenerateRequest {
+            request_id: "srv-run".into(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    input_ids: (2001..=2032).collect(),
+                    ..Default::default()
+                },
+            )),
+            sampling_params: Some(vllm::SamplingParams {
+                max_tokens: Some(20),
+                ..Default::default()
+            }),
+            stream: true,
+            ..Default::default()
+        };
+        let mut stream = gen_client.generate(req).await.expect("gen").into_inner();
+        let _ = within(stream.message(), "first chunk")
+            .await
+            .expect("ok")
+            .expect("some");
+        srv_engine.pause();
+        let refused = srv
+            .client
+            .flush_cache(FlushCacheRequest { timeout_s: 0.0 })
+            .await
+            .expect("flush")
+            .into_inner();
+        assert!(!refused.success);
+
+        let mut retry_client = srv.client.clone();
+        let (flushed, ()) = tokio::join!(
+            async move {
+                retry_client
+                    .flush_cache(FlushCacheRequest { timeout_s: 5.0 })
+                    .await
+                    .expect("retry")
+                    .into_inner()
+            },
+            async move {
+                srv_engine.resume();
+                let _ = within(stream.message(), "next chunk").await;
+                drop(stream);
+            }
+        );
+        assert!(flushed.success);
+        assert!(find_rank_engine("zmq:4916").await.cache_keys().is_empty());
+        srv.shutdown().await;
     }
 
     #[tokio::test]
@@ -7713,6 +8451,22 @@ mod tests {
         .await;
         assert_eq!(load_err.code(), Code::Unavailable, "{load_err:?}");
         assert_eq!(load_err.message(), "engine is not alive");
+
+        // The gateway takes a status without a source as the engine's own, not its connection's.
+        let port = smg_grpc_client::VllmEngineClient::connect(&format!("grpc://{}", srv.address()))
+            .await
+            .expect("the servicer still takes connections");
+        let refused = match port.subscribe_load_records().await {
+            Ok(mut stream) => stream.message().await.expect_err("a dead engine's stream"),
+            Err(status) => status,
+        };
+        assert_eq!(refused.code(), Code::Unavailable, "{refused:?}");
+        for answered in [&load_err, &refused] {
+            assert!(
+                std::error::Error::source(answered).is_none(),
+                "{answered:?}"
+            );
+        }
 
         let later_gen = srv
             .client

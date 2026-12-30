@@ -586,7 +586,7 @@ struct RoutingArgs {
     /// Seconds an unused cache-affinity placement, or prompt prefix in the
     /// routing trees, stays in memory. Default: 180 for --cache-index hash,
     /// near serving-engine cache retention, and 86400 for the trees. Applied
-    /// every --eviction-interval; a prefix a mesh peer resends counts as used
+    /// every --eviction-interval; a prefix a mesh peer sends keeps its idle time
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
     cache_ttl_secs: Option<u64>,
 
@@ -2122,11 +2122,11 @@ struct IntegrationArgs {
     #[arg(long, default_value_t = 39527)]
     mesh_port: u16,
 
-    /// Where to join, as `ip:port` of other members' mesh listeners, space- or
+    /// Where to join, as `ip:port` or `host:port` of other members' mesh listeners, space- or
     /// comma-separated. Each entry is dialed under its retry backoff until it
     /// answers live or a live member is held there, even while other members
     /// are live; with no live member, all entries are dialed in turn. On
-    /// Kubernetes `--router-selector` finds the members instead.
+    /// Kubernetes `--router-selector` finds the members instead. A host is looked up again and again.
     #[arg(long, num_args = 0.., value_delimiter = ',')]
     mesh_peer_urls: Vec<String>,
 
@@ -3204,7 +3204,7 @@ mod tests {
     }
 
     /// Every `--mesh-peer-urls` entry is a join peer, in the order given; an
-    /// entry that is no socket address is refused by name, whatever its
+    /// entry that is no `ip:port` or `host:port` is refused by name, whatever its
     /// position.
     #[test]
     fn every_mesh_peer_url_is_a_join_peer_and_a_bad_one_is_refused_by_name() {
@@ -3235,12 +3235,74 @@ mod tests {
         ])
         .build_mesh_server_config()
         .err()
-        .expect("a second entry that is no socket address must be refused");
+        .expect("a second entry that has no port must be refused");
         let text = err.to_string();
         assert!(
             text.contains("mesh_peer_urls") && text.contains("not-an-address"),
             "the refusal names the field and the value: {text}"
         );
+    }
+
+    #[test]
+    fn a_mesh_peer_url_may_name_its_host() {
+        let named = "smg-1.smg-headless.default.svc.cluster.local:39527";
+        let args = |peer: &str| {
+            cli_args_from(&[
+                "--enable-mesh",
+                "--mesh-host",
+                "127.0.0.1",
+                "--mesh-peer-urls",
+                peer,
+                "10.0.0.2:39527",
+            ])
+        };
+        let mesh = args(named)
+            .build_mesh_server_config()
+            .expect("a host name is a join peer")
+            .expect("the mesh is on");
+        assert_eq!(mesh.init_peers, ["10.0.0.2:39527".parse().unwrap()]);
+
+        let label = "a".repeat(63);
+        let long = [label.as_str(); 4].join(".");
+        for good in [
+            "smg_1.smg.:39527",
+            "0xcafe.example:39527",
+            "0xzz:39527",
+            &format!("{label}:39527"),
+            &format!("{}:39527", &long[..253]),
+        ] {
+            let built = args(good).build_mesh_server_config();
+            assert!(built.is_ok(), "{good}: {:?}", built.err());
+        }
+        let bad = [
+            "smg-1",
+            "smg-1:0",
+            "smg-1:99999",
+            ":39527",
+            "http://smg-1:39527",
+            "10.0.0.256:39527",
+            "0x7f000001:39527",
+            "0X7F000001:39527",
+            "127.0.0.0x1:39527",
+            "0x:39527",
+            "fd00::1:39527",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "smg%2D1:39527",
+            "\u{ff53}mg-1:39527",
+            "smg..svc:39527",
+            &format!("a{label}:39527"),
+            &format!("{}:39527", &long[..254]),
+        ];
+        let accepted: Vec<&str> = bad
+            .into_iter()
+            .filter(|bad| {
+                let refused = args(bad).build_mesh_server_config().err();
+                let text = refused.map(|e| e.to_string()).unwrap_or_default();
+                !(text.contains("mesh_peer_urls") && text.contains(bad))
+            })
+            .collect();
+        assert_eq!(accepted, Vec::<&str>::new(), "accepted, or not named");
     }
 
     /// The peer URLs may stand as separate values or as one comma-separated

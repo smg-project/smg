@@ -15,7 +15,7 @@ use openai_protocol::{
 use serde_json::json;
 
 use super::*;
-use crate::observability::logging::test_support::TestSubscriber;
+use crate::observability::logging::test_support::{every_line, TestSubscriber};
 
 /// The door as these tests ask it: under the profile the request's own model name selects.
 fn validate_chat_template_content_parts(
@@ -1150,6 +1150,8 @@ fn the_openai_transform_leaves_a_text_part_uncopied() {
             ChatTemplateContentFormat::OpenAI,
             None,
             MediaPartOrder::Authored,
+            0,
+            &mut Vec::new(),
         )
         .unwrap();
     });
@@ -2548,6 +2550,135 @@ fn rendered_markers_are_anchored_before_tokenizing() {
     assert!(render(None).contains("<video>"));
 }
 
+/// A tekken vocabulary whose template takes one string per message. `[IMG]` is the control 10.
+pub(crate) fn tekken_with_string_template() -> llm_tokenizer::TiktokenTokenizer {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    const PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    let vocab: Vec<Value> = (0u8..=255)
+        .map(|byte| json!({"rank": byte, "token_bytes": STANDARD.encode([byte])}))
+        .collect();
+    let controls = [
+        (0, "<unk>"),
+        (1, "<s>"),
+        (2, "</s>"),
+        (3, "[INST]"),
+        (4, "[/INST]"),
+        (10, "[IMG]"),
+    ]
+    .map(|(rank, text)| json!({"rank": rank, "token_str": text, "is_control": true}));
+    let file = json!({
+        "config": {
+            "pattern": PATTERN,
+            "num_vocab_tokens": vocab.len(),
+            "default_vocab_size": 267,
+            "default_num_special_tokens": 11,
+            "version": "v13",
+        },
+        "vocab": vocab,
+        "special_tokens": controls,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tekken.json");
+    std::fs::write(&path, file.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{{ bos_token }}{% for m in messages %}{% if m['role'] == 'user' %}\
+         [INST]{{ m['content'] }}[/INST]{% else %}{{ m['content'] }}{% endif %}{% endfor %}",
+    )
+    .unwrap();
+    llm_tokenizer::TiktokenTokenizer::from_tekken_file(&path).unwrap()
+}
+
+/// The ids the tokenize step sends for a rendered prompt.
+pub(crate) fn prompt_ids(
+    tokenizer: &dyn Tokenizer,
+    text: &str,
+    encoding: PromptEncoding,
+) -> Vec<u32> {
+    match encoding {
+        PromptEncoding::FromText => tokenizer.encode(text, false).unwrap().token_ids().to_vec(),
+        PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+    }
+}
+
+#[tokio::test]
+async fn a_string_template_takes_the_gateways_media_anchor_as_a_control_and_a_typed_one_as_text() {
+    const INST: u32 = 3;
+    const INST_END: u32 = 4;
+    const IMG: u32 = 10;
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(tekken_with_string_template());
+    assert_eq!(
+        tokenizer.chat_template_content_format(),
+        ChatTemplateContentFormat::String
+    );
+    let placeholders = placeholders(&[(Modality::Image, "[IMG]")]);
+    let image = json!({"type": "image_url", "image_url": {"url": "https://a/i.png"}});
+    let typed = json!({"type": "text", "text": "what is [IMG]?"});
+    for (order, parts, controls, prompt) in [
+        (
+            MediaPartOrder::MediaFirst,
+            json!([typed, image]),
+            vec![[INST, IMG]],
+            "[INST][IMG]\nwhat is [IMG]?[/INST]",
+        ),
+        (
+            MediaPartOrder::Authored,
+            json!([image, typed, image]),
+            vec![[INST, IMG], [IMG, INST_END]],
+            "[INST][IMG]\nwhat is [IMG]?\n[IMG][/INST]",
+        ),
+        (
+            MediaPartOrder::MediaFirst,
+            json!([typed]),
+            vec![],
+            "[INST]what is [IMG]?[/INST]",
+        ),
+    ] {
+        let request: Arc<ChatCompletionRequest> = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "No [IMG] here."},
+                {"role": "user", "content": parts}
+            ]
+        }))
+        .map(Arc::new)
+        .unwrap();
+        let of_bindings =
+            process_with_derived_profile(&request, &*tokenizer, Some(&placeholders), order)
+                .unwrap();
+        let (processed, encoding, _) = render_chat_blocking(
+            &request,
+            &mut request_as_rendered(&request),
+            &tokenizer,
+            Some(&placeholders),
+            order,
+            ProviderProfile::Generic,
+            None,
+            &CallTurns::default,
+            &|| false,
+            &|| false,
+            || (CallTurns::default, || false, || false),
+        )
+        .await
+        .unwrap();
+        for (route, (processed, encoding)) in
+            [("bindings", of_bindings), ("chat", (processed, encoding))]
+        {
+            assert!(processed.text.ends_with(prompt), "{}", processed.text);
+            let ids = prompt_ids(&*tokenizer, &processed.text, encoding);
+            let images = ids.iter().filter(|&&id| id == IMG).count();
+            assert_eq!(images, controls.len(), "{route}: {prompt}");
+            for control in &controls {
+                assert!(
+                    ids.windows(2).any(|pair| pair == control),
+                    "{route}: no {control:?} in {ids:?}"
+                );
+            }
+        }
+    }
+}
+
 /// An assistant turn that opens with a header the generation prompt
 /// lacks: the continued text must follow the header.
 const HEADER_TEMPLATE: &str = r"
@@ -3566,6 +3697,19 @@ fn a_prompt_lent_to_the_blocking_pool_is_not_copied() {
     );
 }
 
+#[tokio::test]
+async fn a_pool_jobs_panic_text_is_logged_at_debug_only() {
+    let logs = every_line();
+    let quoting = "begin <= end (4 <= 2) when slicing `my private prompt`";
+    let failed = tokio::task::spawn_blocking(move || std::panic::panic_any(quoting))
+        .await
+        .expect_err("the panic");
+
+    assert_eq!(panicked_on_pool(&failed), POOL_JOB_PANICKED);
+    assert!(logs.contain("A job on the blocking pool panicked"));
+    logs.assert_only_debug_quotes("my private prompt");
+}
+
 /// A failed encode hands the lent text back beside its error; an encode that
 /// panics takes the text with its task: the call answers the one fixed text
 /// of a job that panicked, nothing of the panic's own, and leaves the text
@@ -4077,6 +4221,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             MediaPartOrder::MediaFirst,
             &key,
             None,
+            &mut Vec::new(),
         )
         .expect("the message as a template value")
         .0
@@ -4137,6 +4282,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
         MediaPartOrder::MediaFirst,
         &key,
         None,
+        &mut Vec::new(),
     )
     .expect("the messages as template values");
     assert!(
@@ -4176,6 +4322,7 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
             MediaPartOrder::MediaFirst,
             &table,
             None,
+            &mut Vec::new(),
         )
         .expect("the messages as template values")
         .0
@@ -4312,6 +4459,7 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
             MediaPartOrder::MediaFirst,
             &table,
             None,
+            &mut Vec::new(),
         )
         .expect("the messages as template values")
         .0
@@ -4360,7 +4508,7 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
 }
 
 #[test]
-fn one_call_a_message_mapped_carries_index_map_across_splits_and_reordered_results() {
+fn one_call_a_message_mapped_carries_index_map_and_anchors_across_splits_and_reordered_results() {
     let call = |id: &str| {
         json!({
             "id": id,
@@ -4377,8 +4525,20 @@ fn one_call_a_message_mapped_carries_index_map_across_splits_and_reordered_resul
         json!({"role": "user", "content": "next"}),
     ];
     let orig_map = [Some(0), Some(1), Some(3), Some(4), Some(5), Some(6)];
-    let (split, mapped) =
-        one_call_a_message_mapped(values, ChatTemplateContentFormat::String, Some(&orig_map));
+    // One in the turn that is split, one in the result of `a`, which moves ahead of two others,
+    // and one in the last turn.
+    let mut anchors = [1, 4, 5].map(|message| ControlSpan {
+        message,
+        range: 0..3,
+    });
+    let (split, mapped) = one_call_a_message_mapped(
+        values,
+        ChatTemplateContentFormat::String,
+        Some(&orig_map),
+        &mut anchors,
+    );
+    assert_eq!(split[2]["content"], "res_a");
+    assert_eq!(anchors.map(|anchor| anchor.message), [1, 2, 6]);
     let mapped = mapped.expect("split index map");
     assert_eq!(split.len(), mapped.len());
     assert_eq!(
@@ -5899,4 +6059,17 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
         tool_turn.contains("<tool_result>18C</tool_result>"),
         "{tool_turn:?}"
     );
+}
+
+#[test]
+fn a_prompt_error_is_logged_without_the_requests_text() {
+    let logs = every_line();
+    for error in [
+        PromptError::Refused("bad role: my private prompt".into()),
+        PromptError::Failed("bad value: my private prompt".into()),
+    ] {
+        error.log("test", "Failed to process");
+    }
+    assert!(logs.contain("Failed to process"));
+    logs.assert_only_debug_quotes("my private prompt");
 }

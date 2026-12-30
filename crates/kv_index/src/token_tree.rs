@@ -22,6 +22,7 @@ use super::{
     common::{
         acquire_leaf_state, ensure_root_rows, intern_tenant, EvictGuard, MatchResult, NodeTenants,
         SizeKey, SizeMap, TenantBitset, TenantEntry, TenantHashBuilder, TenantId, TenantKey,
+        FIRST_STAMP,
     },
     RadixTree,
 };
@@ -762,7 +763,7 @@ impl MatchResult for PrefixMatchResult {
 }
 
 /// Global timestamp counter for LRU ordering
-static GLOBAL_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_TIMESTAMP: AtomicU64 = AtomicU64::new(FIRST_STAMP);
 
 fn next_timestamp() -> u64 {
     GLOBAL_TIMESTAMP.fetch_add(1, Ordering::Relaxed)
@@ -1117,14 +1118,15 @@ impl TokenTree {
     }
 
     /// The node takes `path_hash` only when it carries none, so a repair never displaces the hash
-    /// this tree recorded from its own request.
+    /// this tree recorded from its own request. `stamp` is the access's, now for `None`.
     pub fn insert_tokens_with_hash_unless_named(
         &self,
         tokens: &[TokenId],
         tenant: &str,
         path_hash: u64,
+        stamp: Option<u64>,
     ) {
-        self.insert_tokens_hashed(tokens, tenant, Naming::UnlessNamed(path_hash));
+        self.insert_tokens_stamped(tokens, tenant, Naming::UnlessNamed(path_hash), stamp);
     }
 
     /// `false` when no live node carries the hash (evicted or never held); the caller then asks a
@@ -1242,6 +1244,16 @@ impl TokenTree {
     }
 
     fn insert_tokens_hashed(&self, tokens: &[TokenId], tenant: &str, naming: Naming) {
+        self.insert_tokens_stamped(tokens, tenant, naming, None);
+    }
+
+    fn insert_tokens_stamped(
+        &self,
+        tokens: &[TokenId],
+        tenant: &str,
+        naming: Naming,
+        stamp: Option<u64>,
+    ) {
         let page_size = self.page_size;
         let aligned_len = align_to_page(tokens.len(), page_size);
         if aligned_len == 0 {
@@ -1264,7 +1276,7 @@ impl TokenTree {
             ExtendGuard::unlocked(Arc::clone(&self.root)),
             tokens,
             tenant_id,
-            next_timestamp(),
+            stamp.unwrap_or_else(next_timestamp),
             track_lfu,
             page_size,
         );
@@ -2119,7 +2131,7 @@ impl TokenTree {
     }
 
     /// Lower values are evicted first; wrapping u64→i64 casts preserve order since timestamps are
-    /// monotonic counters from 0.
+    /// monotonic counters far below `i64::MAX`.
     fn compute_eviction_priority(&self, node: &Node, last_access_time: u64) -> (i64, u64) {
         match self.eviction_policy {
             EvictionPolicy::Lru => {
@@ -3354,9 +3366,9 @@ impl TokenTree {
     const MAX_EVICTION_PASSES: usize = 32;
     const MAX_NON_SHRINKING_PASSES: usize = 3;
 
-    /// The stamp the next access gets, as a cutoff for [`Self::evict_idle`].
+    /// Takes a stamp that no access gets, as a cutoff for [`Self::evict_idle`].
     pub fn next_stamp() -> u64 {
-        GLOBAL_TIMESTAMP.load(Ordering::Relaxed)
+        GLOBAL_TIMESTAMP.fetch_add(1, Ordering::Relaxed)
     }
 
     /// As [`crate::Tree::evict_idle`], whatever the eviction policy.

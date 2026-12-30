@@ -1859,8 +1859,6 @@ impl<P: EngineProtocol> Client<P> {
             mut input_events,
             mut input_recv,
             output_socket,
-            input_path,
-            output_path,
             ..
         } = transport;
 
@@ -1952,7 +1950,6 @@ impl<P: EngineProtocol> Client<P> {
             reason = "background tasks are aborted on client drop"
         )]
         let input_task = tokio::spawn(async move {
-            let _path = input_path;
             tokio::select! {
                 () = run_input_writer::<P>(input_send, input_rx, writer_inner.clone()) => {}
                 () = async {
@@ -2011,10 +2008,7 @@ impl<P: EngineProtocol> Client<P> {
             clippy::disallowed_methods,
             reason = "background tasks are aborted on client drop"
         )]
-        let output_task = tokio::spawn(async move {
-            let _path = output_path;
-            run_output_loop_stamped::<P>(output_socket, out_tx, layout).await;
-        });
+        let output_task = tokio::spawn(run_output_loop_stamped::<P>(output_socket, out_tx, layout));
         #[expect(
             clippy::disallowed_methods,
             reason = "background tasks are aborted on client drop"
@@ -2849,7 +2843,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         self.consecutive_decode_errors += 1;
         if self.consecutive_decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
             warn!(
-                %error,
+                error = %error.logged(),
                 consecutive_decode_errors = self.consecutive_decode_errors,
                 "engine output undecodable repeatedly; failing all in-flight requests"
             );
@@ -2862,7 +2856,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
             });
             return ControlFlow::Break(());
         }
-        warn!(%error, "ignoring undecodable engine output");
+        warn!(error = %error.logged(), "ignoring undecodable engine output");
         ControlFlow::Continue(())
     }
 

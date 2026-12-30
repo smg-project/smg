@@ -1697,8 +1697,8 @@ class RouterArgs:
                 " prefix in the routing trees, stays routable and in memory after its"
                 " last use. Defaults to 180 for hash, which should approximate"
                 " serving-engine cache retention, and to 86400 (24 hours) for the trees."
-                " Applied every --eviction-interval; a prefix a mesh peer sends again"
-                " counts as used."
+                " Applied every --eviction-interval; a prefix a mesh peer sends"
+                " keeps its idle time."
             ),
         )
         routing_group.add_argument(
@@ -3605,7 +3605,7 @@ class RouterArgs:
             default=[],
             help=(
                 "Mesh listeners of other members to join, as ip:port (a hostname is"
-                " refused), separate values or one comma-separated list"
+                " looked up), separate values or one comma-separated list"
             ),
         )
         mesh_group.add_argument(

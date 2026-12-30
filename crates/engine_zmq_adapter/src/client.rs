@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    hash::{BuildHasher, RandomState},
     num::NonZeroUsize,
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::Duration,
 };
 
@@ -45,6 +46,7 @@ use smg_grpc_client::{
     trtllm_proto, vllm_proto as vllm,
 };
 use tokio::{sync::watch, time::Instant};
+use tonic::metadata::MetadataValue;
 
 #[cfg(unix)]
 use crate::sockets::{is_leftover_handshake_socket, unlink_stale_socket};
@@ -233,8 +235,27 @@ impl ZmqBackend {
     }
 }
 
+const OWN_REPORT_METADATA_KEY: &str = "smg-zmq-own-report";
+
+/// Random for each process, so that no worker can send it.
+static OWN_REPORT_MARK: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0));
+
+/// Marks a status whose words are this side's, not an engine's, so a log may show them.
+pub(crate) fn own_report(mut status: tonic::Status) -> tonic::Status {
+    let mark = MetadataValue::from(*OWN_REPORT_MARK);
+    status.metadata_mut().insert(OWN_REPORT_METADATA_KEY, mark);
+    status
+}
+
+pub fn is_own_report(status: &tonic::Status) -> bool {
+    status
+        .metadata()
+        .get(OWN_REPORT_METADATA_KEY)
+        .is_some_and(|mark| *mark == MetadataValue::from(*OWN_REPORT_MARK))
+}
+
 pub(crate) fn no_engine() -> tonic::Status {
-    tonic::Status::unavailable("no connected ZMQ engine")
+    own_report(tonic::Status::unavailable("no connected ZMQ engine"))
 }
 
 fn only_on(operation: &str, backend: &str) -> tonic::Status {
@@ -2634,7 +2655,7 @@ fn zmq_status_of(error: &engine_zmq_client::Error) -> tonic::Status {
     // A terminal `Shared(Decode)` is INTERNAL while a later submit on the same dead client is
     // UNAVAILABLE, on purpose: a protocol mismatch is not cured by replaying on another worker.
     if is_served_elsewhere(error) {
-        tonic::Status::unavailable(error.to_string())
+        own_report(tonic::Status::unavailable(error.to_string()))
     } else {
         tonic::Status::internal(error.to_string())
     }
@@ -3656,6 +3677,10 @@ mod tests {
             closed.message().contains("client is shutting down"),
             "{closed:?}"
         );
+        assert!(
+            is_own_report(&closed),
+            "a log may show the client's own words"
+        );
         assert_eq!(
             zmq_status(engine_zmq_client::Error::EngineCoreDead).code(),
             Code::Unavailable
@@ -3665,6 +3690,10 @@ mod tests {
             message: "bad frame".to_string(),
         });
         assert_eq!(engine_failure.code(), Code::Internal, "{engine_failure:?}");
+        assert!(
+            !is_own_report(&engine_failure),
+            "its text may quote an output"
+        );
     }
 
     #[test]

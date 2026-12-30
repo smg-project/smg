@@ -11,7 +11,10 @@ use tokio::sync::watch;
 use vllm_proto::vllm_engine_server::{VllmEngine, VllmEngineServer};
 
 use super::*;
-use crate::routers::grpc::common::stages::request_execution::MAX_IN_FLIGHT_EMBED_CALLS;
+use crate::routers::{
+    common::placement::tests::placing,
+    grpc::common::stages::request_execution::MAX_IN_FLIGHT_EMBED_CALLS,
+};
 
 fn vector_of(ids: &[u32]) -> Vec<f32> {
     vec![ids.len() as f32, ids.first().copied().unwrap_or(0) as f32]
@@ -179,7 +182,7 @@ impl Bed {
     }
 
     async fn over(endpoint: Endpoint, stub: EmbedStub) -> Self {
-        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::Random));
+        let policies = Arc::new(placing("random"));
         Self::placed_by(endpoint, stub, policies).await
     }
 
@@ -601,7 +604,7 @@ async fn a_mixed_batch_is_one_breaker_sample_and_it_is_the_worker_failure() {
 
 #[tokio::test]
 async fn the_engine_hears_an_embedding_by_its_one_sample() {
-    use crate::routers::common::placement::tests::hearing_engine_on;
+    use crate::routers::common::placement::tests::{engine_registry, hearing_engine_on};
     const GOOD: &str = "completed Ok 200 in 3 out 0";
 
     let two = || json!([[1, 2], [3]]);
@@ -619,7 +622,7 @@ async fn the_engine_hears_an_embedding_by_its_one_sample() {
             "completed ServerError 503",
         ),
     ] {
-        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policies = Arc::new(engine_registry());
         let heard = hearing_engine_on(&policies);
         let bed = Bed::placed_by(endpoint, stub, policies).await;
 

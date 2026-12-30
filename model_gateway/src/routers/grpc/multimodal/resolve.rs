@@ -11,7 +11,7 @@ use llm_tokenizer::{
 };
 use openai_protocol::worker::MmProcessingMode;
 use smg_worker::identity::basic::WorkerType;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use crate::{
     observability::metrics::Metrics,
@@ -168,9 +168,10 @@ pub(crate) async fn resolve_media(
             warn!(
                 function = stage,
                 model = %model_id,
-                error = %format!("{e:#}"),
+                error_bytes = e.to_string().len(),
                 "Failed to prepare the multimodal prompt plan"
             );
+            debug!(function = stage, error = %format!("{e:#}"), "Multimodal failure text");
             return reported(invalid_multimodal_request(e));
         }
         error!(
