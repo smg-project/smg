@@ -78,13 +78,12 @@ const _: () = assert!(TenantFair::EVERY_TURN == BandTerms::every_turn(QueueOrder
 
 pub(crate) trait Room {
     fn holds(&self, band: i32) -> bool;
-    /// A starved ticket (`aged`) skips the queue's `limit_percent` and the fit-a-worker test, even
-    /// when a queue covers `i32::MAX`. A sized one keeps the workers that take its part.
+    /// A starved ticket (`aged`) skips the queue's `limit_percent` and the fit-a-worker
+    /// test, even when a queue covers `i32::MAX`.
     fn book(&self, ticket: &mut Ticket, aged: bool) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
-    /// Whether a returning booked turn still sees an open worker beyond the other turns out, and
-    /// a sized one still fits the workers it was booked for.
+    /// Whether a returning booked turn still sees an open worker and, if sized, its booked ones.
     fn turn_stands(&self, ticket: &Ticket, aged: bool) -> bool;
     fn measure(&self, band: i32) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
@@ -827,7 +826,10 @@ impl Told {
     }
 
     fn defer_ticket(&mut self, t: &Ticket) {
-        let key = (Arc::clone(&t.admission), Arc::clone(&t.model));
+        self.defer_key((Arc::clone(&t.admission), Arc::clone(&t.model)));
+    }
+
+    fn defer_key(&mut self, key: (Arc<str>, Arc<str>)) {
         if !self.owed_all && self.owed.insert(key) && self.owed.len() > OWED_ORDERS_CAP {
             self.owed = OwedOrders::default();
             self.owed_all = true;
@@ -2526,14 +2528,7 @@ impl File {
             room.unbook_quiet(part, pools);
         }
         if room.entries().sizes(band) {
-            let file = &mut **locked;
-            if let Some(order) = file
-                .held
-                .get(&*admission)
-                .and_then(|h| h.orders.get(&*model))
-            {
-                file.turned.defer_order(order, &file.tickets);
-            }
+            locked.turned.defer_key((admission, model));
             return None;
         }
         locked.wake(
@@ -2865,13 +2860,16 @@ impl Tickets {
                                     (adm || band, !adm && band)
                                 };
                                 if full {
-                                    let deferred = File::left(
-                                        (self, &mut locked),
-                                        (&ticket, emptied),
-                                        (TicketEnd::Client, now),
-                                        rooms,
-                                        now,
-                                    );
+                                    let (t, end) = ((&ticket, emptied), (TicketEnd::Client, now));
+                                    let left = (self, &mut locked);
+                                    let deferred = if entries.sizes(ticket.band) {
+                                        if File::release_ticket(left, t, end, rooms).is_some() {
+                                            locked.turned.defer_ticket(&ticket);
+                                        }
+                                        None
+                                    } else {
+                                        File::left(left, t, end, rooms, now)
+                                    };
                                     locked.spare_waiters.keep(ticket.waiter);
                                     drop(locked);
                                     self.seek_deferred(deferred, now);
@@ -4033,7 +4031,9 @@ impl Tickets {
     fn wake_orders(&self, rooms: &impl Rooms, now: Instant, wake: WakeOrders) {
         #[cfg(test)]
         tests::run_at_the_file();
+        let mut p = DeferredPayloads::default();
         let deferred = {
+            let _defer = rooms.reads_in_flight().then(|| LoadDefer::enter(&mut p));
             let mut file = self.file.lock();
             if file.tickets.is_empty() {
                 let _ = file.turned.take_deferred();
@@ -4081,7 +4081,9 @@ impl Tickets {
 
     /// Every order is woken here, since no load-limit event fires on time alone.
     pub(crate) fn sweep(&self, rooms: &impl Rooms, now: Instant) {
+        let mut p = DeferredPayloads::default();
         let deferred = {
+            let _defer = rooms.reads_in_flight().then(|| LoadDefer::enter(&mut p));
             let mut file = self.file.lock();
             file.charged_here.expire(rooms, now);
             if file.tickets.is_empty() {
@@ -4184,7 +4186,7 @@ fn release_left<'a, 'b, R: Rooms>(
     (unbook, clear_waits): (bool, Option<(&'b Tickets, &'b Ticket, u64)>),
 ) -> bool {
     if !rooms.needs_unobservable_refresh(room) {
-        unbook.then(|| room.unbook(part, pools));
+        unbook.then(|| room.unbook_quiet(part, pools));
         return false;
     }
     locked.unlocked(|| {

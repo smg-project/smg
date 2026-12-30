@@ -567,8 +567,7 @@ impl LoadLimits {
                 .all(|(pool, taker)| usable(pool) && self.taken_on(pool, asked, true, taker))
     }
 
-    /// Whether the members of [`Self::fits_on`] take the part still. It reads no other, so a part
-    /// that is refused here may fit elsewhere.
+    /// Whether the members of [`Self::fits_on`] take the part still, reading no other.
     #[inline(never)]
     pub(crate) fn still_taken(&self, takers: &Takers, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();

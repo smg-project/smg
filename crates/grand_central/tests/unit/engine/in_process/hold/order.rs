@@ -654,6 +654,155 @@ fn a_returning_sized_turn_reads_only_its_booked_worker_on_the_request_path() {
 }
 
 #[test]
+fn a_sized_turn_shed_behind_a_full_queue_reads_only_its_booked_worker() {
+    use std::cell::RefCell;
+
+    use crate::{engine::framework::admission::on_worker_load, tracking::Placement};
+
+    let ids = [7_u32; 100];
+    let cases = ["first-fit", "best-fit"].map(|order| [(order, false), (order, true)]);
+    for (order, none_fits) in cases.into_iter().flatten() {
+        let load_limits = json!({
+            "single": [{
+                "limit": 100,
+                "metrics": [
+                    { "name": "sent.tokens", "multiplier": 1.0 },
+                    { "name": "candidate.in_flight", "multiplier": 10.0 },
+                ],
+            }]
+        });
+        let queues = json!([
+            { "priority": -101, "size": 3, "timeout_ms": 1000 },
+            {
+                "priority": -100,
+                "size": 3,
+                "timeout_ms": 600_000,
+                "starvation_threshold_ms": 599_999,
+                "order": order,
+            },
+            { "priority": -1, "size": 3, "timeout_ms": 1000 },
+        ]);
+        let document = queued(holding(stock("round_robin"), 1, load_limits, 3), queues);
+        let catalog = StageRegistry::builtin()
+            .holding_requests()
+            .counting_worker_load()
+            .stating_tenants();
+        let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
+        let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(
+            applied.expect("the document validates"),
+        )));
+        let members = PublishedList::new(pool(4));
+        let place = |at: usize, priority: i32, tokens: usize| {
+            let on_one = |worker: &dyn Worker| worker.url() == url(at);
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            let asked = PlaceRequest {
+                prompt,
+                admits: Some(&on_one),
+                ..request(priority, 0, None, lists)
+            };
+            let mut placed = engine.place(&asked).map(Placement::kept).expect("room");
+            placed.sent(Side::Single);
+            placed
+        };
+        let asks = |tokens: usize, ticket: Option<Ticket>| {
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            engine.place(&PlaceRequest {
+                prompt,
+                ..request(-100, 0, ticket, lists)
+            })
+        };
+        let waits = |tokens| match asks(tokens, None).map(|_| ()) {
+            Err(Unplaced::Held(ticket)) => ticket,
+            other => panic!("{order}: must wait: {other:?}"),
+        };
+        let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
+
+        let full = [0, 1, 2, 3].map(|at| Some(place(at, -100, 100)));
+        let ticket = waits(50);
+        let [w0, w1, w2, w3] = full;
+        drop(w0);
+        assert!(turned(ticket), "{order}: booked for worker 0 alone");
+        let other_turns = [50; 3].map(waits);
+        drop((w1, w2, w3));
+        for other in other_turns {
+            assert!(turned(other), "{order}: fills turns_out to four");
+        }
+        // With turns_out == free == 4, three 50-token arrivals fill the size-3 queue.
+        let queued_waiters = [50; 3].map(waits);
+
+        // 50 sent tokens + 10 in_flight = 60 < 100: open, so a scan reads each worker's load.
+        let busy_count = if none_fits { 4 } else { 3 };
+        let busy: Vec<_> = (0..busy_count).map(|at| place(at, 0, 50)).collect();
+        let doc = engine.in_force();
+        let admitted = doc.spec.engine().admitted().expect("admitted");
+        let _ = admitted.takes_owed();
+
+        let read = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&read);
+        let hook = on_worker_load(move |worker| seen.borrow_mut().push(worker.url().to_owned()));
+        let answer = asks(50, Some(ticket)).map(Placement::kept);
+        assert!(
+            matches!(
+                answer,
+                Err(Unplaced::Shed {
+                    reason: ShedReason::FlowLimit,
+                    emptied_by: ADMISSION,
+                    ..
+                })
+            ),
+            "{order}, none_fits={none_fits}: expected full-queue shed, got {:?}",
+            answer.err()
+        );
+        assert!(
+            engine.tickets.waiter(ticket.id).is_none(),
+            "{order}: refused ticket ended"
+        );
+        assert_eq!(
+            read.take(),
+            [url(0)],
+            "{order}, none_fits={none_fits}: shed return reads only the booked worker"
+        );
+        assert_eq!(stood(engine).1, 3, "{order}: refused turn released");
+        assert!(
+            !turned(queued_waiters[0]),
+            "{order}: waking waiting tickets stays off the request path"
+        );
+        assert!(
+            !admitted.takes_owed(),
+            "{order}: quiet release must not set shared Admitted::owes"
+        );
+        drop(hook);
+
+        engine.wake_tickets(Instant::now());
+        if none_fits {
+            assert!(!turned(queued_waiters[0]), "{order}: no worker fits 50");
+            assert_eq!(stood(engine).1, 3, "{order}: no new turn stands");
+        } else {
+            assert!(
+                turned(queued_waiters[0]),
+                "{order}: deferred pass books waiting head on worker 3"
+            );
+            let placed = asks(50, Some(queued_waiters[0]))
+                .map(Placement::kept)
+                .expect("turn");
+            drop(placed);
+        }
+        for other in other_turns {
+            engine.give_up(other, ReleaseReason::ClientGone);
+        }
+        drop((busy, queued_waiters));
+    }
+}
+
+#[test]
 fn tenants_take_turns_under_tenant_fair_alone() {
     let ids = [7_u32; 150];
     for order in ["tenant-fair", "fifo"] {

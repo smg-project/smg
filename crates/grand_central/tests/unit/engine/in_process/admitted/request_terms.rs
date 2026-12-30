@@ -1078,11 +1078,13 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
     c.ended(Side::Single, ok);
     go_look.wait();
 
-    // Restate has now dropped `turn` (restating is even) with room still at -inf, paused right
-    // before `rejudged()` republishes valid room. The size check on t1's return ends its turn and
-    // wakes the queue without acquiring `Admitted::kept`.
+    // Restate dropped `turn` with room still at -inf, paused before `rejudged()`. The return
+    // defers the wake without acquiring `Admitted::kept`; `wake_tickets` exercises that pass
+    // while the room is still invalidated.
     in_rejudge.wait();
     let returned = place_tok(&tokens100, 0, -100, Some(t1));
+    engine.wake_tickets(Instant::now());
+    let t1_turned_while_invalidated = engine.tickets.turned_for(t1.id, MODEL, 1);
     let turned_while_invalidated = wait2.as_mut().poll(&mut cx);
     let placed_while_invalidated = if turned_while_invalidated == Poll::Ready(Turn::Now) {
         Some(place_tok(&tokens100, 0, -100, Some(t2)).is_ok())
@@ -1097,6 +1099,10 @@ async fn first_fit_uncapped_ticket_waits_while_mixed_rule_room_invalidated_betwe
         panic!("turned request t1 must wait again while published room is -inf");
     };
     assert_eq!(again.id, t1.id);
+    assert!(
+        !t1_turned_while_invalidated,
+        "deferred pass must not rebook t1 while published room is invalidated"
+    );
     assert_eq!(
         turned_while_invalidated,
         Poll::Pending,
