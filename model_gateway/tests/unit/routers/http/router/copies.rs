@@ -1276,18 +1276,20 @@ fn a_request_that_is_not_known_to_be_harmless_is_not_copied() {
     let server = json!({ "type": "url", "name": "mail", "url": "https://mcp.example/sse",
         "authorization_token": "the client's token" });
     let search = json!({ "type": "web_search_20250305", "name": "web_search" });
-    let picture = json!([{ "role": "user", "content": [
-        { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AA==" } }] }]);
+    let picture = |source: Value| json!({ "messages": [{ "role": "user", "content": [{ "type": "image", "source": source }] }] });
+    let held = json!({ "type": "base64", "media_type": "image/png", "data": "AA==" });
+    let remote = json!({ "type": "url", "url": "https://files.example/a?signature=s" });
     let own = json!({ "name": "Bash", "input_schema": { "type": "object" } });
     for (more, copied) in [
         (json!({ "mcp_servers": [server] }), false),
         (json!({ "tools": [own, search] }), false),
-        (json!({ "messages": picture }), false),
+        (picture(remote), false),
         (json!({ "x_new": "y" }), false),
         (
             json!({ "tools": [own], "metadata": { "user_id": "u" } }),
             true,
         ),
+        (picture(held), true),
         (json!({}), true),
     ] {
         let page = page_of(async {
