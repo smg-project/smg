@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, OnceLock,
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, Wake, Waker},
     thread,
     time::Duration,
 };
@@ -3952,6 +3952,199 @@ async fn owed_victim_room_handed_on_sweep_promotes_next_head_to_preempt() {
     assert_eq!(counted_out(engine), Some(2));
     drop((v0, w0));
     assert_eq!(engine.turn(h2).await, Turn::Now);
+}
+
+#[tokio::test]
+async fn a_waiter_promoted_past_its_starvation_threshold_puts_out_the_next_victim() {
+    let queues = json!([
+        {
+            "priority": -1, "size": 8, "timeout_ms": 5000, "can_preempt": true,
+            "starvation_threshold_ms": 1,
+        },
+        { "priority": -11, "size": 8, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+    ]);
+    let document = holding(stock("round_robin"), 1, one_per_worker(), 8);
+    let engine = hosted(&queued(document, queues));
+    let members = PublishedList::new(pool(2));
+    let [(mut v0, w0), (mut v1, w1)] = two_listed(engine, &members);
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+
+    let ask = || request(-5, 0, None, WorkerLists::Single(members.lent()));
+    let Err(Unplaced::Held(h1)) = engine.place(&ask()) else {
+        panic!("h1 must wait");
+    };
+    let Err(Unplaced::Held(h2)) = engine.place(&ask()) else {
+        panic!("h2 must wait");
+    };
+    assert!(put_out(&w1).is_some(), "h1 puts out victim 1");
+    assert!(put_out(&w0).is_none(), "h2 waits behind h1");
+
+    thread::sleep(Duration::from_millis(5));
+    drop((v1, w1));
+    assert_eq!(engine.turn(h1).await, Turn::Now, "h1 takes victim 1's room");
+    assert!(
+        put_out(&w0).is_some(),
+        "h2 stands first past its threshold and puts out victim 0"
+    );
+    assert_eq!(counted_out(engine), Some(2));
+    drop((v0, w0));
+    assert_eq!(engine.turn(h2).await, Turn::Now, "h2 takes victim 0's room");
+}
+
+/// Both queues pass under half of each ceiling, and a starved ticket under the whole of it.
+fn halved_queues() -> Value {
+    json!([
+        {
+            "priority": -1, "size": 8, "timeout_ms": 5000, "can_preempt": true,
+            "starvation_threshold_ms": 1000, "limit_percent": 50,
+        },
+        {
+            "priority": -11, "size": 8, "timeout_ms": 5000, "limit_percent": 50,
+            "preemptible": "before_first_byte",
+        },
+    ])
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_starved_head_that_the_other_worker_can_take_puts_nobody_out() {
+    let limits = json!({ "single": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = holding(stock("round_robin"), 1, limits, 8);
+    let engine = hosted(&queued(document, halved_queues()));
+    let members = PublishedList::new(pool(2));
+    let [(mut v0, w0), (mut v1, w1)] = two_listed(engine, &members);
+    v0.sent(Side::Single);
+    v1.sent(Side::Single);
+    let [first, second] = [(); 2].map(|()| {
+        let ask = request(-5, 0, None, WorkerLists::Single(members.lent()));
+        let Err(Unplaced::Held(ticket)) = engine.place(&ask) else {
+            panic!("each worker stands at half its ceiling");
+        };
+        ticket
+    });
+    assert!(
+        put_out(&w1).is_some(),
+        "not starved, the first puts one out"
+    );
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    drop((v1, w1));
+    assert_eq!(engine.turn(first).await, Turn::Now);
+    assert!(put_out(&w0).is_none(), "worker 0 has room for the second");
+    engine.sweep(Instant::now() + Duration::from_secs(2));
+    assert_eq!(engine.turn(second).await, Turn::Now);
+    assert_eq!(counted_out(engine), Some(1));
+    drop((v0, w0));
+}
+
+/// One more request runs on the worker by the time the second ticket looks: at half its ceiling, the
+/// worker is full for the queue and not for a starved ticket.
+#[tokio::test(start_paused = true)]
+async fn a_starved_head_that_its_only_worker_can_take_puts_nobody_out() {
+    struct LoadAtWake(Arc<dyn Worker>, Mutex<Option<WorkerLoadGuard>>);
+    impl Wake for LoadAtWake {
+        fn wake(self: Arc<Self>) {
+            *self.1.lock() = Some(WorkerLoadGuard::with_key(Arc::clone(&self.0), None));
+        }
+    }
+
+    let metrics = json!([{ "name": "candidate.in_flight" }]);
+    let limits = json!({ "single": [{ "limit": 4, "metrics": metrics }] });
+    let document = holding(stock("round_robin"), 1, limits, 8);
+    let engine = in_flight::counting_hosted(&queued(document, halved_queues()));
+    let members = PublishedList::new(pool(1));
+    let [(v0, w0), (v1, w1)] = [0, 0].map(|at| {
+        let (placed, wait) = engine.preemptible(|| single_on(engine, &members, at, -100, None));
+        (placed.expect("room"), wait.expect("listed"))
+    });
+    let [first, _second] = [(); 2].map(|()| {
+        let ask = request(-5, 0, None, WorkerLists::Single(members.lent()));
+        let Err(Unplaced::Held(ticket)) = engine.place(&ask) else {
+            panic!("the worker stands at half its ceiling");
+        };
+        ticket
+    });
+    assert!(put_out(&w1).is_some(), "not starved, the first looks");
+    let mut turn = pin!(engine.turn(first));
+    let load = Arc::new(LoadAtWake(
+        Arc::clone(&members.workers()[0]),
+        Mutex::new(None),
+    ));
+    let waker = Waker::from(Arc::clone(&load));
+    let polled = turn.as_mut().poll(&mut Context::from_waker(&waker));
+    assert!(polled.is_pending());
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    drop((v1, w1));
+    assert_eq!(members.workers()[0].load(), 1, "one more ahead of the look");
+    assert!(put_out(&w0).is_none(), "two of four run");
+    assert_eq!(counted_out(engine), Some(1));
+    drop((v0, w0, load));
+}
+
+/// A starved turn is not sized, but its pick still reads the limit's `request.` terms.
+#[tokio::test]
+async fn a_starved_head_looks_unsized_unless_a_limit_reads_the_request() {
+    let queues = json!([
+        {
+            "priority": -1, "size": 8, "timeout_ms": 5000, "order": "first-fit",
+            "can_preempt": true, "starvation_threshold_ms": 1,
+        },
+        { "priority": -11, "size": 8, "timeout_ms": 5000, "preemptible": "before_first_byte" },
+    ]);
+    let sent = json!({ "limit": 100, "metrics": [{ "name": "sent.tokens" }] });
+    let asks = json!({
+        "limit": 140, "metrics": [{ "name": "sent.tokens" }, { "name": "request.prompt_tokens" }],
+    });
+    for (limits, puts_out) in [(json!([sent]), true), (json!([sent, asks]), false)] {
+        let limits = json!({ "single": limits });
+        let document = holding(stock("round_robin"), 1, limits, 8);
+        let engine = hosted(&queued(document, queues.clone()));
+        let members = PublishedList::new(pool(2));
+        let ids = [7_u32; 100];
+        let place = |at: usize, priority: i32, tokens: usize| {
+            let worker = &members.workers()[at];
+            let rule = |candidate: &dyn Worker| candidate.url() == worker.url();
+            let prompt = Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            };
+            let lists = WorkerLists::Single(members.lent());
+            let ask = PlaceRequest {
+                prompt,
+                admits: Some(&rule),
+                ..request(priority, 0, None, lists)
+            };
+            engine.place(&ask).map(Placement::kept)
+        };
+        let mut stays = place(0, -5, 60).expect("room");
+        let [(mut v0, w0), (mut v1, w1)] = [(0, 40), (1, 80)].map(|(at, tokens)| {
+            let (placed, wait) = engine.preemptible(|| place(at, -100, tokens));
+            (placed.expect("room"), wait.expect("listed"))
+        });
+        for placed in [&mut stays, &mut v0, &mut v1] {
+            placed.sent(Side::Single);
+        }
+        let mut next = place(1, -5, 20).expect("room for 20 more");
+        next.sent(Side::Single);
+        let [first, second] = [80, 90].map(|tokens| {
+            let Err(Unplaced::Held(ticket)) = place(1, -5, tokens) else {
+                panic!("{tokens} tokens must wait");
+            };
+            ticket
+        });
+        assert!(put_out(&w1).is_some(), "worker 1 takes 80 behind it");
+
+        thread::sleep(Duration::from_millis(5));
+        drop((v1, w1));
+        assert_eq!(engine.turn(first).await, Turn::Now);
+        assert_eq!(put_out(&w0).is_some(), puts_out, "60 of 100 stay beside 90");
+        drop((v0, w0));
+        if puts_out {
+            assert_eq!(engine.turn(second).await, Turn::Now);
+        }
+        drop((stays, next));
+    }
 }
 
 #[tokio::test]

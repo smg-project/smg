@@ -351,12 +351,12 @@ impl Node {
     }
 
     /// Raises `tenant`'s stamp to an `epoch` drawn before the call, or lowers a stamp ahead of the
-    /// local clock to a fresh draw. A newer local stamp stays.
+    /// local clock to a fresh draw. A newer local stamp stays. False if `tenant` was not here.
     #[inline(always)]
-    fn touch_drawn(&self, tenant: &TenantKey, epoch: u64) {
+    fn touch_drawn(&self, tenant: &TenantKey, epoch: u64) -> bool {
         hook!(on_touch_drawn);
         self.tenant_last_access_time
-            .restamp_drawn(tenant, epoch, get_epoch);
+            .restamp_drawn(tenant, epoch, get_epoch)
     }
 
     /// Returns true when this call newly attached the tenant, the atomic winner under concurrency,
@@ -627,7 +627,7 @@ impl Tree {
 
     /// Like [`Self::insert_text_with_hash`] for a path a peer repaired, but the end node takes
     /// `path_hash` only when it carries no hash yet, and an access at `stamp` (now for `None`)
-    /// counts as no later one.
+    /// counts as no later one. `Some(0)` is older than any access: it renews nothing.
     pub fn insert_text_with_hash_unless_named(
         &self,
         text: &str,
@@ -963,6 +963,8 @@ impl Tree {
                             let leaf = self.make_leaf(&new_node, suffix, &tenant_id, stamp);
                             new_node.children.insert(suffix_first, Arc::clone(&leaf));
                             self.record(&leaf, naming);
+                        } else {
+                            new_node.touch_drawn(&tenant_id, stamp.unwrap_or_else(get_epoch));
                         }
                         // Populate the split node's child link before exposing it via
                         // `matched_node.parent`, so upward readers never see a half-linked split.
@@ -991,12 +993,13 @@ impl Tree {
                     } else {
                         drop(matched_node_text);
 
-                        self.attach_counted(
-                            &matched_node,
-                            &tenant_id,
-                            matched_node_text_count + NODE_WEIGHT,
-                            0,
-                        );
+                        let size = matched_node_text_count + NODE_WEIGHT;
+                        if shared_bytes < remaining.len() {
+                            self.attach_counted(&matched_node, &tenant_id, size, 0);
+                        } else {
+                            let epoch = stamp.unwrap_or_else(get_epoch);
+                            self.attach_end(&matched_node, &tenant_id, size, epoch);
+                        }
 
                         InsertStep::Continue {
                             next_prev: matched_node,
@@ -1021,10 +1024,11 @@ impl Tree {
             }
         }
 
-        // Loop exited normally (remaining empty) - prev is the leaf node
-        // Update its timestamp for LRU ordering
-        hook!(on_leaf_touch);
-        prev.touch_drawn(&tenant_id, stamp.unwrap_or_else(get_epoch));
+        // Loop exited normally (remaining empty) - prev is the leaf node, now stamped, or the root
+        hook!(on_insert_end);
+        if above.is_none() {
+            prev.touch_drawn(&tenant_id, stamp.unwrap_or_else(get_epoch));
+        }
         self.record_if_live(&prev, naming);
     }
 
@@ -1247,8 +1251,15 @@ impl Tree {
         // Each attach is made under the parent's child entry after confirming it still names the
         // node, so it serializes with `detach_if_empty` and never credits a detached node.
         let mut lost_edge = false;
+        // Where on the path the text ends (past it if it goes on), and the stamp for that node.
+        let end = path.len().wrapping_sub(usize::from(remaining.is_empty()));
+        let end_stamp = if remaining.is_empty() { get_epoch() } else { 0 };
         for (i, node) in path.iter().enumerate() {
-            if node.tenant_last_access_time.contains_key(&tenant_id) {
+            if i == end {
+                if node.touch_drawn(&tenant_id, end_stamp) {
+                    continue;
+                }
+            } else if node.tenant_last_access_time.contains_key(&tenant_id) {
                 continue;
             }
             let parent = if i == 0 { &self.root } else { &path[i - 1] };
@@ -1270,7 +1281,12 @@ impl Tree {
             // and clones the tenant map in one write section, so the match-time count could
             // over-credit.
             let text_guard = node.text.read();
-            self.attach_counted(node, &tenant_id, text_guard.char_count() + NODE_WEIGHT, 0);
+            let size = text_guard.char_count() + NODE_WEIGHT;
+            if i == end {
+                self.attach_end(node, &tenant_id, size, end_stamp);
+            } else {
+                self.attach_counted(node, &tenant_id, size, 0);
+            }
             drop(text_guard);
             drop(edge);
         }
@@ -1281,16 +1297,17 @@ impl Tree {
                 None,
                 tenant_id,
                 path_hash.map_or(sent, Naming::Newest),
-                None,
+                (end_stamp != 0).then_some(end_stamp),
             );
         } else if remaining.is_empty() {
-            hook!(on_leaf_touch);
-            let epoch = get_epoch();
+            hook!(on_insert_end);
             let leaf = match current {
                 Some(i) => &path[i],
                 None => &self.root,
             };
-            leaf.touch_drawn(&tenant_id, epoch);
+            if path.is_empty() {
+                leaf.touch_drawn(&tenant_id, end_stamp);
+            }
             self.record_if_live(leaf, path_hash.map_or(sent, Naming::Newest));
         } else {
             let resume = current.map(|i| {
@@ -1842,6 +1859,19 @@ impl Tree {
             return false;
         }
         true
+    }
+
+    /// Stamps the node a text ends at, or attaches and counts `tenant_id` there with that stamp: an
+    /// eviction beside the insert would take a holder with an older one. The caller holds the
+    /// parent's child entry, so only another fused insert of the tenant can attach it meanwhile.
+    fn attach_end(&self, node: &Node, tenant_id: &TenantKey, size: usize, epoch: u64) {
+        if !node.touch_drawn(tenant_id, epoch) {
+            hook!(on_end_attach);
+            self.add_tenant_chars(tenant_id, size);
+            if !node.tenant_last_access_time.upsert_max(tenant_id, epoch) {
+                self.sub_tenant_chars(tenant_id, size);
+            }
+        }
     }
 
     /// A row debited to zero leaves once the root stops listing the tenant, which only a removal

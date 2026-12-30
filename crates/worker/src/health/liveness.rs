@@ -8,14 +8,14 @@
 //! This module turns those failures into a routing veto and clears it on the
 //! first successful contact.
 //!
-//! Two vetoes, both read by routing through [`Worker::stall_reason`]
-//! (the second reached by two rules):
+//! [`on_request_transport_failure`] takes a worker out for a fixed time. Two vetoes end by a rule.
+//! Routing reads all three through [`Worker::stall_reason`] (the second veto reached by two rules):
 //!
 //! - **unreachable**: a connection failure (load poll, KV event stream) while
-//!   nothing has been heard from the worker for the stall threshold. Any
-//!   successful contact clears it. Health probes count as contact when they
-//!   pass; a failed probe is left to the health state machine, because probe
-//!   timeouts on a slow but streaming worker are not unreachability.
+//!   nothing has been heard from the worker for the stall threshold. A contact on the connection
+//!   that failed clears it. Health probes count as contact when they pass; a failed probe is left
+//!   to the health state machine, because probe timeouts on a slow but streaming worker are not
+//!   unreachability.
 //! - **wedged**: the worker still answers polls but has produced no token or
 //!   completion for the wedge bound while it holds in-flight requests and
 //!   its waiting queue grows. Progress clears it; so does an empty pile (the
@@ -142,6 +142,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::runtime::Handle;
 use tracing::{info, warn};
 
 use crate::{
@@ -160,6 +161,9 @@ const DEFAULT_UNREACHABLE_TRIAL: Duration = Duration::from_secs(30);
 const TRIAL_CAUSE: &str = "unreachable trial";
 
 pub(crate) const SWEEP_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Past [`DEFAULT_STALL`] and a sweep: by default, a dead worker is vetoed before this ends.
+pub(crate) const COOLDOWN_MS: u64 = 2_500;
 
 /// This many in flight with no token for the wedge threshold is a wedge even when nothing new
 /// arrives; fewer could be a long prefill.
@@ -658,7 +662,7 @@ pub fn is_connection_code(code: tonic::Code) -> bool {
 }
 
 fn stall_reason_of(worker: &Arc<dyn Worker>, state: Option<&WorkerRuntime>) -> Option<StallReason> {
-    state.map_or_else(|| worker.stall_reason(), WorkerRuntime::stall_reason)
+    state.map_or_else(|| worker.stall_reason(), WorkerRuntime::liveness_veto)
 }
 
 fn is_superseded(worker: &Arc<dyn Worker>) -> bool {
@@ -741,9 +745,28 @@ pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
+/// A record of the worker's came over a sibling's connection: it is fresh, and an `Unreachable`
+/// veto ends unless a failure of its own transport holds it.
+pub(crate) fn on_sibling_record(worker: &Arc<dyn Worker>) {
+    if let Some(state) = worker.runtime_state() {
+        with_live_worker(&state, worker, true, |target| {
+            state.note_sibling_contact();
+            clear_unreachable_on_contact(target, Some(&state));
+        });
+    }
+}
+
+/// The engine refused the sibling's stream that the worker's records come on: the sweep vetoes the
+/// worker once it is silent, until the next record or contact.
+pub(crate) fn on_sibling_refused(worker: &Arc<dyn Worker>) {
+    if let Some(state) = worker.runtime_state() {
+        with_live_worker(&state, worker, false, |_| state.note_stream_refused());
+    }
+}
+
 /// Whether the worker has an unresolved primary transport failure or `Unreachable` veto.
 pub(crate) fn needs_recovery(worker: &Arc<dyn Worker>) -> bool {
-    worker.stall_reason() == Some(StallReason::Unreachable)
+    stall_reason_of(worker, worker.runtime_state().as_deref()) == Some(StallReason::Unreachable)
         || worker
             .runtime_state()
             .is_some_and(|state| state.transport_failure_pending())
@@ -756,7 +779,7 @@ fn with_live_worker(
     f: impl FnOnce(&Arc<dyn Worker>),
 ) -> bool {
     match worker.as_any().downcast_ref::<BasicWorker>() {
-        Some(basic) => basic.with_liveness_target(runtime, worker, need_target, f),
+        Some(basic) => basic.with_liveness_target(runtime, worker, need_target, true, f),
         None => {
             f(worker);
             true
@@ -869,6 +892,81 @@ fn on_contact_failed_on(
     }
 }
 
+/// Takes `worker` out of routing after a request failed with its transport, whatever was last heard
+/// from it. A timer brings it back 2.5 seconds later, with its breaker and its stall veto as they
+/// were; without a Tokio runtime to run one, the worker stays in. Call it while the request still
+/// counts on the worker, or a request that waits for that place is sent to a dead one.
+pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static str) {
+    let (Some(basic), Some(rt), Ok(tokio)) = (
+        worker.as_any().downcast_ref::<BasicWorker>(),
+        worker.runtime_state(),
+        Handle::try_current(),
+    ) else {
+        return;
+    };
+    let _defer = WorkerRuntime::defer_readiness_notifications();
+    let mut timer = CooldownTimer(None);
+    {
+        let _liveness = rt.liveness_lock();
+        basic.with_liveness_target(&rt, worker, true, true, |target| {
+            let _in_flight = rt.begin_routing_mutation();
+            if rt.extend_transport_cooldown() {
+                timer.0 = Some((Arc::clone(worker), Arc::clone(&rt)));
+                if let Some(basic) = target.as_any().downcast_ref::<BasicWorker>() {
+                    basic.notify_stall_changed();
+                }
+            }
+        });
+    }
+    if timer.0.is_some() {
+        // Outside the lock: a runtime that is shut down drops the timer at once, which takes it.
+        tokio.spawn(timer.run());
+        warn!(
+            worker_url = %worker.redacted_url(),
+            cause,
+            "Worker out of routing after a request failed with its transport"
+        );
+    }
+}
+
+/// The timer of a cooldown, empty once it has no more work. Dropped with its Tokio runtime, it ends
+/// the cooldown early: nobody else would.
+struct CooldownTimer(Option<(Arc<dyn Worker>, Arc<WorkerRuntime>)>);
+
+impl CooldownTimer {
+    async fn run(mut self) {
+        while let Some(left) = self.end(false) {
+            tokio::time::sleep(left).await;
+        }
+    }
+
+    fn end(&mut self, cut: bool) -> Option<Duration> {
+        let _defer = WorkerRuntime::defer_readiness_notifications();
+        let (worker, rt) = self.0.take()?;
+        let _liveness = rt.liveness_lock();
+        let _in_flight = rt.begin_routing_mutation();
+        if let Some(left) = rt.end_transport_cooldown(cut) {
+            drop((_in_flight, _liveness));
+            self.0 = Some((worker, rt));
+            return Some(left);
+        }
+        if let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() {
+            basic.with_liveness_target(&rt, &worker, true, false, |target| {
+                if let Some(basic) = target.as_any().downcast_ref::<BasicWorker>() {
+                    basic.notify_stall_changed();
+                }
+            });
+        }
+        None
+    }
+}
+
+impl Drop for CooldownTimer {
+    fn drop(&mut self) {
+        self.end(true);
+    }
+}
+
 pub(crate) fn sweep(worker: &Arc<dyn Worker>) {
     let (stall, wedge, stale) = thresholds();
     sweep_with(worker, stall, wedge, stale);
@@ -890,15 +988,13 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
     let _liveness = state.map(WorkerRuntime::liveness_lock);
     let load = state.map_or(0, WorkerRuntime::tracked_load);
     let previous_load = state.map_or(0, |state| state.swap_load_sample(load));
-    let contact_age = state.map_or(Duration::ZERO, WorkerRuntime::contact_age);
-    let silent_after_failure =
-        state.is_some_and(WorkerRuntime::transport_failure_pending) && stalled(contact_age, stall);
+    let silent_after_failure = state.is_some_and(|state| state.silent_since_failure(stall));
     let records_stopped = records_stopped(
         state.is_some_and(WorkerRuntime::pushes_load_records),
         state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age),
         stale,
     );
-    match worker.stall_reason() {
+    match stall_reason_of(worker, state) {
         Some(u @ StallReason::Unreachable) => {
             if let Some(s) = state.filter(|s| {
                 worker.metadata().health_config.disable_health_check
@@ -1015,7 +1111,7 @@ pub fn on_token_contact_on(runtime: &WorkerRuntime, worker: &Arc<dyn Worker>, no
         if !is_of_same_engine(target, runtime) {
             return;
         }
-        match runtime.stall_reason() {
+        match runtime.liveness_veto() {
             Some(StallReason::Unreachable) if !runtime.contact_failure_active() => {
                 set(target, Some(runtime), None, "contact");
                 drop(liveness);
@@ -1054,7 +1150,7 @@ pub(crate) fn retire_engine_stall_if(
     }
     if state.engine_stalled() {
         state.note_engine_stall(false);
-        if state.stall_reason() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
+        if state.liveness_veto() == Some(StallReason::Wedged) && state.tracked_load() == 0 {
             set(worker, Some(&state), None, cause);
         }
     }
@@ -1291,7 +1387,7 @@ fn set(
     reason: Option<StallReason>,
     cause: &'static str,
 ) {
-    let previous = worker.stall_reason();
+    let previous = stall_reason_of(worker, state);
     if !worker.set_stall(reason) {
         return;
     }

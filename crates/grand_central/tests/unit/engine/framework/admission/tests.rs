@@ -5964,6 +5964,7 @@ fn retiring_a_room_on_join_defers_host_waker_drop_until_after_kept_unlocks() {
                 let _guard = self.admitted.kept.lock();
                 self.reentered.store(true, SeqCst);
             }
+            panic!("waker drop");
         }
     }
 
@@ -6059,7 +6060,10 @@ fn retiring_a_room_on_join_defers_host_waker_drop_until_after_kept_unlocks() {
         "retired room host waker must never drop under kept"
     );
 
-    drop(deferred);
+    deferred.panic = Some(Box::new("list"));
+    let raised = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(deferred)));
+    let panic = raised.expect_err("the first panic is raised");
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"list"));
     assert!(
         dropped.load(SeqCst),
         "dropping DeferredDrops must drop the retired room and its waker"
@@ -6145,11 +6149,14 @@ fn panicking_subscriber_during_retirement_logging_preserves_surviving_room_index
 
     let unwound = catch_unwind(AssertUnwindSafe(|| {
         let _kept = subscribe(subscriber);
-        let _ = admitted.swept(&clock, now + Duration::from_secs(1));
+        let (mut deferred, _) = admitted.swept(&clock, now + Duration::from_secs(1));
+        deferred.panic = Some(Box::new("list"));
     }));
-    assert!(
-        unwound.is_err(),
-        "panicking tracing subscriber must unwind during say_retired"
+    let panic = unwound.expect_err("the first panic is raised");
+    assert_eq!(
+        panic.downcast_ref::<&str>(),
+        Some(&"list"),
+        "a tracing subscriber's panic during say_retired must not replace the first"
     );
     assert!(!armed.load(SeqCst));
 

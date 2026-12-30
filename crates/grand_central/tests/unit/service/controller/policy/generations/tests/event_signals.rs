@@ -1210,6 +1210,51 @@ async fn reconcile_signals_restarts_stream_when_events_return_mid_pass_after_res
 }
 
 #[tokio::test]
+async fn an_event_of_a_replaced_worker_leaves_a_waiting_upgrade_to_its_successor() {
+    let r = Replica::new();
+    let url = "grpc://127.0.0.1:49075";
+    let current = || {
+        let registry = r.objects.registry();
+        let id = registry.get_id_by_url(url).expect("the worker's id");
+        (id, registry.get_by_url(url).expect("the worker"))
+    };
+    r.lay_grpc(url, Role::Single);
+    let replaced = current();
+    let row = r.lay_grpc(url, Role::Single);
+    let successor = current();
+    assert!(!Arc::ptr_eq(&replaced.1, &successor.1), "a new object");
+
+    let (feed, host) = KvFeed::with_host(Arc::clone(&r.objects));
+    let monitor = Arc::new(WorkerMonitor::new(
+        Arc::clone(r.objects.registry()),
+        Arc::new(LoadReaders::Blind),
+        1,
+        false,
+        false,
+    ));
+    feed.set_loads_wanted(&monitor);
+    let mut told = HashSet::new();
+    feed.reconcile_for_test(&mut told, &mut JoinSet::new())
+        .await;
+    let loads = feed.collector().slot_ids(url).await.0;
+    assert!(loads.is_some(), "the successor streams its loads");
+
+    // Both registrations are still to be read when the reload asks for events.
+    yaml(&r.generations, cache_aware_yaml()).expect("gen 1 cache_aware");
+    feed.reconcile_signals_before_events_for_test(&mut told, vec![replaced, successor])
+        .await;
+    timeout(WAIT, async {
+        while !host.sink().has_feed(row) {
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the successor's stream carries events");
+    assert_ne!(feed.collector().slot_ids(url).await.0, loads);
+    feed.collector().stop().await;
+}
+
+#[tokio::test]
 async fn kv_feed_run_wakes_again_when_events_return_mid_reconcile_pass() {
     let r = Replica::new();
     let url_a = "grpc://127.0.0.1:49081";
@@ -1256,7 +1301,7 @@ async fn kv_feed_run_wakes_again_when_events_return_mid_reconcile_pass() {
             .await
             .expect("engine B opens events stream and sink feed");
 
-            // Park the first engine mid-pass after take_signals_reset() ran.
+            // Park both engines mid-pass after take_signals_reset() ran.
             let permits = SINK_REMOVAL_PERMITS
                 .acquire_many(MAX_CONCURRENT_SINK_REMOVALS as u32)
                 .await
@@ -1266,7 +1311,7 @@ async fn kv_feed_run_wakes_again_when_events_return_mid_reconcile_pass() {
             timeout(WAIT, async {
                 loop {
                     if feed.collector().slot_ids(url_a).await == (None, Some(slot_a))
-                        || feed.collector().slot_ids(url_b).await == (None, Some(slot_b))
+                        && feed.collector().slot_ids(url_b).await == (None, Some(slot_b))
                     {
                         break;
                     }
@@ -1274,7 +1319,7 @@ async fn kv_feed_run_wakes_again_when_events_return_mid_reconcile_pass() {
                 }
             })
             .await
-            .expect("first engine parked in Events -> Loads teardown mid-pass");
+            .expect("neither engine's Events -> Loads teardown waits for the other's");
 
             yaml(&r.generations, cache_aware_yaml()).expect("gen 3 cache_aware");
             drop(permits);
