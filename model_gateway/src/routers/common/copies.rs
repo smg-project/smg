@@ -93,6 +93,7 @@ impl Drop for LiveMirror {
 pub(crate) struct Copies {
     engine: &'static InProcess,
     workers: Arc<WorkerRegistry>,
+    trees: Arc<std::sync::OnceLock<Arc<CopyTrees>>>,
     places: Semaphore,
     bytes: Semaphore,
 }
@@ -123,7 +124,7 @@ impl Copies {
         if spec.needs().sent_prefixes {
             CopyTrees::lend(&trees, document, spec.block_size(), &workers);
         }
-        let caches = EngineCaches::of(events, trees, false);
+        let caches = EngineCaches::of(events, Arc::clone(&trees), false);
         let caches = caches.map(|caches| Arc::new(caches) as Arc<dyn CacheIndexes>);
         let members = Arc::clone(&workers) as Arc<dyn Members>;
         let (engine, task) = InProcess::start(spec, WorkerData::of(members, loads, caches));
@@ -131,8 +132,16 @@ impl Copies {
         Self {
             engine,
             workers,
+            trees,
             places: Semaphore::new(MAX_COPIES),
             bytes: Semaphore::new(MAX_COPY_BYTES),
+        }
+    }
+
+    pub(crate) fn clear_cache(&self, worker_urls: &[String]) {
+        self.engine.forget_prefixes(worker_urls);
+        if let Some(trees) = self.trees.get() {
+            trees.forget_workers(worker_urls);
         }
     }
 
@@ -202,10 +211,9 @@ impl RequestCopy {
         mut cut_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         use crate::routers::http::{answer_times::AnswerTimes, stream_failure::UpstreamCut};
-        // The client's key may be the live worker's, and the trace is the live request's.
-        for left_out in [AUTHORIZATION.as_str(), "traceparent", "tracestate"] {
-            self.headers.remove(left_out);
-        }
+        // The client's key may be the live worker's; keep other headers intact for placement so
+        // the copies' engine sees the same view as the live engine (including `tracestate`).
+        self.headers.remove(AUTHORIZATION);
         let headers = Some(&self.headers);
         let inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
@@ -245,16 +253,21 @@ impl RequestCopy {
         let key = policies
             .sticky_key(headers, inputs.rid_key)
             .map(str::to_owned);
+        drop((self.routing, self.rid));
         let outbound = Outbound::worker(worker.as_ref(), self.route);
         let request = outbound.client().post(outbound.url());
         let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        drop((self.routing, self.rid));
         let body = Held {
             body: self.body,
             _bytes: bytes,
         };
         let request = attach_sized_body(request, Bytes::from_owner(body));
-        let request = apply_forwarded_request_headers(request, headers, worker.api_key());
+        // The trace is the live request's: strip it only after placement, before forwarding.
+        for left_out in ["traceparent", "tracestate"] {
+            self.headers.remove(left_out);
+        }
+        let request =
+            apply_forwarded_request_headers(request, Some(&self.headers), worker.api_key());
         drop(self.headers);
         let mut _load = None;
         let answered = async {
