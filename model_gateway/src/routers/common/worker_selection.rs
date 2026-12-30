@@ -36,6 +36,7 @@ pub struct WorkerSelector<'a> {
 pub use smg_external_router::worker::SelectWorkerRequest;
 
 const MODEL_REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REFRESH_PAGES: usize = 64;
 
 /// Callers hold the shared prewarm refresh for its duration, so results do not outlive requests and
 /// a waiting caller can take over when the initiator disconnects.
@@ -377,51 +378,85 @@ async fn refresh_worker_models(
     worker: &Arc<dyn Worker>,
     auth_header: Option<&HeaderValue>,
 ) -> Result<(), ()> {
+    use rustc_hash::FxHashSet;
+    use serde_json::Value;
+
     let Ok(client) = try_http_client(worker.as_ref()) else {
         return Err(());
     };
     let url = worker.endpoint_url("/v1/models");
-    let mut backend_req = client.get(&url);
-
+    let shown = Endpoint::redacted_str(&url);
     let worker_auth = auth_header.cloned().or_else(|| {
         worker
             .api_key()
             .and_then(|k| HeaderValue::from_str(&format!("Bearer {k}")).ok())
     });
-    if let Some(ref auth) = worker_auth {
-        backend_req = apply_provider_headers(backend_req, &url, Some(auth));
-    }
+    let (mut all_cards, mut seen_ids, mut seen_cursors) =
+        (Vec::new(), FxHashSet::default(), FxHashSet::default());
+    let (mut after_id, mut complete) = (None::<String>, true);
 
+    for _ in 0..MAX_REFRESH_PAGES {
+        let json =
+            fetch_models_page(&client, &url, worker_auth.as_ref(), after_id.as_deref()).await?;
+        let data = json.get("data").and_then(Value::as_array).ok_or(())?;
+        let page_cards = ListModelsResponse::parse_upstream(&json, None);
+        complete &= data.len() == page_cards.len();
+        let has_more = match json.get("has_more") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or(())?,
+        };
+        let next = has_more.then(|| {
+            json.get("last_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| page_cards.last().map(|c| c.id.as_str()))
+                .map(str::to_owned)
+        });
+        all_cards.extend(
+            page_cards
+                .into_iter()
+                .filter(|c| seen_ids.insert(c.id.clone())),
+        );
+        if !has_more {
+            if !all_cards.is_empty() {
+                let model_cards = preserve_card_metadata(worker.as_ref(), all_cards);
+                tracing::info!(
+                    "Model refresh: found {} models from {shown}",
+                    model_cards.len()
+                );
+                registry.refresh_models(worker, model_cards);
+            }
+            return if complete { Ok(()) } else { Err(()) };
+        }
+        let cursor = next.flatten().filter(|c| seen_cursors.insert(c.clone()));
+        after_id = Some(cursor.ok_or(())?);
+    }
+    tracing::warn!("Model refresh exceeded {MAX_REFRESH_PAGES} pages from {shown}");
+    Err(())
+}
+
+async fn fetch_models_page(
+    client: &reqwest::Client,
+    url: &str,
+    auth: Option<&HeaderValue>,
+    after_id: Option<&str>,
+) -> Result<serde_json::Value, ()> {
+    let mut parsed = url::Url::parse(url).map_err(|_| ())?;
+    if let Some(cursor) = after_id {
+        parsed.query_pairs_mut().append_pair("after_id", cursor);
+    }
+    let mut backend_req = client.get(parsed.as_str());
+    if let Some(auth) = auth {
+        backend_req = apply_provider_headers(backend_req, url, Some(auth));
+    }
     match backend_req.send().await {
         Ok(response) if response.status().is_success() => {
             match response.json::<serde_json::Value>().await {
-                Ok(json) => {
-                    let data = json
-                        .get("data")
-                        .and_then(serde_json::Value::as_array)
-                        .ok_or(())?;
-                    let model_cards = ListModelsResponse::parse_upstream(&json, None);
-
-                    let complete = data.len() == model_cards.len();
-                    if !model_cards.is_empty() {
-                        let model_cards = preserve_card_metadata(worker.as_ref(), model_cards);
-                        tracing::info!(
-                            "Model refresh: found {} models from {}",
-                            model_cards.len(),
-                            Endpoint::redacted_str(&url)
-                        );
-                        registry.refresh_models(worker, model_cards);
-                    }
-                    if complete {
-                        Ok(())
-                    } else {
-                        Err(())
-                    }
-                }
+                Ok(json) => Ok(json),
                 Err(e) => {
                     tracing::warn!(
                         "Failed to parse models response from {}: {}",
-                        Endpoint::redacted_str(&url),
+                        Endpoint::redacted_str(url),
                         e.without_url()
                     );
                     Err(())
@@ -432,14 +467,14 @@ async fn refresh_worker_models(
             tracing::debug!(
                 "Model refresh returned non-success status {} from {}",
                 response.status(),
-                Endpoint::redacted_str(&url)
+                Endpoint::redacted_str(url)
             );
             Err(())
         }
         Err(e) => {
             tracing::warn!(
                 "Failed to fetch models from backend {}: {}",
-                Endpoint::redacted_str(&url),
+                Endpoint::redacted_str(url),
                 e.without_url()
             );
             Err(())
@@ -3754,6 +3789,206 @@ mod tests {
     }
 
     #[cfg(feature = "provider-openai")]
+    #[tokio::test]
+    async fn paginated_model_refresh_collects_all_pages_and_keeps_declared_aliases_and_providers() {
+        use std::sync::Mutex;
+
+        use axum::{
+            extract::Query,
+            http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+            routing::get,
+            Json, Router,
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::<(Option<String>, Vec<String>)>::new()));
+        let recorded = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1/models",
+            get(
+                move |headers: HeaderMap, Query(params): Query<std::collections::HashMap<String, String>>| {
+                    let recorded = Arc::clone(&recorded);
+                    async move {
+                        let cursor = params.get("after_id").cloned();
+                        recorded
+                            .lock()
+                            .expect("seen lock")
+                            .push((cursor.clone(), recorded_credentials(&headers)));
+                        match cursor.as_deref() {
+                            None => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-a"}],
+                                "has_more": true,
+                                "last_id": "claude-a"
+                            }))),
+                            Some("claude-a") => Ok(Json(serde_json::json!({
+                                "data": [
+                                    {"id": "claude-a"},
+                                    {"id": "claude-b"},
+                                    {"id": "claude-new"}
+                                ],
+                                "has_more": false,
+                                "last_id": "claude-new"
+                            }))),
+                            _ => Err(StatusCode::BAD_REQUEST),
+                        }
+                    }
+                },
+            ),
+        );
+        let (addr, server) = spawn_stub_server(app).await;
+        let url = format!("http://{addr}");
+        let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "runtime_type": "external",
+            "models": [
+                {"id": "claude-a", "aliases": ["alias-p1"], "provider": "anthropic"},
+                {"id": "claude-b", "aliases": ["alias-p2"], "provider": "anthropic"},
+                {"id": "retired-model", "aliases": ["alias-retired"], "provider": "anthropic"}
+            ],
+        }))
+        .expect("proxy spec");
+        let registry = WorkerRegistry::new();
+        registry
+            .register(Arc::new(
+                BasicWorkerBuilder::from_spec(spec)
+                    .health_config(no_health_check())
+                    .build(),
+            ))
+            .expect("register");
+
+        let selector = WorkerSelector::new(&registry);
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer caller-key"));
+        let found = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "claude-new",
+                headers: Some(&headers),
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect("page-2 model found after paginated refresh");
+        assert_eq!(found.url(), url);
+
+        for (model, expected) in [
+            ("alias-p1", Some(ProviderType::Anthropic)),
+            ("claude-b", Some(ProviderType::Anthropic)),
+            ("alias-p2", Some(ProviderType::Anthropic)),
+        ] {
+            let picked = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: model,
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{model} must survive paginated refresh"));
+            assert_eq!(picked.url(), url, "{model}");
+            assert_eq!(
+                picked.effective_provider_for_model(model),
+                expected,
+                "{model}"
+            );
+        }
+
+        assert_eq!(
+            *seen.lock().expect("seen lock"),
+            [
+                (None, vec!["authorization=Bearer caller-key".to_owned()]),
+                (
+                    Some("claude-a".to_owned()),
+                    vec!["authorization=Bearer caller-key".to_owned()]
+                ),
+            ]
+        );
+
+        let retired = selector
+            .select_worker(&SelectWorkerRequest {
+                model_id: "alias-retired",
+                router: Some(known::ANTHROPIC),
+                ..Default::default()
+            })
+            .await
+            .expect_err("retired alias absent from all pages must not survive");
+        server.abort();
+        assert_eq!(retired.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn truncated_paginated_refresh_leaves_declared_cards_and_aliases_intact() {
+        use axum::{extract::Query, http::StatusCode, routing::get, Json, Router};
+
+        for case in ["page2-500", "looping-cursor", "missing-cursor"] {
+            let app = Router::new().route(
+                "/v1/models",
+                get(
+                    move |Query(params): Query<std::collections::HashMap<String, String>>| async move {
+                        let cursor = params.get("after_id").map(String::as_str);
+                        match (case, cursor) {
+                            ("page2-500", None) => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-a"}],
+                                "has_more": true,
+                                "last_id": "claude-a"
+                            }))),
+                            ("page2-500", Some(_)) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+                            ("looping-cursor", _) => Ok(Json(serde_json::json!({
+                                "data": [{"id": "claude-a"}],
+                                "has_more": true,
+                                "last_id": "stuck"
+                            }))),
+                            ("missing-cursor", _) => Ok(Json(serde_json::json!({
+                                "data": [],
+                                "has_more": true
+                            }))),
+                            _ => Err(StatusCode::BAD_REQUEST),
+                        }
+                    },
+                ),
+            );
+            let (addr, server) = spawn_stub_server(app).await;
+            let url = format!("http://{addr}");
+            let spec: WorkerSpec = serde_json::from_value(serde_json::json!({
+                "url": url,
+                "runtime_type": "external",
+                "models": [
+                    {"id": "claude-b", "aliases": ["fast-b"], "provider": "anthropic"}
+                ],
+            }))
+            .expect("proxy spec");
+            let registry = WorkerRegistry::new();
+            registry
+                .register(Arc::new(
+                    BasicWorkerBuilder::from_spec(spec)
+                        .health_config(no_health_check())
+                        .build(),
+                ))
+                .expect("register");
+            let selector = WorkerSelector::new(&registry);
+
+            let refusal = selector
+                .select_worker(&SelectWorkerRequest {
+                    model_id: "missing-model",
+                    router: Some(known::ANTHROPIC),
+                    ..Default::default()
+                })
+                .await
+                .expect_err("truncated refresh must fail closed");
+            assert_eq!(status_and_code(&refusal), INVENTORY_UNAVAILABLE, "{case}");
+
+            for model in ["claude-b", "fast-b"] {
+                let kept = selector
+                    .select_worker(&SelectWorkerRequest {
+                        model_id: model,
+                        router: Some(known::ANTHROPIC),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_or_else(|_| panic!("{case}: {model} must stay routable"));
+                assert_eq!(kept.url(), url, "{case}: {model}");
+            }
+            server.abort();
+        }
+    }
+
     #[tokio::test]
     async fn refresh_preserves_configured_aliases_for_surviving_canonical_models() {
         use axum::{http::StatusCode, routing::get, Json, Router};
