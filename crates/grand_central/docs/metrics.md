@@ -623,29 +623,31 @@ It is read from the engine at each scrape.
 
 ### Copies of a shadow
 
-Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow) on streamed requests, by `model`, `binding` and `side` (`live` or `shadow`).
-Both sides are recorded only for streamed requests whose copy was sent.
+Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow), by `model`, `binding` and `side` (`live` or `shadow`).
+Both sides are recorded only for requests whose copy was sent and compared.
 `binding` is the binding's position in the policy spec from 0, and `15` stands for every binding from the sixteenth on.
 
 | Series | What it holds |
 |---|---|
-| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for copied streamed requests, where `outcome` is `ok`, `error` or `cut`. |
+| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for compared copies, where `outcome` is `ok`, `error` or `cut`. |
 | `smg_mirror_first_token_seconds{model,binding,side}` | Time to first token of clean streamed answers, on the fine first-token buckets. |
-| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean streamed answers, from each side's send. |
+| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean compared answers, streamed or collected, from each side's send. |
 
 When the live client leaves before its first send ends, the copy is cut too, and both sides count `cut` with no time.
 That holds even where the copy finished first.
 A copy cut by a worker change counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
-Non-streamed (collected) requests are still copied and cut with the client, but are not recorded in these three series (#15050).
+A collected (non-streamed) copy pre-charges 64 KiB from the 64 MiB bound for error inspection.
+If either side's collected 2xx body exceeds 64 KiB, neither side is recorded above, and `answer_too_large` counts once below.
 
-`smg_mirror_dropped_total{binding,reason}` counts copies the gateway did not send or ended early from a worker error or replacement.
-Client disconnects are not counted here: one after a streamed copy was sent counts `cut` above, and any other is not counted.
+`smg_mirror_dropped_total{binding,reason}` counts copies the gateway did not send, ended early from a worker error or replacement, or skipped as oversized.
+Client disconnects are not counted here: one after a copy was sent counts `cut` above, and one before send is not counted.
 A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
 
 | `reason` | What happened |
 |---|---|
 | `too_many` | 1,024 copies were in flight. |
-| `too_many_bytes` | The bodies, prompts, headers and request ids that the copies hold would pass 64 MiB. |
+| `too_many_bytes` | The bodies, prompts, headers, request ids and collected inspection charges that the copies hold would pass 64 MiB. |
+| `answer_too_large` | A collected 2xx answer on either side exceeded 64 KiB, so the pair was not compared. |
 | `no_worker` | No worker of the `shadow` can take a request. |
 | `refused` | The profile refused the copy, or the request names a live worker. |
 | `stale_tls` | The worker's client was built under an `InferencePool`'s `BackendTLSPolicy` that has since been rotated or removed. |

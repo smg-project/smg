@@ -35,12 +35,15 @@ use crate::{
 
 const MAX_COPIES: usize = 1024;
 const MAX_COPY_BYTES: usize = 64 << 20;
+/// Maximum collected 2xx body size compared on `smg_mirror_*`; pre-charged from `copies.bytes`.
+pub(crate) const MAX_COLLECTED_INSPECT: usize = 64 << 10;
 
 pub(crate) type AnswerEnd = (&'static str, Option<(Option<Duration>, Duration)>);
 
 #[derive(Default)]
 struct PairState {
     sent: bool,
+    oversized: bool,
     live: Option<AnswerEnd>,
     shadow: Option<AnswerEnd>,
 }
@@ -48,7 +51,6 @@ struct PairState {
 struct MirrorPair {
     binding: u32,
     model: String,
-    compare: bool,
     cut: watch::Sender<bool>,
     state: parking_lot::Mutex<PairState>,
 }
@@ -56,10 +58,14 @@ struct MirrorPair {
 impl Drop for MirrorPair {
     fn drop(&mut self) {
         let s = self.state.get_mut();
-        if !s.sent || !self.compare {
+        if !s.sent {
             return;
         }
         let (live, cut) = (s.live.unwrap_or(("cut", None)), s.live.is_none());
+        if !cut && s.oversized {
+            Metrics::record_copy_dropped(self.binding, "answer_too_large");
+            return;
+        }
         let shadow = if cut {
             ("cut", None)
         } else {
@@ -78,6 +84,14 @@ impl LiveMirror {
     pub(crate) fn finish(mut self, end: AnswerEnd) {
         if let Some(pair) = self.0.take() {
             pair.state.lock().live = Some(end);
+        }
+    }
+
+    pub(crate) fn oversized(mut self) {
+        if let Some(pair) = self.0.take() {
+            let mut s = pair.state.lock();
+            s.oversized = true;
+            s.live = Some(("ok", None));
         }
     }
 }
@@ -141,6 +155,7 @@ impl Copies {
         &'static self,
         binding: u32,
         held: usize,
+        is_stream: bool,
         policies: &Arc<PolicyRegistry>,
         slot: &mut Option<LiveMirror>,
         copy: impl FnOnce() -> Option<RequestCopy>,
@@ -152,16 +167,24 @@ impl Copies {
         let Ok(bytes) = self.bytes.try_acquire_many(held) else {
             return Metrics::record_copy_dropped(binding, "too_many_bytes");
         };
+        let inspect = if is_stream {
+            None
+        } else {
+            let cap = u32::try_from(MAX_COLLECTED_INSPECT).unwrap_or(u32::MAX);
+            let Ok(permit) = self.bytes.try_acquire_many(cap) else {
+                return Metrics::record_copy_dropped(binding, "too_many_bytes");
+            };
+            Some(permit)
+        };
         let (Some(copy), policies) = (copy(), Arc::clone(policies)) else {
             return Metrics::record_copy_dropped(binding, "unjudged");
         };
+        debug_assert_eq!(copy.is_stream, is_stream);
         let (cut, cut_rx) = watch::channel(false);
-        let (model, compare) = (copy.model.clone(), copy.is_stream);
-        let state = PairState::default().into();
+        let (model, state) = (copy.model.clone(), PairState::default().into());
         let pair = Arc::new(MirrorPair {
             binding,
             model,
-            compare,
             cut,
             state,
         });
@@ -172,7 +195,8 @@ impl Copies {
         )]
         tokio::spawn(async move {
             let _place = place;
-            if let Err(reason) = copy.run(self, &policies, bytes, pair, cut_rx).await {
+            let ran = copy.run(self, &policies, bytes, inspect, pair, cut_rx);
+            if let Err(reason) = ran.await {
                 Metrics::record_copy_dropped(binding, reason);
             }
         });
@@ -198,10 +222,14 @@ impl RequestCopy {
         copies: &'static Copies,
         policies: &PolicyRegistry,
         bytes: SemaphorePermit<'static>,
+        _inspect: Option<SemaphorePermit<'static>>,
         pair: Arc<MirrorPair>,
         mut cut_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
-        use crate::routers::http::{answer_times::AnswerTimes, stream_failure::UpstreamCut};
+        use crate::routers::http::{
+            answer_times::{states_failure, AnswerTimes},
+            stream_failure::UpstreamCut,
+        };
         // The client's key may be the live worker's, and the trace is the live request's.
         for left_out in [AUTHORIZATION.as_str(), "traceparent", "tracestate"] {
             self.headers.remove(left_out);
@@ -276,11 +304,32 @@ impl RequestCopy {
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
             let sse = ok && self.is_stream && ct.is_none_or(names_event_stream);
+            let fits_len = answer
+                .content_length()
+                .is_none_or(|n| n <= MAX_COLLECTED_INSPECT as u64);
+            let (mut body, mut keep) = (Vec::new(), ok && !self.is_stream && fits_len);
             while let Some(chunk) = answer.chunk().await? {
                 if let Some(t) = times.as_mut().filter(|_| sse) {
                     t.read(&chunk);
+                } else if keep && body.len() + chunk.len() <= MAX_COLLECTED_INSPECT {
+                    if body.capacity() < body.len() + chunk.len() {
+                        let target = answer
+                            .content_length()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|&n| {
+                                n >= body.len() + chunk.len() && n <= MAX_COLLECTED_INSPECT
+                            })
+                            .unwrap_or(MAX_COLLECTED_INSPECT);
+                        body.reserve_exact(target - body.len());
+                    }
+                    body.extend_from_slice(&chunk);
+                } else if keep {
+                    (body, keep) = (Vec::new(), false);
                 }
             }
+            let oversized = ok && !self.is_stream && !keep;
+            let ok = ok && (self.is_stream || oversized || !states_failure(&body));
+            drop(body);
             let end = match (ok, self.is_stream, sse) {
                 (false, _, _) => ("error", None),
                 (true, true, false) => ("ok", None),
@@ -289,7 +338,7 @@ impl RequestCopy {
                     None => ("error", None),
                 },
             };
-            Ok::<_, reqwest::Error>(Some((status, end)))
+            Ok::<_, reqwest::Error>(Some((status, end, oversized)))
         };
         // Other labels stand on another worker object under the same URL.
         let replaced = async {
@@ -308,14 +357,27 @@ impl RequestCopy {
                 Err(error) => Err(UpstreamCut::of(&error).status()),
             },
         };
-        let status = answered.as_ref().map_or_else(|&s| s, |&(s, _)| s);
+        let status = answered.as_ref().map_or_else(|&s| s, |&(s, _, _)| s);
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
         let record = || worker.record_outcome(status.as_u16());
         let current = copies.workers.with_current_worker(worker, record);
         current.ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
-        pair.state.lock().shadow = Some(answered.as_ref().map_or(("error", None), |&(_, e)| e));
-        answered.map(drop).map_err(|_| "send_failed")
+        let mut s = pair.state.lock();
+        match answered {
+            Ok((_, _, true)) => {
+                s.oversized = true;
+                Ok(())
+            }
+            Ok((_, end, false)) => {
+                s.shadow = Some(end);
+                Ok(())
+            }
+            Err(_) => {
+                s.shadow = Some(("error", None));
+                Err("send_failed")
+            }
+        }
     }
 }
 

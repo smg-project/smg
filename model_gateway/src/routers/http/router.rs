@@ -88,7 +88,7 @@ use crate::{
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             cache_namespace::CacheNamespace,
-            copies::{Copies, LiveMirror, RequestCopy},
+            copies::{Copies, LiveMirror, RequestCopy, MAX_COLLECTED_INSPECT},
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils,
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
@@ -1384,7 +1384,7 @@ impl Router {
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
                     let held = body.len() + head.sum::<usize>() + text;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
-                    return copies.send(binding, held, policies, slot, || {
+                    return copies.send(binding, held, attempt.is_stream, policies, slot, || {
                         (request.second_send() == SecondSend::Harmless).then(|| RequestCopy {
                             model: served.to_owned(),
                             route: attempt.route,
@@ -2386,6 +2386,9 @@ impl Router {
             {
                 Ok(body) => {
                     if status.is_success() {
+                        if body.len() > MAX_COLLECTED_INSPECT {
+                            source.skip_mirror_oversized();
+                        }
                         source.times.take_if(|_| states_failure(&body));
                         source.record_times(None);
                         // One reading for the tenant's metrics and for the

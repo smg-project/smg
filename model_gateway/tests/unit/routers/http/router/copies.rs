@@ -60,10 +60,6 @@ enum Does {
     AnswersWhenReleased,
     /// Answers a non-streamed 200 JSON body.
     AnswersJson,
-    /// Answers a non-streamed 200 JSON body with a top-level `error` object.
-    AnswersJsonError,
-    /// Answers a non-streamed 200 JSON body with `finish_reason: "abort"`.
-    AnswersJsonAbort,
     /// Sends a 200 JSON head with one chunk and never finishes the body.
     StallsJsonBody,
 }
@@ -133,20 +129,6 @@ async fn stub(does: Does) -> Stub {
                         return (
                             [(CONTENT_TYPE, "application/json")],
                             r#"{"choices":[{"message":{"content":"ok"}}]}"#,
-                        )
-                            .into_response();
-                    }
-                    Does::AnswersJsonError => {
-                        return (
-                            [(CONTENT_TYPE, "application/json")],
-                            r#"{"error":{"message":"boom"}}"#,
-                        )
-                            .into_response();
-                    }
-                    Does::AnswersJsonAbort => {
-                        return (
-                            [(CONTENT_TYPE, "application/json")],
-                            r#"{"choices":[{"message":{"content":"x"},"finish_reason":"abort"}]}"#,
                         )
                             .into_response();
                     }
@@ -595,17 +577,12 @@ fn a_copy_is_cut_when_the_client_leaves_before_the_live_head() {
         });
         let (live_url, trial_url) = urls.into_inner();
         assert!(dropped(&page).is_empty(), "{does:?}:\n{page}");
-        let expected = if stream {
-            vec![
-                mirror_answer("live", "cut", 1),
-                mirror_answer("shadow", "cut", 1),
-            ]
-        } else {
-            Vec::new()
-        };
         assert_eq!(
             mirror_rows(&page, "smg_mirror_answers_total{"),
-            expected,
+            [
+                mirror_answer("live", "cut", 1),
+                mirror_answer("shadow", "cut", 1),
+            ],
             "{does:?}"
         );
         assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
@@ -770,44 +747,441 @@ fn a_fast_copy_still_counts_cut_when_the_live_client_leaves_later() {
     assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
 }
 
+async fn collected_chat(router: &Router) -> Response {
+    let req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "stream": false,
+        "messages": [{ "role": "user", "content": "hello" }],
+    }))
+    .expect("a chat request");
+    router.route_chat(None, &tenant(), Arc::new(req), "m").await
+}
+
+async fn json_stub(body: String) -> Stub {
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let finished = Arc::<AtomicUsize>::default();
+    let closed = Arc::<AtomicUsize>::default();
+    let gate = Arc::new(Notify::new());
+    let (sent, ends) = (Arc::clone(&seen), Arc::clone(&finished));
+    let body = Arc::new(body);
+    let app =
+        axum::Router::new().fallback(axum::routing::any(move |headers: HeaderMap, _: Bytes| {
+            sent.lock().push(headers);
+            let (ends, body) = (Arc::clone(&ends), Arc::clone(&body));
+            async move {
+                ends.fetch_add(1, Ordering::SeqCst);
+                ([(CONTENT_TYPE, "application/json")], (*body).clone()).into_response()
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a local port");
+    let address = listener.local_addr().expect("its address");
+    #[expect(clippy::disallowed_methods, reason = "test server")]
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Stub {
+        url: format!("http://{address}"),
+        seen,
+        finished,
+        closed,
+        gate,
+    }
+}
+
 #[test]
-fn a_collected_json_failure_does_not_bias_the_comparison() {
-    // Non-streamed (collected) requests are copied and drained without buffering, and neither side
-    // records in the comparison series so identical 200 in-body failures cannot score differently.
-    for (live_does, trial_does) in [
-        (Does::AnswersJson, Does::AnswersJson),
-        (Does::AnswersJsonError, Does::AnswersJsonError),
-        (Does::AnswersJsonAbort, Does::AnswersJsonAbort),
-        (Does::AnswersJson, Does::Refuses),
+fn collected_answers_are_compared_within_the_bound() {
+    // Clean collected answers <= 64 KiB record ok + duration (and no first-token time).
+    for ok_body in [
+        r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+        r#"{"error":null,"choices":[{"message":{"content":"ok"}}]}"#,
+        r#"{"error":"","choices":[{"message":{"content":"ok"}}]}"#,
+        r#"{"error":[],"choices":[{"message":{"content":"ok"}}]}"#,
     ] {
         let page = page_of(async {
-            let (live, trial) = (stub(live_does).await, stub(trial_does).await);
+            let (live, trial) = (
+                json_stub(ok_body.to_owned()).await,
+                json_stub(ok_body.to_owned()).await,
+            );
             let router = two_sets(&live, &trial.url);
-            let req: ChatCompletionRequest = serde_json::from_value(json!({
-                "model": "m",
-                "stream": false,
-                "messages": [{ "role": "user", "content": "hello" }],
-            }))
-            .expect("a chat request");
-            let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
-            assert_eq!(answer.status(), StatusCode::OK);
+            assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
             until("copy ended", || {
                 free(copies_of(&router)) == (1024, 64 << 20)
             })
             .await;
             assert_eq!((live.seen(), trial.seen()), (1, 1));
         });
-        assert!(
-            dropped(&page).is_empty(),
-            "{live_does:?}/{trial_does:?}:\n{page}"
+        assert!(dropped(&page).is_empty(), "{ok_body}:\n{page}");
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", "ok", 1),
+                mirror_answer("shadow", "ok", 1),
+            ],
+            "{ok_body}"
         );
-        assert!(
-            mirror_rows(&page, "smg_mirror_answers_total{").is_empty(),
-            "{live_does:?}/{trial_does:?}:\n{page}"
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+            [
+                mirror_count("smg_mirror_duration_seconds", "live", 1),
+                mirror_count("smg_mirror_duration_seconds", "shadow", 1),
+            ],
+            "{ok_body}"
+        );
+        assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
+    }
+
+    // Every failure form `states_failure` knows gives identical `error` (no duration) on both sides.
+    for fail_body in [
+        r#"{"error":{"message":"boom"}}"#,
+        r#"{"error":"boom"}"#,
+        r#"{"error":[1]}"#,
+        r#"{"object":"error","message":"boom"}"#,
+        r#"{"type":"error","message":"boom"}"#,
+        r#"{"finish_reason":"abort"}"#,
+        r#"{"finish_reason":"error"}"#,
+        r#"{"finish_reason":{"type":"failed"}}"#,
+        r#"{"meta_info":{"finish_reason":{"type":"abort"}}}"#,
+        r#"{"choices":[{"message":{"content":"x"},"finish_reason":"abort"}]}"#,
+        r#"[{"text":"ok"},{"finish_reason":"abort"}]"#,
+        r#"{"object":"\u0065rror"}"#,
+        r#"{"choices":[{"finish_reason":"\u0061bor\u0074"}]}"#,
+        r#"{"error":"#,
+    ] {
+        let page = page_of(async {
+            let (live, trial) = (
+                json_stub(fail_body.to_owned()).await,
+                json_stub(fail_body.to_owned()).await,
+            );
+            let router = two_sets(&live, &trial.url);
+            assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+            until("copy ended", || {
+                free(copies_of(&router)) == (1024, 64 << 20)
+            })
+            .await;
+            assert_eq!((live.seen(), trial.seen()), (1, 1));
+        });
+        assert!(dropped(&page).is_empty(), "{fail_body}:\n{page}");
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", "error", 1),
+                mirror_answer("shadow", "error", 1),
+            ],
+            "{fail_body}"
         );
         assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
         assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
     }
+}
+
+#[test]
+fn an_oversized_collected_answer_on_either_side_skips_comparison_and_counts_once() {
+    let big = format!(
+        r#"{{"choices":[{{"message":{{"content":"{}"}}}}]}}"#,
+        "a".repeat(80 << 10)
+    );
+    let small = r#"{"choices":[{"message":{"content":"ok"}}]}"#.to_owned();
+    for (label, live_body, trial_body) in [
+        ("live_only", big.clone(), small.clone()),
+        ("shadow_only", small, big.clone()),
+        ("both", big.clone(), big),
+    ] {
+        let page = page_of(async {
+            let (live, trial) = (json_stub(live_body).await, json_stub(trial_body).await);
+            let router = two_sets(&live, &trial.url);
+            assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+            until("copy ended", || {
+                trial.finished.load(Ordering::SeqCst) == 1
+                    && free(copies_of(&router)) == (1024, 64 << 20)
+            })
+            .await;
+            assert_eq!((live.seen(), trial.seen()), (1, 1));
+        });
+        assert_eq!(
+            dropped(&page),
+            [dropped_as("answer_too_large", 1)],
+            "{label}:\n{page}"
+        );
+        assert!(
+            mirror_rows(&page, "smg_mirror_answers_total{").is_empty(),
+            "{label}:\n{page}"
+        );
+        assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+    }
+}
+
+#[test]
+fn a_chunked_collected_answer_without_content_length_is_bounded_and_judged() {
+    // Chunked (no Content-Length) fitting <= 64 KiB: ok and JSON abort are both judged symmetrically.
+    for (body, expected_outcome, has_dur) in [
+        (r#"{"choices":[{"message":{"content":"ok"}}]}"#, "ok", true),
+        (
+            r#"{"choices":[{"message":{"content":"x"},"finish_reason":"abort"}]}"#,
+            "error",
+            false,
+        ),
+    ] {
+        let mut server = GatedCollectedServer::start_chunked(body.as_bytes().to_vec(), Vec::new());
+        server.release();
+        let page = page_of(async {
+            let live = json_stub(body.to_owned()).await;
+            let router = two_sets(&live, &server.url);
+            assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+            until("copy freed", || {
+                free(copies_of(&router)) == (1024, 64 << 20)
+            })
+            .await;
+        });
+        assert!(dropped(&page).is_empty(), "{body}:\n{page}");
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            [
+                mirror_answer("live", expected_outcome, 1),
+                mirror_answer("shadow", expected_outcome, 1),
+            ]
+        );
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_duration_seconds_count{").len(),
+            if has_dur { 2 } else { 0 }
+        );
+        drop(server);
+    }
+
+    // Chunked (no Content-Length) exceeding 64 KiB (8 MiB): drops buffer at 64 KiB, stays bounded,
+    // drains to EOF, and counts answer_too_large once.
+    let mut prefix = Vec::with_capacity(8 << 20);
+    prefix.extend_from_slice(br#"{"choices":[{"message":{"content":""#);
+    prefix.resize(8 << 20, b'a');
+    let suffix = br#""},"finish_reason":"abort"}]}"#.to_vec();
+    let mut server = GatedCollectedServer::start_chunked(prefix, suffix);
+    let retained = parking_lot::Mutex::new(None);
+    let page = page_of(async {
+        let live = stub(Does::AnswersJson).await;
+        let router = two_sets(&live, &server.url);
+        let before = current_thread_retained();
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("chunked server wrote 8 MiB prefix and paused", || {
+            server.paused.load(Ordering::SeqCst)
+        })
+        .await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let during = current_thread_retained();
+        *retained.lock() = before.zip(during).map(|(b, d)| d.saturating_sub(b));
+        server.release();
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    if let Some(bytes) = retained.into_inner() {
+        assert!(
+            bytes < 2 << 20,
+            "chunked 8 MiB collected answer must drop buffer past 64 KiB ({bytes} B live)"
+        );
+    }
+    assert_eq!(dropped(&page), [dropped_as("answer_too_large", 1)]);
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+    drop(server);
+}
+
+#[test]
+fn a_fast_collected_copy_counts_cut_when_live_client_leaves() {
+    let big = format!(
+        r#"{{"choices":[{{"message":{{"content":"{}"}}}}]}}"#,
+        "a".repeat(80 << 10)
+    );
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::StallsJsonBody).await, json_stub(big).await);
+        let router = two_sets(&live, &trial.url);
+        {
+            let live_req = collected_chat(&router);
+            tokio::pin!(live_req);
+            tokio::select! {
+                _ = &mut live_req => panic!("stalled live worker must not finish"),
+                () = until("fast oversized copy finished", || {
+                    trial.finished.load(Ordering::SeqCst) == 1
+                        && free(copies_of(&router)) == (1024, 64 << 20)
+                }) => {}
+            }
+        }
+        until("live worker closed", || {
+            live.closed.load(Ordering::SeqCst) == 1
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "cut", 1),
+            mirror_answer("shadow", "cut", 1),
+        ]
+    );
+    assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+}
+
+#[test]
+fn collected_timeout_and_error_status_record_as_error_and_free_permits() {
+    // Shadow 503 error vs live 200 ok.
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::AnswersJson).await, stub(Does::Refuses).await);
+        let router = two_sets(&live, &trial.url);
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "error", 1),
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "live", 1)]
+    );
+
+    // Live 503 error vs shadow 200 ok.
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Refuses).await, stub(Does::AnswersJson).await);
+        let mut router = two_sets(&live, &trial.url);
+        router.retry_config.max_retries = 1;
+        assert_eq!(
+            collected_chat(&router).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        until("copy freed", || {
+            trial.seen() == 1 && free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "error", 1),
+            mirror_answer("shadow", "ok", 1),
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "shadow", 1)]
+    );
+
+    // Shadow timeout on collected request -> shadow error + send_failed + 504 on trial breaker.
+    let page = page_of(async {
+        let (live, trial) = (
+            stub(Does::AnswersJson).await,
+            stub(Does::NeverAnswers).await,
+        );
+        let resilience = ResolvedResilience {
+            retryable_status_codes: HashSet::from([504]),
+            ..ResolvedResilience::default()
+        };
+        let client = http_client_builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .expect("a client");
+        let timed = built(&trial.url, "trial")
+            .http_client(Arc::new(client))
+            .resilience(resilience)
+            .circuit_breaker_config(one_failure_opens())
+            .build();
+        let router = router_under(&document(), vec![worker(&live.url, "live"), timed]);
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        let w = router
+            .worker_registry
+            .get_by_url(&trial.url)
+            .expect("the trial worker");
+        assert!(!w.is_available(), "504 must open trial breaker");
+    });
+    assert_eq!(dropped(&page), [dropped_as("send_failed", 1)]);
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "error", 1),
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "live", 1)]
+    );
+}
+
+#[test]
+fn many_collected_copies_stay_within_the_byte_bound() {
+    // 256 KiB left in copies.bytes admits 3 collected copies (~64.1 KiB each) and drops the 4th
+    // at admission before judging, returning every permit once the 3 finish.
+    let page = page_of(async {
+        let (live, trial) = (
+            stub(Does::AnswersJson).await,
+            stub(Does::AnswersWhenReleased).await,
+        );
+        let router = two_sets(&live, &trial.url);
+        let copies = copies_of(&router);
+        let held = hold(copies, 0, (64 << 20) - (256 << 10));
+        for _ in 0..4 {
+            assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        }
+        until("three copies reached trial", || trial.seen() == 3).await;
+        assert_eq!(free(copies).0, 1024 - 3);
+        until("all three copies freed", || {
+            trial.gate.notify_waiters();
+            free(copies).0 == 1024
+        })
+        .await;
+        drop(held);
+        assert_eq!(free(copies), (1024, 64 << 20));
+    });
+    assert_eq!(dropped(&page), [dropped_as("too_many_bytes", 1)]);
+}
+
+#[test]
+fn collected_permits_return_on_every_exit_path() {
+    // Empty trial set (`no_worker`): returns the upfront 64 KiB charge cleanly.
+    let page = page_of(async {
+        let live = stub(Does::AnswersJson).await;
+        let router = router_under(&document(), vec![worker(&live.url, "live")]);
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
+        until("copy dropped", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+
+    // Pre-send cancel on a collected copy: returns the upfront 64 KiB charge with zero sends.
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::AnswersJson).await, stub(Does::AnswersJson).await);
+        let router = two_sets(&live, &trial.url);
+        let (copies, policies) = (copies_of(&router), &router.policy_registry);
+        let mut live_guard = None;
+        copies.send(0, 2, false, policies, &mut live_guard, || {
+            Some(RequestCopy {
+                is_stream: false,
+                ..copy_for("m")
+            })
+        });
+        drop(live_guard);
+        until("copy released", || free(copies) == (1024, 64 << 20)).await;
+        assert_eq!(trial.seen(), 0);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
 }
 
 fn current_thread_retained() -> Option<u64> {
@@ -847,7 +1221,28 @@ impl GatedCollectedServer {
     /// before `suffix` until `release()` is called. Accept and pause waits are bounded so a
     /// dropped copy never hangs the test.
     fn start(prefix: Vec<u8>, suffix: Vec<u8>) -> Self {
+        Self::start_mode(prefix, suffix, false)
+    }
+
+    fn start_chunked(prefix: Vec<u8>, suffix: Vec<u8>) -> Self {
+        Self::start_mode(prefix, suffix, true)
+    }
+
+    fn start_mode(prefix: Vec<u8>, suffix: Vec<u8>, chunked: bool) -> Self {
         use std::io::{ErrorKind, Read, Write};
+
+        let write_piece = move |stream: &mut std::net::TcpStream, data: &[u8]| -> bool {
+            if data.is_empty() {
+                return true;
+            }
+            if !chunked {
+                return stream.write_all(data).is_ok();
+            }
+            let head = format!("{:x}\r\n", data.len());
+            stream.write_all(head.as_bytes()).is_ok()
+                && stream.write_all(data).is_ok()
+                && stream.write_all(b"\r\n").is_ok()
+        };
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
         listener.set_nonblocking(true).expect("nonblocking accept");
@@ -877,21 +1272,28 @@ impl GatedCollectedServer {
             let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
             let mut req_buf = [0u8; 4096];
             let _ = stream.read(&mut req_buf);
-            let head = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                prefix.len() + suffix.len()
-            );
+            let head = if chunked {
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n".to_owned()
+            } else {
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    prefix.len() + suffix.len()
+                )
+            };
             if stream.write_all(head.as_bytes()).is_err() {
                 return;
             }
             for chunk in prefix.chunks(16 << 10) {
-                if stream.write_all(chunk).is_err() {
+                if !write_piece(&mut stream, chunk) {
                     return;
                 }
             }
             paused_c.store(true, Ordering::SeqCst);
             if release_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
-                let _ = stream.write_all(&suffix);
+                let _ = write_piece(&mut stream, &suffix);
+                if chunked {
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                }
             }
         });
         Self {
@@ -965,39 +1367,28 @@ fn a_large_collected_answer_holds_no_whole_body_in_memory() {
             "draining an 8 MiB collected shadow answer must not retain the body ({bytes} B live)"
         );
     }
-    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(dropped(&page), [dropped_as("answer_too_large", 1)]);
     assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
     drop(server);
 
-    // Tight budget (only 32 KiB free): draining an 8 MiB collected answer draws no permits.
-    let mut server = GatedCollectedServer::start(prefix, suffix);
+    // Tight budget (only 32 KiB free, below the 64 KiB upfront collected inspection charge):
+    // dropped at admission as too_many_bytes before judging or connecting.
+    let server = GatedCollectedServer::start(prefix, suffix);
     let page = page_of(async {
         let live = stub(Does::AnswersJson).await;
         let router = two_sets(&live, &server.url);
         let copies = copies_of(&router);
         let held = hold(copies, 0, (64 << 20) - (32 << 10));
-        let req: ChatCompletionRequest = serde_json::from_value(json!({
-            "model": "m",
-            "stream": false,
-            "messages": [{ "role": "user", "content": "hello" }],
-        }))
-        .expect("a chat request");
-        let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
-        assert_eq!(answer.status(), StatusCode::OK);
-        until("server paused before tail", || {
-            server.paused.load(Ordering::SeqCst)
-        })
-        .await;
-        server.release();
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
         until("copy freed", || free(copies).0 == 1024).await;
         drop(held);
     });
-    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(dropped(&page), [dropped_as("too_many_bytes", 1)]);
     assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
     drop(server);
 
-    // Smaller marked JSON batch: cumulative allocation through completion stays bounded too, so
-    // transient per-answer parsing cannot hide behind a pre-tail retained-bytes snapshot.
+    // Smaller marked JSON batch (1 MiB > 64 KiB cap): cumulative allocation through completion
+    // stays bounded too because >64 KiB answers are drained unread without calling states_failure.
     let mut marked = String::with_capacity((1 << 20) + 64);
     marked.push_str(r#"[{"error":"x"}"#);
     for _ in 0..340_000 {
@@ -1010,15 +1401,8 @@ fn a_large_collected_answer_holds_no_whole_body_in_memory() {
     let page = page_of(async {
         let live = stub(Does::AnswersJson).await;
         let router = two_sets(&live, &server.url);
-        let req: ChatCompletionRequest = serde_json::from_value(json!({
-            "model": "m",
-            "stream": false,
-            "messages": [{ "role": "user", "content": "hello" }],
-        }))
-        .expect("a chat request");
         let before = thread_allocated_bytes();
-        let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
-        assert_eq!(answer.status(), StatusCode::OK);
+        assert_eq!(collected_chat(&router).await.status(), StatusCode::OK);
         until("copy freed", || {
             free(copies_of(&router)) == (1024, 64 << 20)
         })
@@ -1032,7 +1416,7 @@ fn a_large_collected_answer_holds_no_whole_body_in_memory() {
             "draining a 1 MiB marked batch must not transiently parse it ({bytes} B allocated)"
         );
     }
-    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(dropped(&page), [dropped_as("answer_too_large", 1)]);
     assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
     drop(server);
 }
@@ -1061,7 +1445,9 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
         trial_w.set_completion_sink(Some(Arc::clone(&spy) as Arc<dyn RequestCompletionSink>));
         let (copies, policies) = (copies_of(&router), &router.policy_registry);
         let mut live_guard = None;
-        copies.send(0, 2, policies, &mut live_guard, || Some(copy_for("m")));
+        copies.send(0, 2, true, policies, &mut live_guard, || {
+            Some(copy_for("m"))
+        });
         // Cancel before the spawned copy task polls `select!`.
         drop(live_guard);
         until("copy released", || free(copies) == (1024, 64 << 20)).await;
@@ -1107,7 +1493,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
 
         // The copy's task has not run yet when its worker moves.
         let mut first = None;
-        copies.send(0, 2, policies, &mut first, || Some(copy_for("m")));
+        copies.send(0, 2, true, policies, &mut first, || Some(copy_for("m")));
         workers.register_or_replace(Arc::new(worker(&trial.url, "live")));
         until("the copy is dropped", || free(copies).0 == 1024).await;
         assert_eq!(trial.seen(), 0);
@@ -1116,7 +1502,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         // It runs when its worker moves.
         workers.register_or_replace(Arc::new(worker(&trial.url, "trial")));
         let mut second = None;
-        copies.send(0, 2, policies, &mut second, || Some(copy_for("m")));
+        copies.send(0, 2, true, policies, &mut second, || Some(copy_for("m")));
         until("the copy is sent", || trial.seen() == 1).await;
         workers.register_or_replace(Arc::new(worker(&trial.url, "live")));
         until("its connection is closed", || {
@@ -1481,7 +1867,7 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
         let mut live_guards = Vec::new();
         for _ in 0..4 {
             let mut slot = None;
-            copies.send(0, EACH, policies, &mut slot, || {
+            copies.send(0, EACH, true, policies, &mut slot, || {
                 held.fetch_add(EACH, Ordering::SeqCst);
                 let body = Bytes::from_owner(Counted(vec![b'a'; EACH], Arc::clone(&held)));
                 Some(RequestCopy {
