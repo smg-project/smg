@@ -427,6 +427,7 @@ pub(crate) trait TagForStart: fmt::Debug + Send + Sync {
     fn tag_for(
         &self,
         start: GrammarStart,
+        backend: utils::TagBackend,
         vocabulary: utils::TagVocabulary,
     ) -> Result<Option<String>, String>;
 
@@ -532,7 +533,7 @@ impl ToolConstraintStamp {
                 let shaped = if tag.only_where_compiled() && !decoding.strict_tools {
                     None
                 } else {
-                    tag.tag_for(decoding.start, decoding.vocabulary)
+                    tag.tag_for(decoding.start, decoding.backend, decoding.vocabulary)
                         .map_err(failed)?
                 };
                 let first_token = tag.starts_at_once()

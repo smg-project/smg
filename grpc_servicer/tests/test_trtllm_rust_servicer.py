@@ -385,7 +385,7 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     assert facts(guided_decoding_backend="xgrammar")["structural_tag_vocabulary"] == "older"
     assert facts(guided_decoding_backend="XGrammar")["structural_tag_vocabulary"] == "older"
     assert facts()["structural_tag_vocabulary"] == ""
-    assert facts(guided_decoding_backend="llguidance")["structural_tag_vocabulary"] == ""
+    assert facts(guided_decoding_backend="llguidance")["structural_tag_vocabulary"] == "llguidance"
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
     assert (
         facts(guided_decoding_backend="xgrammar")["structural_tag_vocabulary"] == "xgrammar-0.2.7"

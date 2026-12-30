@@ -297,11 +297,20 @@ def test_server_info_carries_the_structural_tag_vocabulary(servicer_mod, monkeyp
     assert _server_info(servicer_mod, xgrammar).server_args["structural_tag_vocabulary"] == "older"
     # The label follows the backend the scheduler runs, as resolved: another
     # backend, or none without the scheduler's tokenizer, reports nothing.
-    for other in (
-        _GrammarServerArgs(grammar_backend="llguidance"),
-        _GrammarServerArgs(grammar_backend="xgrammar", skip_tokenizer_init=True),
-    ):
-        assert "structural_tag_vocabulary" not in _server_info(servicer_mod, other).server_args
+    assert (
+        _server_info(servicer_mod, _GrammarServerArgs(grammar_backend="llguidance")).server_args[
+            "structural_tag_vocabulary"
+        ]
+        == "llguidance"
+    )
+    assert (
+        _server_info(servicer_mod, _GrammarServerArgs(grammar_backend="outlines")).server_args[
+            "structural_tag_vocabulary"
+        ]
+        == "outlines"
+    )
+    disabled = _GrammarServerArgs(grammar_backend="xgrammar", skip_tokenizer_init=True)
+    assert "structural_tag_vocabulary" not in _server_info(servicer_mod, disabled).server_args
 
     monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.2.7")
     current = _server_info(servicer_mod, xgrammar).server_args

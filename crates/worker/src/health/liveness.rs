@@ -12,10 +12,10 @@
 //! (the second reached by two rules):
 //!
 //! - **unreachable**: a connection failure (load poll, KV event stream) while
-//!   nothing has been heard from the worker for the stall threshold. Any
-//!   successful contact clears it. Health probes count as contact when they
-//!   pass; a failed probe is left to the health state machine, because probe
-//!   timeouts on a slow but streaming worker are not unreachability.
+//!   nothing has been heard from the worker for the stall threshold. A contact on the connection
+//!   that failed clears it. Health probes count as contact when they pass; a failed probe is left
+//!   to the health state machine, because probe timeouts on a slow but streaming worker are not
+//!   unreachability.
 //! - **wedged**: the worker still answers polls but has produced no token or
 //!   completion for the wedge bound while it holds in-flight requests and
 //!   its waiting queue grows. Progress clears it; so does an empty pile (the
@@ -741,6 +741,25 @@ pub fn on_sibling_contact(worker: &Arc<dyn Worker>) {
     }
 }
 
+/// A record of the worker's came over a sibling's connection: it is fresh, and an `Unreachable`
+/// veto ends unless a failure of its own transport holds it.
+pub(crate) fn on_sibling_record(worker: &Arc<dyn Worker>) {
+    if let Some(state) = worker.runtime_state() {
+        with_live_worker(&state, worker, true, |target| {
+            state.note_sibling_contact();
+            clear_unreachable_on_contact(target, Some(&state));
+        });
+    }
+}
+
+/// The engine refused the sibling's stream that the worker's records come on: the sweep vetoes the
+/// worker once it is silent, until the next record or contact.
+pub(crate) fn on_sibling_refused(worker: &Arc<dyn Worker>) {
+    if let Some(state) = worker.runtime_state() {
+        with_live_worker(&state, worker, false, |_| state.note_stream_refused());
+    }
+}
+
 /// Whether the worker has an unresolved primary transport failure or `Unreachable` veto.
 pub(crate) fn needs_recovery(worker: &Arc<dyn Worker>) -> bool {
     worker.stall_reason() == Some(StallReason::Unreachable)
@@ -890,9 +909,7 @@ fn sweep_trial(worker: &Arc<dyn Worker>, b: (Duration, Duration, Duration), tria
     let _liveness = state.map(WorkerRuntime::liveness_lock);
     let load = state.map_or(0, WorkerRuntime::tracked_load);
     let previous_load = state.map_or(0, |state| state.swap_load_sample(load));
-    let contact_age = state.map_or(Duration::ZERO, WorkerRuntime::contact_age);
-    let silent_after_failure =
-        state.is_some_and(WorkerRuntime::transport_failure_pending) && stalled(contact_age, stall);
+    let silent_after_failure = state.is_some_and(|state| state.silent_since_failure(stall));
     let records_stopped = records_stopped(
         state.is_some_and(WorkerRuntime::pushes_load_records),
         state.map_or(Duration::ZERO, WorkerRuntime::latest_contact_age),

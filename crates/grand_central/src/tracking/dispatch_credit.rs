@@ -625,7 +625,7 @@ impl DispatchCreditPass<'_> {
             return self.counts(row);
         };
         let observed_at = sampled_at + u64::from(load.lone_estimate_lead_ms) * 1_000;
-        let (mut counts, shared) = since.counts_reconciling_single(
+        let (mut counts, shared, _) = since.counts_reconciling_single(
             self.through(sampled_at),
             self.through(observed_at),
             load.waiting_uncached_tokens.into(),

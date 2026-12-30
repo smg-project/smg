@@ -77,6 +77,7 @@ pub(crate) struct ForcedCallKey {
     pub(crate) thought_closed: bool,
     /// Where the model's workers start the grammar together.
     pub(crate) start: GrammarStart,
+    pub(crate) backend: openai_protocol::worker::TagBackend,
     pub(crate) vocabulary: TagVocabulary,
     pub(crate) continues: bool,
     pub(crate) answer_opened: bool,
@@ -91,6 +92,7 @@ impl ForcedCallKey {
             && self.model_opens_thought == other.model_opens_thought
             && self.thought_closed == other.thought_closed
             && self.start == other.start
+            && self.backend == other.backend
             && self.vocabulary == other.vocabulary
             && self.continues == other.continues
             && self.answer_opened == other.answer_opened
