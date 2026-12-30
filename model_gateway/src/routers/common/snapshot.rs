@@ -287,7 +287,10 @@ impl ModelWorkerSnapshot {
                 let facts = stated_facts(&workers);
                 let summary = self.0.routing.pool_summary(pool).cloned();
                 let index = self.0.routing.pool_member_index(pool).cloned();
-                PublishedList::stating_shared(workers, facts, summary).with_member_index(index)
+                let roster = self.0.routing.pool_overflow_roster(pool).cloned();
+                PublishedList::stating_shared(workers, facts, summary)
+                    .with_member_index(index)
+                    .with_overflow_roster(roster)
             })
             .lent()
     }

@@ -14,6 +14,7 @@ use super::{ConnectionMode, Generation, RuntimeType, Worker, WorkerType};
 use crate::{
     identity::running_window::{DecodeWindowBound, DecodeWindowBucket, WindowSource},
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
+    overflow::PoolOverflowRoster,
     pd::{
         encode::{encode_handoff, EncodeHandoff},
         pairing::{PdPairing, PdPairingMode},
@@ -320,9 +321,26 @@ pub enum RoutingPool {
 
 impl RoutingPool {
     pub const COUNT: usize = Self::External as usize + 1;
+    const ALL: [Self; Self::COUNT] = [
+        Self::HttpRegular,
+        Self::GrpcPipelineRegular,
+        Self::GrpcPrefill,
+        Self::GrpcDecode,
+        Self::GrpcEncode,
+        Self::HttpPrefill,
+        Self::HttpDecode,
+        Self::External,
+    ];
 
     pub const fn index(self) -> usize {
         self as usize
+    }
+
+    const fn is_pd(self) -> bool {
+        matches!(
+            self,
+            Self::GrpcPrefill | Self::GrpcDecode | Self::HttpPrefill | Self::HttpDecode
+        )
     }
 
     fn of(worker: &dyn Worker, runtime: RuntimeType) -> Option<Self> {
@@ -590,6 +608,7 @@ pub struct RoutingSnapshot {
     pools: [Workers; RoutingPool::COUNT],
     pool_summaries: [Option<Arc<PoolRoutingSummary>>; RoutingPool::COUNT],
     pool_member_indexes: [Option<Arc<PoolMemberIndex>>; RoutingPool::COUNT],
+    pool_overflow_rosters: [Option<Arc<PoolOverflowRoster>>; RoutingPool::COUNT],
     grpc_decode_windows: [Arc<GrpcDecodeWindows>; PdPairingMode::COUNT],
     http_pd_paired: [bool; PdPairingMode::COUNT],
     prepared_decode_served: PreparedDecodeServed,
@@ -674,10 +693,13 @@ impl Generation for RoutingSnapshot {
             Default::default();
         let mut pool_member_indexes: [Option<Arc<PoolMemberIndex>>; RoutingPool::COUNT] =
             Default::default();
+        let mut pool_overflow_rosters: [Option<Arc<PoolOverflowRoster>>; RoutingPool::COUNT] =
+            Default::default();
         for i in 0..RoutingPool::COUNT {
             if pools[i].is_empty() {
                 continue;
             }
+            let wants_roster = RoutingPool::ALL[i].is_pd();
             if let Some(j) = (0..i).find(|&j| {
                 Arc::ptr_eq(&pools[j], &pools[i])
                     || (pools[j].len() == pools[i].len()
@@ -688,9 +710,18 @@ impl Generation for RoutingSnapshot {
             }) {
                 pool_summaries[i] = pool_summaries[j].as_ref().map(Arc::clone);
                 pool_member_indexes[i] = pool_member_indexes[j].as_ref().map(Arc::clone);
+                if wants_roster {
+                    pool_overflow_rosters[i] = pool_overflow_rosters[j]
+                        .as_ref()
+                        .map(Arc::clone)
+                        .or_else(|| PoolOverflowRoster::from_workers(&pools[i]));
+                }
             } else {
                 pool_summaries[i] = PoolRoutingSummary::from_workers(&pools[i]);
                 pool_member_indexes[i] = Some(PoolMemberIndex::from_workers(&pools[i]));
+                if wants_roster {
+                    pool_overflow_rosters[i] = PoolOverflowRoster::from_workers(&pools[i]);
+                }
             }
         }
         let grpc_decode_windows = build_grpc_decode_windows(
@@ -745,6 +776,7 @@ impl Generation for RoutingSnapshot {
             pools,
             pool_summaries,
             pool_member_indexes,
+            pool_overflow_rosters,
             grpc_decode_windows,
             http_pd_paired,
             prepared_decode_served,
@@ -822,6 +854,12 @@ impl RoutingSnapshot {
     /// Pre-built O(1) member lookup index for `pool`, or `None` when `pool` is empty.
     pub fn pool_member_index(&self, pool: RoutingPool) -> Option<&Arc<PoolMemberIndex>> {
         self.pool_member_indexes[pool.index()].as_ref()
+    }
+
+    /// Pre-built overflow roster (URL map + attached routing watchers) for a PD `pool`, built once
+    /// during list publication; `None` for non-PD or empty pools.
+    pub fn pool_overflow_roster(&self, pool: RoutingPool) -> Option<&Arc<PoolOverflowRoster>> {
+        self.pool_overflow_rosters[pool.index()].as_ref()
     }
 
     /// Whether any HTTP prefill and HTTP decode worker can pair under `mode`.

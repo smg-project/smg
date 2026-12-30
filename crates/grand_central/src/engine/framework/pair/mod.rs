@@ -443,7 +443,7 @@ fn select_overflow_targets(
         stopped_early: false,
     };
     #[cfg(feature = "in-process")]
-    let indexed_targets = lookup.map(|ov| ov.targets_for(cx));
+    let indexed_targets = lookup.and_then(|ov| ov.targets_for(cx));
     let consider = |pick: &mut TargetPick, row: &Candidate, sorted: bool| -> bool {
         let (kv, reported_load) = load_stats(row);
         if kv > ceiling_permille {
@@ -538,24 +538,33 @@ fn select_overflow_targets(
             false
         }
         Some((all_targets, false)) => match cx.places {
-            Some(allowed) if allowed.len() > MAX_OVERFLOW_PROBES => {
-                for (probed, &(_kv, _load, pos)) in all_targets.iter().enumerate() {
-                    if probed == MAX_OVERFLOW_PROBES {
-                        pick.stopped_early = true;
-                        break;
-                    }
-                    if allowed.binary_search(&pos).is_err() {
-                        continue;
-                    }
-                    if let Some(row) = candidates.get(pos as usize) {
-                        if consider(&mut pick, row, true) {
+            Some(allowed) => {
+                if all_targets.is_empty() {
+                    false
+                } else if allowed.len() <= MAX_OVERFLOW_PROBES && all_targets.len() > allowed.len()
+                {
+                    true
+                } else {
+                    let mut in_scope = 0usize;
+                    for &(_kv, _load, pos) in all_targets {
+                        if allowed.binary_search(&pos).is_err() {
+                            continue;
+                        }
+                        if in_scope == MAX_OVERFLOW_PROBES {
+                            pick.stopped_early = true;
                             break;
                         }
+                        in_scope += 1;
+                        if let Some(row) = candidates.get(pos as usize) {
+                            if consider(&mut pick, row, true) {
+                                break;
+                            }
+                        }
                     }
+                    false
                 }
-                pick.len == 0 && pick.stopped_early
             }
-            _ => true,
+            None => true,
         },
         None => true,
     };

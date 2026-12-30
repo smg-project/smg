@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
 use smg_worker::{
     identity::basic::Worker,
-    overflow::{PoolOverflowSnapshot, PrefillVerdicts},
+    overflow::{OverflowTarget, PoolOverflowSnapshot, PrefillVerdicts},
 };
 
 #[cfg(feature = "in-process")]
@@ -32,7 +32,7 @@ use crate::{
 pub(crate) struct OverflowLookup<'a> {
     pub(crate) records: &'a PoolRecords,
     pub(crate) workers: &'a [Arc<dyn Worker>],
-    pub(crate) snapshot: &'a PoolOverflowSnapshot,
+    pub(crate) snapshot: Option<&'a PoolOverflowSnapshot>,
     /// Original pre-`vetoes::written` side masks so scoped profiles keep request vetoes.
     pub(crate) stalled: &'a [u32],
     pub(crate) held: &'a [u32],
@@ -43,6 +43,7 @@ pub(crate) struct OverflowLookup<'a> {
 impl<'a> OverflowLookup<'a> {
     #[inline]
     pub(crate) fn is_pressured(self, cx: &Constraints<'_>) -> Option<bool> {
+        let snapshot = self.snapshot?;
         let scope = self.records.overflow_scope(cx.places);
         let stalled = if self.stalled.is_empty() {
             cx.stalled
@@ -54,14 +55,14 @@ impl<'a> OverflowLookup<'a> {
         } else {
             self.held
         };
-        self.snapshot
-            .is_pressured(scope, stalled, held, self.prefill_verdicts)
+        snapshot.is_pressured(scope, stalled, held, self.prefill_verdicts)
     }
 
     #[inline]
-    pub(crate) fn targets_for(self, cx: &Constraints<'_>) -> (&'a [(u16, u32, u32)], bool) {
+    pub(crate) fn targets_for(self, cx: &Constraints<'_>) -> Option<(&'a [OverflowTarget], bool)> {
+        let snapshot = self.snapshot?;
         let scope = self.records.overflow_scope(cx.places);
-        self.snapshot.targets_for(scope)
+        Some(snapshot.targets_for(scope))
     }
 
     #[inline]

@@ -171,18 +171,18 @@ struct BuiltPairOverflow<'a> {
 impl<'a> BuiltPairOverflow<'a> {
     fn as_pair_overflow(&self) -> PairOverflow<'_> {
         PairOverflow {
-            prefill_overflow: self.prefill.as_deref().map(|snapshot| OverflowLookup {
+            prefill_overflow: Some(OverflowLookup {
                 records: self.prefill_records,
                 workers: self.prefill_workers,
-                snapshot,
+                snapshot: self.prefill.as_deref(),
                 stalled: self.prefill_vetoes.0,
                 held: self.prefill_vetoes.1,
                 prefill_verdicts: self.prefill_verdicts,
             }),
-            decode_overflow: self.decode.as_deref().map(|snapshot| OverflowLookup {
+            decode_overflow: Some(OverflowLookup {
                 records: self.decode_records,
                 workers: self.decode_workers,
-                snapshot,
+                snapshot: self.decode.as_deref(),
                 stalled: self.decode_vetoes.0,
                 held: self.decode_vetoes.1,
                 prefill_verdicts: PrefillVerdicts::None,

@@ -570,7 +570,19 @@ impl InProcess {
         for model in &models {
             let _asked = self.held(|| {
                 lists.lists_of(model, &mut |lent| {
-                    let _filled = self.held(|| self.members_of(lent));
+                    let _filled = self.held(|| {
+                        let members = self.members_of(lent);
+                        if self.document.load().spec.has_pd_overflow() {
+                            if let Some(records) = members.records.get() {
+                                if let Some(index) = records.overflow_index() {
+                                    self.register_overflow_pool(index);
+                                    if let Some(newest) = self.loads.kept() {
+                                        index.sync_loads(&newest);
+                                    }
+                                }
+                            }
+                        }
+                    });
                 });
             });
         }

@@ -90,7 +90,7 @@ impl Loads {
     }
 
     /// Owned, so the task holds no guard while stages hear it.
-    fn kept(&self) -> Option<Arc<LoadSnapshot>> {
+    pub(super) fn kept(&self) -> Option<Arc<LoadSnapshot>> {
         self.newest.load_full().map(|kept| Arc::clone(&kept.1))
     }
 

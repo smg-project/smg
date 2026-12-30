@@ -776,7 +776,7 @@ impl InProcess {
             out
         };
         for index in live {
-            index.sync_loads(newest);
+            let _synced = self.held(|| index.sync_loads(newest));
         }
     }
 

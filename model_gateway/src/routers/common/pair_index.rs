@@ -192,8 +192,12 @@ impl PdPairIndex {
             let index = matches
                 .then(|| self.generation.pool_member_index(kind).cloned())
                 .flatten();
+            let roster = matches
+                .then(|| self.generation.pool_overflow_roster(kind).cloned())
+                .flatten();
             PublishedList::stating_shared(Arc::clone(pool), stated_facts(pool), summary)
                 .with_member_index(index)
+                .with_overflow_roster(roster)
         };
         self.published.get_or_init(|| Published {
             lists: [

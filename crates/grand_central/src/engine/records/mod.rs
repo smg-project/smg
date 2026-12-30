@@ -6,6 +6,8 @@ mod single;
 pub(crate) mod vetoes;
 pub(crate) mod with_shadow;
 
+#[cfg(feature = "in-process")]
+use std::sync::OnceLock;
 use std::{
     any::Any,
     cell::{Cell, OnceCell, RefCell},
@@ -24,11 +26,14 @@ use std::{
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+#[cfg(feature = "in-process")]
+use smg_worker::overflow::{
+    OverflowScope, OverflowSideRule, PoolOverflowIndex, PoolOverflowRoster, PoolOverflowSnapshot,
+};
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
     labels::spec_supports_local_overflow,
     load::state::{load_clock_packed, LoadSnapshot, ScoredRow, ScoredRowTable},
-    overflow::{OverflowScope, OverflowSideRule, PoolOverflowIndex, PoolOverflowSnapshot},
     runtime::{DecodeMembers, PoolRoutingSummary, WorkerRuntime},
     worker::{WorkerLoadResponse, WorkerSpec, WorkerStatus},
 };
@@ -881,7 +886,11 @@ pub struct PoolRecords {
     /// Empty where any worker of the list is not the worker crate's own type or keeps no state.
     states: Box<[Arc<WorkerRuntime>]>,
     #[cfg(feature = "in-process")]
-    overflow: Option<Arc<PoolOverflowIndex>>,
+    overflow_rule: Option<OverflowSideRule>,
+    #[cfg(feature = "in-process")]
+    overflow_roster: Option<Arc<PoolOverflowRoster>>,
+    #[cfg(feature = "in-process")]
+    overflow: OnceLock<Option<Arc<PoolOverflowIndex>>>,
 }
 
 impl PoolRecords {
@@ -995,7 +1004,7 @@ impl PoolRecords {
             mark_local_overflow(workers, &mut fixed);
         }
         #[cfg(feature = "in-process")]
-        let overflow = pd_overflow.and_then(|ov| {
+        let overflow_rule = pd_overflow.and_then(|ov| {
             let mut has_prefill = false;
             let mut has_decode = false;
             for row in &fixed {
@@ -1005,31 +1014,33 @@ impl PoolRecords {
                     Role::Single | Role::Encode => {}
                 }
             }
-            let rule = match (has_prefill, has_decode) {
-                (true, false) => OverflowSideRule::Prefill {
+            match (has_prefill, has_decode) {
+                (true, false) => Some(OverflowSideRule::Prefill {
                     load_threshold: ov.prefill_load_threshold,
                     target_ceiling_permille: ov.prefill_kv_ceiling_permille,
-                },
-                (false, true) => OverflowSideRule::Decode {
+                }),
+                (false, true) => Some(OverflowSideRule::Decode {
                     surge_kv_threshold_permille: ov.decode_surge_kv_threshold_permille,
                     target_ceiling_permille: ov.decode_kv_ceiling_permille,
-                },
-                (true, true) => OverflowSideRule::TargetsOnly {
+                }),
+                (true, true) => Some(OverflowSideRule::TargetsOnly {
                     target_ceiling_permille: ov
                         .prefill_kv_ceiling_permille
                         .max(ov.decode_kv_ceiling_permille),
-                },
-                (false, false) => return None,
-            };
-            let cut_places: Vec<&[u32]> = carrying.iter().map(|c| c.places.as_ref()).collect();
-            PoolOverflowIndex::new(workers, rule, &cut_places).map(Arc::new)
+                }),
+                (false, false) => None,
+            }
         });
         Self {
             states,
             whole_key: RoundRobin::whole_key(&fixed),
             regular: fixed.iter().all(|row| row.role == Role::Single),
             #[cfg(feature = "in-process")]
-            overflow,
+            overflow_rule,
+            #[cfg(feature = "in-process")]
+            overflow_roster: None,
+            #[cfg(feature = "in-process")]
+            overflow: OnceLock::new(),
             fixed,
             ids,
             demand_facts,
@@ -1068,9 +1079,26 @@ impl PoolRecords {
     }
 
     #[cfg(feature = "in-process")]
+    pub(crate) fn set_overflow_roster(&mut self, roster: &Arc<PoolOverflowRoster>) {
+        debug_assert_eq!(roster.len(), self.fixed.len());
+        self.overflow_roster = Some(Arc::clone(roster));
+    }
+
+    /// Lazily attach the policy's overflow index to a pre-built publication-time
+    /// [`PoolOverflowRoster`]. Does no work when no roster was attached or when local overflow is
+    /// never requested on this pool.
+    #[cfg(feature = "in-process")]
     #[inline]
     pub(crate) fn overflow_index(&self) -> Option<&Arc<PoolOverflowIndex>> {
-        self.overflow.as_ref()
+        let rule = self.overflow_rule?;
+        let roster = self.overflow_roster.as_ref()?;
+        self.overflow
+            .get_or_init(|| {
+                let cut_places: Vec<&[u32]> =
+                    self.carrying.iter().map(|c| c.places.as_ref()).collect();
+                PoolOverflowIndex::from_roster(roster, rule, &cut_places).map(Arc::new)
+            })
+            .as_ref()
     }
 
     #[cfg(feature = "in-process")]
@@ -1079,7 +1107,7 @@ impl PoolRecords {
         workers: &[Arc<dyn Worker>],
         loads: Option<&Arc<LoadSnapshot>>,
     ) -> Option<Arc<PoolOverflowSnapshot>> {
-        self.overflow.as_deref()?.snapshot_for(workers, loads)
+        self.overflow_index()?.snapshot_for(workers, loads)
     }
 
     #[cfg(feature = "in-process")]

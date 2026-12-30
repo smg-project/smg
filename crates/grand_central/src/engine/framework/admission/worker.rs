@@ -21,8 +21,8 @@ use super::{
     defer_contained, defer_or_release, fits, has_room, member_among, over_bit, reaches,
     uncounted_bit, under, Admitted, BandEntries, DeferredPayloads, Held, Key, LoadDefer,
     LoadLimitRule, LoadLimits, OwnLimit, Part, Senders, Since, Stated, Tally, Update, WorkerLoad,
-    NOT_READY, OVER_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK, UNREPORTED, USAGE_FAILED,
-    USAGE_WARNED,
+    NOT_READY, OVER_MASK, PREFILL_SEQ_IN_FLIGHT_MASK, RETIRED, SLACK, UNCOUNTED, UNDER_SLACK,
+    UNREPORTED, USAGE_FAILED, USAGE_WARNED,
 };
 use crate::{
     engine::{
@@ -31,6 +31,25 @@ use crate::{
     },
     load::{ReportSignals, SignalColumn},
 };
+
+#[cfg(test)]
+std::thread_local! {
+    static PREFILL_RESTATED_AFTER_CAS_HOOK: std::cell::Cell<Option<fn()>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_prefill_restated_after_cas_hook_for_test(hook: Option<fn()>) {
+    PREFILL_RESTATED_AFTER_CAS_HOOK.set(hook);
+}
+
+#[inline(always)]
+fn prefill_restated_after_cas_hook() {
+    #[cfg(test)]
+    if let Some(f) = PREFILL_RESTATED_AFTER_CAS_HOOK.get() {
+        f();
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Verdicts<'a> {
@@ -88,8 +107,15 @@ impl<'a> Verdicts<'a> {
         if self.shut && lim.queue_pools & 1 != 0 {
             return PrefillVerdicts::AllOverloaded;
         }
+        let seq = lim.prefill_verdict_seq.load(SeqCst);
+        if seq & PREFILL_SEQ_IN_FLIGHT_MASK != 0 {
+            return PrefillVerdicts::Mixed;
+        }
         let room = lim.prefill_room[self.level].load(SeqCst);
         let refused = lim.prefill_refused[self.level].load(SeqCst);
+        if lim.prefill_verdict_seq.load(SeqCst) != seq {
+            return PrefillVerdicts::Mixed;
+        }
         if room <= 0 && refused > 0 {
             return PrefillVerdicts::AllOverloaded;
         }
@@ -507,6 +533,7 @@ impl LoadLimits {
 
     #[inline]
     fn mark_load(&self, load: &WorkerLoad, pool: usize, marks: u64) -> u64 {
+        let _verdict_move = self.begin_prefill_verdict_move(pool);
         let was = load.over.fetch_or(marks, SeqCst);
         #[cfg(test)]
         super::tests::load_panics::run_the_mark_step(load, marks);
@@ -976,9 +1003,15 @@ impl Since {
     /// Fails with the marks that stand where another write came first.
     #[inline]
     fn remark(&self, was: u64, next: u64) -> Result<u64, u64> {
+        let _verdict_move = self.load_limits.begin_prefill_verdict_move(self.pool);
         let over = &self.load.over;
         over.compare_exchange(was, next, SeqCst, SeqCst)
-            .inspect(|_| self.load_limits.moved_over(self.pool, was, next))
+            .inspect(|_| {
+                if self.pool == 0 && was & !next & OVER_MASK != 0 {
+                    prefill_restated_after_cas_hook();
+                }
+                self.load_limits.moved_over(self.pool, was, next);
+            })
     }
 
     #[cold]
@@ -1229,30 +1262,27 @@ impl Since {
             }
             #[cfg(test)]
             super::tests::run_the_rejudge_step();
-            match self.remark(was, next) {
-                Ok(_) => {
-                    self.mark_sizing_dirty();
-                    let added = next & !was;
-                    let cleared = was & !next;
-                    let mid = was | next;
-                    if added != 0 && pending.apply_closing(was, mid) {
-                        load_limits.close(self.pool);
-                    }
-                    if cleared != 0 {
-                        pending.defer(mid, next);
-                    }
-                    // Full Dekker fence behind both set and clear CAS transitions so
-                    // the follow-up `worker.load()` (`Acquire`) read is totally
-                    // ordered against racing `SeqCst` increments and decrements.
-                    fence(SeqCst);
-                    return RecheckStep {
-                        cleared,
-                        added,
-                        deferred: false,
-                        reads_full,
-                    };
+            if self.remark(was, next).is_ok() {
+                self.mark_sizing_dirty();
+                let added = next & !was;
+                let cleared = was & !next;
+                let mid = was | next;
+                if added != 0 && pending.apply_closing(was, mid) {
+                    load_limits.close(self.pool);
                 }
-                Err(_) => continue,
+                if cleared != 0 {
+                    pending.defer(mid, next);
+                }
+                // Full Dekker fence behind both set and clear CAS transitions so
+                // the follow-up `worker.load()` (`Acquire`) read is totally
+                // ordered against racing `SeqCst` increments and decrements.
+                fence(SeqCst);
+                return RecheckStep {
+                    cleared,
+                    added,
+                    deferred: false,
+                    reads_full,
+                };
             }
         }
     }

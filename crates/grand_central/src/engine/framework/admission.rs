@@ -62,6 +62,8 @@ mod worker;
 pub(crate) use bands::{BandEntries, BandTerms, Hold};
 pub(crate) use booked::{FirstPass, DECODES, ENCODERS, FIRST};
 use sizing::Sizing;
+#[cfg(test)]
+pub(crate) use worker::set_prefill_restated_after_cas_hook_for_test;
 pub(crate) use worker::WorkerVerdicts;
 
 /// Highest level (full mark). Queues with `limit_percent < 100` use their own bit in [`crossed_for`].
@@ -630,6 +632,20 @@ fn held_bands((least, most): (i32, i32)) -> [bool; BANDS.len() + 1] {
     held
 }
 
+const PREFILL_SEQ_IN_FLIGHT_BITS: u32 = 20;
+const PREFILL_SEQ_IN_FLIGHT_MASK: u64 = (1u64 << PREFILL_SEQ_IN_FLIGHT_BITS) - 1;
+const PREFILL_SEQ_EPOCH_STEP: u64 = 1u64 << PREFILL_SEQ_IN_FLIGHT_BITS;
+
+/// RAII seqlock guard versioning pool-0 `load.over` transitions with `prefill_room` /
+/// `prefill_refused` updates so `Verdicts::prefill_verdicts` never reads an inconsistent pair.
+pub(super) struct PrefillVerdictMove<'a>(&'a LoadLimits);
+
+impl Drop for PrefillVerdictMove<'_> {
+    fn drop(&mut self) {
+        self.0.prefill_verdict_seq.fetch_sub(1, SeqCst);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct LoadLimits {
     latch: AtomicU64,
@@ -653,6 +669,8 @@ pub(crate) struct LoadLimits {
     prefill_room: [AtomicI32; BandEntries::LEVELS],
     /// Non-retired pool-0 members whose verdict refuses admission, per band level.
     prefill_refused: [AtomicI32; BandEntries::LEVELS],
+    /// Seqlock versioning pool-0 `load.over` transitions with `prefill_room`/`prefill_refused`.
+    prefill_verdict_seq: AtomicU64,
     /// Set if any pool-0 join restricted admission to a label cut rather than the whole pool.
     has_prefill_cut: AtomicBool,
     counted: Box<[AtomicU32]>,
@@ -767,6 +785,7 @@ impl LoadLimits {
             refused: AtomicI32::new(0),
             prefill_room: [const { AtomicI32::new(0) }; BandEntries::LEVELS],
             prefill_refused: [const { AtomicI32::new(0) }; BandEntries::LEVELS],
+            prefill_verdict_seq: AtomicU64::new(0),
             has_prefill_cut: AtomicBool::new(false),
             counted: rules.iter().map(|_| AtomicU32::new(0)).collect(),
             owes: Arc::clone(owes),
@@ -788,6 +807,16 @@ impl LoadLimits {
             #[cfg(feature = "controller")]
             remembered_offers: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    pub(super) fn begin_prefill_verdict_move(&self, pool: usize) -> Option<PrefillVerdictMove<'_>> {
+        if pool != 0 {
+            return None;
+        }
+        self.prefill_verdict_seq
+            .fetch_add(PREFILL_SEQ_EPOCH_STEP + 1, SeqCst);
+        Some(PrefillVerdictMove(self))
     }
 
     /// On `true`, pair with [`Self::end_unbook_hold`] after the post-unbook refresh.
@@ -2529,9 +2558,12 @@ impl Held {
                 runtime.register_load_observer(obs)
             });
             // Ahead of its publication, for a verdict reads these marks until its first judgment.
-            load_limits.moved_over(pool, RETIRED, UNCOUNTED | UNREPORTED);
-            if resumed_key.is_some() {
-                since.reactivate();
+            {
+                let _verdict_move = load_limits.begin_prefill_verdict_move(pool);
+                load_limits.moved_over(pool, RETIRED, UNCOUNTED | UNREPORTED);
+                if resumed_key.is_some() {
+                    since.reactivate();
+                }
             }
             if let Some(sizing) = load_limits.sizing(pool) {
                 let slot = sizing.register(&since.load, unobservable);

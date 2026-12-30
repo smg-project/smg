@@ -7,6 +7,7 @@ use std::{
 use smg_worker::registry::PoolMemberIndex;
 use smg_worker::{
     identity::basic::{ConnectionMode, RuntimeType, Worker},
+    overflow::PoolOverflowRoster,
     runtime::{DecodeMembers, PoolRoutingSummary},
 };
 use tracing::warn;
@@ -19,7 +20,10 @@ use crate::engine::view::{FixedFacts, Phase};
 #[derive(Clone)]
 enum ListMeta {
     Summary(Arc<PoolRoutingSummary>),
+    SummaryWithOverflow(Box<(Arc<PoolRoutingSummary>, Arc<PoolOverflowRoster>)>),
     Members(Box<DecodeMembers>),
+    MembersWithOverflow(Box<(DecodeMembers, Arc<PoolOverflowRoster>)>),
+    Overflow(Arc<PoolOverflowRoster>),
 }
 
 /// After [`InProcess::apply`], republish each list with a fresh cell carrying its summary
@@ -95,12 +99,56 @@ impl ListCell {
         )
     }
 
+    /// Attaches a pre-built overflow roster for this cell's list without growing [`ListCell`].
+    #[must_use]
+    pub fn with_overflow_roster(mut self, roster: Option<Arc<PoolOverflowRoster>>) -> Self {
+        self.1 = match (self.1.take(), roster) {
+            (None, None) => None,
+            (None, Some(roster)) => Some(ListMeta::Overflow(roster)),
+            (Some(ListMeta::Summary(summary)), Some(roster)) => {
+                Some(ListMeta::SummaryWithOverflow(Box::new((summary, roster))))
+            }
+            (Some(ListMeta::SummaryWithOverflow(mut pair)), Some(roster)) => {
+                pair.1 = roster;
+                Some(ListMeta::SummaryWithOverflow(pair))
+            }
+            (Some(ListMeta::SummaryWithOverflow(pair)), None) => Some(ListMeta::Summary(pair.0)),
+            (Some(ListMeta::Members(members)), Some(roster)) => {
+                Some(ListMeta::MembersWithOverflow(Box::new((*members, roster))))
+            }
+            (Some(ListMeta::MembersWithOverflow(mut pair)), Some(roster)) => {
+                pair.1 = roster;
+                Some(ListMeta::MembersWithOverflow(pair))
+            }
+            (Some(ListMeta::MembersWithOverflow(pair)), None) => {
+                Some(ListMeta::Members(Box::new(pair.0)))
+            }
+            (Some(ListMeta::Overflow(_)), Some(roster)) => Some(ListMeta::Overflow(roster)),
+            (Some(ListMeta::Overflow(_)), None) => None,
+            (existing, None) => existing,
+        };
+        self
+    }
+
+    /// The pre-built overflow roster attached to this cell, if any.
+    #[inline]
+    #[must_use]
+    pub fn overflow_roster(&self) -> Option<&Arc<PoolOverflowRoster>> {
+        match &self.1 {
+            Some(ListMeta::SummaryWithOverflow(pair)) => Some(&pair.1),
+            Some(ListMeta::MembersWithOverflow(pair)) => Some(&pair.1),
+            Some(ListMeta::Overflow(roster)) => Some(roster),
+            _ => None,
+        }
+    }
+
     /// The pre-built routing summary attached to this cell, if any.
     #[inline]
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
         match &self.1 {
             Some(ListMeta::Summary(summary)) => Some(summary),
+            Some(ListMeta::SummaryWithOverflow(pair)) => Some(&pair.0),
             _ => None,
         }
     }
@@ -110,6 +158,7 @@ impl ListCell {
     pub(super) fn standalone_members(&self) -> Option<DecodeMembers> {
         match &self.1 {
             Some(ListMeta::Members(members)) => Some(**members),
+            Some(ListMeta::MembersWithOverflow(pair)) => Some(pair.0),
             _ => None,
         }
     }
@@ -313,6 +362,13 @@ impl<'a> LentList<'a> {
         self.cell.summary()
     }
 
+    /// The pre-built overflow roster carried by this list's cell, if any.
+    #[inline]
+    #[must_use]
+    pub fn overflow_roster(&self) -> Option<&'a Arc<PoolOverflowRoster>> {
+        self.cell.overflow_roster()
+    }
+
     /// The member index carried by this list's cell, if any.
     #[cfg(feature = "follower")]
     #[inline]
@@ -499,6 +555,26 @@ impl PublishedList {
     #[must_use]
     pub fn summary(&self) -> Option<&Arc<PoolRoutingSummary>> {
         self.cell.summary()
+    }
+
+    /// Attaches a pre-built overflow roster covering `self.workers()`.
+    #[must_use]
+    pub fn with_overflow_roster(mut self, roster: Option<Arc<PoolOverflowRoster>>) -> Self {
+        debug_assert!(
+            roster
+                .as_ref()
+                .is_none_or(|roster| roster.covers(&self.workers)),
+            "a list's overflow roster must cover its workers"
+        );
+        self.cell = self.cell.with_overflow_roster(roster);
+        self
+    }
+
+    /// The pre-built overflow roster attached to this list, if any.
+    #[inline]
+    #[must_use]
+    pub fn overflow_roster(&self) -> Option<&Arc<PoolOverflowRoster>> {
+        self.cell.overflow_roster()
     }
 
     /// Attaches a pre-built member index covering `self.workers()`.
