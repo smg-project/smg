@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    sync::{atomic::AtomicBool, mpsc, Barrier},
+    sync::{atomic::AtomicBool, mpsc, Barrier, Mutex},
     thread::{self, LocalKey},
     time::{Duration, Instant},
 };
@@ -2786,6 +2786,186 @@ fn a_plain_insert_records_no_hash() {
     tree.match_and_insert_with_hash("hello world", None, |_| Some("t3"));
     assert_eq!(tree.hashed_paths(), 0);
     assert!(!tree.insert_tenant_by_hash(crate::hash_node_path("hello world"), "t4"));
+}
+
+fn sends(tree: &Tree, text: &str, worker: &str) {
+    tree.match_and_insert_with(text, |_| Some(worker));
+}
+
+fn taken(tree: &Tree) -> (Vec<(u64, String)>, u64) {
+    let mut ends = Vec::new();
+    let left_out = tree.take_ends(|path_hash, worker| ends.push((path_hash, worker.to_string())));
+    (ends, left_out)
+}
+
+fn end(text: &str, worker: &str) -> (u64, String) {
+    (crate::hash_node_path(text), worker.to_owned())
+}
+
+#[test]
+fn a_tree_told_to_keep_ends_hands_each_request_once_under_its_own_paths_hash() {
+    let tree = Tree::new();
+    sends(&tree, "hello world", "t1");
+    assert_eq!(taken(&tree), (Vec::new(), 0), "a tree not told to");
+
+    tree.keep_ends(8);
+    let sent = ["hello world", "hello there", "hello", "hello there", ""];
+    for text in sent {
+        sends(&tree, text, "t1");
+    }
+    let named = sent[..4].iter().map(|text| end(text, "t1")).collect();
+    assert_eq!(taken(&tree), (named, 0), "the empty text is no prompt");
+    assert_eq!(taken(&tree), (Vec::new(), 0), "once");
+    assert_hashes_name_live_nodes(&tree);
+    for text in &sent[..3] {
+        assert!(tree.insert_tenant_by_hash(crate::hash_node_path(text), "peer"));
+    }
+}
+
+#[test]
+fn what_a_peer_or_a_plain_insert_writes_is_no_end_of_a_request() {
+    let tree = Tree::new();
+    tree.keep_ends(8);
+    let hash = crate::hash_node_path("hello world");
+    tree.insert_text_with_hash_unless_named("hello world", "peer", hash, None);
+    assert!(tree.insert_tenant_by_hash(hash, "another"));
+    tree.insert_text("hello there", "t1");
+    tree.match_and_insert_with_hash("hello world", Some(hash), |_| Some("t1"));
+    tree.match_and_insert_with("hello world", |_| None);
+    assert_eq!(taken(&tree), (Vec::new(), 0));
+}
+
+#[test]
+fn an_end_whose_worker_left_or_whose_node_was_evicted_is_not_handed() {
+    let tree = Tree::new();
+    tree.keep_ends(8);
+    sends(&tree, "hello world", "leaves");
+    sends(&tree, "hello world", "stays");
+    sends(&tree, "another prompt", "leaves");
+    tree.remove_tenant_all(&tenant("leaves"));
+    assert_eq!(taken(&tree), (vec![end("hello world", "stays")], 0));
+
+    sends(&tree, "hello world", "stays");
+    tree.evict_tenant_by_size(0);
+    assert_eq!(taken(&tree), (Vec::new(), 0));
+    assert_eq!(tree.hashed_paths(), 0);
+}
+
+/// An open iterator keeps the nodes of a cleared tree, and their names, alive.
+#[test]
+fn a_cleared_tree_hands_no_end_from_before() {
+    let tree = Tree::new();
+    tree.keep_ends(8);
+    sends(&tree, "hello world", "t1");
+    assert_eq!(taken(&tree), (vec![end("hello world", "t1")], 0));
+    sends(&tree, "hello world", "t1");
+    let open = tree.iter_entries();
+    tree.clear();
+    assert_eq!(taken(&tree), (Vec::new(), 0));
+    drop(open);
+    sends(&tree, "hello world", "t2");
+    assert_eq!(taken(&tree), (vec![end("hello world", "t2")], 0));
+}
+
+#[test]
+fn an_empty_request_takes_no_place_in_the_log() {
+    let tree = Tree::new();
+    tree.keep_ends(1);
+    sends(&tree, "", "t1");
+    sends(&tree, "alpha", "t1");
+    assert_eq!(taken(&tree), (vec![end("alpha", "t1")], 0));
+}
+
+#[test]
+fn a_full_log_counts_the_ends_it_leaves_out() {
+    let tree = Tree::new();
+    tree.keep_ends(2);
+    for text in ["alpha", "bravo", "charlie", "delta"] {
+        sends(&tree, text, "t1");
+    }
+    let kept = vec![end("alpha", "t1"), end("bravo", "t1")];
+    assert_eq!(taken(&tree), (kept, 2));
+    sends(&tree, "charlie", "t1");
+    assert_eq!(taken(&tree), (vec![end("charlie", "t1")], 0));
+}
+
+/// The take starts right behind the log's push, on another thread: it hands the end once the insert
+/// lets go of the edge that the new leaf hangs under.
+fn a_take_beside_the_insert_of(text: &str) {
+    let tree = Arc::new(Tree::new());
+    tree.keep_ends(8);
+    sends(&tree, "system prompt A", "t1");
+    assert_eq!(taken(&tree), (vec![end("system prompt A", "t1")], 0));
+
+    let (beside, started) = (Arc::clone(&tree), Arc::new(Mutex::new(None)));
+    let kept = Arc::clone(&started);
+    AFTER_END_KEPT_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            let (tell, told) = mpsc::channel();
+            let taker = thread::spawn(move || {
+                let ends = taken(&beside);
+                let _ = tell.send(());
+                ends
+            });
+            // Long enough for a take that waits for nothing to end inside the insert.
+            let _ = told.recv_timeout(Duration::from_millis(200));
+            *kept.lock().expect("the lock") = Some(taker);
+        }));
+    });
+    sends(&tree, text, "t1");
+    let taker = started.lock().expect("the lock").take();
+    let handed = taker.expect("the hook ran").join().expect("the taker");
+    assert_eq!(handed, (vec![end(text, "t1")], 0));
+    assert_eq!(taken(&tree), (Vec::new(), 0), "once");
+}
+
+#[test]
+fn a_take_beside_a_split_hands_the_new_leafs_end() {
+    a_take_beside_the_insert_of("system prompt B");
+}
+
+#[test]
+fn a_take_beside_a_fresh_leaf_hands_its_end() {
+    a_take_beside_the_insert_of("another prompt");
+}
+
+#[test]
+fn ends_pushed_beside_takes_are_each_handed_or_counted_once() {
+    const EACH: usize = 2_000;
+    let tree = Tree::new();
+    tree.keep_ends(64);
+    let done = AtomicBool::new(false);
+    let (mut handed, mut left_out) = (0, 0);
+    thread::scope(|scope| {
+        let callers: Vec<_> = (0..4)
+            .map(|caller| {
+                let tree = &tree;
+                scope.spawn(move || {
+                    for at in 0..EACH {
+                        sends(tree, &format!("{caller} says {at}"), "t1");
+                    }
+                })
+            })
+            .collect();
+        let (tree, done) = (&tree, &done);
+        let taker = scope.spawn(move || {
+            let (mut handed, mut left_out) = (0, 0);
+            loop {
+                let last = done.load(Ordering::Acquire);
+                left_out += tree.take_ends(|_, _| handed += 1);
+                if last {
+                    return (handed, left_out);
+                }
+            }
+        });
+        for caller in callers {
+            caller.join().expect("a caller");
+        }
+        done.store(true, Ordering::Release);
+        (handed, left_out) = taker.join().expect("the taker");
+    });
+    assert_eq!(handed + left_out, 4 * EACH as u64);
+    assert_hashes_name_live_nodes(&tree);
 }
 
 #[test]
@@ -6238,6 +6418,7 @@ thread_local! {
     static AFTER_TOUCH_DRAW_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_SPLIT_PARENT_LINK_HOOK: Hook<SplitNodeHook> = const { Hook::new(None) };
     static AFTER_SPLIT_ATTACH_HOOK: Hook = const { Hook::new(None) };
+    static AFTER_END_KEPT_HOOK: Hook = const { Hook::new(None) };
     static AFTER_MERGE_ATTACH_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_EXTEND_PUBLISH_HOOK: Hook = const { Hook::new(None) };
     static ON_EXTEND_CONTEND_HOOK: Hook = const { Hook::new(None) };
@@ -6284,6 +6465,10 @@ pub(super) fn on_split_link(node: &NodeRef) {
 
 pub(super) fn on_split_attach() {
     fire_hook(true, &AFTER_SPLIT_ATTACH_HOOK);
+}
+
+pub(super) fn on_end_kept() {
+    fire_hook(true, &AFTER_END_KEPT_HOOK);
 }
 
 pub(super) fn on_leaf_touch() {

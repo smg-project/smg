@@ -247,10 +247,11 @@ request ──> route (HTTP or gRPC, any family)
 
   With no shed option, encoders that are all over their overload thresholds take the items under both **[built]**.
   The encode pass lifts the veto where it left no encoder open (section 5.6, step 8).
-  One fleet differs from classic there still, and it is **[planned]**: an encoder over its thresholds beside one under them.
+  One fleet stays different from classic, by decision 21 (section 15): an encoder over its thresholds beside one under them.
   Classic may use the first where the second serves no pair it can place.
   The engine keeps the veto while an encoder is open.
   So classic places the request where the engine's reads the 503, or the two place it on two pairs.
+  [Overloaded encoders](prefill-decode-and-encode.md#overloaded-encoders) says what an operator can do.
 
   Four answers are not the classic lines'.
   Prefills all at their admission limit make the route wait for a slot, as a pair's do.

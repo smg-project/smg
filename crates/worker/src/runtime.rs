@@ -218,6 +218,35 @@ impl Facts {
     }
 }
 
+/// The places of a worker's [`Facts`] in their word, a byte each. The bits above count their moves.
+const STATUS: u32 = 0;
+const OVERLOADED: u32 = 8;
+const STALL: u32 = 16;
+const MOVE: u64 = 1 << 24;
+
+/// A worker's status, overload flag and liveness veto as they stood at one moment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Facts(u64);
+
+impl Facts {
+    pub(super) fn status(self) -> WorkerStatus {
+        WorkerStatus::from_u8((self.0 >> STATUS) as u8)
+    }
+
+    pub(super) const fn overloaded(self) -> bool {
+        (self.0 >> OVERLOADED) as u8 != 0
+    }
+
+    pub(super) const fn stall(self) -> Option<StallReason> {
+        StallReason::from_u8((self.0 >> STALL) as u8)
+    }
+
+    /// Whether the worker is ready and has no veto but maybe its breaker's.
+    pub(super) fn eligible(self) -> bool {
+        self.status() == WorkerStatus::Ready && !self.overloaded() && self.stall().is_none()
+    }
+}
+
 /// A worker's health, breaker, load, overload and stall facts, read together for one routing
 /// decision.
 #[derive(Clone, Copy, Debug)]
@@ -306,6 +335,7 @@ const _: () = {
 
 /// Set by a retired instance when a fact it still writes moves; a stale code answers no routing
 /// read from the fast path, and the next publish by a registered instance clears it.
+/// A publish that finds no quiet moment sets it too, so the next one writes its gauge in any case.
 pub(super) const STALE_BIT: u8 = 0x80;
 pub(super) const SERIES_MASK: u8 = !(STALE_BIT | BREAKER_OPEN_BIT);
 const _: () = assert!(
@@ -396,6 +426,17 @@ impl PoolRoutingSnapshot {
             [.., 0] => Some(false),
             _ => None,
         }
+    }
+
+    /// How many members are healthy and how many of those are available, or `None` when an
+    /// open-breaker or stale member needs a live check.
+    #[inline]
+    pub const fn healthy_and_available(self) -> Option<(usize, usize)> {
+        let [avail, over, _, over_open, stalled, other] = self.counts;
+        if other != 0 {
+            return None;
+        }
+        Some((avail + over + over_open + stalled, avail))
     }
 
     /// `Unavailable` members are allowed because health and breaker filters exclude them before
@@ -996,6 +1037,7 @@ pub struct WorkerRuntime {
     last_sibling_contact_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     contact_state: AtomicU64,
+    stream_refused_ms: AtomicU64,
     unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
     load_record_seq: AtomicU64,
@@ -1682,6 +1724,7 @@ impl WorkerRuntime {
             last_sibling_contact_ms: AtomicU64::new(0),
             last_waiting_reqs: AtomicI64::new(0),
             contact_state: AtomicU64::new(0),
+            stream_refused_ms: AtomicU64::new(0),
             unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
             load_record_seq: AtomicU64::new(0),
@@ -1827,17 +1870,35 @@ impl WorkerRuntime {
         let mut since = self.unreachable_since_ms.lock();
         if trial.is_zero()
             || self.liveness_veto() != Some(StallReason::Unreachable)
-            || Self::age_of(*since) < trial
+            || Self::age_of(self.stream_refused_ms.load(Ordering::Acquire).max(*since)) < trial
         {
             return false;
         }
+        self.stream_refused_ms.store(0, Ordering::Release);
         self.contact_state
             .fetch_and(!TRANSPORT_FAILED_BIT, Ordering::Release);
         self.set_stall_locked(&mut since, None)
     }
 
+    /// A failure of the worker's own transport, or a sibling's stream that the engine refused with
+    /// nothing heard from the worker since.
     pub fn transport_failure_pending(&self) -> bool {
-        self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0
+        self.silent_since_failure(Duration::ZERO)
+    }
+
+    pub(crate) fn note_stream_refused(&self) {
+        let now = super::health::liveness::now_ms();
+        self.stream_refused_ms.store(now, Ordering::Release);
+    }
+
+    /// Whether nothing was heard for `stall` behind a failure: on the worker's own transport where
+    /// that failed, and on a sibling's too where the engine refused the sibling's stream.
+    pub(crate) fn silent_since_failure(&self, stall: Duration) -> bool {
+        let own = self.last_contact_ms.load(Ordering::Acquire);
+        let heard = own.max(self.last_sibling_contact_ms.load(Ordering::Relaxed));
+        let refused = self.stream_refused_ms.load(Ordering::Acquire) >= heard;
+        let failed = self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0;
+        (failed && Self::age_of(own) >= stall) || (refused && Self::age_of(heard) >= stall)
     }
 
     pub(crate) fn contact_failure_active(&self) -> bool {

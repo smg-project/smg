@@ -2026,10 +2026,14 @@ impl<H: KvEventHost> KvEventCollector<H> {
         self.finish_removal(&key, settled).await;
     }
 
-    /// Ends the stream a former worker object has under the URL of `worker`, which streams nothing.
+    /// Ends the stream a former worker object has under the URL of `worker`, which streams nothing,
+    /// and forgets what a stream pushed for it: the load sink hears `stream_retired`, whether there
+    /// was a stream or not.
     pub async fn on_worker_added_without_stream(&self, worker: &Arc<dyn Worker>) {
         let url = worker.url();
         let mut retire_on_drop = self.arm_retire(worker, true);
+        retire_on_drop.detached = true;
+        retire_on_drop.load_seq = Some(worker_load_seq(worker));
         let (key, settled) = {
             let mut handles = self.worker_handles.lock().await;
             retire_on_drop.worker = None;
@@ -2039,7 +2043,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             let filed = handles.key_of(url).map(str::to_owned);
             let Some(key) = filed else {
-                liveness::retire_engine_stall(worker, "load stream disabled");
+                self.retire_loads(&handles, worker);
                 return;
             };
             if handles.holds(&key, worker) {
@@ -2047,13 +2051,19 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             let left = handles.leave(&key, url).map(|m| (url, m));
             let settled = Self::settle(&mut handles, &self.start(), &key, left);
-            liveness::retire_engine_stall(worker, "load stream disabled");
+            self.retire_loads(&handles, worker);
             (key, settled)
         };
         if matches!(settled, Settled::Stop(_)) {
             info!(worker_url = %Endpoint::redacted_str(url), "Ending the KV event subscription of a replaced worker: its successor streams nothing");
         }
         self.finish_removal(&key, settled).await;
+    }
+
+    /// Forgets what a stream pushed for `worker`, unless a stop ends or has ended one of its own.
+    fn retire_loads(&self, handles: &Slots<Slot>, worker: &Arc<dyn Worker>) {
+        let sink = Some(self.load_sink.as_ref());
+        retire_worker_if_unjoined(handles, &self.worker_registry, worker, None, None, sink);
     }
 
     /// Retire inherited engine-reported stalls for registered unjoined handles that never joined a
@@ -4713,6 +4723,129 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_add_without_a_stream_retires_the_pushed_loads_of_the_stream_it_ends() {
+        use crate::health::liveness;
+
+        // A removal that comes in behind the replacement ends the stream ahead of the add.
+        for removed_first in [false, true] {
+            let registry = Arc::new(WorkerRegistry::new());
+            let sink = Arc::new(CountingRetireSink(parking_lot::Mutex::new(Vec::new())));
+            let collector = new_collector();
+            collector.set_worker_registry(&registry);
+            collector.set_load_sink(&sink);
+
+            let url = "grpc://no-stream-pushed.invalid:9000";
+            let first = unconnected_grpc_worker_at(url);
+            registry.register(Arc::clone(&first)).expect("registered");
+            collector
+                .on_worker_added(&first, SubscriptionKind::Loads)
+                .await;
+            let runtime = first.runtime_state().expect("runtime");
+            runtime.note_load_record();
+
+            let second = unconnected_grpc_worker_at(url);
+            registry.register_or_replace(Arc::clone(&second));
+            assert!(
+                Arc::ptr_eq(&runtime, &second.runtime_state().expect("runtime")),
+                "the replacement takes over the state of the worker it replaces"
+            );
+            if removed_first {
+                collector.on_worker_removed(url).await;
+                assert!(collector.subscribed_urls().await.is_empty());
+                assert!(runtime.pushes_load_records());
+            }
+            collector.on_worker_added_without_stream(&second).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let (stall, stale) = (Duration::from_secs(60), Duration::from_millis(1));
+            liveness::sweep_with(&second, stall, Duration::ZERO, stale);
+            assert_eq!(
+                second.stall_reason(),
+                None,
+                "a worker with no stream is not judged by the records of the one it replaced"
+            );
+            assert_eq!(sink.0.lock().as_slice(), [url]);
+            collector.stop().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_add_without_a_stream_keeps_a_report_that_came_in_behind_its_start() {
+        use std::{
+            future::Future,
+            task::{Context, Waker},
+            time::Instant,
+        };
+
+        use crate::{
+            common_proto::EngineLoad, load::monitor::WorkerMonitor, test_support::LoadReaders,
+            worker::WorkerStatus,
+        };
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let collector = new_collector();
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+        let load = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            ..Default::default()
+        };
+        let push = |worker: &Arc<dyn Worker>| {
+            monitor.apply_pushed_load(worker, 0, &load, Instant::now());
+            monitor.flush_pushed_for_test();
+        };
+        let kept = |worker: &Arc<dyn Worker>| {
+            (
+                worker.runtime_state().unwrap().pushes_load_records(),
+                monitor.load_snapshot().get(worker.url()).is_some(),
+                monitor.has_receipt(worker.url(), 0),
+            )
+        };
+
+        for (url, newer) in [
+            ("grpc://dropped-add-old.invalid:9000", false),
+            ("grpc://dropped-add-newer.invalid:9000", true),
+        ] {
+            let worker = unconnected_grpc_worker_at(url);
+            worker.set_status(WorkerStatus::Ready);
+            registry.register(Arc::clone(&worker)).expect("registered");
+            push(&worker);
+            assert_eq!(kept(&worker), (true, true, true));
+
+            let mut retired = collector.deferred_retires.subscribe();
+            let slot_guard = collector.worker_handles.lock().await;
+            let mut add = Box::pin(collector.on_worker_added_without_stream(&worker));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(add.as_mut().poll(&mut cx).is_pending());
+            drop(add);
+            if newer {
+                push(&worker);
+            }
+            drop(slot_guard);
+            tokio::time::timeout(Duration::from_secs(5), retired.changed())
+                .await
+                .expect("the deferred cleanup ran")
+                .expect("its channel is open");
+            assert_eq!(
+                kept(&worker),
+                (newer, newer, newer),
+                "a newer report: {newer}"
+            );
+
+            collector.on_worker_added_without_stream(&worker).await;
+            assert_eq!(kept(&worker), (false, false, false), "an add that ends");
+        }
+        collector.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn panicking_subscription_task_retires_engine_wedge() {
         use crate::{health::liveness, identity::basic::StallReason};
@@ -5264,6 +5397,7 @@ mod tests {
             true,
             None,
         );
+        rt.note_load_record();
         let third = unconnected_grpc_worker_at(url);
         registry.register_or_replace(Arc::clone(&third));
         let slot_guard = collector.worker_handles.lock().await;
@@ -5280,6 +5414,7 @@ mod tests {
             || third.stall_reason().is_none() && !rt.engine_stalled(),
         )
         .await;
+        assert!(!rt.pushes_load_records());
 
         collector
             .on_worker_added(&third, SubscriptionKind::Events)
@@ -8376,6 +8511,9 @@ mod tests {
         let want_events = |_: &Arc<dyn Worker>| Some(SubscriptionKind::Events);
         // Armed AFTER drain_slots, so arm_retire snapshots the already-bumped join_gen.
         collector.reconcile_worker(still_running, want_events).await;
+        collector
+            .on_worker_added_without_stream(still_running)
+            .await;
         let mut cancelled_dup = Box::pin(collector.reconcile_worker(still_running, want_events));
         let mut cx = Context::from_waker(Waker::noop());
         {
@@ -8395,6 +8533,10 @@ mod tests {
             sink.removed_urls.lock().len(),
             1,
             "second subscription must still be running during post-drain checks"
+        );
+        assert!(
+            rt.pushes_load_records() && monitor.load_snapshot().get(still_running.url()).is_some(),
+            "a post-drain add without a stream must not withdraw a still-running stream's loads"
         );
         assert!(
             rt.engine_stalled(),
@@ -8417,6 +8559,10 @@ mod tests {
         assert_eq!(sink.removed_urls.lock().len(), 2);
 
         drop(post_exit_guard);
+        collector
+            .on_worker_added_without_stream(still_running)
+            .await;
+        assert!(rt.pushes_load_records());
         assert!(
             rt.engine_stalled(),
             "duplicate armed while draining producer ran must not clear its Wedged stall after exit"

@@ -590,7 +590,8 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
 
 - **The rule of a turn.**
   Each pool that counts sends reserves one place for the ticket until placement.
-  Only limits that count sends decide how many workers have room for a turn.
+  Limits that count sends decide how many workers have room for a turn.
+  For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
 
 - A turn puts nothing on a worker and names no worker.
 
@@ -653,6 +654,9 @@ A report ends the count of the sends before it, and such a load limit reads noth
 So a request that runs on past its worker's report is counted no more.
 To bound the work in flight, a load limit reads a `load.` metric beside its `sent.` metric.
 On `single` or `prefill`, `candidate.in_flight` counts that work, and no report clears it.
+
+Right after a push, a load limit on `candidate.in_flight` does not count a request picked under the spec before until it takes its load guard or ends.
+Until then the limit can admit one extra request for each such request.
 
 **A missing report field or fresh signal closes the limits that need it.**
 A failed poll leaves the last sample and its original time intact.
@@ -1012,6 +1016,12 @@ Decision 57 gave the block these three parts.
 
 - A request whose ticket took its turn starved is never put out.
   It has waited its queue's threshold, and ageing gave it that turn.
+
+- **A starved ticket** that stands first in its order may put a request out too.
+  It looks as it takes its turn: at each worker's whole ceiling, whatever its queue's `limit_percent`, and with no test of its size.
+  So where a worker has capacity under its whole ceiling, it puts nobody out.
+  Where a load limit reads `request.` metrics, `first-fit` and `best-fit` keep the size test for that look.
+  While another starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
 
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.

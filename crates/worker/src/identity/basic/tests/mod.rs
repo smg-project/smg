@@ -34,6 +34,11 @@ pub(super) fn fire_liveness_guard_hook() {
     }
 }
 
+pub(crate) fn transport_hook_of(worker: &dyn Worker) -> TransportStateHook {
+    let basic = worker.as_any().downcast_ref::<BasicWorker>();
+    basic.expect("a basic worker").primary_transport_hook()
+}
+
 fn cb_state_gauge(rendered: &str) -> Option<f64> {
     rendered
         .lines()

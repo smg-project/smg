@@ -68,6 +68,9 @@ use crate::{
 
 pub(crate) const MODEL: &str = "m";
 
+/// Whether Grand Central places, in a case that asks the same of the classic policies.
+pub(crate) const UNDER_BOTH: [bool; 2] = [false, true];
+
 fn pd_worker(url: &str, worker_type: WorkerType, connector: Option<&str>) -> BasicWorker {
     let mut builder = BasicWorkerBuilder::new(url)
         .model(ModelCard::new(MODEL))
@@ -3134,6 +3137,88 @@ fn early_role_logs_use_snapshot_lengths_and_the_shared_throttle() {
         assert!(workers
             .iter()
             .all(|worker| *worker.reads_left.lock().unwrap() == 1));
+    }
+}
+
+#[test]
+fn a_refusal_line_writes_the_kept_counts_and_reads_no_worker() {
+    use smg_worker::health::circuit_breaker::CircuitBreakerConfig;
+
+    let line_of = |registry: &WorkerRegistry| {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = test_subscriber(EventLines(tracing::Level::WARN, Arc::clone(&lines)));
+        let site = RefusalSite {
+            function: "Router::route_typed_request",
+            mode: "Regular",
+            pools: &[("regular", RoutingPool::HttpRegular)],
+            canonical: false,
+        };
+        let throttle = KeyedLogThrottle::new(1, Duration::from_secs(1), REFUSAL_LOG_MODELS);
+        let refusal = no_available_workers("none takes the request");
+        report_refusal_under(&throttle, registry, site, None, "m1", refusal);
+        let line = lines.lock().unwrap().pop();
+        line.expect("a line")
+    };
+    let worker = |at: usize| {
+        BasicWorkerBuilder::new(format!("http://worker-{at}:8080"))
+            .model(ModelCard::new("m1"))
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .circuit_breaker_config(CircuitBreakerConfig {
+                failure_threshold: 1,
+                ..Default::default()
+            })
+            .build()
+    };
+    for size in [8, 512] {
+        let not_known = |line: String| {
+            let pool = format!("pool=regular ?/{size} available (? healthy)");
+            assert!(line.contains(&pool), "{pool} missing from {line:?}");
+            assert!(line.contains(&format!("workers={size}")), "{line:?}");
+            assert!(!line.contains("available="), "{line:?}");
+        };
+        let registry = WorkerRegistry::new();
+        let workers: Vec<Arc<dyn Worker>> = (0..size)
+            .map(|at| Arc::new(worker(at)) as Arc<dyn Worker>)
+            .collect();
+        for worker in &workers {
+            registry.register(Arc::clone(worker)).unwrap();
+        }
+        workers[0].set_status(WorkerStatus::NotReady);
+        registry.set_worker_overloaded(&workers[1], true);
+        let (available, healthy) = (size - 2, size - 1);
+        let line = line_of(&registry);
+        for expected in [
+            format!("pool=regular {available}/{size} available ({healthy} healthy)"),
+            format!("available={available}"),
+        ] {
+            assert!(line.contains(&expected), "{expected} missing from {line:?}");
+        }
+        // An open breaker may let requests through again by now: only a read of the worker tells.
+        workers[2].record_circuit_breaker_outcome(false);
+        not_known(line_of(&registry));
+
+        // No counts are kept over workers of another type, and these count who asks if they are overloaded.
+        let registry = WorkerRegistry::new();
+        let tracked: Vec<_> = (0..size)
+            .map(|at| {
+                Arc::new(VetoLiftsAfterARead {
+                    worker: worker(at),
+                    reads_left: Mutex::new(0),
+                    own_status: None,
+                })
+            })
+            .collect();
+        for worker in &tracked {
+            registry.register(worker.clone()).unwrap();
+            worker.set_status(WorkerStatus::Ready);
+        }
+        for worker in &tracked {
+            *worker.reads_left.lock().unwrap() = 2;
+        }
+        not_known(line_of(&registry));
+        let unread = |worker: &Arc<VetoLiftsAfterARead>| *worker.reads_left.lock().unwrap() == 2;
+        assert!(tracked.iter().all(unread), "{size} workers");
     }
 }
 
