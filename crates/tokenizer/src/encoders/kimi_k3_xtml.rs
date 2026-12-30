@@ -9597,7 +9597,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn segment_estimate_covers_generated_shapes_without_reallocation() {
+    fn segment_estimate_covers_generated_shapes_up_to_key_cap() {
         let mut state = 0x5EED_C0A1_E5CE_0005u64;
         let mut next = || -> u64 {
             state ^= state << 13;
@@ -9609,9 +9609,12 @@ pub(crate) mod tests {
             "type": "function",
             "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}
         })];
+        let mut above_cap_shapes = 0usize;
+        let mut bounded_shapes = 0usize;
         for seed_case in 0..4_000usize {
             let n_msgs = 1 + (next() as usize % 50);
             let mut msgs = Vec::with_capacity(n_msgs);
+            let mut has_above_cap = false;
             for i in 0..n_msgs {
                 let kind = next() % 6;
                 let named = (next() % 3) == 0;
@@ -9659,10 +9662,21 @@ pub(crate) mod tests {
                         if n_calls > 0 {
                             let calls: Vec<Value> = (0..n_calls)
                                 .map(|c| {
-                                    let args = match next() % 4 {
+                                    let args = match next() % 5 {
                                         0 => json!({}),
                                         1 => json!({"a": 1, "b": "s", "c": true}),
                                         2 => json!("{\"x\":1,\"y\":2,\"z\":3,\"w\":4}"),
+                                        3 => {
+                                            has_above_cap = true;
+                                            let k = MAX_STR_CALL_KEY_ESTIMATE
+                                                + 1
+                                                + (next() as usize % 6);
+                                            let mut obj = Map::with_capacity(k);
+                                            for j in 0..k {
+                                                obj.insert(format!("k{j}"), json!(j));
+                                            }
+                                            json!(serde_json::to_string(&obj).unwrap())
+                                        }
                                         _ => json!("raw"),
                                     };
                                     json!({
@@ -9706,19 +9720,25 @@ pub(crate) mod tests {
             let raw = RAW_SEGMENT_ESTIMATE.with(Cell::get);
             let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
             let len = rendered.segments.len();
-            if raw <= MAX_INITIAL_SEGMENTS / 2 {
-                assert!(
-                    raw >= len,
-                    "seed_case={seed_case} n_msgs={n_msgs}: estimate {raw} < emitted {len}"
-                );
-            }
-            if len <= MAX_INITIAL_SEGMENTS {
-                assert_eq!(
-                    rendered.segments.capacity(),
-                    start_cap,
-                    "seed={seed_case} n={n_msgs}: realloc {start_cap}->{} (len={len} raw={raw})",
-                    rendered.segments.capacity()
-                );
+            if has_above_cap {
+                above_cap_shapes += 1;
+                assert!(rendered.segments.capacity() >= len);
+            } else {
+                bounded_shapes += 1;
+                if raw <= MAX_INITIAL_SEGMENTS / 2 {
+                    assert!(
+                        raw >= len,
+                        "seed={seed_case} n={n_msgs}: estimate {raw} < emitted {len}"
+                    );
+                }
+                if len <= MAX_INITIAL_SEGMENTS {
+                    assert_eq!(
+                        rendered.segments.capacity(),
+                        start_cap,
+                        "seed={seed_case} n={n_msgs} (<=cap): realloc {start_cap}->{}",
+                        rendered.segments.capacity()
+                    );
+                }
             }
             let sealed_user = PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN);
             let want = msgs
@@ -9740,6 +9760,8 @@ pub(crate) mod tests {
                 "seed_case={seed_case}: user content must never become a sealed role tag"
             );
         }
+        assert!(bounded_shapes > 0 && above_cap_shapes > 0);
+        assert_eq!(bounded_shapes + above_cap_shapes, 4_000);
     }
 
     #[test]
@@ -9762,6 +9784,26 @@ pub(crate) mod tests {
         .unwrap();
         let ids_80: Vec<usize> = (1..=80).collect();
         let array_80 = serde_json::to_string(&json!({ "ids": ids_80 })).unwrap();
+        let edits_20: Vec<Value> = (0..20)
+            .map(|i| json!({"path": format!("f{i}.rs"), "old": "x", "new": "y"}))
+            .collect();
+        let edits_args = serde_json::to_string(&json!({ "edits": edits_20 })).unwrap();
+        let list_50: Vec<Value> = (0..50)
+            .map(|i| json!({"a": i, "b": i + 1, "c": "v", "d": true}))
+            .collect();
+        let list_50_args = serde_json::to_string(&json!({ "items": list_50 })).unwrap();
+        let mut deep = json!({
+            "leaf0": 0, "leaf1": 1, "leaf2": 2, "leaf3": 3, "leaf4": 4, "leaf5": 5, "leaf6": 6
+        });
+        for depth in 0..4usize {
+            let mut m = Map::new();
+            for j in 0..7usize {
+                m.insert(format!("d{depth}_k{j}"), json!(j));
+            }
+            m.insert(format!("d{depth}_next"), deep);
+            deep = Value::Object(m);
+        }
+        let deep_args = serde_json::to_string(&json!({ "root": deep })).unwrap();
 
         let p_think = params(Some(true), None);
         let p_nogen = ChatTemplateParams {
@@ -9785,19 +9827,28 @@ pub(crate) mod tests {
                 json!({"role": "user", "content": "done"}),
             ]
         };
+        let make_short_conv = |args: String| {
+            vec![
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "function": {"name": "f", "arguments": args}
+                    }]
+                }),
+                json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            ]
+        };
         let conv_commas = make_write_conv(write_commas);
         let conv_prose = make_write_conv(write_prose);
-        let conv_array = vec![
-            json!({
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": "c1",
-                    "function": {"name": "f", "arguments": array_80}
-                }]
-            }),
-            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
-        ];
+        let conv_array = make_short_conv(array_80);
+        let conv_edits_short = make_short_conv(edits_args.clone());
+        let conv_edits_think = make_write_conv(edits_args);
+        let conv_list50_short = make_short_conv(list_50_args.clone());
+        let conv_list50_think = make_write_conv(list_50_args);
+        let conv_deep_short = make_short_conv(deep_args.clone());
+        let conv_deep_think = make_write_conv(deep_args);
 
         for (label, msgs, p, main_cap, want_cap) in [
             (
@@ -9809,6 +9860,12 @@ pub(crate) mod tests {
             ),
             ("nested_array_80", &conv_array, &p_nogen, 64, 32),
             ("prose_4k_escaped_json", &conv_prose, &p_think, 128, 64),
+            ("edits_20_short", &conv_edits_short, &p_nogen, 64, 64),
+            ("edits_20_think", &conv_edits_think, &p_think, 128, 128),
+            ("list_50x4_short", &conv_list50_short, &p_nogen, 64, 64),
+            ("list_50x4_think", &conv_list50_think, &p_think, 128, 128),
+            ("deep_d6_40k_short", &conv_deep_short, &p_nogen, 64, 64),
+            ("deep_d6_40k_think", &conv_deep_think, &p_think, 128, 128),
         ] {
             INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
             let rendered =
@@ -9826,6 +9883,213 @@ pub(crate) mod tests {
                 rendered.segments.capacity(),
                 rendered.segments.len()
             );
+        }
+    }
+
+    #[test]
+    fn string_call_key_estimate_property_bounds_arbitrary_json_and_matches_flat_calls() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        fn gen_val(depth: usize, next: &mut impl FnMut() -> u64) -> Value {
+            if depth == 0 {
+                return match next() % 6 {
+                    0 => json!(r#"a,b:c"d\"e\\f\\""#),
+                    1 => json!(r#"{"in":1,"str":"x,y:z"}"#),
+                    2 => json!((next() % 1000) as i64),
+                    3 => json!(next().is_multiple_of(2)),
+                    4 => Value::Null,
+                    _ => json!("plain, text: with \"quotes\" and \\"),
+                };
+            }
+            match next() % 4 {
+                0 => {
+                    let n = 1 + (next() as usize % 6);
+                    let mut m = Map::with_capacity(n);
+                    for i in 0..n {
+                        m.insert(format!("k{depth}_{i}"), gen_val(depth - 1, next));
+                    }
+                    Value::Object(m)
+                }
+                1 => {
+                    let n = 1 + (next() as usize % 6);
+                    Value::Array((0..n).map(|_| gen_val(depth - 1, next)).collect())
+                }
+                _ => gen_val(0, next),
+            }
+        }
+        let p_nogen = ChatTemplateParams {
+            add_generation_prompt: false,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let mut max_len = 0usize;
+        for case in 0..2_400usize {
+            let arg_str = match case % 6 {
+                0 => {
+                    let depth = 1 + (next() as usize % 6);
+                    serde_json::to_string(&gen_val(depth, &mut next)).unwrap()
+                }
+                1 => {
+                    let depth = 1 + (next() as usize % 5);
+                    serde_json::to_string_pretty(&gen_val(depth, &mut next)).unwrap()
+                }
+                2 => {
+                    // Long payload up to ~16 KB with commas, colons, escaped quotes & backslashes.
+                    let reps = 1 + (next() as usize % 400);
+                    let mut s = String::with_capacity(reps * 36);
+                    for j in 0..reps {
+                        s.push_str(&format!(r#"p{j}, "k":"v", \"q\":1, \\"end\\","#));
+                    }
+                    serde_json::to_string(&json!({"blob": s})).unwrap()
+                }
+                3 => {
+                    // Invalid or truncated JSON holding many `":` sequences.
+                    let reps = 1 + (next() as usize % 80);
+                    let mut s = String::from("{");
+                    for j in 0..reps {
+                        s.push_str(&format!("\"k{j}\":\"v\","));
+                    }
+                    s
+                }
+                4 => {
+                    // Comma-free nested JSON <= 256 B (main's smallest 17-segment call class).
+                    let d = 1 + (next() as usize % 6);
+                    let mut v = json!(1);
+                    for j in 0..d {
+                        let mut m = Map::new();
+                        m.insert(format!("n{j}"), v);
+                        v = Value::Object(m);
+                    }
+                    serde_json::to_string(&v).unwrap()
+                }
+                _ => {
+                    let k = 1 + (next() as usize % 12);
+                    let mut m = Map::with_capacity(k);
+                    for j in 0..k {
+                        m.insert(format!("f{j}"), gen_val(1, &mut next));
+                    }
+                    serde_json::to_string(&m).unwrap()
+                }
+            };
+            max_len = max_len.max(arg_str.len());
+            let call = json!({
+                "id": "c1",
+                "function": {"name": "f", "arguments": arg_str}
+            });
+            let bonus = tool_calls_bonus(std::slice::from_ref(&call), usize::MAX);
+            assert!(
+                bonus <= 36,
+                "case={case}: bonus {bonus} exceeded literal 36-segment single-call bound"
+            );
+            let msgs = vec![
+                json!({"role": "assistant", "content": "", "tool_calls": [call]}),
+                json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            ];
+            INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+            let _ =
+                render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(&msgs), &p_nogen, None)
+                    .unwrap();
+            let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
+            assert!(
+                start_cap <= 64,
+                "case={case}: single-call cap {start_cap} exceeded main's 64-slot class"
+            );
+        }
+        assert!(
+            max_len >= 12_000,
+            "property sweep must reach ~16 KB strings"
+        );
+
+        // Named 2-msg + generation prompt + prefix + 4-part tool result with 5-level comma-free
+        // nested JSON: main reserves 64 (raw 60); cap 4 reserves 64 (raw 58); cap 5 jumps to 128.
+        let p_gen = ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let boundary_msgs = vec![
+            json!({
+                "role": "assistant",
+                "name": "bot",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "function": {
+                        "name": "f",
+                        "arguments": r#"{"a":{"b":{"c":{"d":{"e":1}}}}}"#
+                    }
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "c1",
+                "content": [
+                    {"type": "text", "text": "p0"},
+                    {"type": "text", "text": "p1"},
+                    {"type": "text", "text": "p2"},
+                    {"type": "text", "text": "p3"},
+                ]
+            }),
+        ];
+        INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+        let boundary_out = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&boundary_msgs),
+            &p_gen,
+            Some("pfx"),
+        )
+        .unwrap();
+        let boundary_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
+        assert_eq!(
+            boundary_cap, 64,
+            "named 2-msg + gen + prefix boundary must stay in main's 64-slot class"
+        );
+        assert_eq!(boundary_out.segments.capacity(), boundary_cap);
+
+        // Flat objects of 1..=MAX_STR_CALL_KEY_ESTIMATE keys match emitted segments (0 reallocs).
+        for pretty in [false, true] {
+            for k in 1..=MAX_STR_CALL_KEY_ESTIMATE {
+                let mut m = Map::with_capacity(k);
+                for j in 0..k {
+                    m.insert(format!("key{j}"), json!(format!("val{j}")));
+                }
+                let args = if pretty {
+                    serde_json::to_string_pretty(&m).unwrap()
+                } else {
+                    serde_json::to_string(&m).unwrap()
+                };
+                let call = json!({"id": "c1", "function": {"name": "f", "arguments": args}});
+                let bonus = tool_calls_bonus(std::slice::from_ref(&call), usize::MAX);
+                assert_eq!(
+                    bonus,
+                    TOOLS_WRAPPER_SEGMENTS + EMPTY_CALL_SEGMENTS + k * OBJECT_ARG_SEGMENTS,
+                    "flat k={k} pretty={pretty}: estimate must be exact"
+                );
+                let msgs = vec![
+                    json!({"role": "assistant", "content": "", "tool_calls": [call]}),
+                    json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+                ];
+                INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+                let rendered = render_kimi_k3_xtml_prompt_cow(
+                    KimiXtml::K3,
+                    Cow::Borrowed(&msgs),
+                    &p_nogen,
+                    None,
+                )
+                .unwrap();
+                let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
+                assert_eq!(
+                    rendered.segments.capacity(),
+                    start_cap,
+                    "flat k={k} pretty={pretty}: reallocated {start_cap}->{}",
+                    rendered.segments.capacity()
+                );
+            }
         }
     }
 
