@@ -536,5 +536,47 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
         );
         assert!(unpooled_ok, "unpooled 315x300 must succeed within 700 KiB");
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after budget");
+
+        // Same 700 KiB resize budget on same-size batch &[&one_crop, &one_crop]:
+        // ReuseBuf::Pooled (512 KiB) + band retry (302,400 B) > 700 KiB -> ReserveRefused.
+        let batch_wire_cap = buffer_pool::allocation_capacity(2 * 1_241_856);
+        let batch_u8_cap = buffer_pool::allocation_capacity(1_241_856);
+        assert_eq!((batch_wire_cap, batch_u8_cap), (4 << 20, 2 << 20));
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(batch_wire_cap));
+        let (batch_pooled_res, batch_held_after, batch_unpooled_ok) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let [base_held, _] = HELD_BYTES.get();
+                let _budget = common::counting_alloc::budget_large(base_held + (700 << 10));
+                let batch_pooled_res = proc
+                    .preprocess_wire(&[&one_crop, &one_crop], EncoderDtype::BFloat16)
+                    .expect("bf16");
+                drop(_budget);
+                let batch_held_after = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                buffer_pool::recycle(Vec::with_capacity(batch_u8_cap));
+                let [base_held2, _] = HELD_BYTES.get();
+                let _budget2 = common::counting_alloc::budget_large(base_held2 + (700 << 10));
+                let batch_unpooled_ok = proc.preprocess(&[&one_crop, &one_crop]).is_ok();
+                (batch_pooled_res, batch_held_after, batch_unpooled_ok)
+            })
+            .join()
+            .expect("batch budget thread")
+        });
+        let batch_err =
+            batch_pooled_res.expect_err("700 KiB budget must refuse pooled batch band retry");
+        assert!(
+            matches!(batch_err, TransformError::ReserveRefused(_)),
+            "pooled batch band retry refusal must be ReserveRefused, got {batch_err:?}"
+        );
+        assert_eq!(
+            batch_held_after,
+            batch_wire_cap + frame_cap,
+            "pooled batch refusal must return 4 MiB wire + 512 KiB reuse_buf with no leak"
+        );
+        assert!(
+            batch_unpooled_ok,
+            "unpooled same-size batch 315x300 must succeed within 700 KiB"
+        );
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after batch");
     }
 }

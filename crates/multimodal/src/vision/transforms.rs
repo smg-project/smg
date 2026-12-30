@@ -656,10 +656,6 @@ pub(crate) fn plain_buffer(len: usize) -> Vec<u8> {
 enum Buffers<'a> {
     Fresh,
     Pooled,
-    #[cfg_attr(
-        not(target_arch = "x86_64"),
-        expect(dead_code, reason = "constructed only by x86-64 pooled Lanczos")
-    )]
     PooledFallible(&'a AtomicBool),
 }
 
@@ -7892,8 +7888,8 @@ pub(crate) struct ClipResizeScratch {
 
 impl ClipResizeScratch {
     /// Resizes `data` into caller-owned `out`, reusing `self.mid` when `par_threads <= 1`.
-    /// Overwrites `out` whole on `true`; on a size or length mismatch returns `false` leaving
-    /// `out` and `self.mid` untouched.
+    /// Overwrites `out` whole on `Ok(true)`; on a size or length mismatch returns `Ok(false)`
+    /// leaving `out` and `self.mid` untouched. On `pooled && x86_64`, band growth is fallible.
     pub(crate) fn resize_into(
         &mut self,
         kernels: &ClipBicubic,
@@ -7901,22 +7897,32 @@ impl ClipResizeScratch {
         height: u32,
         data: &[u8],
         out: &mut [u8],
-    ) -> bool {
+        pooled: bool,
+    ) -> Result<bool> {
         let Some(expected_out) = kernels.checked_lens(width, height, data.len()) else {
-            return false;
+            return Ok(false);
         };
         if out.len() != expected_out {
-            return false;
+            return Ok(false);
         }
+        let refused = AtomicBool::new(false);
+        let buffers = (pooled && cfg!(target_arch = "x86_64"))
+            .then_some(&refused)
+            .map_or(Buffers::Fresh, Buffers::PooledFallible);
         kernels.kernels.resample_into_with_mid::<3>(
             data,
             kernels.source,
             kernels.target,
-            Buffers::Fresh,
+            buffers,
             Some(&mut self.mid),
             out,
         );
-        true
+        if refused.load(Ordering::Relaxed) {
+            return Err(TransformError::ReserveRefused(
+                "torch lanczos RGB band refused".into(),
+            ));
+        }
+        Ok(true)
     }
 
     /// Resizes `data` into `self.slots[slot_idx]`, reusing prior slot storage (and `self.mid`
@@ -8146,7 +8152,7 @@ pub(crate) fn resize_lanczos_torch_aa_rgb_into_pooled(
     )?;
     if refused.load(Ordering::Relaxed) {
         return Err(TransformError::ReserveRefused(
-            "torch lanczos RGB band buffer reservation refused".into(),
+            "torch lanczos RGB band refused".into(),
         ));
     }
     Ok(())
@@ -19564,7 +19570,9 @@ mod tests {
         for out_len in [0_usize, expected_out - 1, expected_out + 1] {
             let mut out = vec![0x5A_u8; out_len];
             assert!(
-                !scratch.resize_into(&kernels, 32, 24, &good, &mut out),
+                !scratch
+                    .resize_into(&kernels, 32, 24, &good, &mut out, false)
+                    .unwrap(),
                 "out_len={out_len} (expected {expected_out}): resize_into must return false"
             );
             assert_eq!(

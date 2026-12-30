@@ -647,7 +647,8 @@ impl MuseSparkVisionProcessor {
                     height as u32,
                     &data,
                     &mut slot_bufs[slot_count],
-                ) {
+                    false,
+                )? {
                     let fallback = resized_frame(data, width, height, plan, do_resize, false)?;
                     slot_bufs[slot_count].copy_from_slice(fallback.as_slice());
                 }
@@ -849,7 +850,8 @@ impl MuseSparkVisionProcessor {
                         source.1,
                         &data,
                         run.reuse_buf.as_mut_slice(),
-                    );
+                        pooled,
+                    )?;
                     debug_assert!(resized, "a run's kernel takes every image of the run");
                     resized
                 }
@@ -1884,18 +1886,42 @@ mod tests {
         let expected = resize_lanczos_torch_aa_rgb_bytes(&src, 64, 48, 28, 28).unwrap();
         let mut scratch = ClipResizeScratch::default();
         let mut out = vec![0xA5u8; expected.len()];
-        assert!(scratch.resize_into(&kernels, 64, 48, &src, &mut out));
+        assert!(scratch
+            .resize_into(&kernels, 64, 48, &src, &mut out, false)
+            .unwrap());
         assert_eq!(out, expected);
 
         let src2 = pattern_rgb(64, 48, 13);
         let expected2 = resize_lanczos_torch_aa_rgb_bytes(&src2, 64, 48, 28, 28).unwrap();
-        assert!(scratch.resize_into(&kernels, 64, 48, &src2, &mut out));
+        assert!(scratch
+            .resize_into(&kernels, 64, 48, &src2, &mut out, false)
+            .unwrap());
         assert_eq!(out, expected2);
 
         let mut untouched = vec![0x5Au8; expected.len()];
-        assert!(!scratch.resize_into(&kernels, 32, 48, &src, &mut untouched));
-        assert!(!scratch.resize_into(&kernels, 64, 48, &src[..src.len() - 3], &mut untouched));
-        assert!(!scratch.resize_into(&kernels, 64, 48, &src, &mut untouched[..expected.len() - 1]));
+        assert!(!scratch
+            .resize_into(&kernels, 32, 48, &src, &mut untouched, false)
+            .unwrap());
+        assert!(!scratch
+            .resize_into(
+                &kernels,
+                64,
+                48,
+                &src[..src.len() - 3],
+                &mut untouched,
+                false
+            )
+            .unwrap());
+        assert!(!scratch
+            .resize_into(
+                &kernels,
+                64,
+                48,
+                &src,
+                &mut untouched[..expected.len() - 1],
+                false
+            )
+            .unwrap());
         assert!(untouched.iter().all(|&b| b == 0x5A));
     }
 
@@ -1949,7 +1975,9 @@ mod tests {
         if let Some(kernels) = ClipBicubic::torch_aa_lanczos(2, (64, 32), (28, 28)) {
             let src_t = pattern_rgb(32, 64, 17);
             let mut out = vec![0x5Au8; 28 * 28 * 3];
-            assert!(!scratch.resize_into(&kernels, 32, 64, &src_t, &mut out));
+            assert!(!scratch
+                .resize_into(&kernels, 32, 64, &src_t, &mut out, false)
+                .unwrap());
             assert!(out.iter().all(|&b| b == 0x5A));
         }
 
@@ -1962,8 +1990,12 @@ mod tests {
             let want_tall = resize_lanczos_torch_aa_rgb_bytes(&src, 64, 48, 14, 28).unwrap();
             let (mut got_wide, mut got_tall) =
                 (vec![0xA5u8; want_wide.len()], vec![0xA5u8; want_tall.len()]);
-            assert!(scratch.resize_into(&k_wide, 64, 48, &src, &mut got_wide));
-            assert!(scratch.resize_into(&k_tall, 64, 48, &src, &mut got_tall));
+            assert!(scratch
+                .resize_into(&k_wide, 64, 48, &src, &mut got_wide, false)
+                .unwrap());
+            assert!(scratch
+                .resize_into(&k_tall, 64, 48, &src, &mut got_tall, false)
+                .unwrap());
             assert_eq!(got_wide, want_wide);
             assert_eq!(got_tall, want_tall);
             assert_ne!(got_wide, got_tall);
@@ -3404,19 +3436,38 @@ mod tests {
             // 16 eligible batches of lengths 1..=8 (2 per length) drawn strictly from above-floor
             // entries; every length >= 2 places a resized pick twice in a row for ReuseBuf::Pooled.
             const ABOVE_FLOOR: [usize; 8] = [1, 2, 6, 7, 8, 9, 10, 11];
-            const RESIZED_ABOVE: [usize; 5] = [7, 8, 9, 10, 11];
+            const RESIZED_ABOVE: [usize; 5] = [7, 1, 9, 10, 11];
+            for idx in RESIZED_ABOVE {
+                let img = &pool_imgs[idx];
+                let plan = proc
+                    .image
+                    .plan(img.height() as usize, img.width() as usize)
+                    .unwrap();
+                assert!(takes_one_pass_wire(plan), "idx {idx} must clear 256 KiB");
+                assert_ne!(
+                    (plan.width, plan.height),
+                    (img.width() as usize, img.height() as usize),
+                    "idx {idx} must require resize so ReuseBuf::Pooled is built"
+                );
+            }
             for b in 0..16_usize {
                 let count = 1 + (b % 8);
                 let mut batch: Vec<&DynamicImage> = Vec::with_capacity(count);
                 if count >= 2 {
                     let pair = RESIZED_ABOVE[b % RESIZED_ABOVE.len()];
-                    batch.push(&pool_imgs[pair]);
-                    batch.push(&pool_imgs[pair]);
+                    let p_img = &pool_imgs[pair];
+                    batch.push(p_img);
+                    batch.push(p_img);
                 }
                 while batch.len() < count {
                     let pick =
                         ABOVE_FLOOR[((next() as usize) + b + batch.len()) % ABOVE_FLOOR.len()];
                     batch.push(&pool_imgs[pick]);
+                }
+                if count >= 2 {
+                    let _ = TEST_POOL.trim_if_quiet();
+                    let _ = TEST_POOL.trim_if_quiet();
+                    assert_eq!(TEST_POOL.held(), 0);
                 }
                 let before = one_pass_wire_probe::count();
                 let wire = proc
@@ -3428,6 +3479,19 @@ mod tests {
                     1,
                     "seed={SEED:#x} eligible batch={b} len={count} must take one-pass road"
                 );
+                #[cfg(target_arch = "x86_64")]
+                if count >= 2 {
+                    let p_plan = proc
+                        .image
+                        .plan(batch[0].height() as usize, batch[0].width() as usize)
+                        .unwrap();
+                    let pair_cap =
+                        buffer_pool::allocation_capacity(frame_byte_len(p_plan).unwrap());
+                    assert!(
+                        TEST_POOL.held() >= pair_cap,
+                        "seed={SEED:#x} batch={b} len={count} must recycle ReuseBuf::Pooled"
+                    );
+                }
                 let two = proc.preprocess(&batch).unwrap();
                 let ctx = format!("seed={SEED:#x} eligible_batch={b} len={count}");
                 assert_same_model_specific(&wire.model_specific, &two.model_specific, &ctx);
