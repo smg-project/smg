@@ -4225,6 +4225,12 @@ fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
         let fold = reader.fold.as_ref().expect("fold");
         assert!(fold.pending.is_empty(), "{name}: queued empty wrappers");
         assert_eq!(fold.pending.capacity(), 0, "{name}: allocated pending vec");
+        assert!(reader.framing.is_empty(), "{name}: queued empty framing");
+        assert_eq!(
+            reader.framing.capacity(),
+            0,
+            "{name}: allocated framing vec"
+        );
         for ch in resume_tail.chars() {
             let mut delta = Delta::default();
             let mut step = Events::new();

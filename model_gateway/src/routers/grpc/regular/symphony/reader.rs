@@ -1086,6 +1086,9 @@ impl Reader {
     }
 
     fn hold_framing(&mut self, text: &str, at: usize, marker: bool) {
+        if text.is_empty() {
+            return;
+        }
         let start = self.framing_text.len();
         hold_text(&mut self.framing_text, text);
         if self.framing.capacity() == 0 {
