@@ -2268,11 +2268,6 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
         mk(None),
         mk(Some(json!({}))),
         mk(Some(json!({"type": "object", "properties": {}}))),
-        mk(Some(json!({
-            "type": "object",
-            "patternProperties": {"^x$": {"type": "integer"}},
-            "additionalProperties": false,
-        }))),
     ];
     let opts = Options {
         at_least_one: true,
@@ -2365,13 +2360,18 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
     let m3_null = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>null]<]minimax[>[</c>]<]minimax[>[<r>null]<]minimax[>[</r>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
     let m3_tag = m3.grammar_for(&nullable_nested, opts).expect("a tag");
     assert!(accepts(&m3_tag, m3_null), "minimax_m3 nullable nested");
-    assert!(accepts(
-        &T::Gemma4
-            .format()
-            .grammar_for(&nullable_nested, opts)
-            .expect("a tag"),
-        "<|tool_call>call:ping{c:{x:1},r:{y:2}}<tool_call|>",
-    ));
+    let gemma_null = T::Gemma4
+        .format()
+        .grammar_for(&nullable_nested, opts)
+        .expect("a tag");
+    assert!(
+        accepts(&gemma_null, "<|tool_call>call:ping{c:{},r:{}}<tool_call|>")
+            && !accepts(
+                &gemma_null,
+                "<|tool_call>call:ping{c:{x:1},r:{y:2}}<tool_call|>"
+            ),
+        "gemma4 nullable nested stays closed"
+    );
     let mut parser = Engine::new(m3, Declared::of(&nullable_nested));
     let events = replay_after(
         &mut parser as &mut dyn Parser,
@@ -2398,56 +2398,23 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
     let dsml_call = |params: &str| {
         format!("\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n{params}</｜DSML｜ invoke>\n</｜DSML｜ calls>")
     };
-    let dsml_pat = dsml.grammar_for(&opens[3], opts).expect("a tag");
-    assert!(accepts(
-        &dsml_pat,
-        &dsml_call("<｜DSML｜ parameter name=\"x\" string=\"false\">1</｜DSML｜ parameter>\n")
-    ));
-    for bad in ["y", "ax", "xa"] {
+    for schema in [
+        json!({"type": "object", "patternProperties": {"^x$": {"type": "integer"}}, "additionalProperties": false}),
+        json!({"type": "object", "patternProperties": {"^cost\\$": {"type": "integer"}, "^a.*$": {"type": "string"}}, "additionalProperties": false}),
+        json!({"type": "object", "patternProperties": {"^(?!y)": false}, "additionalProperties": false}),
+    ] {
+        let tag = dsml.grammar_for(&mk(Some(schema)), opts).expect("a tag");
+        assert!(accepts(&tag, &dsml_call("")));
         assert!(!accepts(
-            &dsml_pat,
-            &dsml_call(&format!(
-                "<｜DSML｜ parameter name=\"{bad}\" string=\"false\">1</｜DSML｜ parameter>\n"
-            ))
+            &tag,
+            &dsml_call("<｜DSML｜ parameter name=\"y\" string=\"false\">1</｜DSML｜ parameter>\n")
         ));
     }
-    assert!(!accepts(
-        &dsml_pat,
-        &dsml_call("<｜DSML｜ parameter name=\"x\" string=\"true\">1</｜DSML｜ parameter>\n")
-    ));
-    let dsml_ref_pat = mk(Some(json!({
-        "$ref": "#/$defs/P",
-        "$defs": {"P": {
-            "type": "object",
-            "patternProperties": {"^env_": {"type": "string"}, "_n$": {"type": "integer"}},
-            "additionalProperties": false,
-        }},
-    })));
-    let dsml_ref_tag = dsml.grammar_for(&dsml_ref_pat, opts).expect("a tag");
-    assert!(accepts(&dsml_ref_tag, &dsml_call("<｜DSML｜ parameter name=\"env_A\" string=\"true\">v</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"a_n\" string=\"false\">2</｜DSML｜ parameter>\n")));
-    assert!(!accepts(
-        &dsml_ref_tag,
-        &dsml_call("<｜DSML｜ parameter name=\"y\" string=\"true\">v</｜DSML｜ parameter>\n")
-    ));
-    let dsml_unsat = mk(Some(
-        json!({"type": "object", "patternProperties": {"^x$": false}, "additionalProperties": false}),
-    ));
-    let dsml_unsat_tag = dsml.grammar_for(&dsml_unsat, opts).expect("a tag");
-    assert!(
-        accepts(&dsml_unsat_tag, &dsml_call(""))
-            && !accepts(
-                &dsml_unsat_tag,
-                &dsml_call(
-                    "<｜DSML｜ parameter name=\"x\" string=\"false\">1</｜DSML｜ parameter>\n"
-                )
-            )
-    );
-    let dsml_lookahead = mk(Some(
-        json!({"type": "object", "patternProperties": {"^(?!y)": {"type": "integer"}}, "additionalProperties": false}),
-    ));
+    let mut non_strict_pat = pattern_env.clone();
+    non_strict_pat[0].function.strict = None;
     assert!(accepts(
-        &dsml.grammar_for(&dsml_lookahead, opts).expect("a tag"),
-        &dsml_call("<｜DSML｜ parameter name=\"x\" string=\"false\">1</｜DSML｜ parameter>\n")
+        &dsml.grammar_for(&non_strict_pat, opts).expect("a tag"),
+        &dsml_call("<｜DSML｜ parameter name=\"PATH\" string=\"true\">/bin</｜DSML｜ parameter>\n")
     ));
     let m3_ref_untyped = mk(Some(json!({
         "type": "object",

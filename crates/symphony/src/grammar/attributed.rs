@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::{
     calls,
     schema::{self, kind, Definitions},
-    values::{self, Kind, Root, Source},
+    values::{Kind, Root, Source},
     Block, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
@@ -150,7 +150,10 @@ fn string_attribute_calls(
                     })
                 };
                 schema::arguments(parameters, held, || {
-                    patterned(parameters, tags, &ends, &parameter, &nothing).unwrap_or_else(any)
+                    match parameters.get("additionalProperties") {
+                        Some(Value::Bool(false)) => nothing(),
+                        _ => any(),
+                    }
                 })
             } else {
                 any()
@@ -170,70 +173,6 @@ fn string_attribute_calls(
 
 fn typed(string: bool, value: Grammar) -> Grammar {
     Grammar::Sequence(vec![Grammar::ConstString(format!("{string}\">")), value])
-}
-
-fn closed_pattern_properties<'a>(
-    schema: &'a Value,
-    definitions: Definitions<'a>,
-) -> Option<&'a serde_json::Map<String, Value>> {
-    let patterns_of = |node: &'a Value| {
-        let no_named = node
-            .get("properties")
-            .and_then(Value::as_object)
-            .is_none_or(serde_json::Map::is_empty);
-        (no_named && node.get("additionalProperties") == Some(&Value::Bool(false)))
-            .then(|| {
-                node.get("patternProperties")
-                    .and_then(Value::as_object)
-                    .filter(|patterns| !patterns.is_empty())
-            })
-            .flatten()
-    };
-    patterns_of(schema).or_else(|| definitions.target_of(schema).and_then(patterns_of))
-}
-
-fn key_pattern(pattern: &str) -> Option<String> {
-    if !values::compiles(pattern) {
-        return None;
-    }
-    let start = pattern.strip_prefix('^');
-    let body = start.unwrap_or(pattern);
-    let end = body.strip_suffix('$');
-    let body = end.unwrap_or(body);
-    let prefix = if start.is_some() { "" } else { "[^\"]*" };
-    let suffix = if end.is_some() { "" } else { "[^\"]*" };
-    Some(format!("{prefix}(?:{body}){suffix}"))
-}
-
-fn patterned(
-    parameters: &Value,
-    tags: &Tags,
-    ends: &Ends<'_>,
-    parameter: &impl Fn(String, Grammar) -> Grammar,
-    nothing: &impl Fn() -> Grammar,
-) -> Option<Grammar> {
-    let definitions = Definitions::of(parameters);
-    let patterns = closed_pattern_properties(parameters, definitions)?;
-    let mut arms = Vec::with_capacity(patterns.len());
-    for (pattern, property) in patterns {
-        let key = key_pattern(pattern)?;
-        let Some(value) = held_value(Root(parameters), property, definitions, || ends.text())
-        else {
-            continue;
-        };
-        arms.push(Grammar::Sequence(vec![
-            Grammar::Regex(key),
-            Grammar::ConstString("\" string=\"".to_string()),
-            value,
-        ]));
-    }
-    Some(match one_of(arms) {
-        Some(content) => Grammar::Star(Box::new(parameter(
-            tags.parameter_open.to_string(),
-            content,
-        ))),
-        None => nothing(),
-    })
 }
 
 fn any_value(text: Grammar) -> Grammar {
@@ -560,12 +499,34 @@ mod tests {
 
     #[test]
     fn a_strict_dsml_tool_that_takes_nothing_is_called_with_nothing() {
-        let closed = value!({"type": "object", "properties": {}, "additionalProperties": false});
-        let tags = invokes(&formats::deepseek_v4_1(), &[strict_tool("ping", closed)]);
-        assert_eq!(
-            tags[0]["content"],
-            value!({"type": "const_string", "value": ""})
+        let format = formats::deepseek_v4_1();
+        for schema in [
+            value!({"type": "object", "properties": {}, "additionalProperties": false}),
+            value!({"type": "object", "additionalProperties": false, "nullable": true}),
+            value!({
+                "$ref": "#/$defs/E",
+                "$defs": {"E": {"type": "object", "properties": {}, "additionalProperties": false}},
+            }),
+            value!({
+                "type": "object",
+                "patternProperties": {"^cost\\$": {"type": "integer"}, "^a.*$": {"type": "string"}},
+                "additionalProperties": false,
+            }),
+        ] {
+            let tags = invokes(&format, &[strict_tool("ping", schema)]);
+            assert_eq!(
+                tags[0]["content"],
+                value!({"type": "const_string", "value": ""})
+            );
+        }
+        let open = invokes(
+            &format,
+            &[tool(
+                "ping",
+                value!({"type": "object", "additionalProperties": false}),
+            )],
         );
+        assert_eq!(open[0]["content"]["type"], "star");
     }
 
     #[test]

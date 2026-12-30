@@ -8,8 +8,7 @@ use serde_json::Value;
 use super::{
     repeated,
     schema::{
-        is_closed_empty, is_closed_empty_root, joined, joined_nodes, keyword, shape, Definitions,
-        Required, NODES,
+        is_closed_empty_root, joined, joined_nodes, keyword, shape, Definitions, Required, NODES,
     },
     CallMarkers, Count, Grammar, Tag,
 };
@@ -83,12 +82,7 @@ impl Ends<'_> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            let closed = if walk.depth == DEPTH {
-                is_closed_empty_root(schema, definitions)
-            } else {
-                is_closed_empty(schema, definitions)
-            };
-            return if closed {
+            return if is_closed_empty_root(schema, definitions) {
                 Grammar::ConstString(String::new())
             } else {
                 self.any_members()
