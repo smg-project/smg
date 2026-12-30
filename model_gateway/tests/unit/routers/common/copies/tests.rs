@@ -23,3 +23,18 @@ pub(crate) fn hold_in(copies: &Copies, set: &str, places: u32, bytes: u32) -> im
     let held = set.places.try_acquire_many(places).expect("places");
     (held, set.bytes.try_acquire_many(bytes).expect("bytes"))
 }
+
+/// The length of the prompts of `model` that `set` keeps as sent.
+pub(crate) fn copy_tree_chars(copies: &Copies, set: &str, model: &str) -> usize {
+    let set = copies.set(&Arc::from(set)).expect("a set");
+    let started = set.engine.get().and_then(Option::as_ref);
+    started
+        .and_then(|(_, trees)| trees.get())
+        .map_or(0, |trees| {
+            trees
+                .string_tree(model)
+                .get_tenant_char_count()
+                .values()
+                .sum()
+        })
+}

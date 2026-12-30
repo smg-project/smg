@@ -2785,6 +2785,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   Each request without a key is drawn by chance.
 
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
+  A session id the gateway issues for the live request reaches the copy's placement too.
   They are under no admission.
 
 - A copy is placed by its request's headers.
@@ -2866,8 +2867,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - It also refuses one that changes the binding's `match`, profile or sessions rule, or a part that all bindings share, as the `view` or the `index`.
 
-- A flush of a worker's cache does not reach the copies' own record of sent prompts.
-  The next copies may be placed by a prefix that the worker no longer holds.
+- A flush of a worker's cache clears its prefixes from the copies' own record of sent prompts too.
 
 - To swap two sets that `labels` name, take the `shadow` out on every gateway first, and then write the new one.
 
