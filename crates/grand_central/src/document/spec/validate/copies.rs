@@ -11,7 +11,10 @@ const BESIDE_A_CANARY: &str = "a canary beside a `shadow`";
 const BESIDE_A_NAME: &str = "a request that names its profile beside a `shadow`";
 const BESIDE_A_MATCH: &str = "a match by more than the model in a document with a `shadow`";
 const APART: &str = "a set of workers apart from that `shadow`'s: the two lists must give one key two different values, as `lane=live` and `lane=trial` do";
-const SHARE: &str = "a share from 1 to 100, which a `shadow` with no `labels` must write";
+const SHARE: &str =
+    "a share from 1 to 100: a `shadow` with no `labels` writes this or `live_workers`";
+const ONE_AMOUNT: &str = "written alone: a `shadow` has a `percent` or `live_workers`";
+const LIVE_BY_LABELS: &str = "a `shadow` with `live_workers` on a binding with `labels`";
 const ONE_VALUE: &str = "a list that a worker can carry whole: it has one value of a key";
 
 /// Whether no worker carries both sets: it holds one value of a key, and they ask for two.
@@ -55,8 +58,19 @@ pub(super) fn check_shadows(
         if let Some(percent) = shadow.percent.filter(|share| !(1..=100).contains(share)) {
             return Err(own.bad("percent", percent, "between 1 and 100"));
         }
+        if let Some(count) = shadow.live_workers {
+            if shadow.percent.is_some() {
+                return Err(own.bad("live_workers", count, ONE_AMOUNT));
+            }
+            if count == 0 {
+                return Err(own.bad("live_workers", count, "1 or more"));
+            }
+            if !binding.labels.is_empty() {
+                deferred.note(own.field("live_workers"), LIVE_BY_LABELS);
+            }
+        }
         if shadow.labels.is_empty() {
-            if shadow.percent.is_none() {
+            if shadow.percent.is_none() && shadow.live_workers.is_none() {
                 return Err(own.bad("percent", "null", SHARE));
             }
             continue;
@@ -144,6 +158,7 @@ impl PolicySpec {
         let own = |binding: &BindingSpec| CopySpec {
             labels: binding.labels.clone(),
             percent: Some(0),
+            live_workers: None,
         };
         let copied = |(at, binding): (u32, &BindingSpec)| {
             let own = self.for_copies.then(|| own(binding));

@@ -162,8 +162,28 @@ fn a_shadows_own_fields_are_read_by_their_place() {
     }
     assert_eq!(
         refused(|document| document["bindings"][1]["shadow"] = json!({})),
-        "bindings[1].shadow.percent = null is not a share from 1 to 100, which a `shadow` with \
-         no `labels` must write"
+        "bindings[1].shadow.percent = null is not a share from 1 to 100: a `shadow` with no \
+         `labels` writes this or `live_workers`"
+    );
+    let live_workers = |shadow: Value| {
+        refused(move |document| {
+            document["bindings"][1]["labels"] = json!([]);
+            document["bindings"][1]["shadow"] = shadow;
+        })
+    };
+    assert_eq!(
+        live_workers(json!({ "live_workers": 0 })),
+        "bindings[1].shadow.live_workers = 0 is not 1 or more"
+    );
+    assert_eq!(
+        live_workers(json!({ "live_workers": 1, "percent": 10 })),
+        "bindings[1].shadow.live_workers = 1 is not written alone: a `shadow` has a `percent` or \
+         `live_workers`"
+    );
+    assert_eq!(
+        refused(|document| document["bindings"][1]["shadow"] = json!({ "live_workers": 1 })),
+        "bindings[1].shadow.live_workers: a `shadow` with `live_workers` on a binding with \
+         `labels` is not in this build"
     );
     assert_eq!(
         shadow("labels", json!(["lane=trial", "lane=next"])),
@@ -188,6 +208,12 @@ fn a_shadow_with_no_labels_leaves_the_live_workers_as_they_are() {
         document["bindings"][1]["shadow"] = json!({ "percent": 10 });
     });
     AppliedSpec::validate_in(&document, &sending(), &[]).expect("the document validates");
+    let mut whole = document.clone();
+    let shadow = whole.bindings[1].shadow.as_mut().expect("a shadow");
+    (shadow.percent, shadow.live_workers) = (None, Some(2));
+    AppliedSpec::validate_in(&whole, &sending(), &[]).expect("the document validates");
+    let same = whole.for_copies().map(|own| own.digest());
+    assert_eq!(same, document.for_copies().map(|own| own.digest()));
     let copies = document.for_copies().expect("a binding has a shadow");
     assert!(copies.bindings.len() == 1 && copies.bindings[0].labels.is_empty());
     AppliedSpec::validate_in(&copies, &sending(), &[]).expect("the document validates");

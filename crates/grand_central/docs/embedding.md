@@ -1134,7 +1134,8 @@ These calls belong to a host's own code, not to a spec.
   Where a new spec gives an equal one (`PolicySpec::digest`), the second engine needs no change.
 
 - At a request's first send it asks the live engine: `InProcess::copied_under`, with the `PlaceRequest` that placed the request.
-  The answer is `None`, or the binding whose `shadow` gets a copy and whether that `shadow` has `labels`.
+  The answer is `None`, or `Copied`: the binding whose `shadow` gets a copy, whether that `shadow` has `labels`, and its `live_workers`.
+  With `live_workers`, the host sends a copy only where one of so many live workers serves the request, and picks these.
   A request over a pair's lists and a retry get none.
 
 - Where the `shadow` has no `labels`, the host sends one copy to each set of `WorkerRegistry::shadow_sets`.

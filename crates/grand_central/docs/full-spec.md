@@ -273,7 +273,8 @@ bindings:                          # read in order, and the first match wins; de
 
     shadow:                        # the workers that get a copy of the binding's requests, on a host that sends copies
       labels: []                   # a worker must carry every label to get the copies; each listed in view.labels; unset = each set of workers with the label smg.ai/shadow
-      percent: 100                 # the percent of routing keys whose requests are copied; 1 to 100; required without labels
+      percent: 100                 # the percent of routing keys whose requests are copied; 1 to 100; without labels this or live_workers
+      live_workers:                # copy every request of this many live workers, in place of percent; 1 or more
 
     canary:                        # a second profile that decides a share of the requests
       profile:                     # a profile's name, or a map of role to profile name

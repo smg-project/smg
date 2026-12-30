@@ -469,6 +469,63 @@ fn each_set_of_shadow_workers_gets_a_copy_and_none_serves_a_client() {
 }
 
 #[test]
+fn a_set_gets_every_request_of_as_many_live_workers_as_the_shadow_says() {
+    let request_ids = |stub: &Stub| -> HashSet<_> {
+        let seen = stub.seen.lock();
+        let ids = seen.iter().filter_map(|sent| sent.get("x-request-id"));
+        ids.cloned().collect()
+    };
+    for (count, followed) in [(1, 1), (2, 2), (9, 3)] {
+        let page = page_of(async {
+            let live = [(); 3].map(|()| stub(Does::Answers));
+            let [one, two, three] = live;
+            let live = [one.await, two.await, three.await];
+            let trial = stub(Does::Answers).await;
+            let mut document = document();
+            let binding = &mut document.bindings[0];
+            binding.labels.clear();
+            let shadow = binding.shadow.as_mut().expect("a shadow");
+            shadow.labels.clear();
+            shadow.live_workers = Some(count);
+            let workers = live.iter().map(|stub| worker(&stub.url, "live"));
+            let workers = workers.chain([in_set(&trial.url, "new")]);
+            let router = router_under(&document, workers.collect());
+            for request in 0..60 {
+                let mut headers = HeaderMap::new();
+                let id = HeaderValue::from_str(&format!("request-{request}"));
+                headers.insert("x-request-id", id.expect("a header value"));
+                let answer = answered(&router, &headers).await;
+                assert_eq!(answer, (StatusCode::OK, whole()));
+            }
+            let mut ranked: Vec<_> = live.iter().collect();
+            ranked.sort_by_key(|stub| xxhash_rust::xxh3::xxh3_64(stub.url.as_bytes()));
+            let first = ranked.iter().take(followed);
+            let expected: HashSet<_> = first.flat_map(|stub| request_ids(stub)).collect();
+            assert!(!expected.is_empty(), "the live workers share the requests");
+            until("the set has its copies", || trial.seen() == expected.len()).await;
+            assert_eq!(request_ids(&trial), expected, "{count} live workers");
+
+            // Where the followed worker leaves, the next one takes its place.
+            router.worker_registry.remove_by_url(&ranked[0].url);
+            let (next, copied) = (ranked[followed.min(2)], trial.seen());
+            let before = next.seen();
+            for _ in 0..60 {
+                answered(&router, &HeaderMap::new()).await;
+            }
+            assert!(next.seen() > before, "the next worker serves too");
+            let left = &ranked[1..ranked.len().min(followed + 1)];
+            let served = |stub: &&Stub| stub.seen() - request_ids(stub).len();
+            let copies = left.iter().map(served).sum::<usize>();
+            until("its requests are copied", || {
+                trial.seen() == copied + copies
+            })
+            .await;
+        });
+        assert!(dropped(&page).is_empty(), "{page}");
+    }
+}
+
+#[test]
 fn a_full_set_keeps_no_copy_from_another_and_a_leaving_client_cuts_all() {
     let page = page_of(async {
         let [live, full, free, last] = [

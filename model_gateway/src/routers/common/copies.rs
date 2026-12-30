@@ -2,7 +2,11 @@
 //! holds and sends the body once more, to a worker that an engine of the copies' own picks. It does
 //! so for each set of workers that the `shadow` copies to.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 
 use axum::http::{
     header::{AUTHORIZATION, CONTENT_TYPE},
@@ -17,15 +21,24 @@ use smg_grand_central::{
         TARGET_WORKER,
     },
 };
-use smg_worker::{identity::basic, load::state::LoadReceiver, metrics::writers};
+use smg_worker::{
+    identity::{
+        basic::{self, Worker},
+        endpoint::Endpoint,
+    },
+    load::state::LoadReceiver,
+    metrics::writers,
+};
 use tokio::sync::{watch, OnceCell, Semaphore, SemaphorePermit};
+use tracing::info;
+use xxhash_rust::xxh3::xxh3_64;
 
 use super::{
     attach_sized_body,
     header_utils::apply_forwarded_request_headers,
     placement::{self, Placed, PlacementInputs, Stated},
     request_lease::RoutingDerivatives,
-    snapshot::{ModelWorkerSnapshot, WorkerRegistry, WorkerRegistryExt},
+    snapshot::{ModelWorkerSnapshot, RoutingPool, WorkerRegistry, WorkerRegistryExt},
 };
 use crate::{
     kv_events::event_monitor::KvEventMonitor,
@@ -116,6 +129,15 @@ pub(crate) struct Copies {
     workers: Arc<WorkerRegistry>,
     /// A set stands as long as the process, as its engine does: its workers can come back.
     sets: DashMap<Arc<str>, &'static CopySet>,
+    /// By model, the live workers whose every request is copied.
+    followed: DashMap<String, Followed>,
+}
+
+/// Holds for the list of live workers that it was picked from, and for one count.
+struct Followed {
+    list: Weak<ModelWorkerSnapshot>,
+    count: u32,
+    urls: Vec<String>,
 }
 
 pub(crate) struct RequestCopy {
@@ -159,6 +181,7 @@ impl Copies {
             engine: Box::new(engine),
             workers,
             sets: DashMap::new(),
+            followed: DashMap::new(),
         };
         if by_labels {
             let _ = copies.set(Arc::default()).engine.set((copies.engine)());
@@ -195,6 +218,40 @@ impl Copies {
         }
         let sets = self.workers.shadow_sets(model).into_iter();
         sets.map(|(name, _)| self.set(name)).collect()
+    }
+
+    /// Whether `worker` is one of the first `count` live workers of `model` in the order that a hash
+    /// of their addresses gives. The ranks of one address are one worker.
+    pub(crate) fn follows(
+        &self,
+        count: u32,
+        model: &str,
+        live: &Arc<ModelWorkerSnapshot>,
+        worker: &dyn Worker,
+    ) -> bool {
+        let has = |urls: &[String]| urls.iter().any(|url| url == worker.base_url());
+        if let Some(known) = self.followed.get(model) {
+            if known.count == count && std::ptr::eq(known.list.as_ptr(), Arc::as_ptr(live)) {
+                return has(&known.urls);
+            }
+        }
+        let peers = live.pool(RoutingPool::HttpRegular).iter();
+        let ranked = peers.map(|own| (xxh3_64(own.base_url().as_bytes()), own.base_url()));
+        let ranked: BTreeSet<_> = ranked.collect();
+        let first = ranked.into_iter().take(count as usize);
+        let urls: Vec<_> = first.map(|(_, url)| url.to_owned()).collect();
+        let (follows, list) = (has(&urls), Arc::downgrade(live));
+        let shown = urls.clone();
+        let own = Followed { list, count, urls };
+        let before = self.followed.insert(model.to_owned(), own);
+        if before.is_none_or(|before| before.urls != shown) {
+            let shown: Vec<_> = shown
+                .iter()
+                .map(|url| Endpoint::redacted_url(url))
+                .collect();
+            info!("The `shadow` of {model} follows these live workers: {shown:?}");
+        }
+        follows
     }
 
     /// `held` is what one copy keeps, in bytes. Behind a set's bounds `copy` judges the request.
