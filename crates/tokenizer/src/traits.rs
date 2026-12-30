@@ -1032,6 +1032,12 @@ pub trait Tokenizer: Encoder + Decoder {
         false
     }
 
+    /// Whether the renderer distinguishes an empty `tool_calls` list from an absent one
+    /// (DeepSeek V4 and V4.1 clear prior call ranks on `[]`).
+    fn keeps_empty_tool_calls(&self) -> bool {
+        false
+    }
+
     /// `true` where the answer is not known; the gateway leaves out a kwarg the renderer never
     /// reads.
     fn template_reads(&self, _name: &str) -> bool {

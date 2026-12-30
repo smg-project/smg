@@ -4157,10 +4157,12 @@ fn empty_tool_calls_list_is_omitted_from_the_template_turn() {
     );
 
     tok.set_chat_template(template.to_string()).unwrap();
-    let with_call: ChatCompletionRequest = serde_json::from_value(json!({
+    let mixed: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "m",
         "messages": [
             {"role": "user", "content": "Hi."},
+            {"role": "assistant", "content": "", "tool_calls": []},
+            {"role": "user", "content": "Ping?"},
             {"role": "assistant", "content": "", "tool_calls": [
                 {"id": "c1", "type": "function", "function": {"name": "ping", "arguments": "{}"}}
             ]}
@@ -4168,8 +4170,8 @@ fn empty_tool_calls_list_is_omitted_from_the_template_turn() {
     }))
     .unwrap();
     assert_eq!(
-        process_chat_messages(&with_call, &tok, None).unwrap().text,
-        "<user>Hi.</user><assistant>[ping]</assistant><assistant>"
+        process_chat_messages(&mixed, &tok, None).unwrap().text,
+        "<user>Hi.</user><assistant></assistant><user>Ping?</user><assistant>[ping]</assistant><assistant>"
     );
 }
 
@@ -4306,6 +4308,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             &key,
             None,
             &mut Vec::new(),
+            false,
         )
         .expect("the message as a template value")
         .0
@@ -4367,6 +4370,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
         &key,
         None,
         &mut Vec::new(),
+        false,
     )
     .expect("the messages as template values");
     assert!(
@@ -4407,6 +4411,7 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
             &table,
             None,
             &mut Vec::new(),
+            false,
         )
         .expect("the messages as template values")
         .0
@@ -4544,6 +4549,7 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
             &table,
             None,
             &mut Vec::new(),
+            false,
         )
         .expect("the messages as template values")
         .0

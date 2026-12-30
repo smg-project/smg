@@ -594,6 +594,10 @@ impl Tokenizer for CachedTokenizer {
         self.inner.messages_thinking_overrides_effort()
     }
 
+    fn keeps_empty_tool_calls(&self) -> bool {
+        self.inner.keeps_empty_tool_calls()
+    }
+
     fn native_thinking_mode(
         &self,
         template_kwargs: Option<&std::collections::HashMap<String, serde_json::Value>>,

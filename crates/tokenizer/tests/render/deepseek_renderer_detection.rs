@@ -1032,6 +1032,35 @@ DEFAULT_REASONING_EFFORT = "high""#;
     }
 
     #[test]
+    fn keeps_empty_tool_calls_is_true_for_deepseek_v4_and_v41_alone() {
+        let (_tmp_v4, v4_path) = write_dir(Some(&["DeepseekV4ForCausalLM"]));
+        let v4 = HuggingFaceTokenizer::from_file(&v4_path).unwrap();
+        assert!(v4.keeps_empty_tool_calls());
+
+        let (_tmp_v41, v41) = v41_tokenizer();
+        assert!(v41.keeps_empty_tool_calls());
+        let cached = llm_tokenizer::cache::CachedTokenizer::new(
+            std::sync::Arc::new(v41),
+            llm_tokenizer::cache::CacheConfig::default(),
+        );
+        assert!(cached.keeps_empty_tool_calls());
+
+        let (_tmp_v32, v32_path) = write_dir(Some(&["DeepseekV32ForCausalLM"]));
+        assert!(!HuggingFaceTokenizer::from_file(&v32_path)
+            .unwrap()
+            .keeps_empty_tool_calls());
+
+        let (_tmp_plain, plain_path) = write_dir(None);
+        assert!(!HuggingFaceTokenizer::from_file(&plain_path)
+            .unwrap()
+            .keeps_empty_tool_calls());
+        let tiktoken =
+            llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase)
+                .unwrap();
+        assert!(!tiktoken.keeps_empty_tool_calls());
+    }
+
+    #[test]
     fn v41_non_boolean_thinking_kwarg_errors() {
         let (_tmp, tokenizer) = v41_tokenizer();
         let kw = HashMap::from([("thinking".to_string(), json!("yes"))]);
