@@ -212,6 +212,8 @@ impl<G: Generation> Objects<G> {
             OldLife::Ends
         };
         #[cfg(feature = "controller")]
+        let prev_holder_epoch = self.rank_epoch.load(Relaxed) >> 1;
+        #[cfg(feature = "controller")]
         let prev_store_rank_epoch = store.rank_epoch();
         #[cfg(feature = "controller")]
         let rank_changed = in_place
@@ -229,8 +231,20 @@ impl<G: Generation> Objects<G> {
         let told = store.follow_objects(change, Some(row.clone()), seen, before, term, &|| true);
         if told {
             #[cfg(feature = "controller")]
-            if rank_changed && store.rank_epoch() != prev_store_rank_epoch {
-                self.last_resized_worker.store(row.id.0, Release);
+            if rank_changed {
+                let next_store_rank_epoch = store.rank_epoch();
+                if next_store_rank_epoch != prev_store_rank_epoch {
+                    let wid = if prev_holder_epoch == prev_store_rank_epoch
+                        && next_store_rank_epoch == prev_store_rank_epoch.saturating_add(1)
+                    {
+                        row.id.0
+                    } else {
+                        0
+                    };
+                    self.last_resized_worker.store(wid, Release);
+                } else if prev_holder_epoch != prev_store_rank_epoch {
+                    self.last_resized_worker.store(0, Release);
+                }
             }
             self.put(row, built, old);
         }

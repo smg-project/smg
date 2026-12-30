@@ -2496,6 +2496,49 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
         "affected model holding stale_world must recompute inline digest"
     );
 
+    // An out-of-band store-only resize followed by a same-rank holder relabel of a store-only
+    // worker must publish the unknown-worker sentinel (0) instead of retaining `worker0`.
+    let oob_facts = make_native(
+        "grpc://store-only-b:50051",
+        "store-only-b",
+        1,
+        0,
+        &caps_other,
+    );
+    let oob_id = match store.upsert(oob_facts.clone()) {
+        MembershipChange::Registered { id } => id,
+        other => panic!("expected store-only-b registration, got {other:?}"),
+    };
+    let mut oob_resized = oob_facts;
+    oob_resized.dp_size = 2;
+    oob_resized.dp_rank = 1;
+    oob_resized.labels.insert(
+        REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+        make_caps("store-only-b", 2),
+    );
+    assert_eq!(
+        store.upsert(oob_resized),
+        MembershipChange::Resized { id: oob_id }
+    );
+    let mut relabel_after_oob = store.row(oob_id).expect("resized store-only-b row");
+    relabel_after_oob.revision += 1;
+    let oob_epoch = store.epoch() + 1;
+    assert!(objects.follow_at(
+        &store,
+        Position {
+            term: 1,
+            seq: oob_epoch,
+        },
+        oob_epoch,
+        MembershipChange::Relabelled { id: oob_id },
+        Some(relabel_after_oob),
+    ));
+    assert_eq!(
+        objects.last_resized_worker(),
+        0,
+        "same-rank relabel after an out-of-band store resize must clear last_resized_worker"
+    );
+
     // Fresh worlds carry the rekeyed ExpiryTotals and match a renewed veto without splitting rotation.
     let pick_fresh = |frames: &mut FrameBuffers| {
         store.deciding(|world| {

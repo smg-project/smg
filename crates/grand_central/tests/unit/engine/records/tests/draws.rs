@@ -4068,10 +4068,21 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
             let mut f1 = single();
             f1.session_key = Identity::plain("sess-sparse-1");
             f1.now_micros = live.now_micros();
+            DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+            RECORDS_WRITTEN.with(|n| n.set(0));
             let d1 = decide(spec.engine(), &pool, &workers, &live, &mut f1, &cx0);
             let p1 = d1.pick().expect("first sparse pick");
             assert_eq!(p1.targets.first().expect("t").position, 1);
             assert!(matches!(p1.session_verdict, SessionVerdict::Claimed(_)));
+            assert_eq!(
+                DRAWN_FALLBACK_SCANS.with(Cell::get),
+                1,
+                "first sparse fallback must run once"
+            );
+            assert!(
+                RECORDS_WRITTEN.with(Cell::get) <= 16,
+                "first sparse fallback must not scan the pool twice"
+            );
 
             let mut f2 = single();
             f2.session_key = Identity::plain("sess-sparse-2");
@@ -4143,8 +4154,15 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
         workers[2].set_status(WorkerStatus::Ready);
 
         // Both surviving rows 1 (pin A) and 2 (B) are in soft `cx.excluded`; repeating the
-        // identical restoration must keep pin A (`Pinned`) on every turn rather than claiming B.
+        // identical restoration must keep pin A (`Pinned`) on every turn while interleaved fresh
+        // keys alternate cleanly between rows 1 and 2 without losing turns to pinned requests.
         let soft_excl = [pool.fixed()[1].id, pool.fixed()[2].id];
+        let soft_cx = Constraints {
+            excluded: &soft_excl,
+            hard_excluded: Some(&hard0),
+            ..Constraints::default()
+        };
+        let mut fresh_positions = Vec::new();
         for turn in 0..2 {
             let restored_dec = decide(
                 latest_spec.engine(),
@@ -4152,11 +4170,7 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
                 &workers,
                 &live,
                 &mut f,
-                &Constraints {
-                    excluded: &soft_excl,
-                    hard_excluded: Some(&hard0),
-                    ..Constraints::default()
-                },
+                &soft_cx,
             );
             let restored = restored_dec.pick().expect("restored pick");
             assert_eq!(
@@ -4169,7 +4183,25 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
                 SessionVerdict::Pinned,
                 "soft not-tried restoration turn {turn} must preserve pin A without claiming B"
             );
+            let mut f_interleaved = single();
+            let key_name = format!("sess-soft-interleaved-{turn}");
+            f_interleaved.session_key = Identity::plain(&key_name);
+            f_interleaved.now_micros = live.now_micros();
+            let fresh_dec = decide(
+                latest_spec.engine(),
+                &pool,
+                &workers,
+                &live,
+                &mut f_interleaved,
+                &soft_cx,
+            );
+            let fresh_pick = fresh_dec.pick().expect("interleaved fresh pick");
+            fresh_positions.push(fresh_pick.targets.first().expect("t").position);
         }
+        assert_ne!(
+            fresh_positions[0], fresh_positions[1],
+            "interleaved fresh keys must alternate instead of starving row 2 behind pinned restorations"
+        );
     }
 
     // Part C: canary session-keyed hard retries honor implicit Healthy and session pins.

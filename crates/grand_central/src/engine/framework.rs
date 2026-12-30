@@ -5613,6 +5613,7 @@ fn write_unmarked(
     let mut write_range = |rows: &mut [Candidate], fixed: &[Candidate], reported: &mut bool| {
         for (row, src) in rows.iter_mut().zip(fixed) {
             if skip_cx.is_some_and(|cx| !cx.admits_place(src.position, src.engine)) {
+                row.id = src.id;
                 row.position = src.position;
                 row.engine = src.engine;
                 continue;
@@ -10977,6 +10978,15 @@ impl Engine {
             }
             return HardClaimOutcome::Decided(pinned_pick(c, Survivors::NOT_COUNTED));
         }
+        // Soft `not-tried` exclusion of an existing pin can restore it in `pass_hard`; hand off
+        // before `decide_drawn_with` advances `hard_retry_turns` for a pick that would be discarded.
+        if !cx.excluded.is_empty()
+            && peek_pins
+                .iter()
+                .any(|&p| p != WorkerId(0) && cx.excluded.contains(&p))
+        {
+            return HardClaimOutcome::ScanPool;
+        }
 
         let mut once = |head: &Candidate, row: &mut Candidate| {
             if let Some((_, saved)) = cached_pins[..cached_len]
@@ -11009,13 +11019,21 @@ impl Engine {
             };
         }
         let drew_first = pick.trace.drew_first();
+        // `run_whole_hard_turns` preserves ascending `buf.kept`, while custom pickers may permute
+        // it in `narrow`; resolve via `places` and `keeps_row` before reading live rows.
+        let kept_sorted = self.set_turns[at];
+        let kept_by_id = |buf: &Buffers, rows: &[Candidate], id: WorkerId| -> Option<Candidate> {
+            let &pos = places.get(&id)?;
+            buf.keeps_row(pos, rows.len(), kept_sorted)
+                .then(|| rows.get(pos as usize).copied())
+                .flatten()
+        };
         if !drew_first {
             let restored_pin = peek_pins
                 .iter()
                 .filter(|p| **p != WorkerId(0))
-                .find_map(|p| scratch.single.kept_id(rows, Some(places), *p, true));
-            if let Some(i) = restored_pin {
-                let c = rows[i as usize];
+                .find_map(|&p| kept_by_id(&scratch.single, rows, p));
+            if let Some(c) = restored_pin {
                 if Self::at_cap(rule, &c) {
                     return HardClaimOutcome::ReuseRows {
                         reported: scratch.single.fallback_reported,
@@ -11073,10 +11091,7 @@ impl Engine {
                         row_kept(&saved).then_some(saved)
                     })
                 } else {
-                    scratch
-                        .single
-                        .kept_id(rows, Some(places), owner, true)
-                        .map(|i| rows[i as usize])
+                    kept_by_id(&scratch.single, rows, owner)
                 };
                 if let Some(saved) = stands {
                     if Self::at_cap(rule, &saved) {
