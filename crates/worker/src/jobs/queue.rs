@@ -106,7 +106,8 @@ pub struct JobQueue<H: JobHost> {
     next_waiter_id: AtomicU64,
     kept: Arc<DashMap<String, Kept<H::Job>>>,
     cancelled_before_start: Arc<DashSet<WorkerId>>,
-    mark_holders: DashMap<WorkerId, usize>,
+    /// How many `DELETE`s hold each mark, and whether one that took it back was accepted.
+    mark_holders: DashMap<WorkerId, (usize, bool)>,
 }
 
 /// Counts one registration in flight for its URL until dropped with its unused claim or the job's
@@ -862,11 +863,11 @@ impl<H: JobHost> JobQueue<H> {
         // A mark its job or the job's end took leaves its count behind.
         self.mark_holders.retain(|held, _| marks.contains(held));
         // The set changes under the count's lock, here and in a take-back.
-        let mut count = self.mark_holders.entry(id.clone()).or_insert(0);
-        *count = if marks.insert(id.clone()) {
-            1
+        let mut holders = self.mark_holders.entry(id.clone()).or_default();
+        *holders = if marks.insert(id.clone()) {
+            (1, false)
         } else {
-            *count + 1
+            (holders.0 + 1, holders.1)
         };
     }
 
@@ -876,21 +877,23 @@ impl<H: JobHost> JobQueue<H> {
     }
 
     /// As [`Self::clear_cancel_mark`]; `false` when the job, or the job's end, had taken the mark.
-    /// An `accepted` `DELETE` takes the failure kept under the id along with a mark that stood.
+    /// If one holder was `accepted`, the last takes the failure kept under the id with the mark.
     pub fn take_back_cancel_mark(&self, id: &WorkerId, accepted: bool) -> bool {
-        let Entry::Occupied(mut count) = self.mark_holders.entry(id.clone()) else {
+        let Entry::Occupied(mut holders) = self.mark_holders.entry(id.clone()) else {
             return false;
         };
-        *count.get_mut() -= 1;
-        if *count.get() > 0 {
+        let (count, one_accepted) = holders.get_mut();
+        *count -= 1;
+        *one_accepted |= accepted;
+        if *count > 0 {
             return self.cancelled_before_start.contains(id);
         }
-        let stood = if accepted {
+        let stood = if *one_accepted {
             Self::end_mark(&self.status_map, &self.cancelled_before_start, id)
         } else {
             self.cancelled_before_start.remove(id).is_some()
         };
-        count.remove();
+        holders.remove();
         stood
     }
 

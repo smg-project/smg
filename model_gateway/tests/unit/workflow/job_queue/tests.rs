@@ -1204,6 +1204,25 @@ async fn a_delete_that_finds_the_id_given_back_leaves_the_failure_kept_under_it(
 }
 
 #[tokio::test]
+async fn a_delete_whose_listing_fails_leaves_the_failure_and_takes_its_mark_back() {
+    let no_engines = create_test_app_context();
+    let (queue, _) = QueueTest::recording(&no_engines);
+    let url = "http://127.0.0.1:9";
+    let id = WorkerId::new();
+    let failure = JobStatus::failed(Job::REGISTRATION_TYPE, url, "refused".to_string());
+    let state = QueueTest::state(&queue);
+    state.status_map.insert(id.as_str().to_string(), failure);
+    queue.set_cancel_mark(&id);
+    let ended = cancel_registration_marked(&queue, &no_engines, url, &id).await;
+    assert!(ended.is_err(), "{ended:?}");
+    assert!(queue.get_status(id.as_str()).is_some(), "the failure stays");
+    assert!(
+        state.cancelled_before_start.is_empty(),
+        "the mark is taken back"
+    );
+}
+
+#[tokio::test]
 async fn a_delete_ends_nothing_for_a_released_id_and_marks_the_job_of_its_own() {
     use crate::app_context::testing::live_app_context;
     let url = "http://127.0.0.1:9";
