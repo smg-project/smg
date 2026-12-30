@@ -3388,8 +3388,6 @@ fn holds_out(tag: &str, word: &str) -> bool {
     walk(&serde_json::from_str(tag).expect("a JSON tag"), word)
 }
 
-/// The tables whose values stop at the next parameter's opening word, one keyed, two attributed,
-/// with that word.
 const STOPS_AT_THE_WORD: [(&str, &str, &str); 3] = [
     (
         "deepseek_v4.1",

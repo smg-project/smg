@@ -276,7 +276,7 @@ impl<'a> Reading<'a> {
     }
 }
 
-pub(crate) const HOPS: usize = 16;
+const HOPS: usize = 16;
 
 /// A reference that leads nowhere, or past the hop limit, admits no type and has no members,
 /// whatever else stands beside it.

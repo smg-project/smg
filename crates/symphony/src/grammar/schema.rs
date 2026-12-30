@@ -1,12 +1,15 @@
 //! What a tool's JSON schema says about each argument, for the syntaxes that write arguments one by
 //! one with a type of their own.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use serde_json::{json, Value};
 
 use super::Grammar;
-use crate::{format::Whitespace, tagged::value::HOPS};
+use crate::format::Whitespace;
 
 pub(super) fn arguments(
     parameters: &Value,
@@ -27,25 +30,19 @@ pub(super) fn arguments(
         .unwrap_or_default();
     let required = Required::from(required);
     let definitions = Definitions::of(parameters);
-    let flags: Vec<bool> = properties.keys().map(|key| required.holds(key)).collect();
-    let mut built: Vec<Option<Grammar>> = vec![None; properties.len()];
-    // Build required properties first so optional ones cannot starve them of a shared budget.
-    for want_required in [true, false] {
-        for ((slot, &is_required), (key, schema)) in
-            built.iter_mut().zip(&flags).zip(properties.iter())
-        {
-            if is_required != want_required {
-                continue;
-            }
-            let argument = each(key, schema, definitions);
-            *slot = Some(if is_required {
-                argument
-            } else {
-                Grammar::Optional(Box::new(argument))
-            });
-        }
-    }
-    Grammar::Sequence(built.into_iter().flatten().collect())
+    Grammar::Sequence(
+        properties
+            .iter()
+            .map(|(key, schema)| {
+                let argument = each(key, schema, definitions);
+                if required.holds(key) {
+                    argument
+                } else {
+                    Grammar::Optional(Box::new(argument))
+                }
+            })
+            .collect(),
+    )
 }
 
 /// The separator stands between two present pairs only, so there is one start per pair that may
@@ -195,51 +192,6 @@ pub(super) fn string_enum<'a>(schema: &'a Value, target: Option<&'a Value>) -> O
         .map(Vec::as_slice)
 }
 
-pub(super) struct StringConst<'a> {
-    pub(super) value: &'a str,
-    pub(super) nullable: bool,
-}
-
-pub(super) fn string_const<'a>(
-    schema: &'a Value,
-    definitions: Definitions<'a>,
-) -> Option<StringConst<'a>> {
-    if !definitions.pointers_resolve(schema) {
-        return None;
-    }
-    let target = definitions.resolve_chain(schema)?;
-    // Every `type` along the chain must admit strings; `["string", "null"]` beside a string
-    // `const` still admits only that string, never `null`.
-    let admits_string = |node: &Value| match node.get("type") {
-        None => true,
-        Some(Value::String(kind)) => kind == "string",
-        Some(Value::Array(kinds)) => kinds.iter().any(|k| k.as_str() == Some("string")),
-        Some(_) => false,
-    };
-    let mut value: Option<&'a str> = None;
-    let mut node = schema;
-    loop {
-        if !admits_string(node) {
-            return None;
-        }
-        if let Some(constant) = node.get("const") {
-            let constant = constant.as_str()?;
-            if value.is_some_and(|prev| prev != constant) {
-                return None;
-            }
-            value = Some(constant);
-        }
-        if std::ptr::eq(node, target) {
-            break;
-        }
-        node = definitions.target_of(node)?;
-    }
-    let value = value?;
-    // Only the resolved target's `nullable` reaches the reader (`tagged::value::resolve`).
-    let nullable = target.get("nullable") == Some(&Value::Bool(true));
-    Some(StringConst { value, nullable })
-}
-
 pub(super) fn shape(
     schema: &Value,
     definitions: Definitions<'_>,
@@ -312,17 +264,6 @@ impl<'a> Definitions<'a> {
     /// One hop; a cycle of definitions is the engine's to expand.
     pub(super) fn target_of(self, schema: &'a Value) -> Option<&'a Value> {
         self.resolve(schema.get("$ref")?.as_str()?)
-    }
-
-    /// Follows up to [`HOPS`] local `$ref` steps to a non-`$ref` target (matching the reader).
-    fn resolve_chain(self, mut schema: &'a Value) -> Option<&'a Value> {
-        for _ in 0..HOPS {
-            let Some(next) = self.target_of(schema) else {
-                return schema.get("$ref").is_none().then_some(schema);
-            };
-            schema = next;
-        }
-        schema.get("$ref").is_none().then_some(schema)
     }
 
     /// A pending list, not recursion, keeps a long chain of definitions to one definition's stack;
@@ -581,6 +522,103 @@ fn is_reference(key: &str) -> bool {
     matches!(key, "$ref" | "$dynamicRef" | "$recursiveRef")
 }
 
+/// Most schema nodes or enum members [`mentions_word`] inspects before failing safe to `true`.
+const MAX_WORD_VISITS: usize = 4_096;
+
+/// Whether `schema` (or a subschema reachable through `$ref`, combinators, properties or items)
+/// explicitly names a `const` or `enum` string containing `word`. Results are memoized per tool in
+/// `seen` so each `$defs` entry is scanned at most once; cycles never loop and work past
+/// [`MAX_WORD_VISITS`] fails safe to `true`.
+pub(super) fn mentions_word<'a>(
+    schema: &'a Value,
+    definitions: Definitions<'a>,
+    word: &str,
+    seen: &mut HashMap<*const Value, bool>,
+) -> bool {
+    let start = std::ptr::from_ref(schema);
+    if let Some(&hit) = seen.get(&start) {
+        return hit;
+    }
+    let mut visited: HashSet<*const Value> = HashSet::from([start]);
+    let mut parent: HashMap<*const Value, *const Value> = HashMap::new();
+    let mut pending: Vec<&'a Value> = vec![schema];
+    let mut steps = 0usize;
+
+    let mark_witness = |mut cur: *const Value,
+                        parent: &HashMap<*const Value, *const Value>,
+                        seen: &mut HashMap<*const Value, bool>| {
+        seen.insert(cur, true);
+        while let Some(&prev) = parent.get(&cur) {
+            seen.insert(prev, true);
+            cur = prev;
+        }
+    };
+
+    while let Some(node) = pending.pop() {
+        let ptr = std::ptr::from_ref(node);
+        steps += 1;
+        if steps > MAX_WORD_VISITS {
+            return true;
+        }
+        if node
+            .get("const")
+            .and_then(Value::as_str)
+            .is_some_and(|value| value.contains(word))
+        {
+            mark_witness(ptr, &parent, seen);
+            return true;
+        }
+        if let Some(items) = node.get("enum").and_then(Value::as_array) {
+            for item in items {
+                steps += 1;
+                if steps > MAX_WORD_VISITS {
+                    return true;
+                }
+                if item.as_str().is_some_and(|value| value.contains(word)) {
+                    mark_witness(ptr, &parent, seen);
+                    return true;
+                }
+            }
+        }
+        let mut children: Vec<&'a Value> = Vec::new();
+        if let Some(target) = definitions.target_of(node) {
+            children.push(target);
+        }
+        for key in ["anyOf", "oneOf", "allOf"] {
+            if let Some(items) = node.get(key).and_then(Value::as_array) {
+                children.extend(items);
+            }
+        }
+        if let Some(props) = node.get("properties").and_then(Value::as_object) {
+            children.extend(props.values());
+        }
+        if let Some(items) = node.get("items") {
+            match items {
+                Value::Array(list) => children.extend(list),
+                one => children.push(one),
+            }
+        }
+        for child in children {
+            let child_ptr = std::ptr::from_ref(child);
+            if let Some(&hit) = seen.get(&child_ptr) {
+                if hit {
+                    mark_witness(ptr, &parent, seen);
+                    return true;
+                }
+                continue;
+            }
+            if visited.insert(child_ptr) {
+                parent.insert(child_ptr, ptr);
+                pending.push(child);
+            }
+        }
+    }
+    for ptr in visited {
+        seen.insert(ptr, false);
+    }
+    false
+}
+
 pub(super) fn has_local_reference(schema: &Value) -> bool {
     match schema {
         Value::Object(map) => map.iter().any(|(key, value)| {
@@ -753,5 +791,151 @@ mod tests {
             ])
         );
         assert_eq!(repeated, built(&schema(vec!["a"])));
+    }
+
+    #[test]
+    fn mentions_word_walks_refs_combinators_cycles_and_memoizes() {
+        let root = value!({
+            "$defs": {
+                "Word": {"type": "string", "const": "i<parameter_count"},
+                "Plain": {"type": "string", "const": "plain", "description": "<parameter in doc"},
+                "Hub": {"anyOf": [{"$ref": "#/$defs/Plain"}, {"$ref": "#/$defs/Word"}]},
+                "Dead": {"oneOf": [{"type": "string", "enum": ["a", "b"]}]},
+                "CycA": {"anyOf": [{"$ref": "#/$defs/CycB"}, {"$ref": "#/$defs/Word"}]},
+                "CycB": {"anyOf": [{"$ref": "#/$defs/CycA"}, {"const": "ok"}]},
+                "PureA": {"$ref": "#/$defs/PureB"},
+                "PureB": {"$ref": "#/$defs/PureA"},
+            },
+            "properties": {
+                "direct_const": {"type": "string", "const": "i<parameter_count"},
+                "direct_enum": {"enum": [42, "x<parameter"]},
+                "via_ref": {"$ref": "#/$defs/Hub"},
+                "via_one_of": {"oneOf": [{"$ref": "#/$defs/Dead"}, {"$ref": "#/$defs/Word"}]},
+                "via_all_of": {"allOf": [{"type": "string"}, {"const": "<parameter"}]},
+                "via_props": {"properties": {"nested": {"const": "<parameter"}}},
+                "via_items_obj": {"items": {"const": "<parameter"}},
+                "via_items_arr": {"items": [{"type": "string"}, {"enum": ["<parameter"]}]},
+                "via_cycle_a": {"$ref": "#/$defs/CycA"},
+                "via_cycle_b": {"$ref": "#/$defs/CycB"},
+                "pure_cycle": {"$ref": "#/$defs/PureA"},
+                "plain_only": {"$ref": "#/$defs/Plain"},
+                "dead_only": {"$ref": "#/$defs/Dead"},
+                "doc_only": {"type": "string", "description": "<parameter", "default": "<parameter"},
+                "not_only": {"not": {"const": "<parameter"}},
+            }
+        });
+        let defs = Definitions::of(&root);
+        let mut seen = HashMap::new();
+        for name in [
+            "direct_const",
+            "direct_enum",
+            "via_ref",
+            "via_one_of",
+            "via_all_of",
+            "via_props",
+            "via_items_obj",
+            "via_items_arr",
+            "via_cycle_a",
+            "via_cycle_b",
+        ] {
+            assert!(
+                mentions_word(&root["properties"][name], defs, "<parameter", &mut seen),
+                "{name} must report true"
+            );
+        }
+        assert_eq!(
+            seen.get(&std::ptr::from_ref(&root["$defs"]["Hub"])),
+            Some(&true)
+        );
+        for name in [
+            "pure_cycle",
+            "plain_only",
+            "dead_only",
+            "doc_only",
+            "not_only",
+        ] {
+            assert!(
+                !mentions_word(&root["properties"][name], defs, "<parameter", &mut seen),
+                "{name} must report false"
+            );
+        }
+        assert_eq!(
+            seen.get(&std::ptr::from_ref(&root["$defs"]["Dead"])),
+            Some(&false)
+        );
+        assert_eq!(
+            seen.get(&std::ptr::from_ref(&root["$defs"]["PureA"])),
+            Some(&false)
+        );
+        assert!(!mentions_word(
+            &root["properties"]["dead_only"],
+            defs,
+            "<parameter",
+            &mut seen
+        ));
+        assert!(mentions_word(
+            &root["properties"]["via_ref"],
+            defs,
+            "<parameter",
+            &mut seen
+        ));
+        let mut seeded_false = HashMap::from([(std::ptr::from_ref(&root["$defs"]["Word"]), false)]);
+        assert!(!mentions_word(
+            &root["properties"]["via_ref"],
+            defs,
+            "<parameter",
+            &mut seeded_false
+        ));
+        let mut seeded_true = HashMap::from([(std::ptr::from_ref(&root["$defs"]["Dead"]), true)]);
+        assert!(mentions_word(
+            &root["properties"]["dead_only"],
+            defs,
+            "<parameter",
+            &mut seeded_true
+        ));
+        assert_eq!(
+            seeded_true.get(&std::ptr::from_ref(&root["properties"]["dead_only"])),
+            Some(&true)
+        );
+        let mut seeded_start =
+            HashMap::from([(std::ptr::from_ref(&root["properties"]["plain_only"]), true)]);
+        assert!(mentions_word(
+            &root["properties"]["plain_only"],
+            defs,
+            "<parameter",
+            &mut seeded_start
+        ));
+    }
+
+    #[test]
+    fn mentions_word_fails_safe_past_the_visit_cap() {
+        let mut enum_items = Vec::with_capacity(MAX_WORD_VISITS + 1);
+        for _ in 0..=MAX_WORD_VISITS {
+            enum_items.push(Value::String("ok".to_string()));
+        }
+        let big_enum = value!({"enum": enum_items});
+        let defs = Definitions::of(&big_enum);
+        let mut seen = HashMap::new();
+        assert!(mentions_word(&big_enum, defs, "<parameter", &mut seen));
+        assert!(seen.is_empty(), "cap fail-safe does not poison seen");
+
+        let mut chain_defs = serde_json::Map::new();
+        for i in 0..=MAX_WORD_VISITS {
+            let next = if i == MAX_WORD_VISITS {
+                value!({"type": "string"})
+            } else {
+                value!({"$ref": format!("#/$defs/N{}", i + 1)})
+            };
+            chain_defs.insert(format!("N{i}"), next);
+        }
+        let chain_root = value!({"$defs": chain_defs, "properties": {"p": {"$ref": "#/$defs/N0"}}});
+        let chain_defs = Definitions::of(&chain_root);
+        let mut chain_seen = HashMap::new();
+        assert!(mentions_word(
+            &chain_root["properties"]["p"],
+            chain_defs,
+            "<parameter",
+            &mut chain_seen
+        ));
     }
 }

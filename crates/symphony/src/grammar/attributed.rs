@@ -1,13 +1,16 @@
 //! Parameters named by an attribute, written from the table's own tags in the family's spelling
 //! ([`Tags`]): MiniMax M2's, MiniCPM5's, dots3's and DSML's.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
 use super::{
-    calls::{self, Ends, Literal},
+    calls::{self, Ends},
     schema::{self, kind, Definitions},
     values::{Kind, Root, Source},
     Block, CallMarkers, Count, Grammar, Tag,
@@ -32,7 +35,6 @@ pub(super) fn calls(
         close: tags.parameter_close,
         next_open: parameter_word(tags.parameter_open),
         call_exits: &markers.call_exits,
-        cdata: tags.cdata,
     };
     let line = if tags.tags_on_their_own_lines {
         "\n"
@@ -141,59 +143,38 @@ fn string_attribute_calls(
         close: tags.parameter_close,
         next_open: parameter_word(tags.parameter_open),
         call_exits: &markers.call_exits,
-        cdata: tags.cdata,
     };
     let nothing = || Grammar::ConstString(String::new());
-    let invokes: Vec<Tag> = tools
+    let invokes = tools
         .iter()
-        .filter_map(|tool| {
+        .map(|tool| {
             let parameters = tool.function.parameters_schema();
             let arguments = if tool.function.strict == Some(true) {
-                let required_names: HashSet<&str> = parameters
-                    .get("required")
-                    .and_then(Value::as_array)
-                    .map(|names| names.iter().filter_map(Value::as_str).collect())
-                    .unwrap_or_default();
-                let mut budget = calls::LITERAL_BYTES;
-                let mut declined = false;
+                let mut seen = HashMap::new();
                 let held = |key: &str, property: &Value, definitions: Definitions<'_>| {
-                    let value =
-                        held_value(Root(parameters), property, definitions, &ends, &mut budget);
-                    match value {
-                        Some(value) => {
-                            parameter(format!("{}{key}\" string=\"", tags.parameter_open), value)
-                        }
-                        None => {
-                            if required_names.contains(key) {
-                                declined = true;
-                            }
-                            nothing()
-                        }
-                    }
+                    let value = held_value(Root(parameters), property, definitions, || {
+                        ends.value_text(property, definitions, &mut seen)
+                    });
+                    value.map_or_else(nothing, |value| {
+                        parameter(format!("{}{key}\" string=\"", tags.parameter_open), value)
+                    })
                 };
-                let args = schema::arguments(parameters, held, || {
+                schema::arguments(parameters, held, || {
                     match parameters.get("additionalProperties") {
                         Some(Value::Bool(false)) => nothing(),
                         _ => any(),
                     }
-                });
-                if declined {
-                    return None;
-                }
-                args
+                })
             } else {
                 any()
             };
-            Some(Tag::new(
+            Tag::new(
                 format!("{}{}\">\n", markers.call_open, tool.function.name),
                 arguments,
                 format!("{}\n", markers.call_close),
-            ))
+            )
         })
         .collect();
-    if invokes.is_empty() {
-        return None;
-    }
     let bare = Some(markers.call_open);
     Some(block_of_invokes(
         tags, block, bare, in_thought, invokes, count,
@@ -226,49 +207,29 @@ fn held_value(
     root: Root<'_>,
     property: &Value,
     definitions: Definitions<'_>,
-    ends: &Ends<'_>,
-    budget: &mut usize,
+    mut text: impl FnMut() -> Grammar,
 ) -> Option<Grammar> {
     let declared = kind(property, definitions);
     let resolves = definitions.pointers_resolve(property);
     let whole = || json(definitions.attached_to(property));
     let (options, loose) = root.options_loosely(property);
-    // Words a `const` or `enum` pins stay exact where the rest of the schema reads loosely.
-    let words = options.iter().any(|option| option.kind == Kind::String)
-        && options.iter().all(|option| {
-            option.kind == Kind::Null || matches!(option.source, Source::Literal(Value::String(_)))
-        });
     if let (Some(kind), Some(_)) = (declared, loose) {
-        if !(words && kind == "string") {
-            let string = kind == "string";
-            let value = typed(string, if string { ends.text() } else { whole() });
-            let nullable = property.get("nullable") == Some(&Value::Bool(true));
-            let null = nullable.then(|| typed(false, json(Kind::Null.any_schema())));
-            return one_of([Some(value), null].into_iter().flatten().collect());
-        }
+        let string = kind == "string";
+        let value = typed(string, if string { text() } else { whole() });
+        let nullable = property.get("nullable") == Some(&Value::Bool(true));
+        let null = nullable.then(|| typed(false, json(Kind::Null.any_schema())));
+        return one_of([Some(value), null].into_iter().flatten().collect());
     }
     let mut strings = Vec::new();
-    let mut free_text = false;
-    let mut unrestricted = false;
     let mut values = Vec::new();
     let mut held = HashSet::new();
     for option in options {
         match (option.kind, option.source) {
             (Kind::String, _) if declared.is_some_and(|kind| kind != "string") => {}
             (Kind::String, Source::Literal(Value::String(word))) => {
-                match ends.literal(word, budget) {
-                    Literal::Written(literal) => strings.push(Grammar::ConstString(literal)),
-                    Literal::OverBudget => {
-                        if word.contains(ends.next_open) {
-                            unrestricted = true;
-                        } else {
-                            free_text = true;
-                        }
-                    }
-                    Literal::Unsafe => {}
-                }
+                strings.push(Grammar::ConstString(word.clone()));
             }
-            (Kind::String, _) => free_text = true,
+            (Kind::String, _) => strings.push(text()),
             (kind, source) => {
                 let alone = !resolves || kind == Kind::Null || matches!(source, Source::Any);
                 let alone = alone.then_some(kind);
@@ -277,11 +238,6 @@ fn held_value(
                 }
             }
         }
-    }
-    if unrestricted {
-        strings.push(ends.until(&[ends.close]));
-    } else if free_text {
-        strings.push(ends.text());
     }
     let written = |string, ways| Some(typed(string, one_of(ways)?));
     let ways = [written(true, strings), written(false, values)];
@@ -345,7 +301,7 @@ mod tests {
         format::Format,
         formats,
         grammar::{
-            calls, Grammar,
+            Grammar,
             GrammarStart::{AfterReasoning, Either, Unknown},
             Options,
         },
@@ -872,780 +828,179 @@ mod tests {
     }
 
     #[test]
-    fn a_string_const_holding_the_opening_word_is_written_as_a_literal() {
+    fn attributed_properties_naming_the_word_omit_it_while_siblings_still_exclude_it() {
         let mut defs = serde_json::Map::new();
-        defs.insert("A".to_string(), value!({"$ref": "#/$defs/B"}));
-        defs.insert(
-            "B".to_string(),
-            value!({"type": "string", "const": "i<parameter_count"}),
-        );
+        defs.insert("Any".to_string(), value!({}));
         defs.insert("Plain".to_string(), value!({"type": "string"}));
         defs.insert(
-            "NullStr".to_string(),
-            value!({"type": "string", "nullable": true}),
+            "Big".to_string(),
+            value!({"type": "string", "const": format!("<parameter{}", "a".repeat(64 * 1024))}),
         );
         defs.insert(
-            "Cycle".to_string(),
-            value!({"$ref": "#/$defs/Cycle", "const": "i<parameter_count"}),
+            "Hop0".to_string(),
+            value!({"type": "string", "const": "i<parameter_count"}),
         );
-        for hop in 1..16 {
+        for i in 1..=17 {
             defs.insert(
-                format!("H16_{hop}"),
-                value!({"$ref": format!("#/$defs/H16_{}", hop + 1)}),
+                format!("Hop{i}"),
+                value!({"$ref": format!("#/$defs/Hop{}", i - 1)}),
             );
         }
-        defs.insert(
-            "H16_16".to_string(),
-            value!({"type": "string", "const": "[\"<parameter\"]"}),
+        let mut props = serde_json::Map::new();
+        props.insert("city".to_string(), value!({"type": "string"}));
+        props.insert(
+            "expr".to_string(),
+            value!({"type": "string", "const": "i<parameter_count"}),
         );
-        for hop in 1..17 {
-            defs.insert(
-                format!("H17_{hop}"),
-                value!({"$ref": format!("#/$defs/H17_{}", hop + 1)}),
-            );
+        props.insert(
+            "any_const".to_string(),
+            value!({"$ref": "#/$defs/Any", "const": "[\"<parameter\"]"}),
+        );
+        props.insert(
+            "nullable_ref".to_string(),
+            value!({"$ref": "#/$defs/Plain", "const": "i<parameter_count", "nullable": true}),
+        );
+        props.insert("deep_ref".to_string(), value!({"$ref": "#/$defs/Hop17"}));
+        for i in 0..1024 {
+            props.insert(format!("r{i}"), value!({"$ref": "#/$defs/Big"}));
         }
-        defs.insert(
-            "H17_17".to_string(),
-            value!({"type": "string", "const": "[\"<parameter\"]"}),
-        );
-        let tools = [strict_tool(
+        let check = strict_tool(
             "check",
             value!({
                 "type": "object",
                 "$defs": defs,
-                "properties": {
-                    "expr": {"type": "string", "const": "i<parameter_count"},
-                    "unsafe_close": {"type": "string", "const": "a<parameter</parameter>b"},
-                    "unsafe_exit": {"type": "string", "const": "a<parameter</invoke>b"},
-                    "wrong_type": {"type": "integer", "const": "i<parameter_count"},
-                    "plain_const": {"type": "string", "const": "<"},
-                    "nullable_direct": {"type": "string", "const": "i<parameter_count", "nullable": true},
-                    "array_null": {"type": ["string", "null"], "const": "i<parameter_count"},
-                    "wrong_array": {"type": ["integer", "null"], "const": "i<parameter_count"},
-                    "unresolved": {"$ref": "#/$defs/Missing", "const": "i<parameter_count"},
-                    "two_hop": {"$ref": "#/$defs/A"},
-                    "nullable_ref_target": {"$ref": "#/$defs/NullStr", "const": "i<parameter_count"},
-                    "nullable_ref_sibling": {"$ref": "#/$defs/Plain", "const": "i<parameter_count", "nullable": true},
-                    "hop16": {"$ref": "#/$defs/H16_1"},
-                    "hop17": {"$ref": "#/$defs/H17_1"},
-                    "cycle": {"$ref": "#/$defs/Cycle"},
-                    "conflict": {"$ref": "#/$defs/B", "const": "x<parameter"},
-                },
-                "required": [
-                    "expr", "unsafe_close", "unsafe_exit", "wrong_type", "plain_const",
-                    "nullable_direct", "array_null", "wrong_array", "unresolved", "two_hop",
-                    "nullable_ref_target", "nullable_ref_sibling", "hop16", "hop17", "cycle",
-                    "conflict",
-                ],
-                "additionalProperties": false,
-            }),
-        )];
-        let format = formats::minimax_m2();
-        let tags = invokes(&format, &tools);
-        let params = tags[0]["content"]["elements"]
-            .as_array()
-            .expect("sixteen parameters");
-        let val = |i: usize| &params[i]["elements"][3];
-        let lit = value!({"type": "const_string", "value": "i<parameter_count"});
-        let lit_or_null = value!({"type": "or", "elements": [
-            {"type": "const_string", "value": "i<parameter_count"},
-            {"type": "const_string", "value": "null"},
-        ]});
-        assert_eq!(*val(0), lit);
-        assert_eq!(val(1)["type"], "any_text");
-        assert_eq!(val(2)["type"], "any_text");
-        assert_eq!(val(3)["type"], "json_schema");
-        assert_eq!(val(4)["type"], "any_text", "a const without the word");
-        assert_eq!(*val(5), lit_or_null);
-        assert_eq!(*val(6), lit, "a type list adds no null to a string const");
-        assert_eq!(val(7)["type"], "any_text");
-        assert_eq!(val(8)["type"], "any_text");
-        assert_eq!(*val(9), lit);
-        assert_eq!(*val(10), lit_or_null, "nullable on the $ref's target");
-        assert_eq!(*val(11), lit, "nullable beside the $ref");
-        assert_eq!(
-            *val(12),
-            value!({"type": "const_string", "value": "[\"<parameter\"]"})
-        );
-        assert_eq!(val(13)["type"], "any_text", "past the reader's 16 hops");
-        assert_eq!(val(14)["type"], "any_text", "a $ref cycle");
-        assert_eq!(val(15)["type"], "any_text", "two consts that disagree");
-
-        let rt_tools = [strict_tool(
-            "check",
-            value!({
-                "type": "object",
-                "$defs": tools[0].function.parameters_schema()["$defs"].clone(),
-                "properties": {
-                    "nullable_ref_target": {"$ref": "#/$defs/NullStr", "const": "i<parameter_count"},
-                    "hop16": {"$ref": "#/$defs/H16_1"},
-                },
-                "required": ["nullable_ref_target", "hop16"],
-                "additionalProperties": false,
-            }),
-        )];
-        let call = "<minimax:tool_call>\n<invoke name=\"check\">\n\
-            <parameter name=\"nullable_ref_target\">null</parameter>\n\
-            <parameter name=\"hop16\">[\"<parameter\"]</parameter>\n\
-            </invoke>\n</minimax:tool_call>";
-        assert_eq!(
-            read_single_call(&format, &rt_tools, call),
-            value!({"nullable_ref_target": null, "hop16": "[\"<parameter\"]"})
-        );
-    }
-
-    fn read_single_call(format: &Format, tools: &[Tool], output: &str) -> Value {
-        use crate::{Declared, Engine, EngineFinish, Event, Events, Input, Parser};
-
-        let mut engine = Engine::new(format.clone(), Declared::of(tools));
-        let mut events = Events::new();
-        engine
-            .feed(
-                Input::Prompt {
-                    token_ids: &[],
-                    text: format.turn_opener().unwrap_or(""),
-                },
-                &mut events,
-            )
-            .expect("prompt");
-        engine
-            .feed(
-                Input::Delta {
-                    token_ids: &[],
-                    text: output,
-                    spans: &[],
-                },
-                &mut events,
-            )
-            .expect("delta");
-        engine
-            .feed(
-                Input::End {
-                    finish: EngineFinish::Stop,
-                },
-                &mut events,
-            )
-            .expect("end");
-        let mut args = String::new();
-        let mut malformed = Vec::new();
-        for event in &events {
-            match event {
-                Event::ToolCallArguments { json, .. } => args.push_str(json),
-                Event::Malformed { why, text } => malformed.push(format!("{why:?}:{}", text.text)),
-                _ => {}
-            }
-        }
-        assert!(malformed.is_empty(), "{}: {malformed:?}", format.name());
-        serde_json::from_str(&args).expect("JSON arguments")
-    }
-
-    #[test]
-    fn minicpm5_string_consts_that_look_like_cdata_round_trip_through_the_reader() {
-        let format = formats::minicpm5();
-        for (constant, expected_literal) in [
-            ("<![CDATA[<param", "<![CDATA[<![CDATA[<param]]>"),
-            ("<![CDATA[<param]", "<![CDATA[<![CDATA[<param]]]>"),
-            ("i<param_count", "i<param_count"),
-            ("<param name=\"x\"/>", "<param name=\"x\"/>"),
-        ] {
-            let tools = [strict_tool(
-                "check",
-                value!({
-                    "type": "object",
-                    "properties": {"s": {"type": "string", "const": constant}},
-                    "required": ["s"],
-                    "additionalProperties": false,
-                }),
-            )];
-            let payload = format
-                .grammar(&tools, true, false)
-                .expect("a grammar")
-                .payload();
-            let param = &payload["format"]["content"]["elements"][0]["elements"][0]["content"]
-                ["elements"][0]["elements"];
-            assert_eq!(
-                param[3],
-                value!({"type": "const_string", "value": expected_literal}),
-                "const {constant:?}"
-            );
-            let written = format!(
-                "<function name=\"check\"><param name=\"s\">{expected_literal}</param></function>"
-            );
-            assert_eq!(
-                read_single_call(&format, &tools, &written),
-                value!({"s": constant}),
-                "round trip for {constant:?}"
-            );
-        }
-        for raw in ["<", "<![CDATA[<param]]>"] {
-            let tools = [strict_tool(
-                "check",
-                value!({
-                    "type": "object",
-                    "properties": {"s": {"type": "string", "const": raw}},
-                    "required": ["s"],
-                    "additionalProperties": false,
-                }),
-            )];
-            let payload = format
-                .grammar(&tools, true, false)
-                .expect("a grammar")
-                .payload();
-            let param = &payload["format"]["content"]["elements"][0]["elements"][0]["content"]
-                ["elements"][0]["elements"];
-            assert_eq!(
-                param[3]["type"], "any_text",
-                "{raw:?}: no literal, value text"
-            );
-        }
-
-        // CDATA framing (+12 bytes) counts against the literal byte budget.
-        let fits = format!(
-            "<![CDATA[<param{}",
-            "a".repeat(calls::LITERAL_BYTES - 15 - 12)
-        );
-        let over = format!(
-            "<![CDATA[<param{}",
-            "a".repeat(calls::LITERAL_BYTES - 15 - 11)
-        );
-        for (raw, expected_type) in [(fits, "const_string"), (over, "any_text")] {
-            let t = [strict_tool(
-                "check",
-                value!({
-                    "type": "object",
-                    "properties": {"s": {"type": "string", "const": raw}},
-                    "required": ["s"],
-                    "additionalProperties": false,
-                }),
-            )];
-            let p = format
-                .grammar(&t, true, false)
-                .expect("a grammar")
-                .payload();
-            let node = &p["format"]["content"]["elements"][0]["elements"][0]["content"]["elements"]
-                [0]["elements"][3];
-            assert_eq!(node["type"], expected_type);
-        }
-    }
-
-    #[test]
-    fn dsml_writes_a_sibling_string_const_beside_a_ref_as_a_literal() {
-        for (format, open_block, open_invoke, open_param, close_param, close_invoke, close_block) in [
-            (
-                formats::deepseek_v4_1(),
-                "\n\n<｜DSML｜ calls>\n",
-                "<｜DSML｜ invoke name=\"check\">\n",
-                "<｜DSML｜ parameter name=\"note\" string=\"true\">",
-                "</｜DSML｜ parameter>\n",
-                "</｜DSML｜ invoke>\n",
-                "</｜DSML｜ calls>",
-            ),
-            (
-                formats::deepseek_v4(),
-                "\n\n<｜DSML｜tool_calls>\n",
-                "<｜DSML｜invoke name=\"check\">\n",
-                "<｜DSML｜parameter name=\"note\" string=\"true\">",
-                "</｜DSML｜parameter>\n",
-                "</｜DSML｜invoke>\n",
-                "</｜DSML｜tool_calls>",
-            ),
-        ] {
-            let tools = [strict_tool(
-                "check",
-                value!({
-                    "type": "object",
-                    "$defs": {
-                        "S": {"type": "string"},
-                        "N": {"type": "integer"},
-                        "HopInt": {"$ref": "#/$defs/N"},
-                        "Ok": {"const": "ok"},
-                        "Pair": {"enum": ["<｜DSML｜a>", "<｜DSML｜b>"]},
-                        "AllOf": {
-                            "type": "string",
-                            "allOf": [{"minLength": 1}, {"maxLength": 32}],
-                        },
-                    },
-                    "properties": {
-                        "note": {"$ref": "#/$defs/S", "const": "<｜DSML｜note>"},
-                        "unsafe_close": {"$ref": "#/$defs/S", "const": format!("a{close_param}b")},
-                        "wrong_type": {"$ref": "#/$defs/N", "const": "<｜DSML｜note>"},
-                        "nullable_direct": {"type": "string", "const": "x", "nullable": true},
-                        "nullable_ref": {"$ref": "#/$defs/S", "const": "<｜DSML｜note>", "nullable": true},
-                        "sibling_enum": {"$ref": "#/$defs/S", "enum": ["<｜DSML｜note>", "ok"]},
-                        "anyof_ref": {"anyOf": [{"$ref": "#/$defs/S", "const": "<｜DSML｜note>"}, {"type": "integer"}]},
-                        "plain": {"type": "string"},
-                        "prop_ref": {"$ref": "#/properties/plain", "const": "<｜DSML｜note>"},
-                        "two_hop_int": {"$ref": "#/$defs/HopInt", "const": "<｜DSML｜note>"},
-                        "mixed_enum": {"type": "string", "enum": ["ok", close_param]},
-                        "narrow_ok": {"$ref": "#/$defs/Ok", "enum": ["ok", "bad"]},
-                        "repeated_anyof": {"anyOf": [
-                            {"$ref": "#/$defs/Pair", "const": "<｜DSML｜a>"},
-                            {"$ref": "#/$defs/Pair", "const": "<｜DSML｜b>"},
-                        ]},
-                        "allof_const": {"$ref": "#/$defs/AllOf", "const": "<｜DSML｜note>"},
-                        "allof_nullable": {
-                            "$ref": "#/$defs/AllOf",
-                            "const": "<｜DSML｜note>",
-                            "nullable": true,
-                        },
-                        "null_only": {"$ref": "#/$defs/AllOf", "enum": [null]},
-                        "int_const": {"type": "integer", "$ref": "#/$defs/AllOf", "const": "x"},
-                    },
-                    "required": ["note"],
-                    "additionalProperties": false,
-                }),
-            )];
-            let tags = invokes(&format, &tools);
-            let params = tags[0]["content"]["elements"]
-                .as_array()
-                .expect("seventeen parameters");
-            let null_arm = value!({"type": "sequence", "elements": [
-                {"type": "const_string", "value": "false\">"},
-                {"type": "json_schema", "json_schema": {"type": "null"}},
-            ]});
-            let str_arm = |word: &str| {
-                value!({"type": "sequence", "elements": [
-                    {"type": "const_string", "value": "true\">"},
-                    {"type": "const_string", "value": word},
-                ]})
-            };
-            assert_eq!(
-                params[0]["content"]["elements"][1],
-                value!({"type": "const_string", "value": "<｜DSML｜note>"}),
-                "{}",
-                format.name()
-            );
-            assert_eq!(
-                params[1]["content"],
-                value!({"type": "const_string", "value": ""}),
-                "{}: optional unsafe const does not widen to any_text",
-                format.name()
-            );
-            assert_eq!(
-                params[2]["content"]["content"]["elements"][1]["type"],
-                "json_schema",
-                "{}",
-                format.name()
-            );
-            assert_eq!(
-                params[3]["content"]["content"],
-                value!({"type": "or", "elements": [str_arm("x"), null_arm]}),
-                "{}: nullable direct const",
-                format.name()
-            );
-            assert_eq!(
-                params[4]["content"]["content"],
-                value!({"type": "or", "elements": [str_arm("<｜DSML｜note>"), null_arm]}),
-                "{}: nullable ref const",
-                format.name()
-            );
-            assert_eq!(
-                params[5]["content"]["content"]["elements"][1],
-                value!({"type": "or", "elements": [
-                    {"type": "const_string", "value": "<｜DSML｜note>"},
-                    {"type": "const_string", "value": "ok"},
-                ]}),
-                "{}: sibling enum beside $ref",
-                format.name()
-            );
-            assert_eq!(
-                params[6]["content"]["content"]["elements"][0],
-                str_arm("<｜DSML｜note>"),
-                "{}: anyOf $ref + const",
-                format.name()
-            );
-            assert_eq!(
-                params[8]["content"]["content"],
-                str_arm("<｜DSML｜note>"),
-                "{}: #/properties $ref + const",
-                format.name()
-            );
-            assert_eq!(
-                params[9]["content"]["content"]["elements"][0],
-                value!({"type": "const_string", "value": "false\">"}),
-                "{}: multi-hop $ref to integer stays non-string",
-                format.name()
-            );
-            assert_eq!(
-                params[10]["content"]["content"],
-                str_arm("ok"),
-                "{}: mixed safe+unsafe enum keeps only safe member",
-                format.name()
-            );
-            assert_eq!(
-                params[11]["content"]["content"],
-                str_arm("ok"),
-                "{}: sibling enum does not override $ref const",
-                format.name()
-            );
-            assert_eq!(
-                params[12]["content"]["content"]["elements"][1],
-                value!({"type": "or", "elements": [
-                    {"type": "const_string", "value": "<｜DSML｜a>"},
-                    {"type": "const_string", "value": "<｜DSML｜b>"},
-                ]}),
-                "{}: repeated $ref across anyOf keeps both sibling consts",
-                format.name()
-            );
-            assert_eq!(
-                params[13]["content"]["content"],
-                str_arm("<｜DSML｜note>"),
-                "{}: sibling const beside allOf $ref stays a literal",
-                format.name()
-            );
-            assert_eq!(
-                params[14]["content"]["content"],
-                value!({"type": "or", "elements": [str_arm("<｜DSML｜note>"), null_arm]}),
-                "{}: nullable sibling const beside allOf $ref keeps both arms",
-                format.name()
-            );
-            let loose_string = &params[15]["content"]["content"]["elements"];
-            assert_eq!(
-                loose_string[0],
-                value!({"type": "const_string", "value": "true\">"}),
-                "{}: no word pinned, the loose target's text",
-                format.name()
-            );
-            assert_eq!(loose_string[1]["type"], "any_text", "{}", format.name());
-            let loose_number = &params[16]["content"]["content"]["elements"];
-            assert_eq!(
-                loose_number[0],
-                value!({"type": "const_string", "value": "false\">"}),
-                "{}: a non-string type, the loose target's JSON",
-                format.name()
-            );
-            assert_eq!(loose_number[1]["type"], "json_schema", "{}", format.name());
-
-            let required_unsafe = [strict_tool(
-                "bad",
-                value!({
-                    "type": "object",
-                    "properties": {"x": {"type": "string", "enum": [close_param]}},
-                    "required": ["x"],
-                    "additionalProperties": false,
-                }),
-            )];
-            assert!(
-                format.grammar(&required_unsafe, true, false).is_none(),
-                "{}: required all-unsafe enum declines grammar when sole tool",
-                format.name()
-            );
-            let good_with_defs = strict_tool(
-                "good",
-                value!({
-                    "type": "object",
-                    "definitions": {"S": {"type": "string"}},
-                    "properties": {"s": {"$ref": "#/definitions/S"}},
-                    "required": ["s"],
-                    "additionalProperties": false,
-                }),
-            );
-            let two_tags = invokes(&format, &[required_unsafe[0].clone(), good_with_defs]);
-            let two_tags = two_tags.as_array().expect("the callable tool's tags");
-            assert_eq!(two_tags.len(), 1, "{}: keeps callable tool", format.name());
-            assert!(
-                two_tags[0]["begin"]
-                    .as_str()
-                    .unwrap()
-                    .contains("name=\"good\""),
-                "{}: {}",
-                format.name(),
-                two_tags[0]["begin"]
-            );
-
-            let written = format!(
-                "{open_block}{open_invoke}{open_param}<｜DSML｜note>{close_param}{close_invoke}{close_block}"
-            );
-            assert_eq!(
-                read_single_call(&format, &tools, &written),
-                value!({"note": "<｜DSML｜note>"}),
-                "{}",
-                format.name()
-            );
-        }
-    }
-
-    #[test]
-    fn literal_budget_protects_required_consts_skips_enum_expansion_and_deduplicates_dsml_fallback()
-    {
-        let big_plain = "a".repeat(64 * 1024);
-        // 1. 64 KiB consts holding the word, optional and then required, before a required one.
-        for (format, prefix, word, is_dsml) in [
-            (
-                formats::minimax_m2(),
-                "<parameter",
-                "i<parameter_count",
-                false,
-            ),
-            (formats::minicpm5(), "<param", "i<param_count", false),
-            (
-                formats::deepseek_v4_1(),
-                "<｜DSML｜",
-                "<｜DSML｜note>",
-                true,
-            ),
-        ] {
-            let big_word = format!("{prefix}{}", "a".repeat(64 * 1024 - prefix.len()));
-            let tools = [strict_tool(
-                "req_after_opt",
-                value!({
-                    "type": "object",
-                    "$defs": {"Big": {"type": "string", "const": big_word}},
-                    "properties": {
-                        "a0": {"$ref": "#/$defs/Big"},
-                        "a1": {"$ref": "#/$defs/Big"},
-                        "a2": {"$ref": "#/$defs/Big"},
-                        "a3": {"$ref": "#/$defs/Big"},
-                        "z_req": {"type": "string", "const": word},
-                    },
-                    "required": ["z_req"],
-                    "additionalProperties": false,
-                }),
-            )];
-            let payload = format
-                .grammar(&tools, true, false)
-                .expect("a grammar")
-                .payload();
-            let elements = if is_dsml {
-                invokes(&format, &tools)[0]["content"]["elements"].clone()
-            } else if format.name() == "minicpm5" {
-                payload["format"]["content"]["elements"][0]["elements"][0]["content"]["elements"]
-                    .clone()
-            } else {
-                invokes(&format, &tools)[0]["content"]["elements"].clone()
-            };
-            let req_val = if is_dsml {
-                &elements[4]["content"]["elements"][1]
-            } else {
-                &elements[4]["elements"][3]
-            };
-            assert_eq!(
-                *req_val,
-                value!({"type": "const_string", "value": word}),
-                "{}: required const must not be starved by optional literals",
-                format.name()
-            );
-            let last_opt = if is_dsml {
-                &elements[3]["content"]["content"]["elements"][1]
-            } else {
-                &elements[3]["content"]["elements"][3]
-            };
-            assert_eq!(
-                last_opt["type"],
-                "any_text",
-                "{}: a3 falls back",
-                format.name()
-            );
-
-            let all_req = [strict_tool(
-                "all_req",
-                value!({
-                    "type": "object",
-                    "$defs": {"Big": {"type": "string", "const": big_word}},
-                    "properties": {
-                        "a0": {"$ref": "#/$defs/Big"},
-                        "a1": {"$ref": "#/$defs/Big"},
-                        "a2": {"$ref": "#/$defs/Big"},
-                        "a3": {"$ref": "#/$defs/Big"},
-                        "z_req": {"type": "string", "const": word},
-                    },
-                    "required": ["a0", "a1", "a2", "a3", "z_req"],
-                    "additionalProperties": false,
-                }),
-            )];
-            let all_req_payload = format
-                .grammar(&all_req, true, false)
-                .expect("a grammar")
-                .payload();
-            let all_req_elems = if is_dsml {
-                invokes(&format, &all_req)[0]["content"]["elements"].clone()
-            } else if format.name() == "minicpm5" {
-                all_req_payload["format"]["content"]["elements"][0]["elements"][0]["content"]
-                    ["elements"]
-                    .clone()
-            } else {
-                invokes(&format, &all_req)[0]["content"]["elements"].clone()
-            };
-            let z_node = if is_dsml {
-                &all_req_elems[4]["content"]["elements"][1]
-            } else {
-                &all_req_elems[4]["elements"][3]
-            };
-            assert_eq!(
-                z_node["type"],
-                "any_text",
-                "{}: over-budget fallback",
-                format.name()
-            );
-            assert!(
-                !z_node["excludes"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|e| e == prefix),
-                "{}: over-budget required const must remain writable: {z_node}",
-                format.name()
-            );
-        }
-
-        let plain_req = [strict_tool(
-            "plain_req",
-            value!({
-                "type": "object",
-                "$defs": {"Big": {"type": "string", "const": big_plain}},
-                "properties": {
-                    "a0": {"$ref": "#/$defs/Big"},
-                    "a1": {"$ref": "#/$defs/Big"},
-                    "a2": {"$ref": "#/$defs/Big"},
-                    "a3": {"$ref": "#/$defs/Big"},
-                    "z_req": {"type": "string", "const": "i<parameter_count"},
-                },
-                "required": ["a0", "a1", "a2", "a3", "z_req"],
-                "additionalProperties": false,
-            }),
-        )];
-        let plain_elems = invokes(&formats::minimax_m2(), &plain_req)[0]["content"]["elements"]
-            .as_array()
-            .expect("five elements")
-            .clone();
-        assert_eq!(
-            plain_elems[4]["elements"][3],
-            value!({"type": "const_string", "value": "i<parameter_count"}),
-            "64 KiB consts without the word spend no budget"
-        );
-
-        // 2. Budget exhaustion on const beside a $ref enum does not call shape() to copy the enum.
-        for (format, prefix, word) in [
-            (formats::minimax_m2(), "<parameter", "i<parameter_count"),
-            (formats::glm4(), "<arg_key", "i<arg_key_count"),
-        ] {
-            let mut props = serde_json::Map::new();
-            props.insert(
-                "a_drain".to_string(),
-                value!({"type": "string", "const": format!("{prefix}{}", "b".repeat(calls::LITERAL_BYTES - prefix.len()))}),
-            );
-            for i in 0..1024 {
-                props.insert(
-                    format!("p{i:04}"),
-                    value!({"$ref": "#/$defs/E", "const": word}),
-                );
-            }
-            let enum_ref_schema = value!({
-                "type": "object",
-                "$defs": {"E": {"type": "string", "enum": [word, big_plain]}},
                 "properties": props,
-                "additionalProperties": false,
-            });
-            let mut t = tool("no_enum_bypass", enum_ref_schema);
-            t.function.strict = Some(true);
-            let text = format
-                .grammar(&[t], true, false)
-                .expect("a grammar")
-                .payload_text();
-            assert!(
-                text.len() < 1024 * 1024,
-                "{}: {} bytes (bypassed budget via enum)",
-                format.name(),
-                text.len()
-            );
-        }
-
-        // 3. Large DSML enum pushes at most one any_text after budget exhaustion.
-        let words: Vec<String> = (0..20)
-            .map(|i| format!("{i:02}{}", "x".repeat(64 * 1024 - 2)))
-            .collect();
-        let dsml_enum_tools = [strict_tool(
-            "big_enum",
-            value!({
-                "type": "object",
-                "properties": {"k": {"type": "string", "enum": words}},
-                "required": ["k"],
+                "required": ["city", "expr", "any_const", "nullable_ref", "deep_ref"],
                 "additionalProperties": false,
             }),
-        )];
-        let dsml_tags = invokes(&formats::deepseek_v4_1(), &dsml_enum_tools);
-        let alts = dsml_tags[0]["content"]["elements"][0]["content"]["elements"][1]["elements"]
+        );
+        let payload = formats::minimax_m2()
+            .grammar(&[check], true, false)
+            .expect("a grammar")
+            .payload();
+        let serialized = serde_json::to_string(&payload).expect("json");
+        assert!(
+            serialized.len() < 1024 * 1024,
+            "1,024 refs to a 64 KiB const stay under 1 MiB, got {} bytes",
+            serialized.len()
+        );
+        let elements = payload["format"]["elements"][1]["tags"][0]["content"]["elements"]
             .as_array()
-            .expect("or alternatives");
-        let any_texts = alts.iter().filter(|n| n["type"] == "any_text").count();
-        assert_eq!(alts.len(), 5, "4 literals + 1 deduplicated any_text");
-        assert_eq!(any_texts, 1);
+            .expect("properties");
+        let excludes_of = |i: usize| -> Vec<&str> {
+            let pair = if elements[i]["type"] == "optional" {
+                &elements[i]["content"]["elements"]
+            } else {
+                &elements[i]["elements"]
+            };
+            pair[3]["excludes"]
+                .as_array()
+                .expect("any_text excludes")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect()
+        };
+        assert!(
+            excludes_of(0).contains(&"<parameter"),
+            "plain sibling excludes"
+        );
+        for (idx, name) in [
+            (1, "expr"),
+            (2, "any_const"),
+            (3, "nullable_ref"),
+            (4, "deep_ref"),
+            (5, "r0"),
+        ] {
+            let ex = excludes_of(idx);
+            assert!(!ex.contains(&"<parameter"), "{name} omits <parameter");
+            assert!(ex.contains(&"</parameter>"), "{name} still excludes close");
+        }
     }
 
     #[test]
-    fn a_string_const_reused_through_references_stops_at_the_byte_budget() {
-        for (format, prefix, is_dsml) in [
-            (formats::minimax_m2(), "<parameter", false),
-            (formats::deepseek_v4_1(), "<｜DSML｜", true),
+    fn dsml_properties_naming_the_sentinel_omit_it_without_affecting_siblings() {
+        let schema = value!({
+            "type": "object",
+            "$defs": {
+                "S": {"type": "string"},
+                "AllOf": {"type": "string", "allOf": [{"minLength": 1}, {"maxLength": 32}]},
+            },
+            "properties": {
+                "city": {"type": "string"},
+                "ref_const": {"$ref": "#/$defs/S", "const": "<｜DSML｜note>"},
+                "allof_const": {"$ref": "#/$defs/AllOf", "const": "<｜DSML｜note>"},
+                "allof_mixed": {"$ref": "#/$defs/AllOf", "enum": ["<｜DSML｜note>", 42]},
+            },
+            "required": ["city", "ref_const", "allof_const", "allof_mixed"],
+            "additionalProperties": false,
+        });
+        for format in [
+            formats::deepseek_v3_2(),
+            formats::deepseek_v4(),
+            formats::deepseek_v4_1(),
         ] {
-            let big = format!("{prefix}{}", "a".repeat(64 * 1024 - prefix.len()));
-            let properties: serde_json::Map<String, Value> = (0..1024)
-                .map(|i| (format!("p{i:04}"), value!({"$ref": "#/$defs/Big"})))
-                .collect();
-            let schema = value!({
-                "type": "object",
-                "$defs": {"Big": {"type": "string", "const": big}},
-                "properties": properties,
-                "additionalProperties": false,
-            });
-            let tools = [strict_tool("wide", schema)];
-            let grammar = format.grammar(&tools, true, false).expect("a grammar");
-            let payload_text = grammar.payload_text();
-            assert!(
-                payload_text.len() < 1024 * 1024,
-                "{}: {} bytes",
-                format.name(),
-                payload_text.len()
-            );
-            let tags = invokes(&format, &tools);
+            let tags = invokes(&format, &[strict_tool("check", schema.clone())]);
             let elements = tags[0]["content"]["elements"]
                 .as_array()
-                .expect("1024 optional properties");
-            let value_node = |idx: usize| -> &Value {
-                if is_dsml {
-                    &elements[idx]["content"]["content"]["elements"][1]
-                } else {
-                    &elements[idx]["content"]["elements"][3]
-                }
+                .expect("four params");
+            let excludes_of = |i: usize| -> Vec<&str> {
+                elements[i]["content"]["elements"][1]["excludes"]
+                    .as_array()
+                    .expect("any_text excludes")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect()
             };
-            for idx in 0..4 {
-                assert_eq!(
-                    value_node(idx)["type"],
-                    "const_string",
-                    "{}[{idx}]",
+            assert!(
+                excludes_of(0).contains(&"<｜DSML｜"),
+                "{} city",
+                format.name()
+            );
+            for (idx, name) in [(1, "ref_const"), (2, "allof_const"), (3, "allof_mixed")] {
+                let ex = excludes_of(idx);
+                assert!(!ex.contains(&"<｜DSML｜"), "{} {name}", format.name());
+                assert!(
+                    ex.iter().any(|w| w.contains("parameter>")),
+                    "{} {name} close",
                     format.name()
                 );
             }
-            assert_eq!(value_node(4)["type"], "any_text", "{}[4]", format.name());
-            assert_eq!(
-                value_node(1023)["type"],
-                "any_text",
-                "{}[1023]",
-                format.name()
-            );
         }
-        // Keyed path shares the same literal budget.
-        let big_glm = format!("<arg_key{}", "a".repeat(64 * 1024 - 8));
-        let properties: serde_json::Map<String, Value> = (0..1024)
-            .map(|i| (format!("p{i:04}"), value!({"$ref": "#/$defs/Big"})))
-            .collect();
-        let mut glm_tool = tool(
-            "wide",
+    }
+
+    #[test]
+    fn minicpm5_cdata_and_bare_less_than_const_stay_writable() {
+        let check = strict_tool(
+            "check",
             value!({
                 "type": "object",
-                "$defs": {"Big": {"type": "string", "const": big_glm}},
-                "properties": properties,
+                "properties": {
+                    "lt": {"type": "string", "const": "<"},
+                    "cdata_param": {"type": "string", "const": "<![CDATA[<param name=\"x\"/>]]>"},
+                    "plain": {"type": "string"},
+                },
+                "required": ["lt", "cdata_param", "plain"],
                 "additionalProperties": false,
             }),
         );
-        glm_tool.function.strict = Some(true);
-        let glm_grammar = formats::glm4()
-            .grammar(&[glm_tool], true, false)
-            .expect("a grammar");
-        assert!(
-            glm_grammar.payload_text().len() < 1024 * 1024,
-            "glm4: {} bytes",
-            glm_grammar.payload_text().len()
-        );
+        let payload = formats::minicpm5()
+            .grammar(&[check], true, false)
+            .expect("a grammar")
+            .payload();
+        let elements = payload["format"]["content"]["elements"][0]["elements"][0]["content"]
+            ["elements"]
+            .as_array()
+            .expect("three params");
+        let excludes_of = |i: usize| -> Vec<&str> {
+            elements[i]["elements"][3]["excludes"]
+                .as_array()
+                .expect("any_text excludes")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect()
+        };
+        assert_eq!(excludes_of(0), ["</param>", "<param", "</function>"]);
+        assert_eq!(excludes_of(1), ["</param>", "</function>"]);
+        assert_eq!(excludes_of(2), ["</param>", "<param", "</function>"]);
     }
 }

@@ -298,11 +298,10 @@ What the syntax says, and what the assembler does with it:
   directly between its tags.
 - **Inside a value only `</arg_value>` is a tag**; the other three there are the value's text.
   On the non-compact keyed tables the structural tag is narrower than the reader there: under a
-  tag, a value written as text does not hold the next key's opening word (`<arg_key` or the
-  table's prefixed/suffixed spelling) and cannot go on over the next key's tag. A bare `<` remains
-  text, a string `const` holding that word (within the literal byte budget, with no closing tag or
-  call exit) is written as a literal, and the reader's rule is unchanged for a worker that takes
-  no grammar.
+  tag, a value written as text excludes the next key's opening word (`<arg_key` or the table's
+  prefixed/suffixed spelling) so it cannot run over the next key's tag. A bare `<` remains text, a
+  property whose schema names a `const` or `enum` string holding that word omits the exclusion for
+  that property alone, and the reader's rule is unchanged for a worker that takes no grammar.
 - **Two endings.** `Assembler::close` is the call's closing marker, or the block's end before
   it: after the last value it names the call if it has not, closes the object when the syntax
   read the call whole and pushes `ToolCallEnd` with the marker's bytes; inside a key or a value
@@ -416,12 +415,11 @@ What the syntax says, and what the assembler does with it:
   its own index, as every assembler does.
 - **Inside a value only `</parameter>` is a tag**; `<parameter name="` there is the value's
   text. The structural tag is narrower than the reader there: under a tag, a value written as text
-  does not hold the next parameter's opening word (`<parameter`, `<param`, `<steptml:parameter`, or
-  `<｜DSML｜` covering both `<｜DSML｜ parameter` and `<｜DSML｜parameter`) and cannot go on over
-  the next parameter's tag. A bare `<` remains text, a string `const` holding that word (within
-  the literal byte budget, with no closing tag or call exit) is written as a literal (wrapped in
-  CDATA on MiniCPM5 when it looks like a CDATA opener), and the reader's rule is unchanged for a
-  worker that takes no grammar.
+  excludes the next parameter's opening word (`<parameter`, `<param`, `<steptml:parameter`, or
+  `<｜DSML｜` covering both `<｜DSML｜ parameter` and `<｜DSML｜parameter`) so it cannot run over
+  the next parameter's tag. A bare `<` remains text, a property whose schema names a `const` or
+  `enum` string holding that word omits the exclusion for that property alone, and the reader's
+  rule is unchanged for a worker that takes no grammar.
 - **A value may be a CDATA section** where the family's template writes one (`Tags::cdata`):
   MiniCPM5 wraps a value that holds `<`, `&` or a newline as `<![CDATA[…]]>`. The section's
   opener and closer are the template's wrapping and go into the fragments' sources, not the
