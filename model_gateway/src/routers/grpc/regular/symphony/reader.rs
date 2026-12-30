@@ -452,6 +452,26 @@ impl FoldedLead {
         hold_option(&mut self.continued, text);
     }
 
+    fn push_pending(&mut self, event: Event<'_>) {
+        match (event, self.pending.last_mut()) {
+            (Event::Dropped { text, .. }, _) if text.text.is_empty() && text.tokens.is_none() => {}
+            (
+                Event::Dropped { text, why },
+                Some(Event::Dropped {
+                    text: prev,
+                    why: prev_why,
+                }),
+            ) if why == *prev_why => append_text(prev, text),
+            (event, _) => self.pending.push(event.into_owned()),
+        }
+    }
+
+    fn take_continued(&mut self) -> Option<(Text<'static>, Vec<Event<'static>>)> {
+        self.continued
+            .take()
+            .map(|cont| (cont, std::mem::take(&mut self.pending)))
+    }
+
     fn take_with<'d>(&mut self, text: Text<'d>) -> Text<'d> {
         match self.held.take() {
             Some(mut held) => {
@@ -845,6 +865,7 @@ impl Reader {
                     Event::Reasoning(text)
                         if fold.continuing && text.text.chars().all(is_strip_space) =>
                     {
+                        self.tally.hold(text.text.len());
                         fold.hold_continued(std::mem::take(text));
                         fresh[idx] = Event::Dropped {
                             text: Text::default(),
@@ -866,7 +887,8 @@ impl Reader {
                         fold.continuing = false;
                         let mut content = fold.take_with(std::mem::take(text));
                         if was_continuing {
-                            if let Some(mut cont) = fold.continued.take() {
+                            if let Some((mut cont, _)) = fold.take_continued() {
+                                self.tally.unhold(cont.text.len());
                                 append_text(&mut cont, content);
                                 content = cont;
                             }
@@ -1008,11 +1030,13 @@ impl Reader {
                     }
                 }
                 if !substantive && !finished {
-                    fold.pending
-                        .extend(take_fresh(out, before).into_iter().map(Event::into_owned));
+                    for event in take_fresh(out, before) {
+                        fold.push_pending(event);
+                    }
                     return Ok(());
                 }
-                if let Some(cont) = fold.continued.take() {
+                if let Some((cont, pending)) = fold.take_continued() {
+                    self.tally.classify_held(&cont, substantive);
                     let head = if substantive {
                         Event::Content(cont)
                     } else {
@@ -1021,8 +1045,6 @@ impl Reader {
                             why: DropReason::Whitespace,
                         }
                     };
-                    self.tally.see(&head, false);
-                    let pending = std::mem::take(&mut fold.pending);
                     let tail = take_fresh(out, before);
                     out.push(head);
                     for event in pending {

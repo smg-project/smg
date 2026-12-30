@@ -4144,4 +4144,182 @@ fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
             "streamed={streamed}: {scrape}"
         );
     }
+
+    // Streaming many whitespace chunks inside a prompt-begun thought queues zero empty wrappers,
+    // coalesces retained framing to O(1) events, and drains pending cleanly on both release paths.
+    let feed_chunks = |table: Format, prompt_text: &str, chunks: &[&str]| {
+        let req = request(json!({"separate_reasoning": false}));
+        let assignment = assign_for(
+            Reading(Arc::new(table), false),
+            Asks::Chat(&req),
+            None,
+            prompt_text,
+            ProviderProfile::for_model(&req.model),
+            || GrammarStart::Unknown,
+        );
+        let mut all = Vec::new();
+        let mut events = Events::new();
+        let mut reader =
+            Reader::new(&assignment, req.tools.unwrap_or_default(), &mut events).expect("reader");
+        all.extend(events.into_owned().drain());
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+        let mut decoder = StopSequenceDecoder::new(
+            tokenizer,
+            llm_tokenizer::StopSequenceConfig::default(),
+            false,
+        );
+        for chunk in chunks {
+            let ids: Vec<u32> = chunk.chars().map(u32::from).collect();
+            let mut delta = Delta::default();
+            let mut step = Events::new();
+            reader
+                .read(&mut decoder, &ids, &mut delta, &mut step)
+                .expect("read");
+            all.extend(step.into_owned().drain());
+        }
+        let mid_pending = reader
+            .fold
+            .as_ref()
+            .map(|f| (f.pending.len(), f.pending.capacity()));
+        let mut end = Events::new();
+        reader
+            .end(EngineFinish::Stop, who(), &mut end)
+            .expect("end");
+        all.extend(end.into_owned().drain());
+        (all, reader, mid_pending)
+    };
+
+    let many_ws: String = "\n".repeat(120);
+    let resume_tail = "More.<|end|><|start|>assistant<|channel|>final<|message|>OK";
+    let resume_full = format!("{many_ws}{resume_tail}");
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        // Feed only the 120 whitespace chunks first and verify zero pending wrappers allocated.
+        let req = request(json!({"separate_reasoning": false}));
+        let assignment = assign_for(
+            Reading(Arc::new(table.clone()), false),
+            Asks::Chat(&req),
+            None,
+            &begun_prompt,
+            ProviderProfile::for_model(&req.model),
+            || GrammarStart::Unknown,
+        );
+        let mut init = Events::new();
+        let mut reader =
+            Reader::new(&assignment, req.tools.unwrap_or_default(), &mut init).expect("reader");
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+        let mut decoder = StopSequenceDecoder::new(
+            tokenizer,
+            llm_tokenizer::StopSequenceConfig::default(),
+            false,
+        );
+        let mut streamed_evs = Vec::new();
+        streamed_evs.extend(init.into_owned().drain());
+        for _ in 0..120 {
+            let mut delta = Delta::default();
+            let mut step = Events::new();
+            reader
+                .read(&mut decoder, &[u32::from('\n')], &mut delta, &mut step)
+                .expect("read");
+            streamed_evs.extend(step.into_owned().drain());
+        }
+        let fold = reader.fold.as_ref().expect("fold");
+        assert!(fold.pending.is_empty(), "{name}: queued empty wrappers");
+        assert_eq!(fold.pending.capacity(), 0, "{name}: allocated pending vec");
+        for ch in resume_tail.chars() {
+            let mut delta = Delta::default();
+            let mut step = Events::new();
+            reader
+                .read(&mut decoder, &[u32::from(ch)], &mut delta, &mut step)
+                .expect("read");
+            streamed_evs.extend(step.into_owned().drain());
+        }
+        assert!(
+            reader.fold.as_ref().expect("fold").pending.is_empty(),
+            "{name}: pending not drained on same-thought resume"
+        );
+        let mut end = Events::new();
+        reader
+            .end(EngineFinish::Stop, who(), &mut end)
+            .expect("end");
+        streamed_evs.extend(end.into_owned().drain());
+        let first = streamed_evs
+            .iter()
+            .find_map(|e| match e {
+                Event::Content(t) => Some((t.text.as_ref(), t.tokens)),
+                _ => None,
+            })
+            .expect("first content");
+        assert_eq!(first.0, format!("{many_ws}M"), "{name}");
+        assert_eq!(first.1, Some(121), "{name}");
+        assert_eq!(
+            message(0, &streamed_evs).message.content.as_deref(),
+            Some(format!("{many_ws}More.OK").as_str()),
+            "{name}"
+        );
+        assert_eq!(reader.tally.at(), resume_full.len(), "{name}");
+        let mut gathered = Events::new();
+        for event in streamed_evs {
+            gathered.push(event);
+        }
+        assert_eq!(gathered.text(), resume_full, "{name}");
+
+        let (whole_evs, whole_reader, _) =
+            feed_chunks(table.clone(), &begun_prompt, &[&resume_full]);
+        assert_eq!(
+            message(0, &whole_evs).message.content.as_deref(),
+            Some(format!("{many_ws}More.OK").as_str()),
+            "{name} whole"
+        );
+        assert_eq!(whole_reader.tally.at(), resume_full.len(), "{name} whole");
+
+        // Adjacent retained Dropped { Wrapper } events coalesce into 1 pending event before flush.
+        let framing_only = [
+            "\n",
+            "<|end|>",
+            "<|start|>assistant<|channel|>analysis<|message|>",
+            "<|end|>",
+            "<|start|>assistant<|channel|>final<|message|>",
+        ];
+        let (_, _, mid) = feed_chunks(table.clone(), &begun_prompt, &framing_only);
+        assert_eq!(mid.map(|(len, _)| len), Some(1), "{name}: did not coalesce");
+
+        // Held continuation bytes advance tally.at in source order so FirstRun.at is chunk-invariant.
+        let with_malformed = format!("{continued}<|start|>X");
+        let char_chunks: Vec<String> = with_malformed.chars().map(|c| c.to_string()).collect();
+        let char_refs: Vec<&str> = char_chunks.iter().map(String::as_str).collect();
+        for (mode, chunks) in [
+            ("whole", vec![with_malformed.as_str()]),
+            ("split_after_ok", vec![continued, "<|start|>X"]),
+            ("1char", char_refs),
+        ] {
+            let (evs, r, _) = feed_chunks(table.clone(), &begun_prompt, &chunks);
+            assert_eq!(
+                r.tally.first_run().expect("MarkerOutOfPlace").at,
+                55,
+                "{name} {mode}"
+            );
+            assert_eq!(r.tally.at(), with_malformed.len(), "{name} {mode}");
+            assert!(
+                r.fold.as_ref().expect("fold").pending.is_empty(),
+                "{name} {mode}: pending not drained"
+            );
+            assert_eq!(
+                r.tally.held_counts().0,
+                3 + "<|start|>X".len() as u64,
+                "{name} {mode}: shown includes held newline"
+            );
+            let mut g = Events::new();
+            for event in evs {
+                g.push(event);
+            }
+            assert_eq!(g.text(), with_malformed, "{name} {mode}");
+        }
+
+        let (_, blank_r, _) = feed_chunks(table.clone(), &begun_prompt, &[continued_blank]);
+        assert_eq!(
+            blank_r.tally.held_counts(),
+            (0, 2, continued_blank.len() as u32),
+            "{name}: blank continuation records dropped_space and dropped_tokens"
+        );
+    }
 }
