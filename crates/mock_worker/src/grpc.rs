@@ -23,6 +23,7 @@ use axum::{
 };
 use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
+use llm_tokenizer::factory::TOKENIZER_COMPAT_CHAT_TEMPLATE;
 use sha2::{Digest, Sha256};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
@@ -919,12 +920,9 @@ fn zip_dir(dir: &Path) -> io::Result<(Vec<u8>, String)> {
         .filter_map(|e| e.file_name().into_string().ok().map(|n| (n, e.path())))
         .filter(|(n, _)| is_tokenizer_file(n))
         .collect();
-    let compat_template = dir.join("tokenizer-compat").join("chat_template.jinja");
+    let compat_template = dir.join(TOKENIZER_COMPAT_CHAT_TEMPLATE);
     if compat_template.is_file() {
-        files.push((
-            "tokenizer-compat/chat_template.jinja".to_string(),
-            compat_template,
-        ));
+        files.push((TOKENIZER_COMPAT_CHAT_TEMPLATE.to_string(), compat_template));
     }
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     if files.is_empty() {

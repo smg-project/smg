@@ -304,7 +304,8 @@ fn is_likely_sentencepiece(buffer: &[u8]) -> bool {
     false
 }
 
-pub(crate) const TOKENIZER_COMPAT_CHAT_TEMPLATE: &str = "tokenizer-compat/chat_template.jinja";
+/// The compatibility chat template in a checkpoint's directory, read where it has no other.
+pub const TOKENIZER_COMPAT_CHAT_TEMPLATE: &str = "tokenizer-compat/chat_template.jinja";
 
 /// `chat_template.jinja` outranks the config's `chat_template`, as in transformers;
 /// `chat_template.json` is the processor's legacy file and serves only a config without one.

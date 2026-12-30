@@ -35,7 +35,10 @@ use std::{
 };
 
 use llm_tokenizer::{
-    factory::{create_tokenizer_with_chat_template_blocking, is_likely_openai_model},
+    factory::{
+        create_tokenizer_with_chat_template_blocking, is_likely_openai_model,
+        TOKENIZER_COMPAT_CHAT_TEMPLATE,
+    },
     hub::{download_tokenizer_from_hf, is_tokenizer_file},
     traits::Tokenizer as TokenizerTrait,
     Encoding, HuggingFaceTokenizer, PromptEncoding, TiktokenTokenizer,
@@ -630,9 +633,9 @@ fn read_card(path: &Path) -> (Vec<String>, Option<String>) {
 /// model id requests render under, the chat template file, the file a file
 /// source names, and, by name and content, the checkpoint's files the
 /// gateway's own Hub download fetches (its tokenizer files, `config.json`,
-/// `generation_config.json`) with `encoding/encoding.py`, which DeepSeek
-/// V4.1's renderer reads. Two tokenizers with one fingerprint render and
-/// encode alike; a file edited in place changes it.
+/// `generation_config.json`, `tokenizer-compat/chat_template.jinja`) with
+/// `encoding/encoding.py`, which DeepSeek V4.1's renderer reads. Two tokenizers
+/// with one fingerprint render and encode alike; a file edited in place changes it.
 fn fingerprint(
     location: &str,
     chat_template: Option<&str>,
@@ -688,12 +691,9 @@ fn fingerprint(
     if encoding.is_file() {
         files.push(("encoding/encoding.py".to_string(), encoding));
     }
-    let compat_template = dir.join("tokenizer-compat").join("chat_template.jinja");
+    let compat_template = dir.join(TOKENIZER_COMPAT_CHAT_TEMPLATE);
     if compat_template.is_file() {
-        files.push((
-            "tokenizer-compat/chat_template.jinja".to_string(),
-            compat_template,
-        ));
+        files.push((TOKENIZER_COMPAT_CHAT_TEMPLATE.to_string(), compat_template));
     }
     files.sort();
     for (name, path) in files {
