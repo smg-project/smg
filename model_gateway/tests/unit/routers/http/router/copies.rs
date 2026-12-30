@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use axum::http::header::CONTENT_LENGTH;
+use axum::http::{header::CONTENT_LENGTH, HeaderName};
 use http_body_util::BodyExt;
 use openai_protocol::model_card::ModelCard;
 use serde_json::{json, Value};
@@ -36,7 +36,10 @@ use crate::{
     routers::{
         common::{
             bench_support::thread_allocated_bytes,
-            copies::tests::{free, free_of, hold, hold_in},
+            copies::{
+                tests::{free, free_of, hold, hold_in},
+                MAX_SETS,
+            },
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
@@ -417,9 +420,13 @@ fn in_set(url: &str, name: &str) -> BasicWorker {
 
 /// A router whose `shadow` names no workers, over one live worker and a worker in each set.
 fn named_sets(live: &Stub, sets: &[(&str, &Stub)]) -> Router {
+    sets_with_a_share(live, sets, 100)
+}
+
+fn sets_with_a_share(live: &Stub, sets: &[(&str, &Stub)], percent: u8) -> Router {
     let mut document = document();
     let shadow = document.bindings[0].shadow.as_mut().expect("a shadow");
-    (shadow.labels, shadow.percent) = (Vec::new(), Some(100));
+    (shadow.labels, shadow.percent) = (Vec::new(), Some(percent));
     let sets = sets.iter().map(|(name, stub)| in_set(&stub.url, name));
     let live = std::iter::once(worker(&live.url, "live"));
     router_under(&document, live.chain(sets).collect())
@@ -442,11 +449,12 @@ fn each_set_of_shadow_workers_gets_a_copy_and_none_serves_a_client() {
         workers.register(Arc::new(in_set(&flags.url, "flags")));
         ask().await;
         until("both have theirs", || done(&new) == 2 && done(&flags) == 1).await;
+        let copies = copies_of(&router);
+        until("they have ended", || free_of(copies, "new").0 == 1024).await;
         workers.remove_by_url(&new.url);
         ask().await;
         until("one is left", || done(&flags) == 2).await;
         assert_eq!((live.seen(), new.seen(), flags.seen()), (3, 2, 2));
-        let copies = copies_of(&router);
         until("every copy has ended", || {
             ["new", "flags"]
                 .iter()
@@ -466,6 +474,57 @@ fn each_set_of_shadow_workers_gets_a_copy_and_none_serves_a_client() {
         );
         assert!(page.contains(&row), "{row}\n{page}");
     }
+}
+
+#[test]
+fn one_draw_gives_every_set_the_same_requests() {
+    let page = page_of(async {
+        let [live, new, flags] = [(); 3].map(|()| stub(Does::Answers));
+        let (live, new, flags) = (live.await, new.await, flags.await);
+        let router = sets_with_a_share(&live, &[("new", &new), ("flags", &flags)], 50);
+        let router = &router;
+        let asks = (0..60).map(|request| async move {
+            let id = HeaderValue::from_str(&format!("request-{request}"));
+            let headers = HeaderMap::from_iter([(
+                HeaderName::from_static("x-request-id"),
+                id.expect("a header value"),
+            )]);
+            let answer = answered(router, &headers).await;
+            assert_eq!(answer, (StatusCode::OK, whole()));
+        });
+        futures::future::join_all(asks).await;
+        let ids = |stub: &Stub| -> HashSet<_> {
+            let seen = stub.seen.lock();
+            let ids = seen.iter().filter_map(|sent| sent.get("x-request-id"));
+            ids.cloned().collect()
+        };
+        let copies = copies_of(router);
+        until("the copies have ended", || {
+            let free = |set| free_of(copies, set).0 == 1024;
+            free("new") && free("flags")
+        })
+        .await;
+        assert_eq!(ids(&new), ids(&flags));
+        assert!((1..60).contains(&ids(&new).len()), "{} of 60", new.seen());
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+}
+
+#[test]
+fn a_gateway_copies_to_so_many_sets_and_drops_the_copies_to_one_more() {
+    let page = page_of(async {
+        let (live, new) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let router = named_sets(&live, &[("one-more", &new)]);
+        let copies = copies_of(&router);
+        for set in 0..MAX_SETS {
+            assert_eq!(free_of(copies, &format!("set-{set}")).0, 1024);
+        }
+        let answer = answered(&router, &HeaderMap::new()).await;
+        assert_eq!(answer, (StatusCode::OK, whole()));
+        assert_eq!((live.seen(), new.seen()), (1, 0));
+    });
+    let row = r#"smg_mirror_dropped_total{binding="0",set="one-more",reason="too_many_sets"} 1"#;
+    assert_eq!(dropped(&page), [row]);
 }
 
 #[test]
@@ -1150,7 +1209,7 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
         let (copies, policies) = (copies_of(&router), &router.policy_registry);
         let mut live_guard = None;
         copies.send(
-            copies.sets(true, "m"),
+            copies.sets((0, true), "m"),
             0,
             2,
             policies,
@@ -1202,9 +1261,14 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
 
         // The copy's task has not run yet when its worker moves.
         let mut first = None;
-        copies.send(copies.sets(true, "m"), 0, 2, policies, &mut first, || {
-            Some(copy_for("m"))
-        });
+        copies.send(
+            copies.sets((0, true), "m"),
+            0,
+            2,
+            policies,
+            &mut first,
+            || Some(copy_for("m")),
+        );
         workers.register_or_replace(Arc::new(worker(&trial.url, "live")));
         until("the copy is dropped", || free(copies).0 == 1024).await;
         assert_eq!(trial.seen(), 0);
@@ -1213,9 +1277,14 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         // It runs when its worker moves.
         workers.register_or_replace(Arc::new(worker(&trial.url, "trial")));
         let mut second = None;
-        copies.send(copies.sets(true, "m"), 0, 2, policies, &mut second, || {
-            Some(copy_for("m"))
-        });
+        copies.send(
+            copies.sets((0, true), "m"),
+            0,
+            2,
+            policies,
+            &mut second,
+            || Some(copy_for("m")),
+        );
         until("the copy is sent", || trial.seen() == 1).await;
         workers.register_or_replace(Arc::new(worker(&trial.url, "live")));
         until("its connection is closed", || {
@@ -1458,12 +1527,30 @@ fn a_copy_that_a_header_holds_to_a_live_worker_is_refused() {
     written["view"]["headers"] = json!([SESSION, "x-worker"]);
     written["view"]["routing_key"]["sources"] =
         json!([{ "header": SESSION }, { "header": "x-worker", "target": true }]);
-    let document = serde_json::from_value(written).expect("a policy document");
+    let mut document: PolicySpec = serde_json::from_value(written).expect("a policy document");
     let mut headers = HeaderMap::new();
     headers.insert("x-worker", HeaderValue::from_static("0"));
     assert_not_copied("refused", &document, &headers, &tenant(), |worker, _| {
         worker.build()
     });
+
+    // A set's own list has a worker with that number too, and it is another one.
+    let shadow = document.bindings[0].shadow.as_mut().expect("a shadow");
+    (shadow.labels, shadow.percent) = (Vec::new(), Some(100));
+    let page = page_of(async {
+        let (live, new) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let workers = vec![worker(&live.url, "live"), in_set(&new.url, "new")];
+        let router = router_under(&document, workers);
+        let answer = answered(&router, &headers).await;
+        assert_eq!(answer, (StatusCode::OK, whole()));
+        until("the copy has ended", || {
+            free_of(copies_of(&router), "new").0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), new.seen()), (1, 0));
+    });
+    let row = r#"smg_mirror_dropped_total{binding="0",set="new",reason="refused"} 1"#;
+    assert_eq!(dropped(&page), [row]);
 }
 
 /// `worker` under an `InferencePool`'s TLS policy that was rotated away.
@@ -1582,14 +1669,21 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
         let mut live_guards = Vec::new();
         for _ in 0..4 {
             let mut slot = None;
-            copies.send(copies.sets(true, "m"), 0, EACH, policies, &mut slot, || {
-                held.fetch_add(EACH, Ordering::SeqCst);
-                let body = Bytes::from_owner(Counted(vec![b'a'; EACH], Arc::clone(&held)));
-                Some(RequestCopy {
-                    body,
-                    ..copy_for("m")
-                })
-            });
+            copies.send(
+                copies.sets((0, true), "m"),
+                0,
+                EACH,
+                policies,
+                &mut slot,
+                || {
+                    held.fetch_add(EACH, Ordering::SeqCst);
+                    let body = Bytes::from_owner(Counted(vec![b'a'; EACH], Arc::clone(&held)));
+                    Some(RequestCopy {
+                        body,
+                        ..copy_for("m")
+                    })
+                },
+            );
             live_guards.push(slot);
             tokio::time::sleep(Duration::from_millis(100)).await;
             let counted = (64 << 20) - free(copies).1;

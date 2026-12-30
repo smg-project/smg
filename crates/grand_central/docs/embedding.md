@@ -1138,7 +1138,7 @@ These calls belong to a host's own code, not to a spec.
   A request over a pair's lists and a retry get none.
 
 - Where the `shadow` has no `labels`, the host sends one copy to each set of `WorkerRegistry::shadow_sets`.
-  An engine of that set's own places it.
+  An engine of that set's own places it, unless `InProcess::names_a_worker` says that the request is held to a live worker.
 
 - The second engine places the copy with `InProcess::place`, and the host sends it.
   The host keeps the live request from waiting for the copy, bounds the copies in flight, and counts the ones it drops.

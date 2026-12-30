@@ -262,10 +262,11 @@ impl UpdatePoliciesStep {
             unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
 
             Self::warn_on_zmq_without_kv_events(&model_id, worker, needs_kv_events);
-            if shadow && app_context.policy_registry.copies.get().is_none() {
+            let copies = app_context.policy_registry.copies.get();
+            if shadow && copies.is_none_or(|copies| !copies.to_named_sets) {
                 warn!(
                     "Worker {} has the label {SHADOW_LABEL}, so it gets copies alone, and the \
-                     policy spec has no `shadow` that sends any",
+                     policy spec has no `shadow` without `labels` to send any",
                     worker.redacted_url()
                 );
             }

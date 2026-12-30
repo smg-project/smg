@@ -110,9 +110,10 @@ fn a_shadow_worker_is_in_its_set_alone() {
         assert_eq!(urls(&registry.get_by_model("m")), live);
         assert_eq!(registry.global_generation().members().len(), live.len());
         assert_eq!(registry.get_by_type(WorkerType::Regular).len(), live.len());
-        let shown = registry.shadow_sets("m").into_iter();
+        let shown = registry.shadow_sets("m");
+        let shown = shown.iter();
         let shown: Vec<_> = shown
-            .map(|(name, set)| (name, urls(set.members())))
+            .map(|(name, set)| (Arc::clone(name), urls(set.members())))
             .collect();
         let sets = sets
             .iter()

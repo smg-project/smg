@@ -181,7 +181,7 @@ fn a_shadows_own_fields_are_read_by_their_place() {
 }
 
 #[test]
-fn a_shadow_with_no_labels_leaves_the_live_workers_as_they_are() {
+fn a_shadow_with_no_labels_stands_on_a_binding_with_none() {
     let document = document(|document| {
         document["bindings"][0]["labels"] = json!([]);
         document["bindings"][1]["labels"] = json!([]);

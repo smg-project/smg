@@ -10,6 +10,7 @@ use smg_worker::{
     health::bootstrap_probe,
     identity::basic::{is_tls_policy_current, BasicWorker, Worker},
     jobs::WorkerJobAsker,
+    labels::shadow_set,
     registry::WorkerId,
 };
 use tracing::debug;
@@ -129,13 +130,25 @@ fn check_batch(
             }
             Ok(())
         }
+        WorkerRegistrationMode::Upsert => {
+            // One job runs for an address at a time, so none can register it behind this check.
+            let mut live = workers.iter().filter(|w| shadow_set(w.as_ref()).is_none());
+            match live.find(|worker| registry.has_shadow_at(worker.base_url())) {
+                None => Ok(()),
+                Some(worker) => Err(step_failed(format!(
+                    "A shadow worker has the address of worker {}, which would serve clients: \
+                     remove it first",
+                    worker.redacted_url()
+                ))),
+            }
+        }
         WorkerRegistrationMode::ReplaceById { worker_id, .. } if workers.len() != 1 => {
             Err(step_failed(format!(
                 "Replacing worker {worker_id} needs exactly one worker, got {}",
                 workers.len()
             )))
         }
-        _ => Ok(()),
+        WorkerRegistrationMode::ReplaceById { .. } => Ok(()),
     }
 }
 

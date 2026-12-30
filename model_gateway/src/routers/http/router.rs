@@ -1374,10 +1374,10 @@ impl Router {
                 let list = self.worker_registry.get_routing_snapshot(served);
                 placement::with_copy_request(live, &list, policies, served, &inputs, stated, ask)
             });
-            let Some((binding, by_labels)) = under else {
+            let Some(under) = under else {
                 return;
             };
-            let sets = copies.sets(by_labels, served);
+            let (binding, sets) = (under.0, copies.sets(under, served));
             let reason = match (attempt.scope, request.get_model()) {
                 (Some(_), _) => "inference_pool",
                 (None, _) if worker.mutates_request() => "worker_edit",

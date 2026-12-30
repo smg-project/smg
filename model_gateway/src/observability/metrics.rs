@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::{
     borrow::Cow,
     collections::HashMap,
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, LazyLock},
     time::Duration,
 };
 
@@ -19,11 +19,11 @@ use metrics_exporter_prometheus::{
 };
 use metrics_util::parse_quantiles;
 use parking_lot::Mutex;
-use smg_external_router::metrics::Metrics as RouterMetrics;
 pub use smg_external_router::metrics::{
     bool_to_static_str, error_reason_from_status, intern_model_label, intern_tool_label,
     metrics_labels, STREAMING_FALSE, STREAMING_TRUE,
 };
+use smg_external_router::metrics::{BoundedLabels, Metrics as RouterMetrics};
 use smg_grand_central::engine::{
     DecisionEngine, InProcess, ShadowKind, ShadowSide, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
     POLICY_FAULT_KINDS,
@@ -2233,8 +2233,9 @@ impl Metrics {
     }
 
     fn copied_labels((binding, set): (u32, &str)) -> Vec<Label> {
+        static SETS: LazyLock<BoundedLabels> = LazyLock::new(|| BoundedLabels::new(1024));
         let binding = Label::new("binding", binding.min(15).to_string());
-        let set = (!set.is_empty()).then(|| Label::new("set", set.to_owned()));
+        let set = (!set.is_empty()).then(|| Label::new("set", SETS.intern(set)));
         std::iter::once(binding).chain(set).collect()
     }
 

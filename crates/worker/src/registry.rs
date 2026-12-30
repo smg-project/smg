@@ -757,7 +757,7 @@ type ExternalUrls = [Arc<Vec<Arc<str>>>; UNREGISTERED_PROV];
 type PublishedExternalUrls = FxHashMap<Arc<str>, (Weak<dyn Worker>, usize)>;
 
 /// Each model's sets of shadow workers, in the order of their names.
-type ShadowSets<G> = FxHashMap<String, Vec<(Arc<str>, Arc<G>)>>;
+type ShadowSets<G> = FxHashMap<String, Arc<[(Arc<str>, Arc<G>)]>>;
 
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
@@ -3979,18 +3979,27 @@ impl<G: Generation> WorkerRegistry<G> {
                 members.push(Arc::clone(worker));
             }
         }
-        let mut published = ShadowSets::default();
+        let mut published = FxHashMap::<_, Vec<_>>::default();
         for ((model, name), members) in sets {
             let members = Self::model_value(&model, members.into());
             published.entry(model).or_default().push((name, members));
         }
-        self.shadow_sets.store(Arc::new(published));
+        let published = published.into_iter();
+        let published = published.map(|(model, sets)| (model, sets.into()));
+        self.shadow_sets.store(Arc::new(published.collect()));
     }
 
-    /// The sets of shadow workers that serve `model_id`, each with its name.
-    pub fn shadow_sets(&self, model_id: &str) -> Vec<(Arc<str>, Arc<G>)> {
+    /// The sets of shadow workers that serve `model_id`, each with its name and in their order.
+    pub fn shadow_sets(&self, model_id: &str) -> Arc<[(Arc<str>, Arc<G>)]> {
         let sets = self.shadow_sets.load();
         sets.get(model_id).cloned().unwrap_or_default()
+    }
+
+    /// Whether a shadow worker stands at `base_url`, as itself or as one of its ranks.
+    pub fn has_shadow_at(&self, base_url: &str) -> bool {
+        let sets = self.shadow_sets.load();
+        let mut sets = sets.values().flat_map(|sets| sets.iter());
+        sets.any(|(_, set)| set.members().iter().any(|w| w.base_url() == base_url))
     }
 
     fn publish_global(&self, mut update: MutexGuard<'_, FleetUpdate>) {

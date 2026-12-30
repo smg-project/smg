@@ -13,7 +13,7 @@ use dashmap::DashMap;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{
-        CacheIndexes, EngineCaches, InProcess, Members, ShedReason, Unplaced, WorkerData,
+        CacheIndexes, EngineCaches, InProcess, Members, Phase, ShedReason, Unplaced, WorkerData,
         TARGET_WORKER,
     },
 };
@@ -37,6 +37,8 @@ use crate::{
 
 const MAX_COPIES: usize = 1024;
 const MAX_COPY_BYTES: usize = 64 << 20;
+/// Sets by name in the life of the process, because each keeps its engine.
+pub(crate) const MAX_SETS: usize = 64;
 
 pub(crate) type AnswerEnd = (&'static str, Option<(Option<Duration>, Duration)>);
 
@@ -116,6 +118,8 @@ pub(crate) struct Copies {
     workers: Arc<WorkerRegistry>,
     /// A set stands as long as the process, as its engine does: its workers can come back.
     sets: DashMap<Arc<str>, &'static CopySet>,
+    /// Whether a `shadow` copies to the sets that workers name by their label.
+    pub(crate) to_named_sets: bool,
 }
 
 pub(crate) struct RequestCopy {
@@ -142,6 +146,7 @@ impl Copies {
     ) -> Self {
         let all = Arc::clone(&workers);
         let by_labels = document.bindings.iter().any(|own| !own.labels.is_empty());
+        let to_named_sets = document.bindings.iter().any(|own| own.labels.is_empty());
         let engine = move || {
             let (spec, trees) = (specs(&document)?, Arc::default());
             if spec.needs().sent_prefixes {
@@ -159,6 +164,7 @@ impl Copies {
             engine: Box::new(engine),
             workers,
             sets: DashMap::new(),
+            to_named_sets,
         };
         if by_labels {
             let _ = copies.set(Arc::default()).engine.set((copies.engine)());
@@ -167,6 +173,10 @@ impl Copies {
     }
 
     fn set(&self, name: Arc<str>) -> &'static CopySet {
+        // An entry takes a write lock, and each copied request comes here.
+        if let Some(set) = self.sets.get(&name) {
+            return *set;
+        }
         *self.sets.entry(Arc::clone(&name)).or_insert_with(|| {
             Box::leak(Box::new(CopySet {
                 name,
@@ -181,20 +191,31 @@ impl Copies {
         if set.name.is_empty() {
             return Some(self.workers.get_routing_snapshot(model));
         }
-        let mut sets = self.workers.shadow_sets(model).into_iter();
-        let (_, list) = sets.find(|(name, _)| *name == set.name)?;
-        list.fill_hash_ring(None);
-        Some(list)
+        let sets = self.workers.shadow_sets(model);
+        let at = sets.binary_search_by(|(name, _)| name.cmp(&set.name));
+        let (_, list) = sets.get(at.ok()?)?;
+        Some(Arc::clone(list))
     }
 
     /// The sets that get a copy: the one that the `shadow` names by `labels`, or each set of
     /// `model`'s shadow workers.
-    pub(crate) fn sets(&self, by_labels: bool, model: &str) -> Vec<&'static CopySet> {
+    pub(crate) fn sets(
+        &self,
+        (binding, by_labels): (u32, bool),
+        model: &str,
+    ) -> Vec<&'static CopySet> {
         if by_labels {
             return vec![self.set(Arc::default())];
         }
-        let sets = self.workers.shadow_sets(model).into_iter();
-        sets.map(|(name, _)| self.set(name)).collect()
+        let sets = self.workers.shadow_sets(model);
+        let kept = sets.iter().filter(|(name, _)| {
+            let kept = self.sets.contains_key(name) || self.sets.len() < MAX_SETS;
+            if !kept {
+                Metrics::record_copy_dropped((binding, name), "too_many_sets");
+            }
+            kept
+        });
+        kept.map(|(name, _)| self.set(Arc::clone(name))).collect()
     }
 
     /// `held` is what one copy keeps, in bytes. Behind a set's bounds `copy` judges the request.
@@ -300,6 +321,10 @@ impl RequestCopy {
         // Reads the worker list as it is now: a worker that turned live since the live send gets
         // no copy.
         let list = copies.list(pair.set, &self.model).ok_or("no_worker")?;
+        let of_a_name = !pair.set.name.is_empty();
+        if of_a_name && engine.needs_ring(&[Phase::Single]) {
+            list.fill_hash_ring(None);
+        }
         let placed = placement::with_copy_request(
             engine,
             &list,
@@ -307,14 +332,19 @@ impl RequestCopy {
             &self.model,
             &inputs,
             self.stated,
-            |request| match engine.place(request) {
-                Ok(placement) => Placed::try_from(placement).map_err(|_| "refused"),
-                Err(Unplaced::Shed {
-                    reason: ShedReason::NoEndpoints,
-                    emptied_by,
-                    ..
-                }) if emptied_by != TARGET_WORKER => Err("no_worker"),
-                Err(_) => Err("refused"),
+            |request| {
+                if of_a_name && engine.names_a_worker(request) {
+                    return Err("refused");
+                }
+                match engine.place(request) {
+                    Ok(placement) => Placed::try_from(placement).map_err(|_| "refused"),
+                    Err(Unplaced::Shed {
+                        reason: ShedReason::NoEndpoints,
+                        emptied_by,
+                        ..
+                    }) if emptied_by != TARGET_WORKER => Err("no_worker"),
+                    Err(_) => Err("refused"),
+                }
             },
         )?;
         let worker = placed.worker();

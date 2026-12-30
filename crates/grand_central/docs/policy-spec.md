@@ -2754,7 +2754,8 @@ A worker is a shadow worker when it registers with the label `smg.ai/shadow`, wh
 
 - **Keep the pod of a shadow worker out of the discovery's selector.**
   Discovery does not read the label from a pod.
-  It leaves a registered shadow worker alone, but once that worker is removed, by hand or as unhealthy, the next pass adds its pod as a live one.
+  Once the worker is removed, the next pass adds its pod as a live one.
+  Until then, it leaves the address alone and counts a `conflict` in `smg_discovery_skipped_total`.
 
 - To make it a live worker, `PUT` it without the label, or remove it and register it again.
   A `PATCH` cannot take a label out.
@@ -2767,7 +2768,9 @@ A worker is a shadow worker when it registers with the label `smg.ai/shadow`, wh
   With no shadow worker, nothing is copied.
 
 - Each set has session pins, sent prompts and bounds of its own, so a slow set takes no copy from another.
-  The gateway keeps them for each name until it stops, so use a set's name again rather than a new one for each trial.
+
+- The gateway keeps them for each name until it stops, and for 64 names at most.
+  So use a set's name again rather than a new one for each trial: the copies to a further name count as `too_many_sets`.
 
 A `shadow` can also name one set by `labels`, as `shadow: { labels: [lane=trial], percent: 100 }`.
 Its workers carry each of these labels, which are in `view.labels`, and not `smg.ai/shadow`.
@@ -2785,7 +2788,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
   They are under no admission.
 
 - A copy is placed by its request's headers.
-  Where a [target entry](#the-requests-key) holds the request to a live worker, the copy names that worker too, and is refused.
+  Where a [target entry](#the-requests-key) holds the request to a live worker, the copy is refused.
 
 - No worker [reads a cached prefix](route-by-cache.md#read-a-prefix-from-another-worker) from a worker of the other side, or of another set.
 
@@ -2829,6 +2832,7 @@ Then nothing else keeps them from clients, so the `labels` of every binding must
 
 - **Nothing else is copied**, and each such request counts as `unjudged` in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
   Read that counter first: it says how much of the traffic the second set does not see.
+  Under a `shadow` with no `labels`, each set of the request's model counts it.
 
 - Requests with other media get no copy yet: an image named by any other URL or by an id, an image of `/generate`, and any clip or document.
   The second server would fetch a URL once more, and may not hold the file behind an id.
