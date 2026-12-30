@@ -376,6 +376,18 @@ impl InProcess {
 
 impl Loaded<'_, '_> {
     #[inline]
+    pub(super) fn latest_loads(self) -> Option<Arc<LoadSnapshot>> {
+        #[cfg(feature = "controller")]
+        let list_revision = self.list_revision;
+        #[cfg(not(feature = "controller"))]
+        let list_revision = None;
+        let kept = self.loads.newest();
+        kept.as_deref()
+            .and_then(|k| k.snapshot_for(self.document.spec.generation(), list_revision))
+            .cloned()
+    }
+
+    #[inline]
     pub(super) fn loads_read<'a>(self, maker: &'a impl RequestMaker) -> LoadsRead<'a> {
         match maker.loads() {
             Some(given) => LoadsRead::Given(given),

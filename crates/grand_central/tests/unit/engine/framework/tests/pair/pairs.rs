@@ -1714,6 +1714,7 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
             records: &p_records,
             workers: &p_workers,
             snapshot: Some(&p_snap),
+            retired: false,
             stalled: &[],
             held: &[],
             prefill_verdicts: smg_worker::overflow::PrefillVerdicts::None,
@@ -1722,6 +1723,7 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
             records: &d_records,
             workers: &d_workers,
             snapshot: Some(&d_snap),
+            retired: false,
             stalled: &[],
             held: &[],
             prefill_verdicts: smg_worker::overflow::PrefillVerdicts::None,
@@ -1790,6 +1792,7 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
             records: &p_records,
             workers: &p_workers,
             snapshot: Some(&sp_snap),
+            retired: false,
             stalled: &[],
             held: &[],
             prefill_verdicts: smg_worker::overflow::PrefillVerdicts::None,
@@ -1798,6 +1801,7 @@ fn pd_overflow_sorted_index_matches_fallback_and_marks_uncounted_on_early_stop()
             records: &d_records,
             workers: &d_workers,
             snapshot: Some(&sd_snap),
+            retired: false,
             stalled: &[],
             held: &[],
             prefill_verdicts: smg_worker::overflow::PrefillVerdicts::None,
@@ -2792,6 +2796,7 @@ fn pd_overflow_bounded_probes_on_large_pool() {
             records: &p_records,
             workers: &p_workers,
             snapshot: Some(&p_snap),
+            retired: false,
             stalled: &[],
             held: &[],
             prefill_verdicts: smg_worker::overflow::PrefillVerdicts::None,
@@ -2800,6 +2805,7 @@ fn pd_overflow_bounded_probes_on_large_pool() {
             records: &d_records,
             workers: &d_workers,
             snapshot: Some(&d_snap),
+            retired: false,
             stalled: &[],
             held: &[],
             prefill_verdicts: smg_worker::overflow::PrefillVerdicts::None,
@@ -2837,7 +2843,7 @@ fn pd_overflow_bounded_probes_on_large_pool() {
         "tied kv=0 pool must stop after collecting MAX_TARGETS without scanning all {LARGE} workers"
     );
 
-    // 2. Worst-case all-rejected indexed pool: capped at MAX_OVERFLOW_PROBES (32), never scans 128.
+    // 2. Worst-case all-rejected indexed pool: capped at 32 ranked + 8 rotating tail probes (40).
     let reject_checks = AtomicUsize::new(0);
     let reject_all = |_: &dyn Worker| {
         reject_checks.fetch_add(1, Ordering::Relaxed);
@@ -2869,7 +2875,7 @@ fn pd_overflow_bounded_probes_on_large_pool() {
         .copied()
         .expect("falls back to normal pair");
     assert_eq!(fallback_pair.local_side(), None);
-    assert_eq!(reject_checks.load(Ordering::Relaxed), 32);
+    assert_eq!(reject_checks.load(Ordering::Relaxed), 40);
 }
 
 #[cfg(feature = "in-process")]
@@ -5252,6 +5258,7 @@ fn pd_overflow_missing_snapshot_still_reads_live_in_flight() {
             records: &p_records,
             workers: &p_workers,
             snapshot: None,
+            retired: false,
             stalled: &[],
             held: &[],
             prefill_verdicts: smg_worker::overflow::PrefillVerdicts::None,
@@ -5260,6 +5267,7 @@ fn pd_overflow_missing_snapshot_still_reads_live_in_flight() {
             records: &d_records,
             workers: &d_workers,
             snapshot: None,
+            retired: false,
             stalled: &[],
             held: &[],
             prefill_verdicts: smg_worker::overflow::PrefillVerdicts::None,
@@ -6659,4 +6667,682 @@ async fn pd_overflow_unchanged_admission_refresh_preserves_all_overloaded_verdic
     drop(lease2);
     drop(feed);
     bg.abort();
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn pd_overflow_probes_full_32_ranked_prefix_and_exhausts_32_worker_custom_scope() {
+    use std::sync::Arc;
+
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, Worker, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        load::state::LoadSnapshot,
+        model_card::ModelCard,
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::PoolRoutingSummary,
+        test_support::no_health_check,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+    use tokio::sync::watch;
+
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            framework::pair_classes::PartnerClasses, InProcess, Members, PairAdmission, PairLists,
+            PlaceRequest, PublishedList, WorkerData, WorkerLists,
+        },
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    let make_worker = |url: &str, kind: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(kind)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+                .build(),
+        )
+    };
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 4,
+                        "max_overflow_prompt_tokens": 12288,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "rr", "decode": "rr" }
+                }
+            ]
+        }"#,
+    )
+    .expect("valid policy");
+    let spec = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[]).expect("validated");
+
+    // 1. Exact scope with 40 ranked targets: rejecting ranks 0..24 must deterministically pick the
+    //    lowest-KV admissible worker (rank 24), and rejecting 0..31 must always reach rank 31.
+    let p0 = make_worker("grpc://ov-r32-p0:39900", WorkerType::Prefill);
+    for _ in 0..4 {
+        p0.increment_load();
+    }
+    let decodes_40: Vec<Arc<dyn Worker>> = (0..40)
+        .map(|i| make_worker(&format!("grpc://ov-r32-d{i}:39901"), WorkerType::Decode))
+        .collect();
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    registry.register(Arc::clone(&p0)).unwrap();
+    for d in &decodes_40 {
+        registry.register(Arc::clone(d)).unwrap();
+    }
+    let mut entries = vec![(
+        p0.url().to_owned(),
+        WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![SchedulerLoadSnapshot {
+                token_usage: 0.1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    )];
+    for (i, d) in decodes_40.iter().enumerate() {
+        entries.push((
+            d.url().to_owned(),
+            WorkerLoadResponse {
+                dp_rank_count: 1,
+                loads: vec![SchedulerLoadSnapshot {
+                    token_usage: 0.01 + (i as f64) * 0.005,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ));
+    }
+    let all: Vec<Arc<dyn Worker>> = std::iter::once(Arc::clone(&p0))
+        .chain(decodes_40.iter().cloned())
+        .collect();
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+        all.iter().find(|w| w.url() == url).cloned()
+    });
+    let (feed, loads) = watch::channel(snap);
+    let (engine, task) = InProcess::start(
+        spec,
+        WorkerData::of(Arc::clone(&registry) as Arc<dyn Members>, Some(loads), None),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives InProcess background task for the duration of this test"
+    )]
+    let bg = tokio::spawn(task);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let p_arr: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    let d_arr_40: Arc<[Arc<dyn Worker>]> = Arc::from(decodes_40.as_slice());
+    let p_list =
+        PublishedList::with_summary(Arc::clone(&p_arr), PoolRoutingSummary::from_workers(&p_arr));
+    let d_list_40 = PublishedList::with_summary(
+        Arc::clone(&d_arr_40),
+        PoolRoutingSummary::from_workers(&d_arr_40),
+    );
+    let all_40: Vec<u32> = (0..40u32).collect();
+    let classes_40 = PartnerClasses::number(40, [all_40.as_slice()]);
+    let prompt = [7u32; 8];
+
+    // Ranks 24..40 admitted: every request must pick rank 24 (lowest KV in 25..32).
+    let d24_url = decodes_40[24].url().to_owned();
+    let d31_url = decodes_40[31].url().to_owned();
+    let admits_from_24 = |w: &dyn Worker| w.url() == d24_url || w.url() == d31_url;
+    let ov_from_24 = crate::engine::LocalOverflow {
+        admits: Some(&admits_from_24),
+        ..Default::default()
+    };
+    for _ in 0..16 {
+        let lists = PairLists::of(p_list.lent(), d_list_40.lent(), &classes_40, &Open);
+        let mut req = PlaceRequest::of("m", WorkerLists::Pair(lists));
+        req.prompt.tokens = Some(&prompt);
+        req.local_overflow = Some(&ov_from_24);
+        let lease = engine.place(&req).expect("rank 24 placement");
+        assert!(lease.decode.is_none());
+        assert_eq!(lease.worker.url(), d24_url);
+    }
+
+    // Only rank 31 (32nd ranked target) admitted: every request must reach rank 31.
+    let admits_31 = |w: &dyn Worker| w.url() == d31_url;
+    let ov_31 = crate::engine::LocalOverflow {
+        admits: Some(&admits_31),
+        ..Default::default()
+    };
+    for _ in 0..16 {
+        let lists = PairLists::of(p_list.lent(), d_list_40.lent(), &classes_40, &Open);
+        let mut req = PlaceRequest::of("m", WorkerLists::Pair(lists));
+        req.prompt.tokens = Some(&prompt);
+        req.local_overflow = Some(&ov_31);
+        let lease = engine.place(&req).expect("rank 31 placement");
+        assert!(lease.decode.is_none());
+        assert_eq!(lease.worker.url(), d31_url);
+    }
+
+    // 2. Custom scope of exactly 32 low-KV decodes with only position 31 admitted must exhaust all
+    //    32 positions deterministically, including seed 0.
+    let d_arr_32: Arc<[Arc<dyn Worker>]> = Arc::from(&decodes_40[..32]);
+    let d_list_32 = PublishedList::with_summary(
+        Arc::clone(&d_arr_32),
+        PoolRoutingSummary::from_workers(&d_arr_32),
+    );
+    let allowed_32: Vec<u32> = (0..32u32).collect();
+    let classes_32 = PartnerClasses::number(32, [allowed_32.as_slice()]);
+    for _ in 0..16 {
+        let mut lists = PairLists::of(p_list.lent(), d_list_32.lent(), &classes_32, &Open);
+        lists.decode_places = Some(&allowed_32);
+        let mut req = PlaceRequest::of("m", WorkerLists::Pair(lists));
+        req.prompt.tokens = Some(&prompt);
+        req.local_overflow = Some(&ov_31);
+        let lease = engine.place(&req).expect("custom 32 placement");
+        assert!(lease.decode.is_none());
+        assert_eq!(
+            lease.worker.url(),
+            d31_url,
+            "32-position custom scope must always reach position 31"
+        );
+    }
+
+    // 3. Custom scope of 33 decodes with 0..31 rejected and only position 32 admitted must skip
+    //    previously probed 0..31 and reach position 32 deterministically on the first attempt.
+    let d_arr_33: Arc<[Arc<dyn Worker>]> = Arc::from(&decodes_40[..33]);
+    let d_list_33 = PublishedList::with_summary(
+        Arc::clone(&d_arr_33),
+        PoolRoutingSummary::from_workers(&d_arr_33),
+    );
+    let allowed_33: Vec<u32> = (0..33u32).collect();
+    let classes_33 = PartnerClasses::number(33, [allowed_33.as_slice()]);
+    let d32_url = decodes_40[32].url().to_owned();
+    let admits_32 = |w: &dyn Worker| w.url() == d32_url;
+    let ov_32 = crate::engine::LocalOverflow {
+        admits: Some(&admits_32),
+        ..Default::default()
+    };
+    for _ in 0..8 {
+        let mut lists = PairLists::of(p_list.lent(), d_list_33.lent(), &classes_33, &Open);
+        lists.decode_places = Some(&allowed_33);
+        let mut req = PlaceRequest::of("m", WorkerLists::Pair(lists));
+        req.prompt.tokens = Some(&prompt);
+        req.local_overflow = Some(&ov_32);
+        let lease = engine.place(&req).expect("custom 33 placement");
+        assert!(lease.decode.is_none());
+        assert_eq!(
+            lease.worker.url(),
+            d32_url,
+            "custom scope fallback must skip already-probed 0..31 and reach position 32"
+        );
+    }
+
+    drop(feed);
+    bg.abort();
+}
+
+#[cfg(feature = "in-process")]
+#[tokio::test]
+async fn pd_overflow_reordered_list_validates_summary_and_explicit_roster() {
+    use std::sync::Arc;
+
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, Worker, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        load::state::LoadSnapshot,
+        model_card::ModelCard,
+        overflow::PoolOverflowRoster,
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::PoolRoutingSummary,
+        test_support::no_health_check,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+    use tokio::sync::watch;
+
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            framework::pair_classes::PartnerClasses, InProcess, LentList, ListCell, Members,
+            PairAdmission, PairLists, PlaceRequest, PublishedList, WorkerData, WorkerLists,
+        },
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct Open;
+    impl PairAdmission for Open {
+        fn has_capacity(&self, _: usize) -> bool {
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            true
+        }
+    }
+
+    let make_worker = |url: &str, kind: WorkerType, capable: bool| -> Arc<dyn Worker> {
+        let mut b = <BasicWorkerBuilder>::new(url)
+            .worker_type(kind)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check());
+        if capable {
+            b = b.label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true");
+        }
+        Arc::new(b.build())
+    };
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 4,
+                        "max_overflow_prompt_tokens": 12288,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "rr", "decode": "rr" }
+                }
+            ]
+        }"#,
+    )
+    .expect("valid policy");
+    let spec = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[]).expect("validated");
+
+    let p0 = make_worker("grpc://ov-reord-p0:39910", WorkerType::Prefill, false);
+    for _ in 0..4 {
+        p0.increment_load();
+    }
+    let d_a = make_worker("grpc://ov-reord-da:39911", WorkerType::Decode, false);
+    let d_b = make_worker("grpc://ov-reord-db:39912", WorkerType::Decode, true);
+    let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
+    for w in [&p0, &d_a, &d_b] {
+        registry.register(Arc::clone(w)).unwrap();
+    }
+    let all = [Arc::clone(&p0), Arc::clone(&d_a), Arc::clone(&d_b)];
+    let snap = LoadSnapshot::from_loads_with_sources_for_test(
+        vec![
+            (
+                p0.url().to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        token_usage: 0.1,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                d_a.url().to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        token_usage: 0.05,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                d_b.url().to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        token_usage: 0.10,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+        ],
+        |url| all.iter().find(|w| w.url() == url).cloned(),
+    );
+    let (feed, loads) = watch::channel(snap);
+    let (engine, task) = InProcess::start(
+        spec,
+        WorkerData::of(Arc::clone(&registry) as Arc<dyn Members>, Some(loads), None),
+    );
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives InProcess background task for the duration of this test"
+    )]
+    let bg = tokio::spawn(task);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Summary built over [A, B], list published in reordered [B, A].
+    let d_ab: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d_a), Arc::clone(&d_b)]);
+    let d_ba: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&d_b), Arc::clone(&d_a)]);
+    let summary_ab = PoolRoutingSummary::from_workers(&d_ab).expect("summary over [A, B]");
+    let roster_ab = PoolOverflowRoster::from_workers(&d_ab).expect("roster over [A, B]");
+
+    let p_arr: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0)]);
+    let p_list =
+        PublishedList::with_summary(Arc::clone(&p_arr), PoolRoutingSummary::from_workers(&p_arr));
+    let classes = PartnerClasses::number(2, [&[0u32, 1u32][..]]);
+    let prompt = [7u32; 8];
+    let local_overflow = crate::engine::LocalOverflow::default();
+
+    // (a) PublishedList::with_summary rebuilds a matching positional roster at publication.
+    let d_pub_ba = PublishedList::with_summary(Arc::clone(&d_ba), Some(Arc::clone(&summary_ab)));
+    assert!(
+        d_pub_ba.overflow_roster().is_some_and(|r| r.covers(&d_ba)),
+        "PublishedList must rebuild mismatched summary roster to match list order"
+    );
+    let mut req_a = PlaceRequest::of(
+        "m",
+        WorkerLists::Pair(PairLists::of(
+            p_list.lent(),
+            d_pub_ba.lent(),
+            &classes,
+            &Open,
+        )),
+    );
+    req_a.prompt.tokens = Some(&prompt);
+    req_a.local_overflow = Some(&local_overflow);
+    let lease_a = engine.place(&req_a).expect("reordered PublishedList pick");
+    assert!(lease_a.decode.is_none());
+    assert_eq!(lease_a.worker.url(), d_b.url());
+    drop(lease_a);
+
+    // (b) Explicit mismatched roster passed to PublishedList::with_overflow_roster is rejected.
+    let d_rejected = PublishedList::new(Arc::clone(&d_ba)).with_overflow_roster(Some(roster_ab));
+    assert!(d_rejected.overflow_roster().is_none());
+
+    // (c) Raw ListCell::with_summary over [A, B] lent with [B, A] rejects mismatched roster in made_of.
+    let raw_cell = ListCell::with_summary(Some(summary_ab));
+    let mut req_c = PlaceRequest::of(
+        "m",
+        WorkerLists::Pair(PairLists::of(
+            p_list.lent(),
+            LentList::of(&d_ba, &raw_cell),
+            &classes,
+            &Open,
+        )),
+    );
+    req_c.prompt.tokens = Some(&prompt);
+    req_c.local_overflow = Some(&local_overflow);
+    let lease_c = engine.place(&req_c).expect("raw ListCell reordered pick");
+    assert!(lease_c.decode.is_none());
+    assert_eq!(lease_c.worker.url(), d_b.url());
+    drop(lease_c);
+
+    drop(feed);
+    bg.abort();
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn pd_overflow_retired_pressure_snapshot_retries_coherently_on_large_pool() {
+    use std::{
+        cell::RefCell,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
+        time::Instant,
+    };
+
+    use smg_worker::{
+        identity::{
+            basic::{ConnectionMode, Worker, WorkerType},
+            builder::BasicWorkerBuilder,
+        },
+        labels::SUPPORTS_LOCAL_OVERFLOW_LABEL,
+        load::state::LoadSnapshot,
+        model_card::ModelCard,
+        registry::{RoutingSnapshot, WorkerRegistry},
+        runtime::PoolRoutingSummary,
+        test_support::no_health_check,
+        worker::{SchedulerLoadSnapshot, WorkerLoadResponse},
+    };
+
+    use crate::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{
+            framework::{pair_classes::PartnerClasses, set_before_pd_overflow_hook_for_test},
+            InProcess, PairAdmission, PairLists, PublishedList, Request,
+        },
+        stages::StageRegistry,
+    };
+
+    #[derive(Debug)]
+    struct CountingOpen {
+        cap_calls: AtomicUsize,
+        room_calls: AtomicUsize,
+    }
+    impl PairAdmission for CountingOpen {
+        fn has_capacity(&self, _: usize) -> bool {
+            self.cap_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+        fn has_room(&self, _: usize) -> bool {
+            self.room_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    let make_worker = |url: &str, kind: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            <BasicWorkerBuilder>::new(url)
+                .worker_type(kind)
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .label(SUPPORTS_LOCAL_OVERFLOW_LABEL, "true")
+                .build(),
+        )
+    };
+    let doc: PolicySpec = serde_json::from_str(
+        r#"{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "plans": {
+                "pd-pair": {
+                    "overflow": {
+                        "prefill_load_threshold": 20,
+                        "max_overflow_prompt_tokens": 12288,
+                        "decode_kv_ceiling_permille": 450,
+                        "decode_surge_kv_threshold_permille": 680,
+                        "prefill_kv_ceiling_permille": 650
+                    }
+                }
+            },
+            "profiles": { "rr": { "filter": ["healthy"], "pick": "round-robin" } },
+            "bindings": [
+                {
+                    "match": { "model": "*" },
+                    "plan": "pd-pair",
+                    "profile": { "prefill": "rr", "decode": "rr" }
+                }
+            ]
+        }"#,
+    )
+    .expect("valid policy");
+    let spec = AppliedSpec::validate_in(&doc, &StageRegistry::builtin(), &[]).expect("validated");
+    let engine = InProcess::new(spec);
+
+    let p0 = make_worker("grpc://ov-ret-p0:39920", WorkerType::Prefill);
+    let p1 = make_worker("grpc://ov-ret-p1:39922", WorkerType::Prefill);
+    let decodes: Vec<Arc<dyn Worker>> = (0..33)
+        .map(|i| make_worker(&format!("grpc://ov-ret-d{i}:39921"), WorkerType::Decode))
+        .collect();
+    let all_workers: Vec<Arc<dyn Worker>> = [Arc::clone(&p0), Arc::clone(&p1)]
+        .into_iter()
+        .chain(decodes.iter().cloned())
+        .collect();
+    let registry = WorkerRegistry::<RoutingSnapshot>::new();
+    for w in &all_workers {
+        registry.register(Arc::clone(w)).unwrap();
+    }
+    let make_surging = |step: usize| -> Arc<LoadSnapshot> {
+        // Flip lower-KV prefill from p0 (step 0) to p1 (step 9) to prove retry is coherent on gen9.
+        let (p0_kv, p1_kv) = if step == 0 {
+            (0.10, 0.30)
+        } else {
+            (0.30, 0.10)
+        };
+        let mut entries = vec![
+            (
+                p0.url().to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        token_usage: p0_kv,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                p1.url().to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        token_usage: p1_kv,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+        ];
+        for d in &decodes {
+            entries.push((
+                d.url().to_owned(),
+                WorkerLoadResponse {
+                    dp_rank_count: 1,
+                    loads: vec![SchedulerLoadSnapshot {
+                        token_usage: 0.80 + (step as f64) * 0.005,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ));
+        }
+        LoadSnapshot::from_loads_with_sources_for_test(entries, |url| {
+            all_workers.iter().find(|w| w.url() == url).cloned()
+        })
+    };
+
+    let p_arr: Arc<[Arc<dyn Worker>]> = Arc::from([Arc::clone(&p0), Arc::clone(&p1)]);
+    let d_arr: Arc<[Arc<dyn Worker>]> = Arc::from(decodes.as_slice());
+    let p_list =
+        PublishedList::with_summary(Arc::clone(&p_arr), PoolRoutingSummary::from_workers(&p_arr));
+    let d_list =
+        PublishedList::with_summary(Arc::clone(&d_arr), PoolRoutingSummary::from_workers(&d_arr));
+    let all_33: Vec<u32> = (0..33u32).collect();
+    let classes = PartnerClasses::number(33, [all_33.as_slice(), all_33.as_slice()]);
+
+    let gen0 = make_surging(0);
+    let d_members = engine.members_of(d_list.lent());
+    let d_records = d_members.records(engine.standing_spec(), engine.clock());
+    let d_index = Arc::clone(d_records.overflow_index().expect("decode overflow index"));
+    assert!(d_index.snapshot_for(&d_arr, Some(&gen0)).is_some());
+
+    // Retain 9 subsequent changing surging generations so gen0's held snapshot retires past the
+    // 8-generation retention cap.
+    let later_gens: Vec<Arc<LoadSnapshot>> = (1..=9).map(make_surging).collect();
+
+    thread_local! {
+        static RETIRE_ONCE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+    }
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            set_before_pd_overflow_hook_for_test(None);
+            RETIRE_ONCE.with(|cell| cell.borrow_mut().take());
+        }
+    }
+    let _reset = HookReset;
+
+    let d_index_hook = Arc::clone(&d_index);
+    let gens_for_hook = later_gens.clone();
+    RETIRE_ONCE.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            for g in &gens_for_hook {
+                d_index_hook.sync_loads(g);
+            }
+        }));
+    });
+    set_before_pd_overflow_hook_for_test(Some(|| {
+        if let Some(f) = RETIRE_ONCE.with(|cell| cell.borrow_mut().take()) {
+            f();
+        }
+    }));
+
+    // Mid-decision retirement: gen0's snapshot is held by `build_pair_overflow`, then retired by
+    // 9 surging generations right before `try_pd_overflow`. Placement must retry coherently
+    // against gen9, pick p1 (gen9's lowest-KV prefill) via D->P overflow, and never re-ask gates.
+    let admission = CountingOpen {
+        cap_calls: AtomicUsize::new(0),
+        room_calls: AtomicUsize::new(0),
+    };
+    let lists = PairLists::of(p_list.lent(), d_list.lent(), &classes, &admission);
+    let mut req = Request::of(
+        b"",
+        RequestFacts {
+            model: "m",
+            prompt_tokens: 16,
+            ..RequestFacts::default()
+        },
+    );
+    req.constraints.allow_local_overflow = true;
+    let dec_mid = lists.decide(&engine, Some(&gen0), Instant::now(), &mut req, None);
+    let pick_mid = dec_mid.pick().expect("mid-decision retired retry pick");
+    assert_eq!(
+        pick_mid.local_side(),
+        Some(PairSide::Prefill),
+        "mid-decision retirement must retry coherently and keep D->P surge overflow active"
+    );
+    assert_eq!(
+        pick_mid.targets.first().expect("target").position,
+        1,
+        "retry must evaluate targets coherently against gen9 (p1 lowest KV) rather than gen0 (p0)"
+    );
+    assert_eq!(admission.cap_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(admission.room_calls.load(Ordering::Relaxed), 33);
+    assert_eq!(later_gens.len(), 9);
 }

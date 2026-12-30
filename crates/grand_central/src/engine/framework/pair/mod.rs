@@ -1,5 +1,8 @@
 //! A pair's decision: how the engine places a request on a prefill and a decode.
 
+#[cfg(feature = "in-process")]
+use smg_worker::overflow::PressureStatus;
+
 use super::{
     binding_labels::{debug_assert_held, debug_assert_sides_held},
     carries_a_column, classed, counts_no_place, filter, keeps_its_first, live_sides,
@@ -349,13 +352,12 @@ fn overflow_worker_load(
     active.saturating_add(candidate.load.map_or(0, |l| l.queued))
 }
 
-/// Cap per-request overflow probes so neither sorted target selection nor fallback pressure
-/// checks ever scan an entire fleet.
+/// Cap per-request in-order overflow probes and fallback pressure checks.
 const MAX_OVERFLOW_PROBES: usize = 32;
 
-/// Ranked probes allowed before reserving the rest of [`MAX_OVERFLOW_PROBES`] for a rotating tail.
+/// Extra rotating probes in the unprobed tail after all [`MAX_OVERFLOW_PROBES`] ranked probes fail.
 #[cfg(feature = "in-process")]
-const MAX_RANKED_PROBES: usize = 24;
+const MAX_TAIL_PROBES: usize = 8;
 
 /// Cap ranked entries read per request, counting out-of-scope and unroutable ones.
 #[cfg(feature = "in-process")]
@@ -367,6 +369,7 @@ pub(crate) const MAX_RANKED_SCANS_FOR_TEST: usize = MAX_RANKED_SCANS;
 #[cfg(all(test, feature = "in-process"))]
 std::thread_local! {
     static RANKED_OVERFLOW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BEFORE_PD_OVERFLOW_HOOK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(all(test, feature = "in-process"))]
@@ -379,30 +382,52 @@ pub(crate) fn ranked_overflow_scans_for_test() -> usize {
     RANKED_OVERFLOW_SCANS.get()
 }
 
+#[cfg(all(test, feature = "in-process"))]
+pub(crate) fn set_before_pd_overflow_hook_for_test(hook: Option<fn()>) {
+    BEFORE_PD_OVERFLOW_HOOK.set(hook);
+}
+
+enum PressureCheck {
+    Pressured,
+    NotPressured,
+    #[cfg(feature = "in-process")]
+    Retired,
+}
+
 fn decode_pool_surging(
     decodes: &[Candidate],
     decode_cx: &Constraints<'_>,
     #[cfg(feature = "in-process")] lookup: Option<OverflowLookup<'_>>,
+    #[cfg(feature = "in-process")] retry_on_retired: bool,
     surge_permille: u16,
-) -> bool {
+) -> PressureCheck {
     #[cfg(feature = "in-process")]
-    if let Some(surging) = lookup.and_then(|ov| ov.is_pressured(decode_cx)) {
-        return surging;
+    if let Some(ov) = lookup {
+        match ov.pressure_status(decode_cx) {
+            PressureStatus::Pressured(true) => return PressureCheck::Pressured,
+            PressureStatus::Pressured(false) => return PressureCheck::NotPressured,
+            PressureStatus::Retired if retry_on_retired => return PressureCheck::Retired,
+            PressureStatus::Retired | PressureStatus::Fallback => {}
+        }
     }
     let mut alive = false;
     for (probed, row) in places::rows(decodes, decode_cx).enumerate() {
         if probed == MAX_OVERFLOW_PROBES {
-            return false;
+            return PressureCheck::NotPressured;
         }
         if !row.health.routable_ignoring_overload() || decode_cx.masks(row.position) {
             continue;
         }
         alive = true;
         if load_stats(row).0 < surge_permille {
-            return false;
+            return PressureCheck::NotPressured;
         }
     }
-    alive
+    if alive {
+        PressureCheck::Pressured
+    } else {
+        PressureCheck::NotPressured
+    }
 }
 
 fn prefill_pool_saturated(
@@ -410,16 +435,22 @@ fn prefill_pool_saturated(
     prefills: &[Candidate],
     cx: &Constraints<'_>,
     #[cfg(feature = "in-process")] lookup: Option<OverflowLookup<'_>>,
+    #[cfg(feature = "in-process")] retry_on_retired: bool,
     threshold: u32,
-) -> bool {
+) -> PressureCheck {
     #[cfg(feature = "in-process")]
-    if let Some(saturated) = lookup.and_then(|ov| ov.is_pressured(cx)) {
-        return saturated;
+    if let Some(ov) = lookup {
+        match ov.pressure_status(cx) {
+            PressureStatus::Pressured(true) => return PressureCheck::Pressured,
+            PressureStatus::Pressured(false) => return PressureCheck::NotPressured,
+            PressureStatus::Retired if retry_on_retired => return PressureCheck::Retired,
+            PressureStatus::Retired | PressureStatus::Fallback => {}
+        }
     }
     let mut alive = false;
     for (probed, row) in places::rows(prefills, cx).enumerate() {
         if probed == MAX_OVERFLOW_PROBES {
-            return false;
+            return PressureCheck::NotPressured;
         }
         if !row.health.routable_ignoring_overload() || cx.masks(row.position) {
             continue;
@@ -433,10 +464,14 @@ fn prefill_pool_saturated(
                 lookup,
             ) < threshold
         {
-            return false;
+            return PressureCheck::NotPressured;
         }
     }
-    alive
+    if alive {
+        PressureCheck::Pressured
+    } else {
+        PressureCheck::NotPressured
+    }
 }
 
 #[expect(
@@ -559,8 +594,9 @@ fn select_overflow_targets(
             let scope_filter = places.filter(|_| !exact);
             let mut scanned = 0usize;
             let mut probed = 0usize;
+            let mut probed_pos = [0u32; MAX_OVERFLOW_PROBES];
             for &(_kv, _load, pos) in targets {
-                if scanned == MAX_RANKED_SCANS || probed == MAX_RANKED_PROBES {
+                if scanned == MAX_RANKED_SCANS || probed == MAX_OVERFLOW_PROBES {
                     pick.stopped_early = true;
                     break;
                 }
@@ -577,18 +613,21 @@ fn select_overflow_targets(
                 if !row.health.routable() || cx.masks(row.position) {
                     continue;
                 }
+                if !exact {
+                    probed_pos[probed] = pos;
+                }
                 probed += 1;
                 if consider(&mut pick, row, true) {
                     break;
                 }
             }
             if pick.len == 0 && pick.stopped_early {
-                let remaining = MAX_OVERFLOW_PROBES.saturating_sub(probed);
+                let tail_budget = MAX_OVERFLOW_PROBES.saturating_sub(probed) + MAX_TAIL_PROBES;
                 if exact {
                     let tail = &targets[scanned..];
-                    if tail.len() > remaining {
+                    if tail.len() > tail_budget {
                         let start = (facts.seed as usize) % tail.len();
-                        for offset in 0..remaining {
+                        for offset in 0..tail_budget {
                             let pos = tail[(start + offset) % tail.len()].2;
                             if let Some(row) = candidates.get(pos as usize) {
                                 let _ = consider(&mut pick, row, false);
@@ -602,8 +641,29 @@ fn select_overflow_targets(
                         }
                     }
                     None
+                } else if let Some(allowed) = places {
+                    if !allowed.is_empty() {
+                        let seen = &probed_pos[..probed];
+                        let start = (facts.seed as usize) % allowed.len();
+                        let max_steps = allowed.len().min(tail_budget + probed);
+                        let mut used = 0usize;
+                        for offset in 0..max_steps {
+                            if used == tail_budget {
+                                break;
+                            }
+                            let pos = allowed[(start + offset) % allowed.len()];
+                            if seen.contains(&pos) {
+                                continue;
+                            }
+                            used += 1;
+                            if let Some(row) = candidates.get(pos as usize) {
+                                let _ = consider(&mut pick, row, false);
+                            }
+                        }
+                    }
+                    None
                 } else {
-                    Some(remaining)
+                    Some(tail_budget)
                 }
             } else {
                 None
@@ -675,6 +735,7 @@ fn try_pd_overflow(
     decode_cx: &Constraints<'_>,
     [prefill_profile, decode_profile]: [Planned<'_>; 2],
     [prefill_index, decode_index]: [u16; 2],
+    #[cfg(feature = "in-process")] scratch: &mut Scratch,
     room: &mut Decision,
 ) -> bool {
     if !cx.allow_local_overflow
@@ -685,85 +746,118 @@ fn try_pd_overflow(
     {
         return false;
     }
+    #[cfg(all(test, feature = "in-process"))]
+    if let Some(hook) = BEFORE_PD_OVERFLOW_HOOK.get() {
+        hook();
+    }
     let ov = pools.overflow.copied().unwrap_or_default();
-    if decode_pool_surging(
+    match decode_pool_surging(
         decodes,
         decode_cx,
         #[cfg(feature = "in-process")]
         ov.decode_overflow,
+        #[cfg(feature = "in-process")]
+        ov.retry_on_retired,
         overflow.decode_surge_kv_threshold_permille,
     ) {
-        if let Some((targets, survivors)) = select_overflow_targets(
-            PairSide::Prefill,
-            prefill_profile,
-            prefill_facts,
-            prefills,
-            cx,
-            #[cfg(feature = "in-process")]
-            ov.prefill_overflow,
-            ov.prefill_demands,
-            ov.local_demands,
-            #[cfg(feature = "in-process")]
-            ov.local_admits,
-            overflow.prefill_kv_ceiling_permille,
-            |row| row.has_capacity,
-        ) {
-            *room = Decision::Pick(Pick {
-                targets,
-                trace: Trace {
-                    profile: prefill_index,
-                    survivors,
-                    seed: facts.seed,
-                    generation: pool.generation,
-                    ..Trace::default()
-                },
-                session_verdict: SessionVerdict::None,
-            });
+        #[cfg(feature = "in-process")]
+        PressureCheck::Retired => {
+            scratch.set_overflow_retired(true);
             return true;
         }
+        PressureCheck::Pressured => {
+            #[cfg(feature = "in-process")]
+            if ov.retry_on_retired && ov.prefill_overflow.is_some_and(|side| side.retired) {
+                scratch.set_overflow_retired(true);
+                return true;
+            }
+            if let Some((targets, survivors)) = select_overflow_targets(
+                PairSide::Prefill,
+                prefill_profile,
+                prefill_facts,
+                prefills,
+                cx,
+                #[cfg(feature = "in-process")]
+                ov.prefill_overflow,
+                ov.prefill_demands,
+                ov.local_demands,
+                #[cfg(feature = "in-process")]
+                ov.local_admits,
+                overflow.prefill_kv_ceiling_permille,
+                |row| row.has_capacity,
+            ) {
+                *room = Decision::Pick(Pick {
+                    targets,
+                    trace: Trace {
+                        profile: prefill_index,
+                        survivors,
+                        seed: facts.seed,
+                        generation: pool.generation,
+                        ..Trace::default()
+                    },
+                    session_verdict: SessionVerdict::None,
+                });
+                return true;
+            }
+        }
+        PressureCheck::NotPressured => {}
     }
 
     let prompt_tokens = ov
         .overflow_prompt_tokens
         .unwrap_or_else(|| facts.prompt_size());
-    if prompt_tokens > 0
-        && prompt_tokens <= overflow.max_overflow_prompt_tokens
-        && prefill_pool_saturated(
+    if prompt_tokens > 0 && prompt_tokens <= overflow.max_overflow_prompt_tokens {
+        match prefill_pool_saturated(
             prefill_facts,
             prefills,
             cx,
             #[cfg(feature = "in-process")]
             ov.prefill_overflow,
+            #[cfg(feature = "in-process")]
+            ov.retry_on_retired,
             overflow.prefill_load_threshold,
-        )
-    {
-        if let Some((targets, survivors)) = select_overflow_targets(
-            PairSide::Decode,
-            decode_profile,
-            decode_facts,
-            decodes,
-            decode_cx,
-            #[cfg(feature = "in-process")]
-            ov.decode_overflow,
-            ov.decode_demands,
-            ov.local_demands,
-            #[cfg(feature = "in-process")]
-            ov.local_admits,
-            overflow.decode_kv_ceiling_permille,
-            |row| row.has_room,
         ) {
-            *room = Decision::Pick(Pick {
-                targets,
-                trace: Trace {
-                    profile: decode_index,
-                    survivors,
-                    seed: facts.seed,
-                    generation: pool.generation,
-                    ..Trace::default()
-                },
-                session_verdict: SessionVerdict::None,
-            });
-            return true;
+            #[cfg(feature = "in-process")]
+            PressureCheck::Retired => {
+                scratch.set_overflow_retired(true);
+                return true;
+            }
+            PressureCheck::Pressured => {
+                #[cfg(feature = "in-process")]
+                if ov.retry_on_retired && ov.decode_overflow.is_some_and(|side| side.retired) {
+                    scratch.set_overflow_retired(true);
+                    return true;
+                }
+                if let Some((targets, survivors)) = select_overflow_targets(
+                    PairSide::Decode,
+                    decode_profile,
+                    decode_facts,
+                    decodes,
+                    decode_cx,
+                    #[cfg(feature = "in-process")]
+                    ov.decode_overflow,
+                    ov.decode_demands,
+                    ov.local_demands,
+                    #[cfg(feature = "in-process")]
+                    ov.local_admits,
+                    overflow.decode_kv_ceiling_permille,
+                    |row| row.has_room,
+                ) {
+                    *room = Decision::Pick(Pick {
+                        targets,
+                        trace: Trace {
+                            profile: decode_index,
+                            survivors,
+                            seed: facts.seed,
+                            generation: pool.generation,
+                            ..Trace::default()
+                        },
+                        session_verdict: SessionVerdict::None,
+                    });
+                    return true;
+                }
+            }
+            PressureCheck::NotPressured => {}
         }
     }
 
@@ -879,6 +973,8 @@ impl Engine {
                 decode_cx,
                 [prefill_profile, decode_profile],
                 [prefill_index, decode_index],
+                #[cfg(feature = "in-process")]
+                scratch,
                 room,
             ) {
                 return;

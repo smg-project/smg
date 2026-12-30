@@ -11,7 +11,7 @@ use std::{
 use smg_worker::{
     identity::basic::Worker,
     load::state::LoadSnapshot,
-    overflow::{PoolOverflowSnapshot, PrefillVerdicts},
+    overflow::{PoolOverflowIndex, PoolOverflowSnapshot, PrefillVerdicts, SnapshotLookup},
 };
 
 use self::side_shadows::ask_sides;
@@ -155,7 +155,10 @@ impl GatesRead {
 
 struct BuiltPairOverflow<'a> {
     prefill: Option<Arc<PoolOverflowSnapshot>>,
+    prefill_retired: bool,
     decode: Option<Arc<PoolOverflowSnapshot>>,
+    decode_retired: bool,
+    retry_on_retired: bool,
     prefill_records: &'a PoolRecords,
     decode_records: &'a PoolRecords,
     prefill_workers: &'a [Arc<dyn Worker>],
@@ -175,6 +178,7 @@ impl<'a> BuiltPairOverflow<'a> {
                 records: self.prefill_records,
                 workers: self.prefill_workers,
                 snapshot: self.prefill.as_deref(),
+                retired: self.prefill_retired,
                 stalled: self.prefill_vetoes.0,
                 held: self.prefill_vetoes.1,
                 prefill_verdicts: self.prefill_verdicts,
@@ -183,6 +187,7 @@ impl<'a> BuiltPairOverflow<'a> {
                 records: self.decode_records,
                 workers: self.decode_workers,
                 snapshot: self.decode.as_deref(),
+                retired: self.decode_retired,
                 stalled: self.decode_vetoes.0,
                 held: self.decode_vetoes.1,
                 prefill_verdicts: PrefillVerdicts::None,
@@ -194,6 +199,7 @@ impl<'a> BuiltPairOverflow<'a> {
             local_demands: self.local_demands,
             overflow_prompt_tokens: self.overflow_prompt_tokens,
             local_admits: self.local_admits,
+            retry_on_retired: self.retry_on_retired,
         }
     }
 }
@@ -204,8 +210,22 @@ type OverflowSideInput<'a> = (
     (&'a [u32], &'a [u32]),
 );
 
+const MAX_OVERFLOW_RETIRE_RETRIES: u8 = 2;
+
+fn unpack_snapshot_lookup(lookup: SnapshotLookup) -> (Option<Arc<PoolOverflowSnapshot>>, bool) {
+    match lookup {
+        SnapshotLookup::Matched(snap) => (Some(snap), false),
+        SnapshotLookup::Retired => (None, true),
+        SnapshotLookup::Unavailable => (None, false),
+    }
+}
+
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "gathers both pool overflow snapshots and request-local overflow inputs on the cold path"
+)]
 fn build_pair_overflow<'a>(
     object: &InProcess,
     loads: Option<&'a Arc<LoadSnapshot>>,
@@ -214,6 +234,7 @@ fn build_pair_overflow<'a>(
     (decode_workers, decode_records, decode_vetoes): OverflowSideInput<'a>,
     prefill_verdicts: PrefillVerdicts,
     local: Option<&'a super::request::LocalOverflow<'a>>,
+    retry_on_retired: bool,
 ) -> BuiltPairOverflow<'a> {
     if let Some(index) = prefill_records.overflow_index() {
         object.register_overflow_pool(index);
@@ -221,9 +242,16 @@ fn build_pair_overflow<'a>(
     if let Some(index) = decode_records.overflow_index() {
         object.register_overflow_pool(index);
     }
+    let (prefill, prefill_retired) =
+        unpack_snapshot_lookup(prefill_records.overflow_snapshot_status(workers, loads));
+    let (decode, decode_retired) =
+        unpack_snapshot_lookup(decode_records.overflow_snapshot_status(decode_workers, loads));
     BuiltPairOverflow {
-        prefill: prefill_records.overflow_snapshot(workers, loads),
-        decode: decode_records.overflow_snapshot(decode_workers, loads),
+        prefill,
+        prefill_retired,
+        decode,
+        decode_retired,
+        retry_on_retired,
         prefill_records,
         decode_records,
         prefill_workers: workers,
@@ -238,6 +266,241 @@ fn build_pair_overflow<'a>(
             decodes: decode_workers,
             rule,
         }),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn next_overflow_loads(
+    loaded: Loaded<'_, '_>,
+    prefill_records: &PoolRecords,
+    decode_records: &PoolRecords,
+    current: Option<&Arc<LoadSnapshot>>,
+) -> Option<Arc<LoadSnapshot>> {
+    let is_same = |cand: &Arc<LoadSnapshot>| current.is_some_and(|cur| Arc::ptr_eq(cur, cand));
+    let mut best: Option<Arc<LoadSnapshot>> = None;
+    for cand in [
+        loaded.latest_loads(),
+        decode_records
+            .overflow_index()
+            .and_then(|idx| idx.current_loads()),
+        prefill_records
+            .overflow_index()
+            .and_then(|idx| idx.current_loads()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if is_same(&cand) {
+            continue;
+        }
+        best = match best {
+            None => Some(cand),
+            Some(prev) => {
+                if PoolOverflowIndex::is_newer_loads(&cand, &prev) {
+                    Some(cand)
+                } else {
+                    Some(prev)
+                }
+            }
+        };
+    }
+    best
+}
+
+struct OverflowRetryContext<'a, 'l> {
+    prefill: &'a PoolMembers,
+    decode: &'a PoolMembers,
+    prefill_records: &'a PoolRecords,
+    decode_records: &'a PoolRecords,
+    prefill_workers: &'a [Arc<dyn Worker>],
+    decode_workers: &'a [Arc<dyn Worker>],
+    now: Instant,
+    flags: AskFlags,
+    unread: bool,
+    stands: bool,
+    keys: [Option<&'a str>; 2],
+    raw_cx: &'a Constraints<'a>,
+    raw_sides: [Beside<'a>; 2],
+    original_demands: Demands,
+    local_overflow: Option<&'l super::request::LocalOverflow<'l>>,
+    initial_loads: Option<&'a Arc<LoadSnapshot>>,
+}
+
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retries a pair decision coherently on a fresher load generation after snapshot retirement"
+)]
+fn retry_overflow_retired(
+    loaded: Loaded<'_, '_>,
+    lists: &PairLists<'_>,
+    ctx: &OverflowRetryContext<'_, '_>,
+    facts: &RequestFacts<'_>,
+    stamped_prefills: &[Candidate],
+    stamped_decodes: &[Candidate],
+    prefill_column: &[AffinityFacts],
+    decode_column: &[AffinityFacts],
+    scratch: &mut Scratch,
+    room: &mut Decision,
+) {
+    let (spec, clock) = (&loaded.document.spec, &loaded.clock);
+    let engine = spec.engine();
+    let mut current_owned: Option<Arc<LoadSnapshot>> = None;
+    let mut retry_rows = [KeptRows::default(), KeptRows::default()];
+    let [prefill_key, decode_key] = ctx.keys;
+    let (pk, dk) = (prefill_key.is_some(), decode_key.is_some());
+    let turns = engine.turns_a_set();
+
+    for attempt in 0..=MAX_OVERFLOW_RETIRE_RETRIES {
+        let prev_loads = current_owned.as_ref().or(ctx.initial_loads);
+        let next = next_overflow_loads(loaded, ctx.prefill_records, ctx.decode_records, prev_loads);
+        let (loads_ref, can_retry) = match next {
+            Some(fresh) => {
+                current_owned = Some(fresh);
+                (
+                    current_owned.as_ref(),
+                    attempt < MAX_OVERFLOW_RETIRE_RETRIES,
+                )
+            }
+            None => (prev_loads, false),
+        };
+        let verdicts = (!ctx.flags.passed())
+            .then(|| {
+                loaded.worker_verdicts(facts, &[ctx.prefill, ctx.decode], loads_ref, ctx.now, true)
+            })
+            .flatten();
+        let mut live = Live::of_front(engine, clock, ctx.now, loads_ref, prefill_key)
+            .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()))
+            .unread(ctx.unread);
+        let view = live.decode_kv(engine, ctx.decode_records, facts.model);
+        let fresh_facts = RequestFacts {
+            decode_kv: view.as_ref(),
+            ..*facts
+        };
+        let [prefill_kept, decode_kept] = &mut retry_rows;
+        let decode_prep = ctx
+            .decode_records
+            .prepare_kept((ctx.decode_workers, &live), (decode_kept, dk, false));
+        let prefill_prep = ctx
+            .prefill_records
+            .prepare_kept((ctx.prefill_workers, &live), (prefill_kept, pk, false));
+        stamp_with(
+            prefill_kept.stamp_rows(),
+            decode_kept.stamp_rows(),
+            lists.classes,
+            |at| stamped_prefills.get(at).is_some_and(|r| r.has_capacity),
+            |at| stamped_decodes.get(at).is_some_and(|r| r.has_room),
+        );
+        live = live.rested_where(ctx.stands, || {
+            ctx.prefill_records.both_stand(ctx.decode_records)
+        });
+        let named;
+        let d_live = if verdicts.is_some() || pk || dk {
+            named = live.for_side(Role::Decode, decode_key);
+            &named
+        } else {
+            &live
+        };
+        scratch.no_whole_sides();
+        let (prefills, prefill_reported) = ctx.prefill_records.finish_kept(
+            (ctx.prefill_workers, &live),
+            prefill_kept,
+            prefill_prep,
+        );
+        if turns {
+            ctx.prefill_records
+                .say_whole_side(PairSide::Prefill, prefills, scratch);
+        }
+        let (decodes, _) =
+            ctx.decode_records
+                .finish_kept((ctx.decode_workers, d_live), decode_kept, decode_prep);
+        if turns {
+            ctx.decode_records
+                .say_whole_side(PairSide::Decode, decodes, scratch);
+        }
+        let pool = ctx.prefill_records.facts(&live, prefill_reported);
+        let lent = loaded.document.signals.then(|| {
+            signals::sides(
+                [ctx.prefill, ctx.decode],
+                spec,
+                clock,
+                &live,
+                fresh_facts.model,
+                true,
+            )
+        });
+        let [prefill_signal_cells, decode_signal_cells] = match &lent {
+            Some(lent) => lent
+                .each_ref()
+                .map(|side| side.as_ref().and_then(HeldCells::cells)),
+            None => [None; 2],
+        };
+        let overflow_built = build_pair_overflow(
+            loaded.object,
+            loads_ref,
+            ctx.original_demands,
+            (
+                ctx.prefill_workers,
+                ctx.prefill_records,
+                (lists.prefill_stalled, lists.prefill_held),
+            ),
+            (
+                ctx.decode_workers,
+                ctx.decode_records,
+                (lists.decode_stalled, lists.decode_held),
+            ),
+            verdicts
+                .as_ref()
+                .map_or(PrefillVerdicts::None, WorkerVerdicts::prefill_verdicts),
+            ctx.local_overflow,
+            can_retry,
+        );
+        let overflow_ctx = overflow_built.as_pair_overflow();
+        let decode_side =
+            ctx.raw_sides[1].written(engine, fresh_facts.model, Phase::Decode, decodes);
+        let prefill_side =
+            ctx.raw_sides[0].written(engine, fresh_facts.model, Phase::Prefill, prefills);
+        let (prefill_own, decode_own);
+        let stated = if prefill_side.states_nothing() && decode_side.states_nothing() {
+            None
+        } else {
+            prefill_own = prefill_side.of(ctx.raw_cx);
+            decode_own = decode_side.of(ctx.raw_cx);
+            Some([&prefill_own, &decode_own])
+        };
+        let unmet = [prefill_side.unmet, decode_side.unmet];
+        let pools = PairPools {
+            prefills,
+            decodes,
+            prefill_affinity: prefill_column,
+            decode_affinity: decode_column,
+            prefill_signal_cells,
+            decode_signal_cells,
+            table: lists.classes.table(),
+            first: lists.classes.first(),
+            prefill_places: ctx.prefill_records.places_by_id(),
+            decode_places: ctx.decode_records.places_by_id(),
+            classes: Some(lists.classes),
+            overflow: Some(&overflow_ctx),
+            ..PairPools::default()
+        };
+        let sides = stated.unwrap_or([ctx.raw_cx, ctx.raw_cx]);
+        decide_records(
+            engine,
+            &fresh_facts,
+            (ctx.raw_cx, sides),
+            unmet,
+            &pool,
+            pools,
+            scratch,
+            room,
+        );
+        scratch.no_whole_sides();
+        if !can_retry || !scratch.take_overflow_retired() {
+            return;
+        }
     }
 }
 
@@ -669,7 +932,73 @@ impl<'a> PairLists<'a> {
         clippy::too_many_arguments,
         reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word, its controller's word and its own room"
     )]
+    #[inline(always)]
     fn decide_sides<'p, 'h, const TREES: bool>(
+        &self,
+        engine: Loaded<'_, '_>,
+        sides: (&PoolMembers, &PoolMembers),
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+        request: &mut Request<'_>,
+        held: (Option<&Target>, Option<&HeldDecision<'_>>),
+        token_key: impl overlap::SideKeys<'p>,
+        hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+        sends_to: impl Fn(&Target) -> bool,
+        counted: impl FnOnce() -> SessionCountedUnder,
+        said: Option<Room<'_, '_>>,
+        unread: bool,
+        late: Option<&Made<'_, '_>>,
+        stepped: impl PairStep,
+        room: &mut Decision,
+    ) {
+        if engine.document.spec.has_pd_overflow() {
+            self.decide_sides_overflow::<TREES>(
+                engine, sides, loads, now, request, held, token_key, hashed, sends_to, counted,
+                said, unread, late, stepped, room,
+            );
+        } else {
+            self.decide_sides_in::<TREES, false>(
+                engine, sides, loads, now, request, held, token_key, hashed, sends_to, counted,
+                said, unread, late, stepped, room,
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold trampoline keeping overflow locals and retry logic off the non-overflow hot path"
+    )]
+    fn decide_sides_overflow<'p, 'h, const TREES: bool>(
+        &self,
+        engine: Loaded<'_, '_>,
+        sides: (&PoolMembers, &PoolMembers),
+        loads: Option<&Arc<LoadSnapshot>>,
+        now: Instant,
+        request: &mut Request<'_>,
+        held: (Option<&Target>, Option<&HeldDecision<'_>>),
+        token_key: impl overlap::SideKeys<'p>,
+        hashed: impl FnOnce() -> Option<&'h PromptHashes>,
+        sends_to: impl Fn(&Target) -> bool,
+        counted: impl FnOnce() -> SessionCountedUnder,
+        said: Option<Room<'_, '_>>,
+        unread: bool,
+        late: Option<&Made<'_, '_>>,
+        stepped: impl PairStep,
+        room: &mut Decision,
+    ) {
+        self.decide_sides_in::<TREES, true>(
+            engine, sides, loads, now, request, held, token_key, hashed, sends_to, counted, said,
+            unread, late, stepped, room,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a pair's decision over its two lists, where its caller sends it, its hashes where its making left them out, its shadows' room, its trace's word, its controller's word and its own room"
+    )]
+    fn decide_sides_in<'p, 'h, const TREES: bool, const OVERFLOW: bool>(
         &self,
         engine: Loaded<'_, '_>,
         (prefill, decode): (&PoolMembers, &PoolMembers),
@@ -955,11 +1284,12 @@ impl<'a> PairLists<'a> {
                     .map(|side| side.as_ref().and_then(HeldCells::cells)),
                 None => [None; 2],
             };
-            let overflow_built = (spec.has_pd_overflow() && cx.allow_local_overflow).then(|| {
+            let original_demands = cx.demands;
+            let overflow_built = (OVERFLOW && cx.allow_local_overflow).then(|| {
                 build_pair_overflow(
                     loaded.object,
                     loads,
-                    cx.demands,
+                    original_demands,
                     (
                         workers,
                         prefill_records,
@@ -974,13 +1304,14 @@ impl<'a> PairLists<'a> {
                         .as_ref()
                         .map_or(PrefillVerdicts::None, WorkerVerdicts::prefill_verdicts),
                     late.and_then(Made::local_overflow),
+                    held.is_none(),
                 )
             });
             let overflow_ctx = overflow_built
                 .as_ref()
                 .map(BuiltPairOverflow::as_pair_overflow);
             let spent;
-            let (cx, prefill_side, decode_side) = match cut {
+            let (cx, prefill_side_raw, decode_side_raw) = match cut {
                 Some(([prefill_side, decode_side], counted)) => {
                     spent = Constraints {
                         demands: Demands::default(),
@@ -1022,10 +1353,10 @@ impl<'a> PairLists<'a> {
                     }
                 }
             };
-            let decode_side = decode_side.written(engine, facts.model, Phase::Decode, decodes);
+            let decode_side = decode_side_raw.written(engine, facts.model, Phase::Decode, decodes);
             let prefill_side = match held {
-                None => prefill_side.written(engine, facts.model, Phase::Prefill, prefills),
-                Some(_) => prefill_side,
+                None => prefill_side_raw.written(engine, facts.model, Phase::Prefill, prefills),
+                Some(_) => prefill_side_raw,
             };
             let (prefill_own, decode_own);
             let stated = match held {
@@ -1123,7 +1454,7 @@ impl<'a> PairLists<'a> {
                     }
                 }
                 if holders == PrefillHolders::Stated
-                    && (!spec.has_pd_overflow()
+                    && (!OVERFLOW
                         || !matches!(
                             decision.pick().and_then(Pick::local_side),
                             Some(PairSide::Decode)
@@ -1155,22 +1486,70 @@ impl<'a> PairLists<'a> {
                     over_columns,
                     turned,
                 );
-                return;
+            } else {
+                overlap::decide_by_columns(
+                    &loaded.affinity,
+                    spec,
+                    facts,
+                    first,
+                    || listed(decode, decode_records),
+                    (&mut buffers.columns, places),
+                    scratch,
+                    token_key,
+                    &sends_to,
+                    over_columns,
+                    turned,
+                    room,
+                );
             }
-            overlap::decide_by_columns(
-                &loaded.affinity,
-                spec,
-                facts,
-                first,
-                || listed(decode, decode_records),
-                (&mut buffers.columns, places),
-                scratch,
-                token_key,
-                &sends_to,
-                over_columns,
-                turned,
-                room,
-            );
+            if OVERFLOW && scratch.take_overflow_retired() {
+                let retry_ctx = OverflowRetryContext {
+                    prefill,
+                    decode,
+                    prefill_records,
+                    decode_records,
+                    prefill_workers: workers,
+                    decode_workers,
+                    now,
+                    flags,
+                    unread,
+                    stands,
+                    keys: [prefill_key, decode_key],
+                    raw_cx: cx,
+                    raw_sides: [prefill_side_raw, decode_side_raw],
+                    original_demands,
+                    local_overflow: late.and_then(Made::local_overflow),
+                    initial_loads: loads,
+                };
+                retry_overflow_retired(
+                    loaded,
+                    self,
+                    &retry_ctx,
+                    facts,
+                    prefills,
+                    decodes,
+                    buffers.columns[0].rows(),
+                    buffers.columns[1].rows(),
+                    scratch,
+                    room,
+                );
+                if facts.seed != came {
+                    match room {
+                        Decision::Pick(pick) => pick.trace.seed = came,
+                        Decision::Shed(shed) => shed.trace.seed = came,
+                        Decision::Queue(queue) => queue.trace.seed = came,
+                    }
+                }
+                if holders == PrefillHolders::Stated
+                    && !matches!(
+                        room.pick().and_then(Pick::local_side),
+                        Some(PairSide::Decode)
+                    )
+                {
+                    let column = Feed::Column(buffers.columns[0].rows());
+                    overlap::state(room, column, facts, spec.block_size());
+                }
+            }
         };
         BUFFERS.with(|buffers| match buffers.try_borrow_mut() {
             Ok(mut buffers) => {

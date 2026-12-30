@@ -40,7 +40,30 @@ pub type OverflowTarget = (u16, u32, u32);
 type CutTargets = Box<[Box<[OverflowTarget]>]>;
 
 const MAX_RETAINED_SNAPSHOTS: usize = 8;
+const MAX_EXTRA_COVERAGE_INTERVALS: usize = 64;
 const WATCH_KEY_ANY: u64 = u64::MAX;
+
+/// Outcome of an O(1) pressure check on a [`PoolOverflowSnapshot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PressureStatus {
+    /// Exact lock-free pressure verdict for this snapshot's load generation.
+    Pressured(bool),
+    /// Snapshot cannot answer in O(1); fall back to bounded scan.
+    Fallback,
+    /// Snapshot was evicted from the bounded retained ring; retry against a fresh generation.
+    Retired,
+}
+
+/// Outcome of looking up a [`PoolOverflowSnapshot`] for a [`LoadSnapshot`] generation.
+#[derive(Debug)]
+pub enum SnapshotLookup {
+    /// Snapshot pinned to the requested load generation.
+    Matched(Arc<PoolOverflowSnapshot>),
+    /// Requested load generation is older than the live retained window.
+    Retired,
+    /// Snapshot unavailable without blocking (e.g. build in progress).
+    Unavailable,
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -305,8 +328,14 @@ pub struct PoolOverflowSnapshot {
     covered_sources: Mutex<Vec<Weak<LoadSnapshot>>>,
     source_stream: u64,
     source_sequence: u64,
-    /// Highest sequence on `source_stream` verified to have zero load changes for this pool.
+    /// Highest sequence contiguous with `source_sequence` having zero load changes for this pool.
     verified_sequence: AtomicU64,
+    /// Highest sequence covered across primary and disjoint extra intervals on `source_stream`.
+    latest_sequence: AtomicU64,
+    /// Fast guard avoiding `extra_intervals` lock unless coalesced unchanged endpoints occurred.
+    has_extra_intervals: AtomicBool,
+    /// Sorted disjoint `[start, end]` intervals covered on `source_stream` beyond primary range.
+    extra_intervals: Mutex<Vec<(u64, u64)>>,
     rule: OverflowSideRule,
     pressure_enabled: bool,
     flags: Arc<MembershipFlags>,
@@ -342,13 +371,84 @@ impl PoolOverflowSnapshot {
                     return true;
                 }
                 let (stream, seq) = loads.stream_sequence();
-                stream != 0
-                    && self.source_stream == stream
-                    && seq >= self.source_sequence
+                if stream == 0 || self.source_stream != stream {
+                    return false;
+                }
+                if seq >= self.source_sequence
                     && seq <= self.verified_sequence.load(Ordering::Acquire)
+                {
+                    return true;
+                }
+                self.has_extra_intervals.load(Ordering::Acquire) && self.extra_intervals_cover(seq)
             }
             _ => false,
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn extra_intervals_cover(&self, seq: u64) -> bool {
+        let intervals = self.extra_intervals.lock();
+        intervals.iter().any(|&(s, e)| seq >= s && seq <= e)
+    }
+
+    #[inline]
+    fn latest_sequence(&self) -> u64 {
+        self.latest_sequence.load(Ordering::Acquire)
+    }
+
+    fn extend_coverage(&self, from: u64, to: u64, loads: &Arc<LoadSnapshot>) {
+        if !self.has_extra_intervals.load(Ordering::Acquire)
+            && from <= self.verified_sequence.load(Ordering::Acquire)
+        {
+            if self.verified_sequence.fetch_max(to, Ordering::AcqRel) < to {
+                self.latest_sequence.fetch_max(to, Ordering::AcqRel);
+                self.record_covered_source(loads);
+            }
+            return;
+        }
+        let _ = self.record_extra_interval(from, to, loads);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_extra_interval(&self, from: u64, to: u64, loads: &Arc<LoadSnapshot>) -> bool {
+        let mut intervals = self.extra_intervals.lock();
+        if intervals.len() >= MAX_EXTRA_COVERAGE_INTERVALS
+            && !intervals
+                .iter()
+                .any(|&(s, e)| from <= e.saturating_add(1) && to.saturating_add(1) >= s)
+        {
+            return false;
+        }
+        intervals.push((from, to));
+        intervals.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+        for (s, e) in intervals.drain(..) {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(1) {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        *intervals = merged;
+        self.has_extra_intervals.store(true, Ordering::Release);
+        drop(intervals);
+        self.latest_sequence.fetch_max(to, Ordering::AcqRel);
+        self.record_covered_source(loads);
+        true
+    }
+
+    fn live_source(&self) -> Option<Arc<LoadSnapshot>> {
+        self.source.as_ref().and_then(Weak::upgrade).or_else(|| {
+            self.covered_sources
+                .lock()
+                .iter()
+                .rev()
+                .find_map(Weak::upgrade)
+        })
     }
 
     fn record_covered_source(&self, loads: &Arc<LoadSnapshot>) {
@@ -371,14 +471,6 @@ impl PoolOverflowSnapshot {
     #[cfg(test)]
     pub(crate) fn lock_worker_for_test(&self, idx: usize) -> impl Drop + '_ {
         self.worker_lock[idx].lock()
-    }
-
-    #[inline]
-    fn verified_cursor(&self) -> LoadCursor {
-        LoadCursor::from_parts(
-            self.source_stream,
-            self.verified_sequence.load(Ordering::Acquire),
-        )
     }
 
     #[inline]
@@ -468,46 +560,53 @@ impl PoolOverflowSnapshot {
         }
     }
 
-    /// Lock-free O(1) pressure verdict for `scope` at this snapshot's load generation, or `None`
-    /// when a live bounded check is required.
-    pub fn is_pressured(
+    /// Lock-free O(1) pressure status for `scope` at this snapshot's load generation,
+    /// distinguishing retirement from live bounded fallback.
+    pub fn pressure_status(
         &self,
         scope: OverflowScope,
         stalled: &[u32],
         held: &[u32],
         verdicts: PrefillVerdicts,
-    ) -> Option<bool> {
-        if !self.pressure_enabled
-            || self.retired.load(Ordering::Acquire)
-            || self.flags.invalidated.load(Ordering::Acquire)
+    ) -> PressureStatus {
+        if !self.pressure_enabled {
+            return PressureStatus::Fallback;
+        }
+        if self.retired.load(Ordering::Acquire) {
+            return PressureStatus::Retired;
+        }
+        if self.flags.invalidated.load(Ordering::Acquire)
             || self.flags.pending_init.load(Ordering::Acquire) != 0
             || self.flags.in_flight_mutations.load(Ordering::Acquire) != 0
         {
-            return None;
+            return PressureStatus::Fallback;
         }
         let scope_idx = match scope {
             OverflowScope::All => 0,
             OverflowScope::Cut(cut) => cut + 1,
-            OverflowScope::Empty => return Some(false),
-            OverflowScope::Custom => return None,
+            OverflowScope::Empty => return PressureStatus::Pressured(false),
+            OverflowScope::Custom => return PressureStatus::Fallback,
         };
         let has_masks = !stalled.is_empty() || !held.is_empty();
         let seq_before = if has_masks {
             let seq = self.state_seq.load(Ordering::Acquire);
             if seq & SEQ_IN_FLIGHT_MASK != 0 {
-                return None;
+                return PressureStatus::Fallback;
             }
             seq
         } else {
             0
         };
-        let word = self.scopes.get(scope_idx)?.load(Ordering::Acquire);
+        let Some(scope_word) = self.scopes.get(scope_idx) else {
+            return PressureStatus::Fallback;
+        };
+        let word = scope_word.load(Ordering::Acquire);
         let mut alive = (word & LANE_MASK) as u32;
         let mut non_pressured = ((word >> LANE_BITS) & LANE_MASK) as u32;
         let uncertain = ((word >> (LANE_BITS * 2)) & LANE_MASK) as u32;
         let mut overload_only = ((word >> (LANE_BITS * 3)) & LANE_MASK) as u32;
         if uncertain != 0 {
-            return None;
+            return PressureStatus::Fallback;
         }
         if has_masks {
             masked_read_hook();
@@ -538,25 +637,46 @@ impl PoolOverflowSnapshot {
             });
             fence(Ordering::Acquire);
             if !ok || self.state_seq.load(Ordering::Relaxed) != seq_before {
-                return None;
+                return PressureStatus::Fallback;
             }
         }
         if self.retired.load(Ordering::Acquire) {
-            return None;
+            return PressureStatus::Retired;
         }
         if alive == 0 {
-            return Some(false);
+            return PressureStatus::Pressured(false);
         }
         let raw_pressured = non_pressured == 0;
         if !matches!(self.rule, OverflowSideRule::Prefill { .. }) {
-            return Some(raw_pressured);
+            return PressureStatus::Pressured(raw_pressured);
         }
         let load_pressured = raw_pressured && overload_only == 0;
         match verdicts {
-            PrefillVerdicts::None => Some(raw_pressured),
-            PrefillVerdicts::AllOverloaded => Some(true),
-            PrefillVerdicts::AllHaveRoom => Some(load_pressured),
-            PrefillVerdicts::Mixed => load_pressured.then_some(true),
+            PrefillVerdicts::None => PressureStatus::Pressured(raw_pressured),
+            PrefillVerdicts::AllOverloaded => PressureStatus::Pressured(true),
+            PrefillVerdicts::AllHaveRoom => PressureStatus::Pressured(load_pressured),
+            PrefillVerdicts::Mixed => {
+                if load_pressured {
+                    PressureStatus::Pressured(true)
+                } else {
+                    PressureStatus::Fallback
+                }
+            }
+        }
+    }
+
+    /// Lock-free O(1) pressure verdict for `scope` at this snapshot's load generation, or `None`
+    /// when retired or a live bounded check is required.
+    pub fn is_pressured(
+        &self,
+        scope: OverflowScope,
+        stalled: &[u32],
+        held: &[u32],
+        verdicts: PrefillVerdicts,
+    ) -> Option<bool> {
+        match self.pressure_status(scope, stalled, held, verdicts) {
+            PressureStatus::Pressured(v) => Some(v),
+            PressureStatus::Fallback | PressureStatus::Retired => None,
         }
     }
 }
@@ -828,18 +948,18 @@ impl PoolOverflowInner {
     }
 
     /// Check if `loads` belongs to `cached`'s stream with zero changed URLs in this pool (`O(Δ)`
-    /// across changed URLs, `O(1)` once `verified_sequence` already covers `loads`); if so,
-    /// advance `cached.verified_sequence` lock-free and return `true`.
+    /// across changed URLs, `O(1)` once coverage already includes `loads`); if so, advance
+    /// coverage lock-free on the primary interval or merge into extra intervals.
     fn try_skip_unrelated(&self, cached: &PoolOverflowSnapshot, loads: &Arc<LoadSnapshot>) -> bool {
         let (stream, seq) = loads.stream_sequence();
         if stream == 0 || cached.source_stream != stream {
             return false;
         }
-        let verified = cached.verified_sequence.load(Ordering::Acquire);
-        if seq <= verified {
-            return seq >= cached.source_sequence;
+        let latest = cached.latest_sequence();
+        if seq <= latest {
+            return cached.covers(Some(loads));
         }
-        let Some(changed) = loads.changed_since(LoadCursor::from_parts(stream, verified)) else {
+        let Some(changed) = loads.changed_since(LoadCursor::from_parts(stream, latest)) else {
             return false;
         };
         for url in changed {
@@ -847,9 +967,7 @@ impl PoolOverflowInner {
                 return false;
             }
         }
-        if cached.verified_sequence.fetch_max(seq, Ordering::AcqRel) < seq {
-            cached.record_covered_source(loads);
-        }
+        cached.extend_coverage(latest, seq, loads);
         true
     }
 
@@ -968,6 +1086,9 @@ impl PoolOverflowInner {
             source_stream,
             source_sequence,
             verified_sequence: AtomicU64::new(source_sequence),
+            latest_sequence: AtomicU64::new(source_sequence),
+            has_extra_intervals: AtomicBool::new(false),
+            extra_intervals: Mutex::new(Vec::new()),
             rule: self.rule,
             pressure_enabled: track_pressure,
             flags: Arc::clone(&self.roster.flags),
@@ -1049,32 +1170,38 @@ impl PoolOverflowInner {
         self: &Arc<Self>,
         workers: Option<&[Arc<dyn Worker>]>,
         loads: Option<&Arc<LoadSnapshot>>,
-    ) -> Option<Arc<PoolOverflowSnapshot>> {
+    ) -> SnapshotLookup {
         let cached = self.snapshot.load_full();
         if let Some(existing) = cached.as_ref() {
             if existing.covers(loads) {
-                return Some(Arc::clone(existing));
+                return SnapshotLookup::Matched(Arc::clone(existing));
             }
             if let Some(ret) = self.find_retained(loads) {
-                return Some(ret);
+                return SnapshotLookup::Matched(ret);
             }
             if let Some(loads) = loads {
                 if self.try_skip_unrelated(existing, loads) {
-                    return Some(Arc::clone(existing));
+                    return SnapshotLookup::Matched(Arc::clone(existing));
                 }
                 let (stream, seq) = loads.stream_sequence();
-                if stream != 0 && existing.source_stream == stream && seq < existing.source_sequence
+                if stream != 0
+                    && existing.source_stream == stream
+                    && seq < existing.latest_sequence()
                 {
-                    return None;
+                    if existing.covers(Some(loads)) {
+                        return SnapshotLookup::Matched(Arc::clone(existing));
+                    }
+                    return SnapshotLookup::Retired;
                 }
             }
         }
 
         // Delta-filtered rebuild: finds touched pool workers in O(Δ) via `changed_since`, then
-        // rebuilds the pool snapshot (O(n) off the request path) without re-attaching routing
-        // observers.
+        // updates coverage or rebuilds the pool snapshot without re-attaching routing observers.
         if let (Some(existing), Some(loads)) = (cached.as_ref(), loads) {
-            if let Some(changed) = loads.changed_since(existing.verified_cursor()) {
+            let latest = existing.latest_sequence();
+            let cursor = LoadCursor::from_parts(existing.source_stream, latest);
+            if let Some(changed) = loads.changed_since(cursor) {
                 let mut touched: Vec<usize> = Vec::new();
                 for url in changed {
                     if let Some(positions) = self.roster.by_url.get(url) {
@@ -1088,19 +1215,18 @@ impl PoolOverflowInner {
                 }
                 if touched.is_empty() {
                     let (_, seq) = loads.stream_sequence();
-                    if existing.verified_sequence.fetch_max(seq, Ordering::AcqRel) < seq {
-                        existing.record_covered_source(loads);
-                    }
-                    return Some(Arc::clone(existing));
+                    existing.extend_coverage(latest, seq, loads);
+                    return SnapshotLookup::Matched(Arc::clone(existing));
                 }
                 if let Some(updated) = self.update_from_delta(existing, workers, loads, &touched) {
-                    return Some(updated);
+                    return SnapshotLookup::Matched(updated);
                 }
             }
         }
 
         // Full build (initial snapshot, stream reset, or `stream == 0` synthetic snapshot).
         self.build_full(cached.as_ref(), workers, loads)
+            .map_or(SnapshotLookup::Unavailable, SnapshotLookup::Matched)
     }
 
     fn update_from_delta(
@@ -1129,15 +1255,16 @@ impl PoolOverflowInner {
         }
         if !any_changed {
             let (stream, seq) = loads.stream_sequence();
-            let verified = existing.verified_sequence.load(Ordering::Acquire);
             if stream != 0 && existing.source_stream == stream {
-                if seq <= verified && seq >= existing.source_sequence {
+                if existing.covers(Some(loads)) {
                     return Some(Arc::clone(existing));
                 }
-                if seq == verified.saturating_add(1) {
-                    if existing.verified_sequence.fetch_max(seq, Ordering::AcqRel) < seq {
-                        existing.record_covered_source(loads);
-                    }
+                let latest = existing.latest_sequence();
+                if seq == latest.saturating_add(1) {
+                    existing.extend_coverage(latest, seq, loads);
+                    return Some(Arc::clone(existing));
+                }
+                if seq > latest && existing.record_extra_interval(seq, seq, loads) {
                     return Some(Arc::clone(existing));
                 }
             }
@@ -1351,6 +1478,56 @@ impl PoolOverflowIndex {
         let _ = self.inner.apply_under_lock(None, Some(loads));
     }
 
+    /// Returns `true` when `candidate` is strictly newer than `current` on the same load stream.
+    #[inline]
+    #[must_use]
+    pub fn is_newer_loads(candidate: &LoadSnapshot, current: &LoadSnapshot) -> bool {
+        let (ps, pseq) = current.stream_sequence();
+        let (cs, cseq) = candidate.stream_sequence();
+        cs != 0 && ps == cs && cseq > pseq
+    }
+
+    /// Returns a live [`LoadSnapshot`] for this index's current snapshot, if still held.
+    pub fn current_loads(&self) -> Option<Arc<LoadSnapshot>> {
+        self.inner.snapshot.load_full()?.live_source()
+    }
+
+    /// Non-blocking request-path lookup returning retirement status alongside a matched snapshot.
+    pub fn snapshot_for_status(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        loads: Option<&Arc<LoadSnapshot>>,
+    ) -> SnapshotLookup {
+        let cached = self.inner.snapshot.load_full();
+        if let Some(existing) = cached.as_ref() {
+            if existing.covers(loads) {
+                return SnapshotLookup::Matched(Arc::clone(existing));
+            }
+            if let Some(ret) = self.inner.find_retained(loads) {
+                return SnapshotLookup::Matched(ret);
+            }
+            if let Some(loads) = loads {
+                if self.inner.try_skip_unrelated(existing, loads) {
+                    return SnapshotLookup::Matched(Arc::clone(existing));
+                }
+                let (stream, seq) = loads.stream_sequence();
+                if stream != 0
+                    && existing.source_stream == stream
+                    && seq < existing.latest_sequence()
+                {
+                    if existing.covers(Some(loads)) {
+                        return SnapshotLookup::Matched(Arc::clone(existing));
+                    }
+                    return SnapshotLookup::Retired;
+                }
+            }
+        }
+        let Some(_guard) = self.inner.update_lock.try_lock() else {
+            return SnapshotLookup::Unavailable;
+        };
+        self.inner.apply_under_lock(Some(workers), loads)
+    }
+
     /// Non-blocking request-path lookup of a [`PoolOverflowSnapshot`] pinned to `loads`. Never
     /// waits on an in-progress build and never returns a snapshot from a different load generation.
     pub fn snapshot_for(
@@ -1358,27 +1535,10 @@ impl PoolOverflowIndex {
         workers: &[Arc<dyn Worker>],
         loads: Option<&Arc<LoadSnapshot>>,
     ) -> Option<Arc<PoolOverflowSnapshot>> {
-        let cached = self.inner.snapshot.load_full();
-        if let Some(existing) = cached.as_ref() {
-            if existing.covers(loads) {
-                return Some(Arc::clone(existing));
-            }
-            if let Some(ret) = self.inner.find_retained(loads) {
-                return Some(ret);
-            }
-            if let Some(loads) = loads {
-                if self.inner.try_skip_unrelated(existing, loads) {
-                    return Some(Arc::clone(existing));
-                }
-                let (stream, seq) = loads.stream_sequence();
-                if stream != 0 && existing.source_stream == stream && seq < existing.source_sequence
-                {
-                    return None;
-                }
-            }
+        match self.snapshot_for_status(workers, loads) {
+            SnapshotLookup::Matched(snap) => Some(snap),
+            SnapshotLookup::Retired | SnapshotLookup::Unavailable => None,
         }
-        let _guard = self.inner.update_lock.try_lock()?;
-        self.inner.apply_under_lock(Some(workers), loads)
     }
 }
 
@@ -2200,7 +2360,13 @@ mod tests {
 
         // Draining off-path via `sync_loads` must refresh only deferred worker 0, never locking
         // unrelated worker 1 whose `worker_lock` is still held.
+        let refreshes_before = snap.refresh_count.load(Ordering::Relaxed);
         index.sync_loads(&loads);
+        assert_eq!(
+            snap.refresh_count.load(Ordering::Relaxed),
+            refreshes_before + 1,
+            "sync_loads must refresh exactly the one deferred worker while worker 1 stays locked"
+        );
         drop(wlock1);
         assert_eq!(roster.flags.pending_init.load(Ordering::Acquire), 0);
         assert_eq!(
@@ -2213,8 +2379,10 @@ mod tests {
     fn coalesced_pool_changing_delta_does_not_cover_skipped_generation() {
         let registry = Arc::new(WorkerRegistry::<RoutingSnapshot>::new());
         let d0 = make_worker("grpc://ov-coal-d0:39680", WorkerType::Decode);
+        let unrelated = make_worker("grpc://ov-coal-other:39681", WorkerType::Prefill);
         let workers = vec![Arc::clone(&d0)];
         registry.register(Arc::clone(&d0)).unwrap();
+        registry.register(Arc::clone(&unrelated)).unwrap();
 
         let state = LoadState::new(Arc::clone(&registry));
         let gen1 = publish_worker_load(&state, &d0, load_resp(800, 1, 0));
@@ -2232,27 +2400,54 @@ mod tests {
             snap1.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(true)
         );
+        let builds_before = index.inner.build_count.load(Ordering::Relaxed);
+        let refreshes_before = snap1.refresh_count.load(Ordering::Relaxed);
 
-        // Coalesce 100 -> 800 without indexing gen2 (KV 100): indexing gen3 (KV 800) must start a
-        // fresh snapshot rather than extending snap1's verified range across gen2.
+        // Coalesce 800 -> 100 -> 800 without indexing gen2 (KV 100): gen3 shares snap1 via a
+        // separate coverage interval with zero rebuilds or runtime refreshes while excluding gen2.
         let gen2 = publish_worker_load(&state, &d0, load_resp(100, 0, 0));
         let gen3 = publish_worker_load(&state, &d0, load_resp(800, 1, 0));
         let snap3 = index.snapshot_for(&workers, Some(&gen3)).unwrap();
         assert!(
-            !Arc::ptr_eq(&snap3, &snap1),
-            "multi-generation pool-changing delta returning to old values must publish a fresh snapshot"
+            Arc::ptr_eq(&snap3, &snap1),
+            "coalesced unchanged endpoints must share snapshot state via separate coverage intervals"
+        );
+        assert_eq!(
+            index.inner.build_count.load(Ordering::Relaxed),
+            builds_before
+        );
+        assert_eq!(
+            snap1.refresh_count.load(Ordering::Relaxed),
+            refreshes_before
+        );
+        assert!(snap1.covers(Some(&gen1)));
+        assert!(!snap1.covers(Some(&gen2)));
+        assert!(snap1.covers(Some(&gen3)));
+        assert!(matches!(
+            index.snapshot_for_status(&workers, Some(&gen2)),
+            SnapshotLookup::Retired
+        ));
+
+        // Unrelated gen4 extends the post-gap interval [3, 4] without swallowing skipped gen2.
+        let gen4_unrelated = publish_worker_load(&state, &unrelated, load_resp(50, 0, 0));
+        let snap4u = index.snapshot_for(&workers, Some(&gen4_unrelated)).unwrap();
+        assert!(Arc::ptr_eq(&snap4u, &snap1));
+        assert_eq!(
+            index.inner.build_count.load(Ordering::Relaxed),
+            builds_before
         );
         assert!(!snap1.covers(Some(&gen2)));
-        assert!(!snap3.covers(Some(&gen2)));
-        assert!(index.snapshot_for(&workers, Some(&gen2)).is_none());
+        assert!(snap1.covers(Some(&gen4_unrelated)));
 
-        // Advance to gen4 (KV 200) and drop gen1 while keeping gen3: gen2 must remain uncovered.
-        let gen4 = publish_worker_load(&state, &d0, load_resp(200, 0, 0));
+        // Advance to gen5 (KV 200) and drop gen1 while keeping gen3: gen2 must remain uncovered.
+        let gen5 = publish_worker_load(&state, &d0, load_resp(200, 0, 0));
         drop(gen1);
+        drop(gen4_unrelated);
         drop(snap1);
-        let snap4 = index.snapshot_for(&workers, Some(&gen4)).unwrap();
+        drop(snap4u);
+        let snap5 = index.snapshot_for(&workers, Some(&gen5)).unwrap();
         assert_eq!(
-            snap4.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+            snap5.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
             Some(false)
         );
         assert!(
@@ -2309,10 +2504,19 @@ mod tests {
         // stale pressure state.
         for (i, snap) in snaps.iter().enumerate().take(5) {
             assert_eq!(
+                snap.pressure_status(OverflowScope::All, &[], &[], PrefillVerdicts::None),
+                PressureStatus::Retired,
+                "retired handle {i} must report Retired"
+            );
+            assert_eq!(
                 snap.is_pressured(OverflowScope::All, &[], &[], PrefillVerdicts::None),
                 None,
                 "retired handle {i} must invalidate pressure reads"
             );
+            assert!(matches!(
+                index.snapshot_for_status(&workers, Some(&gens[i])),
+                SnapshotLookup::Retired
+            ));
             assert!(index.snapshot_for(&workers, Some(&gens[i])).is_none());
         }
         for (i, snap) in snaps.iter().enumerate().skip(5) {

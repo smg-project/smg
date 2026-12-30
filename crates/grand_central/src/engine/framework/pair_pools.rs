@@ -5,7 +5,7 @@ use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
 use smg_worker::{
     identity::basic::Worker,
-    overflow::{OverflowTarget, PoolOverflowSnapshot, PrefillVerdicts},
+    overflow::{OverflowTarget, PoolOverflowSnapshot, PrefillVerdicts, PressureStatus},
 };
 
 #[cfg(feature = "in-process")]
@@ -33,6 +33,7 @@ pub(crate) struct OverflowLookup<'a> {
     pub(crate) records: &'a PoolRecords,
     pub(crate) workers: &'a [Arc<dyn Worker>],
     pub(crate) snapshot: Option<&'a PoolOverflowSnapshot>,
+    pub(crate) retired: bool,
     /// Original pre-`vetoes::written` side masks so scoped profiles keep request vetoes.
     pub(crate) stalled: &'a [u32],
     pub(crate) held: &'a [u32],
@@ -42,8 +43,13 @@ pub(crate) struct OverflowLookup<'a> {
 #[cfg(feature = "in-process")]
 impl<'a> OverflowLookup<'a> {
     #[inline]
-    pub(crate) fn is_pressured(self, cx: &Constraints<'_>) -> Option<bool> {
-        let snapshot = self.snapshot?;
+    pub(crate) fn pressure_status(self, cx: &Constraints<'_>) -> PressureStatus {
+        if self.retired {
+            return PressureStatus::Retired;
+        }
+        let Some(snapshot) = self.snapshot else {
+            return PressureStatus::Fallback;
+        };
         let scope = self.records.overflow_scope(cx.places);
         let stalled = if self.stalled.is_empty() {
             cx.stalled
@@ -55,7 +61,7 @@ impl<'a> OverflowLookup<'a> {
         } else {
             self.held
         };
-        snapshot.is_pressured(scope, stalled, held, self.prefill_verdicts)
+        snapshot.pressure_status(scope, stalled, held, self.prefill_verdicts)
     }
 
     #[inline]
@@ -112,6 +118,8 @@ pub(crate) struct PairOverflow<'a> {
     pub(crate) overflow_prompt_tokens: Option<u32>,
     #[cfg(feature = "in-process")]
     pub(crate) local_admits: Option<LocalAdmits<'a>>,
+    #[cfg(feature = "in-process")]
+    pub(crate) retry_on_retired: bool,
 }
 
 /// Open prefills and decodes, each row carrying its [`Candidate::pair_class`].

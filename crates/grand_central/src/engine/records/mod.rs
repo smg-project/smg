@@ -26,9 +26,11 @@ use std::{
 use arc_swap::{ArcSwapOption, Guard};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
+#[cfg(all(test, feature = "in-process"))]
+use smg_worker::overflow::PoolOverflowSnapshot;
 #[cfg(feature = "in-process")]
 use smg_worker::overflow::{
-    OverflowScope, OverflowSideRule, PoolOverflowIndex, PoolOverflowRoster, PoolOverflowSnapshot,
+    OverflowScope, OverflowSideRule, PoolOverflowIndex, PoolOverflowRoster,
 };
 use smg_worker::{
     identity::basic::{BasicWorker, Worker},
@@ -1102,6 +1104,18 @@ impl PoolRecords {
     }
 
     #[cfg(feature = "in-process")]
+    pub(crate) fn overflow_snapshot_status(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        loads: Option<&Arc<LoadSnapshot>>,
+    ) -> smg_worker::overflow::SnapshotLookup {
+        match self.overflow_index() {
+            Some(index) => index.snapshot_for_status(workers, loads),
+            None => smg_worker::overflow::SnapshotLookup::Unavailable,
+        }
+    }
+
+    #[cfg(all(test, feature = "in-process"))]
     pub(crate) fn overflow_snapshot(
         &self,
         workers: &[Arc<dyn Worker>],

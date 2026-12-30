@@ -79,7 +79,8 @@ pub(crate) mod limits;
 mod pair;
 #[cfg(all(test, feature = "in-process"))]
 pub(crate) use pair::{
-    ranked_overflow_scans_for_test, reset_ranked_overflow_scans_for_test, MAX_RANKED_SCANS_FOR_TEST,
+    ranked_overflow_scans_for_test, reset_ranked_overflow_scans_for_test,
+    set_before_pd_overflow_hook_for_test, MAX_RANKED_SCANS_FOR_TEST,
 };
 pub(crate) mod pair_classes;
 mod pair_pools;
@@ -1090,6 +1091,8 @@ pub struct Scratch {
     /// source, so a decision that sets `single.turned` sets this key too.
     #[cfg(feature = "in-process")]
     prefill_key: u32,
+    #[cfg(feature = "in-process")]
+    overflow_retired: bool,
 }
 
 /// The list a decision shed its request over, by the decision's own word
@@ -1953,6 +1956,18 @@ impl Buffers {
 impl Scratch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn set_overflow_retired(&mut self, retired: bool) {
+        self.overflow_retired = retired;
+    }
+
+    #[cfg(feature = "in-process")]
+    #[inline(always)]
+    pub(crate) fn take_overflow_retired(&mut self) -> bool {
+        std::mem::replace(&mut self.overflow_retired, false)
     }
 
     #[cfg(any(test, feature = "in-process"))]

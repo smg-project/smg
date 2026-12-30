@@ -20,7 +20,7 @@ use crate::engine::view::{FixedFacts, Phase};
 #[derive(Clone)]
 enum ListMeta {
     Summary(Arc<PoolRoutingSummary>),
-    SummaryWithOverflow(Box<(Arc<PoolRoutingSummary>, Arc<PoolOverflowRoster>)>),
+    SummaryWithOverflow(Box<(Arc<PoolRoutingSummary>, Option<Arc<PoolOverflowRoster>>)>),
     Members(Box<DecodeMembers>),
     MembersWithOverflow(Box<(DecodeMembers, Arc<PoolOverflowRoster>)>),
     Overflow(Arc<PoolOverflowRoster>),
@@ -76,7 +76,16 @@ impl ListCell {
         summary: Option<Arc<PoolRoutingSummary>>,
     ) -> Self {
         match summary {
-            Some(summary) => Self::with_summary(Some(summary)),
+            Some(summary) => {
+                let mut cell = Self::with_summary(Some(summary));
+                if cell
+                    .overflow_roster()
+                    .is_some_and(|roster| !roster.covers(workers))
+                {
+                    cell = cell.with_overflow_roster(PoolOverflowRoster::from_workers(workers));
+                }
+                cell
+            }
             None => Self::with_members(None, DecodeMembers::from_workers(workers)),
         }
     }
@@ -112,14 +121,32 @@ impl ListCell {
                 {
                     Some(ListMeta::Summary(summary))
                 } else {
-                    Some(ListMeta::SummaryWithOverflow(Box::new((summary, roster))))
+                    Some(ListMeta::SummaryWithOverflow(Box::new((
+                        summary,
+                        Some(roster),
+                    ))))
                 }
             }
-            (Some(ListMeta::SummaryWithOverflow(mut pair)), Some(roster)) => {
-                pair.1 = roster;
-                Some(ListMeta::SummaryWithOverflow(pair))
+            (Some(ListMeta::Summary(summary)), None) => {
+                if summary.overflow_roster().is_some() {
+                    Some(ListMeta::SummaryWithOverflow(Box::new((summary, None))))
+                } else {
+                    Some(ListMeta::Summary(summary))
+                }
             }
-            (Some(ListMeta::SummaryWithOverflow(pair)), None) => Some(ListMeta::Summary(pair.0)),
+            (Some(ListMeta::SummaryWithOverflow(mut pair)), roster) => {
+                let matches_summary = match (pair.0.overflow_roster(), roster.as_ref()) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if matches_summary {
+                    Some(ListMeta::Summary(pair.0))
+                } else {
+                    pair.1 = roster;
+                    Some(ListMeta::SummaryWithOverflow(pair))
+                }
+            }
             (Some(ListMeta::Members(members)), Some(roster)) => {
                 Some(ListMeta::MembersWithOverflow(Box::new((*members, roster))))
             }
@@ -142,7 +169,7 @@ impl ListCell {
     #[must_use]
     pub fn overflow_roster(&self) -> Option<&Arc<PoolOverflowRoster>> {
         match &self.1 {
-            Some(ListMeta::SummaryWithOverflow(pair)) => Some(&pair.1),
+            Some(ListMeta::SummaryWithOverflow(pair)) => pair.1.as_ref(),
             Some(ListMeta::MembersWithOverflow(pair)) => Some(&pair.1),
             Some(ListMeta::Overflow(roster)) => Some(roster),
             Some(ListMeta::Summary(summary)) => summary.overflow_roster(),
@@ -565,15 +592,10 @@ impl PublishedList {
         self.cell.summary()
     }
 
-    /// Attaches a pre-built overflow roster covering `self.workers()`.
+    /// Attaches a pre-built overflow roster covering `self.workers()`, rejecting mismatched ones.
     #[must_use]
     pub fn with_overflow_roster(mut self, roster: Option<Arc<PoolOverflowRoster>>) -> Self {
-        debug_assert!(
-            roster
-                .as_ref()
-                .is_none_or(|roster| roster.covers(&self.workers)),
-            "a list's overflow roster must cover its workers"
-        );
+        let roster = roster.filter(|roster| roster.covers(&self.workers));
         self.cell = self.cell.with_overflow_roster(roster);
         self
     }
