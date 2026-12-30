@@ -2,7 +2,7 @@ mod built;
 mod segment;
 mod structural;
 
-use std::{collections::HashMap, fs};
+use std::{cell::Cell, collections::HashMap, fs};
 
 use serde_json::json;
 use tempfile::TempDir;
@@ -15,6 +15,18 @@ use crate::{
     traits::{Decoder as _, Encoder as _, Tokenizer as _},
     HuggingFaceTokenizer,
 };
+
+thread_local! {
+    static V41_RESOLVE_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(super) fn count_v41_resolve() {
+    V41_RESOLVE_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+pub(super) fn take_v41_resolve_calls() -> usize {
+    V41_RESOLVE_CALLS.with(|c| c.replace(0))
+}
 
 const MIN_TOKENIZER_JSON: &str = r#"{
     "version": "1.0",
@@ -889,12 +901,13 @@ fn settling_a_normalized_tie_keeps_decoding_and_leaves_other_vocabularies_alone(
     );
 }
 
-/// The DeepSeek V4 encoder port stands in for the encoder module those
-/// checkpoints ship in place of a chat template. A checkpoint of the
-/// architecture that ships a template of its own renders through the
-/// template, as the engine's own renderer does.
+/// The architecture alone picks the renderer, as vLLM's and SGLang's servers
+/// pick it: a DeepSeek V4 checkpoint renders with the V4 encoder even when it
+/// ships a chat template of its own (`HuggingFaceTB/nanowhale-100m` writes
+/// DeepSeek-V3's turns there). Before, a template's presence alone switched
+/// the checkpoint to it.
 #[test]
-fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
+fn a_v4_architecture_checkpoint_renders_with_the_encoder_even_beside_a_template() {
     let temp = TempDir::new().unwrap();
     let tokenizer_path = temp.path().join("tokenizer.json");
     fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
@@ -904,14 +917,12 @@ fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
             .to_string(),
     )
     .unwrap();
-    assert!(matches!(
-        detect_renderer_from_config(temp.path(), false),
-        Renderer::DeepseekV4
-    ));
-    assert!(matches!(
-        detect_renderer_from_config(temp.path(), true),
-        Renderer::Jinja
-    ));
+    for has_template in [false, true] {
+        assert!(matches!(
+            detect_renderer_from_config(temp.path(), has_template),
+            Renderer::DeepseekV4
+        ));
+    }
 
     fs::write(
         temp.path().join("chat_template.jinja"),
@@ -919,14 +930,90 @@ fn a_v4_architecture_checkpoint_with_its_own_template_renders_through_it() {
     )
     .unwrap();
     let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
-    assert_eq!(
+    let encoded = tokenizer
+        .apply_chat_template(
+            &[json!({"role": "user", "content": "Hi"})],
+            ChatTemplateParams::default(),
+        )
+        .unwrap();
+    assert!(encoded.contains("<｜User｜>Hi"), "{encoded}");
+}
+
+/// A replacement chat template on a GLM-5.3 checkpoint picks the renderer,
+/// as the load's template does: another template renders through Jinja,
+/// and GLM-5.3's own template brings GLM-5.3's encoder back.
+#[test]
+fn a_glm53_replacement_template_picks_the_renderer() {
+    const GLM53: &str = include_str!("../../../tests/fixtures/glm53/chat_template.jinja");
+    const PLAIN: &str = "{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}";
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("config.json"),
+        json!({"architectures": ["GlmMoeDsaForCausalLM"], "model_type": "glm_moe_dsa"}).to_string(),
+    )
+    .unwrap();
+    fs::write(temp.path().join("chat_template.jinja"), GLM53).unwrap();
+    let load = || HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    let render = |tokenizer: &HuggingFaceTokenizer| {
         tokenizer
             .apply_chat_template(
                 &[json!({"role": "user", "content": "Hi"})],
-                ChatTemplateParams::default()
+                ChatTemplateParams::default(),
             )
+            .unwrap()
+    };
+
+    let mut tokenizer = load();
+    assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
+    tokenizer.set_chat_template(PLAIN.into()).unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Jinja));
+    assert_eq!(render(&tokenizer), "<user>Hi");
+    tokenizer.set_chat_template(GLM53.into()).unwrap();
+    assert!(matches!(tokenizer.renderer, Renderer::Glm53(_)));
+}
+
+/// A configuration that names only a `tool_use` template takes the
+/// processor's `chat_template.json` beside it as its default: the engine's
+/// server renders a request without tools through the processor's template
+/// and one with tools through `tool_use`, and so does the tokenizer.
+#[test]
+fn a_tool_use_only_checkpoint_takes_the_processor_template_as_its_default() {
+    let temp = TempDir::new().unwrap();
+    let tokenizer_path = temp.path().join("tokenizer.json");
+    fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+    fs::write(
+        temp.path().join("tokenizer_config.json"),
+        json!({"chat_template": [
+            {"name": "tool_use", "template": "tool_use:{{ tools | length }}"}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        temp.path().join("chat_template.json"),
+        json!({"chat_template": "processor:{{ messages[0]['content'] }}"}).to_string(),
+    )
+    .unwrap();
+    let messages = [json!({"role": "user", "content": "Hi"})];
+    let tools = [json!({"type": "function", "function": {"name": "f", "parameters": {}}})];
+    let with_tools = || ChatTemplateParams {
+        tools: Some(&tools),
+        ..Default::default()
+    };
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    assert_eq!(
+        tokenizer
+            .apply_chat_template(&messages, ChatTemplateParams::default())
             .unwrap(),
-        "<user>Hi"
+        "processor:Hi"
+    );
+    assert_eq!(
+        tokenizer
+            .apply_chat_template(&messages, with_tools())
+            .unwrap(),
+        "tool_use:1"
     );
 }
 
@@ -1428,4 +1515,373 @@ fn ids_read_at_the_load_ask_the_model_only_across_a_gap() {
             );
         }
     }
+}
+
+/// The DeepSeek V4 and V4.1 renderers write the request's response format
+/// (the gateway's `response_format` kwarg) as the encoder's
+/// `## Response Format:` block after the tools on the system message that
+/// carries them, or, without tools, on a system message at the very start
+/// (V4 puts both there in any case). The prompts compared whole (thinking off) are DeepSeek's API's
+/// for these requests (deepseek-recipe 0.2.3, whose prompt token counts the
+/// live API matched); the other checks pin where the block goes.
+/// V4 writes nothing for a `json_object`, for which the API writes a sentence
+/// of its own, and V3.2, which the API does not serve, writes nothing at all;
+/// nor does a `text` format, a `null` kwarg or an empty schema.
+#[test]
+fn the_deepseek_renderers_write_the_requests_response_format() {
+    let render = |config: &serde_json::Value,
+                  messages: &[serde_json::Value],
+                  tools: Option<&[serde_json::Value]>,
+                  format: Option<serde_json::Value>,
+                  thinking: Option<bool>|
+     -> String {
+        let temp = TempDir::new().unwrap();
+        let tokenizer_path = temp.path().join("tokenizer.json");
+        fs::write(&tokenizer_path, MIN_TOKENIZER_JSON).unwrap();
+        fs::write(temp.path().join("config.json"), config.to_string()).unwrap();
+        let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+        let kwargs: HashMap<String, serde_json::Value> = format
+            .into_iter()
+            .map(|format| ("response_format".to_string(), format))
+            .collect();
+        tokenizer
+            .apply_chat_template(
+                messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    thinking,
+                    tools,
+                    template_kwargs: Some(&kwargs),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let block = |schema: &str| {
+        format!(
+            "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
+        )
+    };
+    let schema =
+        r#"{"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}"#;
+    let json_schema = json!({"type": "json_schema", "json_schema": {
+        "name": "answer",
+        "schema": {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+    }});
+    let json_object = json!({"type": "json_object"});
+    let v41 = json!({"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"});
+    let v4 = json!({"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"});
+    let v32 = json!({"architectures": ["DeepseekV32ForCausalLM"], "model_type": "deepseek_v32"});
+    let user = [json!({"role": "user", "content": "USR1 json"})];
+    let system_user = [
+        json!({"role": "system", "content": "SYS1 json"}),
+        json!({"role": "user", "content": "USR2 json"}),
+    ];
+    let off = Some(false);
+
+    // DeepSeek's API's prompts.
+    assert_eq!(
+        render(&v41, &user, None, Some(json_object.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
+            block(r#"{"type": "json_object"}"#)
+        )
+    );
+    assert_eq!(
+        render(&v41, &user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+    assert_eq!(
+        render(&v41, &system_user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>SYS1 json{}<｜User｜>USR2 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+    assert_eq!(
+        render(&v4, &user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜>{}<｜User｜>USR1 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+    assert_eq!(
+        render(&v4, &system_user, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜>SYS1 json{}<｜User｜>USR2 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+
+    // With thinking on, the block still ends the system message, after
+    // V4.1's effort line.
+    for config in [&v41, &v4] {
+        let text = render(config, &user, None, Some(json_schema.clone()), None);
+        assert!(
+            text.contains(&format!("{}<｜User｜>USR1 json", block(schema))),
+            "{config}: {text}"
+        );
+    }
+    let text = render(&v41, &user, None, Some(json_schema.clone()), None);
+    let effort_at = text.find("Reasoning Effort").expect("V4.1's effort line");
+    let format_at = text.find("## Response Format:").expect("the format block");
+    assert!(effort_at < format_at, "{text}");
+
+    // With tools, the block follows them on the same system message, also
+    // where V4.1's first system message stands past the conversation's start.
+    let tool = [
+        json!({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}),
+    ];
+    for config in [&v41, &v4] {
+        let text = render(config, &user, Some(&tool), Some(json_schema.clone()), off);
+        let tools_at = text.find("get_weather").expect("the tools block");
+        let format_at = text.find("## Response Format:").expect("the format block");
+        assert!(tools_at < format_at, "{config}: {text}");
+        assert!(
+            text.contains(&format!("{}<｜User｜>", block(schema))),
+            "{config}: {text}"
+        );
+    }
+    let later_system = [
+        json!({"role": "user", "content": "USR1 json"}),
+        json!({"role": "system", "content": "SYS2 json"}),
+        json!({"role": "user", "content": "USR3 json"}),
+    ];
+    let text = render(
+        &v41,
+        &later_system,
+        Some(&tool),
+        Some(json_schema.clone()),
+        off,
+    );
+    let system_at = text.find("<｜System｜>SYS2 json").expect("the system turn");
+    let tools_at = text.find("get_weather").expect("the tools block");
+    let format_at = text.find("## Response Format:").expect("the format block");
+    assert!(system_at < tools_at && tools_at < format_at, "{text}");
+    assert!(
+        text.contains(&format!("{}<｜User｜>USR3 json", block(schema))),
+        "{text}"
+    );
+
+    // Without tools, V4.1's block goes on a system message at the very
+    // start, an empty one put first, even where the conversation holds a
+    // system message further on: DeepSeek's API's prompt.
+    assert_eq!(
+        render(&v41, &later_system, None, Some(json_schema.clone()), off),
+        format!(
+            "<｜begin▁of▁sentence｜><｜System｜>{}<｜User｜>USR1 json<｜System｜>SYS2 json\
+             <｜User｜>USR3 json<｜Assistant｜></think>",
+            block(schema)
+        )
+    );
+
+    // Nothing is written for V4's JSON object or for V3.2.
+    assert_eq!(
+        render(&v4, &user, None, Some(json_object.clone()), off),
+        "<｜begin▁of▁sentence｜><｜User｜>USR1 json<｜Assistant｜></think>"
+    );
+    let v32_text = render(&v32, &user, Some(&tool), Some(json_schema.clone()), off);
+    assert!(v32_text.contains("get_weather"), "{v32_text}");
+    assert!(!v32_text.contains("## Response Format"), "{v32_text}");
+
+    // A text format, a `null` kwarg and an empty schema render the prompt of
+    // the request without one, no system turn added: a conversation that
+    // opens with an assistant turn shows one on V4 too, which writes no
+    // system token.
+    let empty_schema =
+        json!({"type": "json_schema", "json_schema": {"name": "answer", "schema": {}}});
+    let assistant_first = [
+        json!({"role": "assistant", "content": "ANS1 json"}),
+        json!({"role": "user", "content": "USR2 json"}),
+    ];
+    for config in [&v41, &v4] {
+        for messages in [&user[..], &assistant_first[..]] {
+            let plain = render(config, messages, None, None, off);
+            for format in [json!({"type": "text"}), json!(null), empty_schema.clone()] {
+                assert_eq!(
+                    render(config, messages, None, Some(format.clone()), off),
+                    plain,
+                    "{config} {format}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn encoder_core_encode_segments_rolls_back_mid_piece_fallback() {
+    use tokenizers::AddedVocabulary;
+
+    use crate::{
+        encoders::PromptSegment,
+        huggingface::EncoderCore,
+        native::{byte_level_tokenizer_without_0x7f, NativeEncoder},
+    };
+
+    // Native encoder has no `<unk>` in vocab so `model.tokenize` declines `0x7F` mid-piece
+    // after `"ok"` writes `[111, 107]`; the plain fallback tokenizer has `<unk> = 256` and
+    // succeeds, covering decline -> truncate rollback -> successful fallback append.
+    let hf_declining = byte_level_tokenizer_without_0x7f(Some("<missing>"), false, &["<|ctl|>"]);
+    let native = NativeEncoder::from_tokenizer(&hf_declining).unwrap();
+    let core = EncoderCore::new(hf_declining, Some(native), None, None, None, None);
+    let mut plain_fallback = byte_level_tokenizer_without_0x7f(Some("<unk>"), true, &[]);
+    plain_fallback.with_added_vocabulary(AddedVocabulary::new());
+    core.plain
+        .set(plain_fallback)
+        .expect("seed succeeding plain fallback");
+
+    // Verify up front that the native session genuinely declines `"ok \x7F"` and rolls back.
+    {
+        let mut probe = vec![99u32];
+        let mut session = core
+            .native
+            .as_ref()
+            .expect("native encoder")
+            .open_piece_session(32);
+        assert!(
+            session
+                .encode_into(
+                    Some(core.tokenizer.get_model()),
+                    "ok \x7F",
+                    false,
+                    false,
+                    &mut probe
+                )
+                .is_err(),
+            "native session must decline 0x7F so encode_segments takes the fallback"
+        );
+        assert_eq!(probe, [99], "native rollback must restore prefix");
+    }
+
+    let cases: [(&str, [PromptSegment; 5], &[u32]); 3] = [
+        (
+            "first",
+            [
+                PromptSegment::text("ok \x7F"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("ab"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("cd"),
+            ],
+            &[111, 107, 32, 256, 257, 97, 98, 257, 99, 100],
+        ),
+        (
+            "middle",
+            [
+                PromptSegment::text("ab"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("ok \x7F"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("cd"),
+            ],
+            &[97, 98, 257, 111, 107, 32, 256, 257, 99, 100],
+        ),
+        (
+            "last",
+            [
+                PromptSegment::text("ab"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("cd"),
+                PromptSegment::control("<|ctl|>"),
+                PromptSegment::text("ok \x7F"),
+            ],
+            &[97, 98, 257, 99, 100, 257, 111, 107, 32, 256],
+        ),
+    ];
+    for (pos, segs, want) in cases {
+        let got = core.encode_segments(&segs).unwrap();
+        assert_eq!(got, want, "hf encode_segments fallback rollback at {pos}");
+    }
+
+    // Without a succeeding fallback tokenizer, encode_plain returns Err and keeps the prefix.
+    let hf_no_unk = byte_level_tokenizer_without_0x7f(Some("<missing>"), false, &[]);
+    let nat_no_unk = NativeEncoder::from_tokenizer(&hf_no_unk).unwrap();
+    let core_no_unk = EncoderCore::new(hf_no_unk, Some(nat_no_unk), None, None, None, None);
+    for (pos, prefix) in [
+        ("first", &[][..]),
+        ("middle", &[97u32, 98][..]),
+        ("last", &[97u32, 98, 99, 100][..]),
+    ] {
+        let mut ids = prefix.to_vec();
+        let mut session = core_no_unk
+            .native
+            .as_ref()
+            .map(|n| n.open_piece_session(32));
+        let err = core_no_unk.encode_plain(session.as_mut(), "ok \x7F", false, &mut ids);
+        assert!(err.is_err(), "hf encode_plain must decline 0x7F at {pos}");
+        assert_eq!(ids, prefix, "hf encode_plain rollback at {pos}");
+    }
+}
+
+#[test]
+fn encode_segments_nfc_decomposed_after_control_matches_plain_tokenizer() {
+    use tokenizers::{
+        decoders::byte_level::ByteLevel as HfByteLevelDecoder,
+        models::bpe::{Vocab, BPE},
+        normalizers::{unicode::NFC, NormalizerWrapper},
+        pre_tokenizers::byte_level::ByteLevel as HfByteLevelPre,
+        AddedToken, Tokenizer as HfTokenizer,
+    };
+
+    use crate::{encoders::PromptSegment, huggingface::EncoderCore, native::NativeEncoder};
+
+    let mut vocab = Vocab::default();
+    let mut byte_chars = ['\0'; 256];
+    let mut next_escape = 0x100u32;
+    for b in 0u8..=255 {
+        let ch = if (b'!'..=b'~').contains(&b)
+            || (0xA1..=0xAC).contains(&b)
+            || (0xAE..=0xFF).contains(&b)
+        {
+            char::from(b)
+        } else {
+            let c = char::from_u32(next_escape).unwrap();
+            next_escape += 1;
+            c
+        };
+        byte_chars[usize::from(b)] = ch;
+        vocab.insert(ch.to_string(), u32::from(b));
+    }
+    // UTF-8 for NFC `"\u{e9}"` is `[0xC3, 0xA9]`: merge those two bytes into id 257 so NFC
+    // normalization of decomposed `"e\u{301}x"` produces `[257, b'x']`, distinct from raw bytes.
+    let c3 = byte_chars[0xC3].to_string();
+    let a9 = byte_chars[0xA9].to_string();
+    vocab.insert("<|ctl|>".to_owned(), 256);
+    vocab.insert(format!("{c3}{a9}"), 257);
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab, vec![(c3, a9)])
+        .build()
+        .unwrap();
+    let mut hf = HfTokenizer::new(bpe);
+    let _ = hf.with_normalizer(Some(NormalizerWrapper::NFC(NFC)));
+    hf.with_pre_tokenizer(Some(HfByteLevelPre::new(false, true, true)));
+    hf.with_decoder(Some(HfByteLevelDecoder::new(false, true, true)));
+    let _ = hf.add_special_tokens([AddedToken::from("<|ctl|>", true)]);
+
+    let native = NativeEncoder::from_tokenizer(&hf).expect("NFC ByteLevel accepted natively");
+    let core = EncoderCore::new(hf, Some(native), None, None, None, None);
+
+    let decomposed = "e\u{301}x";
+    let segs = [
+        PromptSegment::control("<|ctl|>"),
+        PromptSegment::text(decomposed),
+    ];
+    let got = core.encode_segments(&segs).unwrap();
+    assert!(
+        core.plain.get().is_none(),
+        "decomposed NFC segment must be answered natively without fallback"
+    );
+    let mut want = vec![256u32];
+    want.extend_from_slice(
+        core.plain_tokenizer(false)
+            .encode_fast(decomposed, false)
+            .unwrap()
+            .get_ids(),
+    );
+    assert_eq!(got, want, "segmented NFC encode must match plain_tokenizer");
+    assert_eq!(got, [256, 257, u32::from(b'x')], "must compose e+U+0301");
 }

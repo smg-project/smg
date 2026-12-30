@@ -135,10 +135,6 @@ mod tests {
         assert_eq!(spec.name(), "phi3_v");
     }
 
-    /// The spec builds its processor from the checkpoint's preprocessor
-    /// config: a `num_crops` of 4 yields five tiles (the global view and the
-    /// four crops) and the token count of the 672x672 HD image, where the
-    /// sixteen-crop default yields seventeen tiles and the 1344x1344 count.
     #[test]
     fn the_crop_count_is_the_preprocessor_configs_num_crops() {
         let tokenizer = TestTokenizer::new(&[("<|image|>", 555)]);
@@ -174,10 +170,6 @@ mod tests {
             "(2 * 2 + 1) * 144 + 1 + (2 + 1) * 12"
         );
         assert_eq!(processor.calculate_num_tokens(256, 256).unwrap(), 757);
-        // No crop takes no image, and a crop count whose HD width passes
-        // `u32` fits no image; a mean or std of fewer than three channels
-        // (a mean also beside no crop) and a std of zero give no values: none
-        // builds a processor, and each is the config's refusal.
         for refused in [
             r#"{"num_crops": 0}"#,
             r#"{"num_crops": 12782641}"#,
@@ -197,8 +189,6 @@ mod tests {
         }
     }
 
-    /// A checkpoint whose config names no crop count keeps the family's
-    /// sixteen-crop default.
     #[test]
     fn a_config_without_num_crops_keeps_the_sixteen_crop_default() {
         let tokenizer = TestTokenizer::new(&[("<|image|>", 555)]);

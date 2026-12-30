@@ -1,13 +1,8 @@
-//! In the panic cases the store removes the lease before the release callback.
-//! Outside a decision, a panic in that callback counts separately as a lifecycle fault.
-
 use super::*;
 
-/// Block inside the issue callback so the test controls which events overlap it.
 #[derive(Debug)]
 struct Waits {
     told: Told,
-    /// Keep the session and verdict as issued.
     issued: Arc<Mutex<Vec<Lease>>>,
     reached: std_mpsc::SyncSender<()>,
     go: Arc<Mutex<std_mpsc::Receiver<()>>>,
@@ -74,10 +69,8 @@ fn waits(
 
 type Issued = Arc<Mutex<Vec<Lease>>>;
 
-/// Receive notice of the issue callback, then send permission to resume.
 type Wait = (std_mpsc::Receiver<()>, std_mpsc::SyncSender<()>);
 
-/// The delegated `manual` rule lets the profile pick and claim a worker for a new key.
 fn keyed_waiting() -> (Bed, Issued, Wait) {
     let (bed, _, issued, wait) = staged("manual", false);
     (bed, issued, wait)
@@ -88,7 +81,6 @@ fn staged(preset: &str, bursts: bool) -> (Bed, Arc<Mutex<Calls>>, Issued, Wait) 
     (bed, told, issued, wait)
 }
 
-/// Validating both generations with the same registry preserves the waiting stage.
 fn staged_with_later(
     preset: &str,
     bursts: bool,
@@ -124,11 +116,10 @@ fn staged_with_later(
     let digest = document.digest().expect("the document digests");
     let later = AppliedSpec::validate_digested(&document, digest, &catalog, &[])
         .expect("the catalog holds the stage");
-    let bed = bed(Some(spec), true, (2, 8), []);
+    let bed = bed(Some(spec), true, (1, 8), []);
     (bed, told, issued, (at_issue, word), later)
 }
 
-/// The final budget check includes time spent in the issue callback.
 #[tokio::test]
 async fn a_decision_its_stages_issue_call_outlasts_leaves_as_busy_and_gives_its_lease_up() {
     let (mut bed, told, at_issue, word) = waiting();
@@ -176,11 +167,9 @@ fn claimed_by(lease: &Lease) -> WorkerId {
     worker
 }
 
-/// Both late cases undo the pin so the profile can place the key again.
 #[tokio::test]
 async fn a_lease_given_up_for_its_budget_or_its_span_takes_its_keys_claim_back() {
     let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
-    // The budget expires with four seconds to dispatch, or the span falls below 1 ms first.
     let rows = [
         (second, second),
         (minute, DISPATCH_TTL - Duration::from_micros(500)),
@@ -239,7 +228,6 @@ async fn a_lease_given_up_for_the_fence_keeps_its_keys_claim() {
     );
 }
 
-/// Give-up applies the queued gateway release first, leaving no lease to release again.
 #[tokio::test]
 async fn a_lease_another_hand_ended_is_told_nothing_at_the_give_up() {
     let (mut bed, told, at_issue, word) = waiting();
@@ -259,7 +247,6 @@ async fn a_lease_another_hand_ended_is_told_nothing_at_the_give_up() {
     assert_eq!(bed.store.live(GATEWAY), 0);
 }
 
-/// As with a gateway release, the stage sees the give-up only if the new spec retained it.
 #[tokio::test]
 async fn a_lease_given_up_behind_a_reload_inside_its_decision_is_told_by_the_later_document() {
     let (id, late) = (1 << 32 | 1, Some(ReleaseReason::LateDecision));
@@ -284,7 +271,6 @@ async fn a_lease_given_up_behind_a_reload_inside_its_decision_is_told_by_the_lat
     }
 }
 
-/// On an empty queue the decider drains pending frames outside the decision.
 #[tokio::test]
 async fn a_stages_call_that_panics_as_a_decider_leaves_its_work_is_a_fault_it_outlives() {
     let (mut bed, told, at_issue, word) = waits(true);
@@ -293,7 +279,6 @@ async fn a_stages_call_that_panics_as_a_decider_leaves_its_work_is_a_fault_it_ou
     at_issue
         .recv_timeout(PATIENCE)
         .expect("the stage's issue call");
-    // Hand the release during issue so the decider applies it as it stops working.
     let id = LeaseId(1 << 32 | 1);
     let hand = Hand::new(GATEWAY);
     let gone = Said::Released(None, ReleaseReason::ClientGone);
@@ -337,13 +322,11 @@ async fn a_lease_whose_answer_no_stream_took_is_given_up_where_it_is_dropped() {
         received: bed.script.taken,
         answers: answers.clone(),
     };
-    // The unread queue accepts the first answer, which keeps its lease.
     let (sender, answers) = mpsc::channel(1);
     for id in [1, 2] {
         assert!(bed.deciders.submit(job(&bed, id, &sender)).is_none());
         passed();
     }
-    // A reply on the other stream proves this model's decider has processed both jobs.
     assert_eq!(bed.submit(frame(3, 1)), None);
     passed();
     picked(&bed.answer().await);
@@ -386,8 +369,6 @@ async fn a_stages_panic_at_an_unsent_answers_give_up_is_a_fault_its_decider_outl
     at_issue
         .recv_timeout(PATIENCE)
         .expect("the stage's issue call");
-    // Fill the ring behind the gateway release during issue. The unsent answer's hand
-    // must apply that release in place, outside the decision.
     let id = LeaseId(1 << 32 | 1);
     let hand = Hand::new(GATEWAY);
     let gone = || Said::Released(None, ReleaseReason::ClientGone);
@@ -449,7 +430,6 @@ async fn a_give_up_behind_another_leases_panic_at_a_full_ring_is_still_handed() 
         bed.store.hand(&hand, LeaseId(0), gone());
     }
     word.send(()).expect("the stage waits for the case");
-    // The hand applies the first release in place. The decider takes the second after the hand.
     let (faults, waited) = (|| bed.store.lifecycle_faults(), Instant::now());
     while faults() < 2 && !*ended.borrow() {
         assert!(
@@ -486,7 +466,6 @@ fn a_refused_answers_lease_is_off_its_file_when_its_give_up_returns() {
     assert_eq!(bed.counts.faults.load(Ordering::Relaxed), 0);
 }
 
-/// The dispatch span starts at the first read. The lease reports whole ms left at the last read.
 #[tokio::test]
 async fn a_slow_decisions_lease_says_what_is_left_of_its_span_and_none_left_is_no_answer() {
     let slow = |id: u8| budgeted(frame(id, 1), DISPATCH_TTL * 2);
@@ -516,7 +495,6 @@ async fn a_slow_decisions_lease_says_what_is_left_of_its_span_and_none_left_is_n
     let answer = bed.answer().await;
     assert_eq!(busy(&answer), Reason::BudgetGoneOnArrival);
     assert_eq!(bed.counts.outlasted.load(Ordering::Relaxed), 1);
-    // A shed has no lease, so the same delay cannot exhaust a dispatch span.
     let third = second + DISPATCH_TTL - Duration::from_micros(999);
     let reads = [second, third].map(Step::At);
     bed.script.steps.lock().extend(reads);
@@ -533,7 +511,7 @@ async fn a_slow_decisions_lease_says_what_is_left_of_its_span_and_none_left_is_n
 #[tokio::test]
 async fn the_engine_that_decided_is_told_of_a_lease_and_of_its_end_at_the_dispatch_deadline() {
     let told = Arc::new(Mutex::new(Vec::new()));
-    let mut bed = bed(Some(hearing(&told, 1)), true, (2, 8), []);
+    let mut bed = bed(Some(hearing(&told, 1)), true, (1, 8), []);
     let id = |count: u64| 1 << 32 | count;
     for request in 1..=2 {
         bed.ask(frame(request, 1)).await;
@@ -546,7 +524,6 @@ async fn the_engine_that_decided_is_told_of_a_lease_and_of_its_end_at_the_dispat
         bed.script.taken
     ));
     assert_eq!(*told.lock(), [(id(1), None), (id(2), None)]);
-    // The next decision past the deadline abandons only the undispatched lease.
     let late = DISPATCH_TTL + Duration::from_secs(1);
     bed.script.steps.lock().push_back(Step::At(late));
     assert_eq!(bed.submit_at(frame(3, 1), GATEWAY, late), None);

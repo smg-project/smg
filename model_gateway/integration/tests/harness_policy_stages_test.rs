@@ -1,7 +1,3 @@
-//! Like a served gateway, the harness starts Grand Central with the active policy document and
-//! the supplied stage registry when enabled. Otherwise the classic policy handles the request.
-//! `SMG_TEST_GRAND_CENTRAL=on` overrides the configuration in these tests.
-
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -42,7 +38,6 @@ fn note(heard: &Heard, word: &'static str) {
     heard.lock().expect("the stage heard").push(word);
 }
 
-/// Subscribing to all lease events makes the engine lease each request placed with this scorer.
 #[derive(Debug)]
 struct Hears(Heard);
 
@@ -96,8 +91,6 @@ fn completion() -> CompletionRequest {
     .expect("a completion request")
 }
 
-/// Records stage events in order from gateway startup. `released` means the host gave up the
-/// lease before completion.
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
 async fn one_request(grand_central: bool) -> Vec<&'static str> {
     let heard = Heard::default();
@@ -161,8 +154,6 @@ async fn a_configuration_that_leaves_grand_central_off_starts_no_engine() {
     }
 }
 
-/// Count classic policies created from startup through registration and one request, plus
-/// calls to the classic policy's stand-in for placement under Grand Central.
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
 async fn made_by_a_gateway(config: RouterConfig, workers: Vec<MockWorkerConfig>) -> usize {
     let gateway = AppTestContext::new_with_config(config, workers).await;
@@ -185,7 +176,6 @@ async fn made_by_a_gateway(config: RouterConfig, workers: Vec<MockWorkerConfig>)
 async fn counted_by_two_gateways(grand_central: bool, [prefill, decode]: [u16; 2]) -> [usize; 2] {
     let mut single = TestRouterConfig::round_robin(0);
     single.grand_central = grand_central;
-    // A gateway's start and its one request make a large future: each is boxed.
     let single = Box::pin(made_by_a_gateway(
         single,
         vec![TestWorkerConfig::healthy(0)],
@@ -218,7 +208,6 @@ async fn a_gateway_that_runs_grand_central_makes_and_asks_no_classic_policy() {
     );
 }
 
-/// With Grand Central off, each gateway creates a default policy and a pair adds one per side.
 #[tokio::test]
 async fn a_gateway_that_leaves_grand_central_off_makes_its_classic_policies() {
     let made = if common::grand_central_forced() {

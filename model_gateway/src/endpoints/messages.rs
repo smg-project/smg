@@ -1,7 +1,5 @@
-//! On the buffered Messages path, extract headers once and reject a malformed version before
-//! reading the body. The handler checks `anthropic-beta` against the parsed body and forwards
-//! the raw headers unchanged. Requests forwarded whole bypass the handler, so the stream layer
-//! calls `MessagesHeaders::check_version` itself and skips body rules.
+//! Requests forwarded whole bypass the handler, so the stream layer must call
+//! `MessagesHeaders::check_version` itself and skips body rules.
 
 use std::borrow::Cow;
 
@@ -18,7 +16,6 @@ use openai_protocol::{
 
 use crate::routers::error as route_error;
 
-/// The public API served no dated versions before this year.
 const FIRST_VERSION_YEAR: i32 = 2023;
 
 /// The gateway checks `anthropic-version` without selecting a version. Its SDK clients omit
@@ -29,8 +26,6 @@ pub(crate) struct MessagesHeaders {
 }
 
 impl MessagesHeaders {
-    /// If present, the version must be a `YYYY-MM-DD` calendar date in 2023 or later.
-    /// The API's 400 echoes even non-ASCII input as lossy UTF-8 up to the `header_echo` limit.
     pub(crate) fn check_version(headers: &HeaderMap) -> Result<(), Response> {
         if let Some(value) = headers.get("anthropic-version") {
             let version = String::from_utf8_lossy(value.as_bytes());
@@ -56,7 +51,6 @@ impl MessagesHeaders {
         Ok(Self { betas })
     }
 
-    /// Return the beta rule's code and message in the public API's 400 response.
     pub(crate) fn validate(&self, body: &CreateMessageRequest) -> Result<(), Response> {
         validate_with_betas(body, self.betas).map_err(|refusal| {
             route_error::bad_request(

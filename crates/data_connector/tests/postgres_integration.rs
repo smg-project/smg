@@ -1,29 +1,8 @@
-//! Integration tests for the Postgres backend against a live PostgreSQL instance.
-//!
-//! Regression coverage for https://github.com/smg-project/smg/issues/1930: the
-//! `responses.input`/`responses.raw_response`, `conversations.metadata`, and
-//! `conversation_items.content` columns are native Postgres `JSON` columns.
-//! `tokio-postgres` panics with `WrongType` if a `JSON` column is fetched as
-//! `String` instead of `serde_json::Value` — these tests exercise the real
-//! read paths (`get_response`, `get_response_chain`, `get_conversation`,
-//! `get_item`) against a real server, since that panic can't be triggered
-//! through a unit test with no database.
-//!
-//! These stay opt-in (`#[ignore]`) rather than running under plain
-//! `cargo test`, since they need a real database. CI provisions a shared
-//! Postgres instance (`postgres-db` in `agentic-services.yaml`), creates a
-//! database unique to the run, and runs these with `--ignored` at the end
-//! of the `Run Rust tests` step. To run locally:
-//!
-//!   docker run -d -e POSTGRES_PASSWORD=test -e POSTGRES_DB=smg_test \
-//!       -p 5432:5432 postgres:16
-//!   DATA_CONNECTOR_TEST_POSTGRES_URL=postgres://postgres:test@localhost:5432/smg_test \
-//!       cargo test -p data-connector --test postgres_integration -- --ignored --test-threads=1
-//!
-//! `--test-threads=1` matters: each test independently calls `create_storage`,
-//! which runs `CREATE TABLE IF NOT EXISTS` and schema migrations as a side
-//! effect. Postgres doesn't serialize concurrent first-time DDL on the same
-//! table name, so running these in parallel against a fresh database races.
+//! Run with `--test-threads=1`: Postgres does not serialize concurrent first-time DDL on the same
+//! table name, so parallel tests race on a fresh database. CI sets the URL in
+//! `scripts/ci_agentic_svc_deps.sh`; without it every test returns early and passes. Run:
+//! `DATA_CONNECTOR_TEST_POSTGRES_URL=postgres://postgres:test@localhost:5432/smg_test cargo test -p
+//! data-connector --test postgres_integration -- --ignored --test-threads=1`.
 
 use std::{
     io::{Read, Write},
@@ -58,9 +37,6 @@ async fn postgres_bundle(db_url: &str) -> Result<StorageBundle, String> {
         db_url: db_url.to_string(),
         pool_max: 4,
         op_timeout_secs: PostgresConfig::default_op_timeout_secs(),
-        // The shared test database starts with no migrations applied; opt in
-        // to auto-migrate so `create_storage` doesn't require a human to run
-        // the pending migrations by hand first.
         schema: Some(SchemaConfig {
             auto_migrate: true,
             ..Default::default()
@@ -88,8 +64,6 @@ async fn store_and_get_response_round_trips_json_columns() {
         .expect("failed to initialize Postgres storage");
     let resp = bundle.response_storage;
 
-    // Mirrors the issue's repro: store an initial response, then a follow-up
-    // that continues from it via `previous_response_id`.
     let mut first = StoredResponse::new(None);
     first.input = json!(["Remember the token PG-HISTORY-TEST."]);
     first.raw_response = json!({"output": [{"type": "message", "content": "ok"}]});
@@ -106,9 +80,6 @@ async fn store_and_get_response_round_trips_json_columns() {
         .await
         .expect("store follow-up response");
 
-    // This is the exact panic path from issue #1930: fetching a response
-    // whose `input`/`raw_response` are native Postgres `JSON` columns must
-    // decode cleanly instead of panicking with `WrongType`.
     let fetched_first = resp
         .get_response(&first_id)
         .await
@@ -138,8 +109,6 @@ async fn storing_under_an_existing_id_replaces_the_row() {
         .expect("failed to initialize Postgres storage");
     let resp = bundle.response_storage;
 
-    // A background response is stored as `queued` before its work starts and
-    // once more with its terminal object, under the one id its client polls.
     let mut queued = StoredResponse::new(None);
     queued.input = json!(["write a story"]);
     queued.raw_response = json!({"id": queued.id.0, "status": "queued", "output": []});
@@ -190,9 +159,6 @@ async fn get_response_chain_walks_json_columns() {
     r3.input = json!(["third"]);
     let id3 = resp.store_response(r3).await.expect("store r3");
 
-    // The default `get_response_chain` implementation walks
-    // `previous_response_id` links via repeated `get_response()` calls, so
-    // this exercises the same JSON-column decoding for every hop.
     let chain = resp
         .get_response_chain(&id3, None)
         .await
@@ -231,9 +197,6 @@ async fn conversation_metadata_round_trips_json_column() {
         .expect("conversation should exist");
     assert_eq!(fetched.metadata, Some(metadata));
 
-    // `update_conversation` has the same String-vs-Value bind bug as
-    // `create_conversation` did — cover both setting new metadata and
-    // clearing it back to SQL NULL.
     let mut updated_metadata = serde_json::Map::new();
     updated_metadata.insert("key".to_string(), json!("updated"));
     updated_metadata.insert("nested".to_string(), json!({"count": 2}));
@@ -311,8 +274,6 @@ async fn find_response_by_output_item_queries_the_stored_output() {
         .expect("failed to initialize Postgres storage");
     let resp = bundle.response_storage;
 
-    // The lookup behind `item_reference` input items: a stored response is
-    // found by the id of any of its output items, through the JSON column.
     let mut stored = StoredResponse::new(None);
     let msg_id = format!("msg_{}", stored.id.0);
     let rs_id = format!("rs_{}", stored.id.0);
@@ -350,12 +311,6 @@ async fn find_response_by_output_item_queries_the_stored_output() {
     assert!(gone.is_none());
 }
 
-/// A responses table a deployment brings itself, with its own column names:
-/// the store's `CREATE TABLE IF NOT EXISTS` leaves it as it is, so it has
-/// only what its owner gave it. `unique_id` decides whether the mapped id
-/// column carries a unique index. Returns the connection and the task that
-/// drives it (the connection ends with the set). The table carries every core
-/// column, as one an operator created for this gateway would.
 async fn create_configured_responses_table(
     db_url: &str,
     table: &str,
@@ -386,8 +341,6 @@ async fn create_configured_responses_table(
     Ok((client, driver))
 }
 
-/// Storage over the configured table, with `id` mapped to `response_key`
-/// and `raw_response` to `payload`.
 async fn configured_table_bundle(db_url: &str, table: &str) -> Result<StorageBundle, String> {
     let mut responses = TableConfig {
         table: table.to_string(),
@@ -420,10 +373,6 @@ async fn configured_table_bundle(db_url: &str, table: &str) -> Result<StorageBun
     .await
 }
 
-/// A background response is stored as `queued` and once more with its
-/// terminal object under the one id, on a table the store did not create:
-/// the second store replaces the row whether or not the id column has a
-/// unique index, and concurrent first stores of one id leave one row.
 async fn a_configured_table_replaces_the_row_under_its_id(unique_id: bool) -> Result<(), String> {
     let Some(db_url) = test_db_url() else {
         return Ok(());
@@ -473,7 +422,6 @@ async fn a_configured_table_replaces_the_row_under_its_id(unique_id: bool) -> Re
         .get(0);
     assert_eq!(rows, 1, "one row under the id after two stores");
 
-    // Eight first stores of one fresh id at once.
     let fresh = StoredResponse::new(None);
     let mut writers = JoinSet::new();
     for writer in 0..8 {
@@ -512,21 +460,13 @@ async fn a_configured_table_with_a_unique_id_replaces_the_row_under_its_id() {
         .expect("a configured table with a unique index on the id");
 }
 
-/// What a relay in front of the database counted: the server's ReadyForQuery
-/// messages (one per round trip the client waited for) and the client's
-/// statement Close messages (a statement prepared for one use is closed
-/// afterwards; a cached one is not).
 struct RoundTripMeter {
     ready_for_query: Arc<AtomicUsize>,
     closes: Arc<AtomicUsize>,
 }
 
-/// Copies one direction of a relayed connection and counts the messages of
-/// kind `wanted`, before the bytes go on, so a count is in place when the
-/// receiver acts on them. The client's first message (the startup) has no
-/// type byte; every later message of either side is a type byte and a
-/// length. (The store connects without TLS, so no SSL negotiation precedes
-/// the startup message.)
+/// The client's first message (the startup) has no type byte; every later message of either side is
+/// a type byte and a length.
 fn pump(
     mut from: TcpStream,
     mut to: TcpStream,
@@ -579,9 +519,6 @@ fn pump(
     let _ = to.shutdown(Shutdown::Write);
 }
 
-/// Starts a relay on a free local port in front of the database `db_url`
-/// names and returns the url that goes through it, with its meter. The url
-/// shape is `scheme://[user:password@]host[:port][/...]`.
 fn relayed_database(db_url: &str) -> Result<(String, RoundTripMeter), String> {
     let scheme_end = db_url
         .find("://")
@@ -640,9 +577,6 @@ fn relayed_database(db_url: &str) -> Result<(String, RoundTripMeter), String> {
     ))
 }
 
-/// A store costs the round trips of its path and nothing more, measured on
-/// the wire: `expected` per store, after the first store on the connection
-/// prepared the statement, and no statement closed between stores.
 async fn a_store_costs_the_round_trips_of_its_path(
     unique_id: bool,
     expected: usize,
@@ -669,7 +603,6 @@ async fn a_store_costs_the_round_trips_of_its_path(
     let ready_before = meter.ready_for_query.load(Ordering::SeqCst);
     let closes_before = meter.closes.load(Ordering::SeqCst);
 
-    // A fresh id, then the first one replaced: both cost the same.
     let mut second = StoredResponse::new(None);
     second.raw_response = json!({"id": second.id.0, "status": "queued"});
     resp.store_response(second)
@@ -728,9 +661,8 @@ async fn conversation_items_linked_a_microsecond_apart_list_in_link_order() {
         .expect("create conversation");
     let items = bundle.conversation_item_storage;
 
-    // Ids in the reverse of the link order, unique to this run (the database is shared): a
-    // backend that tied on the stamp would list them by id, backwards. The stamps are one
-    // microsecond apart, the resolution of the column.
+    // Ids are in the reverse of the link order, and the stamps are one microsecond apart (the
+    // column's resolution), so a backend that tied on the stamp would list them by id.
     let nonce = &conversation.id.0;
     let ids: Vec<ConversationItemId> = ["z", "m", "a"]
         .iter()
@@ -792,8 +724,6 @@ async fn conversation_items_linked_a_microsecond_apart_list_in_link_order() {
     );
 }
 
-/// A database of its own on the test server, for the tests of a first start:
-/// created from the test url under a unique name, dropped at the end.
 struct ScratchDatabase {
     admin_url: String,
     name: String,
@@ -818,8 +748,6 @@ impl ScratchDatabase {
         Ok(scratch)
     }
 
-    /// Runs one statement on the test database (`CREATE` / `DROP DATABASE`
-    /// run outside a transaction, on a connection of their own).
     async fn admin(&self, sql: &str) -> Result<(), String> {
         let (client, connection) = tokio_postgres::connect(&self.admin_url, tokio_postgres::NoTls)
             .await
@@ -837,7 +765,6 @@ impl ScratchDatabase {
         result
     }
 
-    /// The schema versions the database records, in order.
     async fn versions(&self) -> Result<Vec<i32>, String> {
         let (client, connection) = tokio_postgres::connect(&self.url, tokio_postgres::NoTls)
             .await
@@ -855,7 +782,6 @@ impl ScratchDatabase {
         Ok(rows?.iter().map(|row| row.get::<_, i32>(0)).collect())
     }
 
-    /// The indexes of the database's current schema, by name.
     async fn indexes(&self) -> Result<Vec<String>, String> {
         let (client, connection) = tokio_postgres::connect(&self.url, tokio_postgres::NoTls)
             .await
@@ -876,7 +802,6 @@ impl ScratchDatabase {
         Ok(rows?.iter().map(|row| row.get::<_, String>(0)).collect())
     }
 
-    /// Runs one statement on the scratch database itself.
     async fn run(&self, sql: &str) -> Result<(), String> {
         let (client, connection) = tokio_postgres::connect(&self.url, tokio_postgres::NoTls)
             .await
@@ -894,7 +819,6 @@ impl ScratchDatabase {
         result
     }
 
-    /// Whether `table` exists in the scratch database.
     async fn has_table(&self, table: &str) -> Result<bool, String> {
         let (client, connection) = tokio_postgres::connect(&self.url, tokio_postgres::NoTls)
             .await
@@ -922,9 +846,6 @@ impl ScratchDatabase {
     }
 }
 
-/// Six gateways start together on `scratch` (`auto_migrate` on, as a
-/// deployment that migrates at start-up): the start-up failures, and the
-/// versions the database records afterwards.
 async fn six_gateways_start_together(
     scratch: &ScratchDatabase,
 ) -> (Vec<String>, Result<Vec<i32>, String>) {
@@ -958,7 +879,6 @@ async fn six_gateways_start_together(
     )
 }
 
-/// `db_url` with its database name replaced by `name`.
 fn database_url(db_url: &str, name: &str) -> Result<String, String> {
     let scheme_end = db_url
         .find("://")
@@ -979,9 +899,6 @@ fn database_url(db_url: &str, name: &str) -> Result<String, String> {
     ))
 }
 
-/// A first start on an empty database comes up without `auto_migrate`: the
-/// tables are created in their current shape, so nothing is pending, and the
-/// version table records every migration as applied.
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn a_fresh_database_bootstraps_at_the_latest_version_without_auto_migrate() {
@@ -1036,9 +953,6 @@ async fn a_fresh_database_bootstraps_at_the_latest_version_without_auto_migrate(
     }
 }
 
-/// Gateways starting together on an empty database all come up: the
-/// bootstrap (tables, versions, migrations) runs once under the schema lock
-/// and the others find it done.
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn gateways_starting_together_on_an_empty_database_all_come_up() {
@@ -1064,11 +978,6 @@ async fn gateways_starting_together_on_an_empty_database_all_come_up() {
     }
 }
 
-/// The bootstrap reads the schema version in a snapshot taken after its lock
-/// wait whatever the server's default isolation: under a `repeatable read`
-/// default a gateway queued behind another's bootstrap would otherwise read
-/// the versions table as it was before that bootstrap and apply the
-/// migrations again to tables that already have their final shape.
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn gateways_starting_together_come_up_under_a_repeatable_read_default() {
@@ -1104,12 +1013,6 @@ async fn gateways_starting_together_come_up_under_a_repeatable_read_default() {
     }
 }
 
-/// A read or a write costs one round trip after the first on a connection:
-/// the statement is prepared once and cached on the connection, not parsed
-/// again on every call (a parse round trip and an execute round trip each),
-/// and no statement is closed, so the cache kept it. Measured on the wire,
-/// with the relay counting the server's ReadyForQuery and the client's Close
-/// messages.
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn a_read_or_a_write_is_one_round_trip_after_the_first_on_a_connection() {
@@ -1126,9 +1029,6 @@ async fn a_read_or_a_write_is_one_round_trip_after_the_first_on_a_connection() {
         bundle.conversation_item_storage,
     );
 
-    // One record of each kind, and the first call of every statement, which
-    // prepares it (the pool hands the same connection back to sequential
-    // calls).
     let mut stored = StoredResponse::new(None);
     stored.raw_response = json!({"id": stored.id.0, "status": "completed"});
     let response_id = resp.store_response(stored).await.expect("store response");
@@ -1185,7 +1085,6 @@ async fn a_read_or_a_write_is_one_round_trip_after_the_first_on_a_connection() {
         .await
         .expect("read");
 
-    // Every later call of a statement: one round trip, and no statement closed.
     let closes_before = meter.closes.load(Ordering::SeqCst);
     let mut costs = Vec::new();
     for (name, call) in [
@@ -1283,15 +1182,6 @@ async fn a_read_or_a_write_is_one_round_trip_after_the_first_on_a_connection() {
     );
 }
 
-/// A read whose cached statement went stale on its connection is made again
-/// on a fresh one: the type of a column the statement selects is altered
-/// under it (as a migration a newer build runs during a rolling upgrade
-/// does), which the server answers with "cached plan must not change result
-/// type" for the statement the connection cached; the pool keeps handing the
-/// connection out (it is open), so without a fresh statement every later read
-/// on it would fail until the process restarts. A pool of one connection, so
-/// every read takes the one that cached the statement; on a database of its
-/// own, so the altered column stays out of the shared one.
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn a_read_whose_cached_statement_went_stale_is_made_again_on_a_fresh_one() {
@@ -1332,8 +1222,6 @@ async fn a_read_whose_cached_statement_went_stale_is_made_again_on_a_fresh_one()
             })
             .await
             .map_err(|e| format!("create a conversation: {e}"))?;
-        // The first read prepares the statement and caches it on the one
-        // connection of the pool.
         let first = storage
             .get_conversation(&created.id)
             .await
@@ -1341,7 +1229,6 @@ async fn a_read_whose_cached_statement_went_stale_is_made_again_on_a_fresh_one()
         if first.as_ref().and_then(|c| c.metadata.as_ref()) != Some(&metadata) {
             return Err(format!("the first read answered {first:?}"));
         }
-        // The type of a column the cached statement selects changes under it.
         scratch
             .run("ALTER TABLE conversations ALTER COLUMN metadata TYPE jsonb USING metadata::jsonb")
             .await?;
@@ -1370,12 +1257,6 @@ async fn a_read_whose_cached_statement_went_stale_is_made_again_on_a_fresh_one()
     );
 }
 
-/// A database whose schema version is ahead of the migrations this build
-/// knows is refused at start-up with a message that says so (an older
-/// gateway behind a store a newer build migrated forward would otherwise
-/// start and fail its first read); the schema config's `version` at that
-/// version is the operator's word that the build may run against it. On a
-/// database of its own, so nothing shared sees the future version.
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn a_database_ahead_of_this_build_is_refused_at_startup() {
@@ -1385,7 +1266,6 @@ async fn a_database_ahead_of_this_build_is_refused_at_startup() {
     let scratch = ScratchDatabase::create(&db_url, "ahead")
         .await
         .expect("create a scratch database");
-    // The schema at this build's version first, then a future migration.
     let at_this_build = postgres_bundle(&scratch.url).await.map(drop);
     let recorded = scratch
         .run(
@@ -1426,10 +1306,6 @@ async fn a_database_ahead_of_this_build_is_refused_at_startup() {
     allowed.expect("`version: 99` lets the build run against the newer database");
 }
 
-/// The refusal comes before any table is touched: a database whose version
-/// table says 99 but has no responses table (a newer migration renamed or
-/// dropped it) reads as a fresh database otherwise, and a fresh start would
-/// create the legacy table in the newer store and stamp 1..3 next to 99.
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn a_database_ahead_of_this_build_is_refused_before_its_tables_are_touched() {
@@ -1466,10 +1342,6 @@ async fn a_database_ahead_of_this_build_is_refused_before_its_tables_are_touched
     );
 }
 
-/// A store that accepts the connection and then stops answering (a frozen or
-/// partitioned server, a stalled proxy) fails the call at the configured
-/// bound, with an error that names the backend, the call and the bound; once
-/// the store answers again, the same pool serves the next call.
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn a_store_that_stops_answering_fails_the_call_at_its_bound() {
@@ -1477,7 +1349,6 @@ async fn a_store_that_stops_answering_fails_the_call_at_its_bound() {
         return;
     };
     let (relay, relayed_url) = Relay::in_front_of(&db_url, 5432).expect("start the relay");
-    // The bound as an operator configures it; one second here.
     let postgres_cfg: PostgresConfig = serde_json::from_value(json!({
         "db_url": relayed_url,
         "pool_max": 4,
@@ -1519,7 +1390,6 @@ async fn a_store_that_stops_answering_fails_the_call_at_its_bound() {
         "{message}"
     );
 
-    // The store answers again: the pool serves the next call.
     let read_back = tokio::time::timeout(Duration::from_secs(10), resp.get_response(&id))
         .await
         .expect("the read after the release must return")
@@ -1527,11 +1397,6 @@ async fn a_store_that_stops_answering_fails_the_call_at_its_bound() {
     assert_eq!(read_back.map(|r| r.id), Some(id));
 }
 
-/// A sweep the store refuses answers with the server's message, classified
-/// as every other call's failure is (a failure of the operation, not the
-/// store being unavailable), so an operator reads why; it answered `db error`
-/// alone. On a database of its own, whose responses table is dropped under
-/// the store.
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
@@ -1568,12 +1433,6 @@ async fn a_sweep_the_store_refuses_answers_with_the_server_s_message() {
     assert!(!err.is_unavailable(), "{message}");
 }
 
-/// A failure the store answers (here the id column's width refusing an item
-/// under an id past its 64 characters) is the store's own error, not the
-/// store being unavailable: the gateway keeps the endpoint's answer for it
-/// rather than a 503 that asks the client to retry a request that will fail
-/// again. (A second item under a stored id is no longer a failure: the store
-/// answers the stored item, as the conformance suite pins.)
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn a_constraint_the_store_refuses_is_its_answer_not_unavailable() {
@@ -1609,12 +1468,6 @@ async fn a_constraint_the_store_refuses_is_its_answer_not_unavailable() {
     assert!(err.to_string().contains("too long"), "{err}");
 }
 
-/// The sweep index, the sweep and the lookup by output item mean the same
-/// whatever the server's `standard_conforming_strings` says: under `off` an
-/// ordinary literal with a backslash in it is re-read (the replacement's
-/// pattern refused at parse time, its replacement a space), which left such a
-/// database without the index and with a failing sweep and lookup. One
-/// database of its own per setting.
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
@@ -1692,8 +1545,6 @@ async fn the_sweep_index_the_sweep_and_the_lookup_read_the_same_under_either_str
                 .batch_execute("SET enable_seqscan = off")
                 .await
                 .map_err(|e| e.to_string())?;
-            // The sweep's own predicate, its literals dollar-quoted as the
-            // store writes them.
             let plan: Vec<String> = client
                 .query(
                     "EXPLAIN DELETE FROM responses WHERE \
@@ -1759,12 +1610,6 @@ async fn the_sweep_index_the_sweep_and_the_lookup_read_the_same_under_either_str
     }
 }
 
-/// A response whose object carries the escape `\u0000` (a model's or a
-/// client's text can) stores with the unstored-record sweep index on the
-/// table, the sweep still takes the unstored terminal records past their
-/// window through that index, and the index an earlier release built over
-/// `::jsonb` (which refused every such row) is dropped by the next start. On
-/// a database of its own, so the shared one keeps no NUL row behind.
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
 async fn a_response_with_a_nul_escape_stores_under_the_sweep_index_and_the_earlier_index_goes() {
@@ -1774,9 +1619,6 @@ async fn a_response_with_a_nul_escape_stores_under_the_sweep_index_and_the_earli
     let scratch = ScratchDatabase::create(&db_url, "nul_index")
         .await
         .expect("create a scratch database");
-    // First start: the tables and the sweep index. Then the index an earlier
-    // release built, by hand on the still empty table, as its release note
-    // asked an operator to; a second start must drop it.
     let first = postgres_bundle(&scratch.url).await.map(drop);
     let legacy = scratch
         .run(
@@ -1825,8 +1667,6 @@ async fn a_response_with_a_nul_escape_stores_under_the_sweep_index_and_the_earli
         let kept_left = left(&kept.id).await.map_err(|e| e.to_string())?;
         let swept_left = left(&swept.id).await.map_err(|e| e.to_string())?;
         let fresh_left = left(&fresh.id).await.map_err(|e| e.to_string())?;
-        // The lookup by an output item's id scans past the rows that carry a
-        // NUL escape; its predicate reads the document the same way.
         let found_by_item = storage
             .find_response_by_output_item(&format!("msg_{}", kept.id.0))
             .await
@@ -1916,16 +1756,6 @@ async fn a_response_with_a_nul_escape_stores_under_the_sweep_index_and_the_earli
     );
 }
 
-/// A start on a database that still has the index an earlier release built
-/// drops it without blocking the table: while a transaction another session
-/// holds open on `responses` makes that start's drop wait, and a third start
-/// comes up next to it, a plain read and a plain write from another session
-/// answer (a plain `DROP INDEX` wants an ACCESS EXCLUSIVE lock on the table,
-/// and the read would queue behind it until the first session ends; a third
-/// start asking for an index the table has would wait for a share lock
-/// behind the waiting drop, and the write would queue behind that). The
-/// starts: the first prepares the database, the second's drop waits, the
-/// third comes up next to it. On a database of its own.
 #[expect(clippy::print_stdout, reason = "test diagnostic output")]
 #[tokio::test]
 #[ignore = "requires a live Postgres database; set DATA_CONNECTOR_TEST_POSTGRES_URL and run with -- --ignored"]
@@ -1949,7 +1779,6 @@ async fn a_start_drops_the_earlier_index_without_blocking_a_read_or_a_write_on_t
             .await
             .map_err(|e| format!("the earlier release's index: {e}"))?;
 
-        // Session 1: a transaction that read the table and stays open.
         let (holder, holder_connection) =
             tokio_postgres::connect(&scratch.url, tokio_postgres::NoTls)
                 .await
@@ -1963,14 +1792,10 @@ async fn a_start_drops_the_earlier_index_without_blocking_a_read_or_a_write_on_t
             .await
             .map_err(|e| format!("session 1's read: {e}"))?;
 
-        // Session 2: the second start, whose drop of the earlier index has
-        // to wait for session 1.
         let url = scratch.url.clone();
         let mut start = JoinSet::new();
         start.spawn(async move { postgres_bundle(&url).await.map(drop) });
 
-        // Seen from a fourth session: the second start waits on a lock in
-        // its drop.
         let (watch, watch_connection) =
             tokio_postgres::connect(&scratch.url, tokio_postgres::NoTls)
                 .await
@@ -1996,11 +1821,6 @@ async fn a_start_drops_the_earlier_index_without_blocking_a_read_or_a_write_on_t
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        // A third start while the second's drop waits (replicas come up
-        // together): it must take no lock on the table either, or every write
-        // queues behind it. Both are seen waiting in a drop (the third in its
-        // own concurrent drop, not in a share-lock request for an index the
-        // table has) before the third session's statements go out.
         let url = scratch.url.clone();
         start.spawn(async move { postgres_bundle(&url).await.map(drop) });
         let mut both_waiting = false;
@@ -2022,8 +1842,6 @@ async fn a_start_drops_the_earlier_index_without_blocking_a_read_or_a_write_on_t
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        // Session 3: a plain read and a plain write, bounded by the server at
-        // 2 s each.
         let (reader, reader_connection) =
             tokio_postgres::connect(&scratch.url, tokio_postgres::NoTls)
                 .await
@@ -2055,8 +1873,6 @@ async fn a_start_drops_the_earlier_index_without_blocking_a_read_or_a_write_on_t
             });
         let write_took = writing.elapsed();
 
-        // Session 1 ends: the drops go through and the second and third
-        // starts complete.
         holder
             .batch_execute("COMMIT")
             .await
@@ -2134,8 +1950,6 @@ async fn a_transition_keeps_the_columns_written_when_the_record_was_created() {
     let Some(db_url) = test_db_url() else {
         return;
     };
-    // A database of its own: its responses table carries an extra column a
-    // storage hook fills from the request's context.
     let scratch = ScratchDatabase::create(&db_url, "extra")
         .await
         .expect("scratch database");
@@ -2168,8 +1982,6 @@ async fn a_transition_keeps_the_columns_written_when_the_record_was_created() {
     .expect("create storage");
     let storage = bundle.response_storage.clone();
 
-    // The record is created under the request's context: the hook's column
-    // is written with it.
     let mut stored = StoredResponse::new(None);
     let id = stored.id.clone();
     stored.raw_response = json!({
@@ -2182,7 +1994,6 @@ async fn a_transition_keeps_the_columns_written_when_the_record_was_created() {
     .await
     .expect("store");
 
-    // A transition under no request context: the stored object alone moves.
     let mut raw = storage
         .get_response(&id)
         .await

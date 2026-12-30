@@ -2,10 +2,17 @@ apiVersion: smg.policy/v1
 view:
   headers: [x-pin]
   labels: [max_model_len=65536]
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   flags:
     filter: [not-overloaded, healthy]
     pick: round-robin
+# One admission per model's bindings, and its bindings state different labels:
+# the `all` binding alone names it.
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [slow] } }
     labels: [max_model_len=65536]
@@ -13,4 +20,5 @@ bindings:
     overload: { shed_when_all_vetoed: true }
   - match: { model: "*", header: { name: x-pin, values: [all] } }
     profile: flags
+    admission: worker_load
     overload: { shed_when_all_vetoed: true }

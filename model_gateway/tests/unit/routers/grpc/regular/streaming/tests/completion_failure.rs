@@ -1,10 +1,5 @@
-//! Deliver each prompt's first token to the connection before reading the burst behind it.
-//! The body contributes one yield after its first frame, which any first flush can claim,
-//! even a finish without tokens. A first token in that frame needs one hand-off yield.
-//! Any later first-token frame needs two, as in Messages, whose first frame precedes the token.
-//!
-//! As in chat, flush buffered chunks before returning a decode failure after the first frame.
-//! The same ordering applies if finishing an open choice fails at the engine's end.
+//! The body yields once after its first frame; a first token in that frame needs one hand-off
+//! yield, any later first-token frame needs two.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -26,7 +21,6 @@ use super::{
 };
 use crate::routers::common::sse::sse_channel;
 
-/// A one-choice streamed completion of up to 16 tokens, no stop.
 fn completion_spec() -> CompletionResponseSpec {
     let request: openai_protocol::completion::CompletionRequest = serde_json::from_value(json!({
         "model": "eof-test", "prompt": "test", "stream": true, "max_tokens": 16
@@ -58,7 +52,6 @@ fn text_of(frames: &[Bytes]) -> String {
         .collect()
 }
 
-/// Opening the gate releases the later prompt's first token and its whole burst together.
 async fn later_prompt_stream() -> (oneshot::Sender<()>, ProtoStream, JoinHandle<()>) {
     let (later_tx, later) = oneshot::channel();
     let (later_stream, later_server) = staged_stream(
@@ -77,7 +70,6 @@ async fn later_prompt_stream() -> (oneshot::Sender<()>, ProtoStream, JoinHandle<
     (later_tx, later_stream, later_server)
 }
 
-/// As in batch fan-out, both prompts share the body's first-frame flag.
 async fn two_prompt_reading(
     first_stream: ProtoStream,
     first_spec: CompletionResponseSpec,
@@ -118,7 +110,6 @@ async fn two_prompt_reading(
     ReadingEnd::Complete
 }
 
-/// The second yield leaves a pull pending so the connection can write `x` before the burst.
 async fn a_later_prompts_first_token_yields_twice(
     body: &mut DrivenBody,
     gate: oneshot::Sender<()>,
@@ -150,7 +141,6 @@ async fn a_later_prompts_first_token_yields_twice(
     );
 }
 
-/// A second hand-off yield would leave the pull meant for the burst pending too.
 #[tokio::test]
 async fn the_first_tokens_frame_is_pending_to_the_connection_before_the_burst_is_read_on_the_completion_stream(
 ) {
@@ -284,8 +274,6 @@ async fn a_chunk_that_fails_to_decode_after_the_first_frame_flushes_the_chunks_w
     );
 }
 
-/// `CharacterTokenizer` would reject the surrogate while reading. Both plain and eager steps
-/// must keep it in the decode window without text or error so only the finish fails.
 #[derive(Default)]
 struct HoldsAnUndecodableId {
     inner: CharacterTokenizer,
@@ -365,8 +353,6 @@ impl Tokenizer for HoldsAnUndecodableId {
     }
 }
 
-/// Without a `Complete`, open choices finish in order. The stop prefix holds `q` until choice 0
-/// finishes, leaving it buffered when choice 1 fails.
 #[tokio::test]
 async fn a_failed_finish_of_a_later_choice_flushes_the_earlier_choice_s_tail_written_ahead_of_it() {
     let (stream, server) = staged_stream(
@@ -523,8 +509,6 @@ async fn an_earlier_prompts_token_less_finish_is_the_bodys_first_frame_and_a_lat
     later_server.abort();
 }
 
-/// Read the counters at frame delivery to detect read-ahead. `decoded` includes eager steps.
-/// `eager` counts only those steps. `byte_fallback` reports the vocabulary's fallback policy.
 #[derive(Default)]
 pub(super) struct CountsDecodedTokens {
     inner: CharacterTokenizer,
@@ -615,8 +599,6 @@ impl Tokenizer for CountsDecodedTokens {
     }
 }
 
-/// An oversized echo makes the writer send the first token without a reader flush. The writer
-/// must yield there so the next chunk needs no first-token hand-off.
 #[tokio::test]
 async fn an_earlier_prompts_echo_past_the_flush_size_is_the_bodys_first_frame_and_a_later_prompts_first_token_yields_twice(
 ) {

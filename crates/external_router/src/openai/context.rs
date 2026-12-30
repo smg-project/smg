@@ -1,5 +1,3 @@
-//! Request context types for OpenAI router pipeline.
-
 use std::sync::Arc;
 
 use axum::http::HeaderMap;
@@ -15,6 +13,7 @@ use super::provider::Provider;
 use crate::{
     openai_bridge,
     tenant::{storage_tenant, TenantRequestMeta},
+    usage::UsageSink,
     worker::ExternalWorker,
 };
 
@@ -23,7 +22,6 @@ pub struct RequestContext {
     pub components: ComponentRefs,
     pub state: ProcessingState,
     pub storage_request_context: Option<StorageRequestContext>,
-    /// Explicit tenant identity resolved at the HTTP boundary.
     pub tenant_request_meta: Option<TenantRequestMeta>,
 }
 
@@ -52,7 +50,6 @@ pub enum ComponentRefs {
 }
 
 impl ComponentRefs {
-    /// The components of the Responses path, absent on the shared path.
     fn responses(&self) -> Option<&ResponsesComponents> {
         match self {
             ComponentRefs::None => None,
@@ -106,7 +103,6 @@ pub struct ResponsesPayloadState {
 }
 
 impl RequestContext {
-    /// Build request context for Responses API calls.
     pub fn for_responses(
         request: Arc<ResponsesRequest>,
         headers: Option<HeaderMap>,
@@ -126,7 +122,6 @@ impl RequestContext {
         }
     }
 
-    /// Build request context for Chat Completions calls.
     pub fn for_chat(
         request: Arc<ChatCompletionRequest>,
         headers: Option<HeaderMap>,
@@ -181,6 +176,10 @@ impl RequestContext {
         self.state.worker.as_ref().map(|w| &w.worker)
     }
 
+    pub fn usage_sink(&self) -> Option<&UsageSink> {
+        self.tenant_request_meta.as_ref()?.extension()
+    }
+
     pub fn provider(&self) -> Option<&dyn Provider> {
         self.state.worker.as_ref().map(|w| w.provider.as_ref())
     }
@@ -210,11 +209,13 @@ pub struct OwnedStreamingContext {
     pub previous_response_id: Option<String>,
     pub existing_mcp_list_tools_labels: Vec<String>,
     pub storage: StorageHandles,
+    pub usage: Option<UsageSink>,
 }
 
 impl RequestContext {
     pub fn into_streaming_context(mut self) -> Result<OwnedStreamingContext, &'static str> {
         let payload_state = self.take_payload().ok_or("Payload not prepared")?;
+        let usage = self.usage_sink().cloned();
         let responses_payload_state = self.take_responses_payload().unwrap_or_default();
         let original_body = self
             .responses_request()
@@ -249,6 +250,7 @@ impl RequestContext {
                 request_context: self.storage_request_context,
                 tenant: self.tenant_request_meta.as_ref().and_then(storage_tenant),
             },
+            usage,
         })
     }
 }

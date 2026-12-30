@@ -1,6 +1,3 @@
-//! A request above the host's share but within the stated per-minute amount can pass only on
-//! a full counter. It leaves debt if charged. Above the stated amount no retry helps.
-
 use super::{at_default::hint, *};
 
 /// `tokens` is the full rate per minute, before applying `share`.
@@ -81,7 +78,6 @@ fn a_limit_that_counts_alone_judges_a_request_over_its_share_the_same() {
     );
 }
 
-/// The four simultaneous full amounts take four minutes to refill, preserving the aggregate rate.
 #[test]
 fn four_hosts_of_a_quarter_each_pass_one_request_of_the_whole_amount() {
     for _ in 0..4 {
@@ -93,8 +89,6 @@ fn four_hosts_of_a_quarter_each_pass_one_request_of_the_whole_amount() {
     }
 }
 
-/// The worst minute includes both endpoints. Each host spends its default one-minute bucket,
-/// then the stated amount at refill. A ten-second bucket can fit nearly that much in 59 seconds.
 #[test]
 fn one_minute_hands_out_one_amount_more_than_the_hosts() {
     let passed = |host: &Limit, tokens: u32, now: u64| match hint(host, tokens, now) {
@@ -142,7 +136,6 @@ fn a_limit_of_two_amounts_charges_a_request_over_its_share_whole_or_not() {
     assert_eq!(hint(&limit, 8_000, MINUTE), Some(1), "one token spent");
     assert_eq!(spent(&limit), (Some(1.0), Some(1.0)), "neither taken");
 
-    // At one request per minute the tokens have refilled before the request has.
     let limit = both(8);
     assert_eq!(hint(&limit, 1, MINUTE), None);
     let later = MINUTE + 30 * SECOND + SECOND / 2;

@@ -1,14 +1,7 @@
-//! What an admission is to the bindings, plans and profiles that name it: the order it keeps,
-//! the labels it states and the roles it reads.
-
 use serde_json::json;
 
 use super::*;
 
-/// An admission with no load limit keeps no order: two of them stand among the
-/// bindings of one model and one plan, and one stands beside a hold. The
-/// profiles of its bindings may keep two tallies of sends. An admission
-/// with a load limit and a rate limit keeps its order, as any hold does.
 #[test]
 fn an_admission_with_no_load_limit_keeps_no_order() {
     let limit = json!({ "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }] });
@@ -20,8 +13,7 @@ fn an_admission_with_no_load_limit_keeps_no_order() {
         bound(matcher, admission)
     };
     let rest = |admission: &str| bound(json!({ "model": "m" }), admission);
-    // Each admission is on, since a binding names it.
-    let host = StageRegistry::builtin();
+    let host = holding_host();
     for (earlier, later) in [("first", "second"), ("held", "second"), ("first", "both")] {
         let two = document(listed.clone(), json!([small(earlier), rest(later)]));
         assert!(taken_where_built(&two, &host), "{earlier} and {later}");
@@ -50,14 +42,13 @@ fn an_admission_with_no_load_limit_keeps_no_order() {
         ]
     });
     let tallies: PolicySpec = serde_json::from_value(written).expect("a well-formed document");
-    assert!(taken_where_built(&tallies, &StageRegistry::builtin()));
+    assert!(taken_where_built(&tallies, &holding_host()));
 }
 
-/// One admission with no load limit can span bindings with different worker labels.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_bindings_of_an_admission_with_no_load_limit_state_other_labels() {
-    let catalog = StageRegistry::builtin().holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels().holding_requests();
     let limit = json!({ "rate_limits": [{ "by": "admission", "requests_per_minute": 600 }] });
     let written = json!({
         "apiVersion": "smg.policy/v1",
@@ -78,8 +69,6 @@ fn the_bindings_of_an_admission_with_no_load_limit_state_other_labels() {
     assert!(labelled.validate_in(&catalog, &[]).is_ok());
 }
 
-/// A document lists at most sixteen admissions. Their names follow the rules for
-/// signal names. Each binding can name a listed admission.
 #[test]
 fn the_section_lists_sixteen_admissions_each_named_as_a_signal() {
     let listed = |count: usize| {
@@ -104,7 +93,7 @@ fn the_section_lists_sixteen_admissions_each_named_as_a_signal() {
     }
     let named = holding(least());
     assert_eq!(named.bindings[0].admission.as_deref(), Some("held"));
-    assert!(taken_where_built(&named, &StageRegistry::builtin()));
+    assert!(taken_where_built(&named, &holding_host()));
     for name in ["other", ""] {
         let mut unlisted = named.clone();
         unlisted.bindings[0].admission = Some(name.to_owned());
@@ -126,10 +115,10 @@ fn a_load_limit_reads_a_role_of_each_plan_that_names_its_admission() {
     let single = json!({ "profile": "p", "admission": "held" });
     let two_sides = admission(json!({ "load_limits": {
         "prefill": [{ "limit": 200_000.0, "metrics": [{ "name": "sent.tokens" }] }],
-        "decode": [{ "limit": 750.0, "metrics": [{ "name": "load.active_kv_permille" }] }],
+        "decode": [{ "limit": 750.0, "metrics": [{ "name": "load.active_kv_permille" }, { "name": "sent.requests" }] }],
     }}));
     let of_a_pair = document(json!({ "held": two_sides.clone() }), json!([pair.clone()]));
-    assert!(taken_where_built(&of_a_pair, &StageRegistry::builtin()));
+    assert!(taken_where_built(&of_a_pair, &holding_host()));
     let lacks = document(json!({ "held": two_sides }), json!([single]));
     let told = "\"held\", whose load_limits.decode reads the decode workers";
     assert_eq!(refused_field(&lacks), bad("bindings[0].admission", told));
@@ -138,9 +127,6 @@ fn a_load_limit_reads_a_role_of_each_plan_that_names_its_admission() {
     assert_eq!(refused_field(&unnamed), bad("bindings[0].admission", told));
 }
 
-/// The bindings of one plan that take requests of one model name one
-/// admission among them: each names it, or names none. Two names are
-/// refused at the later binding, with the earlier binding's position.
 #[test]
 fn the_bindings_of_one_plan_name_one_admission_among_them() {
     let two = json!({ "first": least(), "second": least() });
@@ -155,29 +141,19 @@ fn the_bindings_of_one_plan_name_one_admission_among_them() {
         what: SECOND_ADMISSION,
         other: 0,
     };
-    // Each admission is on, since a binding names it, and the stock
-    // catalog takes each: what two bindings state apart is told.
-    let host = StageRegistry::builtin();
+    let host = holding_host();
     let both = document(two.clone(), json!([small.clone(), rest(json!("second"))]));
     refused_where_built(&both, &host, &apart);
     let one = document(two.clone(), json!([small.clone(), rest(json!("first"))]));
-    assert!(taken_where_built(&one, &StageRegistry::builtin()));
+    assert!(taken_where_built(&one, &host));
     let none = document(two.clone(), json!([small, rest(Value::Null)]));
-    assert!(taken_where_built(&none, &StageRegistry::builtin()));
-    // The binding of `m` asks nothing: the one of every model takes no
-    // request of `m`.
+    assert!(taken_where_built(&none, &host));
     let own = bound(json!({ "model": "m" }), json!("first"));
     let any = bound(json!({ "model": "*" }), json!("second"));
     let apart_by_model = document(two, json!([own, any]));
-    assert!(taken_where_built(
-        &apart_by_model,
-        &StageRegistry::builtin()
-    ));
+    assert!(taken_where_built(&apart_by_model, &host));
 }
 
-/// One model with a pair binding and a single binding: each names its own
-/// admission, or the single one names none. The rule of one admission is
-/// over the bindings of one plan.
 #[test]
 fn a_pair_binding_and_a_single_binding_of_one_model_each_name_their_own() {
     let admissions = json!({
@@ -195,16 +171,10 @@ fn a_pair_binding_and_a_single_binding_of_one_model_each_name_their_own() {
     for own in [json!("singles"), Value::Null] {
         let single = json!({ "match": { "model": "m" }, "profile": "p", "admission": own });
         let document = document(admissions.clone(), json!([pair.clone(), single]));
-        assert!(
-            taken_where_built(&document, &StageRegistry::builtin()),
-            "{own}"
-        );
+        assert!(taken_where_built(&document, &holding_host()), "{own}");
     }
 }
 
-/// The bindings of one admission that take requests of one model keep one
-/// tally of sends on each side: profiles that state another `sent_ttl_ms`
-/// are refused at the later binding.
 #[test]
 fn the_profiles_of_one_admission_keep_one_tally_a_side() {
     let under = |later_ttl: Value| -> PolicySpec {
@@ -226,12 +196,8 @@ fn the_profiles_of_one_admission_keep_one_tally_a_side() {
         });
         serde_json::from_value(written).expect("a well-formed document")
     };
-    let host = StageRegistry::builtin();
+    let host = holding_host();
     assert!(taken_where_built(&under(json!(2000)), &host));
-    // The admission is on, since a binding names it, and the engine over
-    // worker lists keeps one count of sends a side for it: a second one is
-    // told at the later binding. A build without that engine runs no
-    // admission, and says that first.
     let refused = under(json!(3000)).validate_in(&host, &[]);
     let refused = refused.expect_err("a refused document");
     if cfg!(feature = "in-process") {
@@ -242,17 +208,10 @@ fn the_profiles_of_one_admission_keep_one_tally_a_side() {
     }
 }
 
-/// Two bindings of a plan of several sides that take requests of one
-/// model may list other labels: each of a pair's decisions holds its
-/// sides to the labels of its request's own binding, and an encode
-/// request's holds its three lists to them. Beside an admission that is
-/// on they may not: the bindings of one admission read the same workers,
-/// under either plan as under one profile, and the later one is refused
-/// at its `admission`.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_pair_bindings_of_one_admission_state_the_same_labels() {
-    let catalog = StageRegistry::builtin().holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels().holding_requests();
     let under = |plan: &str, admission: Option<&str>, later: &str| -> PolicySpec {
         let pair = |matcher: Value, label: &str| {
             let mut binding = json!({
@@ -271,7 +230,6 @@ fn the_pair_bindings_of_one_admission_state_the_same_labels() {
         };
         let sized = json!({ "model": "m", "prompt_tokens": { "max": 100 } });
         let rest = json!({ "model": "m" });
-        // A pair's admission reads a role of its plan: the prefills here.
         let admissions = match admission {
             Some(name) => json!({ name: under_role("prefill", least()) }),
             None => json!({}),
@@ -294,13 +252,10 @@ fn the_pair_bindings_of_one_admission_state_the_same_labels() {
     }
 }
 
-/// The bindings of one admission that take requests of one model state
-/// the same `labels`: they read the same workers. The labels are a
-/// set, so the order they are listed in says nothing.
 #[cfg(feature = "in-process")]
 #[test]
 fn the_bindings_of_one_admission_state_the_same_labels() {
-    let catalog = StageRegistry::builtin().holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels().holding_requests();
     let under = |first: &[&str], later: &[&str]| -> PolicySpec {
         let written = json!({
             "apiVersion": "smg.policy/v1",

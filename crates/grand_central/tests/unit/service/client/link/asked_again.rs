@@ -1,13 +1,5 @@
-//! An ask a session's end left unanswered: said again once, counted and fitted
-//! to the call's size.
-
 use super::*;
 
-/// A session's end leaves two asks with no answer read: one whose asker
-/// reads the end, and one whose asker left ahead of its answer. The next
-/// ask the link sends under each says so, once. An ask whose answer was
-/// read, or released as late, says nothing. Neither does an ask over the
-/// session that carried the first one: it is in flight there.
 #[tokio::test]
 async fn an_ask_a_sessions_end_left_unanswered_says_again_once() {
     let mut peer = Peer::patient(8);
@@ -54,7 +46,6 @@ async fn an_ask_a_sessions_end_left_unanswered_says_again_once() {
         assert_eq!(within(peer.requests.next()).await, Some(sent));
     }
 
-    // Once: the ask after the one that said the word says nothing.
     peer.answer(1, 5, decision(10, &[Side::Single]));
     within(asks.remove(0))
         .await
@@ -64,10 +55,6 @@ async fn an_ask_a_sessions_end_left_unanswered_says_again_once() {
     assert_eq!(within(peer.requests.next()).await, Some(request(1)));
 }
 
-/// The link keeps a bounded count of the ids a session's end left
-/// unanswered: one end that leaves one more than the bound leaves one id
-/// with no word. An ask the session refuses keeps its id's word for the
-/// next one.
 #[tokio::test]
 async fn the_link_keeps_a_bounded_count_of_unanswered_ids_and_a_refused_ask_keeps_its_word() {
     let asks = UNANSWERED + 1;
@@ -79,7 +66,6 @@ async fn the_link_keeps_a_bounded_count_of_unanswered_ids_and_a_refused_ask_keep
     let mut peer = Peer::patient(window);
     let link = peer.link.clone();
     for number in 0..asks {
-        // Each asker leaves ahead of its answer.
         drop(
             link.shared
                 .begin(wide(number), None, 0)
@@ -88,7 +74,6 @@ async fn the_link_keeps_a_bounded_count_of_unanswered_ids_and_a_refused_ask_keep
     }
     peer.end_session().await;
 
-    // A session with no credit refuses each ask, and sends none.
     drop(peer.redial(0));
     for number in 0..asks {
         let refused = link.shared.begin(wide(number), None, 0);
@@ -111,11 +96,6 @@ async fn the_link_keeps_a_bounded_count_of_unanswered_ids_and_a_refused_ask_keep
     assert_eq!(said, UNANSWERED);
 }
 
-/// The word of an ask sent again is two bytes of its frame. An ask whose
-/// frame is as large as the call takes without them loses its last block
-/// hash for the word, and the cut is counted: the peer reads a frame
-/// within the call's size. With no hash to cut the ask is refused, nothing
-/// is sent, and its id keeps the word for the next ask under it.
 #[tokio::test]
 async fn an_ask_sent_again_is_fitted_to_the_calls_size_with_its_word() {
     let (holds, bare) = (sized(1, 4_000, MAX_FRAME), sized(2, 0, MAX_FRAME));

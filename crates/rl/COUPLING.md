@@ -15,7 +15,7 @@ that adds a surface must update this file.
 
 Test-only files that the mount also touches, none of them a new surface:
 `model_gateway/integration/tests/http/rl_control_plane_test.rs` (gateway-level `/v1/rl` tests),
-`model_gateway/test_harness/src/mock_worker.rs` (engine-native RL routes on the
+`model_gateway/test_harness/src/mock_worker/mod.rs` (engine-native RL routes on the
 mock), and the `#[cfg(test)]` `AppContext { .. }` literal in
 `src/app_context.rs`, which gains `rl: None`
 because the struct grew a field. The gateway-level test relies on

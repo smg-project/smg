@@ -1,10 +1,3 @@
-//! Basic tests for Messages API
-//!
-//! These tests verify request deserialization and the `GenerationRequest`
-//! impl (used for routing/streaming on the HTTP backend). End-to-end
-//! routing through the HTTP proxy is exercised by
-//! `tests/api/messages_api_test.rs`.
-
 use openai_protocol::{
     common::GenerationRequest,
     messages::{CreateMessageRequest, InputContent, Role, SystemContent},
@@ -13,7 +6,6 @@ use serde_json::json;
 
 #[test]
 fn test_create_message_request_deserialization() {
-    // Test simple string content
     let json = json!({
         "model": "claude-sonnet-4-5-20250929",
         "max_tokens": 1024,
@@ -205,7 +197,6 @@ fn test_extract_text_for_routing_text_blocks() {
     .unwrap();
 
     let text = req.extract_text_for_routing();
-    // Image block is skipped; text blocks are concatenated with single-space separators.
     assert_eq!(
         text,
         "Block system 1 Block system 2 first chunk second chunk"

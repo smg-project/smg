@@ -1,5 +1,10 @@
-# Only the live profiles filter out the busy worker, so the shadow can still pick it.
+# Only the live profiles filter out the busy worker, so the compare profile can still pick it.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   stable:
     filter: [not-overloaded]
@@ -12,7 +17,8 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: stable
+    admission: worker_load
     canary:
       profile: next
       percent: 25
-    shadow: twin
+    compare: twin

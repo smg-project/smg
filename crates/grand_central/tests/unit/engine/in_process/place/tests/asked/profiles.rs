@@ -1,7 +1,3 @@
-//! Protocol 3 can carry a profile name. Protocol 2 omits it and uses the binding's profile. The
-//! host and controller each interpret names under their own spec.
-//! For frame checks, budget credit and a distinct ID per ask left unanswered. Its ID stays in use.
-
 use super::{
     super::overriding::{naming, spec, DECLINED},
     *,
@@ -11,13 +7,11 @@ use crate::{
     service::protocol::frame_ranges::MAX_NAMED_PROFILE,
 };
 
-/// `first` picks the first worker and `turns` rotates through the list.
 fn allowed(workers: usize, peer: &Peer) -> Host {
     let document = spec(r#"{ "profile": "first", "override": "allowed" }"#);
     Host::of(naming(&document), workers, peer)
 }
 
-/// The host's request under the id of one byte `id`.
 fn under<'a>(host: &'a Host, id: &'a str) -> PlaceRequest<'a> {
     PlaceRequest {
         request_id: Some(id),
@@ -48,7 +42,6 @@ fn frame_naming(
     sent
 }
 
-/// An overlong name stays local and is declined here because no profile has that name.
 #[tokio::test(start_paused = true)]
 async fn a_frame_states_the_profile_its_request_names() {
     let mut peer = Peer::speaking(8, 3);
@@ -82,7 +75,6 @@ async fn a_frame_states_the_profile_its_request_names() {
     assert!(sent.named_profile.is_empty(), "protocol 2 reads no name");
 }
 
-/// After a busy reply or with no session, the host applies the rules of direct placement.
 #[tokio::test(start_paused = true)]
 async fn the_hosts_engine_decides_a_named_request_by_its_name() {
     let mut peer = Peer::speaking(4, 3);
@@ -203,8 +195,6 @@ fn rings_allowed(own: &str) -> PolicySpec {
     document
 }
 
-/// The deciding profile supplies ring positions unless the current binding uses the plain ring.
-/// Then the controller expects the routing value's position alone, or none without a value.
 #[tokio::test(start_paused = true)]
 async fn the_frame_of_a_request_that_names_its_profile_states_the_deciding_documents_list() {
     let mut peer = Peer::speaking(20, 3);
@@ -265,7 +255,6 @@ fn two_rings_allowed(long: &str, short: &str) -> PolicySpec {
     document
 }
 
-/// Swapping rings exposes lookups by the model's first ring instead of the matched binding.
 #[tokio::test(start_paused = true)]
 async fn a_named_requests_frame_is_asked_by_its_own_binding_under_two_ring_rules() {
     let mut peer = Peer::speaking(6, 3);
@@ -276,7 +265,6 @@ async fn a_named_requests_frame_is_asked_by_its_own_binding_under_two_ring_rules
     let (prefix, plain) = ("prefix_hash", "consistent_hashing");
     let mut asks = 0_u8;
     for (long, short) in [(plain, prefix), (prefix, plain)] {
-        // Use the gateway's stage registry so placement keys by the request's binding.
         let catalog = StageRegistry::builtin()
             .lending_rings()
             .asking_by_placing_calls()
@@ -347,8 +335,6 @@ fn named_by_size(own: &str) -> InProcess {
     InProcess::new(applied.expect("the document validates"))
 }
 
-/// These frames carry the target number either way. When the deciding profile is `ring`, it uses
-/// the target for decode. `turns` ignores it and keeps the later decode.
 #[tokio::test(start_paused = true)]
 async fn a_pair_that_names_its_profile_states_its_later_decode_by_that_profile() {
     let headers = [(target::TARGET, "1")];
@@ -425,10 +411,8 @@ fn named_three(own: &str) -> InProcess {
     naming(&document)
 }
 
-/// With items, a side using the target keeps the pair local. `turns` ignores the number here, but
-/// the frame carries it so a controller with a locked ring binding can honor it.
 #[tokio::test(start_paused = true)]
-async fn an_encode_request_that_names_its_profile_is_read_by_that_profiles_sides() {
+async fn an_encode_request_that_names_its_profile_and_worker_states_both_on_its_frame() {
     let headers = [(target::TARGET, "1")];
     let keys = [Identity::NONE];
     let items = EncodeItems {
@@ -453,42 +437,357 @@ async fn an_encode_request_that_names_its_profile_is_read_by_that_profiles_sides
                 ..PlaceRequest::of(MODEL, WorkerLists::Encode(three))
             };
             let ask = naming_ask(&pair.host, &request, name.as_bytes());
-            let frame = match poll(pin!(ask)) {
-                Poll::Ready(asked) => {
-                    let unsent = poll(pin!(peer.requests.next())).is_pending();
-                    assert!(unsent, "{own}, {name}: no frame went out");
-                    assert!(asked.unavailable().is_none(), "the call's own rule");
-                    let placed = |placed: Placement<'_>| {
-                        (placed.profile.to_owned(), placed.worker.url().to_owned())
-                    };
-                    let engine = pair.host.engine;
-                    let by_name = engine.place_overriding(&request, name.as_bytes());
-                    let by_name = by_name.map(placed);
-                    assert_eq!(asked.place(&request).map(placed), by_name);
-                    None
-                }
-                Poll::Pending => {
-                    let Poll::Ready(Some(sent)) = poll(pin!(peer.requests.next())) else {
-                        panic!("an ask went out");
-                    };
-                    assert_eq!(sent.named_profile, name.as_bytes(), "the name crosses");
-                    Some((sent.named_worker, sent.encode.is_some()))
-                }
+            assert!(
+                poll(pin!(ask)).is_pending(),
+                "{own}, {name}: the ask goes out"
+            );
+            let Poll::Ready(Some(sent)) = poll(pin!(peer.requests.next())) else {
+                panic!("{own}, {name}: an ask went out");
             };
-            said.push((own, name, frame));
+            assert_eq!(sent.named_profile, name.as_bytes(), "the name crosses");
+            said.push((own, name, sent.named_worker, sent.encode.is_some()));
         }
     }
-    let asked = Some((Some(1), true));
     let stated = [
-        ("turns", "ring", None),
-        ("turns", "", asked),
-        ("turns", "turns", asked),
-        ("ring", "turns", asked),
-        ("ring", "", None),
-        ("ring", "ring", None),
+        ("turns", "ring", Some(1), true),
+        ("turns", "", Some(1), true),
+        ("turns", "turns", Some(1), true),
+        ("ring", "turns", Some(1), true),
+        ("ring", "", Some(1), true),
+        ("ring", "ring", Some(1), true),
     ];
     assert_eq!(
         said, stated,
-        "own, named, and the frame of one that is asked"
+        "every own and named profile crosses with items and target worker"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_remote_pair_keeps_its_profile_when_the_gateway_matches_a_locked_cold_binding() {
+    let spec_at = |number: u64, fallback_allowed: bool| {
+        let ovr = if fallback_allowed {
+            r#", "override": "allowed""#
+        } else {
+            ""
+        };
+        let text = format!(
+            r#"{{
+                "apiVersion": "smg.policy/v1",
+                "generation": {number},
+                "profiles": {{
+                    "first": {{ "filter": ["healthy"], "pick": "passthrough" }},
+                    "turns": {{ "filter": ["healthy"], "pick": "round-robin" }}
+                }},
+                "bindings": [
+                    {{
+                        "match": {{ "model": "{MODEL}", "uncached_tokens": {{ "min": 64 }} }},
+                        "plan": "pd-pair",
+                        "profile": {{ "prefill": "first", "decode": "first" }}
+                    }},
+                    {{
+                        "match": {{ "model": "{MODEL}" }},
+                        "plan": "pd-pair",
+                        "profile": {{ "prefill": "first", "decode": "first" }}{ovr}
+                    }}
+                ]
+            }}"#
+        );
+        let mut document: PolicySpec = serde_json::from_str(&text).expect("the spec parses");
+        document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+        document
+    };
+    let catalog = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .naming_profiles();
+    let tokens: Vec<u32> = (0..128).collect();
+    let turns: [(Option<bool>, &[u8], &[u8]); 3] = [
+        (None, b"turns", b"turns"),
+        (None, b"nobody", b""),
+        (Some(false), b"turns", b""),
+    ];
+    for (next, name, expected_decode) in turns {
+        let mut peer = Peer::speaking(2, 3);
+        peer.read_hello().await;
+        let applied = AppliedSpec::validate_in(&spec_at(1, true), &catalog, &[])
+            .expect("the document validates");
+        let pair = PairHost::of(InProcess::new(applied), 3, 0, &peer).paired_with_all();
+        let request = PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            ..again(&pair)
+        };
+        let told = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
+        let ask = naming_ask(&pair.host, &request, name);
+        let (sent, asked) = pair.host.answered(&mut peer, ask, told, None).await;
+        assert_eq!(sent.named_profile, name);
+        assert!(sent.decode_later);
+        let mut placement = asked.place(&request).expect("a placement");
+        assert!(placement.decode_chosen());
+        placement.sent(Side::Prefill);
+        let Frame::Dispatched(_) = report(&mut peer).await else {
+            panic!("the prefill's dispatch");
+        };
+        if let Some(allowed) = next {
+            let applied = AppliedSpec::validate_in(&spec_at(2, allowed), &catalog, &[])
+                .expect("the document validates");
+            pair.host.engine.apply(applied).expect("applied");
+        }
+        let ask = placement.decode_asked(&pair.host.objects, &request, WAIT);
+        let decode = (pair.rows(0).0, pair.rows(1).1);
+        let told = pairs_under(&[decode], &[proto::Side::Decode]);
+        let (sent, asked) = pair.host.answered(&mut peer, ask, told, None).await;
+        assert_eq!(sent.decode_of, Some(LEASE));
+        assert_eq!(
+            sent.named_profile,
+            expected_decode,
+            "next={next:?} name={}",
+            String::from_utf8_lossy(name)
+        );
+        placement.decode_placed(asked, &request).expect("a decode");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_frame_keeps_common_prefix_positions_under_uncached_tokens() {
+    let mut document = rings_allowed("prefix_hash");
+    let mut locked = document.bindings[0].clone();
+    locked.profile_override = Override::Locked;
+    document.bindings[0].matcher.uncached_tokens = Some(Bounds {
+        min: Some(64),
+        max: None,
+    });
+    document.bindings.push(locked);
+    let catalog = StageRegistry::builtin()
+        .lending_rings()
+        .asking_by_placing_calls()
+        .naming_profiles();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(InProcess::new(applied), 3, &peer);
+    let tokens: Vec<u32> = (0..128).collect();
+    let mut asks = 0_u8;
+    let mut places = |name: &str| {
+        asks += 1;
+        let id = char::from(asks).to_string();
+        let ring: &dyn LentRing = &ByLength;
+        let request = PlaceRequest {
+            request_id: Some(&id),
+            prompt: Prompt {
+                tokens: Some(&tokens),
+                ..Prompt::NONE
+            },
+            ring: Some(ring),
+            ..host.request()
+        };
+        let sent = frame_naming(&host, &mut peer, &request, name.as_bytes());
+        assert_eq!(sent.named_profile, name.as_bytes());
+        sent.facts.expect("facts").ring_positions
+    };
+    let heads = places("");
+    assert!(!heads.is_empty(), "unnamed prefix positions");
+    assert_eq!(places("nobody"), heads, "unknown name keeps common prefix");
+    assert_eq!(
+        places("round_robin"),
+        heads,
+        "non-ring name keeps common prefix for locked fallback"
+    );
+    assert_eq!(places("prefix_hash"), heads, "own name keeps common prefix");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_named_prefix_override_on_a_prompt_tokens_model_keeps_its_own_ring_beside_another_models_estimate(
+) {
+    let text = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "view": {{ "max_block_hashes": 128 }},
+            "profiles": {{
+                "p256": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": 256 }} }}], "pick": "best" }},
+                "p512": {{ "filter": ["healthy"], "score": [{{ "consistent-hash": {{ "prefix_tokens": 512 }} }}], "pick": "best" }}
+            }},
+            "bindings": [
+                {{ "match": {{ "model": "{MODEL}", "prompt_tokens": {{ "min": 1000 }} }}, "profile": "p256", "override": "allowed" }},
+                {{ "match": {{ "model": "{MODEL}" }}, "profile": "p256" }},
+                {{ "match": {{ "model": "other-model", "uncached_tokens": {{ "min": 64 }} }}, "profile": "p256", "override": "allowed" }},
+                {{ "match": {{ "model": "other-model" }}, "profile": "p256" }}
+            ]
+        }}"#
+    );
+    let document: PolicySpec = serde_json::from_str(&text).expect("the spec parses");
+    let catalog = StageRegistry::builtin()
+        .lending_rings()
+        .asking_by_placing_calls()
+        .naming_profiles();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let mut peer = Peer::speaking(8, 3);
+    peer.read_hello().await;
+    let host = Host::of(InProcess::new(applied), 3, &peer);
+    let long_tokens: Vec<u32> = (0..1024).collect();
+    let short_tokens: Vec<u32> = (0..512).collect();
+    let mut asks = 0_u8;
+    let mut places = |tokens: &[u32], name: &str| {
+        asks += 1;
+        let id = char::from(asks).to_string();
+        let ring: &dyn LentRing = &ByLength;
+        let request = PlaceRequest {
+            request_id: Some(&id),
+            prompt: Prompt {
+                tokens: Some(tokens),
+                ..Prompt::NONE
+            },
+            ring: Some(ring),
+            ..host.request()
+        };
+        let sent = frame_naming(&host, &mut peer, &request, name.as_bytes());
+        assert_eq!(sent.named_profile, name.as_bytes());
+        sent.facts.expect("facts").ring_positions
+    };
+    let own_256 = places(&long_tokens, "");
+    let named_512 = places(&long_tokens, "p512");
+    assert_ne!(
+        named_512, own_256,
+        "a prompt_tokens model must send its named 512-token prefix positions"
+    );
+    assert_eq!(
+        places(&short_tokens, "p512"),
+        places(&short_tokens, ""),
+        "a locked fallback on the prompt_tokens model keeps its own 256-token positions"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_locked_prompt_tokens_pair_does_not_save_a_profile_from_another_models_estimate() {
+    let text = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {{
+                "first": {{ "filter": ["healthy"], "pick": "passthrough" }},
+                "turns": {{ "filter": ["healthy"], "pick": "round-robin" }}
+            }},
+            "bindings": [
+                {{
+                    "match": {{ "model": "{MODEL}", "prompt_tokens": {{ "min": 100 }} }},
+                    "plan": "pd-pair",
+                    "profile": {{ "prefill": "first", "decode": "first" }}
+                }},
+                {{
+                    "match": {{ "model": "{MODEL}" }},
+                    "plan": "pd-pair",
+                    "profile": {{ "prefill": "first", "decode": "first" }},
+                    "override": "allowed"
+                }},
+                {{
+                    "match": {{ "model": "other-model", "uncached_tokens": {{ "min": 64 }} }},
+                    "plan": "pd-pair",
+                    "profile": {{ "prefill": "first", "decode": "first" }}
+                }},
+                {{
+                    "match": {{ "model": "other-model" }},
+                    "plan": "pd-pair",
+                    "profile": {{ "prefill": "first", "decode": "first" }},
+                    "override": "allowed"
+                }}
+            ]
+        }}"#
+    );
+    let mut document: PolicySpec = serde_json::from_str(&text).expect("the spec parses");
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let catalog = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .naming_profiles();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let mut peer = Peer::speaking(4, 3);
+    peer.read_hello().await;
+    let pair = PairHost::of(InProcess::new(applied), 3, 0, &peer).paired_with_all();
+    let tokens: Vec<u32> = (0..128).collect();
+    let request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&tokens),
+            ..Prompt::NONE
+        },
+        ..again(&pair)
+    };
+    let told = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
+    let ask = naming_ask(&pair.host, &request, b"turns");
+    let (sent, asked) = pair.host.answered(&mut peer, ask, told, None).await;
+    assert_eq!(sent.named_profile, b"turns");
+    let mut placement = asked.place(&request).expect("a placement");
+    placement.sent(Side::Prefill);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("the prefill's dispatch");
+    };
+    let ask = placement.decode_asked(&pair.host.objects, &request, WAIT);
+    let decode = (pair.rows(0).0, pair.rows(1).1);
+    let told = pairs_under(&[decode], &[proto::Side::Decode]);
+    let (sent, asked) = pair.host.answered(&mut peer, ask, told, None).await;
+    assert!(
+        sent.named_profile.is_empty(),
+        "a locked prompt_tokens binding must not save a profile from an unrelated model's estimate"
+    );
+    placement.decode_placed(asked, &request).expect("a decode");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_sole_uncached_max_pair_keeps_its_profile_when_the_gateway_misses_locally() {
+    let text = format!(
+        r#"{{
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "profiles": {{
+                "first": {{ "filter": ["healthy"], "pick": "passthrough" }},
+                "turns": {{ "filter": ["healthy"], "pick": "round-robin" }}
+            }},
+            "bindings": [
+                {{
+                    "match": {{ "model": "{MODEL}", "uncached_tokens": {{ "max": 64 }} }},
+                    "plan": "pd-pair",
+                    "profile": {{ "prefill": "first", "decode": "first" }},
+                    "override": "allowed"
+                }}
+            ]
+        }}"#
+    );
+    let mut document: PolicySpec = serde_json::from_str(&text).expect("the spec parses");
+    document.plans.pd_pair.decode = DecodePick::AfterPrefill;
+    let catalog = StageRegistry::builtin()
+        .asking_by_placing_calls()
+        .naming_profiles();
+    let applied = AppliedSpec::validate_in(&document, &catalog, &[]).expect("validates");
+    let mut peer = Peer::speaking(4, 3);
+    peer.read_hello().await;
+    let pair = PairHost::of(InProcess::new(applied), 3, 0, &peer).paired_with_all();
+    let tokens: Vec<u32> = (0..128).collect();
+    let request = PlaceRequest {
+        prompt: Prompt {
+            tokens: Some(&tokens),
+            ..Prompt::NONE
+        },
+        ..again(&pair)
+    };
+    let told = pairs_under(&[pair.rows(0)], &[proto::Side::Prefill]);
+    let ask = naming_ask(&pair.host, &request, b"turns");
+    let (sent, asked) = pair.host.answered(&mut peer, ask, told, None).await;
+    assert_eq!(sent.named_profile, b"turns");
+    assert!(sent.decode_later);
+    let mut placement = asked.place(&request).expect("a placement");
+    assert!(placement.decode_chosen());
+    placement.sent(Side::Prefill);
+    let Frame::Dispatched(_) = report(&mut peer).await else {
+        panic!("the prefill's dispatch");
+    };
+    let ask = placement.decode_asked(&pair.host.objects, &request, WAIT);
+    let decode = (pair.rows(0).0, pair.rows(1).1);
+    let told = pairs_under(&[decode], &[proto::Side::Decode]);
+    let (sent, asked) = pair.host.answered(&mut peer, ask, told, None).await;
+    assert_eq!(sent.decode_of, Some(LEASE));
+    assert_eq!(
+        sent.named_profile, b"turns",
+        "sole uncached_tokens.max binding must keep its accepted profile on deferred decode"
+    );
+    placement.decode_placed(asked, &request).expect("a decode");
 }

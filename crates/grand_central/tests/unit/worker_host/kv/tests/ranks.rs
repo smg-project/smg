@@ -1,21 +1,16 @@
-//! The ranks of an engine: the row each rank's batch is written to, and
-//! the rows its stream's removal, resync and new connection reach. A row
-//! that moves between two streams, and what the stream it leaves still
-//! reaches.
-
 use super::*;
+use crate::worker_host::kv_tables::INDEX_WORKERS;
 
-const UPPER: &str = "http://a:8000#1";
-/// A second key at rank 0 of the first engine's address.
+pub(super) const UPPER: &str = "http://a:8000#1";
 const BESIDE: &str = "http://a:8000#0";
 
-const OTHER: &str = "http://b:8000";
+pub(super) const OTHER: &str = "http://b:8000";
+const AGAIN: &str = "http://a:8000#1-again";
 const THIRD: &str = "http://a:8000#2";
 const FOURTH: &str = "http://b:8000#1";
 const FIFTH: &str = "http://b:8000#2";
 
-/// The row of one rank of the engine at `engine`, which asks for events.
-fn rank_facts(key: &str, engine: &str, dp_rank: u16) -> WorkerFacts {
+pub(super) fn rank_facts(key: &str, engine: &str, dp_rank: u16) -> WorkerFacts {
     WorkerFacts {
         key: key.into(),
         engine: engine.into(),
@@ -31,20 +26,17 @@ fn rank_facts(key: &str, engine: &str, dp_rank: u16) -> WorkerFacts {
     }
 }
 
-/// An engine of three ranks: its rank 0 row, the host whose holder
-/// writes the store, and the feed the host opened for that row.
-struct Ranked {
+pub(super) struct Ranked {
     store: Arc<MemoryStore>,
-    /// The tables the holder was handed: it makes each row's lane.
-    tables: Arc<KvTables>,
-    host: KvHost<Members>,
-    sink: Arc<KvAdapter>,
-    lower: WorkerId,
+    pub(super) tables: Arc<KvTables>,
+    pub(super) host: KvHost<Members>,
+    pub(super) sink: Arc<KvAdapter>,
+    pub(super) first: Arc<KvAdapter>,
+    pub(super) lower: WorkerId,
 }
 
 impl Ranked {
-    /// Rank 0's row alone: rank 1's is laid by [`Self::upper`].
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let store = Arc::new(MemoryStore::new());
         let tables = Arc::new(KvTables::default());
         let objects = Arc::new(
@@ -58,45 +50,39 @@ impl Ranked {
             .registry()
             .get_by_url(URL)
             .expect("the rank 0 row's object");
-        let (sink, row) = host
+        let (first, row) = host
             .open(host.enroll(&worker, MODEL), &worker, MODEL)
             .expect("the rank 0 row's feed");
         assert_eq!(row, lower);
+        let sink = Arc::clone(&host.sink);
         Self {
             store,
             tables,
             host,
             sink,
+            first,
             lower,
         }
     }
 
-    /// Write the row `facts` state through the host's holder: its id.
-    fn write(&self, facts: WorkerFacts) -> WorkerId {
+    pub(super) fn write(&self, facts: WorkerFacts) -> WorkerId {
         let objects = &self.host.objects;
         let written = objects.upsert(&self.store, facts, Registrant::Control);
         written.expect("the store takes the write").id()
     }
 
-    /// Rank 1's row, laid where it is not yet.
-    fn upper(&self) -> WorkerId {
+    pub(super) fn upper(&self) -> WorkerId {
         self.write(rank_facts(UPPER, URL, 1))
     }
 
-    /// The rank 0 row of another engine at `key`, laid, with its feed
-    /// opened by the host.
-    fn other(&self, key: &str) -> WorkerId {
+    pub(super) fn other(&self, key: &str) -> WorkerId {
         self.lowest(key, key)
     }
 
-    /// A second row at rank 0 that dials the engine's own address, laid,
-    /// with its feed opened by the host.
     fn beside(&self) -> WorkerId {
         self.lowest(BESIDE, URL)
     }
 
-    /// A row at rank 0 that dials `engine`, laid under `key`, with its
-    /// feed opened by the host.
     fn lowest(&self, key: &str, engine: &str) -> WorkerId {
         let row = self.write(rank_facts(key, engine, 0));
         let worker = self
@@ -125,8 +111,6 @@ impl Ranked {
         )
     }
 
-    /// A cut names the engine's rank 0 row under `address`: its object at
-    /// the first address ends, and one is laid at `address`.
     fn cut_to(&self, address: &str) {
         let mut cut = self.host.objects.checkpoint(&self.store);
         let moved = cut.rows.iter_mut().find(|row| row.id == self.lower);
@@ -134,25 +118,36 @@ impl Ranked {
         assert!(self.host.objects.watch_from(&self.store, cut));
     }
 
-    /// The object at `address` opens a feed on the engine's rank 0 row:
-    /// one more, beside the feeds that stand open for the row.
+    pub(super) fn move_engine(&self, upper: WorkerId) {
+        let mut cut = self.host.objects.checkpoint(&self.store);
+        for row in &mut cut.rows {
+            if row.id == self.lower {
+                row.facts = rank_facts(OTHER, OTHER, 0);
+            } else if row.id == upper {
+                row.facts = rank_facts(FOURTH, OTHER, 1);
+            }
+        }
+        assert!(self.host.objects.watch_from(&self.store, cut));
+    }
+
     fn open_at(&self, address: &str) {
+        let _ = self.feed_at(address);
+    }
+
+    pub(super) fn feed_at(&self, address: &str) -> Arc<KvAdapter> {
         let object = self.host.objects.registry().get_by_url(address);
         let object = object.expect("the object at the address");
         let ticket = self.host.enroll(&object, MODEL);
         assert_eq!(ticket, Ok(self.lower));
-        assert!(self.host.open(ticket, &object, MODEL).is_some());
+        let feed = self.host.open(ticket, &object, MODEL);
+        feed.expect("the row's feed").0
     }
 
-    /// The record of the engine's feed: what a batch on its stream reads
-    /// ahead of its row's state.
     fn feed(&self) -> Arc<Feed> {
         let feed = self.sink.feeds.lock().get(&self.lower).cloned();
         feed.expect("the stream's feed")
     }
 
-    /// The stream the adapter keeps as `row`'s, named by its own row, and
-    /// how many rows of other ranks it lists for that stream.
     fn stream_of(&self, row: WorkerId) -> Option<(WorkerId, usize)> {
         let rows = self.sink.rows.lock();
         let stream = rows.written.get(&row)?.stream;
@@ -160,8 +155,6 @@ impl Ranked {
     }
 }
 
-/// A rank 1 batch is indexed under rank 1's row, a rank 0 batch under the
-/// stream's own; each store names the block size by the stream's own feed.
 #[test]
 fn a_batch_of_rank_one_is_indexed_under_rank_ones_row() {
     let f = Ranked::new();
@@ -176,8 +169,6 @@ fn a_batch_of_rank_one_is_indexed_under_rank_ones_row() {
     assert_eq!(f.blocks(upper), (2, 1));
 }
 
-/// A stream that left takes its own feed's record alone: another
-/// engine's stream still names the model's block size by its own.
 #[test]
 fn a_stream_that_left_takes_its_own_feed_alone() {
     let f = Ranked::new();
@@ -188,8 +179,6 @@ fn a_stream_that_left_takes_its_own_feed_alone() {
     assert_eq!(f.tables.block_size(MODEL), Some(16));
 }
 
-/// A batch of a rank whose row the holder has not laid is passed over,
-/// and the same batch is taken once the row is laid.
 #[test]
 fn a_batch_of_a_rank_with_no_row_is_passed_over() {
     let f = Ranked::new();
@@ -201,8 +190,111 @@ fn a_batch_of_a_rank_with_no_row_is_passed_over() {
     assert_eq!(f.blocks(upper), (0, 1));
 }
 
-/// A rank's cursor and reset are its own row's (a rank with no row has no
-/// cursor, resets nothing); the stream's reset reaches every rank it fed.
+/// The blocks that two rows of rank 1 hold once its stream has brought three.
+fn fed(f: &Ranked, rows: [WorkerId; 2]) -> [usize; 2] {
+    for (sequence, hash) in [(0, 1), (1, 2), (2, 3)] {
+        f.admit(1, sequence, Data::Stored(wide_store(hash, 16)));
+    }
+    rows.map(|row| f.tables.indexed_blocks(row, 1))
+}
+
+#[test]
+fn a_row_with_a_lane_is_fed_ahead_of_one_of_its_rank_without() {
+    let silent = |key| WorkerFacts {
+        signals: Signals::default(),
+        ..rank_facts(key, URL, 1)
+    };
+
+    let f = Ranked::new();
+    let rows = [f.write(silent(UPPER)), f.write(rank_facts(AGAIN, URL, 1))];
+    assert_eq!(fed(&f, rows), [0, 3], "the row without a lane came first");
+
+    let f = Ranked::new();
+    let rows = [f.upper(), f.write(silent(AGAIN))];
+    f.write(silent(UPPER));
+    assert_eq!(f.upper(), rows[0]);
+    assert_eq!(fed(&f, rows), [3, 0], "its events were off for a while");
+
+    let f = Ranked::new();
+    let rows = [f.upper(), f.write(rank_facts(AGAIN, URL, 1))];
+    f.write(silent(UPPER));
+    assert_eq!(fed(&f, rows), [0, 3], "its events are off");
+    f.upper();
+    let routed = f.host.objects.rank_row(f.lower, 1);
+    assert_eq!(routed, Some(rows[1]), "the row that is fed stays");
+}
+
+#[test]
+fn a_row_that_finds_a_place_in_a_full_index_is_fed_ahead_of_one_that_has_none() {
+    let of_full = |key: &str, engine: &str, rank| WorkerFacts {
+        models: vec!["full".into()],
+        ..rank_facts(key, engine, rank)
+    };
+    let f = Ranked::new();
+    let mut filled = Vec::new();
+    for n in 0..INDEX_WORKERS {
+        let url = format!("http://full-{n}:8000");
+        let row = f.store.upsert(of_full(&url, &url, 0)).id();
+        f.tables.member(&f.store.row(row).expect("the row"));
+        filled.push(row);
+    }
+    let rows = [UPPER, AGAIN].map(|key| f.write(of_full(key, URL, 1)));
+    assert_eq!(fed(&f, rows), [0, 0], "neither has a place");
+
+    f.tables.forget(filled[0]);
+    let mut stated = of_full(AGAIN, URL, 1);
+    stated.labels.insert("zone".into(), "a".into());
+    assert_eq!(f.write(stated), rows[1]);
+    assert_eq!(fed(&f, rows), [0, 3]);
+}
+
+#[test]
+fn a_rank_row_stated_again_beside_a_duplicate_keeps_its_ranks_events() {
+    let f = Ranked::new();
+    let rows = [f.upper(), f.write(rank_facts(AGAIN, URL, 1))];
+    assert_eq!(fed(&f, rows), [3, 0]);
+    let mut stated = rank_facts(UPPER, URL, 1);
+    stated.labels.insert("zone".into(), "a".into());
+    assert_eq!(f.write(stated), rows[0]);
+    f.admit(1, 3, Data::Stored(wide_store(4, 16)));
+    let blocks = rows.map(|row| f.tables.indexed_blocks(row, 1));
+    assert_eq!(blocks, [4, 0]);
+
+    assert_eq!(f.write(rank_facts(UPPER, URL, 2)), rows[0]);
+    let routed = [1, 2].map(|rank| f.host.objects.rank_row(f.lower, rank));
+    assert_eq!(routed, [Some(rows[1]), Some(rows[0])], "it moved to rank 2");
+    let ranked = f.host.objects.rank_rows(f.lower);
+    assert_eq!(ranked.len(), 3, "each row once");
+}
+
+#[cfg(all(feature = "in-process", feature = "follower"))]
+#[test]
+fn a_batch_amid_a_snapshot_goes_to_the_row_that_keeps_its_lane() {
+    let f = Arc::new(Ranked::new());
+    let rows = [f.upper(), f.write(rank_facts(AGAIN, URL, 1))];
+    let other = f.other(OTHER);
+    let mut cut = f.host.objects.checkpoint(&f.store);
+    for row in &mut cut.rows {
+        if row.id == other {
+            row.facts.labels.insert("zone".into(), "a".into());
+        } else if row.id == rows[0] {
+            row.facts.signals = Signals::default();
+        }
+    }
+    // A row of another engine is stated first: the lane is free by then, and its row not stated.
+    cut.rows.sort_by_key(|row| row.id != other);
+    let amid = Arc::new(Mutex::new(None));
+    let (at, seen) = (Arc::clone(&f), Arc::clone(&amid));
+    let hook = Objects::<Members>::on_reconcile_put_for_test(move |done| {
+        if done == 1 {
+            *seen.lock() = Some(fed(&at, rows));
+        }
+    });
+    assert!(f.host.objects.watch_from(&f.store, cut));
+    drop(hook);
+    assert_eq!(*amid.lock(), Some([0, 3]));
+}
+
 #[test]
 fn a_ranks_cursor_and_resync_reach_its_own_row() {
     let f = Ranked::new();
@@ -228,8 +320,6 @@ fn a_ranks_cursor_and_resync_reach_its_own_row() {
     assert_eq!(f.tables.resyncs(ResyncReason::OutOfRange), 2);
 }
 
-/// An engine that leaves clears every rank its stream fed, and the
-/// adapter keeps nothing of them.
 #[test]
 fn a_removed_engine_clears_every_rank() {
     let f = Ranked::new();
@@ -245,8 +335,6 @@ fn a_removed_engine_clears_every_rank() {
     assert!(rows.written.is_empty() && rows.fed.is_empty());
 }
 
-/// Behind its engine's removal a batch of any rank, another rank's first then
-/// the stream's own, is passed over: no block, no cursor, no row taken.
 #[test]
 fn a_batch_behind_its_engines_removal_is_passed_over_at_every_rank() {
     let f = Ranked::new();
@@ -265,8 +353,6 @@ fn a_batch_behind_its_engines_removal_is_passed_over_at_every_rank() {
     }
 }
 
-/// A new connection of the engine's stream is every fed rank's: a rank's first
-/// batch below its cursor then reads as a publisher that started over.
 #[test]
 fn a_reconnect_reaches_every_rank() {
     let f = Ranked::new();
@@ -283,8 +369,6 @@ fn a_reconnect_reaches_every_rank() {
     assert_eq!(f.blocks(upper), (0, 0));
 }
 
-/// A group shown as another kind on rank 1 keeps its removal from rank 1's
-/// index only; for rank 0 it means nothing.
 #[test]
 fn the_admission_state_is_the_routed_rows() {
     let f = Ranked::new();
@@ -303,15 +387,11 @@ fn the_admission_state_is_the_routed_rows() {
     );
     assert_eq!(f.blocks(upper), (1, 1));
     let removal = || Data::Removed(group_removal(&[1], 2));
-    // On rank 1 the removal is the window group's: the main block stays.
     assert_eq!(f.admit(1, 2, removal()), BatchOutcome::Applied);
-    // Rank 0 showed no group: the same removal is its main block's.
     assert_eq!(f.admit(0, 2, removal()), BatchOutcome::Applied);
     assert_eq!(f.blocks(upper), (0, 1));
 }
 
-/// A rank's row fed for the first time begins from nothing, as at a feed's
-/// open: what the tables kept of it was another writer's.
 #[test]
 fn a_ranks_row_the_stream_feeds_first_begins_from_nothing() {
     let f = Ranked::new();
@@ -333,9 +413,6 @@ fn a_ranks_row_the_stream_feeds_first_begins_from_nothing() {
     assert_eq!(applied, Some(3));
 }
 
-/// A row whose facts move it under another engine is that engine's stream's
-/// from then on: it begins from nothing there, the old stream's removal leaves
-/// it alone, and the new stream's reset reaches it.
 #[test]
 fn a_row_that_moves_to_another_engine_is_its_new_streams() {
     let f = Ranked::new();
@@ -363,10 +440,6 @@ fn a_row_that_moves_to_another_engine_is_its_new_streams() {
     assert_eq!(f.tables.indexed_blocks(upper, 1), 0);
 }
 
-/// A feed's own row whose facts make it a rank of another engine is that
-/// engine's stream's. Its own, ending stream then writes no row of any rank
-/// (not its own, nor the other engine's), and its removal spares what the
-/// other stream wrote.
 #[test]
 fn a_feeds_row_that_becomes_another_engines_rank_leaves_its_own_stream() {
     let f = Ranked::new();
@@ -382,9 +455,6 @@ fn a_feeds_row_that_becomes_another_engines_rank_leaves_its_own_stream() {
     let thirds = || f.tables.indexed_blocks(third, 2);
     assert_eq!(thirds(), 1);
 
-    // The same registration states rank 1 of the first engine now. A
-    // late batch of the row's own stream reaches no row of that engine,
-    // before its stream takes the row and after.
     let moved = f.write(rank_facts(OTHER, URL, 1));
     assert_eq!(moved, own);
     assert_eq!(late(2, 4, 7), BatchOutcome::Skipped);
@@ -394,9 +464,6 @@ fn a_feeds_row_that_becomes_another_engines_rank_leaves_its_own_stream() {
     assert_eq!(late(2, 4, 8), BatchOutcome::Skipped);
     assert_eq!(thirds(), 1);
 
-    // Its facts state rank 0 of its first engine again and no feed was
-    // opened for that: the row is still the other stream's, so its old
-    // stream writes no rank of its first engine either.
     let fourth = f.write(rank_facts(FOURTH, OTHER, 1));
     let back = f.write(rank_facts(OTHER, OTHER, 0));
     assert_eq!(back, own);
@@ -409,11 +476,6 @@ fn a_feeds_row_that_becomes_another_engines_rank_leaves_its_own_stream() {
     assert_eq!(thirds(), 0);
 }
 
-/// Two rows at rank 0 that dial one address each have a stream, and the holder
-/// routes both streams' batches of one rank above 0 to the same row. That row
-/// stays with the stream that took it first: the other's batches are passed
-/// over, and the row keeps its blocks and cursor. Behind the first's last
-/// removal the other takes it at its next batch, from nothing.
 #[test]
 fn a_ranks_row_stays_with_the_stream_that_took_it_first() {
     let f = Ranked::new();
@@ -434,8 +496,6 @@ fn a_ranks_row_stays_with_the_stream_that_took_it_first() {
     assert_eq!(first(11, 3), BatchOutcome::Applied);
     assert_eq!(other(11, 4), BatchOutcome::Skipped);
     assert_eq!((blocks(), f.stream_of(upper)), (2, Some((f.lower, 1))));
-    // The row's cursor stands through the other stream's batches: a
-    // duplicate below it is passed over, and clears nothing.
     assert_eq!(first(10, 5), BatchOutcome::Skipped);
     let applied = f.sink.cursor(f.lower, 1).map(|cursor| cursor.applied);
     assert_eq!((blocks(), applied), (2, Some(11)));
@@ -446,18 +506,12 @@ fn a_ranks_row_stays_with_the_stream_that_took_it_first() {
 
     f.sink.removed(f.lower);
     assert_eq!((blocks(), f.stream_of(upper)), (0, None));
-    // From nothing, its cursor too: the batch follows no sequence the
-    // row held.
     assert_eq!(other(20, 8), BatchOutcome::Applied);
     assert_eq!(other(21, 9), BatchOutcome::Applied);
     assert_eq!((blocks(), f.stream_of(upper)), (2, Some((beside, 2))));
     assert_eq!(f.tables.indexed_blocks(third, 2), 1);
 }
 
-/// A take's test keeps a rank's row with its stream only while the holder
-/// routes that rank to the row for that stream. That stream's own row is laid
-/// again above rank 0, its removal not told yet: the other stream takes rank
-/// 1's row from nothing, and the first's late batch finds no route.
 #[test]
 fn a_ranks_row_leaves_a_stream_whose_own_row_stands_above_rank_0() {
     let f = Ranked::new();
@@ -470,12 +524,8 @@ fn a_ranks_row_leaves_a_stream_whose_own_row_stands_above_rank_0() {
     assert_eq!(first(11, 2), BatchOutcome::Applied);
     assert_eq!(blocks(), 2);
 
-    // The same registration states rank 2 of its address now: the
-    // holder routes its stream no rank.
     assert_eq!(f.write(rank_facts(URL, URL, 2)), f.lower);
     assert_eq!(f.sink.routed(f.lower, 1), None);
-    // From nothing, its cursor too: the batch follows no sequence the
-    // row held, and the row's cursor reads as one that began there.
     assert_eq!(other(20, 3), BatchOutcome::Applied);
     assert_eq!((blocks(), f.stream_of(upper)), (1, Some((beside, 1))));
     let cursor = f.sink.cursor(beside, 1).expect("the row's cursor");
@@ -485,11 +535,6 @@ fn a_ranks_row_leaves_a_stream_whose_own_row_stands_above_rank_0() {
     assert_eq!(blocks(), 1);
 }
 
-/// A take's test keeps a rank's row with its stream only while the holder
-/// routes that rank to that very row for the stream (a route to another row
-/// keeps nothing). That stream's own row is laid again as rank 0 of another
-/// engine, its removal not told yet: the other stream takes rank 1's row from
-/// nothing.
 #[test]
 fn a_ranks_row_leaves_a_stream_the_holder_routes_to_another_row() {
     let f = Ranked::new();
@@ -509,11 +554,6 @@ fn a_ranks_row_leaves_a_stream_the_holder_routes_to_another_row() {
     assert_eq!((blocks, f.stream_of(upper)), (1, Some((beside, 1))));
 }
 
-/// A take's test keeps a rank's row with its stream only while that stream
-/// writes at all. That stream's own row is laid as rank 2 (the other stream
-/// takes it) and back at rank 0 with no new feed. The holder routes rank 1 to
-/// the row for the first stream again, but that stream writes no row of any
-/// rank: the other takes rank 1's row from nothing.
 #[test]
 fn a_ranks_row_leaves_a_stream_whose_own_row_another_stream_took() {
     let f = Ranked::new();
@@ -535,41 +575,25 @@ fn a_ranks_row_leaves_a_stream_whose_own_row_another_stream_took() {
     assert_eq!((blocks, f.stream_of(upper)), (1, Some((beside, 2))));
 }
 
-/// A take's test keeps a rank's row with its stream only while that stream's
-/// feed's record stands. Through its last removal the row's mark keeps the row
-/// from every stream and the removal clears rank 1's row. A batch that read the
-/// record ahead of the removal goes on behind its end and takes the row anew,
-/// since the holder still routes that rank to the row for its stream. With no
-/// feed of that stream open and no mark on the row, the other stream takes the
-/// row at its next batch, from nothing.
 #[test]
-fn a_ranks_row_taken_anew_behind_a_last_removal_leaves_that_stream() {
+fn a_batch_behind_its_streams_last_removal_takes_no_row_and_another_stream_does() {
     let f = Ranked::new();
     let upper = f.upper();
     let beside = f.beside();
-    let (feed, place) = (f.feed(), (upper, 1));
     let blocks = || f.tables.indexed_blocks(upper, 1);
     let first = f.sink.admit(f.lower, 1, facts(10), &wide(1, 16));
     assert_eq!(first, BatchOutcome::Applied);
     f.sink.removed(f.lower);
     assert_eq!((blocks(), f.stream_of(upper)), (0, None));
-    // Neither batch from here follows the sequence before it: each
-    // begins the row from nothing, its cursor too.
-    let late = f.sink.applied(f.lower, place).expect("the row, anew");
-    let outcome = f
-        .sink
-        .admit_under(f.lower, place, &feed, late, facts(20), &wide(2, 16));
-    assert_eq!(outcome, BatchOutcome::Applied);
-    assert_eq!((blocks(), f.stream_of(upper)), (1, Some((f.lower, 1))));
     assert_eq!(f.sink.routed(f.lower, 1), Some(upper));
+    assert!(f.sink.applied(f.lower, (upper, 1)).is_none());
+    assert_eq!(f.stream_of(upper), None);
 
     let other = f.sink.admit(beside, 1, facts(30), &wide(3, 16));
     assert_eq!(other, BatchOutcome::Applied);
     assert_eq!((blocks(), f.stream_of(upper)), (1, Some((beside, 1))));
 }
 
-/// A ticket from before the row's object was laid again opens nothing: the row
-/// is another stream's by then, and what that stream wrote stands.
 #[test]
 fn a_ticket_from_before_the_row_was_laid_again_opens_nothing() {
     let f = Ranked::new();
@@ -593,9 +617,6 @@ fn a_ticket_from_before_the_row_was_laid_again_opens_nothing() {
     assert_eq!(f.tables.indexed_blocks(row, 1), 1);
 }
 
-/// No stream takes a row its leaving stream still clears: a batch
-/// routed to it is passed over, and the first one behind the removal
-/// takes it. So a removal clears nothing a new stream wrote.
 #[test]
 fn a_row_its_leaving_stream_still_clears_is_passed_over() {
     let f = Ranked::new();
@@ -631,13 +652,6 @@ fn a_row_its_leaving_stream_still_clears_is_passed_over() {
     assert_eq!(rows.fed.get(&f.lower), None);
 }
 
-/// A feed can open for a row its leaving stream still clears: the row was a
-/// rank of that stream's engine and is laid again as rank 0 of its own. The
-/// case holds the row's state, so the removal stops behind its marks, ahead of
-/// its clears. The row's own feed opens on the mark and waits, read parked by
-/// the wake's own count; behind the removal's end it begins the row and the
-/// feed's batch is taken. The mark and the parked opening are each looked for
-/// up to ten seconds.
 #[test]
 fn a_feed_opened_under_a_leaving_stream_begins_its_row_behind_the_clear() {
     let f = Ranked::new();
@@ -667,9 +681,6 @@ fn a_feed_opened_under_a_leaving_stream_begins_its_row_behind_the_clear() {
         }
         let opening = scope.spawn(|| f.host.open(ticket, &worker, MODEL));
         let waited = parked(&f.sink, &[&opening]);
-        // The state is let go before any failure is said, so a case that
-        // fails ends. The removal ends: the row is cleared and forgotten,
-        // and the opening that waited begins it.
         drop(held);
         removal.join().expect("the removal ends");
         let woke = woken(&f.sink, upper, &opening);
@@ -689,10 +700,6 @@ fn a_feed_opened_under_a_leaving_stream_begins_its_row_behind_the_clear() {
     assert!(rows.fed.is_empty());
 }
 
-/// A cut moves a row to a second address, whose feed opens before the first's
-/// removal is told, so two feeds are open for a time. That removal takes
-/// nothing: the second feed's block stands, its next batch is taken, and its
-/// own removal is the row's last and clears it.
 #[test]
 fn a_removal_that_leaves_a_feed_open_takes_nothing() {
     let f = Ranked::new();
@@ -721,12 +728,6 @@ fn a_removal_that_leaves_a_feed_open_takes_nothing() {
     assert!(rows.written.is_empty() && rows.fed.is_empty());
 }
 
-/// An opening releases the rows of other ranks its row's stream still writes
-/// and reaches no longer: a cut names the row under another address, rank 1's
-/// row stays at the first, and the second feed opens before the first's
-/// removal is told. Behind it rank 1's row holds no block, the adapter keeps no
-/// entry of it, and the gauge's sum counts the row alone; the first removal
-/// takes nothing, the second's clears the row.
 #[test]
 fn a_feeds_opening_releases_the_rank_rows_its_stream_reaches_no_longer() {
     let f = Ranked::new();
@@ -746,7 +747,6 @@ fn a_feeds_opening_releases_the_rank_rows_its_stream_reaches_no_longer() {
         assert!(!rows.written.contains_key(&upper));
         assert!(rows.fed.get(&f.lower).is_none_or(Vec::is_empty));
     }
-    // The gauge moves at a batch, to the sum of what the stream's rows hold.
     assert_eq!(f.admit(0, 2, store(3)), BatchOutcome::Applied);
     assert_eq!(f.sink.held(f.lower), 1);
 
@@ -757,14 +757,6 @@ fn a_feeds_opening_releases_the_rank_rows_its_stream_reaches_no_longer() {
     assert_eq!(f.blocks(upper), (0, 0));
 }
 
-/// An opening counts its feed behind its release, in the hold that begins its
-/// row. The opening is held inside its release of rank 1's row (the case holds
-/// that row's lane, as a batch's body does). There the row's record is the
-/// first address's feed's and counts that feed alone (a batch's learning and a
-/// stream's reset read it), so a release that unwinds leaves no feed counted.
-/// No clear unwinds in a case, so the case reads the record where an unwind
-/// would leave it. Behind the release the opening counts its feed, and the
-/// record is the second address's.
 #[test]
 fn an_opening_counts_no_feed_through_its_release_of_other_rows() {
     let f = Ranked::new();
@@ -779,8 +771,6 @@ fn an_opening_counts_no_feed_through_its_release_of_other_rows() {
     };
     let opening = || f.open_at(OTHER);
     let through = at_its_clear(&f.tables, upper, 1, 2, opening, || {
-        // The opening stands inside its release once rank 1's row bears
-        // its mark.
         mark_of(&f.sink, upper)?.then(record)
     });
     assert_eq!(through, (1, URL.to_owned()), "the first address's feed");
@@ -788,12 +778,6 @@ fn an_opening_counts_no_feed_through_its_release_of_other_rows() {
     assert_eq!(f.tables.indexed_blocks(upper, 1), 0);
 }
 
-/// The removal of a row's earlier feed, told while a second opening still
-/// releases a row of another rank, is the row's last: the opening has counted
-/// no feed yet. The removal takes the record and clears the row, which holds a
-/// block; the opening then begins the row from nothing and counts its feed, and
-/// the second address's first batch is taken. The case holds the opening inside
-/// its release by rank 1's lane, as a batch's body does.
 #[test]
 fn an_earlier_feeds_removal_through_an_openings_release_is_the_rows_last() {
     let f = Ranked::new();
@@ -813,23 +797,12 @@ fn an_earlier_feeds_removal_through_an_openings_release_is_the_rows_last() {
     });
     assert_eq!(through, (true, 0), "the record is taken, the row cleared");
     assert_eq!(f.feed().open.load(Ordering::Relaxed), 1);
-    // The row's entry at the opening's return, ahead of any batch: the
-    // second call claimed the row anew.
     assert_eq!(f.stream_of(f.lower), Some((f.lower, 0)));
     assert_eq!(mark_of(&f.sink, f.lower), Some(false));
     assert_eq!(f.admit(0, 1, store(3)), BatchOutcome::Applied);
     assert_eq!(f.blocks(upper), (1, 0));
 }
 
-/// An opening releases rows once, by its first call's read of the holder. The
-/// stream writes two rank 1 rows: the first address's and the second address's
-/// engine's own. The opening keeps the second and is held inside its release
-/// of the first (the case holds that row's lane, as a batch's body does). There
-/// the holder moves the kept row under another engine, lays a new rank 1 row,
-/// the stream takes it at a batch, and the holder moves that away too. The
-/// second call lists no row: it begins the row and counts the feed. Both rows
-/// stay the stream's, each with its block. The object's standing is asked once
-/// a call: twice.
 #[test]
 fn an_opening_releases_once_and_leaves_the_rows_the_holder_moves_since() {
     let f = Ranked::new();
@@ -862,7 +835,7 @@ fn an_opening_releases_once_and_leaves_the_rows_the_holder_moves_since() {
     assert_eq!(f.tables.indexed_blocks(upper, 1), 0, "the one release");
     let rows = f.sink.rows.lock();
     for row in [kept, since] {
-        assert_eq!(f.tables.indexed_blocks(row, 1), 1, "it keeps its block");
+        assert_eq!(f.tables.indexed_blocks(row, 1), 0, "it begins anew");
         let written = rows.written.get(&row);
         let written = written.map(|written| (written.stream, written.leaving));
         assert_eq!(written, Some((f.lower, false)));
@@ -870,15 +843,6 @@ fn an_opening_releases_once_and_leaves_the_rows_the_holder_moves_since() {
     assert_eq!(rows.fed.get(&f.lower), Some(&vec![kept, since]));
 }
 
-/// An opening claims its row ahead of its release of other rows. Two rows at
-/// rank 0 dial the engine's address; the first's stream writes rank 1's and
-/// rank 2's row, and rank 2's goes under another engine. The first row is laid
-/// as rank 2 (the other stream takes it) and back at rank 0. A new feed opens
-/// and is held inside its release of the row that went (the case holds that
-/// row's lane, as a batch's body does); there the other stream's batch of rank 1
-/// is passed over: the first row is its own stream's again by the first call, so
-/// its stream could still write rank 1's row, which keeps its block and its
-/// stream.
 #[test]
 fn an_opening_claims_its_row_ahead_of_its_release_of_other_rows() {
     let f = Ranked::new();
@@ -901,20 +865,13 @@ fn an_opening_claims_its_row_ahead_of_its_release_of_other_rows() {
         mark_of(&f.sink, third)?.then(|| other(1, 4))
     });
     assert_eq!(through, BatchOutcome::Skipped);
-    assert_eq!(f.tables.indexed_blocks(upper, 1), 1, "it keeps its block");
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 0, "it begins anew");
     assert_eq!(f.stream_of(upper), Some((f.lower, 1)));
     assert_eq!(f.stream_of(f.lower), Some((f.lower, 1)));
     assert!(!f.sink.rows.lock().written.contains_key(&third));
     assert_eq!(f.feed().open.load(Ordering::Relaxed), 2);
 }
 
-/// An opening's second call waits out a mark on its row too. The second
-/// address's opening is held inside its release of rank 1's row, and the first
-/// address's removal is told there: the row's last, since the opening has
-/// counted no feed yet. The removal marks the row and stands inside its clear
-/// (the case holds both lanes as a batch's body does). The release ends, the
-/// second call finds the mark and waits, read by the wake's own count; behind
-/// the removal's end it claims the row anew and counts its feed, the row's one.
 #[test]
 fn an_openings_second_call_waits_out_a_mark_on_its_row() {
     let f = Ranked::new();
@@ -925,8 +882,6 @@ fn an_openings_second_call_waits_out_a_mark_on_its_row() {
     assert_eq!(f.admit(0, 1, store(2)), BatchOutcome::Applied);
     let (sink, tables, lower) = (&f.sink, &f.tables, f.lower);
     let (waited, woke, begun) = std::thread::scope(|scope| {
-        // A lane held as a batch's body holds it, until the word that
-        // comes back is dropped: where the case unwinds too.
         let hold = move |row: WorkerId, rank: u16| {
             let (entered, at_body) = mpsc::channel();
             let (release, held) = mpsc::channel::<()>();
@@ -949,7 +904,6 @@ fn an_openings_second_call_waits_out_a_mark_on_its_row() {
         let waited = inside && marked && parked(sink, &[&opening]);
         drop(own);
         removal.join().expect("the removal ends");
-        // A wake that fails ends the case: the waiter is let go by hand.
         let woke = woken(sink, lower, &opening);
         (waited, woke, opening.join().expect("the opening ends"))
     });
@@ -962,10 +916,6 @@ fn an_openings_second_call_waits_out_a_mark_on_its_row() {
     assert!(f.sink.cursor(lower, 0).is_none());
 }
 
-/// Two feeds of one address keep their rank rows. A second feed opens for the
-/// same object ahead of the first's removal: the holder names rank 1's row among
-/// the row's engine's rows, so the opening releases none. Its block stands
-/// through the opening and the first's removal, and the next batch is taken.
 #[test]
 fn two_feeds_of_one_address_keep_their_rank_rows() {
     let f = Ranked::new();
@@ -973,19 +923,16 @@ fn two_feeds_of_one_address_keep_their_rank_rows() {
     let store = |hash| Data::Stored(wide_store(hash, 16));
     assert_eq!(f.admit(1, 1, store(1)), BatchOutcome::Applied);
     f.open_at(URL);
-    assert_eq!(f.tables.indexed_blocks(upper, 1), 1);
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 0);
     assert_eq!(f.sink.rows.lock().fed.get(&f.lower), Some(&vec![upper]));
 
     f.sink.removed(f.lower);
     assert_eq!(f.admit(1, 2, store(2)), BatchOutcome::Applied);
-    assert_eq!(f.tables.indexed_blocks(upper, 1), 2);
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 1);
     f.sink.removed(f.lower);
     assert_eq!(f.tables.indexed_blocks(upper, 1), 0);
 }
 
-/// A released row laid again as a rank of the row's engine begins from
-/// nothing: the row's stream takes it at its next batch of that rank, as
-/// a row it writes for the first time, and lists it again.
 #[test]
 fn a_released_row_laid_again_as_a_rank_of_the_engine_begins_from_nothing() {
     let f = Ranked::new();
@@ -1003,9 +950,6 @@ fn a_released_row_laid_again_as_a_rank_of_the_engine_begins_from_nothing() {
     assert_eq!(f.sink.rows.lock().fed.get(&f.lower), Some(&vec![upper]));
 }
 
-/// An opening holds each row its stream still writes against the holder's
-/// answer by itself: the second address's own rank 1 row, which the stream
-/// writes too, is kept with its block, and the first address's is released.
 #[test]
 fn an_opening_keeps_its_engines_rank_row_and_releases_the_other() {
     let f = Ranked::new();
@@ -1021,15 +965,12 @@ fn an_opening_keeps_its_engines_rank_row_and_releases_the_other() {
 
     f.open_at(OTHER);
     assert_eq!(f.tables.indexed_blocks(upper, 1), 0);
-    assert_eq!(f.tables.indexed_blocks(second, 1), 1);
+    assert_eq!(f.tables.indexed_blocks(second, 1), 0, "it begins anew");
     let rows = f.sink.rows.lock();
     assert!(!rows.written.contains_key(&upper));
     assert_eq!(rows.fed.get(&f.lower), Some(&vec![second]));
 }
 
-/// A feed's own row laid again in place as rank 0 of another engine releases
-/// its rank rows at the new engine's feed's opening; the holder's own write of
-/// the row's facts makes the state, no cut is built by hand.
 #[test]
 fn a_row_laid_again_under_another_engine_releases_its_rank_rows() {
     let f = Ranked::new();
@@ -1045,9 +986,6 @@ fn a_row_laid_again_under_another_engine_releases_its_rank_rows() {
     assert!(!f.sink.rows.lock().written.contains_key(&upper));
 }
 
-/// A route read before a row was laid again at rank 0 of its own engine takes
-/// no open feed's own row: the old stream's late batch is passed over, and the
-/// row's own stream goes on writing it.
 #[test]
 fn a_stale_route_takes_no_open_feeds_own_row() {
     let f = Ranked::new();
@@ -1065,9 +1003,6 @@ fn a_stale_route_takes_no_open_feeds_own_row() {
     assert_eq!(f.tables.indexed_blocks(upper, 0), 1);
 }
 
-/// A feed's open asks whether its object still stands for the row in
-/// the hold that writes the row's entry: the lock is taken while the
-/// answer is read. It asks once where it releases no row.
 #[test]
 fn a_feeds_open_asks_the_holder_in_the_hold_that_writes_its_row() {
     let f = Fixture::single(Some(BLOCK_SIZE));
@@ -1084,9 +1019,8 @@ fn a_feeds_open_asks_the_holder_in_the_hold_that_writes_its_row() {
         let begun = rows.written.get(&f.row).expect("the row's entry");
         assert_eq!((begun.stream, begun.leaving), (f.row, false));
     }
-    // A row its object stands for no longer begins nothing, and counts
-    // no feed. Two openings were counted above, the fixture's and this
-    // case's, so the row's second removal is its last.
+    // Two openings were counted above, the fixture's and this case's, so the row's second removal
+    // is its last.
     sink.removed(f.row);
     sink.removed(f.row);
     assert_eq!(
@@ -1097,10 +1031,8 @@ fn a_feeds_open_asks_the_holder_in_the_hold_that_writes_its_row() {
     assert!(sink.feeds.lock().is_empty());
 }
 
-/// What `seen` reads while `step` stands inside its clear of `row`, the row of
-/// `rank`. The tables' own lock is the probe: a clear takes its row's lane's
-/// lock, held here by a batch's body until `seen` answers, so the step cannot
-/// pass its clear before then. If `seen` unwinds the body is let go too.
+/// The tables' own lock is the probe: a clear takes its row lane's lock, which a batch body holds
+/// until `seen` answers, so the step cannot pass its clear before then.
 fn at_its_clear<T>(
     tables: &KvTables,
     row: WorkerId,
@@ -1112,8 +1044,7 @@ fn at_its_clear<T>(
     let (entered, at_body) = mpsc::channel();
     let (release, held) = mpsc::channel::<()>();
     std::thread::scope(|scope| {
-        // The word that lets the body go is this scope's own: where the
-        // case unwinds it is dropped, and the body goes on.
+        // Owned by this scope, so a panic in `seen` drops it and lets the body go.
         let release = release;
         scope.spawn(move || {
             let outcome = tables.admit_through(row, rank, facts(sequence), &mut |_| {
@@ -1142,20 +1073,13 @@ fn at_its_clear<T>(
     })
 }
 
-/// A row's first clear runs in the hold that writes its entry, at a stream's
-/// take and a feed's open: no stream claims and writes the row between, so the
-/// clear takes nothing a later stream wrote. A removal's clear runs outside the
-/// lock, behind its mark, and takes every block the stream stored.
 #[test]
 fn a_claimed_rows_first_clear_runs_in_the_hold_that_writes_its_entry() {
     let f = Ranked::new();
     let row = f.upper();
     let (sink, tables, lower) = (&f.sink, &f.tables, f.lower);
-    // One look at the adapter's list while the step cannot pass its clear.
-    // Held: the step holds it, at or ahead of its clear, so look again behind a
-    // wait long against a claim's own hold; a clear inside the hold still holds
-    // the list then. Free, with the row's entry naming `stream`: the step wrote
-    // its entry and let the list go ahead of its clear.
+    // If the list is held, look again after a wait long against a claim's own hold, since a clear
+    // inside the hold still holds the list then.
     let held_at_its_clear = |stream: WorkerId| {
         let Some(rows) = sink.rows.try_lock() else {
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1174,8 +1098,6 @@ fn a_claimed_rows_first_clear_runs_in_the_hold_that_writes_its_entry() {
     let held = at_its_clear(tables, row, 0, 1, begin, || held_at_its_clear(row));
     assert!(held, "a begin's clear runs in the hold of its claim");
 
-    // The feed's removal: its mark stands in the list, which is free,
-    // while its clear still waits for the lane.
     let marked = || {
         let rows = sink.rows.try_lock()?;
         let leaving = rows
@@ -1187,9 +1109,6 @@ fn a_claimed_rows_first_clear_runs_in_the_hold_that_writes_its_entry() {
     at_its_clear(tables, row, 0, 1, || sink.removed(row), marked);
 }
 
-/// A rank's row that an opening releases bears its mark while its clear
-/// runs: the list is free then, and no stream takes the row until the
-/// clear has ended and the row is forgotten.
 #[test]
 fn a_released_row_bears_its_mark_while_its_clear_runs() {
     let f = Ranked::new();
@@ -1206,19 +1125,12 @@ fn a_released_row_bears_its_mark_while_its_clear_runs() {
             .is_some_and(|written| written.leaving);
         leaving.then_some(())
     };
-    // The second address's feed begins the row, and its release's clear
-    // of rank 1's row waits for that row's lane.
     let begin = || assert_eq!(sink.begin(lower, (MODEL, OTHER), || true), Ok(()));
     at_its_clear(&f.tables, upper, 1, 2, begin, marked);
     assert!(!sink.rows.lock().written.contains_key(&upper));
     assert_eq!(f.tables.indexed_blocks(upper, 1), 0);
 }
 
-/// A batch that took a row's state ahead of the row's release stores nothing
-/// behind it. A rank 1 batch reads its feed's record and the row's state, then
-/// the cut and the second opening release the row: the batch is passed over,
-/// the row holds no block, the adapter keeps no entry, and the gauge's sum
-/// stands as it was.
 #[test]
 fn a_batch_that_took_a_rows_state_ahead_of_its_release_stores_nothing() {
     let f = Ranked::new();
@@ -1244,9 +1156,6 @@ fn a_batch_that_took_a_rows_state_ahead_of_its_release_stores_nothing() {
     assert_eq!(f.sink.held(f.lower), held);
 }
 
-/// The same at a stream's removal, for its own row: a batch of rank 0 reads its
-/// feed's record and the row's state, which the adapter keeps; the removal is
-/// told, and the batch is passed over: no block, no adapter entry.
 #[test]
 fn a_batch_that_took_its_rows_state_ahead_of_its_removal_stores_nothing() {
     let f = Ranked::new();
@@ -1255,7 +1164,6 @@ fn a_batch_that_took_its_rows_state_ahead_of_its_removal_stores_nothing() {
     let feed = f.feed();
     let state = f.sink.applied(f.lower, (f.lower, 0));
     let state = state.expect("the row's state");
-    assert!(state.1, "the adapter keeps the state");
     f.sink.removed(f.lower);
     assert_eq!(f.tables.indexed_blocks(f.lower, 0), 0);
 
@@ -1269,9 +1177,6 @@ fn a_batch_that_took_its_rows_state_ahead_of_its_removal_stores_nothing() {
     assert_eq!(f.sink.held(f.lower), 0);
 }
 
-/// A leaving row's mark bears a released state: a batch of the stream that asks
-/// for the row's state while the release stands in its clear gets the mark's,
-/// and stores nothing under it behind the release's end.
 #[test]
 fn a_batch_that_reads_a_leaving_rows_mark_stores_nothing() {
     let f = Ranked::new();
@@ -1288,7 +1193,7 @@ fn a_batch_that_reads_a_leaving_rows_mark_stores_nothing() {
     let begin = || assert_eq!(sink.begin(lower, (MODEL, OTHER), || true), Ok(()));
     let state = at_its_clear(&f.tables, upper, 1, 2, begin, marked);
     let state = state.expect("the stream's batch gets the mark's state");
-    assert!(state.0.lock().released, "the mark's state is released");
+    assert!(state.lock().released, "the mark's state is released");
 
     let late = batch([store(2)]);
     let outcome = sink.admit_under(lower, (upper, 1), &feed, state, facts(3), &late);
@@ -1297,9 +1202,6 @@ fn a_batch_that_reads_a_leaving_rows_mark_stores_nothing() {
     assert!(!sink.rows.lock().written.contains_key(&upper));
 }
 
-/// A leaving row's state is released ahead of the row's clear. A
-/// batch's body holds the row's lane, so the release's clear waits, and
-/// the state the stream held of the row reads released by then.
 #[test]
 fn a_leaving_rows_state_is_released_ahead_of_its_clear() {
     let f = Ranked::new();
@@ -1307,7 +1209,7 @@ fn a_leaving_rows_state_is_released_ahead_of_its_clear() {
     let store = |hash| Data::Stored(wide_store(hash, 16));
     assert_eq!(f.admit(1, 1, store(1)), BatchOutcome::Applied);
     let state = f.sink.applied(f.lower, (upper, 1));
-    let (state, _) = state.expect("the row's state");
+    let state = state.expect("the row's state");
     f.cut_to(OTHER);
     let (sink, lower) = (&f.sink, f.lower);
     let released = || state.try_lock()?.released.then_some(());
@@ -1316,11 +1218,6 @@ fn a_leaving_rows_state_is_released_ahead_of_its_clear() {
     assert_eq!(f.tables.indexed_blocks(upper, 1), 0);
 }
 
-/// A batch that holds a released state is passed over ahead of the row's
-/// cursor. The row, laid again as a rank of its engine, is written anew at
-/// sequence 10: a late batch at 1 (the cursor would read a restart), one at 12
-/// (asks no replay) and a late snapshot chunk leave the block and cursor as
-/// they were; the batch at 11 is taken.
 #[test]
 fn a_batch_that_holds_a_released_state_leaves_the_cursor_where_it_was() {
     let f = Ranked::new();
@@ -1329,7 +1226,7 @@ fn a_batch_that_holds_a_released_state_leaves_the_cursor_where_it_was() {
     assert_eq!(f.admit(1, 1, store(1)), BatchOutcome::Applied);
     let feed = f.feed();
     let state = f.sink.applied(f.lower, (upper, 1));
-    let (state, kept) = state.expect("the row's state");
+    let state = state.expect("the row's state");
     f.cut_to(OTHER);
     f.open_at(OTHER);
     assert_eq!(f.write(rank_facts(UPPER, OTHER, 1)), upper);
@@ -1342,7 +1239,7 @@ fn a_batch_that_holds_a_released_state_leaves_the_cursor_where_it_was() {
         ..facts(20)
     };
     for header in [facts(1), facts(12), chunk] {
-        let held = (Arc::clone(&state), kept);
+        let held = Arc::clone(&state);
         let outcome = f
             .sink
             .admit_under(f.lower, place, &feed, held, header, &late);
@@ -1353,9 +1250,6 @@ fn a_batch_that_holds_a_released_state_leaves_the_cursor_where_it_was() {
     assert_eq!(f.admit(1, 11, store(4)), BatchOutcome::Applied);
 }
 
-/// Two batches of one stream that both missed a row's entry take one state
-/// (two feeds of one row can both ask): the second take hands the state the
-/// first made and clears nothing, so the first batch's store stands.
 #[test]
 fn two_batches_that_both_missed_a_rows_entry_take_one_state() {
     let f = Ranked::new();
@@ -1364,7 +1258,7 @@ fn two_batches_that_both_missed_a_rows_entry_take_one_state() {
     let place = (upper, 1);
     let first = f.sink.take(f.lower, place).expect("the stream takes it");
     let stored = batch([Data::Stored(wide_store(1, 16))]);
-    let held = (Arc::clone(&first), true);
+    let held = Arc::clone(&first);
     let outcome = f
         .sink
         .admit_under(f.lower, place, &feed, held, facts(1), &stored);
@@ -1374,10 +1268,6 @@ fn two_batches_that_both_missed_a_rows_entry_take_one_state() {
     assert_eq!(f.tables.indexed_blocks(upper, 1), 1, "no second clear");
 }
 
-/// A holder's stand-in that stands a row at rank 0 and then names no row
-/// of its engine: what an opening could read between the two holds of a
-/// row's object laid again. It counts how often an engine's rows are
-/// asked, and names the asked row alone for its first `stands` asks.
 struct Between {
     upper: WorkerId,
     stands: u32,
@@ -1399,10 +1289,6 @@ impl Ranks for Between {
     }
 }
 
-/// An opening the holder names no rows for at its first call asks the
-/// holder's ranks once: the rows of its row's engine, none where the row
-/// stands at rank 0 no longer. The opening is refused there, and it
-/// releases no row its stream writes.
 #[test]
 fn an_opening_the_holder_names_no_rows_for_is_refused_and_releases_nothing() {
     let store = Arc::new(MemoryStore::new());
@@ -1434,11 +1320,6 @@ fn an_opening_the_holder_names_no_rows_for_is_refused_and_releases_nothing() {
     assert_eq!(sink.rows.lock().fed.get(&lower), Some(&vec![upper]));
 }
 
-/// An opening refused at its second call has released rows by then and counts
-/// no feed. The holder names the row alone at the first call, so rank 1's row
-/// leaves the stream, and no row at the second (the row stands at rank 0 no
-/// longer). The holder's ranks were asked twice, rank 1's row holds no block,
-/// and the record counts its earlier feed alone.
 #[test]
 fn an_opening_refused_at_its_second_call_has_released_its_rows() {
     let store = Arc::new(MemoryStore::new());
@@ -1478,11 +1359,6 @@ fn an_opening_refused_at_its_second_call_has_released_its_rows() {
     assert_eq!(open, Some(1), "the earlier feed alone");
 }
 
-/// An opening whose object stands for its row no longer at its second call (the
-/// holder laid it again during the release) is refused and counts no feed. The
-/// object's standing is asked once a call, and the holder's ranks at the first
-/// alone, since the second ends at its first answer. Rank 1's row has left the
-/// stream by then, and the first call's claim stands.
 #[test]
 fn an_opening_refused_for_its_object_at_its_second_call_has_released_its_rows() {
     let store = Arc::new(MemoryStore::new());
@@ -1526,10 +1402,6 @@ fn an_opening_refused_for_its_object_at_its_second_call_has_released_its_rows() 
     assert_eq!(open, Some(1), "the earlier feed alone");
 }
 
-/// A route read ahead of a cut takes no released row back: after the cut and
-/// the second opening release rank 1's row, a batch that read its route to it
-/// ahead of the cut asks for its state, the holder routes it there no longer,
-/// and the batch gets no state and the adapter keeps no entry.
 #[test]
 fn a_route_read_ahead_of_a_cut_takes_no_released_row_back() {
     let f = Ranked::new();
@@ -1544,11 +1416,6 @@ fn a_route_read_ahead_of_a_cut_takes_no_released_row_back() {
     assert!(rows.fed.get(&f.lower).is_none_or(Vec::is_empty));
 }
 
-/// A batch of a row's old stream that took the row's state ahead of the row's
-/// move stores nothing behind it. Rank 1's row moves under another engine at
-/// the same rank (its lane stands) and that stream writes it anew at sequence
-/// 10; the old stream's late batch at 1, which the cursor would read as a
-/// restart, leaves the new stream's block and cursor as they were.
 #[test]
 fn a_batch_that_took_a_rows_state_ahead_of_its_move_stores_nothing() {
     let f = Ranked::new();
@@ -1573,10 +1440,6 @@ fn a_batch_that_took_a_rows_state_ahead_of_its_move_stores_nothing() {
     assert_eq!(applied, Some(10));
 }
 
-/// A saved route takes no row the holder names another for. Rank 1's row moves
-/// under another engine whose stream writes it, and a second row is laid as the
-/// first engine's rank 1; a batch that read its route to the first row ahead of
-/// that gets no state: the row stays the other stream's, with its block.
 #[test]
 fn a_saved_route_takes_no_row_the_holder_names_another_for() {
     let f = Ranked::new();
@@ -1597,11 +1460,6 @@ fn a_saved_route_takes_no_row_the_holder_names_another_for() {
     assert!(rows.fed.get(&f.lower).is_none_or(Vec::is_empty));
 }
 
-/// A moved row's state is released ahead of the row's clear, as a
-/// leaving row's is. Rank 1's row moves under another engine at the
-/// same rank. A batch's body holds the row's lane, so the clear of that
-/// engine's take waits, and the state the old stream held of the row
-/// reads released by then.
 #[test]
 fn a_moved_rows_state_is_released_ahead_of_its_clear() {
     let f = Ranked::new();
@@ -1609,7 +1467,7 @@ fn a_moved_rows_state_is_released_ahead_of_its_clear() {
     let store = Data::Stored(wide_store(1, 16));
     assert_eq!(f.admit(1, 1, store), BatchOutcome::Applied);
     let state = f.sink.applied(f.lower, (upper, 1));
-    let (state, _) = state.expect("the row's state");
+    let state = state.expect("the row's state");
     let other = f.other(OTHER);
     assert_eq!(f.write(rank_facts(UPPER, OTHER, 1)), upper);
     let sink = &f.sink;
@@ -1619,12 +1477,6 @@ fn a_moved_rows_state_is_released_ahead_of_its_clear() {
     assert_eq!(f.tables.indexed_blocks(upper, 1), 0);
 }
 
-/// A feed's opening that takes a row another stream wrote releases the state
-/// that stream wrote it under, as a take does. Rank 1's row is laid again as
-/// rank 0 of its own engine and its feed opens, then laid back as rank 1 of the
-/// first engine (a lane of that rank stands again). A batch of the first stream
-/// that took the state ahead of the opening is passed over; the row holds no
-/// block.
 #[test]
 fn a_batch_that_took_a_rows_state_ahead_of_its_feeds_opening_stores_nothing() {
     let f = Ranked::new();
@@ -1646,11 +1498,8 @@ fn a_batch_that_took_a_rows_state_ahead_of_its_feeds_opening_stores_nothing() {
     assert_eq!(f.tables.indexed_blocks(upper, 1), 0);
 }
 
-/// A holder's stand-in routing every rank to one row, counting its asks by
-/// whether the adapter's rows were locked then.
 struct Asked {
     upper: WorkerId,
-    /// The adapter whose lock is tried, set once it is built.
     sink: Mutex<std::sync::Weak<KvAdapter>>,
     free: AtomicU32,
     held: AtomicU32,
@@ -1672,12 +1521,6 @@ impl Ranks for Asked {
     }
 }
 
-/// A take asks the holder for its route in the hold that writes the
-/// row's entry: the rows are locked while that answer is read. A batch
-/// reads its route first ahead of that lock, and a batch on a row its
-/// stream writes asks that once and no more. A batch of another stream
-/// the holder routes to the row asks twice in the take's hold: for its
-/// own route, and for the route of the stream that writes the row.
 #[test]
 fn a_take_asks_the_holder_in_the_hold_that_writes_its_row() {
     let store = Arc::new(MemoryStore::new());
@@ -1709,13 +1552,424 @@ fn a_take_asks_the_holder_in_the_hold_that_writes_its_row() {
     let outcome = sink.admit(lower, 1, facts(2), &stored(2));
     assert_eq!(outcome, BatchOutcome::Applied);
     assert_eq!(asks(), (2, 1), "its route alone");
-    // A second stream's batch is passed over behind both reads. The
-    // record of the stream that writes the row counts two feeds by then:
-    // a record keeps the row whatever it counts.
     sink.opened(lower, MODEL, URL);
     let beside = store.upsert(rank_facts(BESIDE, URL, 0)).id();
     sink.opened(beside, MODEL, BESIDE);
     let outcome = sink.admit(beside, 1, facts(1), &stored(3));
     assert_eq!(outcome, BatchOutcome::Skipped);
     assert_eq!(asks(), (3, 3), "its route, then the take's two reads");
+}
+
+#[test]
+fn a_take_publishes_its_written_snapshot_only_after_clearing_the_lane() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let store = |hash| Data::Stored(wide_store(hash, 16));
+    let other = f.other(OTHER);
+    assert_eq!(f.write(rank_facts(UPPER, OTHER, 1)), upper);
+    assert_eq!(
+        f.sink.admit(other, 1, facts(1), &batch([store(99)])),
+        BatchOutcome::Applied
+    );
+    assert_eq!(
+        f.sink
+            .written_view
+            .load()
+            .get(&upper)
+            .map(|entry| entry.stream),
+        Some(other)
+    );
+    assert_eq!(f.write(rank_facts(UPPER, URL, 1)), upper);
+
+    let (sink, lower) = (&f.sink, f.lower);
+    let take_call = || {
+        assert_eq!(
+            sink.admit(lower, 1, facts(1), &batch([store(1)])),
+            BatchOutcome::Applied
+        );
+    };
+    let during_clear = || {
+        // Wait briefly once `rows` is locked so `take` is parked inside
+        // `tables.removed(upper)` before checking `written_view`.
+        if sink.rows.try_lock().is_some() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        sink.rows.try_lock().is_none().then(|| {
+            sink.written_view
+                .load()
+                .get(&upper)
+                .map(|entry| entry.stream)
+        })
+    };
+    let seen_during_clear = at_its_clear(&f.tables, upper, 1, 2, take_call, during_clear);
+    assert_eq!(
+        seen_during_clear, None,
+        "written_view must hide both displaced and new owners until the lane clear completes"
+    );
+    assert_eq!(
+        sink.written_view
+            .load()
+            .get(&upper)
+            .map(|entry| entry.stream),
+        Some(lower)
+    );
+    assert!(
+        f.feed().has_other_ranks.load(Ordering::Acquire),
+        "take must latch has_other_ranks on the claiming feed"
+    );
+    assert_eq!(f.admit(0, 1, store(2)), BatchOutcome::Applied);
+    assert_eq!(sink.held(lower), 2);
+}
+
+/// An engine of two ranks moved to another address: its new stream has filled both rows, and its
+/// old one is still open.
+fn moved() -> (Ranked, WorkerId, Arc<KvAdapter>) {
+    let f = Ranked::new();
+    let upper = f.upper();
+    for rank in [0, 1] {
+        let sent = wide(i64::from(rank) + 1, 16);
+        let outcome = f.first.admit(f.lower, rank, facts(1), &sent);
+        assert_eq!(outcome, BatchOutcome::Applied);
+    }
+    f.move_engine(upper);
+    let new = f.feed_at(OTHER);
+    for rank in [0, 1] {
+        let sent = wide(i64::from(rank) + 11, 16);
+        let outcome = new.admit(f.lower, rank, facts(10), &sent);
+        assert_eq!(outcome, BatchOutcome::Applied);
+    }
+    assert_eq!(f.blocks(upper), (1, 1));
+    (f, upper, new)
+}
+
+fn places(f: &Ranked) -> [Option<u64>; 2] {
+    [0, 1].map(|rank| f.sink.cursor(f.lower, rank).map(|cursor| cursor.applied))
+}
+
+#[test]
+fn a_late_reset_of_an_older_feed_leaves_what_the_newer_one_stored() {
+    for reason in [
+        ResyncReason::OutOfRange,
+        ResyncReason::DataLoss,
+        ResyncReason::Snapshot,
+        ResyncReason::SnapshotAbandoned,
+    ] {
+        let (f, upper, new) = moved();
+        f.first.resync(f.lower, None, reason);
+        assert_eq!(f.blocks(upper), (1, 1), "{reason:?}");
+        assert_eq!(places(&f), [Some(10), Some(10)], "{reason:?}");
+        new.resync(f.lower, None, reason);
+        assert_eq!(places(&f), [Some(0), Some(0)], "{reason:?}");
+    }
+}
+
+#[test]
+fn a_rank_row_the_newer_feed_took_is_closed_to_the_older() {
+    let f = Ranked::new();
+    f.cut_to(OTHER);
+    let new = f.feed_at(OTHER);
+    let upper = f.write(rank_facts(FOURTH, OTHER, 1));
+    let late = f.first.admit(f.lower, 1, facts(1), &wide(1, 16));
+    assert_eq!(late, BatchOutcome::Skipped);
+    assert_eq!(f.stream_of(upper), None, "the older feed takes no row");
+
+    let sent = new.admit(f.lower, 1, facts(10), &wide(2, 16));
+    assert_eq!(sent, BatchOutcome::Applied);
+    f.first.resync(f.lower, None, ResyncReason::DataLoss);
+    assert_eq!(f.blocks(upper), (0, 1));
+}
+
+struct Parked {
+    upper: WorkerId,
+    asks: AtomicU32,
+    entered: mpsc::Sender<()>,
+    go: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Ranks for Parked {
+    fn row_of(&self, _: WorkerId, _: u16) -> Option<WorkerId> {
+        if self.asks.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.entered.send(()).expect("the case waits for the ask");
+            let _ = self.go.lock().recv();
+        }
+        Some(self.upper)
+    }
+
+    fn rows_of(&self, row: WorkerId) -> Vec<WorkerId> {
+        vec![row, self.upper]
+    }
+}
+
+/// While `call` of an older feed stands at its question for rank 1's row, a newer feed opens and
+/// stores a block there under sequence 10.
+fn overtaken<T: Send>(call: impl FnOnce(&KvAdapter, WorkerId) -> T + Send) -> (T, usize) {
+    let store = MemoryStore::new();
+    let tables = Arc::new(KvTables::default());
+    let lower = store.upsert(rank_facts(URL, URL, 0)).id();
+    let upper = store.upsert(rank_facts(UPPER, URL, 1)).id();
+    for id in [lower, upper] {
+        tables.member(&store.row(id).expect("the row"));
+    }
+    let ((entered, at_ask), (release, go)) = (mpsc::channel(), mpsc::channel());
+    let ranks = Arc::new(Parked {
+        upper,
+        asks: AtomicU32::new(0),
+        entered,
+        go: Mutex::new(go),
+    });
+    let sink = Arc::new(KvAdapter::over(Arc::clone(&tables), Some(ranks)));
+    let old = feed_of(&sink, lower, URL);
+    let answer = std::thread::scope(|scope| {
+        // Owned by this scope, so a failure in it drops the sender and lets the call go.
+        let release = release;
+        let calling = scope.spawn(|| call(&old, lower));
+        let asked = at_ask.recv_timeout(std::time::Duration::from_secs(10));
+        asked.expect("the call asks for its row");
+        let new = feed_of(&sink, lower, OTHER);
+        let outcome = new.admit(lower, 1, facts(10), &wide(1, 16));
+        assert_eq!(outcome, BatchOutcome::Applied);
+        release.send(()).expect("the call waits");
+        calling.join().expect("the call ends")
+    });
+    (answer, tables.indexed_blocks(upper, 1))
+}
+
+#[test]
+fn a_reset_under_way_while_a_newer_feed_opens_clears_none_of_its_blocks() {
+    let reset = |old: &KvAdapter, row| old.resync(row, Some(1), ResyncReason::OutOfRange);
+    assert_eq!(overtaken(reset), ((), 1));
+}
+
+#[test]
+fn a_cursor_read_under_way_while_a_newer_feed_opens_answers_none() {
+    let read = |old: &KvAdapter, row| old.cursor(row, 1).map(|cursor| cursor.applied);
+    assert_eq!(overtaken(read), (None, 1));
+}
+
+#[test]
+fn an_opening_begins_the_rows_an_older_feed_wrote_since_the_move_from_nothing() {
+    for snapshot in [None, Some(SnapshotChunk::default())] {
+        let f = Ranked::new();
+        let upper = f.upper();
+        f.move_engine(upper);
+        for rank in [0, 1] {
+            let facts = BatchFacts {
+                snapshot,
+                ..facts(9)
+            };
+            let sent = wide(i64::from(rank) + 1, 16);
+            let outcome = f.first.admit(f.lower, rank, facts, &sent);
+            assert_eq!(outcome, BatchOutcome::Applied);
+        }
+        let new = f.feed_at(OTHER);
+        let read = [0, 1].map(|rank| new.cursor(f.lower, rank));
+        assert_eq!(read, [None, None], "what came before 9 never comes");
+        assert_eq!((f.blocks(upper), f.sink.held(f.lower)), ((0, 0), 0));
+    }
+}
+
+#[test]
+fn a_batch_that_missed_its_rows_entry_ahead_of_an_opening_writes_nothing() {
+    let f = Ranked::new();
+    let beside = f.beside();
+    assert_eq!(f.write(rank_facts(URL, URL, 2)), f.lower);
+    let taken = f.sink.admit(beside, 2, facts(1), &wide(1, 16));
+    assert_eq!(taken, BatchOutcome::Applied);
+    f.sink.removed(beside);
+    assert_eq!(f.stream_of(f.lower), None, "no entry, and its feed is open");
+    assert_eq!(f.write(rank_facts(URL, URL, 0)), f.lower);
+
+    let held = f.first.applied(f.lower, (f.lower, 0));
+    let (feed, held) = (f.feed(), held.expect("the row's state"));
+    let new = f.feed_at(URL);
+    let sent = new.admit(f.lower, 0, facts(10), &wide(2, 16));
+    assert_eq!(sent, BatchOutcome::Applied);
+    let clear = batch([Data::Cleared(KvCacheCleared::default())]);
+    let place = (f.lower, 0);
+    let outcome = f
+        .first
+        .admit_under(f.lower, place, &feed, held, facts_of(11, &clear), &clear);
+    assert_eq!(outcome, BatchOutcome::Skipped);
+    assert_eq!(f.tables.indexed_blocks(f.lower, 0), 1);
+}
+
+#[test]
+fn a_late_batch_of_an_older_feed_takes_no_row_from_the_stream_that_feeds_it() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let beside = f.beside();
+    let fed = f.sink.admit(beside, 1, facts(1), &wide(1, 16));
+    assert_eq!(fed, BatchOutcome::Applied);
+    f.cut_to(OTHER);
+    let new = f.feed_at(OTHER);
+    assert_eq!(f.write(rank_facts(UPPER, OTHER, 1)), upper);
+    // Where a batch stands that passed the feed's check ahead of the opening.
+    assert!(f.first.applied(f.lower, (upper, 1)).is_none());
+    assert_eq!(f.stream_of(upper), Some((beside, 1)));
+    assert_eq!(f.tables.indexed_blocks(upper, 1), 1);
+    assert!(new.applied(f.lower, (upper, 1)).is_some());
+    assert_eq!(f.stream_of(upper), Some((f.lower, 1)));
+}
+
+#[test]
+fn an_opening_waits_for_an_older_feeds_call_while_another_engines_stream_goes_on() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let sent = f.first.admit(f.lower, 1, facts(1), &wide(1, 16));
+    assert_eq!(sent, BatchOutcome::Applied);
+    let other = f.other(OTHER);
+    let beside = f.write(rank_facts(FOURTH, OTHER, 1));
+    for row in [f.lower, upper] {
+        let cell = Arc::clone(&f.sink.rows.lock().written[&row].applied);
+        let before = f.feed().generation;
+        std::thread::scope(|scope| {
+            // Stands for a call of the older feed; a failure in this scope lets it go too.
+            let call = cell.state.lock();
+            let opening = scope.spawn(|| f.feed_at(URL));
+            let begun = || f.sink.feeds.lock()[&f.lower].generation > before;
+            assert!(within(begun), "the opening writes its record");
+            // A rank row's take needs the rows' lock.
+            let taken = scope.spawn(|| f.sink.applied(other, (beside, 1)).is_some());
+            assert!(within(|| taken.is_finished()), "the other stream goes on");
+            assert!(taken.join().expect("the take ends"));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(!opening.is_finished(), "the opening waits");
+            drop(call);
+            opening.join().expect("the opening ends");
+        });
+        assert_eq!(cell.state.lock().feed, f.feed().generation);
+    }
+}
+
+#[test]
+fn an_opening_that_waited_empties_no_row_a_newer_feed_or_another_stream_has() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let blocks = || f.tables.indexed_blocks(upper, 1);
+    let new = f.feed_at(URL);
+    let sent = new.admit(f.lower, 1, facts(10), &wide(1, 16));
+    assert_eq!(sent, BatchOutcome::Applied);
+    let before = new.applied(f.lower, (upper, 1)).expect("the row's state");
+    let newest = f.feed().generation;
+    f.sink.hand_over(upper, &before, newest - 1);
+    f.first.resync(f.lower, Some(1), ResyncReason::DataLoss);
+    assert_eq!(blocks(), 1, "the newer feed's, and still its own");
+
+    let other = f.other(OTHER);
+    assert_eq!(f.write(rank_facts(UPPER, OTHER, 1)), upper);
+    let taken = f.sink.admit(other, 1, facts(20), &wide(2, 16));
+    assert_eq!(taken, BatchOutcome::Applied);
+    f.sink.hand_over(upper, &before, newest + 1);
+    assert_eq!(blocks(), 1, "the other stream's");
+}
+
+#[test]
+fn a_late_rank_0_batch_takes_no_row_another_stream_has_claimed() {
+    let f = Ranked::new();
+    let own = f.feed_at(URL);
+    let other = f.other(OTHER);
+    assert_eq!(f.write(rank_facts(URL, OTHER, 1)), f.lower);
+    let admit = |sequence, hash| f.sink.admit(other, 1, facts(sequence), &wide(hash, 16));
+    assert_eq!(admit(1, 1), BatchOutcome::Applied);
+    for feed in [&f.first, &own] {
+        // Where a batch stands that found the row without an entry ahead of that claim.
+        let taken = feed.take(f.lower, (f.lower, 0)).is_some();
+        let blocks = f.tables.indexed_blocks(f.lower, 1);
+        assert_eq!((taken, blocks), (false, 1));
+        assert_eq!(f.stream_of(f.lower), Some((other, 1)));
+    }
+    assert_eq!(admit(2, 2), BatchOutcome::Applied);
+    assert_eq!(f.tables.indexed_blocks(f.lower, 1), 2);
+}
+
+#[test]
+fn an_older_feeds_batch_is_refused_ahead_of_the_newer_ones_mark_on_its_row() {
+    let f = Ranked::new();
+    let upper = f.upper();
+    let sent = f.first.admit(f.lower, 1, facts(1), &wide(1, 16));
+    assert_eq!(sent, BatchOutcome::Applied);
+    let cell = Arc::clone(&f.sink.rows.lock().written[&f.lower].applied);
+    let before = f.feed().generation;
+    std::thread::scope(|scope| {
+        // The opening waits for this call on rank 0's row, with rank 1's not marked yet.
+        let call = cell.state.lock();
+        let opening = scope.spawn(|| f.feed_at(URL));
+        assert!(within(|| f.feed().generation > before), "its record");
+        let late = f.first.admit(f.lower, 1, facts(2), &wide(2, 32));
+        assert_eq!(late, BatchOutcome::Skipped);
+        assert_eq!(f.tables.indexed_blocks(upper, 1), 1, "not marked yet");
+        drop(call);
+        opening.join().expect("the opening ends");
+    });
+    let size = f.tables.block_size(MODEL);
+    assert_eq!(size, Some(16), "nothing learned under the newer feed");
+}
+
+#[test]
+fn a_late_batch_of_an_older_feed_is_passed_over() {
+    let (f, upper, new) = moved();
+    let late = wide(21, 16);
+    for (rank, row) in [(0, f.lower), (1, upper)] {
+        let outcome = f.first.admit(f.lower, rank, facts(11), &late);
+        assert_eq!(outcome, BatchOutcome::Skipped);
+        // The road of a batch that had read its row's state when the newer feed opened.
+        let held = new.applied(f.lower, (row, rank)).expect("the row's state");
+        let feed = f.feed();
+        let outcome = f
+            .first
+            .admit_under(f.lower, (row, rank), &feed, held, facts(11), &late);
+        assert_eq!(outcome, BatchOutcome::Skipped);
+    }
+    assert_eq!((f.blocks(upper), places(&f)), ((1, 1), [Some(10); 2]));
+}
+
+#[test]
+fn a_late_reconnect_of_an_older_feed_restarts_no_rank() {
+    let (f, upper, new) = moved();
+    for rank in [0, 1] {
+        let next = new.admit(f.lower, rank, facts(11), &wide(i64::from(rank) + 21, 16));
+        assert_eq!(next, BatchOutcome::Applied);
+    }
+    f.first.reconnected(f.lower);
+    for rank in [0, 1] {
+        let again = new.admit(f.lower, rank, facts(10), &wide(i64::from(rank) + 11, 16));
+        assert_eq!(again, BatchOutcome::Skipped, "a batch sent twice");
+    }
+    assert_eq!(f.blocks(upper), (2, 2));
+}
+
+#[test]
+fn an_older_feed_reads_no_cursor_and_its_close_takes_nothing() {
+    let (f, upper, new) = moved();
+    assert_eq!(f.first.cursor(f.lower, 0), None);
+    let read = new.cursor(f.lower, 0).map(|cursor| cursor.applied);
+    assert_eq!(read, Some(10));
+    f.first.removed(f.lower);
+    assert_eq!(f.blocks(upper), (1, 1));
+    new.removed(f.lower);
+    assert_eq!(f.blocks(upper), (0, 0));
+}
+
+#[test]
+fn an_older_feed_stays_shut_out_behind_the_newer_ones_close_and_its_own_takes_the_rows() {
+    let (f, upper, new) = moved();
+    new.removed(f.lower);
+    let late = f.first.admit(f.lower, 0, facts(11), &wide(21, 16));
+    assert_eq!(late, BatchOutcome::Skipped);
+    f.first.resync(f.lower, None, ResyncReason::DataLoss);
+    assert_eq!(f.blocks(upper), (1, 1));
+    f.first.removed(f.lower);
+    assert_eq!(f.blocks(upper), (0, 0));
+}
+
+#[test]
+fn a_reset_behind_its_feeds_own_close_leaves_a_later_feed() {
+    let f = Ranked::new();
+    f.first.removed(f.lower);
+    let later = f.feed_at(URL);
+    let outcome = later.admit(f.lower, 0, facts(10), &wide(1, 16));
+    assert_eq!(outcome, BatchOutcome::Applied);
+    f.first.resync(f.lower, None, ResyncReason::OutOfRange);
+    assert_eq!(f.tables.indexed_blocks(f.lower, 0), 1);
 }

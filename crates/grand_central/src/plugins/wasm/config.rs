@@ -1,6 +1,3 @@
-//! The host configures the plugin before loading it, including its source, memory cap and budget.
-//! A policy spec refers to this configuration only by the loaded plugin's [name](PluginSpec::name).
-
 use std::fmt;
 
 use crate::document::spec::Needs;
@@ -9,13 +6,8 @@ pub(crate) use crate::{
     tracking::lease::EventKind,
 };
 
-/// The host accepts one `smg:policy` major and minors from [`Abi::FLOOR_MINOR`] through
-/// [`Abi::SUPPORTED_MINOR`]. A 1.x minor may add host functions, interfaces or worlds
-/// a module need not use. Changing a published shape in place requires a new major.
-/// Until a world ships, a shape change bumps both the minor and the floor so the host
-/// rejects incompatible types by version.
-///
-/// Outside this crate, use [`Abi::of`] or a constant and match with `..` to allow new fields.
+/// Changing a published shape in place requires a new major; until a world ships, a shape change
+/// bumps both the minor and the floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub struct Abi {
@@ -32,7 +24,6 @@ impl Abi {
     pub const V1_2: Self = Self { major: 1, minor: 2 };
     pub const V1_3: Self = Self { major: 1, minor: 3 };
 
-    /// Neither number has a neutral value. Construction is unchecked (see [`Self::accepted`]).
     #[inline]
     #[must_use]
     pub const fn of(major: u32, minor: u32) -> Self {
@@ -53,7 +44,6 @@ impl Abi {
         }
     }
 
-    /// `major.minor` of a `major.minor.patch` suffix; the patch is dropped.
     pub(crate) fn parse(version: &str) -> Option<Self> {
         let mut parts = version.split('.');
         let major = parts.next()?.parse().ok()?;
@@ -68,8 +58,7 @@ impl fmt::Display for Abi {
     }
 }
 
-/// Each plugin instance gets its own quota of lines per second. Levels below the cap are
-/// raised to it (0 error, 1 warn, 2 info, 3 debug, 4 or higher trace).
+/// Levels below the cap are raised to it (0 error, 1 warn, 2 info, 3 debug, 4 or higher trace).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LogLimit {
@@ -86,39 +75,24 @@ impl Default for LogLimit {
     }
 }
 
-/// Set [`Self::budget_micros`] to at least twice a call's usual time. The latency breaker
-/// compares the plugin's time per decision with the sum of its frames, capped at the
-/// decision's initial budget. One stage and its decision constructor count as two frames.
-///
-/// In [`Self::needs`], the plugin declares what the host must supply. The host cannot
-/// infer these inputs from the component. They may include hashes, loads, headers, media
-/// and the affinity column behind each candidate's five affinity facts.
+/// How to load one WebAssembly plugin; set [`Self::budget_micros`] to at least twice a call's usual
+/// time.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct PluginSpec {
-    /// The name the trace and the shed carry as the stage.
     pub name: String,
-    /// The process starter supplies the bytes. The host reads no path.
     pub component: Vec<u8>,
     /// The spec's `abi` pin; `None` accepts any version in the host's range.
     pub abi: Option<Abi>,
-    /// Passed to `init` once per instance.
     pub config: Vec<u8>,
     /// The linear-memory cap of one instance, in MiB.
     pub memory_mib: u32,
     /// Microseconds per stage call. Zero selects [`FrameBudget::DEFAULT_MICROS`].
-    /// The remaining decision budget limits the grant. The breaker sums frames before that limit.
     pub budget_micros: u32,
-    /// The host's calibration of fuel to wall time on the reference host.
     pub fuel_per_micro: u64,
     pub view: Exposure,
-    /// Declare token or text hashes to see up to the first [`crate::document::MAX_BLOCK_HASHES`]
-    /// request block hashes. Declare neither and the view gets none, whatever other stages read.
     pub needs: Needs,
-    /// The counters the plugin may add to, by id; a name per id.
     pub metrics: Vec<String>,
-    /// A nonempty list makes this plugin's scorers and pickers request lifecycle callbacks.
-    /// Only listed events reach `observe` (none by default). Filter-only plugins receive none.
     pub observes: EventSet,
     pub failure: Failure,
     pub log: LogLimit,
@@ -159,13 +133,13 @@ impl PluginSpec {
         }
     }
 
-    /// Pass the remaining decision budget in µs. Zero fuel means no call.
-    /// [`FrameBudget::fuel_for`] meters the clamped frame at `fuel_per_micro`.
+    /// The fuel one stage call may burn, given the decision's remaining budget in microseconds.
     pub fn fuel_for(&self, request_budget_micros: u32) -> u64 {
         self.frame().fuel_for(request_budget_micros)
     }
 
-    /// Frame per stage call in µs for the latency breaker, capped at the supplied decision budget.
+    /// The time one stage call may take, in microseconds: the plugin's budget, capped at the
+    /// decision's remaining `request_budget_micros`.
     pub fn frame_micros(&self, request_budget_micros: u32) -> u32 {
         self.frame().frame_micros(request_budget_micros)
     }

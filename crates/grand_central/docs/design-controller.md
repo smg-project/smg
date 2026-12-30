@@ -68,6 +68,7 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 | `Session` (stream) | a gateway reports dispatched, completed, released | [below](#on-main-call-by-call) |
 | `WatchWorkers` (stream) | a gateway follows the worker list | [below](#on-main-call-by-call) |
 | `RegisterWorker`, `PatchWorker`, `DeregisterWorker` | operators | served |
+| `FlushWorkerCache` | gateways and operators | served by the leader; purges sent-prefix trees and predictor records |
 | `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec` | operators | [below](#on-main-call-by-call) |
 | `GetSnapshot`, `Explain` | operators | [below](#on-main-call-by-call) |
 | `Leader` | anyone | served by every replica |
@@ -94,11 +95,8 @@ The gRPC service (`crates/grand_central/contracts/grand_central.proto`):
 - `WatchWorkers` (stream): served by the leader, and by a standby while it is synced with its leader's log: the leader's rows and events, at the leader's places.
   A standby that is no longer synced ends its open watches as it refuses a new one
 
-- `ApplyPolicySpec`, `GetPolicySpec`, `RollbackPolicySpec`: served where the controller keeps a folder;
-  under a watched file an enforce and a rollback answer read-only, and a controller with standbys must use a file.
-  An apply in audit mode is served under both: the spec it hands over runs as shadows beside the standing spec's bindings.
-  Under a file it is written nowhere, and the file's next spec ends it.
-  No dry run of an audit is served
+- `GetPolicySpec`, `ApplyPolicySpec`, `RollbackPolicySpec`: the controller serves `GetPolicySpec` (on the leader and on a synced standby) and `ApplyPolicySpec` in `APPLY_MODE_DRY_RUN` only (on the leader, always with `read_only: true`).
+  `APPLY_MODE_ENFORCE`, `APPLY_MODE_AUDIT` and `RollbackPolicySpec` return `UNIMPLEMENTED`; change or roll back the policy by editing the watched `--spec-file`
 
 - `GetSnapshot`, `Explain`: served by the leader;
   `Explain` only for decisions that were sampled.
@@ -139,7 +137,6 @@ The answers come in a pair's order, and a request with a key takes its encoders'
 A decode asked again names its lease and states no items.
 A frame of the encode phase that does not state `DecideRequest.encode`, and a decode request that names no lease under a pair plan, are answered `Busy`.
 By the contract the gateway decides such a request locally (`crates/grand_central/contracts/grand_central.proto`) **[built]**: the gateway's two pair routes ask for a pair's later decode, and its gRPC encode stage for an encode request and for that request's later decode.
-No gateway asks for an encode request with an item that names its worker, yet.
 
 The crate's own client states the items.
 A handle asked over a link takes an encode request at the prefill phase, as the engine's entry takes it in process, with its items (`DecisionGuard::asked_encode`), and its frame states the encode phase.
@@ -274,7 +271,7 @@ Rule 2 and rule 3 apply to the controller as they do to the gateway: one set of 
 | workers | records in the store, and worker objects kept in step with them | worker objects in a worker-crate registry; beside each, the code that keeps the objects holds what a registration stated and the object does not hold as stated (10.3); the membership log that watchers and standbys read stays |
 | lists | a single request's decision reads the registry's published list of the model's single workers, a pair's, at its prefill and at its decode call, the lists of its two sides, an encode request's those two and its encoders', and a prefill or a decode request that stands alone the list of its own phase's workers | the registry's published lists by role and protocol, with the engine's value beside each (decision 10) |
 | health | the worker crate's health checker over the worker objects, on the leader; each outcome moves the object, the store's record is told the status that stands, and a decision reads the object's | the same checker; a decision reads the object's own status; a gateway's veto on a worker stays in the store |
-| loads | the worker crate's load monitor over the worker objects, while the replica leads, fed by its polls and by the load records on the workers' streams: a decision is given its snapshot where the document reads reports and keeps none, and reads the overload verdict on the object; the crate's own poller runs no more, and the store holds no load table | the worker crate's load monitor, publishing `LoadSnapshot` (decision 10). Every worker is judged by the thresholds its object states, so the loads of every worker the controller dials are read: no new cost against classic as it runs by default, whose gateway hands each worker of an engine the same two defaults and an external worker none at its registration, as a controller's objects state them. A gateway started with `--disable-load-monitoring` polls by need, and this monitor polls every group |
+| loads | the worker crate's load monitor over the worker objects, while the replica leads, fed by its polls and by the load records on the workers' streams: a decision is given its snapshot where the document reads reports and keeps none, or reads the kept snapshot after the load task tells stages that keep reports, and reads the overload verdict on the object; the crate's own poller runs no more, and the store holds no load table | the worker crate's load monitor, publishing `LoadSnapshot` (decision 10). Every worker is judged by the thresholds its object states, so the loads of every worker the controller dials are read: no new cost against classic as it runs by default, whose gateway hands each worker of an engine the same two defaults and an external worker none at its registration, as a controller's objects state them. A gateway started with `--disable-load-monitoring` polls by need, and this monitor polls every group |
 | cache events | an index in the worker host's KV tables, which a decision reads through the engine's two index traits | the kv-index crate's index, filled by the worker crate's collector |
 | sessions | the engine's session table for a single request, one for the store's life | the engine's session table |
 | leases | the store's lease tables, in memory, one for each deciding thread | stay: a controller must remember what it issued to gateways |
@@ -316,6 +313,7 @@ A document a later one replaced is let go by a thread that writes the store, the
 That engine runs no task of its own.
 The store tells it each word of its membership, so the record forgets a worker that leaves, is replaced, serves a model no more or takes another role.
 The engine's upkeep runs at each pass of the presence sweep, a tenth of the grace period: once a second, the period of the engine's own task in a gateway's process.
+While a request waits in the engine's queue, the same loop checks the workers every 100 ms, whatever the grace period.
 A sessions rule's cap reads a key's requests on the worker object too: the store steps that count for the lease of each keyed request on file, a single's on its worker and a pair's on each side's worker, with a sessions rule or with none, under the session's number written as text.
 The object's count of keys with a request in flight follows the same leases.
 A registration, a drain or a deregistration is on the worker objects when its call answers: a decision behind the acknowledgment reads the fleet the call left.
@@ -613,10 +611,13 @@ The store is told first, and the object moves where the store took the status.
 The store tells the journal first, with the call's term.
 The journal compares that term in the same turn of its lock that stamps the event.
 Where the log has left the term, it takes no event, and the store moves nothing.
+Where the lease is shared with other replicas, a drain and a write of a record ask there too that the lease is held, and are refused in the same way.
+A connect signal and a veto that a call's write states again ask for the term alone: nothing would send them again after a renewal.
 
 A call's write of a record goes with the call's term too: a registration's write, a patch and a removal.
 The store tells the journal first and moves its tables behind the journal's yes.
-Where the log has left the term, nothing moves, and the call answers that the replica does not lead that term.
+Where the log has left the term or the lease is gone, nothing moves, and the call answers that the replica does not lead that term.
+A lease that is renewed right behind such a refusal does not change the answer: the log keeps the refusal for the rest of the call's turn.
 A removal's object leaves the registry behind the store's yes, so a removal that is refused leaves the object as it stood: the same object, under the same id.
 
 A probe's verdict, a health driver's connect signal and the settle behind an overload switch name no term.

@@ -30,7 +30,6 @@ fn test_empty_value_is_single_chunk() {
 
 #[test]
 fn test_multi_chunk_split_even_boundary() {
-    // 3 × 10 bytes = 30 bytes total, max_chunk_bytes = 10 → 3 chunks
     let value = Bytes::from((0u8..30).collect::<Vec<_>>());
     let entries = chunk_value("k".into(), 7, value.clone(), 10);
     assert_eq!(entries.len(), 3);
@@ -45,7 +44,6 @@ fn test_multi_chunk_split_even_boundary() {
 
 #[test]
 fn test_multi_chunk_split_uneven_boundary() {
-    // 25 bytes, max_chunk_bytes = 10 → 3 chunks (10+10+5)
     let value = Bytes::from((0u8..25).collect::<Vec<_>>());
     let entries = chunk_value("k".into(), 1, value.clone(), 10);
     assert_eq!(entries.len(), 3);
@@ -58,7 +56,6 @@ fn test_multi_chunk_split_uneven_boundary() {
 
 #[test]
 fn test_chunk_at_exact_boundary() {
-    // Value exactly equals max_chunk_bytes → single chunk (fast path).
     let value = Bytes::from(vec![0u8; 10]);
     let entries = chunk_value("k".into(), 1, value, 10);
     assert_eq!(entries.len(), 1);
@@ -82,8 +79,6 @@ fn test_zero_max_chunk_bytes_panics() {
 
 #[test]
 fn test_tree_page_fast_path() {
-    // tree:page:* stays under max_chunk_bytes by contract (2 MB vs 10 MB),
-    // so it takes the single-chunk path and the debug_assert does not fire.
     let value = Bytes::from(vec![0u8; 1_000_000]);
     let entries = chunk_value("tree:page:model1:0".into(), 1, value, 10 * 1024 * 1024);
     assert_eq!(entries.len(), 1);
@@ -93,9 +88,6 @@ fn test_tree_page_fast_path() {
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "tree:page:*"))]
 fn test_tree_page_split_panics_in_debug() {
-    // If a tree page ever grows past max_chunk_bytes, debug build
-    // catches it. Release build would just emit the split (valid
-    // semantically, but violates the tree-sync contract).
     let value = Bytes::from(vec![0u8; 20]);
     let _ = chunk_value("tree:page:model1:0".into(), 1, value, 10);
 }
@@ -139,7 +131,6 @@ fn test_build_stream_batches_packs_over_cap() {
             data: Bytes::copy_from_slice(&[i as u8]),
         })
         .collect();
-    // 10 entries, cap=3 → 3 + 3 + 3 + 1 = 4 batches. No entry dropped.
     let batches = build_stream_batches(entries, 3, 1024);
     assert_eq!(batches.len(), 4);
     assert_eq!(batches[0].entries.len(), 3);
@@ -152,9 +143,6 @@ fn test_build_stream_batches_packs_over_cap() {
 
 #[test]
 fn test_build_stream_batches_bytes_cap_splits_before_count_cap() {
-    // 4 entries × 100 bytes = 400 bytes. Count cap = 10 (not hit).
-    // Bytes cap = 250 → first batch holds 2 entries (200 ≤ 250;
-    // adding a 3rd would push to 300 > 250), second holds the rest.
     let entries: Vec<StreamEntry> = (0..4)
         .map(|i| StreamEntry {
             key: format!("k{i}"),
@@ -172,9 +160,6 @@ fn test_build_stream_batches_bytes_cap_splits_before_count_cap() {
 
 #[test]
 fn test_build_stream_batches_oversized_entry_still_emitted() {
-    // Single entry above the byte cap must still ship (at-most-once;
-    // dropping would strand the value undeliverable). Emits as a
-    // single-entry batch even though it exceeds max_bytes_per_batch.
     let entries = vec![StreamEntry {
         key: "big".into(),
         generation: 1,
@@ -191,8 +176,6 @@ fn test_build_stream_batches_oversized_entry_still_emitted() {
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "max_chunks_per_batch"))]
 fn test_build_stream_batches_zero_cap() {
-    // Debug build: assert fires (contract violation).
-    // Release build: runtime zero-check still returns empty as a safety net.
     let entries = vec![StreamEntry {
         key: "k".into(),
         generation: 1,

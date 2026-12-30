@@ -1,10 +1,3 @@
-//! The settings the worker modules take, filled from the gateway's
-//! configuration.
-//!
-//! Overload protection, liveness and the worker-directed HTTP clients each
-//! take a small value of their own; the methods here are where a
-//! [`RouterConfig`] becomes one.
-
 use std::time::Duration;
 
 use smg_worker::{
@@ -18,32 +11,23 @@ use smg_worker::{
 use super::types::RouterConfig;
 
 impl RouterConfig {
-    /// Gateway-level thresholds: the `--worker-overload-*` values, which
-    /// default to [`DEFAULT_WAITING_REQUESTS`] and
-    /// [`DEFAULT_TOKEN_USAGE_CEILING`]. The overload switch in force
-    /// (`RouterConfig::overload_words_in_force`) switches both off whatever
-    /// the thresholds say: `--disable-worker-overload-protection`
-    /// (`worker_overload_protection: false`), or, where Grand
-    /// Central runs a supplied document, that document's
-    /// `overload.enabled: false`. Per-worker `overload` blocks still apply
-    /// on top.
-    ///
-    /// [`DEFAULT_WAITING_REQUESTS`]: smg_worker::health::overload::DEFAULT_WAITING_REQUESTS
-    /// [`DEFAULT_TOKEN_USAGE_CEILING`]: smg_worker::health::overload::DEFAULT_TOKEN_USAGE_CEILING
-    pub fn worker_overload_thresholds(&self) -> OverloadThresholds {
-        if !self.overload_words_in_force().protection {
-            return OverloadThresholds::default();
+    /// `None` where Grand Central places the requests: the policy's load limits judge overload
+    /// there, so a worker's own `overload` block is not read.
+    pub fn worker_overload_thresholds(&self) -> Option<OverloadThresholds> {
+        if self.engine_decides() {
+            return None;
         }
-        OverloadThresholds {
+        if !self.worker_overload_protection {
+            return Some(OverloadThresholds::default());
+        }
+        Some(OverloadThresholds {
             waiting_requests: self.worker_overload_waiting_requests,
             token_usage: self.worker_overload_token_usage,
-        }
+        })
     }
 
-    /// Every liveness budget this configuration carries: the stall, wedge and
-    /// stale thresholds and the warm-up slice. The one place the budgets are
-    /// read from a configuration; `smg_worker::health::liveness::configure_from`
-    /// applies them.
+    /// The worker liveness budgets of this configuration: the stall, wedge and stale thresholds and
+    /// the warm-up settings.
     pub fn worker_liveness_budgets(&self) -> Budgets {
         Budgets {
             stall: Duration::from_secs(self.worker_stall_secs),
@@ -57,9 +41,8 @@ impl RouterConfig {
         }
     }
 
-    /// What every worker-directed HTTP client takes from this configuration:
-    /// the TLS material, the HTTP/2 tuning switch and the two timeouts a
-    /// worker's own pool settings may replace.
+    /// What every worker-directed HTTP client takes from this configuration: the TLS material, the
+    /// HTTP/2 tuning switch and the two timeouts a worker's own pool settings may replace.
     pub fn worker_http_client_settings(&self) -> WorkerHttpClientSettings {
         WorkerHttpClientSettings {
             client_identity: self.client_identity.clone(),
@@ -70,10 +53,8 @@ impl RouterConfig {
         }
     }
 
-    /// [`Self::worker_http_client_settings`] for the workers this gateway
-    /// follows from a controller's list: each setting but the client
-    /// certificate and its key. The gateway did not write that list, so it
-    /// presents its identity to no worker of it.
+    /// The gateway did not write the controller's list, so it presents its client identity to no
+    /// worker of it.
     pub fn followed_worker_http_client_settings(&self) -> WorkerHttpClientSettings {
         WorkerHttpClientSettings {
             client_identity: None,

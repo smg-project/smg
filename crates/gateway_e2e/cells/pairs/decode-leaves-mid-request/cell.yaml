@@ -1,0 +1,75 @@
+shows: When a decode worker leaves while its pair is in flight, that pair is still answered, the pairs sent meanwhile all go to the other decode worker, and their ends take their sends out of both roles' counts.
+
+gateway:
+  # The gateway keeps a removed worker for a settle time, five seconds
+  # unwritten. With none, `d1` is gone while its pair still runs.
+  args: [--drain-settle-secs, "0"]
+
+workers:
+  - name: p1
+    role: prefill
+  # One decode pass every 250 ms. The pass that finishes the prefill samples
+  # the first token, so 13 output tokens take 12 decode passes: 3 seconds.
+  - name: d1
+    role: decode
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+  - name: d2
+    role: decode
+    joins: later
+
+script:
+  # Until each load limit counts its worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate, role: prefill }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate, role: decode }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate, role: prefill }, is: 0 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate, role: decode }, is: 0 }
+  - send:
+      as: inflight
+      open: true
+      body: { model: mock-model, max_tokens: 13, messages: [{ role: user, content: hello }] }
+  # The pair's send counts on `d1`, the decode role's one worker.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate, role: decode }, is: 0.25 }
+  - join: d2
+  - leave: d1
+  - send: { as: after, count: 4 }
+  # Until the pair in flight, the last of the six requests, is answered 200.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 6
+  # The four later pairs' ends took their sends out of the count. The pair in
+  # flight left the prefill count at the prefill's answer and the decode count
+  # with `d1`, so neither wait reads its end.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate, role: prefill }, is: 0 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate, role: decode }, is: 0 }
+
+expect:
+  - answers: { of: prime, status: 200 }
+  # This entry carries the cell. No spec keeps a worker that has left, so the
+  # cell names no neighbouring spec: with the `leave` step taken out, `d1`
+  # serves two of the four pairs. Each ends before the pair in flight, so
+  # `d1` was gone while that pair still ran.
+  - answers:
+      of: after
+      status: 200
+      worker: { d2: 4 }
+      attempts: 2
+      ended_before: inflight
+  - received: { p1: 6, d1: 2, d2: 4 }
+  # `d2` is the one decode worker the load limit counts.
+  - metric:
+      name: smg_policy_admission_load_limit_workers
+      labels: { admission: gate, role: decode }
+      is: 1

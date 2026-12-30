@@ -1,9 +1,5 @@
-//! The shape of a streamed chat completion per provider profile: the delta
-//! re-slicing of `routers::common::sse_rechunk` is MiniMax's stream contract
-//! and applies to MiniMax models only. Under every other model id, and under
-//! a served model aliased under another vendor's name, every engine chunk
-//! leaves as its own SSE event before the engine's next chunk exists. A
-//! guard: these tests pass on the code they were written against.
+//! The delta re-slicing of `routers::common::sse_rechunk` is MiniMax's stream contract and applies
+//! to MiniMax models only.
 
 use std::time::Duration;
 
@@ -17,25 +13,14 @@ use super::{
     eof::{chunk, complete, gated_stream, processor, CharacterTokenizer},
 };
 
-/// Chunks per stream: two-character deltas, so a re-slicer holds all of them
-/// (their total stays under its slice threshold) until an idle flush or the
-/// end of the stream.
 const CHUNKS: usize = 12;
-/// The engine parks after this many chunks until the client has read their
-/// text: whatever the client reads meanwhile left before the next chunk
-/// existed, with no clock in the assertion.
 const PARK_AFTER: usize = CHUNKS / 2;
-/// The client's patience per half; a path that held the deltas back fails
-/// here instead of hanging the suite.
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// The text of chunk `i`.
 fn text(i: usize) -> String {
     format!("{i:02}")
 }
 
-/// The spec of a streamed chat request for `model`; the model id selects the
-/// provider profile.
 fn spec_for(model: &str) -> ChatResponseSpec {
     let request: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
         "model": model, "messages": [], "stream": true
@@ -44,7 +29,6 @@ fn spec_for(model: &str) -> ChatResponseSpec {
     ChatResponseSpec::from(&request)
 }
 
-/// The next non-empty content delta of the SSE body, `None` at its end.
 async fn next_content_delta(body: &mut Body, pending: &mut Vec<u8>) -> Option<String> {
     loop {
         while let Some(end) = pending.windows(2).position(|w| w == b"\n\n") {
@@ -69,9 +53,6 @@ async fn next_content_delta(body: &mut Body, pending: &mut Vec<u8>) -> Option<St
     }
 }
 
-/// The content deltas of one streamed chat completion for `model` through
-/// the chat path, in two halves: those read while the engine was parked
-/// after its `PARK_AFTER`th chunk, and those read after it resumed.
 async fn content_deltas_around_the_park(model: &str) -> (Vec<String>, Vec<String>) {
     let first: Vec<_> = (0..PARK_AFTER).map(|i| chunk(0, &text(i))).collect();
     let mut rest: Vec<_> = (PARK_AFTER..CHUNKS).map(|i| chunk(0, &text(i))).collect();
@@ -83,6 +64,7 @@ async fn content_deltas_around_the_park(model: &str) -> (Vec<String>, Vec<String
         model: model.to_string(),
         created: 1_700_000_000,
         weight_version: None,
+        selection: None,
     };
     let source = utils::StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_CHAT);
     let response = Arc::new(processor())
@@ -140,8 +122,6 @@ async fn content_deltas_around_the_park(model: &str) -> (Vec<String>, Vec<String
     (parked, resumed)
 }
 
-/// Every chunk left as its own content event before the next chunk existed,
-/// on both sides of the park.
 async fn assert_one_delta_per_chunk(model: &str) {
     let (parked, resumed) = content_deltas_around_the_park(model).await;
     let expected = |chunks: std::ops::Range<usize>| chunks.map(text).collect::<Vec<_>>();
@@ -177,9 +157,7 @@ async fn a_plain_served_model_stream_keeps_one_delta_per_engine_chunk() {
     assert_one_delta_per_chunk("served-plain-model").await;
 }
 
-/// A served model aliased under a Kimi name takes Kimi's profile for either
-/// of its names (the alias table is process-wide: names unique to this test),
-/// and Kimi's profile re-slices nothing.
+/// The alias table is process-wide, so the names are unique to this test.
 #[tokio::test]
 async fn a_served_model_aliased_under_a_kimi_name_keeps_one_delta_per_engine_chunk() {
     ProviderProfile::register_model_aliases([(
@@ -194,9 +172,6 @@ async fn a_served_model_aliased_under_a_kimi_name_keeps_one_delta_per_engine_chu
     assert_one_delta_per_chunk("kimi-k3-slicing-guard").await;
 }
 
-/// MiniMax's stream contract: the short deltas are held and re-sliced into
-/// fewer, larger events (the parked half leaves on the idle flush), the text
-/// unchanged.
 #[tokio::test]
 async fn a_minimax_stream_is_re_sliced_as_the_contract_asks() {
     let (parked, resumed) = content_deltas_around_the_park("MiniMax-M3").await;
@@ -210,4 +185,12 @@ async fn a_minimax_stream_is_re_sliced_as_the_contract_asks() {
         all, expected,
         "the re-slicing changes the cuts, not the text"
     );
+}
+
+/// Three two-character deltas reach the first threshold. The next three wait for idle.
+#[tokio::test]
+async fn m31_flash_sends_the_content_after_five_characters() {
+    let (parked, resumed) = content_deltas_around_the_park("MiniMaxAI/MiniMax-M3.1-Flash").await;
+    assert_eq!(parked, ["000102", "030405"]);
+    assert_eq!(resumed.concat(), "060708091011");
 }

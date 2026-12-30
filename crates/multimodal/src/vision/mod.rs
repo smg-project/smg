@@ -5,8 +5,6 @@
 //!
 //! # Architecture
 //!
-//! The vision module is structured as follows:
-//!
 //! - `transforms`: Core image transformations (resize, normalize, crop, etc.)
 //! - `preprocessor_config`: HuggingFace config parsing
 //! - `processor`: Vision processor trait
@@ -40,15 +38,12 @@ pub mod processor;
 pub mod processors;
 pub(crate) mod rgb_runs;
 pub(crate) mod scratch;
-/// The torch `uint8` resample's own rows (NEON, or the plain loops) for the
-/// targets without the Pillow-exact vector passes; x86-64 routes the torch
-/// taps through those passes in `transforms`.
+/// Only for targets without the Pillow-exact vector passes; x86-64 routes the torch taps through
+/// those passes in `transforms`.
 #[cfg(not(target_arch = "x86_64"))]
 mod torch_resample;
 pub mod transforms;
 
-// Re-export commonly used types, including compatibility paths for shared
-// preprocessing outputs.
 pub use preprocessor_config::PreProcessorConfig;
 pub use processor::{
     ModelSpecificValue, PreprocessedEncoderInputs, VideoClipOptions, VisionPreProcessor,

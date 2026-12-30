@@ -1,11 +1,6 @@
-//! `PoolRecords::meeting` must agree with `by_rows` on place order and unmet demand.
-//! A 64-bit mask lets `Kinds` judge demands once per kind. Uniform lists and lists with more
-//! than 64 kinds use the row walk.
-
 use super::*;
 use crate::engine::demands::{References, RouteSupport};
 
-/// The flag says whether the worker takes images.
 type Stated = (bool, DemandFacts);
 
 fn stating(stated: &[Stated]) -> PoolRecords {
@@ -164,7 +159,6 @@ fn the_places_of_one_kind_have_the_key_the_list_keeps_of_its_rows() {
     assert_eq!(alike.key_at(&[0]), None);
 }
 
-/// A uniform list stores no kinds, so the caller owns any matching places.
 #[test]
 fn the_places_of_the_one_kind_that_meets_a_demand_are_lent() {
     fn held(pool: &PoolRecords, demands: Demands) -> Option<HeldPlaces<'_>> {
@@ -198,7 +192,6 @@ fn the_places_of_the_one_kind_that_meets_a_demand_are_lent() {
     assert!(held(&alike, stays(8)).is_none());
 }
 
-/// With `among`, only valid places named there can contribute a failure.
 #[test]
 fn a_request_held_to_places_is_judged_of_them_in_their_order() {
     let stated = [
@@ -348,7 +341,6 @@ fn each_demand_is_judged_once_a_kind() {
     }
 }
 
-/// A fixed sequence makes the lists and demands reproducible.
 fn drawn(state: &mut u64) -> u64 {
     *state = state
         .wrapping_mul(6_364_136_223_846_793_005)
@@ -376,7 +368,6 @@ fn stated_of(word: u64) -> Stated {
     (bit(0), facts)
 }
 
-/// Include values `stated_of` never supplies, such as runtime 9.
 fn demands_of(word: u64) -> Demands {
     let bit = |at: u32| (word >> at) & 1 == 1;
     let references = [
@@ -402,7 +393,6 @@ fn demands_of(word: u64) -> Demands {
     }
 }
 
-/// The drawn places may repeat or fall outside the list.
 #[test]
 fn a_lists_kinds_keep_and_answer_what_a_walk_of_its_rows_does() {
     let mut state = 0x5eed_u64;

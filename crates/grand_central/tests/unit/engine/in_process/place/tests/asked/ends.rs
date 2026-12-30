@@ -1,9 +1,3 @@
-//! A local placement needs a session at placement to report. If the ask found no session,
-//! reconnecting before placement does not restore reporting. Report eligible outcomes once
-//! per side under the serving row, without a dispatch or encode end. Reports share one
-//! nonzero host ID per placement with bit 63 set. Reuse the local lease ID if present,
-//! otherwise draw one from the engine's counter.
-
 use super::*;
 
 #[tokio::test(start_paused = true)]
@@ -40,7 +34,6 @@ async fn a_request_its_host_placed_tells_its_controller_its_end() {
         assert!(silent(&mut peer), "a side is told once");
     }
 
-    // A pair under a lease: an encode request's placement always holds one.
     let pair = PairHost::of(encoding(), 2, 2, &peer);
     let keys = [Identity::NONE];
     let items = EncodeItems {
@@ -103,7 +96,6 @@ async fn a_request_its_host_placed_tells_its_controller_its_end() {
     assert!(silent(&mut peer), "nothing is told");
 }
 
-/// Here a missing row means no reporting side and no ID drawn for the completion.
 #[tokio::test(start_paused = true)]
 async fn the_end_of_a_worker_with_no_row_is_told_nobody() {
     let mut peer = Peer::new(4);
@@ -125,7 +117,6 @@ async fn the_end_of_a_worker_with_no_row_is_told_nobody() {
     assert!(silent(&mut peer), "no row names the worker");
 }
 
-/// Reporting by address alone could credit a replacement that never served the request.
 #[tokio::test(start_paused = true)]
 async fn the_end_of_an_object_its_holder_replaced_is_told_nobody() {
     let mut peer = Peer::new(4);
@@ -169,8 +160,6 @@ async fn the_end_of_an_object_its_holder_replaced_is_told_nobody() {
     assert_eq!(told_of(report(&mut peer).await).served, row.0);
 }
 
-/// With neither lease nor local end tracking, only a reported outcome is forwarded,
-/// once the side and all its handles are gone.
 #[tokio::test(start_paused = true)]
 async fn the_sides_of_a_request_its_host_placed_tell_its_end() {
     let mut peer = Peer::new(4);
@@ -249,7 +238,6 @@ async fn the_sides_of_a_request_its_host_placed_tell_its_end() {
     assert!(silent(&mut peer));
 }
 
-/// The second half reads the row. Local `decode_again` reads none, so only prefill reports.
 #[tokio::test(start_paused = true)]
 async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row() {
     let ok = || Outcome::reported(200, TransportClass::Ok);
@@ -338,7 +326,6 @@ async fn a_decode_its_hosts_engine_took_by_the_two_halves_is_told_under_its_row(
     assert!(silent(&mut peer), "its sides");
 }
 
-/// A new session rule after prefill can change the guard's key even if the decode stays put.
 #[tokio::test(start_paused = true)]
 async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halves() {
     const KEY: &str = "talk-9";
@@ -367,7 +354,9 @@ async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halve
     ruled.generation = 2;
     ruled.plans.pd_pair.decode = DecodePick::AfterPrefill;
     ruled.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk"}"#).expect("a sessions rule");
+    ruled.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str("{}").expect("a sessions rule");
     ruled.sessions.insert("sticky".to_owned(), rule);
     for binding in &mut ruled.bindings {
         binding.sessions = Some("sticky".to_owned());
@@ -390,7 +379,6 @@ async fn an_answers_guard_follows_the_key_its_hosts_engine_read_by_the_two_halve
     assert_eq!(counted, (1, 1), "under the key the engine read");
 }
 
-/// Counting this request against its own pin would reach the cap of two and move the decode.
 #[tokio::test(start_paused = true)]
 async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_guards_key() {
     const KEY: &str = "talk-9";
@@ -423,8 +411,10 @@ async fn a_decode_taken_by_the_two_halves_is_read_without_the_request_under_its_
 
     document.generation = 2;
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","inflight_cap":2}"#)
-        .expect("a sessions rule");
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    // Counting this request against its own pin would reach the cap of two and move the decode.
+    let rule = serde_json::from_str(r#"{"inflight_cap":2}"#).expect("a sessions rule");
     document.sessions.insert("sticky".to_owned(), rule);
     for binding in &mut document.bindings {
         binding.sessions = Some("sticky".to_owned());

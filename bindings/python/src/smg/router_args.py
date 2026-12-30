@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import ipaddress
 import logging
 import os
@@ -49,6 +50,8 @@ DOCUMENT_REPLACES = (
     "balance_token_usage_threshold",
     "overload_token_usage_threshold",
     "worker_overload_protection",
+    "worker_overload_waiting_requests",
+    "worker_overload_token_usage",
     "worker_overload_shed",
     "overlap_decay",
     "selection_temperature",
@@ -237,12 +240,18 @@ _REDIS_URL_SOURCES = _SecretSources(
 )
 
 
-def _given_twice(sources: _SecretSources) -> ValueError:
+def _prefixed_flag(flag: str, prefix: str) -> str:
+    """``flag`` as the parser that adds ``prefix`` spells it."""
+    return f"--{prefix.replace('_', '-')}{flag.removeprefix('--')}"
+
+
+def _given_twice(sources: _SecretSources, prefix: str = "") -> ValueError:
     """The refusal for a value and a file given for one secret: ranking them
     would honour a stale secret in silence."""
+    flag, file_flag = (_prefixed_flag(name, prefix) for name in (sources.flag, sources.file_flag))
     return ValueError(
-        f"{sources.what} is given twice, by {sources.flag} (or {sources.env}) and by"
-        f" {sources.file_flag} (or {sources.file_env}); give one source"
+        f"{sources.what} is given twice, by {flag} (or {sources.env}) and by"
+        f" {file_flag} (or {sources.file_env}); give one source"
     )
 
 
@@ -260,6 +269,39 @@ def _value_from_environment(
         if value is not None:
             args_dict[name] = value.strip() if strip else value
             return
+
+
+def _file_option(
+    cli_args_dict: dict, prefix: str, disable_arg_fallback: bool, sources: _SecretSources
+) -> str | None:
+    """The path of a secret's file: its prefixed flag, else the backend's
+    unprefixed one (unless the fallback is disabled), else its variable."""
+    name = sources.file_flag.lstrip("-").replace("-", "_")
+    value = cli_args_dict.get(f"{prefix}{name}")
+    if value is None and not disable_arg_fallback:
+        value = cli_args_dict.get(name) or None
+    if value is None:
+        value = os.environ.get(sources.file_env)
+    return value
+
+
+_PRESENTABLE_KEY_RULE = "nonempty printable ASCII with no surrounding spaces"
+
+
+def _presentable_key(key: str) -> bool:
+    """Whether a client can send the key as ``Authorization: Bearer <key>``:
+    a header value is printable ASCII and loses its surrounding spaces, and
+    an empty one carries no key."""
+    return bool(key) and key.isascii() and key.isprintable() and key == key.strip()
+
+
+def _require_presentable_key(key: str, flag: str, env: str) -> str:
+    if not _presentable_key(key):
+        raise ValueError(
+            f"the gateway's API key ({flag} or {env}) is not one a client can send as"
+            f" 'Authorization: Bearer <key>': {_PRESENTABLE_KEY_RULE}"
+        )
+    return key
 
 
 def _read_text(path: str, file_flag: str) -> str:
@@ -362,7 +404,7 @@ class RouterArgs:
     admin_port: int | None = None
     api_key: str | None = None
     # The file the shared API key comes from, when a file is its source: the
-    # binding reads it and the key reload watches it (a key beside it is refused)
+    # binding reads it and the key reload watches it (a key beside it must be the one it holds)
     api_key_file: str | None = None
     # Routing-key assignment; defaults: random (manual policy), delegate (override)
     assignment_mode: str | None = None
@@ -385,8 +427,9 @@ class RouterArgs:
     # cache_aware index under-layer: "tree" or "hash"
     cache_index: str = "tree"
     cache_threshold: float = 0.3
-    # Seconds a cache-affinity placement stays routable
-    cache_ttl_secs: int = 180
+    # Seconds an unused cache-affinity placement or prompt prefix stays routable; None is
+    # 180 for the hash index and 86400 for the trees
+    cache_ttl_secs: int | None = None
     # Circuit breaker configuration (disable_circuit_breaker switches it off)
     cb_failure_threshold: int = 10
     cb_success_threshold: int = 3
@@ -476,6 +519,8 @@ class RouterArgs:
     grand_central_address: str | None = None
     grand_central_answer_wait_ms: int = 5
     grand_central_ca_cert_path: str | None = None
+    grand_central_client_cert_path: str | None = None
+    grand_central_client_key_path: str | None = None
     # Pin a routing key's requests to one engine of a grouped data-parallel
     # worker: off (the default) or hash
     grouped_dp_sticky: str = "off"
@@ -503,6 +548,7 @@ class RouterArgs:
     history_memory_max_items: int = 100000
     history_memory_max_responses: int = 10000
     history_memory_retention_secs: int = 86400
+    http2_connection_window_bytes: int | None = None
     # HTTP edge: seconds a keep-alive connection may sit with no request in flight
     # (0 disables)
     idle_connection_timeout_secs: int = 90
@@ -814,7 +860,7 @@ class RouterArgs:
     zmq_engine_count: int | None = dataclasses.field(default=None, repr=False)
     # Seconds any one stage of a ZMQ engine's startup handshake may stay silent;
     # it alone covers the engine's init between its HELLO and its READY
-    zmq_startup_timeout_secs: int = 3600
+    zmq_startup_timeout_secs: int | None = None
 
     @staticmethod
     def add_cli_args(
@@ -1091,7 +1137,8 @@ class RouterArgs:
                 " an admission of the policy spec holds waits on a ticket where no answer"
                 " comes, and the gateway asks again."
                 f" Needs --{prefix}grand-central on and Linux or macOS, and is"
-                " refused beside worker URLs, a discovery provider or a mesh."
+                " refused beside worker URLs, ZMQ settings, a discovery provider"
+                " or a mesh."
             ),
         )
         routing_group.add_argument(
@@ -1108,11 +1155,27 @@ class RouterArgs:
             help=(
                 "Dial that controller under TLS: the PEM file of the root that proves the"
                 " controller's certificate. The gateway trusts that root alone for the dial,"
-                " holds the certificate to the address's host, and presents no certificate of"
-                " its own. With no file the dial is plain. A file that cannot be read, that"
-                " holds a block that does not decode, or that holds no certificate, refuses"
-                f" the start. Needs --{prefix}grand-central-address."
+                " holds the certificate to the address's host, and optionally presents a"
+                " client certificate. With no file the dial is plain. A file that cannot be"
+                " read, that holds a block that does not decode, or that holds no certificate,"
+                f" refuses the start. Needs --{prefix}grand-central-address."
             ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-client-cert-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_client_cert_path,
+            help=(
+                "Client certificate (PEM) for controller mTLS; requires client key and CA."
+                " Its subject (sole URI SAN, else sole non-wildcard DNS SAN, else sole CN)"
+                " becomes the gateway name, so use one certificate subject per gateway."
+            ),
+        )
+        routing_group.add_argument(
+            f"--{prefix}grand-central-client-key-path",
+            metavar="PATH",
+            default=RouterArgs.grand_central_client_key_path,
+            help="Client private key (PEM) for controller mTLS; requires client cert and CA.",
         )
         routing_group.add_argument(
             f"--{prefix}policy-spec",
@@ -1121,12 +1184,15 @@ class RouterArgs:
             help=(
                 "Run a policy document with Grand Central."
                 " The document replaces the routing options. A policy name, a policy's"
-                " own setting, the overload switch and shed flag, the warm-up and"
+                " own setting, the overload settings, the warm-up and"
                 f" pairing settings, --{prefix}routing-key-override,"
                 f" --{prefix}grouped-dp-sticky and --{prefix}dp-minimum-tokens-scheduler"
-                " are each refused beside it by name where not at the default. The two"
-                " overload thresholds stand beside it: the gateway builds its workers"
-                " with them, unless the document switches its overload block off."
+                " are each refused beside it by name where not at the default. The"
+                " document states its own load limits. The gateway's own Prefill admission"
+                f" (--{prefix}prefill-max-inflight-requests-per-worker and its two queue"
+                " options) is refused beside it too: the document writes that wait as a"
+                " queue, and that cap as a load limit of its `prefill` role on"
+                " `candidate.in_flight`."
             ),
         )
         if not use_router_prefix:
@@ -1336,12 +1402,15 @@ class RouterArgs:
             type=float,
             default=RouterArgs.balance_token_usage_threshold,
             help=(
-                "Cache-aware KV-usage SPREAD threshold (0.0-1.0): the hottest minus"
-                " coldest backend KV utilization above which cache affinity is"
-                " abandoned for expected-wait routing. Catches long-context KV"
-                " imbalance that in-flight request counts miss, and is invariant to"
-                " gateway replica count. Backend must report token_usage. Finite and"
-                " > 0.0; >= 1.0 disables it. Defaults to 1.0 (disabled)."
+                "Cache-aware KV-usage SPREAD threshold (0.0-1.0). Classic routing"
+                " abandons cache affinity for every request, for expected-wait"
+                " routing, when the hottest backend is more than this above the"
+                f" coldest. Under --{prefix}grand-central on only a request whose"
+                " preferred prefix holder is more than this above the coldest goes by"
+                " load, and worker warm-up passes over such a backend. Catches"
+                " long-context KV imbalance that in-flight request counts miss, and is"
+                " invariant to gateway replica count. Backend must report token_usage."
+                " Finite and > 0.0; >= 1.0 disables it. Defaults to 1.0 (disabled)."
             ),
         )
         routing_group.add_argument(
@@ -1349,9 +1418,12 @@ class RouterArgs:
             type=float,
             default=RouterArgs.overload_token_usage_threshold,
             help=(
-                "Cache-aware KV-utilization CEILING (0.0-1.0): when the hottest backend"
-                " exceeds it, shed load off that engine regardless of spread. A safety"
-                " valve for critically-saturated engines, best set high (e.g. 0.9)."
+                "Cache-aware KV-utilization CEILING (0.0-1.0), a safety valve for"
+                " critically-saturated engines. Classic routing abandons cache affinity"
+                " for every request, for expected-wait routing, when the hottest backend"
+                f" exceeds it, regardless of spread. Under --{prefix}grand-central on"
+                " only a request whose preferred prefix holder exceeds it goes by load,"
+                " and worker warm-up passes over such a backend. Best set high (e.g. 0.9)."
                 " Backend must report token_usage. Finite and > 0.0; >= 1.0 disables"
                 " it. Defaults to 1.0 (disabled)."
             ),
@@ -1621,8 +1693,12 @@ class RouterArgs:
             type=int,
             default=RouterArgs.cache_ttl_secs,
             help=(
-                "Seconds a cache-affinity placement stays routable; should"
-                " approximate serving-engine cache retention. Defaults to 180."
+                "Seconds a cache-affinity placement (--cache-index hash), or a prompt"
+                " prefix in the routing trees, stays routable and in memory after its"
+                " last use. Defaults to 180 for hash, which should approximate"
+                " serving-engine cache retention, and to 86400 (24 hours) for the trees."
+                " Applied every --eviction-interval; a prefix a mesh peer sends"
+                " keeps its idle time."
             ),
         )
         routing_group.add_argument(
@@ -1661,8 +1737,8 @@ class RouterArgs:
                 "Most bytes the router may hold for a request it buffers only"
                 " to keep it retryable. Requests the router must parse buffer"
                 " regardless (bounded by max-payload-size); other eligible"
-                " requests buffer up to this many bytes when router retries"
-                " are enabled and otherwise stream to the worker verbatim,"
+                " requests buffer up to this many bytes under router retries"
+                " or a shadow and otherwise stream to the worker verbatim,"
                 " forfeiting router-level retries; a streamed request reaches"
                 " the worker as the client sent it: JSON validation defers to"
                 " the worker, and the provider profile's request normalization"
@@ -1824,6 +1900,11 @@ class RouterArgs:
             help=(
                 "Maximum in-flight Prefill requests per worker in PD or EPD mode."
                 " A non-positive value disables the limit (default: -1)."
+                f" Refused beside --{prefix}policy-spec, as the two Prefill queue options are:"
+                " a policy spec writes the cap as a load limit of its `prefill` role on"
+                " `candidate.in_flight`, and holds the wait in a queue of that admission's"
+                " scheduler. Requests that arrive at the same instant can pass that limit"
+                f" together: where none may, keep this option and state no --{prefix}policy-spec."
             ),
         )
         pd_group.add_argument(
@@ -1833,6 +1914,7 @@ class RouterArgs:
             help=(
                 "Maximum number of requests waiting for Prefill admission."
                 " Defaults to 100 when Prefill admission is enabled; 0 disables waiting."
+                f" Refused beside --{prefix}policy-spec."
             ),
         )
         pd_group.add_argument(
@@ -1842,6 +1924,7 @@ class RouterArgs:
             help=(
                 "Maximum time in seconds a request may wait for Prefill admission."
                 " Defaults to 60 when Prefill admission is enabled."
+                f" Refused beside --{prefix}policy-spec."
             ),
         )
         parser.add_argument(
@@ -2489,6 +2572,16 @@ class RouterArgs:
             ),
         )
         request_group.add_argument(
+            f"--{prefix}http2-connection-window-bytes",
+            type=int,
+            default=RouterArgs.http2_connection_window_bytes,
+            help=(
+                "Initial HTTP/2 receive window in bytes shared by all streams on each"
+                " data connection (65535..=2147483647). Hyper currently defaults to 1 MiB"
+                " per connection and per stream. Larger windows can buffer more request data"
+            ),
+        )
+        request_group.add_argument(
             f"--{prefix}idle-connection-timeout-secs",
             type=int,
             default=RouterArgs.idle_connection_timeout_secs,
@@ -2829,8 +2922,9 @@ class RouterArgs:
             type=int,
             default=RouterArgs.health_success_threshold,
             help=(
-                "Number of consecutive health check successes before marking worker healthy"
-                " (at least 1)"
+                "Number of consecutive health check successes before a taken-out or"
+                " failed worker returns to rotation (at least 1; a pending worker"
+                " enters on its first passing check)"
             ),
         )
         health_group.add_argument(
@@ -3033,7 +3127,7 @@ class RouterArgs:
         backend_group.add_argument(
             f"--{prefix}zmq-startup-timeout-secs",
             type=int,
-            default=RouterArgs.zmq_startup_timeout_secs,
+            default=argparse.SUPPRESS,
             help=(
                 "Seconds any one stage of a ZMQ engine's startup handshake (its HELLO, "
                 "its READY, its input registration) may stay silent before the router "
@@ -3041,7 +3135,8 @@ class RouterArgs:
                 "engine and sees nothing from it beside the wire, so this alone must "
                 "cover the engine's whole init between its HELLO and its READY; an "
                 "engine says HELLO once and READY once, so a bound shorter than its "
-                "init strands it (default: 3600)"
+                "init strands it (default: 3600). "
+                f"Refused beside --{prefix}grand-central-address."
             ),
         )
         backend_group.add_argument(
@@ -3061,7 +3156,10 @@ class RouterArgs:
             type=str,
             default=RouterArgs.history_backend,
             choices=["memory", "none", "oracle", "postgres", "redis"],
-            help="History storage backend for conversations and responses (default: memory)",
+            help=(
+                "History storage backend for conversations and responses. With none, the"
+                " Messages route keeps no message threads either (default: memory)"
+            ),
         )
         backend_group.add_argument(
             f"--{prefix}history-memory-max-responses",
@@ -3071,7 +3169,7 @@ class RouterArgs:
                 "Most stored responses the memory history backend keeps; the oldest go"
                 " first, on every write (a stored response takes about 12 KB). The"
                 " Messages thread store keeps that many turns under every history"
-                " backend, the oldest evicted first."
+                " backend but `none`, the oldest evicted first."
             ),
         )
         backend_group.add_argument(
@@ -3094,7 +3192,7 @@ class RouterArgs:
                 " conversation is kept that long after its last use (created, read or"
                 " updated); a background response still running is not dropped by a"
                 " count bound. The Messages thread store keeps a turn that long after it"
-                " was written, under every history backend."
+                " was written, under every history backend but `none`."
             ),
         )
 
@@ -3507,7 +3605,7 @@ class RouterArgs:
             default=[],
             help=(
                 "Mesh listeners of other members to join, as ip:port (a hostname is"
-                " refused), separate values or one comma-separated list"
+                " looked up), separate values or one comma-separated list"
             ),
         )
         mesh_group.add_argument(
@@ -3566,9 +3664,63 @@ class RouterArgs:
             help=(
                 "Explicit async runtime worker-thread count, at least 1. Leave unset to"
                 " use the runtime's default (the available parallelism, which honors the"
-                " cgroup CPU quota and is therefore container-aware)"
+                " cgroup CPU quota and is therefore container-aware). The rayon pool starts"
+                " with that count, at most the CPUs, unless RAYON_NUM_THREADS sets one"
             ),
         )
+
+    @classmethod
+    def shared_api_key(
+        cls, args: argparse.Namespace, use_router_prefix: bool = False
+    ) -> tuple[str | None, str | None]:
+        """The gateway's shared key and its key file's path, at most one set.
+
+        The gateway's own sources come first: its flag, else ``SMG_API_KEY``,
+        else its key file; a value beside a file is refused. With none, the
+        backend's ``--api-key`` (the worker's) lends its first key a client
+        can present, unless the fallback is disabled. A key that resolves as
+        a value is one a client can present, whatever its source, or it is
+        refused, as is a worker ``--api-key`` with no such key. The file is
+        not read here: the binding reads it, at start and on each rotation.
+        """
+        prefix = "router_" if use_router_prefix else ""
+        cli_args_dict = vars(args)
+        disable_arg_fallback = bool(cli_args_dict.get(f"{prefix}disable_arg_fallback", False))
+        key = cli_args_dict.get(f"{prefix}api_key")
+        if key is None and (env_key := os.environ.get(_API_KEY_SOURCES.env)) is not None:
+            key = env_key.strip()
+        key_file = _file_option(cli_args_dict, prefix, disable_arg_fallback, _API_KEY_SOURCES)
+        if key_file is not None:
+            if key is not None:
+                raise _given_twice(_API_KEY_SOURCES, prefix)
+            return None, key_file
+        if key is not None:
+            flag = _prefixed_flag(_API_KEY_SOURCES.flag, prefix)
+            return _require_presentable_key(key, flag, _API_KEY_SOURCES.env), None
+        if disable_arg_fallback:
+            return None, None
+        worker_keys = cli_args_dict.get("api_key")
+        if isinstance(worker_keys, str):
+            worker_keys = [worker_keys]
+        worker_keys = [worker_key for worker_key in worker_keys or [] if worker_key]
+        key = next(filter(_presentable_key, worker_keys), None)
+        if worker_keys and key is None:
+            raise ValueError(
+                "--api-key gives no key a client can send as 'Authorization: Bearer <key>'"
+                f" ({_PRESENTABLE_KEY_RULE}); give the workers one (HTTP workers are sent the"
+                " gateway's key), or give the gateway its own with --router-api-key or SMG_API_KEY"
+            )
+        return key, None
+
+    @staticmethod
+    def read_api_key_file(path: str, use_router_prefix: bool = False) -> str:
+        """The gateway's key from its key file, read as the binding reads it and
+        refused as a key given as a value is, for a launcher that checks the
+        key the gateway starts with."""
+        prefix = "router_" if use_router_prefix else ""
+        flag = _prefixed_flag(_API_KEY_SOURCES.file_flag, prefix)
+        key = _read_secret_file(path, flag)
+        return _require_presentable_key(key, flag, _API_KEY_SOURCES.file_env)
 
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace, use_router_prefix: bool = False) -> RouterArgs:
@@ -3585,6 +3737,8 @@ class RouterArgs:
         disable_arg_fallback = bool(cli_args_dict.get(f"{prefix}disable_arg_fallback", False))
 
         for attr in dataclasses.fields(cls):
+            if attr.name == "api_key":
+                continue  # resolved below, by shared_api_key
             # Auto strip prefix from args.
             # Prefer the prefixed version (e.g. --router-model-path) when
             # explicitly set, but fall back to the unprefixed version
@@ -3605,6 +3759,18 @@ class RouterArgs:
                     use_router_prefix
                     and attr.name in {"tool_call_parser", "reasoning_parser"}
                     and value not in get_available_tool_call_parsers()
+                ):
+                    continue
+                # The gateway reads its chat template from a file; a backend may
+                # also take a builtin name or inline Jinja. HTTP workers render
+                # prompts themselves, so such a value stays with the worker.
+                # Where the gateway renders (gRPC, ZMQ) it is kept, and config
+                # validation reports a value that is not a file.
+                if (
+                    use_router_prefix
+                    and attr.name == "chat_template"
+                    and cli_args_dict.get("connection_mode") == "http"
+                    and not os.path.isfile(value)
                 ):
                     continue
                 args_dict[attr.name] = value
@@ -3688,28 +3854,15 @@ class RouterArgs:
         # either together with a file is refused rather than ranked, as the
         # Rust CLI refuses it. A store URL file is read for the selected
         # history backend alone, as its flag is.
-        def file_option(sources: _SecretSources) -> str | None:
-            name = sources.file_flag.lstrip("-").replace("-", "_")
-            value = cli_args_dict.get(f"{prefix}{name}")
-            if value is None and not disable_arg_fallback:
-                value = cli_args_dict.get(name) or None
-            if value is None:
-                value = os.environ.get(sources.file_env)
-            return value
+        file_option = functools.partial(_file_option, cli_args_dict, prefix, disable_arg_fallback)
 
         if args_dict.get("oracle_password") is None:
             # Not a parser default either: --help would print it.
             _value_from_environment(args_dict, "oracle_password", "ATP_PASSWORD")
 
-        if args_dict.get("api_key") is None:
-            _value_from_environment(args_dict, "api_key", _API_KEY_SOURCES.env, strip=True)
-        # A key file is the binding's to read: its path goes alone, and a key
-        # given beside it is refused here, by the flags' names.
-        api_key_file = file_option(_API_KEY_SOURCES)
-        if api_key_file is not None:
-            if args_dict.get("api_key") is not None:
-                raise _given_twice(_API_KEY_SOURCES)
-            args_dict["api_key_file"] = api_key_file
+        args_dict["api_key"], args_dict["api_key_file"] = cls.shared_api_key(
+            args, use_router_prefix
+        )
 
         backend = args_dict.get("history_backend", cls.history_backend)
         for name, sources, older_env in (
@@ -3722,8 +3875,8 @@ class RouterArgs:
             if url_file is None or backend != sources.backend:
                 continue
             if args_dict.get(name) is not None:
-                raise _given_twice(sources)
-            args_dict[name] = _read_secret_file(url_file, sources.file_flag)
+                raise _given_twice(sources, prefix)
+            args_dict[name] = _read_secret_file(url_file, _prefixed_flag(sources.file_flag, prefix))
 
         # Parse per-tenant data-plane API keys: the flag's entries, else the
         # environment's (split at ',' and at line ends); a file's path goes
@@ -3734,7 +3887,7 @@ class RouterArgs:
         tenant_file = file_option(_TENANT_API_KEYS_SOURCES)
         if tenant_file is not None:
             if tenant_entries:
-                raise _given_twice(_TENANT_API_KEYS_SOURCES)
+                raise _given_twice(_TENANT_API_KEYS_SOURCES, prefix)
             args_dict["tenant_api_keys_file"] = tenant_file
         args_dict["tenant_api_keys"] = cls._parse_tenant_api_keys(tenant_entries)
 
@@ -3746,7 +3899,7 @@ class RouterArgs:
         control_plane_file = file_option(_CONTROL_PLANE_API_KEYS_SOURCES)
         if control_plane_file is not None:
             if control_plane_entries:
-                raise _given_twice(_CONTROL_PLANE_API_KEYS_SOURCES)
+                raise _given_twice(_CONTROL_PLANE_API_KEYS_SOURCES, prefix)
             args_dict["control_plane_api_keys_file"] = control_plane_file
         args_dict["control_plane_api_keys"] = cls._parse_control_plane_api_keys(
             control_plane_entries

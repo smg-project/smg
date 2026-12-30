@@ -1,5 +1,3 @@
-//! The decision times a controller exports.
-
 use super::*;
 use crate::{
     service::controller::{

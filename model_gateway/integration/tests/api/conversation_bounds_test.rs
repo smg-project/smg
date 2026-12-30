@@ -1,8 +1,3 @@
-//! The Conversations routes under the public API's bounds: a conversation's
-//! `metadata` (16 pairs, 64-character keys, 512-character string values,
-//! strings only), a message item's `role`, `status` and content parts, and
-//! the request body's shape. Storage-backed: no worker is needed.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -34,8 +29,6 @@ async fn app_over_no_workers() -> (AppTestContext, axum::Router) {
     (ctx, app)
 }
 
-/// One call of the app: the status and the JSON body (a null `body` sends
-/// none, for a GET).
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn call(app: &axum::Router, method: Method, uri: &str, body: Value) -> (StatusCode, Value) {
     let request = if body.is_null() {
@@ -63,8 +56,6 @@ async fn call(app: &axum::Router, method: Method, uri: &str, body: Value) -> (St
     )
 }
 
-/// The `code` and `param` of a refusal, once the status, the envelope's type
-/// and a non-empty message are checked.
 fn refusal(status: StatusCode, body: &Value) -> (String, Value) {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"]["type"], "invalid_request_error", "{body}");
@@ -83,11 +74,6 @@ fn refusal(status: StatusCode, body: &Value) -> (String, Value) {
     )
 }
 
-/// `POST /v1/conversations` refuses metadata beyond the public bounds and a
-/// body that is not an object, in the error envelope with the public code and
-/// the field named, and keeps metadata at the bounds; `POST
-/// /v1/conversations/{id}` refuses a patch that crosses them and changes
-/// nothing.
 #[tokio::test]
 async fn conversation_metadata_is_refused_beyond_the_public_bounds() {
     let (ctx, app) = app_over_no_workers().await;
@@ -158,11 +144,6 @@ async fn conversation_metadata_is_refused_beyond_the_public_bounds() {
     ctx.shutdown().await;
 }
 
-/// `POST /v1/conversations/{id}/items` refuses a message whose `role`,
-/// `status` or content part type is outside the public API's set, in the
-/// error envelope with the field named, and stores nothing of the batch; the
-/// same items on `POST /v1/conversations` create no conversation; items
-/// inside the sets are stored and listed as sent.
 #[tokio::test]
 async fn message_items_outside_the_public_sets_are_refused_and_not_stored() {
     let (ctx, app) = app_over_no_workers().await;

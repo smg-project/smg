@@ -1,0 +1,22 @@
+# Power-of-two over the fewest requests in flight. With two workers the
+# picker draws none and compares both. A request carrying `x-pin: a` or
+# `x-pin: b` is held to that worker by the context it alone is labelled
+# with: 65,536 or 32,768 tokens.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  two:
+    filter: [healthy]
+    score: [least-requests]
+    pick: power-of-two
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_model_len=65536]
+    profile: two
+  - match: { model: "*", header: { name: x-pin, values: [b] } }
+    labels: [max_model_len=32768]
+    profile: two
+  - match: { model: "*" }
+    profile: two

@@ -25,30 +25,21 @@ use crate::{
     tracking::lease::{EventSet, Lease, Outcome, ReleaseReason, Side, TransportClass},
 };
 
-/// The model of the list's workers.
 const MODEL: &str = "model-a";
 
-/// How long a case waits for an answer it expects back. The cases of the
-/// client's link alone read it, so it stands under their feature.
 #[cfg(feature = "follower")]
 const PATIENCE: Duration = Duration::from_secs(20);
 
-/// What a stage heard of a lease.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
     Issued,
-    /// The target the dispatch named, its index on the lease told, and
-    /// the microseconds since the decision.
     Dispatched(WorkerId, u8, u32),
-    /// The served worker, the class and the microseconds the dispatch
-    /// took.
     Completed(WorkerId, TransportClass, u32),
     Released(ReleaseReason),
 }
 
 type Heard = Arc<Mutex<Vec<Call>>>;
 
-/// The `random` picker, keeping what the engine tells it of leases.
 #[derive(Debug)]
 struct Hears(Heard);
 
@@ -94,9 +85,6 @@ impl Picker for Hears {
     }
 }
 
-/// The engine over worker lists under the `random` preset with
-/// [`Hears`] in its pick's place, the list of four ready workers its
-/// host hands it, and what the picker heard.
 struct Host {
     engine: InProcess,
     members: PublishedList,
@@ -104,7 +92,6 @@ struct Host {
 }
 
 impl Host {
-    /// One decision over the host's list for the request `id`, held.
     fn held(&self, id: &[u8], now: Instant) -> DecisionGuard<&InProcess> {
         let asks = Listed(stated(id), Some(&self.members));
         let decided = DecisionGuard::decide_under(&self.engine, GatewayId::LOCAL, &asks, now);
@@ -112,7 +99,6 @@ impl Host {
     }
 }
 
-/// A host with an engine, a list and a hearing picker of its own.
 fn host() -> Host {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
@@ -136,7 +122,6 @@ fn host() -> Host {
     }
 }
 
-/// A request for [`MODEL`] under `id`, stated ahead.
 fn stated(id: &[u8]) -> Request<'_> {
     Request {
         id,
@@ -149,7 +134,6 @@ fn stated(id: &[u8]) -> Request<'_> {
     }
 }
 
-/// A request stated ahead, with the list its host hands for it.
 struct Listed<'a>(Request<'a>, Option<&'a PublishedList>);
 
 impl RequestMaker for Listed<'_> {
@@ -169,7 +153,6 @@ impl LendsLists for Listed<'_> {
     }
 }
 
-/// An outcome of `class` on `served`, as a host reads one.
 fn outcome(served: WorkerId, class: TransportClass) -> Outcome {
     Outcome {
         side: Side::Single,
@@ -184,8 +167,6 @@ fn outcome(served: WorkerId, class: TransportClass) -> Outcome {
     }
 }
 
-/// What was heard, with a cancelled completion's time read as 0: a
-/// clock made it, and it is `least` microseconds at least.
 fn clocked(heard: &Heard, least: u32) -> Vec<Call> {
     let heard = heard.lock();
     let calls = heard.iter().map(|call| match *call {
@@ -198,40 +179,20 @@ fn clocked(heard: &Heard, least: u32) -> Vec<Call> {
     calls.collect()
 }
 
-/// A host embeds the handle in the context it allocates once a request,
-/// and fits that context to its allocator's class. A handle is the size
-/// it has in a build with no link: the link's arm rides behind a
-/// pointer, and the door's own pointer tells the arms apart. A field
-/// that grows the handle grows each such context, so its hosts are
-/// read before this number moves.
+/// A host fits the context it allocates per request to its allocator's class, so a field that grows
+/// the handle grows each such context; read the hosts before this number moves.
 #[test]
 fn a_handle_is_the_size_it_has_in_a_build_with_no_link() {
     const HELD: usize = 504;
     assert_eq!(size_of::<DecisionGuard<Arc<InProcess>>>(), HELD);
     assert_eq!(size_of::<DecisionGuard<&InProcess>>(), HELD);
-    // A placement is one pointer to the handle and what its host reads
-    // of the answer: two worker pointers, the routing key, the profile's
-    // label, the label of a pair's decode side, one pointer to an encode
-    // request's encoders, and what its pick states of the worker taken:
-    // six bytes, in a word of their own. A placement goes on by value,
-    // and the handle behind the pointer is not copied with it.
     assert_eq!(size_of::<crate::tracking::Placement<'_>>(), 8 + 96);
-    // A host boxes a single request's side once, and that side is its
-    // placement with three words of its own: the box stays within the
-    // 128 bytes of its allocation class.
+    // A host boxes a single request's side once; the box must stay within the 128 bytes of its
+    // allocation class.
     assert!(size_of::<crate::tracking::PlacementSide>() <= 128);
-    // The lease the handle keeps states its request's text's two
-    // lengths beside its token count: eight bytes more, the handle's
-    // too. The second length sits in the padding the first left. The
-    // handle keeps the two lengths the decode side's words state
-    // beside that side's token count: eight bytes more.
     assert_eq!(size_of::<Lease>(), 72);
 }
 
-/// A request that is served: its lease is issued on the pick's first
-/// target, dispatched at the host's word and ended at its completion.
-/// Each is told once: what the host says after the end, and the drop,
-/// say nothing.
 #[test]
 fn a_served_request_tells_its_dispatch_and_its_completion_once_each() {
     let host = host();
@@ -249,8 +210,6 @@ fn a_served_request_tells_its_dispatch_and_its_completion_once_each() {
         Call::Completed(first.id, TransportClass::Ok, 5_000),
     ];
     assert_eq!(*host.heard.lock(), told);
-    // Nothing more is owed: what its host says behind the end is told
-    // to nobody.
     let later = ended + Duration::from_secs(1);
     handle.dispatched(later);
     handle.completed(&outcome(first.id, TransportClass::Ok), later);
@@ -259,10 +218,6 @@ fn a_served_request_tells_its_dispatch_and_its_completion_once_each() {
     assert_eq!(*host.heard.lock(), told, "one completion is told");
 }
 
-/// A host whose commit passes over the first target takes another: a
-/// take says nothing, and the dispatch names the target taken under its
-/// index in the pick. A take of no target of the pick, and one behind
-/// the dispatch, change nothing.
 #[test]
 fn a_dispatch_on_an_alternate_names_the_target_taken() {
     let host = host();
@@ -286,8 +241,6 @@ fn a_dispatch_on_an_alternate_names_the_target_taken() {
     assert_eq!(*host.heard.lock(), told);
 }
 
-/// A host whose commit refuses every target releases the lease under
-/// that reason, once: nothing it says behind the release is told.
 #[test]
 fn a_commit_that_refuses_every_target_releases_the_lease_once() {
     let host = host();
@@ -303,9 +256,6 @@ fn a_commit_that_refuses_every_target_releases_the_lease_once() {
     assert_eq!(*host.heard.lock(), told, "no completion behind a release");
 }
 
-/// A handle dropped with no call knows no reason for its drop: before
-/// any dispatch its lease is given up as abandoned, the word for a
-/// lease nobody spoke for.
 #[test]
 fn a_handle_dropped_with_no_call_gives_its_lease_up_as_abandoned() {
     let host = host();
@@ -316,8 +266,6 @@ fn a_handle_dropped_with_no_call_gives_its_lease_up_as_abandoned() {
     assert_eq!(*host.heard.lock(), told);
 }
 
-/// A host that knows its client left before any dispatch says so, and
-/// the handle's drop behind it says nothing more.
 #[test]
 fn a_host_that_knows_its_client_left_says_so_once() {
     let host = host();
@@ -329,10 +277,6 @@ fn a_host_that_knows_its_client_left_says_so_once() {
     assert_eq!(*host.heard.lock(), told);
 }
 
-/// After a dispatch a lease lives until its completion: a handle
-/// dropped with no outcome, and a release said there, are told as one
-/// completion of class cancelled on the dispatched target, which says
-/// the time since the dispatch.
 #[test]
 fn behind_a_dispatch_a_drop_and_a_release_are_a_cancelled_completion() {
     for released in [false, true] {
@@ -356,10 +300,6 @@ fn behind_a_dispatch_a_drop_and_a_release_are_a_cancelled_completion() {
     }
 }
 
-/// A request whose send failed was sent: a completion said with no
-/// dispatch says the dispatch first, on the target taken and at the
-/// completion's instant, so the engine hears the lease's events in
-/// their order.
 #[test]
 fn a_completion_said_with_no_dispatch_says_the_dispatch_first() {
     let host = host();
@@ -376,18 +316,14 @@ fn a_completion_said_with_no_dispatch_says_the_dispatch_first() {
     assert_eq!(*host.heard.lock(), told);
 }
 
-/// A decision that picks no worker has no lease: its handle takes no
-/// target and tells nothing, whatever its host says.
 #[test]
 fn a_decision_that_picks_no_worker_owes_no_report() {
     let host = host();
     let now = Instant::now();
-    // A worker of the list, by a decision that picks one.
     let mut picked = host.held(b"r-0", now);
     let member = picked.take(0).expect("the pick's first target").id;
     picked.released(ReleaseReason::CommitFailed, Instant::now());
     host.heard.lock().clear();
-    // A request whose host hands no list is decided over no worker.
     let asks = Listed(stated(b"r-1"), None);
     let decided = DecisionGuard::decide_under(&host.engine, GatewayId::LOCAL, &asks, now);
     let mut handle = decided.expect("a decision");
@@ -401,10 +337,6 @@ fn a_decision_that_picks_no_worker_owes_no_report() {
     assert_eq!(*host.heard.lock(), []);
 }
 
-/// A host that takes no target dispatches to the pick's first, and a
-/// handle let go behind that dispatch completes the lease as cancelled
-/// on that target. The completion's span counts from the dispatch: one
-/// said ahead of the clock has no span yet.
 #[test]
 fn a_host_that_takes_no_target_dispatches_to_the_picks_first() {
     let host = host();
@@ -424,8 +356,6 @@ fn a_host_that_takes_no_target_dispatches_to_the_picks_first() {
     assert_eq!(*host.heard.lock(), told);
 }
 
-/// A handle that owns its engine travels with its request: dropped on
-/// another thread behind its dispatch, it ends the lease from there.
 #[test]
 fn a_handle_that_owns_its_engine_ends_its_lease_from_another_thread() {
     let Host {
@@ -450,10 +380,6 @@ fn a_handle_that_owns_its_engine_ends_its_lease_from_another_thread() {
     assert_eq!(clocked(&heard, 0), told);
 }
 
-/// Sixty-four hosts at once on one model, each holding its requests
-/// from the decision to the end, by turns served, dropped behind the
-/// dispatch, refused at the commit and dropped before any dispatch:
-/// every lease is ended once, by its own path's word.
 #[test]
 fn sixty_four_hosts_at_once_end_every_lease_once() {
     let shared = host();
@@ -499,8 +425,6 @@ fn sixty_four_hosts_at_once_end_every_lease_once() {
     );
 }
 
-/// A completion names the worker its host names, which need not be the
-/// target the handle took: a stage reads the worker that served.
 #[test]
 fn a_completion_names_the_worker_its_host_names() {
     let host = host();
@@ -519,8 +443,6 @@ fn a_completion_names_the_worker_its_host_names() {
     assert_eq!(*host.heard.lock(), told);
 }
 
-/// A release behind a dispatch spans its host's two instants, the
-/// dispatch's and its own: no clock is read.
 #[test]
 fn a_release_behind_a_dispatch_spans_its_hosts_instants() {
     let host = host();
@@ -540,10 +462,6 @@ fn a_release_behind_a_dispatch_spans_its_hosts_instants() {
 
 mod pairs;
 
-/// A single's handle holds no decode side: a decode's take, dispatch
-/// and release say nothing. Its lease ends under any side its host
-/// names, a decode outcome among them: a decode phase can stand under
-/// a single plan, and the outcome its host read reaches the engine.
 #[test]
 fn a_single_handle_ends_under_a_decode_outcome_and_says_nothing_else_of_a_decode_side() {
     let host = host();
@@ -628,6 +546,7 @@ mod linked {
             })),
             trace: None,
             would_refuse: 0,
+            refusal: None,
         }
     }
 
@@ -641,7 +560,6 @@ mod linked {
         answered_to(peer, &ask, told, now).await
     }
 
-    /// [`answered`] for the request `ask`, of id 1 and a budget of 200 ms.
     async fn answered_to(
         peer: &mut Peer,
         ask: &Request<'_>,
@@ -743,9 +661,6 @@ mod linked {
         .await;
     }
 
-    /// A request can outlast the session its decision came over. Its
-    /// handle holds the gateway's link, so what it reports then waits
-    /// for the next session and rides it.
     #[tokio::test(start_paused = true)]
     async fn a_request_that_outlasts_its_session_reports_on_the_next_one() {
         let mut peer = Peer::patient(1);
@@ -1056,12 +971,6 @@ mod linked {
         .await;
     }
 
-    /// A handle asked over a session of protocol 1 asks no decode later:
-    /// such a controller may predate the word, so the link's request drops
-    /// it. Its controller issues both sides, and the handle owes the
-    /// decode its dispatch or its release. The engine's own decode call on
-    /// such a handle is refused as not chosen, and nothing crosses the
-    /// link for it.
     #[tokio::test(start_paused = true)]
     async fn a_linked_pair_asked_with_its_decode_later_over_protocol_1_takes_no_call() {
         let now = Instant::now();
@@ -1094,9 +1003,8 @@ mod linked {
     async fn an_unreadable_pair_is_released_whole_whatever_its_labels() {
         let mut index = paired();
         index.leases[1].target_index = 2;
-        // The prefill lease under the decode side's label: a release by
-        // the labels would give the decode side back twice and keep the
-        // prefill booking.
+        // The prefill lease under the decode side's label: a release by the labels would give the
+        // decode side back twice and keep the prefill booking.
         let mut label = paired();
         label.leases[0].side = proto::Side::Decode.into();
         for (told, path) in [(index, "leases.target_index:"), (label, "leases")] {
@@ -1161,8 +1069,6 @@ mod linked {
         assert_eq!(tokio::time::Instant::now(), before);
     }
 
-    /// Where an answer puts two items: the workers 9 and 4, in that
-    /// order.
     fn two_encoders() -> proto::EncodePlaced {
         let encoder = |id| proto::Target {
             id,
@@ -1172,12 +1078,10 @@ mod linked {
         proto::EncodePlaced {
             encoders: vec![encoder(9), encoder(4)],
             one: false,
+            overload_lifted: false,
         }
     }
 
-    /// [`answered`] for an encode request of `phase` with `items`,
-    /// whose room is `placed`: the frame that went out, and the handle.
-    /// The peer answers `told`, with `beside` for where the items go.
     async fn encode_answered(
         peer: &mut Peer,
         (phase, items): (Phase, EncodeItems<'_>),
@@ -1208,12 +1112,6 @@ mod linked {
         timeout(PATIENCE, both).await.expect("an answer came back")
     }
 
-    /// An encode request over a link is its pair's one request. Its
-    /// frame states the encode phase and its items, a key that is none
-    /// at its place, and no number: this ask names no worker. The handle
-    /// is a pair's, and the host's room takes each item's encoder in the
-    /// keys' order, by its worker and its rank. The room is emptied at
-    /// the ask: an earlier answer's encoders are gone.
     #[tokio::test(start_paused = true)]
     async fn a_linked_encode_request_states_its_items_and_takes_its_encoders() {
         let mut peer = Peer::new(1);
@@ -1224,7 +1122,7 @@ mod linked {
             ..EncodeItems::default()
         };
         let mut placed = EncodePlaced::new();
-        placed.room(true).extend([Target::default(); 3]);
+        placed.room(true, true).extend([Target::default(); 3]);
         let asked = (Phase::Prefill, items);
         let beside = Some(two_encoders());
         let (sent, handle) = encode_answered(&mut peer, asked, &mut placed, paired(), beside).await;
@@ -1245,14 +1143,9 @@ mod linked {
             ..Target::default()
         };
         assert_eq!(placed.encoders(), [named(9), named(4)]);
-        assert!(!placed.one());
+        assert!(!placed.one() && !placed.overload_lifted());
     }
 
-    /// The engine's entry takes an encode request at the prefill phase
-    /// and refuses any other as a side sent on its own. The handle
-    /// refuses it by the field before anything is sent, with what
-    /// [`DecisionGuard::asked`] refuses: no credit goes, no time
-    /// passes, and the room is emptied.
     #[tokio::test(start_paused = true)]
     async fn a_linked_encode_request_the_handle_refuses_sends_nothing() {
         let mut peer = Peer::new(1);
@@ -1274,7 +1167,7 @@ mod linked {
             ask.facts.phase = phase;
             ask.constraints.demands = demands;
             let mut placed = EncodePlaced::new();
-            placed.room(true).push(Target::default());
+            placed.room(true, true).push(Target::default());
             let answer = timeout(
                 PATIENCE,
                 pin!(DecisionGuard::<&InProcess>::asked_encode(
@@ -1303,11 +1196,6 @@ mod linked {
         );
     }
 
-    /// An answer whose encoders do not fit its request is one the
-    /// handle cannot read: a pick that names no encoder for its keys,
-    /// more encoders than keys, an encoder that names a pair.
-    /// Its pair's lease is released late, whole, as any unreadable
-    /// pair's is, and the room is left empty.
     #[tokio::test(start_paused = true)]
     async fn an_encode_answer_the_handle_cannot_read_is_released_late() {
         let mut long = two_encoders();
@@ -1343,10 +1231,6 @@ mod linked {
         }
     }
 
-    /// Over a link a budget of 0 says the request's time is spent, and
-    /// the controller answers busy at its receipt. The handle answers
-    /// such a request late before anything is sent: no credit goes, and
-    /// no time passes.
     #[tokio::test(start_paused = true)]
     async fn a_request_with_no_budget_is_late_before_anything_is_sent() {
         let mut peer = Peer::new(1);
@@ -1375,13 +1259,6 @@ mod linked {
         );
     }
 
-    /// A controller on protocol 1 reads no hard demand, and would pick
-    /// among workers the demand rules out. So the handle refuses a
-    /// request that states a demand before anything is sent, over a
-    /// session whose welcome chose that version or states none. It did
-    /// so before a frame could state one. A welcome on a version the
-    /// hello did not offer is refused so too. No credit goes, and no
-    /// time passes.
     #[tokio::test(start_paused = true)]
     async fn a_request_that_states_a_demand_is_refused_before_anything_is_sent() {
         use crate::service::protocol::PROTOCOL_VERSION;
@@ -1423,12 +1300,6 @@ mod linked {
         }
     }
 
-    /// Over a session whose welcome chose protocol 2, a request states
-    /// its hard demands on its frame. The kinds are a single request,
-    /// a request at a side's phase or at the encode phase, and one that
-    /// names its worker. Its name is a number or a text that is none.
-    /// Each part goes as the request states it, a demand for vision among
-    /// them, the number beside it, and the ask is answered as any ask is.
     #[tokio::test(start_paused = true)]
     async fn a_requests_demands_go_out_on_its_frame_over_a_session_on_protocol_two() {
         let kinds = [
@@ -1504,10 +1375,6 @@ mod linked {
         }
     }
 
-    /// Over a session on protocol 2 an encode request states its hard
-    /// demands on its frame, beside its items. Each part goes as the
-    /// request states it, a demand for vision among them, and the ask is
-    /// answered as any encode ask is.
     #[tokio::test(start_paused = true)]
     async fn a_linked_encode_requests_demands_go_out_on_its_frame() {
         let mut peer = Peer::speaking(1, 2);
@@ -1571,12 +1438,6 @@ mod linked {
         );
     }
 
-    /// An encode request that names its worker states the number on its
-    /// frame, beside its items: the number its host read, zero among
-    /// them, and the widest one for a text that is no number. A request
-    /// that names none states no number, as
-    /// [`DecisionGuard::asked_encode`] states none. Each ask is answered
-    /// as any encode ask is.
     #[tokio::test(start_paused = true)]
     async fn a_linked_encode_request_that_names_its_worker_states_its_number() {
         let keys = [Identity::hashed(11), Identity::NONE];

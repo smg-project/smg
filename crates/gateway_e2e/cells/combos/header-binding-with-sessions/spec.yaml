@@ -1,0 +1,19 @@
+# Two bindings of one profile: requests of the pinned tier keep their key
+# on one worker; every other request takes the workers in turn.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier, x-session-id]
+  routing_key:
+    sources:
+      - header: x-session-id
+profiles:
+  rr:
+    pick: round-robin
+sessions:
+  sticky: {}
+bindings:
+  - match: { model: "*", header: { name: x-tier, values: [pinned] } }
+    profile: rr
+    sessions: sticky
+  - match: { model: "*" }
+    profile: rr

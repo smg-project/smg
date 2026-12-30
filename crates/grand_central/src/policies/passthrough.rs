@@ -1,5 +1,3 @@
-//! The `passthrough` policy: how it is composed, and the picker only it uses.
-
 use crate::{
     document::spec::ProfileSpec,
     engine::{
@@ -12,8 +10,6 @@ use crate::{
     Draw,
 };
 
-/// How the `passthrough` policy is composed: its filters, its scorers and its
-/// picker.
 pub(crate) fn profile() -> ProfileSpec {
     ProfileSpec {
         filter: standard_filters(),
@@ -24,7 +20,7 @@ pub(crate) fn profile() -> ProfileSpec {
     }
 }
 
-/// The first survivor, as the host lists them.
+/// A picker that takes the first survivor in the host's order.
 #[derive(Debug)]
 #[expect(clippy::exhaustive_structs, reason = "no field: its name is its value")]
 pub struct Passthrough;
@@ -36,7 +32,6 @@ impl Picker for Passthrough {
         "passthrough"
     }
 
-    // Picks the rows in the order handed.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -45,32 +40,24 @@ impl Picker for Passthrough {
         true
     }
 
-    // The pool's order is its whole rule: it reads no word of the pool.
     fn picks_alone(&self) -> bool {
         true
     }
 
-    /// The first worker of the pool the caller's test keeps, in the pool's
-    /// order: the gateway's classic `passthrough` rule. `None` where the
-    /// test keeps no worker of the pool.
     fn pick_alone(
         &self,
         pool: &PoolWord<'_>,
         keep: &mut dyn FnMut(usize) -> bool,
     ) -> Option<usize> {
-        (0..pool.rows).find(|&at| keep(at))
+        pick_in_order_by(pool.rows, keep)
     }
 
-    // The scan ends past the pool's last worker: it asked them all.
     fn asks_every_worker(&self) -> bool {
         true
     }
 
-    /// The pick is the first row every filter keeps, in the host's order,
-    /// and the walk goes on to the last target: the whole pass's targets,
-    /// row for row. A walk that meets [`DRAW_BOUND`] refused rows stops
-    /// there: with a pick in hand the alternates are the pass's as far as
-    /// the walk went, and with none the pass decides.
+    /// A walk that meets [`DRAW_BOUND`] refused rows stops there: with a pick in hand the
+    /// alternates are the pass's as far as the walk went, and with none the pass decides.
     fn draw_first(
         &self,
         _: &RequestFacts<'_>,
@@ -110,6 +97,22 @@ impl Picker for Passthrough {
             out.push(target_of(&candidates[i as usize]));
         }
     }
+}
+
+#[inline(always)]
+pub(crate) fn pick_in_order_by(rows: usize, mut keep: impl FnMut(usize) -> bool) -> Option<usize> {
+    if rows == 0 {
+        return None;
+    }
+    if keep(0) {
+        return Some(0);
+    }
+    pick_in_order_rest(rows, keep)
+}
+
+#[inline(never)]
+fn pick_in_order_rest(rows: usize, mut keep: impl FnMut(usize) -> bool) -> Option<usize> {
+    (1..rows).find(|&at| keep(at))
 }
 
 #[cfg(test)]

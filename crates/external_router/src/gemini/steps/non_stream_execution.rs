@@ -1,8 +1,3 @@
-//! NonStreamRequestExecution step.
-//!
-//! Transition: NonStreamRequest → ProcessResponse (no tool calls)
-//!                               | NonStreamRequest (MCP tool loop — Phase 2)
-
 use axum::response::{IntoResponse, Response};
 use serde_json::Value;
 
@@ -20,14 +15,6 @@ use crate::{
     worker::redacted_url,
 };
 
-/// POST the payload to the upstream worker and handle the response.
-///
-/// For Phase 1 (no MCP), this step simply sends the request, records
-/// circuit breaker outcomes, and advances to `ProcessResponse`.
-///
-/// Phase 2 will add MCP tool call detection: if the response contains
-/// function calls that map to MCP tools, they are executed inline and
-/// the state stays at `NonStreamRequest` (the driver re-enters this step).
 pub(crate) async fn non_stream_request_execution(
     ctx: &mut RequestContext,
 ) -> Result<StepResult, Response> {
@@ -62,7 +49,6 @@ pub(crate) async fn non_stream_request_execution(
         auth_header.as_ref(),
     );
 
-    // Send the request
     let response = match request_builder.send().await {
         Ok(r) => r,
         // The request's own timeout is its end, not a worker fault to route
@@ -99,8 +85,6 @@ pub(crate) async fn non_stream_request_execution(
 
     if !status.is_success() {
         let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
-        // Within the capped reader's bound, as the crate's other relays read
-        // an error body: one past it is not passed on.
         let body = match read_response_body_limited(response, MAX_ERROR_RESPONSE_SIZE).await {
             ReadBodyResult::Ok(body) => error::sanitize_error_body(&body),
             ReadBodyResult::TooLarge => {
@@ -123,7 +107,6 @@ pub(crate) async fn non_stream_request_execution(
         return Err(resp);
     }
 
-    // Parse response body
     let response_json: Value = match response.json().await.map_err(reqwest::Error::without_url) {
         Ok(r) => r,
         Err(e) if is_request_timeout(&e) => {
@@ -142,7 +125,6 @@ pub(crate) async fn non_stream_request_execution(
     };
 
     // TODO (Phase 2): Scan outputs for function_call items that map to MCP tools.
-    // If found, execute tools, build resume payload, and stay in NonStreamRequest.
 
     ctx.processing.upstream_response = Some(response_json);
     ctx.state = RequestState::ProcessResponse;

@@ -51,28 +51,20 @@ use tonic::{Request, Response, Status};
 use crate::common;
 
 const MODEL: &str = "pd-prefill-silence-test-model";
-/// The mock tokenizer knows token IDs 1 through 3.
 const OUTPUT_TOKENS: u32 = 3;
-/// Default wedge threshold for a short prompt on an idle prefill worker.
+/// The default wedge bound (`worker_wedge_secs`) for a short prompt; no config here sets it.
 const BOUND: Duration = Duration::from_secs(3);
-/// Scheduling slack for a loaded machine, on top of the bound.
 const SLACK: Duration = Duration::from_secs(3);
-/// Catch an unbounded wait well before the request timeout.
 const CASE_CAP: Duration = Duration::from_secs(30);
-/// The delay of a mock that must never answer within a case.
 const FOREVER: Duration = Duration::from_secs(3_600);
-/// Allow more than a full rotation over two workers. Round robin chooses its starting point.
 const CHATS: usize = 4;
 /// With five simultaneous calls, one admission per turn puts the last past `BOUND`.
 const TURN: Duration = Duration::from_millis(1_200);
 const QUEUED_CALLS: usize = 5;
-/// How long after the bound a held call fails, in the late-failure case.
 const LATE: Duration = Duration::from_secs(2);
-/// Delay from the first call to its answer, within the burst's backlog allowance.
 const COLD_START: Duration = Duration::from_secs(5);
 /// One mock token per `Hello`. Five prompts take ten seconds at the cold prior of 10k tokens/s.
 const LONG_PROMPT_TOKENS: usize = 20_000;
-/// Time from decode dispatch to handoff, within `BOUND`.
 const HANDOFF: Duration = Duration::from_millis(2_500);
 /// First prefill answer after the burst starts, past `BOUND` and one step after handoff.
 const LATE_ANSWER: Duration = Duration::from_secs(4);
@@ -80,22 +72,16 @@ const LATE_ANSWER: Duration = Duration::from_secs(4);
 #[derive(Clone, Copy)]
 enum Behaviour {
     HoldHeaders,
-    /// Return the stream immediately and leave it empty for the case.
     EmptyStream,
-    /// Tokens and a completion after the delay, the stream returned at once.
     Answer(Duration),
-    /// Hold headers until the gate admits the call, then send tokens immediately.
     Queued,
     HoldHeadersThenFail(Duration),
-    /// Delay headers, then return the stream and send tokens immediately.
     HoldHeadersThenAnswer(Duration),
 }
 
-/// Model a decode side that preallocates for one call at a time, in arrival order.
 #[derive(Clone, Default)]
 struct Gate {
     next: Arc<tokio::sync::Mutex<Option<tokio::time::Instant>>>,
-    /// Delay from the first call to its turn. The default admits it immediately.
     first_turn_after: Duration,
 }
 
@@ -244,16 +230,10 @@ fn produce_then_stall(tx: mpsc::Sender<Result<ts::GenerateResponse, Status>>, re
 
 #[derive(Clone, Copy)]
 enum ParallelShape {
-    /// Return headers immediately and queue the first chunk at the gate.
     Queued,
-    /// Answer the first call at once, then leave streams empty to model a stalled decode partner.
     AnswerFirstThenHold,
-    /// Like `AnswerFirstThenHold`, but later calls withhold headers until the case ends.
     AnswerFirstThenHoldHeaders,
-    /// Send tokens immediately and keep the stream open without a completion.
     StreamThenStall,
-    /// After an immediate first answer, calls share a gate if `queued`, else each waits its
-    /// own `first_turn_after`. With `headers_held`, headers wait for the first chunk's turn.
     AnswerFirstThenLate { queued: bool, headers_held: bool },
 }
 
@@ -367,7 +347,6 @@ async fn start_mock_engine(engine: Engine) -> u16 {
     serve_engine(engine.into_server()).await
 }
 
-/// The canned worker delays returning the stream itself.
 async fn start_mock_grpc_worker(delay: Duration) -> u16 {
     serve_canned_worker(Canned {
         model: MODEL,
@@ -377,7 +356,6 @@ async fn start_mock_grpc_worker(delay: Duration) -> u16 {
     .await
 }
 
-/// Model an accepted decode whose first stream item is `UNAVAILABLE`, before any token.
 #[derive(Clone, Default)]
 struct CutEngine;
 
@@ -537,7 +515,6 @@ fn streamed_text(body: &str) -> String {
         .collect()
 }
 
-/// At least one queued call must reach the bound to test how the router treats slow progress.
 fn assert_all_answered_past_the_bound(answers: &[(http::StatusCode, String, Duration)]) {
     for (status, body, elapsed) in answers {
         assert_eq!(*status, http::StatusCode::OK, "{body} ({elapsed:?})");
@@ -558,7 +535,6 @@ fn assert_all_answered_past_the_bound(answers: &[(http::StatusCode, String, Dura
     );
 }
 
-/// Sum across connections. No samples matching both labels means zero.
 fn worker_errors(rendered: &str, worker_type: &str, error_type: &str) -> f64 {
     let labels = [
         format!("worker_type=\"{worker_type}\""),
@@ -921,8 +897,6 @@ async fn build_handoff_router(
     (router, workers)
 }
 
-/// The short prompts' backlog cannot cover `LATE_ANSWER`. Each decode should show handoff
-/// within the bound. Deliver the first chunk read ahead as proof exactly once, in order.
 fn handoff_burst_case(headers_held: bool) {
     let rendered = render_after(|| async {
         let (prefill_port, prefill) = start_late_grpc_worker(true, headers_held, LATE_ANSWER).await;
@@ -969,8 +943,6 @@ fn a_burst_on_a_parallel_prefill_whose_streams_return_at_once_is_not_given_up_on
     handoff_burst_case(false);
 }
 
-/// Measure `answer_after` from prefill dispatch. Even a finite step must leave a full bound
-/// after handoff plus scheduling slack so the timeout can fire before prefill answers.
 fn silent_after_its_handoff_case(answer_after: Duration) {
     let rendered = render_after(|| async {
         let (prefill_port, _) = start_late_grpc_worker(true, true, answer_after).await;
@@ -1007,8 +979,6 @@ fn a_parallel_prefill_whose_step_after_its_handoff_outlasts_the_bound_is_given_u
     silent_after_its_handoff_case(HANDOFF + BOUND + SLACK);
 }
 
-/// If the parallel prefill worker stays silent for its bound, charge decode when it still
-/// holds a previously productive stream and has produced nothing for the decode bound.
 #[test]
 fn a_parallel_prefill_waiting_on_a_decode_that_stalled_mid_stream_is_charged_to_the_decode() {
     let rendered = render_after(|| async {
@@ -1075,7 +1045,6 @@ fn a_parallel_prefill_waiting_on_a_decode_that_stalled_mid_stream_is_charged_to_
     );
 }
 
-/// With prefill headers held and decode already open, judge both calls at the prefill deadline.
 #[test]
 fn a_parallel_prefill_held_in_its_dispatch_by_a_stalled_decode_is_charged_to_the_decode() {
     let rendered = render_after(|| async {
@@ -1387,13 +1356,10 @@ fn a_decode_side_that_answers_earns_its_workers_breaker_success_at_its_first_res
     });
 }
 
-/// Time the runtime worker stays blocked past the side's deadline.
 const HELD_PAST: Duration = Duration::from_secs(2);
 
-/// The test thread drives `case`. Blocking the sole runtime worker stalls channels and timers
-/// together, so an answer may sit unread. If a timer poll exceeds the lateness tolerance,
-/// skip that round and extend the wait by the delay, up to one extra bound per wait.
-/// Once that allowance runs out, even a late poll counts.
+/// Blocking the sole runtime worker stalls channels and timers together, so an answer may sit
+/// unread; a late timer poll extends the wait by the delay, up to one extra bound per wait.
 #[expect(clippy::expect_used, reason = "test helper")]
 fn on_one_runtime_worker<F: std::future::Future<Output = ()>>(case: F) {
     tokio::runtime::Builder::new_multi_thread()
@@ -1404,7 +1370,6 @@ fn on_one_runtime_worker<F: std::future::Future<Output = ()>>(case: F) {
         .block_on(case);
 }
 
-/// The receiver signals the start of the blocking sleep once `after` elapses.
 #[expect(
     clippy::disallowed_methods,
     reason = "test helper; the holder task ends with its hold"
@@ -1419,7 +1384,6 @@ fn hold_the_runtime_worker(after: Duration, hold: Duration) -> oneshot::Receiver
     begins
 }
 
-/// Open each breaker on one failure to expose a single charge.
 async fn pair_charged_at_one_failure(
     prefill_port: u16,
     decode_port: u16,
@@ -1473,7 +1437,6 @@ fn a_prefill_side_whose_timer_was_polled_late_is_not_given_up_on() {
     });
 }
 
-/// The next on-time round charges the prefill if it stays silent through the extra wait.
 #[test]
 fn a_silent_prefill_behind_a_late_timer_is_given_up_on_a_round_later() {
     let prefill = Engine::new(Behaviour::HoldHeaders);
@@ -1511,7 +1474,6 @@ fn a_silent_prefill_behind_a_late_timer_is_given_up_on_a_round_later() {
     );
 }
 
-/// Sequential decode checks its own deadline. Accept a first token left unread during the stall.
 #[test]
 fn a_decode_side_whose_timer_was_polled_late_is_not_given_up_on() {
     let decode = Engine::new(Behaviour::Answer(Duration::from_millis(500)));
@@ -1544,7 +1506,6 @@ fn a_decode_side_whose_timer_was_polled_late_is_not_given_up_on() {
     });
 }
 
-/// Wait for the engine's call count so the stall starts while the target call is pending.
 #[expect(
     clippy::disallowed_methods,
     reason = "test helper; the holder task ends with its hold"
@@ -1558,7 +1519,6 @@ fn hold_the_runtime_worker_at_call(engine: Engine, calls: usize, hold: Duration)
     });
 }
 
-/// Delay decode headers past the stall but keep them within the extra wait.
 #[test]
 fn a_decode_dispatch_whose_timer_was_polled_late_is_not_given_up_on() {
     let held = BOUND + HELD_PAST;
@@ -1592,7 +1552,6 @@ fn a_decode_dispatch_whose_timer_was_polled_late_is_not_given_up_on() {
     });
 }
 
-/// Delay the open stream's first prefill item until the extra wait after the stall.
 #[test]
 fn a_prefill_first_response_whose_timer_was_polled_late_is_not_given_up_on() {
     let held = BOUND + HELD_PAST;
@@ -1624,11 +1583,8 @@ fn a_prefill_first_response_whose_timer_was_polled_late_is_not_given_up_on() {
     });
 }
 
-/// Allow about twice as many holds as the silent side needs for a verdict.
 const LATE_HOLDS: usize = 12;
 
-/// Yield between holds so timers that expire during a hold can be polled on the next turn.
-/// Check `stop` before each hold. The returned flag signals that the loop ended.
 #[expect(
     clippy::disallowed_methods,
     reason = "test helper; the holder task ends with its holds"

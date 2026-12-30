@@ -1,5 +1,3 @@
-//! As in `restored::restored_behind`, every worker and rank counts as listed.
-
 use std::{
     sync::{mpsc, Arc},
     thread,
@@ -8,16 +6,21 @@ use std::{
 
 use super::{
     super::{dispatched, released},
-    a_completed, a_dispatched, a_released, completed, decided, decode_on, issued_pair,
+    a_completed, a_dispatched, a_released, completed, counting_under, decided, decode_on,
+    issued_pair,
     lease_on_file::{Bed, Event, DISPATCH_TTL, GATEWAY, GENERATION},
     open,
     restored::{listed, restored, sent, sides, SERVED},
-    under_bucket,
+    sends_under, under_bucket,
 };
 use crate::{
-    engine::view::WorkerId,
-    service::proto,
-    store::{LeaseState, MemoryStore},
+    engine::{
+        decision::{Pair, Target, Targets},
+        sticky_sessions::SessionVerdict,
+        view::{Session, WorkerId},
+    },
+    service::{controller::gateways::tests::lease, proto},
+    store::{DecodeSide, LeaseState, MemoryStore, PickRecord},
     tracking::lease::{LeaseId, ReleaseReason, Side, REMEMBERED},
 };
 
@@ -58,8 +61,6 @@ fn stands(store: &MemoryStore, id: u64) -> Option<(LeaseState, LeaseState)> {
     Some((pair.record.state, pair.decode?.state))
 }
 
-/// Join sides by lease ID regardless of their order on the page. Here no call issues the
-/// chosen decode, so stages hear its issue only on dispatch.
 #[test]
 fn a_listed_pair_is_filed_by_its_prefills_dispatch_and_its_decode_follows() {
     let bed = Bed::new();
@@ -99,7 +100,6 @@ fn a_listed_pair_is_filed_by_its_prefills_dispatch_and_its_decode_follows() {
     );
 }
 
-/// Without a prior record, a lone decode implies a completed prefill with no known worker.
 #[test]
 fn a_decode_listed_alone_is_filed_under_a_prefill_that_ended() {
     let bed = Bed::new();
@@ -131,8 +131,6 @@ fn a_decode_listed_alone_is_filed_under_a_prefill_that_ended() {
     );
 }
 
-/// Remember two waiting sides together. Skip the lease if its only listed side is prefill
-/// or if the pages pair a waiting prefill with a dispatched decode.
 #[test]
 fn a_waiting_pair_is_filed_by_its_prefills_own_dispatch() {
     let bed = Bed::new();
@@ -141,11 +139,9 @@ fn a_waiting_pair_is_filed_by_its_prefills_own_dispatch() {
         side(1, proto::Side::Prefill, false),
         side(1, proto::Side::Decode, false),
         side(2, proto::Side::Prefill, true),
-        side(3, proto::Side::Prefill, false),
-        side(3, proto::Side::Decode, true),
     ]);
     assert_eq!(restored(&bed.store, &pages, at), 2, "the pair that waits");
-    assert_eq!([1, 2, 3].map(|id| sides(&bed.store, id)), [None; 3]);
+    assert_eq!([1, 2].map(|id| sides(&bed.store, id)), [None; 2]);
     assert_eq!(bed.told(), []);
     let hand = open(&bed.store, GATEWAY);
     for side in [proto::Side::Prefill, proto::Side::Decode] {
@@ -153,15 +149,10 @@ fn a_waiting_pair_is_filed_by_its_prefills_own_dispatch() {
     }
     let sent = LeaseState::Dispatched { at };
     assert_eq!(stands(&bed.store, 1), Some((sent, sent)));
-    for id in [2, 3] {
-        dispatched(&bed.store, &hand, &frame(id, proto::Side::Prefill), at)
-            .expect("the frame reads");
-        assert_eq!(sides(&bed.store, id), None, "not restored");
-    }
+    dispatched(&bed.store, &hand, &frame(2, proto::Side::Prefill), at).expect("the frame reads");
+    assert_eq!(sides(&bed.store, 2), None, "not restored");
 }
 
-/// A listed pair side establishes that the gateway reports pairs. Expire its unlisted
-/// dispatched sides individually and leave waiting sides to their deadlines.
 #[test]
 fn a_dispatched_side_no_page_lists_is_released_where_the_pages_list_a_pair() {
     let bed = Bed::new();
@@ -182,7 +173,6 @@ fn a_dispatched_side_no_page_lists_is_released_where_the_pages_list_a_pair() {
     assert_eq!([1, 2].map(|id| stands(&bed.store, id)), [Some(held); 2]);
     let _ = bed.told();
 
-    // `chosen` must not hide a listed prefill.
     let at = bed.now + Duration::from_secs(1);
     let mut prefill = side(2, proto::Side::Prefill, true);
     prefill.chosen = true;
@@ -194,7 +184,6 @@ fn a_dispatched_side_no_page_lists_is_released_where_the_pages_list_a_pair() {
     assert_eq!(words(&bed), [("released", Side::Prefill, SERVED)]);
 }
 
-/// With `states_all`, pages listing only pins rule out pairs. Older gateways may omit pairs.
 #[test]
 fn a_dispatched_side_no_page_lists_is_released_where_the_hello_states_all() {
     use super::restored::restored_behind;
@@ -230,8 +219,6 @@ fn a_dispatched_side_no_page_lists_is_released_where_the_hello_states_all() {
     assert_eq!(words(&bed), [("released", Side::Prefill, SERVED)]);
 }
 
-/// For a dispatch owed on file, renew the deadline if either side waits. A chosen decode alone
-/// does not qualify. Dispatching a lone decode leaves a waiting prefill until the new deadline.
 #[test]
 fn a_pair_on_file_is_handed_each_dispatch_its_page_states_that_still_moves_a_side() {
     let bed = Bed::new();
@@ -285,14 +272,11 @@ fn a_pair_on_file_is_handed_each_dispatch_its_page_states_that_still_moves_a_sid
     assert_eq!(words(&bed), [("released", Side::Prefill, SERVED)]);
 }
 
-/// A page reporting dispatch can revive a side released at its deadline beside an in-flight
-/// side. As with a late dispatch, stages hear the issue again before dispatch.
 #[test]
 fn a_side_the_deadline_ended_beside_one_in_flight_is_taken_up_by_its_pages_dispatch() {
     let bed = Bed::new();
     let hand = open(&bed.store, GATEWAY);
     let places = (SERVED, DECODE);
-    // The call issues pair one's decode after prefill dispatch. Pair two sends decode first.
     issued_pair(
         &bed.store,
         (1, GENERATION),
@@ -339,8 +323,6 @@ fn a_side_the_deadline_ended_beside_one_in_flight_is_taken_up_by_its_pages_dispa
     );
 }
 
-/// Keep the remembered pair outside the eviction limit until the busy file applies the
-/// queued dispatch on its next take.
 #[test]
 fn a_side_taken_up_outlasts_every_lay_behind_it_while_another_thread_works() {
     let store = Arc::new(MemoryStore::new());
@@ -389,8 +371,6 @@ fn a_side_taken_up_outlasts_every_lay_behind_it_while_another_thread_works() {
     assert_eq!(stands(&store, 1), Some((sent, held)));
 }
 
-/// If only decode is listed and the remembered prefill still waits, mark prefill complete
-/// but keep its worker. Skip the pair instead if the remembered decode already ended.
 #[test]
 fn a_remembered_pair_whose_prefill_waits_is_filed_by_its_decode_listed_alone() {
     let bed = Bed::new();
@@ -445,7 +425,6 @@ fn a_remembered_pair_whose_prefill_waits_is_filed_by_its_decode_listed_alone() {
     assert_eq!(stands(&bed.store, 2), Some((LeaseState::Completed, sent)));
 }
 
-/// With no remembered prefill worker, the bucket stage charges only the decode at issue.
 #[test]
 fn a_decode_restored_alone_is_booked_on_its_own_worker_at_the_issue() {
     const SIZE: u32 = 3_000;
@@ -463,4 +442,301 @@ fn a_decode_restored_alone_is_booked_on_its_own_worker_at_the_issue() {
     said.lease.as_mut().expect("a lease").tokens = SIZE;
     assert_eq!(restored(&store, &listed(vec![said]), at), 1);
     assert_ne!(leads(3), owner, "the owner carries the decode's tokens");
+}
+
+#[test]
+fn a_decode_dispatched_pair_with_waiting_prefill_restores_and_counts_both_sides() {
+    let bed = Bed::new();
+    let at = bed.now + Duration::from_secs(40);
+    let pages = listed(vec![
+        side(1, proto::Side::Prefill, false),
+        side(1, proto::Side::Decode, true),
+    ]);
+    assert_eq!(restored(&bed.store, &pages, at), 2, "both sides restored");
+    let decode_sent = LeaseState::Dispatched { at };
+    assert_eq!(
+        stands(&bed.store, 1),
+        Some((LeaseState::ISSUED, decode_sent))
+    );
+    assert_eq!(MemoryStore::live(&bed.store, GATEWAY), 1);
+    let laid = sides(&bed.store, 1)
+        .and_then(|pair| pair.decode)
+        .expect("decode on file");
+    assert!(laid.picked.restored());
+    assert_eq!(laid.replayed_at(), Some(at));
+    assert_eq!(
+        words(&bed),
+        [
+            ("issued", Side::Prefill, SERVED),
+            ("issued", Side::Decode, DECODE),
+            ("dispatched", Side::Decode, DECODE),
+        ]
+    );
+
+    let hand = open(&bed.store, GATEWAY);
+    let later = at + Duration::from_secs(1);
+    dispatched(&bed.store, &hand, &frame(1, proto::Side::Prefill), later)
+        .expect("prefill dispatch reads");
+    let prefill_sent = LeaseState::Dispatched { at: later };
+    assert_eq!(stands(&bed.store, 1), Some((prefill_sent, decode_sent)));
+    assert_eq!(words(&bed), [("dispatched", Side::Prefill, SERVED)]);
+
+    let prefill_done = proto::Completed {
+        side: proto::Side::Prefill.into(),
+        ..a_completed(1, SERVED)
+    };
+    completed(&bed.store, &hand, &prefill_done).expect("prefill completion reads");
+    assert_eq!(
+        stands(&bed.store, 1),
+        Some((LeaseState::Completed, decode_sent))
+    );
+    assert_eq!(MemoryStore::live(&bed.store, GATEWAY), 1);
+
+    let decode_done = proto::Completed {
+        side: proto::Side::Decode.into(),
+        ..a_completed(1, DECODE)
+    };
+    completed(&bed.store, &hand, &decode_done).expect("decode completion reads");
+    assert_eq!(sides(&bed.store, 1), None);
+    assert_eq!(MemoryStore::live(&bed.store, GATEWAY), 0);
+    assert_eq!(
+        words(&bed),
+        [
+            ("completed", Side::Prefill, SERVED),
+            ("completed", Side::Decode, DECODE),
+        ]
+    );
+
+    const LIMIT_MS: u32 = 3_000;
+    let store = Arc::new(MemoryStore::new());
+    let _count = counting_under(&store, 1, Some(LIMIT_MS));
+    let t_restore = Instant::now() + Duration::from_secs(90);
+    let pages = listed(vec![
+        side(1, proto::Side::Prefill, false),
+        side(1, proto::Side::Decode, true),
+    ]);
+    assert_eq!(restored(&store, &pages, t_restore), 2);
+    let inside = store.micros(t_restore) + 1_000_000;
+    assert_eq!(
+        sends_under(&store, LIMIT_MS, DECODE, inside),
+        1,
+        "decode counted at restore"
+    );
+    assert_eq!(
+        sends_under(&store, LIMIT_MS, SERVED, inside),
+        0,
+        "prefill waits for its own dispatch"
+    );
+    let hand = open(&store, GATEWAY);
+    let t_prefill = t_restore + Duration::from_millis(500);
+    dispatched(&store, &hand, &frame(1, proto::Side::Prefill), t_prefill)
+        .expect("prefill dispatch reads");
+    assert_eq!(
+        sends_under(&store, LIMIT_MS, SERVED, inside),
+        1,
+        "prefill counted at its subsequent dispatch"
+    );
+    assert_eq!(
+        sends_under(&store, LIMIT_MS, DECODE, inside),
+        1,
+        "decode stays counted"
+    );
+    completed(&store, &hand, &prefill_done).expect("prefill completion reads");
+    completed(&store, &hand, &decode_done).expect("decode completion reads");
+    assert_eq!(MemoryStore::live(&store, GATEWAY), 0);
+}
+
+#[test]
+fn a_decode_dispatched_pair_with_waiting_prefill_handles_on_file_and_remembered_states() {
+    let bed = Bed::new();
+    let places = (SERVED, DECODE);
+    issued_pair(
+        &bed.store,
+        (1, GENERATION),
+        places,
+        LeaseState::ISSUED,
+        bed.now,
+    );
+    let _ = bed.told();
+
+    let at = bed.now + Duration::from_secs(2);
+    let pages = listed(vec![
+        side(1, proto::Side::Prefill, false),
+        side(1, proto::Side::Decode, true),
+    ]);
+    assert_eq!(
+        restored(&bed.store, &pages, at),
+        2,
+        "dispatches decode on file"
+    );
+    let sent = LeaseState::Dispatched { at };
+    assert_eq!(stands(&bed.store, 1), Some((LeaseState::ISSUED, sent)));
+    assert_eq!(words(&bed), [("dispatched", Side::Decode, DECODE)]);
+
+    let again = at + Duration::from_secs(1);
+    assert_eq!(
+        restored(&bed.store, &pages, again),
+        2,
+        "already held on file"
+    );
+    assert_eq!(stands(&bed.store, 1), Some((LeaseState::ISSUED, sent)));
+    assert!(words(&bed).is_empty());
+
+    let bed = Bed::new();
+    for (id, decode_state) in [(1, LeaseState::Chosen), (2, LeaseState::ISSUED)] {
+        issued_pair(&bed.store, (id, GENERATION), places, decode_state, bed.now);
+    }
+    let given_up = proto::Released {
+        side: proto::Side::Decode.into(),
+        ..a_released(2)
+    };
+    released(&bed.store, &open(&bed.store, GATEWAY), &given_up).expect("release reads");
+    let end = bed.deadline_passes();
+    assert_eq!([1, 2].map(|id| sides(&bed.store, id)), [None; 2]);
+    let _ = bed.told();
+
+    let at = end + Duration::from_secs(10);
+    let pages = listed(vec![
+        side(1, proto::Side::Prefill, false),
+        side(1, proto::Side::Decode, true),
+        side(2, proto::Side::Prefill, false),
+        side(2, proto::Side::Decode, true),
+    ]);
+    assert_eq!(
+        restored(&bed.store, &pages, at),
+        2,
+        "remembered chosen pair restores; pair with released decode is refused"
+    );
+    let sent = LeaseState::Dispatched { at };
+    assert_eq!(stands(&bed.store, 1), Some((LeaseState::ISSUED, sent)));
+    assert_eq!(sides(&bed.store, 2), None);
+    assert_eq!(
+        words(&bed),
+        [
+            ("issued", Side::Prefill, SERVED),
+            ("issued", Side::Decode, DECODE),
+            ("dispatched", Side::Decode, DECODE),
+        ]
+    );
+    let hand = open(&bed.store, GATEWAY);
+    dispatched(&bed.store, &hand, &frame(1, proto::Side::Prefill), at)
+        .expect("prefill dispatch reads");
+    assert_eq!(stands(&bed.store, 1), Some((sent, sent)));
+    assert_eq!(words(&bed), [("dispatched", Side::Prefill, SERVED)]);
+}
+
+#[test]
+fn a_waiting_pair_is_filed_by_its_decodes_own_dispatch() {
+    for chosen in [false, true] {
+        let bed = Bed::new();
+        let at = bed.now + Duration::from_secs(40);
+        let mut decode = side(1, proto::Side::Decode, false);
+        decode.chosen = chosen;
+        let pages = listed(vec![side(1, proto::Side::Prefill, false), decode]);
+        assert_eq!(restored(&bed.store, &pages, at), 2, "the pair that waits");
+        assert_eq!(sides(&bed.store, 1), None);
+        assert_eq!(bed.told(), []);
+
+        let hand = open(&bed.store, GATEWAY);
+        dispatched(&bed.store, &hand, &frame(1, proto::Side::Decode), at).expect("the frame reads");
+        let sent = LeaseState::Dispatched { at };
+        assert_eq!(stands(&bed.store, 1), Some((LeaseState::ISSUED, sent)));
+        let laid = sides(&bed.store, 1)
+            .and_then(|pair| pair.decode)
+            .expect("the decode is on file");
+        assert!(laid.picked.restored());
+        assert_eq!(laid.replayed_at(), (!chosen).then_some(at));
+        assert_eq!(
+            words(&bed),
+            [
+                ("issued", Side::Prefill, SERVED),
+                ("issued", Side::Decode, DECODE),
+                ("dispatched", Side::Decode, DECODE),
+            ]
+        );
+
+        dispatched(&bed.store, &hand, &frame(1, proto::Side::Prefill), at)
+            .expect("the frame reads");
+        assert_eq!(stands(&bed.store, 1), Some((sent, sent)));
+        assert_eq!(words(&bed), [("dispatched", Side::Prefill, SERVED)]);
+    }
+}
+
+#[test]
+fn a_pair_replayed_on_an_alternate_decode_target_recovers_its_prefill_dispatch_on_reconnect() {
+    let alt = WorkerId(10);
+    for decode_state in [LeaseState::ISSUED, LeaseState::Chosen] {
+        let bed = Bed::new();
+        let hand = open(&bed.store, GATEWAY);
+        let mut targets = Targets::new();
+        for decode_id in [DECODE, alt] {
+            targets.push(Target {
+                id: SERVED,
+                pair: Some(Pair {
+                    decode_id,
+                    ..Pair::default()
+                }),
+                ..Target::default()
+            });
+        }
+        let mut record = lease(GATEWAY, 1, bed.now);
+        (record.lease.side, record.lease.generation) = (Side::Prefill, GENERATION);
+        record.target = SERVED;
+        record.picked = PickRecord::of(&targets);
+        let decode = DecodeSide {
+            target: DECODE,
+            picked: PickRecord::of_decodes(&targets),
+            session: Session::NONE,
+            session_verdict: SessionVerdict::None,
+            state: decode_state,
+            tokens: 0,
+            target_index: 0,
+            untold: false,
+        };
+        MemoryStore::issue_pair(&bed.store, record, decode).expect("the key is free");
+        let end = bed.deadline_passes();
+        assert_eq!(sides(&bed.store, 1), None, "expired pair leaves file");
+        let _ = bed.told();
+
+        let late = end + Duration::from_secs(5);
+        let alt_decode = proto::Dispatched {
+            target_index: 1,
+            ..frame(1, proto::Side::Decode)
+        };
+        dispatched(&bed.store, &hand, &alt_decode, late).expect("alt decode replay reads");
+        let held = sides(&bed.store, 1).expect("replayed pair on file");
+        let held_decode = held.decode.expect("decode side");
+        assert_eq!(held.record.state, LeaseState::ISSUED);
+        assert_eq!(held_decode.state, LeaseState::Dispatched { at: late });
+        assert_eq!((held_decode.target, held_decode.target_index), (alt, 1));
+        assert_eq!(
+            held_decode.target_at(0),
+            None,
+            "slot 0 is absent after move"
+        );
+        let _ = bed.told();
+
+        let reconnect = late + Duration::from_secs(2);
+        let mut decode_listed = side(1, proto::Side::Decode, true);
+        decode_listed.worker_id = alt.0;
+        let pages = listed(vec![side(1, proto::Side::Prefill, true), decode_listed]);
+        assert_eq!(restored(&bed.store, &pages, reconnect), 2);
+        assert_eq!(
+            stands(&bed.store, 1),
+            Some((
+                LeaseState::Dispatched { at: reconnect },
+                LeaseState::Dispatched { at: late },
+            )),
+            "decode_state={decode_state:?}: reconnect Hello must recover waiting prefill dispatch"
+        );
+        assert_eq!(words(&bed), [("dispatched", Side::Prefill, SERVED)]);
+        assert!(
+            MemoryStore::expire(
+                &bed.store,
+                reconnect + DISPATCH_TTL + Duration::from_secs(1)
+            )
+            .is_empty(),
+            "recovered prefill must not expire as abandoned"
+        );
+    }
 }

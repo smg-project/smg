@@ -232,3 +232,22 @@ def test_an_add_with_a_metadata_frame_starts_the_requests_trace(monkeypatch, sgl
     assert plain.time_stats is None
     (untracked,) = wire.decode_request_frames([wire.REQ_TYPE_ADD, payload, meta])
     assert untracked.time_stats is None and len(traces) == 1
+
+    payload = msgspec.msgpack.encode(["TokenizedGenerateReqInput", "t2"])
+    for headers in ("bad", ["bad"]):
+        meta = msgspec.msgpack.encode({"trace_headers": headers})
+        (untraced,) = wire.decode_request_frames([wire.REQ_TYPE_ADD, payload, meta], traces)
+        assert untraced.rid == "t2" and untraced.time_stats is None
+        assert len(traces) == len(FakeTimeStats.created) == 1
+
+
+def test_unsampled_parent_skips_stats_and_scheduler_copy(sglang_tracing, monkeypatch):
+    from smg_grpc_servicer import trace_context
+
+    monkeypatch.setattr(trace_context, "_drops_unsampled_parent", lambda: True)
+    traces = request_traces.RequestTraces()
+    request = _request()
+    assert not traces.attach(request, {"traceparent": TRACEPARENT[:-2] + "00"})
+    assert not FakeTimeStats.created
+    assert request.time_stats is None
+    assert len(traces) == 0

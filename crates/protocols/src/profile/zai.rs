@@ -1,28 +1,5 @@
-//! z.ai (GLM) contract rules, from the providers-verifier golden set recorded
-//! against GLM-5.3-Flash and docs.z.ai.
-//!
-//! The GLM-5.3 series cannot switch thinking off. It takes the efforts
-//! low, high and max. It reads minimal as low, medium as high and xhigh as
-//! max, as z.ai does. It refuses `none`. Other GLM generations keep their
-//! thinking switch and the documented wider set (GLM-5-Next is not pinned: its contract is not
-//! recorded, and the registry's media grouping says nothing about it). The
-//! sampling defaults go to the models docs.z.ai lists them for. GLM-5.3-Flash
-//! also applies its sampling switch and accepts zero top-p as top-1. Everything
-//! else is z.ai-wide: `thinking.clear_thinking` reaches the chat template,
-//! `tool_stream` is consumed, unknown tool types and `file_url` blocks are
-//! 400s. `file_url` is refused at ingress on every backend, deliberately:
-//! the vendor fetches the file itself and no self-hosted engine does, and
-//! validation runs before the backend is known; a pass-through for an
-//! upstream z.ai proxy would need the backend at validation time.
-//! The output budget is the backend's to bound. z.ai's hosted API takes at
-//! most 131,072 output tokens a call (docs.z.ai, `max_tokens`), the same for
-//! every GLM model it lists: a limit of that service, not of the model.
-//! GLM-5.3-Flash's window is 1,048,576 tokens and its model card reports HLE at
-//! a 163,840-token generation length. Validation runs before the backend is
-//! known, so the profile does not claim the hosted limit: a self-hosted worker
-//! bounds a budget by its window (the gateway's window check, else the
-//! engine), and the hosted API refuses a larger one by itself. An omitted
-//! budget stays unset so the backend can fit it to the remaining window.
+//! z.ai (GLM) contract rules, from the providers-verifier golden set recorded against GLM-5.3-Flash,
+//! the GLM-5.4 specification, and docs.z.ai.
 
 use serde_json::Value;
 
@@ -31,19 +8,16 @@ use crate::{
     common::{invalid, invalid_at, ContentPart},
 };
 
-/// The vendor's sampling defaults, applied when the client omits the field so
-/// a self-hosted engine does not substitute its own.
+/// Applied when the client omits the field so a self-hosted engine does not substitute its own.
 const DEFAULT_TEMPERATURE: f32 = 1.0;
 const DEFAULT_TOP_P: f32 = 0.95;
 
-/// The model ids docs.z.ai lists those defaults for.
 const DEFAULTS_MARKERS: [&str; 5] = ["glm-5", "glm5", "glm_5", "glm-4.6", "glm-4.7"];
 
-/// The GLM-5.3 series, the one that cannot switch thinking off, in the
-/// spellings the multimodal registry matches too (`registry/glm53_flash.rs`).
+/// The GLM-5.3 series, which cannot switch thinking off; GLM-5-Next is left out, as its contract
+/// is not recorded.
 const GLM53_MARKERS: [&str; 5] = ["glm-5.3", "glm5.3", "glm_5.3", "glm-5-3", "glm5-3"];
 
-/// Spellings that select the Flash Chat contract.
 const GLM53_FLASH_MARKERS: [&str; 5] = [
     "glm-5.3-flash",
     "glm5.3-flash",
@@ -52,63 +26,100 @@ const GLM53_FLASH_MARKERS: [&str; 5] = [
     "glm5-3-flash",
 ];
 
-/// The vendor switch that selects greedy decoding when explicitly false.
+/// The GLM-5.4 series (`glm-5.4` and its `glm_loop` checkpoint name), which shares GLM-5.3's
+/// forced thinking and three-tier effort mapping alongside Flash sampling and tool references.
+const GLM54_MARKERS: [&str; 6] = [
+    "glm-5.4", "glm5.4", "glm_5.4", "glm-5-4", "glm5-4", "glm_loop",
+];
+
 const DO_SAMPLE: &str = "do_sample";
 
-/// The effort levels docs.z.ai documents for the other GLM generations.
 const REASONING_EFFORTS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
-/// The one tool type the vendor takes.
+const FORCED_THINKING_EFFORTS_HINT: &str = "low, high or max, or minimal, medium or xhigh";
+
 const TOOL_TYPE: &str = "function";
 
-/// The vendor's streamed-tool-arguments switch; consumed, see the module docs.
 const TOOL_STREAM: &str = "tool_stream";
 
-/// The chat-template kwarg `thinking.clear_thinking` maps to.
 const CLEAR_THINKING: &str = "clear_thinking";
 
-/// The vendor-side file content block SMG does not fetch.
 const FILE_URL: &str = "file_url";
 
-/// Whether any `/`-separated segment of a model id starts with one of the
-/// markers, the marker's last digit not continued by another (`glm-5.3`
-/// names the 5.3 series, not a `glm-5.30`). Flash markers also reject
-/// alphabetic continuations such as `flashlight`.
+/// The marker's last digit must not be continued by another (`glm-5.3` is not `glm-5.30`);
+/// word-ending markers (`flash`, `glm_loop`) also reject alphabetic continuations.
 fn model_matches(model: &str, markers: &[&str]) -> bool {
     model.split('/').any(|segment| {
         markers.iter().any(|marker| {
             super::starts_with_ignore_ascii_case(segment, marker)
                 && !segment[marker.len()..].starts_with(|c: char| {
-                    c.is_ascii_digit() || (marker.ends_with("flash") && c.is_ascii_alphabetic())
+                    c.is_ascii_digit()
+                        || (marker.ends_with(|m: char| m.is_ascii_alphabetic())
+                            && c.is_ascii_alphabetic())
                 })
         })
     })
 }
 
-/// Whether `model` is served as a model of the series `markers` name: by a
-/// name that carries its contract (an opaque alias of a served model of the
-/// series belongs to it), else by its own name.
+#[cfg(test)]
 fn is_series(model: &str, markers: &[&str]) -> bool {
     super::served_under(model, |name| model_matches(name, markers))
 }
 
-/// The GLM-5.3 series (`GLM-5.3`, `glm-5.3-flash`, `glm5.3-air`), whose
-/// thinking rules were recorded and are documented as its own.
+#[cfg(test)]
 fn is_glm53(model: &str) -> bool {
     is_series(model, &GLM53_MARKERS)
 }
 
-/// Match a Flash model name or registered alias, allowing deployment suffixes
-/// after a separator and excluding names like `glm-5.3-flashlight`.
-pub(super) fn is_glm53_flash(model: &str) -> bool {
+/// Whether `model` names a versioned GLM release (numeric version or `glm_loop`).
+pub(super) fn is_versioned_glm_name(model: &str) -> bool {
+    is_glm54_name(model)
+        || model.split('/').any(|segment| {
+            super::starts_with_ignore_ascii_case(segment, "glm")
+                && segment[3..]
+                    .trim_start_matches(['-', '_'])
+                    .starts_with(|c: char| c.is_ascii_digit())
+        })
+}
+
+pub(super) fn is_glm53_name(model: &str) -> bool {
+    model_matches(model, &GLM53_MARKERS)
+}
+
+#[cfg(test)]
+fn is_glm53_flash(model: &str) -> bool {
     is_series(model, &GLM53_FLASH_MARKERS)
 }
 
-/// The GLM-5.3 level for an effort name. A level is its own name. z.ai
-/// reads minimal as low, medium as high and xhigh as max. All other names
-/// give `None`. `none` is one of them, because the series cannot switch
-/// thinking off.
-fn glm53_level(effort: &str) -> Option<&'static str> {
+fn is_glm53_flash_name(model: &str) -> bool {
+    model_matches(model, &GLM53_FLASH_MARKERS)
+}
+
+#[cfg(test)]
+fn is_glm54(model: &str) -> bool {
+    is_series(model, &GLM54_MARKERS)
+}
+
+pub(super) fn is_glm54_name(model: &str) -> bool {
+    model_matches(model, &GLM54_MARKERS)
+}
+
+pub(super) fn is_flash_name(model: &str) -> bool {
+    is_glm53_flash_name(model) || is_glm54_name(model)
+}
+
+pub(super) fn is_forced_thinking_name(model: &str) -> bool {
+    is_glm53_name(model) || is_glm54_name(model)
+}
+
+/// Whether `model` uses the Flash sampling and chat tool-reference contract (GLM-5.3-Flash or GLM-5.4).
+pub(super) fn uses_flash_contract(model: &str) -> bool {
+    super::served_under(model, is_flash_name)
+}
+
+/// z.ai reads minimal as low, medium as high and xhigh as max; `none` gives `None` because the
+/// series cannot switch thinking off.
+pub(super) fn glm53_level(effort: &str) -> Option<&'static str> {
     match effort {
         "low" | "minimal" => Some("low"),
         "high" | "medium" => Some("high"),
@@ -117,70 +128,126 @@ fn glm53_level(effort: &str) -> Option<&'static str> {
     }
 }
 
-/// Apply GLM request defaults and normalize Flash sampling before validation.
-pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
-    let flash = is_glm53_flash(&req.model);
-    if flash || is_series(&req.model, &DEFAULTS_MARKERS) {
-        req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
-        req.top_p.get_or_insert(DEFAULT_TOP_P);
-    }
-    if flash {
-        if req.other.get(DO_SAMPLE).and_then(Value::as_bool) == Some(false) {
-            req.temperature = Some(0.0);
-            req.top_p = Some(1.0);
-            req.top_k = Some(1);
-        } else if req.top_p == Some(0.0) {
-            // Encode the compatibility extension as top-1 because the gRPC
-            // backends interpret a zero top_p as unset.
-            req.top_p = Some(1.0);
-            req.top_k = Some(1);
-        }
-    }
-    if is_glm53(&req.model) {
-        // Write the level into each effort field. The engine and an
-        // upstream z.ai then see a level only.
-        for effort in super::effort_fields(req) {
-            if let Some(level) = glm53_level(effort) {
-                *effort = level.into();
-            }
-        }
-    }
+pub(super) fn uses_sampling_defaults(model: &str) -> bool {
+    model_matches(model, &DEFAULTS_MARKERS) || is_glm54_name(model)
+}
+
+pub(super) fn apply_sampling_defaults(req: &mut ChatCompletionRequest) {
+    req.temperature.get_or_insert(DEFAULT_TEMPERATURE);
+    req.top_p.get_or_insert(DEFAULT_TOP_P);
+}
+
+pub(super) fn project_clear_thinking(req: &mut ChatCompletionRequest) {
     if let Some(clear) = req.thinking.as_ref().and_then(|t| t.clear_thinking) {
         req.chat_template_kwargs
             .get_or_insert_default()
             .entry(CLEAR_THINKING.to_string())
             .or_insert(Value::Bool(clear));
     }
-    req.other.remove(TOOL_STREAM);
 }
 
-/// Validate the GLM contract, including Flash's effective sampling.
+pub(super) fn normalize_chat(req: &mut ChatCompletionRequest) {
+    let [flash, forced_thinking, defaults] = super::served_under_each(
+        &req.model,
+        [
+            is_flash_name,
+            is_forced_thinking_name,
+            uses_sampling_defaults,
+        ],
+    );
+    let sampling = (req.temperature, req.top_p, req.top_k);
+    if (req.temperature.is_none() || req.top_p.is_none()) && (flash || defaults) {
+        apply_sampling_defaults(req);
+    }
+    if flash {
+        apply_flash_sampling(req);
+        if sampling != (req.temperature, req.top_p, req.top_k) {
+            req.profile_rewrites
+                .get_or_insert_default()
+                .flash_sampling
+                .get_or_insert(sampling);
+        }
+    }
+    if forced_thinking
+        && (req.reasoning_effort.is_some()
+            || req.thinking.as_ref().is_some_and(|t| t.effort.is_some()))
+    {
+        super::map_chat_efforts(req, glm53_level);
+    }
+    project_clear_thinking(req);
+    if !req.other.is_empty() {
+        req.other.remove(TOOL_STREAM);
+    }
+}
+
+pub(super) fn apply_flash_sampling(req: &mut ChatCompletionRequest) {
+    if req.other.get(DO_SAMPLE).and_then(Value::as_bool) == Some(false) {
+        req.temperature = Some(0.0);
+        req.top_p = Some(1.0);
+        req.top_k = Some(1);
+    } else if req.top_p == Some(0.0) {
+        // The gRPC backends interpret a zero top_p as unset, so zero top-p is encoded as top-1.
+        req.top_p = Some(1.0);
+        req.top_k = Some(1);
+    }
+}
+
+pub(super) fn map_glm53_efforts(req: &mut ChatCompletionRequest) {
+    for effort in super::effort_fields(req) {
+        if let Some(level) = glm53_level(effort) {
+            level.clone_into(effort);
+        }
+    }
+}
+
 pub(super) fn validate_chat(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
-    if is_glm53_flash(&req.model) {
+    let [flash, forced_thinking] =
+        super::served_under_each(&req.model, [is_flash_name, is_forced_thinking_name]);
+    if flash {
         validate_flash_sampling(req)?;
     }
-    let glm53 = is_glm53(&req.model);
-    validate_thinking_type(req, glm53)?;
-    if glm53 {
-        validate_thinking_enabled(req)?;
-        validate_efforts(
-            req,
-            |effort| glm53_level(effort).is_some(),
-            "low, high or max, or minimal, medium or xhigh",
-        )?;
-    } else {
-        validate_efforts(
-            req,
-            |effort| REASONING_EFFORTS.contains(&effort),
-            "none, minimal, low, medium, high, xhigh or max",
-        )?;
-    }
+    validate_thinking(req, forced_thinking)?;
+    validate_tools_and_content(req)
+}
+
+pub(super) fn validate_tools_and_content(
+    req: &ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
     validate_tools(req)?;
     validate_content_parts(req)
 }
 
-/// Check Flash's vendor switch and its narrower temperature range.
-fn validate_flash_sampling(req: &ChatCompletionRequest) -> Result<(), validator::ValidationError> {
+pub(super) fn validate_thinking(
+    req: &ChatCompletionRequest,
+    forced_thinking: bool,
+) -> Result<(), validator::ValidationError> {
+    validate_thinking_type(req, forced_thinking)?;
+    if !forced_thinking {
+        return validate_efforts(
+            req,
+            |effort| REASONING_EFFORTS.contains(&effort),
+            "none, minimal, low, medium, high, xhigh or max",
+        );
+    }
+    validate_thinking_enabled(req)?;
+    validate_efforts(
+        req,
+        |effort| glm53_level(effort).is_some(),
+        FORCED_THINKING_EFFORTS_HINT,
+    )
+}
+
+pub(super) fn invalid_prompt_effort(field: &str) -> validator::ValidationError {
+    pinned(
+        "reasoning_effort_not_allowed",
+        field,
+        FORCED_THINKING_EFFORTS_HINT,
+    )
+}
+
+pub(super) fn validate_flash_sampling(
+    req: &ChatCompletionRequest,
+) -> Result<(), validator::ValidationError> {
     if req
         .other
         .get(DO_SAMPLE)
@@ -205,19 +272,17 @@ fn validate_flash_sampling(req: &ChatCompletionRequest) -> Result<(), validator:
     Ok(())
 }
 
-/// `thinking.type` is `enabled` or `disabled` at z.ai, whatever the model;
-/// `adaptive` is a Kimi value and is rejected profile-wide. The hint names
-/// what the model takes: the GLM-5.3 series has no `disabled`.
+/// `adaptive` is a Kimi value and is rejected profile-wide.
 fn validate_thinking_type(
     req: &ChatCompletionRequest,
-    glm53: bool,
+    forced_thinking: bool,
 ) -> Result<(), validator::ValidationError> {
     let adaptive = req
         .thinking
         .as_ref()
         .is_some_and(|thinking| thinking.r#type == Some(ThinkingType::Adaptive));
     if adaptive {
-        let allowed = if glm53 {
+        let allowed = if forced_thinking {
             "enabled"
         } else {
             "enabled or disabled"
@@ -231,8 +296,6 @@ fn validate_thinking_type(
     Ok(())
 }
 
-/// The GLM-5.3 series thinks always: `disabled` (documented as unsupported)
-/// is rejected.
 fn validate_thinking_enabled(
     req: &ChatCompletionRequest,
 ) -> Result<(), validator::ValidationError> {
@@ -249,8 +312,6 @@ fn validate_thinking_enabled(
     Ok(())
 }
 
-/// Refuse an effort name the model does not accept, in `reasoning_effort`
-/// and in `thinking.effort`. Both fields are forwarded, so both are checked.
 fn validate_efforts(
     req: &ChatCompletionRequest,
     accepted: impl Fn(&str) -> bool,
@@ -381,9 +442,6 @@ mod tests {
         assert_eq!(validate(&request(json!({}))), Ok(()));
     }
 
-    /// The three levels pass as sent. The three mapped names pass too, and
-    /// normalization writes their levels into both fields. `none` and
-    /// unknown names are refused.
     #[test]
     fn glm53_takes_its_three_levels_and_the_names_zai_maps_to_them() {
         for effort in ["low", "high", "max"] {
@@ -402,7 +460,6 @@ mod tests {
             assert_eq!(req.reasoning_effort.as_deref(), Some(effort), "{effort}");
         }
         for (name, level) in [("minimal", "low"), ("medium", "high"), ("xhigh", "max")] {
-            // Validation takes the mapped name as sent, with no normalization.
             assert_eq!(
                 validate(&request(json!({"reasoning_effort": name}))),
                 Ok(()),
@@ -440,7 +497,6 @@ mod tests {
                 "thinking.effort {effort}"
             );
         }
-        // Both spellings are forwarded, so the shadowed one is checked too.
         assert_eq!(
             validate(&request(json!({
                 "thinking": {"type": "enabled", "effort": "low"},
@@ -494,8 +550,6 @@ mod tests {
         );
     }
 
-    /// A Flash budget past z.ai's hosted maximum (131,072) passes the
-    /// profile in either wire field: the backend bounds it by its window.
     #[test]
     fn a_flash_budget_past_the_hosted_maximum_is_left_to_the_backend() {
         for fields in [
@@ -526,10 +580,6 @@ mod tests {
         assert_eq!(validate(&image), Ok(()));
     }
 
-    /// Only the GLM-5.3 series cannot switch thinking off (docs.z.ai: "can
-    /// only be enabled", efforts low/high/max); GLM-5.2 takes `disabled`
-    /// and maps the other efforts, earlier generations take everything,
-    /// while the vendor-level rules apply to all of them.
     #[test]
     fn glm53_thinking_rules_do_not_reach_other_generations() {
         let with_model = |model: &str, fields: Value| {
@@ -551,7 +601,6 @@ mod tests {
                 Ok(()),
                 "{model}"
             );
-            // The documented set is wider than GLM-5.3's, but still a set.
             for effort in ["turbo", "ultra"] {
                 assert_eq!(
                     validate(&with_model(model, json!({"reasoning_effort": effort}))),
@@ -559,7 +608,6 @@ mod tests {
                     "{model} {effort}"
                 );
             }
-            // `adaptive` is a Kimi value; docs.z.ai defines enabled/disabled only.
             assert_eq!(
                 validate(&with_model(
                     model,
@@ -583,8 +631,6 @@ mod tests {
             let mut req = with_model(model, json!({"tool_stream": true}));
             ProviderProfile::Zai.normalize_chat(&mut req);
             assert!(!req.other.contains_key(TOOL_STREAM), "{model}");
-            // The name mapping is for GLM-5.3 only. These models keep the
-            // name as sent.
             let mut req = with_model(
                 model,
                 json!({"reasoning_effort": "medium", "thinking": {"effort": "xhigh"}}),
@@ -604,8 +650,6 @@ mod tests {
             )),
             Err("thinking_disabled_not_supported".into())
         );
-        // Dash-spelled ids are the same family (registry/glm53_flash.rs);
-        // GLM-5-Next is not, its thinking contract being unrecorded.
         for model in [
             "GLM-5.3-Flash",
             "glm-5.3",
@@ -628,8 +672,6 @@ mod tests {
         }
     }
 
-    /// docs.z.ai lists temperature 1 / top_p 0.95 for GLM-5.x, GLM-4.7 and
-    /// GLM-4.6; GLM-4.5 and older differ, so they keep the engine's own.
     #[test]
     fn vendor_sampling_defaults_follow_the_documented_models() {
         for model in [
@@ -664,10 +706,7 @@ mod tests {
 
     #[test]
     fn a_registered_alias_of_a_glm53_model_takes_its_rules() {
-        // The series is read from the names the served model is served
-        // under, not from the name as sent: an opaque alias of a GLM-5.3
-        // model gets its sampling defaults, its thinking rule and its effort
-        // set. Names unique to this test: the alias table is process-wide.
+        // Names unique to this test: the alias table is process-wide.
         const ALIAS: &str = "chat-under-an-opaque-alias-of-glm53";
         ProviderProfile::register_model_aliases([(ALIAS, "zai-org/GLM-5.3-Flash")]);
         assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Zai);
@@ -702,9 +741,6 @@ mod tests {
 
     #[test]
     fn another_vendors_name_for_a_glm53_model_takes_its_rules() {
-        // A Kimi-named alias of a GLM-5.3 model takes the z.ai profile from
-        // the model it reaches, and the series with it: its own name carries
-        // no contract here.
         const ALIAS: &str = "kimi-k2-name-of-a-glm53-model";
         ProviderProfile::register_model_aliases([(ALIAS, "zai-org/GLM-5.3-Flash")]);
         assert_eq!(ProviderProfile::for_model(ALIAS), ProviderProfile::Zai);
@@ -727,5 +763,260 @@ mod tests {
         let mut req = request(json!({"model": ALIAS, "reasoning_effort": "medium"}));
         ProviderProfile::for_model(&req.model).normalize_chat(&mut req);
         assert_eq!(req.reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn glm54_markers_match_documented_spellings_and_reject_continuations() {
+        let zai = ProviderProfile::Zai;
+        let matched = [
+            "glm-5.4",
+            "GLM-5.4",
+            "glm5.4",
+            "glm_5.4",
+            "glm-5-4",
+            "glm5-4",
+            "glm_loop",
+            "GLM_LOOP",
+            "zai-org/GLM-5.4",
+            "zai-org/GLM-5.4-FP8",
+            "org/GLM_LOOP",
+            "org/glm_loop-fp8",
+        ];
+        for model in matched {
+            assert_eq!(ProviderProfile::for_model(model), zai, "{model}");
+            assert!(is_glm54(model) && is_versioned_glm_name(model), "{model}");
+            assert!(!is_glm53(model) && !is_glm53_flash(model), "{model}");
+            assert!(zai.supports_chat_tool_references(model), "{model}");
+        }
+        let non_matches = [
+            "glm-5.40",
+            "glm5.40",
+            "glm-5.5",
+            "glm-5.3",
+            "glm-5.3-flash",
+            "glm_loop2",
+            "glm_looping",
+            "org/glm_looping",
+            "glm-5",
+            "chatglm3-6b",
+        ];
+        for model in non_matches {
+            assert!(!is_glm54(model), "{model} must not match GLM-5.4");
+        }
+        for model in ["glm_loop2", "glm_looping", "glm-5.40", "glm-5.5", "glm-5.3"] {
+            assert!(!zai.supports_chat_tool_references(model), "{model}");
+        }
+        for model in ["glm_loop2", "glm_looping"] {
+            assert!(!is_versioned_glm_name(model), "{model}");
+        }
+    }
+
+    #[test]
+    fn glm54_applies_sampling_defaults_and_flash_sampling_rules() {
+        let norm = |fields: Value| {
+            let mut req = request(fields);
+            ProviderProfile::Zai.normalize_chat(&mut req);
+            req
+        };
+        for model in ["zai-org/GLM-5.4", "org/GLM_LOOP"] {
+            let cases = [
+                (
+                    json!({"model": model}),
+                    (Some(DEFAULT_TEMPERATURE), Some(DEFAULT_TOP_P), None),
+                ),
+                (
+                    json!({"model": model, "do_sample": false, "temperature": 0.7, "top_p": 0.8, "top_k": 20}),
+                    (Some(0.0), Some(1.0), Some(1)),
+                ),
+                (
+                    json!({"model": model, "temperature": 0.7, "top_p": 0.0}),
+                    (Some(0.7), Some(1.0), Some(1)),
+                ),
+            ];
+            for (fields, expected) in cases {
+                let req = norm(fields);
+                assert_eq!((req.temperature, req.top_p, req.top_k), expected, "{model}");
+                assert_eq!(validate(&req), Ok(()), "{model}");
+            }
+            for temp in [-0.01, 1.01, 2.0] {
+                let req = request(json!({"model": model, "temperature": temp}));
+                assert_eq!(
+                    validate(&req),
+                    Err("temperature_out_of_range".into()),
+                    "{model} {temp}"
+                );
+            }
+            for temp in [0.0, 0.5, 1.0] {
+                let req = request(json!({"model": model, "temperature": temp}));
+                assert_eq!(validate(&req), Ok(()), "{model} {temp}");
+            }
+            for bad in [json!(0), json!("false"), json!([]), json!({})] {
+                let req = request(json!({"model": model, "do_sample": bad}));
+                assert_eq!(
+                    validate(&req),
+                    Err("invalid_flash_boolean".into()),
+                    "{model} {bad}"
+                );
+            }
+            for ok in [Value::Null, json!(true), json!(false)] {
+                let req = norm(json!({"model": model, "do_sample": ok}));
+                assert_eq!(validate(&req), Ok(()), "{model} {ok}");
+            }
+        }
+    }
+
+    #[test]
+    fn glm54_forces_thinking_and_passes_clear_thinking_without_default() {
+        let norm = |fields: Value| {
+            let mut req = request(fields);
+            ProviderProfile::Zai.normalize_chat(&mut req);
+            req
+        };
+        for model in ["zai-org/GLM-5.4", "org/GLM_LOOP"] {
+            let disabled = request(json!({"model": model, "thinking": {"type": "disabled"}}));
+            assert_eq!(
+                validate(&disabled),
+                Err("thinking_disabled_not_supported".into()),
+                "{model}"
+            );
+            let adaptive = request(json!({"model": model, "thinking": {"type": "adaptive"}}));
+            let err = ProviderProfile::Zai
+                .validate_chat(&adaptive)
+                .expect_err("adaptive rejected");
+            assert_eq!(err.code, "thinking_type_not_supported", "{model}");
+            assert!(err
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("only enabled is allowed")));
+            assert_eq!(
+                validate(&request(
+                    json!({"model": model, "thinking": {"type": "enabled"}})
+                )),
+                Ok(())
+            );
+            assert_eq!(validate(&request(json!({"model": model}))), Ok(()));
+
+            let req = norm(
+                json!({"model": model, "thinking": {"type": "enabled", "clear_thinking": false}}),
+            );
+            assert_eq!(
+                req.chat_template_kwargs.as_ref().unwrap()[CLEAR_THINKING],
+                Value::Bool(false)
+            );
+            let req = norm(json!({
+                "model": model,
+                "thinking": {"type": "enabled", "clear_thinking": true},
+                "chat_template_kwargs": {"clear_thinking": false}
+            }));
+            assert_eq!(
+                req.chat_template_kwargs.as_ref().unwrap()[CLEAR_THINKING],
+                Value::Bool(false)
+            );
+            let req = norm(json!({"model": model, "thinking": {"type": "enabled"}}));
+            assert!(
+                req.chat_template_kwargs.is_none(),
+                "{model} injects no default clear_thinking"
+            );
+        }
+    }
+
+    #[test]
+    fn glm54_maps_effort_aliases_and_refuses_none() {
+        for model in ["zai-org/GLM-5.4", "org/GLM_LOOP"] {
+            for effort in ["low", "high", "max"] {
+                let mut req = request(json!({
+                    "model": model, "reasoning_effort": effort,
+                    "thinking": {"type": "enabled", "effort": effort}
+                }));
+                ProviderProfile::Zai.normalize_chat(&mut req);
+                assert_eq!(req.reasoning_effort.as_deref(), Some(effort), "{model}");
+                assert_eq!(
+                    req.thinking.as_ref().and_then(|t| t.effort.as_deref()),
+                    Some(effort)
+                );
+                assert_eq!(validate(&req), Ok(()), "{model} {effort}");
+            }
+            for (alias, level) in [("minimal", "low"), ("medium", "high"), ("xhigh", "max")] {
+                let mut req = request(json!({
+                    "model": model,
+                    "reasoning_effort": alias,
+                    "thinking": {"type": "enabled", "effort": alias}
+                }));
+                ProviderProfile::Zai.normalize_chat(&mut req);
+                assert_eq!(
+                    req.reasoning_effort.as_deref(),
+                    Some(level),
+                    "{model} {alias}"
+                );
+                assert_eq!(
+                    req.thinking.as_ref().and_then(|t| t.effort.as_deref()),
+                    Some(level),
+                    "{model} thinking.effort {alias}"
+                );
+                assert_eq!(validate(&req), Ok(()), "{model} {alias}");
+            }
+            for rejected in ["none", "ultra", "turbo"] {
+                for body in [
+                    json!({"model": model, "reasoning_effort": rejected}),
+                    json!({"model": model, "thinking": {"type": "enabled", "effort": rejected}}),
+                ] {
+                    let mut req = request(body);
+                    ProviderProfile::Zai.normalize_chat(&mut req);
+                    let err = ProviderProfile::Zai
+                        .validate_chat(&req)
+                        .expect_err("effort rejected");
+                    assert_eq!(
+                        err.code, "reasoning_effort_not_allowed",
+                        "{model} {rejected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_registered_alias_of_glm54_takes_its_rules_and_tool_references() {
+        const ALIAS_54: &str = "chat-under-an-opaque-alias-of-glm54";
+        const ALIAS_LOOP: &str = "chat-under-an-opaque-alias-of-glm-loop";
+        const CHECKPOINT_UNDER_LOOP: &str = "opaque-checkpoint-served-as-glm-loop";
+        ProviderProfile::register_model_aliases([
+            (ALIAS_54, "zai-org/GLM-5.4-FP8"),
+            (ALIAS_LOOP, "org/GLM_LOOP"),
+            ("glm_loop-public-alias", CHECKPOINT_UNDER_LOOP),
+        ]);
+        for model in [ALIAS_54, ALIAS_LOOP, CHECKPOINT_UNDER_LOOP] {
+            let profile = ProviderProfile::for_model(model);
+            assert_eq!(profile, ProviderProfile::Zai, "{model}");
+            assert!(profile.supports_chat_tool_references(model), "{model}");
+            let mut req = request(json!({"model": model}));
+            profile.normalize_chat(&mut req);
+            assert_eq!(
+                (req.temperature, req.top_p),
+                (Some(DEFAULT_TEMPERATURE), Some(DEFAULT_TOP_P))
+            );
+            let disabled = request(json!({"model": model, "thinking": {"type": "disabled"}}));
+            assert_eq!(
+                validate(&disabled),
+                Err("thinking_disabled_not_supported".into()),
+                "{model}"
+            );
+            assert_eq!(
+                validate(&request(
+                    json!({"model": model, "reasoning_effort": "high"})
+                )),
+                Ok(())
+            );
+            let mut req = request(json!({"model": model, "reasoning_effort": "medium"}));
+            profile.normalize_chat(&mut req);
+            assert_eq!(req.reasoning_effort.as_deref(), Some("high"), "{model}");
+            assert_eq!(validate(&req), Ok(()), "{model}");
+            assert_eq!(
+                validate(&request(
+                    json!({"model": model, "reasoning_effort": "none"})
+                )),
+                Err("reasoning_effort_not_allowed".into()),
+                "{model}"
+            );
+        }
     }
 }

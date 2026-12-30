@@ -12,13 +12,8 @@ use crate::{
     vision::{PreProcessorConfig, Qwen2VLProcessor, VisionPreProcessor},
 };
 
-/// The `dots_ocr` family. Its processor config names the Qwen2-VL image
-/// processor with sizes of its own (a temporal patch of one, its own pixel
-/// bounds), which [`Qwen2VLProcessor`] reads from that config. Its chat
-/// template writes an image as its own start and end markers around ONE
-/// pad, the token `image_token_id` names, and the pad expands to one token
-/// per merged patch. Its processor config holds no video section, so the
-/// family serves images alone, whatever video id its config names.
+/// The `dots_ocr` family: its chat template writes start and end markers around one pad, and it
+/// serves images only because its processor config has no video section.
 pub(super) struct DotsOcrSpec;
 
 impl DotsOcrSpec {
@@ -38,15 +33,12 @@ impl ModelProcessorSpec for DotsOcrSpec {
             .is_some_and(|model_type| model_type == "dots_ocr")
     }
 
-    /// The pad is the single token the serving engine's prompt updates
-    /// target, so a worker can expand it itself.
     fn worker_expandable(&self, modality: Modality) -> bool {
         matches!(modality, Modality::Image)
     }
 
-    /// The pad's text is the vocabulary's own for the configured id: the
-    /// family's pad is not the `<|image_pad|>` of the Qwen-VL templates,
-    /// which this vocabulary also holds under another id.
+    /// The family's pad is not the `<|image_pad|>` of the Qwen-VL templates, which this vocabulary
+    /// also holds under another id.
     fn placeholder_token(&self, metadata: &ModelMetadata) -> RegistryResult<String> {
         let pad_token_id = Self::pad_token_id(metadata)?;
         metadata
@@ -61,9 +53,6 @@ impl ModelProcessorSpec for DotsOcrSpec {
         Self::pad_token_id(metadata)
     }
 
-    /// Images without a count of the spec's own, as the Qwen-VL specs
-    /// declare them: the engine's advertised limit or the deployment's
-    /// image count bounds a request.
     fn modality_limits(
         &self,
         _metadata: &ModelMetadata,
@@ -91,8 +80,6 @@ impl ModelProcessorSpec for DotsOcrSpec {
         Ok(Box::new(processor))
     }
 
-    /// The template writes the image markers itself, so only the pad
-    /// expands: to one pad token per merged patch of the image's grid.
     fn prompt_replacements(
         &self,
         metadata: &ModelMetadata,
@@ -114,9 +101,8 @@ impl ModelProcessorSpec for DotsOcrSpec {
         vec!["image_grid_thw".to_string()]
     }
 
-    /// The family's language model runs plain RoPE over token positions (its
-    /// config sets no rope scaling and no M-RoPE section): the grid tensors
-    /// feed only the vision tower.
+    /// The language model runs plain RoPE over token positions; the grid tensors feed only the
+    /// vision tower.
     fn language_model_reads_grids(&self) -> bool {
         false
     }
@@ -144,8 +130,6 @@ mod tests {
         })
     }
 
-    /// The processor config the family ships: the Qwen2-VL image processor
-    /// with a temporal patch of one and its own pixel bounds.
     fn preprocessor_config() -> PreProcessorConfig {
         PreProcessorConfig::from_json(
             r#"{
@@ -190,8 +174,6 @@ mod tests {
         assert_eq!(replacements[0].tokens, vec![FAMILY_PAD as TokenId; 256]);
     }
 
-    /// Under worker-side processing the engine's processor expands the
-    /// image pad itself; the family serves no video and no audio.
     #[test]
     fn a_worker_expands_the_family_pad_itself() {
         assert!(DotsOcrSpec.worker_expandable(Modality::Image));
@@ -199,15 +181,11 @@ mod tests {
         assert!(!DotsOcrSpec.worker_expandable(Modality::Audio));
     }
 
-    /// The grids feed the vision tower alone: the language model's
-    /// positions do not read them.
     #[test]
     fn the_language_model_reads_no_grids() {
         assert!(!DotsOcrSpec.language_model_reads_grids());
     }
 
-    /// One temporal patch: a 448 x 448 image is 32 x 32 patches of
-    /// 3 x 1 x 14 x 14 values (twice that under the Qwen2-VL default of two).
     #[test]
     fn the_image_processor_reads_the_family_sizes() {
         let processor = DotsOcrSpec

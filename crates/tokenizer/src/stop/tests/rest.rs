@@ -1,5 +1,3 @@
-//! String stops that rest between a thought's opener and close.
-
 use std::sync::Arc;
 
 use serde_json::json;
@@ -10,7 +8,6 @@ use crate::{
     StopSequenceDecoder,
 };
 
-/// String stops rest between the mock's `<|open|>` and `<|close|>`.
 fn resting(config: StopSequenceConfig, inside: bool, min_tokens: u32) -> StopSequenceDecoder {
     let mut decoder = origin_decoder(config);
     let (open, close) = ("<|open|>".into(), "<|close|>".into());
@@ -18,7 +15,6 @@ fn resting(config: StopSequenceConfig, inside: bool, min_tokens: u32) -> StopSeq
     decoder
 }
 
-/// Feeds `ids` and says where the stream stopped, if it did, with the text.
 fn fed(decoder: &mut StopSequenceDecoder, ids: &[u32]) -> (Option<usize>, String) {
     let mut text = String::new();
     for (at, &id) in ids.iter().enumerate() {
@@ -214,7 +210,6 @@ fn window_tokenizer(decoder: serde_json::Value) -> Arc<dyn crate::TokenizerTrait
     )))
 }
 
-/// The stream as a plain decoder releases it, and where each step's text ends.
 fn released(
     tokenizer: &Arc<dyn crate::TokenizerTrait>,
     ids: &[u32],

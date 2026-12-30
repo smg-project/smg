@@ -1,0 +1,41 @@
+shows: Under a controller a binding on one priority band takes that band's requests alone, and the bands above and below it fall to the next binding.
+
+not_under:
+  - file: not-under-band-200.yaml
+    why: The first binding then takes the system requests, of band 200, and leaves the interactive one to the second.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself when the controller's answer
+  # takes longer than this wait (5 ms unwritten): the cell waits the most
+  # the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # The context length is the label `max_model_len` each binding names.
+  - name: band
+    args: [--context-length, "65536"]
+  - name: rest
+    args: [--context-length, "32768"]
+
+script:
+  # Counts of 1, 2, 4 and 8: a range that took a band beside 100 would move
+  # a total.
+  - send: { as: interactive, count: 1, headers: { x-smg-priority: interactive } }
+  - send: { as: system, count: 2, headers: { x-smg-priority: system } }
+  - send: { as: bare, count: 4 }
+  - send: { as: bulk, count: 8, headers: { x-smg-priority: bulk } }
+
+expect:
+  - answers: { of: interactive, status: 200, worker: { band: 1 } }
+  # The bands 200, 0 and -100.
+  - answers: { of: system, status: 200, worker: { rest: 2 } }
+  - answers: { of: bare, status: 200, worker: { rest: 4 } }
+  - answers: { of: bulk, status: 200, worker: { rest: 8 } }
+  - received: { band: 1, rest: 14 }
+  # Every placement is the controller's answer.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 15

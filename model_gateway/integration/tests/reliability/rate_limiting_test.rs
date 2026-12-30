@@ -1,7 +1,3 @@
-//! Rate limiting integration tests
-//!
-//! Tests for rate limiting and concurrency control.
-
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -22,7 +18,6 @@ use crate::common::{AppTestContext, TestRouterConfig, TestWorkerConfig};
 mod rate_limiting_tests {
     use super::*;
 
-    /// Test that concurrent requests are handled within limits
     #[tokio::test]
     #[expect(clippy::disallowed_methods)]
     async fn test_concurrent_requests_within_limit() {
@@ -33,7 +28,6 @@ mod rate_limiting_tests {
 
         let app = ctx.create_app();
 
-        // Send 5 concurrent requests (within limit of 10)
         let mut handles = Vec::new();
         let success_count = Arc::new(AtomicUsize::new(0));
 
@@ -63,12 +57,10 @@ mod rate_limiting_tests {
             handles.push(handle);
         }
 
-        // Wait for all requests to complete
         for handle in handles {
             handle.await.unwrap();
         }
 
-        // All requests should succeed within the limit
         assert_eq!(
             success_count.load(Ordering::SeqCst),
             5,
@@ -78,7 +70,6 @@ mod rate_limiting_tests {
         ctx.shutdown().await;
     }
 
-    /// Test rate limit tokens per second
     #[tokio::test]
     async fn test_rate_limit_tokens() {
         let mut config = RouterConfig::builder()
@@ -101,7 +92,6 @@ mod rate_limiting_tests {
 
         let app = ctx.create_app();
 
-        // Send requests and verify they succeed
         let mut success_count = 0;
         for i in 0..10 {
             let payload = json!({
@@ -122,7 +112,6 @@ mod rate_limiting_tests {
             }
         }
 
-        // Most requests should succeed (some might be rate limited)
         assert!(
             success_count >= 5,
             "At least half of requests should succeed, got {success_count}"
@@ -131,7 +120,6 @@ mod rate_limiting_tests {
         ctx.shutdown().await;
     }
 
-    /// Test unlimited concurrent requests when set to 0
     #[tokio::test]
     #[expect(clippy::disallowed_methods)]
     async fn test_unlimited_concurrent_requests() {
@@ -142,7 +130,6 @@ mod rate_limiting_tests {
 
         let app = ctx.create_app();
 
-        // Send many concurrent requests
         let mut handles = Vec::new();
         let success_count = Arc::new(AtomicUsize::new(0));
 
@@ -176,7 +163,6 @@ mod rate_limiting_tests {
             handle.await.unwrap();
         }
 
-        // All requests should succeed with unlimited concurrency
         assert_eq!(
             success_count.load(Ordering::SeqCst),
             20,
@@ -186,7 +172,6 @@ mod rate_limiting_tests {
         ctx.shutdown().await;
     }
 
-    /// Test queue behavior when requests exceed capacity
     #[tokio::test]
     #[expect(clippy::disallowed_methods)]
     async fn test_queue_behavior() {
@@ -213,7 +198,6 @@ mod rate_limiting_tests {
 
         let app = ctx.create_app();
 
-        // Send requests that will exceed capacity
         let mut handles = Vec::new();
         let success_count = Arc::new(AtomicUsize::new(0));
         let error_count = Arc::new(AtomicUsize::new(0));
@@ -251,7 +235,6 @@ mod rate_limiting_tests {
             handle.await.unwrap();
         }
 
-        // Some requests should succeed, some might timeout or be rejected
         let successes = success_count.load(Ordering::SeqCst);
         let errors = error_count.load(Ordering::SeqCst);
 

@@ -1,9 +1,6 @@
-//! A pick its gateway asks about again: ended only where it was not sent.
-
 use super::*;
 use crate::tracking::lease::Dispatch;
 
-/// A request asked again after its first pick was sent keeps that pick.
 #[tokio::test]
 async fn a_request_asked_again_after_its_pick_was_sent_keeps_that_pick() {
     let (step, at_read, release) = hold();

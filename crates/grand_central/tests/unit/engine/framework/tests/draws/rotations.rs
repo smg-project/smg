@@ -1,5 +1,3 @@
-//! Round robin keeps separate rotations for different models, lists and membership epochs.
-
 use super::*;
 
 #[test]
@@ -45,7 +43,6 @@ fn round_robin_turns_the_pool_and_shares_the_refused_rows_turns() {
     }
 }
 
-/// The classic router also shares counters for unkeyed, new and capped requests under `delegate`.
 #[test]
 fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -99,7 +96,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
             places.push(turn(&pool, Some(2)));
             let in_turn: Vec<usize> = (0..6).map(|step| (first + step) % rows).collect();
             assert_eq!(places, in_turn, "{rows} rows, held {held}");
-            // Even a places constraint admitting every row leaves placement to the stages.
             let ailing = pool_of(rows as u32, |row| row == 3);
             let keys = 10..10 + rows as u64;
             let lands: Vec<usize> = keys.map(|key| turn(&ailing, Some(key))).collect();
@@ -111,8 +107,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
             assert!(lands.iter().enumerate().all(taken), "{rows}: {lands:?}");
         }
     }
-    // The draw tests the turn's row even when the soft filter refuses every row. On the full
-    // pass that filter steps aside, so both request kinds use the survivors' rotation.
     let roomless = || Profile {
         filters: vec![Box::new(Healthy), Box::new(HasRoom)],
         ..round_robin_profile()
@@ -135,8 +129,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     let places: Vec<usize> = (1..6).map(|step| turn(keyed(step))).collect();
     let in_turn: Vec<usize> = (1..6).map(|step| (first + step) % DRAW_FROM).collect();
     assert_eq!(places, in_turn, "a soft filter refuses every row");
-    // On fresh engines a kept turn gives a new session the plain request's draw with the
-    // pass's survivor count. If the turn is refused, the stages place both requests.
     let hosted = || Profile {
         filters: vec![Box::new(Hosted(Box::new(Healthy)))],
         ..round_robin_profile()
@@ -149,7 +141,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
         ..round_robin_profile()
     };
     assert!(draws_first(&hosted()) && draws_first(&hosted_roomless()));
-    // A filter may read state another decision changes between calls.
     #[derive(Debug)]
     struct Flips {
         row: u32,
@@ -234,7 +225,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
             assert_eq!(whole.lifted, lifted, "{rows} rows, state {state}");
             assert_eq!(session, whole, "{rows} rows, state {state}");
         }
-        // A later acceptance at the turn cannot restore a row the pass refused.
         let flips = Profile {
             filters: vec![Box::new(Flips {
                 row: turn,
@@ -246,7 +236,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
         assert!(!keyed.contains(&turn), "{rows} rows: {keyed:?}");
         assert_eq!(counted.survivors.get(), Some(rows - 1), "{rows} rows");
     }
-    // If the picker orders no drawn targets, the stages place both kinds of request.
     #[derive(Debug)]
     struct Mute;
     impl Lifecycle for Mute {}
@@ -315,8 +304,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     let last = vec![DRAW_FROM as u32 - 1];
     assert_eq!(decide(mute(), &full, &free, false).0, last);
     assert_eq!(decide(mute(), &full, &free, true).0, last);
-    // `random` takes no turn. A refusal can make its draw differ from its pick over survivors,
-    // which is the one a new session must use.
     let random = || Profile {
         picker: Box::new(Random),
         ..round_robin_profile()
@@ -336,7 +323,6 @@ fn round_robin_under_delegate_turns_one_rotation_for_every_request() {
     }
 }
 
-/// The `single` plan covers every phase. A set narrowed to one side of a pair takes no turn.
 #[test]
 fn round_robin_under_delegate_turns_one_rotation_at_every_phase_of_the_single_plan() {
     let rows = DRAW_FROM + 4;
@@ -413,7 +399,6 @@ fn a_pool_under_a_new_membership_epoch_turns_its_own_rotation() {
     for step in 1..=5 {
         assert_eq!(turn(1), (old + step) % 32, "step {step}");
     }
-    // A membership write can put a different list behind the same pool key.
     let new = turn(2);
     for step in 1..=3 {
         assert_eq!(turn(2), (new + step) % 32, "step {step}");
@@ -423,7 +408,6 @@ fn a_pool_under_a_new_membership_epoch_turns_its_own_rotation() {
 
 #[test]
 fn two_lists_of_one_pool_each_turn_their_own_rotation() {
-    // Each pair differs in one key component. Hosts may distinguish local lists of the same size.
     let engine = preset("round_robin");
     let mut scratch = Scratch::new();
     for (sizes, reaches, epochs) in [
@@ -444,7 +428,6 @@ fn two_lists_of_one_pool_each_turn_their_own_rotation() {
             assert!(decision.trace().drew_first());
             drawn[list][positions(&decision)[0] as usize] += 1;
         };
-        // Sharing a rotation would skip every other row on each list.
         for turn in 0..64 {
             ask(turn % 2, &mut drawn);
         }

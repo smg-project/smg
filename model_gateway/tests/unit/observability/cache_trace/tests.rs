@@ -1,18 +1,9 @@
 use super::*;
 
-/// The first observed candidate as the evidence lists it.
 fn first_candidate(capture: &Capture) -> Value {
     json!(capture.candidates[0])
 }
 
-/// A row is written with the evidence from the values its selection
-/// kept, and it is the row the selection used to write as text where it
-/// ran: the same keys, order and values for a candidate that advertises
-/// one epoch, one that advertises two and one that advertises none, with
-/// the prediction, score and gate recorded for it. What a worker shows
-/// when the evidence is written is not in it: a load credit, an overload
-/// flag and a health failure after the selection leave the row as it was
-/// observed.
 #[tokio::test]
 async fn a_row_written_with_the_evidence_is_the_row_as_it_was_observed() {
     use openai_protocol::worker::WorkerStatus;
@@ -37,8 +28,6 @@ async fn a_row_written_with_the_evidence_is_the_row_as_it_was_observed() {
     ];
     workers[2].increment_load();
     scope(true, async {
-        // The rows as the selection wrote them before: one object per
-        // candidate, read from the workers where the pick ran.
         let observed: Vec<Value> = workers
             .iter()
             .map(|worker| {
@@ -70,9 +59,6 @@ async fn a_row_written_with_the_evidence_is_the_row_as_it_was_observed() {
         score(json!({"worker": "grpc://two:50051", "score": 0.9}));
         gate(json!({"spill": false}));
         selection("cache_aware", "policy", &workers, Some(1));
-        // After the selection, before the evidence is written: a load
-        // credit, a revision raised, the overload flag, and a health
-        // failure, which also withdraws the epochs.
         workers[0].increment_load();
         workers[0].raise_revision_to(41);
         workers[1].set_overloaded(true);
@@ -103,10 +89,6 @@ async fn a_row_written_with_the_evidence_is_the_row_as_it_was_observed() {
     .await;
 }
 
-/// A row with no worker (a shed, a refused commit) stays in the capture
-/// in pick order: the failure line writes it and leaves it, and the
-/// dispatch that follows a re-decision writes it before the row of the
-/// pick that held.
 #[tokio::test]
 async fn a_row_without_a_worker_is_written_in_pick_order_by_the_failure_and_the_dispatch() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -143,8 +125,6 @@ async fn a_row_without_a_worker_is_written_in_pick_order_by_the_failure_and_the_
     .await;
 }
 
-/// A selection observes 32 candidates at most and says whether that was
-/// all of them; a pick beyond the 32 observed is still named.
 #[tokio::test]
 async fn a_row_observes_32_candidates_and_says_whether_that_was_all() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -171,14 +151,6 @@ async fn a_row_observes_32_candidates_and_says_whether_that_was_all() {
     .await;
 }
 
-/// A caller whose one call picks from two lists reads both ahead of the
-/// call and writes a row for each behind it. Each row lists its own
-/// list as it stood at the reading, whatever the call credited since,
-/// under the caller's policy and origin, with the worker handed or
-/// none, and with no prediction, score or gate. A list read and never
-/// written leaves no row. Nothing is read where no capture is in scope.
-/// A row past the bound ([`MAX_SELECTIONS`]) is dropped and marks the
-/// record truncated, and the classic writer's own bound is the same.
 #[tokio::test]
 async fn a_row_of_a_list_read_ahead_is_the_list_as_it_was_read() {
     use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -186,7 +158,6 @@ async fn a_row_of_a_list_read_ahead_is_the_list_as_it_was_read() {
     let prefills = vec![worker("grpc://p1:50051"), worker("grpc://p2:50051")];
     let decodes = vec![worker("grpc://d1:50051")];
     assert!(observe(&prefills).is_none(), "no capture is in scope");
-    // A list as a row lists it, read from its workers as they stand.
     let listed = |list: &[Arc<dyn Worker>]| -> Vec<Value> {
         let candidate = |worker: &Arc<dyn Worker>| {
             json!({
@@ -203,7 +174,6 @@ async fn a_row_of_a_list_read_ahead_is_the_list_as_it_was_read() {
         let read = |list: &[Arc<dyn Worker>]| observe(list).expect("a capture is in scope");
         let (first, second, unwritten) = (read(&prefills), read(&decodes), read(&decodes));
         let as_read = (listed(&prefills), listed(&decodes));
-        // Behind the reading: the call's own credit.
         prefills[1].increment_load();
         decodes[0].increment_load();
         assert_ne!(listed(&prefills), as_read.0, "the credit moved the list");
@@ -233,8 +203,6 @@ async fn a_row_of_a_list_read_ahead_is_the_list_as_it_was_read() {
                 expected("round_robin", Value::Null, &as_read.1, &rows[1]),
             ]
         );
-        // One short of the bound: the classic writer, which states the
-        // same bound in place, writes the last row the bound admits.
         for _ in 2..MAX_SELECTIONS - 1 {
             selection_of("round_robin", "engine", read(&decodes), None);
         }
@@ -243,7 +211,6 @@ async fn a_row_of_a_list_read_ahead_is_the_list_as_it_was_read() {
         let truncated = || CAPTURE.with(|capture| capture.borrow().truncated);
         assert_eq!(captured_selections().len(), MAX_SELECTIONS);
         assert!(!truncated(), "the bound's rows are the record's whole");
-        // Neither writer adds a row past it.
         selection_of("round_robin", "engine", read(&decodes), None);
         assert_eq!(captured_selections().len(), MAX_SELECTIONS);
         assert!(truncated(), "a row past the bound is not kept");

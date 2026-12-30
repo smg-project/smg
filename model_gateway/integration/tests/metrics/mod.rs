@@ -1,16 +1,10 @@
-//! Metrics integration tests that drive the recorder `start_prometheus` installs: one binary, the
-//! recorder installed once per process (a second install panics), every test taking the handle from
-//! `recorder()` and reading series of its own.
-
 use std::sync::OnceLock;
 
 use metrics_exporter_prometheus::PrometheusHandle;
 use smg::observability::metrics::{start_prometheus, PrometheusConfig};
 
-/// The process's recorder, installed on the first call and shared by every test of this binary:
-/// `start_prometheus` installs the global recorder, the worker-series store and the metric
-/// descriptions once, and panics on a second install. The configuration is the one every test
-/// here used in a process of its own: an ephemeral port, the default histogram buckets.
+/// `start_prometheus` installs the global recorder once and panics on a second install, so every
+/// test shares this one.
 pub fn recorder() -> PrometheusHandle {
     static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
     HANDLE

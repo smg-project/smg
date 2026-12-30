@@ -6,4 +6,4 @@ bindings:
     profile: main
   - match: { model: chat }
     profile: main
-    overload: { enabled: false }
+    overload: { shed_when_all_vetoed: true }
