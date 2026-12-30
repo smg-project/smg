@@ -108,6 +108,35 @@ fn ended_request_behind_stale_report_frees_idle_single_worker() {
 }
 
 #[test]
+fn an_ended_request_leaves_a_covered_send_owed_once() {
+    use super::estimate::{assert_owed, facts, waiting};
+
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut row = waiting(Role::Single, 1, 4_000, 20);
+    row.load_publication = 7;
+    end_on(&ll, &row, 1);
+    send_to(&ll, &row, row.load_sampled_at_micros + 10_000, 4_000);
+    let tally = ll.sent.credits().tally.load();
+    let since = tally.get(&(row.id, row.dp_rank)).expect("a row of sends");
+    let through = row.load_sampled_at_micros;
+    assert_eq!(since.release_counting(through, 7, 0), 1, "an ended request");
+    assert_owed(&ll, &facts(), row, 4_000, "one ended");
+}
+
+#[test]
+fn an_ended_request_is_not_owed_again_by_an_estimate() {
+    use super::estimate::{assert_owed, facts, waiting};
+
+    let ll = LeastLoad::new(0.15, 1024, 2000.0);
+    let mut row = waiting(Role::Single, 1, 4_000, 20);
+    row.load_publication = 7;
+    row.load.as_mut().expect("a report").running = 1;
+    end_on(&ll, &row, 1);
+    send_to(&ll, &row, row.load_sampled_at_micros + 10_000, 100);
+    assert_owed(&ll, &facts(), row, 4_000, "one running, and ended");
+}
+
+#[test]
 fn unmeasured_decode_pool_still_credits_ended_requests_beside_another_models_decode_kv() {
     let pages = [kv_page([4_096; DECODE_PAGE])];
     let foreign_kv = DecodeKv {
