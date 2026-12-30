@@ -388,6 +388,7 @@ pub(crate) fn execute_plan<'a>(
             input.limit_deadline(limit);
         }
         let language_model_reads_grids = ctx.routing.language_model_reads_grids;
+        let reg = Some(&**selection.worker_registry());
         let dispatch = async {
             match execution_plan {
                 ExecutionPlan::Single(request) => match request {
@@ -400,15 +401,16 @@ pub(crate) fn execute_plan<'a>(
                             ledger,
                             dispatched_at.into_std(),
                             &CacheSessionHeaders::new(ctx.headers.as_ref()),
+                            Some(selection.worker_registry()),
                         )
                         .await
                     }
                     ProtoRequest::Embed(req) => {
-                        execute_embed(vec![req], clients, workers, ledger).await
+                        execute_embed(vec![req], clients, workers, ledger, reg).await
                     }
                 },
                 ExecutionPlan::EmbedBatch { requests, .. } => {
-                    execute_embed(requests, clients, workers, ledger).await
+                    execute_embed(requests, clients, workers, ledger, reg).await
                 }
                 // The disaggregated arms are boxed: their futures are over ten times the single
                 // arm's and would size every attempt's dispatch future.
@@ -1414,7 +1416,7 @@ pub(super) async fn execute_batch_dispatch(
     session_headers: &CacheSessionHeaders<'_>,
     behind: &mut Option<DecodeBehindPrefill<'_>>,
     language_model_reads_grids: bool,
-    worker_registry: &WorkerRegistry,
+    worker_registry: &Arc<WorkerRegistry>,
 ) -> Result<ExecutionResult, Response> {
     let mut decode_dispatched_at = dispatched_at;
     let (prefill_guards, count): (Vec<Option<PrefillLoadGuard>>, _) = match kind {
@@ -1457,6 +1459,7 @@ pub(super) async fn execute_batch_dispatch(
                             ledger,
                             dispatched_at,
                             session_headers,
+                            Some(worker_registry),
                         )
                         .await
                     }
@@ -1594,6 +1597,7 @@ fn note_unpinned_prefill_room(prefill: &dyn Worker, request: &'static str) {
     });
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) async fn execute_single(
     mut proto_request: ProtoGenerateRequest,
     clients: &mut ClientSelection,
@@ -1602,6 +1606,7 @@ pub(super) async fn execute_single(
     ledger: &AttemptLedger,
     dispatched_at: Instant,
     session_headers: &CacheSessionHeaders<'_>,
+    worker_registry: Option<&Arc<WorkerRegistry>>,
 ) -> Result<ExecutionResult, Response> {
     let client = clients.single_or_mismatch("execute_single")?;
 
@@ -1618,6 +1623,7 @@ pub(super) async fn execute_single(
     let result = dispatch_single_booked(
         Box::pin(client.generate_with_cache_session(proto_request, Some(session_headers), count)),
         worker,
+        worker_registry,
         prompt_tokens,
         streaming,
         dispatched_at,
@@ -1630,7 +1636,7 @@ pub(super) async fn execute_single(
 
     let stream = result.map_err(|e| {
         if let Some(worker) = workers.single() {
-            cool_down_if_disconnected(Some(worker), &e);
+            cool_down_if_disconnected(Some(worker), worker_registry.map(Arc::as_ref), &e);
             UpstreamClass::account_dispatch_failure(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
@@ -1659,6 +1665,7 @@ pub(super) async fn execute_single(
 async fn dispatch_single_booked(
     call: impl Future<Output = StreamResult>,
     worker: Option<&Arc<dyn Worker>>,
+    worker_registry: Option<&Arc<WorkerRegistry>>,
     prompt_tokens: u64,
     streaming: bool,
     dispatched_at: Instant,
@@ -1668,7 +1675,9 @@ async fn dispatch_single_booked(
     };
     let booking = DispatchBooking::book_at(worker, prompt_tokens, streaming, dispatched_at);
     let stream = call.await?;
-    Ok(stream.tracked_single_booked(Arc::clone(worker), booking))
+    Ok(stream
+        .tracked_single_booked(Arc::clone(worker), booking)
+        .with_sibling_registry(worker_registry))
 }
 
 pub(crate) fn start_failure_response(
@@ -1761,6 +1770,7 @@ async fn execute_embed(
     clients: &mut ClientSelection,
     workers: &WorkerSelection,
     ledger: &AttemptLedger,
+    worker_registry: Option<&WorkerRegistry>,
 ) -> Result<ExecutionResult, Response> {
     use futures::{future::join_all, TryFutureExt};
 
@@ -1774,7 +1784,7 @@ async fn execute_embed(
         }
         client
             .embed(request, counts.next().unwrap_or_default())
-            .inspect_err(move |status| cool_down_if_disconnected(worker, status))
+            .inspect_err(move |status| cool_down_if_disconnected(worker, worker_registry, status))
     });
     let answers = if calls.len() <= MAX_IN_FLIGHT_EMBED_CALLS {
         join_all(calls).await
@@ -7620,7 +7630,7 @@ pub(crate) mod tests {
                 }
             };
             let stream =
-                dispatch_single_booked(call, Some(&worker), 4_096, streaming, Instant::now())
+                dispatch_single_booked(call, Some(&worker), None, 4_096, streaming, Instant::now())
                     .await
                     .expect("the call answered");
             assert_eq!(
@@ -7639,6 +7649,7 @@ pub(crate) mod tests {
         let failed = dispatch_single_booked(
             async { Err(tonic::Status::unavailable("refused")) },
             Some(&worker),
+            None,
             4_096,
             true,
             Instant::now(),
@@ -8500,7 +8511,7 @@ pub(crate) mod tests {
         };
         let prefill = side("grpc://p:1", WorkerType::Prefill);
         let decode = side("grpc://d:1", WorkerType::Decode);
-        let registry = WorkerRegistry::new();
+        let registry = Arc::new(WorkerRegistry::new());
         registry.register(Arc::clone(&decode));
         let workers = WorkerSelection::Disaggregated {
             encode_assignments: None,

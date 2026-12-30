@@ -25,6 +25,7 @@ use super::{
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::{
+        common::snapshot::WorkerRegistry,
         error::error_type_for_status,
         grpc::context::{DispatchMetadata, WorkerSelection},
     },
@@ -126,12 +127,25 @@ impl UpstreamClass {
 
 /// Takes a regular worker out of routing when its connection failed under a call. Call it before
 /// the call's load guard drops.
-pub(crate) fn cool_down_if_disconnected(worker: Option<&Arc<dyn Worker>>, status: &tonic::Status) {
-    use smg_worker::health::liveness;
+pub(crate) fn cool_down_if_disconnected(
+    worker: Option<&Arc<dyn Worker>>,
+    registry: Option<&WorkerRegistry>,
+    status: &tonic::Status,
+) {
+    use smg_worker::{health::liveness, registry::RoutingPool};
 
     let regular = worker.filter(|worker| *worker.worker_type() == WorkerType::Regular);
     if let (Some(worker), Some(cause)) = (regular, status.connection_failure()) {
-        liveness::on_request_transport_failure(worker, cause);
+        let pool = RoutingPool::of(&**worker, worker.metadata().spec.runtime_type);
+        let snap = worker
+            .dp_rank()
+            .and(registry)
+            .map(|r| r.global_generation());
+        let ranks = match (snap.as_ref(), pool) {
+            (Some(s), Some(p)) => s.routing().ranks_at(p, worker.base_url()),
+            _ => &[],
+        };
+        liveness::on_request_transport_failure_with_siblings(worker, ranks, cause);
     }
 }
 

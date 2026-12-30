@@ -1,0 +1,16 @@
+# Requests go in turn to the healthy workers; `x-pin: a` holds the standing
+# request to the data-parallel engine alone so only one of its ranks carries it.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-pin]
+  labels: [max_context_length=65536]
+profiles:
+  default:
+    filter: [healthy]
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-pin, values: [a] } }
+    labels: [max_context_length=65536]
+    profile: default
+  - match: { model: "*" }
+    profile: default

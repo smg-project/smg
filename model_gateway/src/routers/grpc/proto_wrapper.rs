@@ -42,6 +42,7 @@ use tokio::time::error::Elapsed;
 use crate::routers::{
     common::{
         placement::{RequestEnd, SharedEnd},
+        snapshot::WorkerRegistry,
         sse::SseSender,
     },
     grpc::{
@@ -1142,6 +1143,7 @@ impl PrefillCachedTokens {
 pub struct TrackedStream {
     inner: ProtoStream,
     worker: Arc<dyn Worker>,
+    siblings: Option<Arc<WorkerRegistry>>,
     runtime: Option<Arc<WorkerRuntime>>,
     activity: Option<Arc<EngineActivity>>,
     prefill: Option<PrefillTicket>,
@@ -1188,7 +1190,7 @@ impl TrackedStream {
             _ => self.output = None,
         }
         if let Some(Err(status)) = item {
-            cool_down_if_disconnected(Some(&self.worker), status);
+            cool_down_if_disconnected(Some(&self.worker), self.siblings.as_deref(), status);
         }
     }
 }
@@ -1493,6 +1495,7 @@ impl ProtoStream {
         Self::Tracked(Box::new(TrackedStream {
             inner: self,
             worker,
+            siblings: None,
             runtime,
             activity,
             prefill,
@@ -1519,6 +1522,14 @@ impl ProtoStream {
     }
 
     #[must_use]
+    pub(crate) fn with_sibling_registry(mut self, registry: Option<&Arc<WorkerRegistry>>) -> Self {
+        if let (Self::Tracked(t), Some(reg)) = (&mut self, registry) {
+            t.siblings = t.worker.dp_rank().is_some().then(|| Arc::clone(reg));
+        }
+        self
+    }
+
+    #[must_use]
     pub(crate) fn tracked_prefill_side_booked(
         self,
         worker: Arc<dyn Worker>,
@@ -1529,6 +1540,7 @@ impl ProtoStream {
         Self::Tracked(Box::new(TrackedStream {
             inner: self,
             worker,
+            siblings: None,
             runtime,
             activity,
             prefill,
@@ -2140,6 +2152,7 @@ impl ProtoStream {
                 let TrackedStream {
                     inner,
                     worker,
+                    siblings,
                     runtime,
                     activity,
                     prefill,
@@ -2153,6 +2166,7 @@ impl ProtoStream {
                 Self::Tracked(Box::new(TrackedStream {
                     inner: inner.defer_abort_within(bound),
                     worker,
+                    siblings,
                     runtime,
                     activity,
                     prefill,

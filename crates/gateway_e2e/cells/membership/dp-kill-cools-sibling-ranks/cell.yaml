@@ -1,0 +1,44 @@
+shows: Killing a 4-rank data-parallel gRPC engine with one request in flight cools all four ranks together, so immediate follow-up traffic shifts to the survivor without failing on sibling ranks.
+
+gateway:
+  args:
+    - --retry-max-retries
+    - "1"
+    - --health-check-interval-secs
+    - "60"
+    - --health-failure-threshold
+    - "10"
+    - --cb-failure-threshold
+    - "100"
+
+workers:
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --grpc-dp-size, "4", --context-length, "65536", --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+  - name: b
+    wire: grpc
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Warm every worker's gRPC channel so all four DP ranks and the survivor are live.
+  - send: { as: before, count: 5 }
+  # Place one background request on `a`: only one rank carries it, leaving three sibling ranks idle.
+  - send:
+      as: standing
+      path: /v1/responses
+      headers: { x-pin: a }
+      body: { model: mock-model, input: hello, background: true, max_output_tokens: 48 }
+  - until:
+      metric: { name: smg_worker_requests_active, is: 1 }
+  - kill: a
+  # Cooldown runs before the load guard drops, so when the active slot clears, all four ranks of `a`
+  # are already out of rotation well ahead of any liveness sweep or health probe.
+  - until:
+      metric: { name: smg_worker_requests_active, is: 0 }
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers: { of: before, status: 200, worker: { a: 4, b: 1 }, attempts: 1 }
+  - answers: { of: standing, status: 200 }
+  - answers: { of: after, status: 200, worker: { b: 4 }, attempts: 1 }
+  - received: { a: 5, b: 5 }

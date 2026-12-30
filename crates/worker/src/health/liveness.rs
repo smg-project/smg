@@ -897,16 +897,36 @@ fn on_contact_failed_on(
 /// were; without a Tokio runtime to run one, the worker stays in. Call it while the request still
 /// counts on the worker, or a request that waits for that place is sent to a dead one.
 pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static str) {
+    cool_down_one(worker, cause);
+}
+
+/// Like [`on_request_transport_failure`], also cooling live matching DP sibling ranks.
+pub fn on_request_transport_failure_with_siblings(
+    worker: &Arc<dyn Worker>,
+    siblings: &[Arc<dyn Worker>],
+    cause: &'static str,
+) {
+    let _defer = WorkerRuntime::defer_readiness_notifications();
+    if let Some(basic) = cool_down_one(worker, cause) {
+        for s in siblings {
+            if !Arc::ptr_eq(s, worker) && basic.shares_dp_transport(&**s) {
+                cool_down_one(s, cause);
+            }
+        }
+    }
+}
+
+fn cool_down_one<'a>(worker: &'a Arc<dyn Worker>, cause: &'static str) -> Option<&'a BasicWorker> {
     let (Some(basic), Some(rt), Ok(tokio)) = (
         worker.as_any().downcast_ref::<BasicWorker>(),
         worker.runtime_state(),
         Handle::try_current(),
     ) else {
-        return;
+        return None;
     };
     let _defer = WorkerRuntime::defer_readiness_notifications();
     let mut timer = CooldownTimer(None);
-    {
+    let accepted = {
         let _liveness = rt.liveness_lock();
         basic.with_liveness_target(&rt, worker, true, true, |target| {
             let _in_flight = rt.begin_routing_mutation();
@@ -916,8 +936,8 @@ pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static st
                     basic.notify_stall_changed();
                 }
             }
-        });
-    }
+        })
+    };
     if timer.0.is_some() {
         // Outside the lock: a runtime that is shut down drops the timer at once, which takes it.
         tokio.spawn(timer.run());
@@ -927,6 +947,7 @@ pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static st
             "Worker out of routing after a request failed with its transport"
         );
     }
+    accepted.then_some(basic)
 }
 
 /// The timer of a cooldown, empty once it has no more work. Dropped with its Tokio runtime, it ends

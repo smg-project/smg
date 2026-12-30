@@ -255,6 +255,60 @@ fn a_non_streaming_generation_joins_no_pile_but_keeps_its_prefill_and_its_progre
 }
 
 #[tokio::test]
+async fn a_lost_stream_on_one_dp_rank_cools_all_matching_ranks_and_skips_rekeyed_rank() {
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerType},
+        model_card::ModelCard,
+        runtime::StallReason,
+        test_support::no_health_check,
+        worker::RuntimeType,
+    };
+
+    use crate::routers::{
+        common::snapshot::WorkerRegistry,
+        grpc::testing::{call_ended, PeerEnd},
+    };
+
+    let lost = call_ended(PeerEnd::Dies).await;
+    let reset = call_ended(PeerEnd::ResetsTheStream).await;
+
+    for (status, should_cool) in [(&lost, true), (&reset, false)] {
+        let registry = Arc::new(WorkerRegistry::new());
+        let build = |url: &str, rank: usize, key: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .dp_config(rank, 3)
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::Sglang)
+                    .model(ModelCard::new("m"))
+                    .api_key(key)
+                    .health_config(no_health_check())
+                    .build(),
+            )
+        };
+        let r0 = build("grpc://dp-stream:30000", 0, "k1");
+        let r1 = build("grpc://dp-stream:30000", 1, "k1");
+        let r2_rekeyed = build("grpc://dp-stream:30000", 2, "k2");
+        let other = build("grpc://other-stream:30000", 0, "k1");
+        for w in [&r0, &r1, &r2_rekeyed, &other] {
+            registry.register(Arc::clone(w)).expect("register");
+        }
+        let mut stream =
+            tracked_over(&r0, Err(status.clone())).with_sibling_registry(Some(&registry));
+        assert!(stream.next().await.expect("error").is_err());
+        assert_eq!(r0.is_available(), !should_cool);
+        assert_eq!(r1.is_available(), !should_cool);
+        assert_eq!(
+            r1.stall_reason(),
+            should_cool.then_some(StallReason::Unreachable)
+        );
+        assert!(r2_rekeyed.is_available(), "rekeyed rank stays in");
+        assert!(other.is_available(), "other engine stays in");
+    }
+}
+
+#[tokio::test]
 async fn a_decode_side_that_ends_with_nothing_on_it_earns_no_breaker_success() {
     use smg_worker::health::circuit_breaker::{CircuitBreakerConfig, CircuitState};
     let worker: Arc<dyn Worker> = Arc::new(

@@ -207,6 +207,7 @@ async fn a_single_request_counts_at_its_call_and_not_at_its_guards() {
             &AttemptLedger::default(),
             Instant::now(),
             &CacheSessionHeaders::new(None),
+            None,
         )
         .await;
         assert_eq!(counted(&single.stage), expected, "{}", sent.is_ok());
@@ -267,6 +268,7 @@ async fn a_zmq_request_refused_ahead_of_the_adapter_counts_nothing() {
         &AttemptLedger::default(),
         Instant::now(),
         &CacheSessionHeaders::new(None),
+        None,
     )
     .await;
     assert!(refused.is_err(), "the lane serves no such request");
@@ -302,6 +304,7 @@ async fn a_zmq_request_counts_at_the_adapters_send_and_not_at_its_refusal() {
             &AttemptLedger::default(),
             Instant::now(),
             &CacheSessionHeaders::new(None),
+            None,
         )
         .await;
         assert_eq!(counted(&single.stage), expected, "{}", sent.is_ok());
@@ -435,7 +438,7 @@ async fn a_batch_counts_once_at_its_first_sub_requests_call() {
     for (runtime, expected) in [(RuntimeType::Vllm, 1), (RuntimeType::Trtllm, 0)] {
         let pair = Pair::placed().await;
         let decode = side("grpc://d:1", WorkerType::Decode, runtime);
-        let registry = WorkerRegistry::new();
+        let registry = Arc::new(WorkerRegistry::new());
         registry.register(Arc::clone(&decode));
         let workers = pair_of(
             runtime,
@@ -490,7 +493,7 @@ async fn a_batch_of_single_requests_counts_once() {
         &CacheSessionHeaders::new(None),
         &mut None,
         false,
-        &WorkerRegistry::new(),
+        &Arc::new(WorkerRegistry::new()),
     )
     .await;
     assert_eq!(counted(&single.stage), 1, "{}", sent.is_ok());

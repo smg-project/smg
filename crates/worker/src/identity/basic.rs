@@ -1668,6 +1668,29 @@ impl BasicWorker {
         }
         self.engine_connection.adopt(&other.engine_connection);
     }
+
+    pub(crate) fn shares_dp_transport(&self, other: &dyn Worker) -> bool {
+        let Some(b) = other.as_any().downcast_ref::<Self>() else {
+            return false;
+        };
+        let tls = match (&self.engine_connector, &b.engine_connector) {
+            (Some(x), Some(y)) if x.supports_tls() || y.supports_tls() => Arc::ptr_eq(x, y),
+            (Some(c), None) | (None, Some(c)) => !c.supports_tls(),
+            _ => true,
+        };
+        let (a, d) = (&self.metadata.spec, &b.metadata.spec);
+        self.dp_rank().zip(b.dp_rank()).is_some_and(|(x, y)| x != y)
+            && a.worker_type == d.worker_type
+            && a.connection_mode == d.connection_mode
+            && a.runtime_type == d.runtime_type
+            && self.metadata.base_url() == b.metadata.base_url()
+            && self.api_key() == b.api_key()
+            && PoolTlsPolicyGuard::same_optional(
+                self.http_client_policy_guard(),
+                b.http_client_policy_guard(),
+            )
+            && tls
+    }
 }
 
 impl BasicWorker {
