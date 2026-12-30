@@ -3241,7 +3241,7 @@ pub(crate) mod tests {
                     &ids,
                     strip,
                     (i & 1) == 0,
-                    (i & 2) != 0,
+                    (i & 2) != 0 && (i & 4) == 0,
                     ((i & 4) != 0).then_some(2),
                 );
             }
