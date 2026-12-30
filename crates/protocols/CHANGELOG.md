@@ -65,7 +65,9 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 - `GenerationRequest::second_send` says whether a request may go to a second server too, as a
   `SecondSend`. A chat, Messages, completions or `/generate` request is `Harmless` where it holds
   nothing but text or token ids, sampling, tools that the client runs, and the fields that a
-  coding agent sends with each request. Anything else is `Unjudged`, media included.
+  coding agent sends with each request, and in chat and Messages also images that the body
+  holds, as base64 of a PNG, JPEG, GIF or WebP or as a `data:` URL. Anything else is
+  `Unjudged`, other media included.
 - `ProviderProfile::set_served_models`, `ProviderProfile::checkpoint_release` and
   `profile::ServedModel`. A host records what the workers of a model tell of it, and a model whose
   name does not tell its checkpoint (`foo`, `kimi-prod`) follows the rules of the checkpoint they

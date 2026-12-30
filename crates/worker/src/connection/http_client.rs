@@ -954,6 +954,22 @@ impl LazyHttpClient {
             .is_none_or(PoolTlsPolicyGuard::is_current)
     }
 
+    pub(crate) fn same_transport(&self, other: &Self) -> bool {
+        use LazyHttpClientInner as I;
+        match (&self.inner, &other.inner) {
+            (I::Cached(a), I::Cached(b)) => {
+                a.http2 == b.http2
+                    && Arc::ptr_eq(&a.current.load().client, &b.current.load().client)
+            }
+            (I::Static(a), I::Static(b)) => {
+                let a = a.cell.get().filter(|_| a.fallback.get().is_none());
+                let b = b.cell.get().filter(|_| b.fallback.get().is_none());
+                (a.is_none() && b.is_none()) || a.zip(b).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            }
+            _ => false,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn unbuildable() -> Self {
         let slot = StaticSlot {

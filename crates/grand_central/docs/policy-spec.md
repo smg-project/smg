@@ -2753,6 +2753,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   Each request without a key is drawn by chance.
 
 - The copies are placed by the binding's own profile and sessions rule, with session pins of their own.
+  A session id the gateway issues for the live request reaches the copy's placement too.
   They are under no admission.
 
 - A copy is placed by its request's headers.
@@ -2772,8 +2773,9 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
   A copy past either bound is dropped at once, before its request is judged.
 
-- The copy's answer is read to its end and thrown away, also where the client has left.
-  It is cut at the time limit of the gateway's requests, `--request-timeout-secs`.
+- The copy runs to its end, also after the live answer ends.
+  When the live client leaves before its first send ends, it is cut, and on a stream both sides count `cut`.
+  At `--request-timeout-secs`, it ends as `send_failed`, and on a stream as `error` on `shadow`.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
@@ -2783,21 +2785,25 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   The copy carries the key that its worker is registered with, or none.
   `x-request-id` stays, so the two answers can be matched.
 
-- A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
+- Both sides of every sent streamed copy are counted in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and its two time histograms take the times of clean answers (#15050).
+  A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
 
 **Which requests get a copy.**
 
-- **Text alone:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
+- **Text:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
+
+- **Images that the body holds, in chat and `/v1/messages`:** as base64 of a PNG, JPEG, GIF or WebP, or as a `data:image` URL.
 
 - **Tools that the client runs:** a chat tool of the type `function`, and a tool of `/v1/messages` that is `custom` or has no type.
-  Their calls and their results as text go along.
+  Their calls go along, and their results as text or as such images.
 
 - **What a coding agent sends with each request:** the model's thinking, `metadata.user_id`, `output_config`, `safeguards`, and the edit of `context_management` that clears earlier thinking.
 
 - **Nothing else is copied**, and each such request counts as `unjudged` in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
   Read that counter first: it says how much of the traffic the second set does not see.
 
-- Requests with media get no copy yet, whether the file is in the body or named by a URL or an id.
+- Requests with other media get no copy yet: an image named by any other URL or by an id, an image of `/generate`, and any clip or document.
+  The second server would fetch a URL once more, and may not hold the file behind an id.
 
 - **An agent that uses the server's own tools is not mirrored.**
   Web search, code execution, an MCP server or a `container` in the body keeps the request on the live side.
@@ -2813,7 +2819,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   Each is counted.
 
 - gRPC requests, realtime sessions and audio uploads get none, and are not counted yet.
-  Nor is a body over `--max-buffered-request-bytes`, which the gateway passes on unread.
+  Nor is a body that the gateway passes on unread because it is over `--max-buffered-request-bytes` (1 MiB by default): raise it for larger images.
 
 - Under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
   `smg_router_request_body_path_total` counts both kinds of body as it does under retries: `retryable` and `retry_forfeited`.
@@ -2828,8 +2834,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 - It also refuses one that changes the binding's `match`, profile or sessions rule, or a part that all bindings share, as the `view` or the `index`.
 
-- A flush of a worker's cache does not reach the copies' own record of sent prompts.
-  The next copies may be placed by a prefix that the worker no longer holds.
+- A flush of a worker's cache clears its prefixes from the copies' own record of sent prompts too.
 
 - To swap the two sets, take the `shadow` out on every gateway first, and then write the new one.
 

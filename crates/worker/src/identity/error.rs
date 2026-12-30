@@ -18,11 +18,19 @@ pub enum WorkerError {
     #[error("Invalid worker configuration: {message}")]
     InvalidConfiguration { message: String },
 
+    /// An HTTP transport error, or a gRPC dial failure or fronted-back connection loss. The
+    /// gateway charges only the gRPC ones, and starts transport cooldown for a regular worker.
     #[error("Network error for worker {}: {error}", shown(.url))]
     NetworkError { url: String, error: String },
 
+    /// A gRPC health-ask no-answer without connection loss (charged without cooldown), or an
+    /// uncharged ZMQ/HTTP setup error (no connector, unfinished handshake, client build).
     #[error("Connection failed for worker {}: {reason}", shown(.url))]
     ConnectionFailed { url: String, reason: String },
+
+    /// Refused by this process (pre-dial, stale TLS/send policy, or non-gateway); never charged.
+    #[error("Connection failed for worker {}: {reason}", shown(.url))]
+    ConnectRefused { url: String, reason: String },
 
     #[error("{operation} failed for worker {}: {reason}", shown(.url))]
     OperationFailed {
@@ -49,6 +57,14 @@ fn shown_unranked(url: &str) -> String {
 }
 
 impl WorkerError {
+    /// Refused by this process (pre-dial, stale TLS/send policy, or non-gateway); never charged.
+    pub fn refused_connect(url: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::ConnectRefused {
+            url: url.into(),
+            reason: reason.into(),
+        }
+    }
+
     /// Formats this error with `redacted_url` when `url` matches `raw_url` (avoiding
     /// `Display`'s rank-reading mask on unranked `user@<digits>` addresses) and masks
     /// routed HTTP request URLs as unranked.
@@ -69,7 +85,7 @@ impl WorkerError {
             Self::NetworkError { url, error } => {
                 format!("Network error for worker {}: {error}", mask(url))
             }
-            Self::ConnectionFailed { url, reason } => {
+            Self::ConnectionFailed { url, reason } | Self::ConnectRefused { url, reason } => {
                 format!("Connection failed for worker {}: {reason}", mask(url))
             }
             Self::OperationFailed {
@@ -278,6 +294,10 @@ mod tests {
                 url: url.clone(),
                 reason: "refused".to_string(),
             },
+            WorkerError::ConnectRefused {
+                url: url.clone(),
+                reason: "not dialed".to_string(),
+            },
             WorkerError::OperationFailed {
                 url: url.clone(),
                 operation: "Flush cache".to_string(),
@@ -323,6 +343,10 @@ mod tests {
                 url: plain.to_string(),
                 reason: "refused".to_string(),
             },
+            WorkerError::ConnectRefused {
+                url: plain.to_string(),
+                reason: "not dialed".to_string(),
+            },
             WorkerError::OperationFailed {
                 url: plain.to_string(),
                 operation: "start_profile".to_string(),
@@ -357,6 +381,10 @@ mod tests {
             WorkerError::ConnectionFailed {
                 url: digit.to_string(),
                 reason: "refused".to_string(),
+            },
+            WorkerError::ConnectRefused {
+                url: digit.to_string(),
+                reason: "not dialed".to_string(),
             },
             WorkerError::OperationFailed {
                 url: digit.to_string(),

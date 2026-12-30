@@ -25,7 +25,7 @@ use crate::{
             pair_index::{PdPairIndex, PdWire},
             place_request::stated_facts,
         },
-        grpc::multimodal::MediaFacts,
+        grpc::{multimodal::MediaFacts, regular::stages::transcription::family_for_members},
     },
 };
 
@@ -76,6 +76,8 @@ pub struct ModelWorkerSnapshot {
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
     body_facts: OnceLock<Option<BodyFacts>>,
+    /// Minimum matching transcription family index across `members` on per-model generations.
+    transcription_family: Option<u8>,
     /// Published model entries for fleet generations; `None` on per-model generations.
     served_models: Option<Arc<ServedModels>>,
     /// The active aliases of a fleet generation; none on per-model generations.
@@ -99,6 +101,7 @@ impl ModelWorkerSnapshot {
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
+            transcription_family: None,
             served_models: None,
             aliases: Arc::default(),
         }
@@ -162,6 +165,15 @@ impl ModelWorkerSnapshot {
     /// generations.
     pub(crate) fn aliased(&self) -> bool {
         !self.aliases.is_empty()
+    }
+
+    pub(crate) fn transcription_family(&self) -> Option<u8> {
+        self.transcription_family
+    }
+
+    fn with_family(mut self, family: Option<u8>) -> Self {
+        self.transcription_family = family;
+        self
     }
 
     /// Filled once a generation for each `(hinted, detailed)` by its first caller, so `offer`
@@ -304,6 +316,10 @@ impl Generation for ModelWorkerSnapshot {
         Self::new(members)
     }
 
+    fn of_model(_model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
+        Some(Self::new(Arc::clone(members)).with_family(family_for_members(members)))
+    }
+
     fn of_fleet(
         members: &Arc<[Arc<dyn Worker>]>,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
@@ -328,6 +344,14 @@ impl Generation for ModelWorkerSnapshot {
 
     fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
         self.routing.members()
+    }
+
+    fn again_model(&self, _model_id: &str) -> Option<Self> {
+        Some(self.again().with_family(self.transcription_family))
+    }
+
+    fn refreshed_model(&self, _model_id: &str) -> Option<Self> {
+        Some(Self::new(Arc::clone(self.members())).with_family(self.transcription_family))
     }
 }
 

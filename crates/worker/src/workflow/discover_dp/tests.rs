@@ -714,7 +714,7 @@ async fn the_vllm_rank_check_stops_on_revocation_during_connect_or_get_loads() {
             &self,
             _: &str,
             _: RuntimeType,
-        ) -> Result<Arc<dyn EngineConnection>, String> {
+        ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
             if self.revoke_on_connect {
                 self.registry.replace(HashMap::new());
             }

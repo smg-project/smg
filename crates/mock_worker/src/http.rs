@@ -33,19 +33,17 @@ use tokio::{
 use crate::{
     admin_ops::{AdminOps, Call, HttpConcurrency, ProfileOptions},
     bootstrap::{accept_and_close, bind},
-    config::{parse_port, Config, KvConnector, Role},
+    config::{Config, Role},
     drain::InFlight,
     engine::{self, Engine, NewRequest},
     grpc::KV_TRANSPORT,
+    kv_transfer::{vllm_prefill_transfer_params, PrefillHandoff},
     overrides::WorkerOverrides,
     script::{self, Answer, MatchedStop},
     stated_load,
 };
 
 const DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
-const DEFAULT_NIXL_SIDE_CHANNEL_PORT: u16 = 5600;
-const DEFAULT_MORIIO_HANDSHAKE_PORT: u16 = 6301;
-const DEFAULT_MORIIO_NOTIFY_PORT: u16 = 61005;
 const DEFAULT_WEIGHT_VERSION: &str = "default";
 
 #[derive(Clone)]
@@ -424,12 +422,27 @@ fn bad_request(why: String) -> Response {
 }
 
 fn prompt_side_response(
-    endpoint: Endpoint,
+    route: Route,
     model: &str,
     prompt_len: usize,
     finish_reason: &str,
     stream: bool,
+    started: Instant,
 ) -> Response {
+    if matches!(route, Route::Generate) {
+        let id = next_request_id();
+        let prompt = u32::try_from(prompt_len).unwrap_or(u32::MAX);
+        let frame = generate_frame("", &[], &id, Some((finish_reason, started)), (prompt, 0, 0));
+        if stream {
+            let frames: [Result<Event, Infallible>; 2] = [
+                Ok(Event::default().data(frame.to_string())),
+                Ok(Event::default().data("[DONE]")),
+            ];
+            return Sse::new(stream::iter(frames)).into_response();
+        }
+        return Json(frame).into_response();
+    }
+    let endpoint = route.endpoint();
     if stream {
         let finish = match endpoint {
             Endpoint::Chat => json!({"index": 0, "delta": {}, "finish_reason": finish_reason}),
@@ -514,115 +527,6 @@ fn vllm_prefill_prompt_len(endpoint: Endpoint, parsed: &Value, fallback: usize) 
     fallback
 }
 
-fn parse_port_value(value: &Value) -> Option<u16> {
-    value
-        .as_u64()
-        .and_then(|n| u16::try_from(n).ok())
-        .filter(|&p| p != 0)
-        .or_else(|| value.as_str().and_then(parse_port))
-}
-
-fn resolve_moriio_port(
-    info_overrides: &BTreeMap<String, Value>,
-    server_args: &BTreeMap<String, String>,
-    key: &str,
-    default: u16,
-) -> u16 {
-    info_overrides
-        .get(key)
-        .and_then(parse_port_value)
-        .or_else(|| server_args.get(key).and_then(|s| parse_port(s)))
-        .unwrap_or(default)
-}
-
-fn vllm_prefill_transfer_params(
-    state: &AppState,
-    request_id: &str,
-    prompt_len: usize,
-    req_params: &serde_json::Map<String, Value>,
-) -> Option<Value> {
-    let info_overrides = state.info_overrides();
-    let connector = state.cfg.effective_kv_connector(&info_overrides)?;
-    let engine_id = info_overrides
-        .get("kv_engine_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            state
-                .cfg
-                .server_args
-                .get("kv_engine_id")
-                .map(String::as_str)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| state.ops.name());
-    let host = state.cfg.host.as_str();
-    match connector {
-        KvConnector::Mooncake => None,
-        KvConnector::Nixl => Some(json!({
-            "do_remote_prefill": true,
-            "do_remote_decode": false,
-            "remote_block_ids": [[1]],
-            "remote_engine_id": engine_id,
-            "remote_request_id": request_id,
-            "remote_host": host,
-            "remote_port": DEFAULT_NIXL_SIDE_CHANNEL_PORT,
-            "tp_size": 1,
-            "dcp_size": 1,
-            "pp_size": 1,
-            "remote_num_tokens": prompt_len,
-            "remote_blocks_expiry_time": Value::Null,
-            "remote_lease_extension": Value::Null,
-            "remote_registration_generation": 0,
-            "transfer_mode": "pull",
-            "remote_prefill_cached_tokens": 0,
-        })),
-        KvConnector::MoriIo => {
-            let dp_rank = req_params
-                .get("remote_dp_rank")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let dp_size = req_params
-                .get("remote_dp_size")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .unwrap_or(1);
-            let transfer_id = req_params
-                .get("transfer_id")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())?;
-            let handshake_port = resolve_moriio_port(
-                &info_overrides,
-                &state.cfg.server_args,
-                "moriio_handshake_port",
-                DEFAULT_MORIIO_HANDSHAKE_PORT,
-            );
-            let notify_port = resolve_moriio_port(
-                &info_overrides,
-                &state.cfg.server_args,
-                "moriio_notify_port",
-                DEFAULT_MORIIO_NOTIFY_PORT,
-            );
-            Some(json!({
-                "do_remote_prefill": true,
-                "do_remote_decode": false,
-                "remote_block_ids": [[1]],
-                "remote_engine_id": engine_id,
-                "remote_host": host,
-                "remote_handshake_port": handshake_port,
-                "remote_notify_port": notify_port,
-                "remote_dp_rank": dp_rank,
-                "remote_dp_rank_override": true,
-                "remote_dp_size": dp_size,
-                "remote_dp_size_local": dp_size,
-                "tp_size": 1,
-                "transfer_id": transfer_id,
-                "remote_prefill_cached_tokens": 0,
-            }))
-        }
-    }
-}
-
 fn vllm_prefill_response(
     endpoint: Endpoint,
     state: &AppState,
@@ -634,8 +538,18 @@ fn vllm_prefill_response(
     let errored = finish_reason == "error";
     let id = next_request_id();
     let reason = if errored { "error" } else { "length" };
-    let kv_params =
-        (!errored).then(|| vllm_prefill_transfer_params(state, &id, prompt_len, req_params));
+    let info_overrides = state.info_overrides();
+    let kv_params = (!errored).then(|| {
+        vllm_prefill_transfer_params(PrefillHandoff {
+            cfg: &state.cfg,
+            info_overrides: &info_overrides,
+            worker_name: state.ops.name(),
+            request_id: &id,
+            prompt_tokens: prompt_len,
+            cached_tokens: 0,
+            req_params,
+        })
+    });
     let kv_params = kv_params.flatten();
     let model = state.cfg.model_id.as_str();
     if stream {
@@ -994,12 +908,20 @@ async fn completion_response(
                 );
             }
         }
+        let prompt_len = match route {
+            Route::Generate => match extract_input_ids(&parsed) {
+                Ok(Some(ids)) => ids.len(),
+                _ => prompt_ids.len(),
+            },
+            Route::Chat | Route::Completions => prompt_ids.len(),
+        };
         return prompt_side_response(
-            endpoint,
+            route,
             &state.cfg.model_id,
-            prompt_ids.len(),
+            prompt_len,
             finish_reason,
             stream_requested,
+            started,
         );
     }
 
@@ -2548,6 +2470,7 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::*;
+    use crate::config::KvConnector;
 
     async fn handle(route: Route, state: Arc<AppState>, body: Bytes) -> Response {
         super::handle(route, state, HeaderMap::new(), body).await
@@ -5708,6 +5631,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_prefill_worker_answers_generate_in_the_native_shape_without_changing_openai_routes()
+    {
+        let state = state_of(Some(Role::Prefill), Some(8998), "http:prefill-gen-shape");
+        let scripted = Answer::parse(&json!({"output_text": "apricot"})).expect("an answer");
+        script::enqueue("http:prefill-gen-shape", vec![scripted]).expect("a known worker");
+
+        for (prompt_body, expected_prompt) in [
+            (
+                json!({"text": "say apricot", "bootstrap_room": 7, "bootstrap_port": 8998}),
+                2u32,
+            ),
+            (
+                json!({"input_ids": [10, 20, 30], "bootstrap_room": 8, "bootstrap_port": 8998}),
+                3u32,
+            ),
+        ] {
+            for stream in [false, true] {
+                let mut body = prompt_body.clone();
+                body["stream"] = json!(stream);
+                let resp = handle(
+                    Route::Generate,
+                    Arc::clone(&state),
+                    Bytes::from(body.to_string()),
+                )
+                .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let frame = if stream {
+                    assert!(
+                        resp.headers()
+                            .get(CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.starts_with("text/event-stream")),
+                        "streamed /generate prefill must be text/event-stream"
+                    );
+                    let chunks = sse_chunks(&text_of(resp).await);
+                    assert_eq!(chunks.len(), 1, "one frame before [DONE]: {chunks:?}");
+                    chunks.into_iter().next().expect("one chunk")
+                } else {
+                    json_of(resp).await
+                };
+                assert_eq!(frame["text"], "", "{frame}");
+                let id = frame["meta_info"]["id"].as_str().expect("meta_info.id");
+                assert!(!id.is_empty(), "{frame}");
+                assert_generate_frame(
+                    &frame,
+                    id,
+                    json!({"type": "stop"}),
+                    (expected_prompt, 0, 0),
+                    Some(0),
+                );
+            }
+        }
+
+        for stream in [false, true] {
+            let chat_resp = handle(
+                Route::Chat,
+                Arc::clone(&state),
+                disaggregated_chat(Some(9), Some(json!(8998)), stream),
+            )
+            .await;
+            assert_eq!(chat_resp.status(), StatusCode::OK);
+            if stream {
+                let chunks = sse_chunks(&text_of(chat_resp).await);
+                assert_eq!(chunks.len(), 1);
+                assert_eq!(chunks[0]["object"], "chat.completion.chunk");
+                assert_eq!(chunks[0]["choices"][0]["finish_reason"], "stop");
+            } else {
+                let chat = json_of(chat_resp).await;
+                assert_eq!(chat["object"], "chat.completion");
+                assert_eq!(chat["choices"][0]["finish_reason"], "stop");
+                assert_eq!(chat["usage"]["prompt_tokens"], 3);
+                assert_eq!(chat["usage"]["completion_tokens"], 0);
+            }
+
+            let cmpl_body = json!({
+                "prompt": "say apricot",
+                "bootstrap_room": 10,
+                "bootstrap_port": 8998,
+                "stream": stream,
+            });
+            let cmpl_resp = handle(
+                Route::Completions,
+                Arc::clone(&state),
+                Bytes::from(cmpl_body.to_string()),
+            )
+            .await;
+            assert_eq!(cmpl_resp.status(), StatusCode::OK);
+            if stream {
+                let chunks = sse_chunks(&text_of(cmpl_resp).await);
+                assert_eq!(chunks.len(), 1);
+                assert_eq!(chunks[0]["object"], "text_completion");
+                assert_eq!(chunks[0]["choices"][0]["finish_reason"], "stop");
+            } else {
+                let cmpl = json_of(cmpl_resp).await;
+                assert_eq!(cmpl["object"], "text_completion");
+                assert_eq!(cmpl["choices"][0]["finish_reason"], "stop");
+                assert_eq!(cmpl["usage"]["prompt_tokens"], 2);
+                assert_eq!(cmpl["usage"]["completion_tokens"], 0);
+            }
+        }
+
+        let status = script::status("http:prefill-gen-shape").expect("a known worker");
+        assert_eq!(status["queued"], 1);
+        assert_eq!(status["hits"], 0);
+        assert_eq!(status["misses"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_realistic_prefill_worker_answers_generate_in_the_native_shape_under_finish_error() {
+        let name = "http:prefill-gen-fault";
+        let cfg = Arc::new(Config {
+            realistic: true,
+            role: Some(Role::Prefill),
+            ..Config::default()
+        });
+        let mut state = AppState::new(Arc::clone(&cfg), name, Some(8998));
+        let engine = Engine::spawn_named(cfg.engine_for(name), name.to_string(), false);
+        state.engine = Some(engine.clone());
+        let state = Arc::new(state);
+        engine.fault_fail(Some(engine::RequestFault {
+            status: 0,
+            stall: Duration::from_millis(30),
+            after_tokens: Some(0),
+            finish_error: true,
+            scope: engine::FaultScope::Requests(2),
+        }));
+
+        for stream in [false, true] {
+            let body = json!({
+                "text": "say apricot",
+                "bootstrap_room": 1,
+                "bootstrap_port": 8998,
+                "stream": stream,
+            });
+            let resp = handle(
+                Route::Generate,
+                Arc::clone(&state),
+                Bytes::from(body.to_string()),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let frame = if stream {
+                let chunks = sse_chunks(&text_of(resp).await);
+                assert_eq!(chunks.len(), 1, "one frame before [DONE]: {chunks:?}");
+                chunks.into_iter().next().expect("one chunk")
+            } else {
+                json_of(resp).await
+            };
+            assert_eq!(frame["text"], "", "{frame}");
+            let id = frame["meta_info"]["id"].as_str().expect("meta_info.id");
+            assert!(!id.is_empty(), "{frame}");
+            assert!(
+                frame["meta_info"]["e2e_latency"]
+                    .as_f64()
+                    .is_some_and(|v| v >= 0.03),
+                "{frame}"
+            );
+            assert_generate_frame(&frame, id, json!("error"), (2, 0, 0), Some(0));
+        }
+
+        let status = engine.fault_status();
+        assert_eq!(status.cut_total, 2);
+        assert_eq!(status.failed_total, 0);
+        assert_eq!(state.ops.status()["aborts"]["count"], 0);
+        assert_eq!(state.concurrency.in_flight(), 0);
+    }
+
+    #[tokio::test]
     async fn the_messages_route_answers_in_the_messages_shape() {
         let state = state_of(None, None, "http:messages-test");
         let request = |stream: bool| {
@@ -6637,6 +6728,19 @@ mod tests {
             resp["kv_transfer_params"]["remote_engine_id"],
             "patch-engine"
         );
+
+        patch.insert("kv_engine_id".to_string(), json!(42));
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["remote_engine_id"], "42");
 
         patch.insert("kv_engine_id".to_string(), json!(""));
         overrides.patch_info(&patch);

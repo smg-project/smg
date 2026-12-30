@@ -154,7 +154,7 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             .await
             .expect("Leader asks for no principal")
             .into_inner();
-        assert_eq!((leader.protocol_min, leader.protocol_max), (2, 3));
+        assert_eq!((leader.protocol_min, leader.protocol_max), (3, 4));
         let (frames, sent) = mpsc::channel(4);
         let mut session = client
             .session(stating(Some(GATEWAY), ReceiverStream::new(sent)))
@@ -163,8 +163,8 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
             .into_inner();
         let mut hello = Hello::default();
         hello.gateway_id = GATEWAY.to_owned();
-        hello.protocol_min = 2;
-        hello.protocol_max = 2;
+        hello.protocol_min = 3;
+        hello.protocol_max = 3;
         frames
             .send({
                 let mut built = GatewayFrame::default();
@@ -186,8 +186,8 @@ async fn a_frame_that_states_a_demand_is_held_to_the_workers_whose_registrations
         };
         assert_eq!(
             welcomed,
-            Some(2),
-            "a peer that offers 2 alone is welcomed on 2"
+            Some(3),
+            "a peer that offers 3 alone is welcomed on 3"
         );
         let (requests, sent) = mpsc::channel(4);
         let mut answers = client
@@ -659,8 +659,8 @@ async fn an_encode_frames_item_goes_to_the_encoder_whose_registration_states_its
             .into_inner();
         let mut hello = Hello::default();
         hello.gateway_id = GATEWAY.to_owned();
-        hello.protocol_min = 1;
-        hello.protocol_max = 2;
+        hello.protocol_min = 2;
+        hello.protocol_max = 3;
         frames
             .send({
                 let mut built = GatewayFrame::default();

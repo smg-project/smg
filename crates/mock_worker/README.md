@@ -448,7 +448,30 @@ neither the late rank nor its surviving siblings complete a lockstep step. Each
 surviving rank still declares `--zmq-count` in its `HELLO`, so a frontend that
 takes the count from `HELLO` still waits for the failed rank, and so does a
 frontend given `--zmq-count` itself (the gateway's `dp_size`); only one told to
-expect the survivors' count is served.
+expect the survivors' count is served. While a lockstep rank is accepting input,
+only a `StartDpWave` from the frontend arms its step timer (after its input
+closes on stop or disconnect, a parked rank with queued output arms its own step
+to drain it); if a delayed add (`--zmq-add-delay-ms`) lands after its group has
+parked and is still live, the rank requests a new wave via `StartWave`
+(`DpControlMessage::StartWave(wave)`), at most once per parked wave, so a delay
+beyond the frontend connector's re-wake budget still wakes the whole group. In
+`GET /admin/zmq/{worker}`, `wakes` counts each transition out of the parked
+state — a `StartDpWave` obeyed while parked, or the self-armed drain start after
+input closes (a wave start obeyed while the rank is already running raises
+`wave` without incrementing `wakes`, so `parks == wakes` whenever the rank is
+parked, both before and after a stop). Lockstep `StartWave` limits relative to vLLM: (1) `POST
+/admin/fault/{worker}/pause` does not suppress `StartWave` (a delayed add on a
+paused lockstep rank behaves like an add without delay, whereas vLLM sends no
+`start_wave` while its scheduler is paused); (2) the mock sends `StartWave` only
+when the group has parked since the add was read, leaving the initial wake to
+the frontend (vLLM `v0.35.0` sends `start_wave` for every add that lands while
+its engines are not running); (3) the mock does not emit vLLM's rank-0
+idle-to-running `start_wave` mirror, because the gateway's connector answers
+every `StartWave` from an engine with another `StartDpWave` broadcast; and (4)
+the rank that sends `StartWave` does not start itself — it waits for the
+frontend's `StartDpWave`, so the frontend must not exclude it (matching the
+gateway's connector, whereas vLLM sets `engines_running = True` on the
+requester and its coordinator rebroadcasts with `exclude_engine_index`).
 A realistic ZMQ rank executes the `reset_prefix_cache` utility call
 (`[reset_running_requests, reset_connector]`, up to two optional positional
 arguments read by Python truthiness of the decoded msgpack value, defaulting to
@@ -1020,6 +1043,12 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   completion alone (`prompt_tokens`, no output, `stop`), ahead of the script
   and of either engine mode, and advertises `disaggregation_mode: prefill`
   (in its server args on the gRPC wires, in `/server_info` on the HTTP wire).
+  On HTTP `POST /generate`, that completion uses the native shape (`text: ""`,
+  `output_ids: []`, `meta_info`, followed by `[DONE]` when streamed) rather
+  than an OpenAI chat object (known limits: no first sampled token or `length`
+  finish, no `meta_info.input_token_logprobs` under `return_logprob`, no KV
+  transfer parameters, and under an armed `finish=error` a bare `error` string
+  as `meta_info.finish_reason`, where SGLang writes a `{"type": ...}` object).
   With `--bootstrap-base-port <port>`, worker `i` also binds `port + i`,
   where a decode partner's engine would rendezvous for the KV handoff: it
   accepts and closes each connection (the gateway probes the port once the
@@ -1083,14 +1112,24 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   selects what an HTTP prefill worker returns on a `/v1/chat/completions` or
   `/v1/completions` hand-off request carrying
   `kv_transfer_params.do_remote_decode: true` without a non-null
-  `bootstrap_room`: one token (`"x"`), `finish_reason: "length"`, usage
-  `prompt_tokens + 1`, and top-level `kv_transfer_params` for NIXL (port 5600)
+  `bootstrap_room` (one token `"x"`, `finish_reason: "length"`, usage
+  `prompt_tokens + 1`, and top-level `kv_transfer_params`) and what a vLLM gRPC
+  prefill worker returns on `GenerateComplete` for a request carrying a
+  `kv_transfer_params_json` object with `do_remote_decode: true` (populating
+  `kv_transfer_params_json` with `remote_prefill_cached_tokens` set to the
+  answer's `cached_tokens`, and mirroring legacy `kv_transfer_params` when
+  `remote_host` is non-empty and `remote_port` is in 1–65535): NIXL (port 5600)
   or MoRI-IO (ports `moriio_handshake_port` / `moriio_notify_port` resolved
   from `POST /admin/info/{port}` passing over non-port values, then
   `--server-arg` validated at startup as a port in 1–65535 with whitespace
   trimmed, then defaults 6301/61005; omitted when the request lacks
-  `transfer_id`), omitting `kv_transfer_params` for Mooncake and under
-  `finish=error`. Known limits: the hand-off echoes the request's pinned
+  `transfer_id`), omitting `kv_transfer_params` for Mooncake and whenever the
+  prefill does not complete normally (including `finish=error` and an aborted
+  `--prefill-engine true` prefill). A `kv_engine_id` admin override is
+  converted to text on both HTTP and vLLM gRPC hand-offs the same way as gRPC
+  `GetServerInfo` (strings as-is, other JSON values via JSON text; an empty
+  string still falls back to `--server-arg`, then the worker name). Known
+  limits: the hand-off echoes the request's pinned
   `remote_dp_rank` and `remote_dp_size` (vLLM reports its own rank), uses
   stand-in `remote_block_ids: [[1]]`, answers a prefill request carrying
   `kv_transfer_params` without `do_remote_decode: true` with the plain
@@ -1098,10 +1137,14 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   completion batches into `usage.prompt_tokens` and NIXL `remote_num_tokens`
   while still serving one choice, keeps `bootstrap_room`
   prefill answers as zero-token `"stop"` (including when `kv_transfer_params`
-  is also present), and does not yet emit `kv_transfer_params` on gRPC or ZMQ
-  prefill workers (so advertising a non-Mooncake connector on a vLLM gRPC
-  prefill worker sends a parameterless decode that the mock gRPC decode worker
-  refuses).
+  is also present), keeps vLLM gRPC prefill answers at 0 output tokens and
+  `"stop"` (the gateway's sequential PD path ignores those fields and reads
+  `cached_tokens` and `kv_transfer_params_json`), serves a malformed or
+  non-object `kv_transfer_params_json` on vLLM gRPC without parameters where
+  SMG's vLLM servicer refuses it with `INVALID_ARGUMENT`, emits MoRI-IO
+  parameters on vLLM gRPC as the engine does even though the gateway refuses MoRI-IO on gRPC
+  with HTTP 501 (so no gateway gRPC test reaches it), omits NIXL push mode,
+  and does not yet emit `kv_transfer_params` on ZMQ prefill ranks.
 
 No KV moves between the two: the decode side has the prompt. One process
 gives the role to its HTTP workers alone or to its gRPC workers and ZMQ ranks
