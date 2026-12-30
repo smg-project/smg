@@ -413,8 +413,8 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
 
     for (label, batch, want_large_x86) in cases {
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        // Two warmup calls warm both `KEPT_KERNELS` and `BufferPool`.
-        for _ in 0..2 {
+        // Three warmup calls promote `KEPT_KERNELS` (calls 1-2) and warm `BufferPool` (call 3).
+        for _ in 0..3 {
             let out = proc
                 .preprocess_wire(&batch, EncoderDtype::BFloat16)
                 .expect("bf16 supported")
@@ -444,14 +444,14 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
         #[cfg(target_arch = "x86_64")]
         assert_eq!(
             count.large, want_large_x86,
-            "{label}: warm pooled bf16 road large allocs must match literal pin: {count:?}"
+            "{label}: warm pooled bf16 path large allocs must match literal pin: {count:?}"
         );
         #[cfg(not(target_arch = "x86_64"))]
         {
             let _ = want_large_x86;
             assert!(
                 count.large >= 1,
-                "{label}: non-x86 unpooled road must allocate resized frame(s): {count:?}"
+                "{label}: non-x86 unpooled path must allocate resized frame(s): {count:?}"
             );
         }
     }
@@ -717,46 +717,92 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
         buffer_pool::recycle(mix_bytes);
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
 
-        // Cold 30x13000 resolves kernels BEFORE taking 2 MiB PooledFrame: budget = cold unpooled
-        // peak (below kernel_live + 2 MiB frame) returns ReserveRefused instead of aborting.
-        let tall = make(30, 13_000, 19);
-        let tall_u8_cap = buffer_pool::allocation_capacity(28 * 12_992 * 3 * 2);
+        // Cold 56x1681->56x1680 and cold 30x13000 stay on main's unpooled path (never build
+        // kernels ahead of the frame take, never take pooled resize buffers on a cache miss).
+        let evict_kernels = || {
+            for (ew, eh) in [(337_u32, 301_u32), (339, 303), (341, 305), (343, 307)] {
+                let d = make(ew, eh, 7);
+                for _ in 0..2 {
+                    let _ = proc.preprocess(&[&d]).expect("evict");
+                }
+            }
+        };
+        evict_kernels();
+        let narrow = make(56, 1_681, 18);
+        let narrow_wire_cap = buffer_pool::allocation_capacity(56 * 1_680 * 3 * 2 * 2);
         let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        buffer_pool::recycle(Vec::with_capacity(tall_u8_cap));
-        let (tall_wire_cap, tall_unpooled_peak) = std::thread::scope(|s| {
+        buffer_pool::recycle(Vec::with_capacity(narrow_wire_cap));
+        let (narrow_res, narrow_held) = std::thread::scope(|s| {
             s.spawn(|| {
-                let (two, peak) =
-                    common::counting_alloc::peak_all(|| proc.preprocess(&[&tall]).expect("tall"));
-                let wire = buffer_pool::allocation_capacity(
-                    two.encoder_input.view().len() * EncoderDtype::BFloat16.element_size(),
-                );
-                (wire, peak)
-            })
-            .join()
-            .expect("tall peak thread")
-        });
-        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
-        buffer_pool::recycle(Vec::with_capacity(tall_wire_cap));
-        let (tall_res, tall_held) = std::thread::scope(|s| {
-            s.spawn(|| {
-                let _budget = common::counting_alloc::budget_all(tall_unpooled_peak);
+                let _budget = common::counting_alloc::budget_all(64 << 10);
                 let res = proc
-                    .preprocess_wire(&[&tall], EncoderDtype::BFloat16)
+                    .preprocess_wire(&[&narrow], EncoderDtype::BFloat16)
                     .expect("bf16");
                 drop(_budget);
                 let held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
                 (res, held)
             })
             .join()
+            .expect("narrow thread")
+        });
+        assert!(
+            matches!(narrow_res, Err(TransformError::ReserveRefused(_))),
+            "cold 56x1681 under 64 KiB must return ReserveRefused as on main, got {narrow_res:?}"
+        );
+        assert_eq!(narrow_held, narrow_wire_cap, "wire returned cleanly");
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after narrow");
+
+        // Evict cache again so cold 30x13000 is independent of process-wide cache state.
+        evict_kernels();
+        let tall = make(30, 13_000, 19);
+        let tall_wire_cap = buffer_pool::allocation_capacity(28 * 12_992 * 3 * 2 * 2);
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(tall_wire_cap));
+        let (tall_out, tall_held) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let out = proc
+                    .preprocess_wire(&[&tall], EncoderDtype::BFloat16)
+                    .expect("bf16")
+                    .expect("cold 30x13000 succeeds unpooled");
+                let held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                (out, held)
+            })
+            .join()
             .expect("tall thread")
         });
-        let tall_err = tall_res.expect_err("cold 30x13000 under unpooled peak must return error");
-        assert!(
-            matches!(tall_err, TransformError::ReserveRefused(_)),
-            "cold 30x13000 refusal must be ReserveRefused, got {tall_err:?}"
+        assert_eq!(
+            tall_held, 0,
+            "cold 30x13000 must leave 0 pooled resize buffers"
         );
-        assert_eq!(tall_held, tall_wire_cap, "wire returned cleanly on refusal");
-        assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after tall");
+        buffer_pool::recycle(
+            tall_out
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .expect("bf16"),
+        );
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+        // Verify counting_alloc window table ignores pre-entry frees and realloc charges delta.
+        let pre_entry = vec![1_u8; 64 << 10];
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let _budget = common::counting_alloc::budget_all(48 << 10);
+                let mut grow = Vec::<u8>::new();
+                grow.try_reserve_exact(32 << 10)
+                    .expect("32 KiB fits 48 KiB");
+                grow.resize(32 << 10, 7);
+                drop(pre_entry);
+                // Pre-entry 64 KiB free must not lower window count; 32->44 KiB realloc fits.
+                grow.try_reserve_exact(12 << 10)
+                    .expect("44 KiB fits 48 KiB");
+                grow.resize(44 << 10, 9);
+                // 44->64 KiB exceeds 48 KiB and keeps the 44 KiB charge on refusal.
+                assert!(grow.try_reserve_exact(20 << 10).is_err());
+                assert!(Vec::<u8>::new().try_reserve_exact(8 << 10).is_err());
+            })
+            .join()
+            .expect("window check thread");
+        });
 
         // Horizontal-only (21,845x28) and vertical-only (28x21,845) self-calibrated pins:
         // unpooled fits budget; pooled refuses fallibly (BandScratch on horiz; SplitTaps/ChunkTaps
@@ -831,4 +877,363 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
             assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after {label}");
         }
     }
+}
+
+/// Fail-kth sweep (`min_size = 1`) across 8 shapes and host SIMD arms (AVX2, AVX-512, portable);
+/// exempts only pre-take (`plans`, `WireWriter`, vecs) and 6 post-resize metadata allocations.
+#[test]
+fn muse_spark_pooled_resize_fail_kth_sweep() {
+    use llm_multimodal::{
+        registry::{ModelMetadata, ModelRegistry, Tokenizer},
+        types::Modality,
+        vision::{PreProcessorConfig, TransformError},
+    };
+    use serde_json::Value;
+
+    struct NoopTokenizer;
+    impl Tokenizer for NoopTokenizer {
+        fn token_to_id(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn id_to_token(&self, _: u32) -> Option<String> {
+            None
+        }
+        fn encode_text(&self, _: &str) -> Option<Vec<u32>> {
+            None
+        }
+    }
+
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert_eq!(
+        configure_parallelism(Parallelism::Inline),
+        Ok(()),
+        "fail-kth sweep injects deterministic single-thread allocation failures"
+    );
+
+    let default_proc: Box<dyn VisionPreProcessor> = Box::new(MuseSparkVisionProcessor::new());
+    // 121 merged tokens (11x11 -> 308x308 = 284,592 B >= 256 KiB) lets 1484x1484 hit the
+    // >4.7x long-tap width kernel (`groups = 8 > 6`) at ~2.2 MP so debug runs stay fast.
+    let compact_cfg =
+        PreProcessorConfig::from_json(r#"{"max_image_tokens": 121}"#).expect("compact cfg");
+    let compact_proc = ModelRegistry::new()
+        .lookup(&ModelMetadata {
+            model_id: "muse-spark",
+            tokenizer: &NoopTokenizer,
+            config: &Value::Null,
+        })
+        .expect("muse_spark spec")
+        .vision_processor(&Value::Null, &compact_cfg, Modality::Image)
+        .expect("compact muse_spark processor");
+    let make = |w: u32, h: u32, seed: u8| {
+        let n = w as usize * h as usize * 3;
+        let mut raw = vec![seed.wrapping_mul(37).wrapping_add(13); n];
+        let mut i = 0;
+        while i < n {
+            raw[i] = ((i >> 6) as u8).wrapping_mul(29).wrapping_add(seed);
+            i += 67;
+        }
+        DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, raw).expect("rgb"))
+    };
+    let evict_kernels = || {
+        for (ew, eh) in [(30_u32, 30_u32), (31, 31), (32, 32), (33, 33)] {
+            let d = make(ew, eh, 5);
+            for _ in 0..2 {
+                let _ = default_proc.preprocess(&[&d]).expect("evict");
+            }
+        }
+    };
+    // Host-calibrate the exact pre-take + post-resize exempt allocation sequence from an aligned
+    // 308x308 request (no resize, no pooled resize span, so no growth site can slip onto it).
+    #[cfg(target_arch = "x86_64")]
+    let calibrate_dry = |batch: bool| -> Vec<usize> {
+        let imgs: Vec<DynamicImage> = if batch {
+            vec![make(308, 308, 11), make(308, 308, 12)]
+        } else {
+            vec![make(308, 308, 10)]
+        };
+        let refs: Vec<&DynamicImage> = imgs.iter().collect();
+        let seed_out = default_proc
+            .preprocess_wire(&refs, EncoderDtype::BFloat16)
+            .expect("bf16")
+            .expect("dry seed");
+        let dry_wire = seed_out
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("bf16");
+        let dry_wire_cap = buffer_pool::allocation_capacity(dry_wire.len());
+        buffer_pool::recycle(dry_wire);
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(dry_wire_cap));
+        let (dry_out, dry_sizes, dry_seen) = std::thread::scope(|s| {
+            s.spawn(|| {
+                common::counting_alloc::record_all(|| {
+                    default_proc
+                        .preprocess_wire(&refs, EncoderDtype::BFloat16)
+                        .expect("bf16")
+                        .expect("dry calibration")
+                })
+            })
+            .join()
+            .expect("dry calibration thread")
+        });
+        buffer_pool::recycle(
+            dry_out
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .expect("bf16"),
+        );
+        let dry_held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        assert_eq!(
+            dry_held, dry_wire_cap,
+            "aligned calibration request must hold only wire (no pooled resize span)"
+        );
+        assert!(
+            dry_seen <= dry_sizes.len() && dry_seen > 0,
+            "dry calibration must fit in recorder (seen={dry_seen})"
+        );
+        let recorded = dry_sizes[..dry_seen].to_vec();
+        assert!(
+            recorded.iter().all(|&sz| sz < buffer_pool::SMALLEST),
+            "aligned calibration must contain no frame-sized allocation: {recorded:?}"
+        );
+        recorded
+    };
+    #[cfg(target_arch = "x86_64")]
+    let (dry_single, dry_batch) = (calibrate_dry(false), calibrate_dry(true));
+
+    let shapes: [(&str, &dyn VisionPreProcessor, Vec<DynamicImage>, bool); 8] = [
+        (
+            "groups_30x4004",
+            &*default_proc,
+            vec![make(30, 4_004, 1)],
+            false,
+        ),
+        (
+            "groups_17x4096",
+            &*default_proc,
+            vec![make(17, 4_096, 2)],
+            false,
+        ),
+        (
+            "cold_56x1681",
+            &*default_proc,
+            vec![make(56, 1_681, 3)],
+            false,
+        ),
+        (
+            "both_480x360",
+            &*default_proc,
+            vec![make(480, 360, 4)],
+            false,
+        ),
+        (
+            "vert_308x300",
+            &*default_proc,
+            vec![make(308, 300, 5)],
+            false,
+        ),
+        (
+            "horiz_300x308",
+            &*default_proc,
+            vec![make(300, 308, 6)],
+            false,
+        ),
+        (
+            "batch2_315x300",
+            &*default_proc,
+            vec![make(315, 300, 7), make(315, 300, 8)],
+            true,
+        ),
+        (
+            "long_1484x1484",
+            &*compact_proc,
+            vec![make(1_484, 1_484, 9)],
+            false,
+        ),
+    ];
+
+    let mut total_calls = 0_usize;
+    for (label, proc, imgs, is_batch) in &shapes {
+        let refs: Vec<&DynamicImage> = imgs.iter().collect();
+        // Reference unpooled bytes, then evict so the shape starts guaranteed cold.
+        let want = {
+            let two = proc.preprocess(&refs).expect("two-pass ref");
+            let view = two.encoder_input.view();
+            let mut buf = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+            view.write_into(EncoderDtype::BFloat16, &mut buf)
+                .expect("write_into");
+            buf
+        };
+        let wire_cap = buffer_pool::allocation_capacity(want.len());
+        evict_kernels();
+
+        // Cold call must stay unpooled (0 pooled resize buffers left in pool).
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(wire_cap));
+        let cold_out = proc
+            .preprocess_wire(&refs, EncoderDtype::BFloat16)
+            .expect("bf16")
+            .expect("cold call succeeds");
+        let cold_bytes = cold_out
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("bf16");
+        assert_eq!(cold_bytes, want, "{label}: cold bytes match unpooled");
+        buffer_pool::recycle(cold_bytes);
+        let cold_held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        assert_eq!(
+            cold_held, wire_cap,
+            "{label}: cold call must not take pooled resize buffers"
+        );
+
+        // Promote into KEPT_KERNELS (singles need a 2nd hit; same-size batches promoted on call 1),
+        // then run one warm pooled call so BufferPool's internal class Vecs have capacity before
+        // recording the exact steady-state allocation sequence.
+        if !is_batch {
+            let _ = proc.preprocess(&refs).expect("promote kernel");
+        }
+        {
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            buffer_pool::recycle(Vec::with_capacity(wire_cap));
+            let seed = proc
+                .preprocess_wire(&refs, EncoderDtype::BFloat16)
+                .expect("bf16")
+                .expect("seed pool classes");
+            buffer_pool::recycle(
+                seed.encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .expect("bf16"),
+            );
+        }
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(wire_cap));
+        let (warm_out, sizes, seen) = std::thread::scope(|s| {
+            s.spawn(|| {
+                common::counting_alloc::record_all(|| {
+                    proc.preprocess_wire(&refs, EncoderDtype::BFloat16)
+                        .expect("bf16")
+                        .expect("warm call succeeds")
+                })
+            })
+            .join()
+            .expect("warm probe thread")
+        });
+        let warm_bytes = warm_out
+            .encoder_input
+            .into_bytes_as(EncoderDtype::BFloat16)
+            .expect("bf16");
+        assert_eq!(warm_bytes, want, "{label}: warm bytes match unpooled");
+        buffer_pool::recycle(warm_bytes);
+        let warm_held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        #[cfg(target_arch = "x86_64")]
+        assert!(
+            warm_held > wire_cap,
+            "{label}: cached call must pool on x86-64 (held={warm_held}, wire={wire_cap})"
+        );
+        #[cfg(not(target_arch = "x86_64"))]
+        assert_eq!(warm_held, wire_cap, "{label}: non-x86 stays unpooled");
+
+        // Warm fail-kth sweep on x86-64 at min_size = 1 across every allocation in the pooled
+        // resize span (between the calibrated pre-take and post-resize slices). On non-x86, verify
+        // wire refusal.
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (sizes, seen);
+            let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+            let res = std::thread::scope(|s| {
+                s.spawn(|| {
+                    let _guard = common::counting_alloc::refuse(wire_cap);
+                    proc.preprocess_wire(&refs, EncoderDtype::BFloat16)
+                        .expect("bf16")
+                })
+                .join()
+                .expect("non-x86 wire refusal thread")
+            });
+            assert!(matches!(res, Err(TransformError::ReserveRefused(_))));
+            assert_eq!(
+                buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet(),
+                0
+            );
+            total_calls += 1;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let dry = if *is_batch { &dry_batch } else { &dry_single };
+            let pre_exempt = sizes[..seen]
+                .iter()
+                .position(|&sz| sz >= buffer_pool::SMALLEST)
+                .expect("pooled frame take");
+            assert!(
+                pre_exempt <= dry.len(),
+                "{label}: pre-take {pre_exempt} > dry {} (sizes={:?}, dry={dry:?})",
+                dry.len(),
+                &sizes[..seen]
+            );
+            let (pre_sites, post_sites) = dry.split_at(pre_exempt);
+            assert_eq!(
+                &sizes[..pre_exempt],
+                pre_sites,
+                "{label}: pre-take sites must match calibrated aligned prefix"
+            );
+            assert!(
+                seen <= sizes.len() && seen > pre_sites.len() + post_sites.len(),
+                "{label}: pooled resize span must be non-empty (seen={seen}, exempt={})",
+                dry.len()
+            );
+            assert_eq!(
+                &sizes[seen - post_sites.len()..seen],
+                post_sites,
+                "{label}: post-resize tail must match calibrated aligned suffix"
+            );
+            for k in (pre_sites.len() + 1)..=(seen - post_sites.len()) {
+                let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                buffer_pool::recycle(Vec::with_capacity(wire_cap));
+                let (res, hit_sz, held_after) = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let _guard = common::counting_alloc::fail_nth_above(k, 1);
+                        let res = proc
+                            .preprocess_wire(&refs, EncoderDtype::BFloat16)
+                            .expect("bf16");
+                        let hit = common::counting_alloc::fail_nth_hit_size();
+                        drop(_guard);
+                        let res = res.map(|out| {
+                            let bytes = out
+                                .encoder_input
+                                .into_bytes_as(EncoderDtype::BFloat16)
+                                .expect("bf16");
+                            let ok = bytes == want;
+                            buffer_pool::recycle(bytes);
+                            ok
+                        });
+                        let held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                        (res, hit, held)
+                    })
+                    .join()
+                    .expect("fail-kth thread")
+                });
+                total_calls += 1;
+                assert!(hit_sz > 0, "{label} k={k}: expected allocation hit");
+                match res {
+                    Ok(matches) => assert!(matches, "{label} k={k} ({hit_sz}B): bytes differ"),
+                    Err(TransformError::ReserveRefused(_)) => {}
+                    Err(other) => panic!("{label} k={k} ({hit_sz}B): unexpected {other:?}"),
+                }
+                assert!(
+                    held_after >= wire_cap,
+                    "{label} k={k} ({hit_sz}B): wire lost (held={held_after}, wire={wire_cap})"
+                );
+                assert_eq!(
+                    buffer_pool::trim_if_quiet(),
+                    0,
+                    "{label} k={k}: pool drains"
+                );
+            }
+        }
+    }
+    assert!(
+        total_calls >= shapes.len(),
+        "sweep must execute every shape"
+    );
 }
