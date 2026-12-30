@@ -21,7 +21,8 @@ pub enum WorkerError {
     #[error("Network error for worker {}: {error}", shown(.url))]
     NetworkError { url: String, error: String },
 
-    /// Failed on the wire; charged against the worker.
+    /// A gRPC dial or engine ask that failed on the wire, which the gateway charges. ZMQ and HTTP
+    /// setup errors (no connector, an unfinished handshake, a client build) reuse it uncharged.
     #[error("Connection failed for worker {}: {reason}", shown(.url))]
     ConnectionFailed { url: String, reason: String },
 

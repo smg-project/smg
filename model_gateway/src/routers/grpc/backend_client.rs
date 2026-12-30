@@ -34,7 +34,7 @@ use smg_worker::{
         FailedConnects, HealthAnswer, LoadRecordStream, LoadSource, ZmqLink,
     },
     identity::{
-        basic::{ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
+        basic::{ConnectionMode, ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
         builder,
         endpoint::Endpoint,
         error::{WorkerError, WorkerResult},
@@ -1187,8 +1187,8 @@ pub(crate) fn record_sglang_encode_outcome(
 /// Dispatch one SGLang `Encode` RPC to `worker` and record its circuit-breaker outcome (through
 /// `charges`) and worker error metric once the call resolves.
 ///
-/// Only failed dials ([`WorkerError::ConnectionFailed`]) charge the breaker or error counter;
-/// refused connects, wrong backend types, and dropped futures leave the worker uncharged.
+/// Only failed gRPC dials ([`WorkerError::ConnectionFailed`]) charge the breaker or error counter;
+/// refused connects, non-gRPC workers, wrong backend types, and dropped futures stay uncharged.
 pub(crate) async fn send_sglang_encode_rpc(
     worker: &dyn Worker,
     request: sglang_encoder::EncodeRequest,
@@ -1206,7 +1206,9 @@ pub(crate) async fn send_sglang_encode_rpc(
             return outcome;
         }
         Err(err) => {
-            if !matches!(err, WorkerError::ConnectionFailed { .. }) {
+            if *worker.connection_mode() != ConnectionMode::Grpc
+                || !matches!(err, WorkerError::ConnectionFailed { .. })
+            {
                 return Err(EncodeDispatchFailure::LocalRefusal(err.to_string()));
             }
             let outcome = Err(EncodeDispatchFailure::Transport(err.to_string()));
@@ -1422,7 +1424,7 @@ pub(crate) mod tests {
             resilience::ResolvedResilience,
         },
         identity::{
-            basic::{ConnectionMode, WorkerMetadata, WorkerType},
+            basic::{WorkerMetadata, WorkerType},
             error::WorkerResult,
         },
         test_support::{no_health_check, NoEngine, RefusedAddress},
@@ -2093,10 +2095,12 @@ pub(crate) mod tests {
             NoTls,
             Retryable(&'static [u16]),
             Cap503,
+            ZmqNoConnector,
+            ZmqPending,
             Custom(fn(&str) -> WorkerError),
         }
 
-        let cases: [(&str, Kind, Option<u64>, CircuitState); 9] = [
+        let cases: [(&str, Kind, Option<u64>, CircuitState); 11] = [
             ("plain", Kind::Plain, Some(2), CircuitState::Open),
             ("wrapped", Kind::Wrapped, Some(2), CircuitState::Open),
             ("no-tls", Kind::NoTls, None, CircuitState::Closed),
@@ -2119,6 +2123,13 @@ pub(crate) mod tests {
                 CircuitState::Open,
             ),
             ("cap-503", Kind::Cap503, Some(2), CircuitState::Open),
+            (
+                "zmq-no-connector",
+                Kind::ZmqNoConnector,
+                None,
+                CircuitState::Closed,
+            ),
+            ("zmq-pending", Kind::ZmqPending, None, CircuitState::Closed),
             (
                 "operation-failed",
                 Kind::Custom(|url| WorkerError::OperationFailed {
@@ -2155,29 +2166,70 @@ pub(crate) mod tests {
                     Kind::Cap503 => {
                         resilience.capacity_status_codes = [503].into_iter().collect();
                     }
-                    Kind::Plain | Kind::Wrapped | Kind::NoTls | Kind::Custom(_) => {}
+                    Kind::Plain
+                    | Kind::Wrapped
+                    | Kind::NoTls
+                    | Kind::ZmqNoConnector
+                    | Kind::ZmqPending
+                    | Kind::Custom(_) => {}
                 }
-                let inner: Arc<dyn Worker> = Arc::new(
-                    BasicWorkerBuilder::new(format!("{scheme}://127.0.0.1:{}", closed.port()))
+                let inner: Arc<dyn Worker> = if matches!(kind, Kind::ZmqNoConnector) {
+                    Arc::new(
+                        <builder::BasicWorkerBuilder>::new(format!(
+                            "tcp://127.0.0.1:{}",
+                            closed.port()
+                        ))
                         .worker_type(WorkerType::Encode)
-                        .connection_mode(ConnectionMode::Grpc)
+                        .connection_mode(ConnectionMode::Zmq)
                         .runtime_type(RuntimeType::Sglang)
                         .resilience(resilience)
                         .circuit_breaker_config(encode_cb(2, Duration::from_secs(60)))
                         .health_config(no_health_check())
                         .build(),
-                );
+                    )
+                } else {
+                    let mode = if matches!(kind, Kind::ZmqPending) {
+                        ConnectionMode::Zmq
+                    } else {
+                        ConnectionMode::Grpc
+                    };
+                    let url = if matches!(kind, Kind::ZmqPending) {
+                        format!("tcp://127.0.0.1:{}", closed.port())
+                    } else {
+                        format!("{scheme}://127.0.0.1:{}", closed.port())
+                    };
+                    Arc::new(
+                        BasicWorkerBuilder::new(url)
+                            .worker_type(WorkerType::Encode)
+                            .connection_mode(mode)
+                            .runtime_type(RuntimeType::Sglang)
+                            .resilience(resilience)
+                            .circuit_breaker_config(encode_cb(2, Duration::from_secs(60)))
+                            .health_config(no_health_check())
+                            .build(),
+                    )
+                };
                 let worker: Arc<dyn Worker> = match kind {
                     Kind::Wrapped => without_runtime_state(Arc::clone(&inner)),
                     Kind::Custom(make_err) => Arc::new(FixedConnectErrorWorker {
                         inner: Arc::clone(&inner),
                         make_err,
                     }),
-                    Kind::Plain | Kind::NoTls | Kind::Retryable(_) | Kind::Cap503 => {
-                        Arc::clone(&inner)
-                    }
+                    Kind::Plain
+                    | Kind::NoTls
+                    | Kind::Retryable(_)
+                    | Kind::Cap503
+                    | Kind::ZmqNoConnector
+                    | Kind::ZmqPending => Arc::clone(&inner),
                 };
-                assert!(send_encode(worker.as_ref(), "first").await.is_err());
+                let first = send_encode(worker.as_ref(), "first").await;
+                assert!(first.is_err(), "{label} #1");
+                if errors.is_none() {
+                    assert!(
+                        matches!(first, Err(EncodeDispatchFailure::LocalRefusal(_))),
+                        "{label} #1: {first:?}"
+                    );
+                }
                 assert_eq!(
                     inner.circuit_breaker_state(),
                     CircuitState::Closed,
@@ -2185,9 +2237,17 @@ pub(crate) mod tests {
                 );
                 assert!(send_encode(worker.as_ref(), "second").await.is_err());
                 assert_eq!(inner.circuit_breaker_state(), breaker, "{label} #2");
+                inner.abort_background_tasks();
             });
-            let counted = encode_error_count(&rendered, metrics_labels::ERROR_BACKEND);
-            assert_eq!(counted, errors, "{label}:\n{rendered}");
+            if errors.is_none() {
+                assert!(
+                    !rendered.contains("smg_worker_errors_total{"),
+                    "{label}:\n{rendered}"
+                );
+            } else {
+                let counted = encode_error_count(&rendered, metrics_labels::ERROR_BACKEND);
+                assert_eq!(counted, errors, "{label}:\n{rendered}");
+            }
         }
     }
 
