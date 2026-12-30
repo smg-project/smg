@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc};
 use axum::http::StatusCode;
 use bytes::Bytes;
 use openai_protocol::model_card::ModelCard;
-use smg_worker::identity::basic::Worker;
+use smg_worker::identity::basic::{ConnectionMode, Worker};
 
 use super::*;
 use crate::routers::grpc::backend_client::BasicWorkerBuilder;
@@ -23,6 +23,7 @@ fn labeled_worker(url: &str, model: &str, labels: &[(&str, &str)]) -> Arc<dyn Wo
         .collect();
     Arc::new(
         BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Grpc)
             .model(ModelCard::new(model))
             .labels(labels)
             .build(),
@@ -106,128 +107,208 @@ fn render_sets_json_or_plain_text() {
     );
 }
 
-#[test]
-fn resolve_family_uses_each_cards_own_identity_on_multi_model_workers() {
-    use openai_protocol::worker::WorkerModels;
+async fn register_local_for_transcription(
+    app: &Arc<crate::app_context::AppContext>,
+    url: &str,
+    mode: ConnectionMode,
+    cards: Vec<ModelCard>,
+    discovered: &[(&str, &str)],
+) -> Arc<dyn Worker> {
+    use openai_protocol::worker::{WorkerModels, WorkerSpec};
+    use smg_worker::{
+        jobs::WorkerJobAsker,
+        test_support::labels_of,
+        workflow::{CreateLocalWorkerStep, WorkerKind},
+    };
+    use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
 
-    let with_labels =
-        |url: &str, cards: Vec<ModelCard>, labels: &[(&str, &str)]| -> Arc<dyn Worker> {
-            let labels: HashMap<String, String> = labels
-                .iter()
-                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-                .collect();
-            Arc::new(
-                BasicWorkerBuilder::new(url)
-                    .models(WorkerModels::from(cards))
-                    .labels(labels)
-                    .build(),
-            )
-        };
-    let qwen_label = &[("model_path", "/models/qwen3_asr_1.7b")];
+    use crate::{
+        server::http_client,
+        workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data},
+    };
 
-    // X: secondary card of another family (stated hf_model_type) beats primary, labels, and id.
-    let case_x = WorkerRegistry::new();
-    case_x
-        .register(with_labels(
-            "grpc://asr-x:9000",
-            vec![
-                ModelCard::new("Qwen/Qwen3-ASR-1.7B"),
-                ModelCard::new("speech-nemotron").with_hf_model_type("nemotron3_5_transcribe"),
-                ModelCard::new("qwen3-asr-aliased-nemotron")
-                    .with_hf_model_type("nemotron3_5_transcribe"),
-            ],
-            qwen_label,
-        ))
-        .unwrap();
+    let mut spec = WorkerSpec::new(url);
+    spec.models = WorkerModels::from(cards);
+    let mut data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(app),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(mode);
+    if mode == ConnectionMode::Http {
+        data.http_client_handle = Some(Arc::new(http_client()));
+    }
+    data.discovered_labels = labels_of(discovered);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
     assert_eq!(
-        resolve_family(&case_x, "speech-nemotron").map(TranscriptionFamily::name),
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+    let worker = Arc::clone(&ctx.data.actual_workers.as_ref().unwrap()[0]);
+    app.worker_registry.register(Arc::clone(&worker)).unwrap();
+    worker
+}
+
+fn transcription_app() -> Arc<crate::app_context::AppContext> {
+    use crate::{app_context::testing::app_context_for_tests, config::RouterConfig};
+
+    app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()))
+}
+
+#[tokio::test]
+async fn resolve_family_ignores_label_filled_model_type_on_multi_model_local_workers() {
+    let qwen_labels = &[
+        ("model_type", "qwen3_asr"),
+        ("model_path", "/models/qwen3_asr_1.7b"),
+    ];
+
+    let app = transcription_app();
+    let worker = register_local_for_transcription(
+        &app,
+        "grpc://asr-multi:9000",
+        ConnectionMode::Grpc,
+        vec![
+            ModelCard::new("Qwen/Qwen3-ASR-1.7B"),
+            ModelCard::new("nvidia/Nemotron-3.5-Transcribe"),
+            ModelCard::new("speech-untyped"),
+            ModelCard::new("speech-nemotron").with_hf_model_type("nemotron3_5_transcribe"),
+            ModelCard::new("qwen3-asr-override").with_hf_model_type("nemotron3_5_transcribe"),
+        ],
+        qwen_labels,
+    )
+    .await;
+    assert_eq!(
+        worker.models()[1].hf_model_type.as_deref(),
+        Some("qwen3_asr")
+    );
+    assert_eq!(
+        worker.models()[2].hf_model_type.as_deref(),
+        Some("qwen3_asr")
+    );
+    let reg = &app.worker_registry;
+    assert_eq!(
+        resolve_family(reg, "Qwen/Qwen3-ASR-1.7B").map(TranscriptionFamily::name),
+        Some("Qwen3-ASR")
+    );
+    assert_eq!(
+        resolve_family(reg, "nvidia/Nemotron-3.5-Transcribe").map(TranscriptionFamily::name),
+        Some("Nemotron-3.5-Transcribe")
+    );
+    assert!(resolve_family(reg, "speech-untyped").is_none());
+    assert_eq!(
+        resolve_family(reg, "speech-nemotron").map(TranscriptionFamily::name),
         Some("Nemotron-3.5-Transcribe")
     );
     assert_eq!(
-        resolve_family(&case_x, "qwen3-asr-aliased-nemotron").map(TranscriptionFamily::name),
+        resolve_family(reg, "qwen3-asr-override").map(TranscriptionFamily::name),
         Some("Nemotron-3.5-Transcribe")
     );
 
-    // Y: secondary card of the same family with stated type and no worker labels.
-    let case_y_same = WorkerRegistry::new();
-    case_y_same
-        .register(with_labels(
-            "grpc://asr-y1:9000",
+    let rev = transcription_app();
+    register_local_for_transcription(
+        &rev,
+        "grpc://asr-rev:9000",
+        ConnectionMode::Grpc,
+        vec![
+            ModelCard::new("nvidia/Nemotron-3.5-Transcribe"),
+            ModelCard::new("Qwen/Qwen3-ASR-1.7B"),
+        ],
+        &[("model_type", "nemotron3_5_transcribe")],
+    )
+    .await;
+    assert_eq!(
+        resolve_family(&rev.worker_registry, "Qwen/Qwen3-ASR-1.7B").map(TranscriptionFamily::name),
+        Some("Qwen3-ASR")
+    );
+
+    for (url, primary) in [
+        ("grpc://asr-y1:9000", "Qwen/Qwen3-ASR-1.7B"),
+        ("grpc://asr-y2:9000", "chat-primary"),
+    ] {
+        let app_y = transcription_app();
+        register_local_for_transcription(
+            &app_y,
+            url,
+            ConnectionMode::Grpc,
             vec![
-                ModelCard::new("Qwen/Qwen3-ASR-1.7B"),
+                ModelCard::new(primary),
                 ModelCard::new("speech-prod").with_hf_model_type("qwen3_asr"),
             ],
             &[],
-        ))
-        .unwrap();
-    assert_eq!(
-        resolve_family(&case_y_same, "speech-prod").map(TranscriptionFamily::name),
-        Some("Qwen3-ASR")
-    );
-    let case_y_other_primary = WorkerRegistry::new();
-    case_y_other_primary
-        .register(with_labels(
-            "grpc://asr-y2:9000",
-            vec![
-                ModelCard::new("chat-primary"),
-                ModelCard::new("speech-prod").with_hf_model_type("qwen3_asr"),
-            ],
-            &[],
-        ))
-        .unwrap();
-    assert_eq!(
-        resolve_family(&case_y_other_primary, "speech-prod").map(TranscriptionFamily::name),
-        Some("Qwen3-ASR")
-    );
+        )
+        .await;
+        assert_eq!(
+            resolve_family(&app_y.worker_registry, "speech-prod").map(TranscriptionFamily::name),
+            Some("Qwen3-ASR")
+        );
+    }
 
-    // Z: secondary card whose ID names another family beats primary and labels.
-    let case_z = WorkerRegistry::new();
-    case_z
-        .register(with_labels(
-            "grpc://asr-z:9000",
-            vec![
-                ModelCard::new("Qwen/Qwen3-ASR-1.7B"),
-                ModelCard::new("nvidia/Nemotron-3.5-Transcribe"),
-            ],
-            qwen_label,
-        ))
-        .unwrap();
+    let single = transcription_app();
+    register_local_for_transcription(
+        &single,
+        "grpc://asr-single:9000",
+        ConnectionMode::Grpc,
+        vec![ModelCard::new("asr-prod")],
+        qwen_labels,
+    )
+    .await;
     assert_eq!(
-        resolve_family(&case_z, "nvidia/Nemotron-3.5-Transcribe").map(TranscriptionFamily::name),
+        resolve_family(&single.worker_registry, "asr-prod").map(TranscriptionFamily::name),
+        Some("Qwen3-ASR")
+    );
+}
+
+#[tokio::test]
+async fn resolve_family_keeps_label_fallback_for_duplicate_cards_of_one_model() {
+    let dup = transcription_app();
+    let dup_worker = register_local_for_transcription(
+        &dup,
+        "grpc://asr-dup:9000",
+        ConnectionMode::Grpc,
+        vec![ModelCard::new("speech"), ModelCard::new("speech")],
+        &[("model_path", "/models/qwen3_asr_1.7b")],
+    )
+    .await;
+    assert_eq!(dup_worker.models().len(), 2);
+    assert_eq!(
+        resolve_family(&dup.worker_registry, "speech").map(TranscriptionFamily::name),
+        Some("Qwen3-ASR")
+    );
+}
+
+#[tokio::test]
+async fn resolve_family_consults_only_grpc_regular_workers() {
+    let mixed = transcription_app();
+    register_local_for_transcription(
+        &mixed,
+        "http://asr-http:8000",
+        ConnectionMode::Http,
+        vec![
+            ModelCard::new("speech-prod").with_hf_model_type("qwen3_asr"),
+            ModelCard::new("speech-http-only").with_hf_model_type("qwen3_asr"),
+            ModelCard::new("Qwen/Qwen3-ASR-1.7B"),
+        ],
+        &[],
+    )
+    .await;
+    register_local_for_transcription(
+        &mixed,
+        "grpc://asr-grpc:9000",
+        ConnectionMode::Grpc,
+        vec![ModelCard::new("speech-prod")],
+        &[("model_path", "/models/nemotron3_5_transcribe")],
+    )
+    .await;
+    assert_eq!(
+        resolve_family(&mixed.worker_registry, "speech-prod").map(TranscriptionFamily::name),
         Some("Nemotron-3.5-Transcribe")
     );
+    assert!(resolve_family(&mixed.worker_registry, "speech-http-only").is_none());
     assert_eq!(
-        resolve_family(&case_z, "Qwen/Qwen3-ASR-1.7B").map(TranscriptionFamily::name),
-        Some("Qwen3-ASR")
-    );
-
-    // Refused: untyped secondary with non-identifying ID never inherits primary or labels.
-    let refused = WorkerRegistry::new();
-    refused
-        .register(with_labels(
-            "grpc://asr-refused:9000",
-            vec![
-                ModelCard::new("Qwen/Qwen3-ASR-1.7B"),
-                ModelCard::new("speech-untyped"),
-                ModelCard::new("chat-secondary").with_hf_model_type("llama"),
-            ],
-            qwen_label,
-        ))
-        .unwrap();
-    assert!(resolve_family(&refused, "speech-untyped").is_none());
-    assert!(resolve_family(&refused, "chat-secondary").is_none());
-
-    // Single-card worker still uses its labels and primary ID.
-    let single = WorkerRegistry::new();
-    single
-        .register(labeled_worker(
-            "grpc://asr-single:9000",
-            "asr-prod",
-            qwen_label,
-        ))
-        .unwrap();
-    assert_eq!(
-        resolve_family(&single, "asr-prod").map(TranscriptionFamily::name),
+        resolve_family(&mixed.worker_registry, "Qwen/Qwen3-ASR-1.7B")
+            .map(TranscriptionFamily::name),
         Some("Qwen3-ASR")
     );
 }
@@ -244,6 +325,7 @@ fn resolve_family_reads_precomputed_snapshot_without_scanning_workers_and_update
     let metadata_reads = Arc::new(AtomicUsize::new(0));
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://asr-counted:9000")
+            .connection_mode(ConnectionMode::Grpc)
             .models(WorkerModels::from(vec![
                 ModelCard::new("Qwen/Qwen3-ASR-1.7B"),
                 ModelCard::new("speech-prod").with_hf_model_type("qwen3_asr"),
@@ -273,6 +355,7 @@ fn resolve_family_reads_precomputed_snapshot_without_scanning_workers_and_update
 
     let replacement: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://asr-counted:9000")
+            .connection_mode(ConnectionMode::Grpc)
             .models(WorkerModels::from(vec![
                 ModelCard::new("Qwen/Qwen3-ASR-1.7B"),
                 ModelCard::new("speech-prod").with_hf_model_type("nemotron3_5_transcribe"),

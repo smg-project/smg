@@ -300,8 +300,9 @@ impl Generation for ModelWorkerSnapshot {
 
     fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
         let mut snapshot = Self::new(Arc::clone(members));
+        let pool = snapshot.pool(RoutingPool::GrpcPipelineRegular);
         let of = |w: &Arc<dyn Worker>| family_for_worker(w.as_ref(), model_id);
-        snapshot.transcription_family = members.iter().filter_map(of).min();
+        snapshot.transcription_family = pool.iter().filter_map(of).min();
         Some(snapshot)
     }
 
