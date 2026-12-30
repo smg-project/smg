@@ -40,7 +40,8 @@ use crate::{
         decision_engine::{DecideOutcome, HeldDecision},
         framework::admission::{
             put_out::{Carried, Handoff, List, Listed},
-            suppress_in_flight_decrement, Admitted, LoadLimits, Part, DECODES, FIRST,
+            suppress_in_flight_decrement, Admitted, DeferredPayloads, LoadDefer, LoadLimits, Part,
+            DECODES, FIRST,
         },
         lease_events,
         view::WorkerId,
@@ -689,6 +690,8 @@ impl InProcess {
     #[cold]
     #[inline(never)]
     fn put_back(&self, room: &LoadLimits, listed: &Listed) -> Unplaced {
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let filed = listed.back(|| {
             let model = room.put_out_list()?.model();
             let (band, pools) = (listed.band(), listed.pools());
@@ -817,6 +820,8 @@ impl InProcess {
             _ => (false, 0),
         };
         self.note_upkeep(faults);
+        let mut payloads = DeferredPayloads::default();
+        let _load_defer = LoadDefer::enter(&mut payloads);
         let mut wakes = None;
         let (owes, deferred) = {
             let mut state = listed.lock_handoff();
