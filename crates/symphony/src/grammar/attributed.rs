@@ -172,7 +172,8 @@ fn string_attribute_calls(
 }
 
 /// DSML encoders write a blank line inside an empty invoke (`">\n\n</...invoke>`), which the
-/// checkpoints' tokenizers merge into a single `">\n\n` token.
+/// checkpoints' tokenizers merge into a single `">\n\n` token. A sequence, not an `or` beside the
+/// arguments: xgrammar 0.1.33 refuses an `or` that mixes limited and unlimited arms.
 fn allow_blank_line(arguments: Grammar) -> Grammar {
     let newline = || Grammar::Optional(Box::new(Grammar::ConstString("\n".to_string())));
     match arguments {
