@@ -1,16 +1,6 @@
-//! Each controller replica and each gateway deciding locally follows its own registry.
-//!
-//! Rows registered by control call keep the call's event signal even when the active
-//! generation reads no index. For discovered rows, `asks_events_under` uses the generation
-//! at write time. Changing generations alone does not update a standing stream. A host with
-//! its own door must write the row again for a changed signal to take effect.
-//!
-//! After each generation change the leader rewrites its own discovery rows whose signals
-//! changed. Every replica follows those writes. Enable rank 0 last and disable it first so
-//! the shared engine stream starts with all ranks' lanes in place.
-
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
+    mem,
     sync::{Arc, OnceLock, Weak},
 };
 
@@ -28,18 +18,46 @@ use tokio::{
 
 use super::{kv_tables::indexed_under, KvHost, Objects};
 
+/// Lower ranks go first, so an engine-shared collector opens rank 0's Events stream before upper
+/// ranks join.
+type Changes = BTreeMap<(Option<usize>, String), Change>;
+
+/// The stream changes that wait for a task of their engine, by its address.
+#[derive(Default)]
+struct Waiting {
+    changes: HashMap<String, Changes>,
+    /// Engines with a first change, or whose task ended.
+    ready: Vec<String>,
+}
+
+struct Change {
+    id: WorkerId,
+    worker: Arc<dyn Worker>,
+    ask: Ask,
+}
+
+/// Of two changes that wait for one worker, the greater does the work of both.
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Ask {
+    /// A worker registered or replaced.
+    Told,
+    /// Its signals moved, so a running stream may change its kind.
+    Signals,
+    /// Its events went off and on again, so its stream starts anew.
+    Reset,
+}
+
 /// A host's cache-event collector and the worker objects it follows.
 pub struct KvFeed<G: Generation> {
     collector: Arc<KvEventCollector<KvHost<G>>>,
     registry: Arc<WorkerRegistry<G>>,
     objects: Arc<Objects<G>>,
     /// The collector holds a separate weak reference to the sink.
-    loads: OnceLock<Weak<WorkerMonitor<G>>>,
+    loads: Arc<OnceLock<Weak<WorkerMonitor<G>>>>,
 }
 
 impl<G: Generation> KvFeed<G> {
-    /// [`Self::run`] starts the streams. The feed reads no store and indexes nothing without
-    /// [`Objects::with_kv_tables`].
+    /// A collector over the worker objects `objects`, which opens no stream until [`Self::run`].
     pub fn new(objects: Arc<Objects<G>>) -> Self {
         let registry = Arc::clone(objects.registry());
         let collector = Arc::new(KvEventCollector::new(Arc::new(KvHost::new(Arc::clone(
@@ -50,46 +68,71 @@ impl<G: Generation> KvFeed<G> {
             collector,
             registry,
             objects,
-            loads: OnceLock::new(),
+            loads: Arc::default(),
         }
     }
 
-    /// Only the first call counts. Keep the sink alive while it should receive stream records.
-    /// It can be the monitor or a host sink that forwards records to the monitor or drops them.
-    /// Setting the sink alone opens no streams.
+    /// Only the first call counts; keep the sink alive while it should receive stream records.
     pub fn set_load_sink<S: PushedLoadSink + 'static>(&self, sink: &Arc<S>) {
         self.collector.set_load_sink(sink);
     }
 
-    /// Call before [`Self::run`] since existing streams stay as is. Only the first call counts.
-    /// Unindexed gRPC workers can then stream loads alone if [`WorkerMonitor::loads_wanted`]
-    /// returns true. The controller sets this at bind on each replica. Standbys keep these
-    /// streams but drop their records until they lead.
+    /// Call before [`Self::run`] since existing streams stay as is; only the first call counts.
     pub fn set_loads_wanted(&self, monitor: &Arc<WorkerMonitor<G>>) {
         let _ = self.loads.set(Arc::downgrade(monitor));
     }
 
-    /// Follow the registry until `stop` is true or either channel closes, then end all streams.
-    /// Removals run separately and finish before stream shutdown. A removal panic propagates
-    /// when the loop joins its task.
-    /// An add runs in the loop. Waiting for a removal at the same address delays later events
-    /// and stop. Opening a row still being cleared at a different address waits in the stream
-    /// task. On a single-thread runtime that wait can block the loop and stop too. The collector
-    /// runs removal notifications on the blocking pool so cleanup can still finish.
+    /// Follows the registry until `stop` is true or either channel closes, then ends all streams.
+    /// Each engine's changes run in one task at a time, so a slow teardown holds up its engine alone.
     pub async fn run(&self, mut stop: watch::Receiver<bool>) {
+        let feed = Arc::new(Self {
+            collector: Arc::clone(&self.collector),
+            registry: Arc::clone(&self.registry),
+            objects: Arc::clone(&self.objects),
+            loads: Arc::clone(&self.loads),
+        });
         let mut told = HashSet::new();
         let mut removals = JoinSet::new();
+        let (mut waiting, mut running) = (Waiting::default(), HashSet::new());
+        let mut changes = JoinSet::new();
         // Take events before the whole read so a worker laid during it is heard.
         let mut events = self.registry.subscribe_events();
-        self.reconcile(&mut told, &mut removals).await;
+        let mut signals = self.objects.subscribe_event_signals();
+        let _ = self.objects.take_signals_reset();
+        self.reconcile(&mut told, &mut removals, &mut waiting);
         loop {
+            for engine in mem::take(&mut waiting.ready) {
+                if running.contains(&engine) {
+                    continue;
+                }
+                if let Some(started) = waiting.changes.remove(&engine) {
+                    running.insert(engine.clone());
+                    let feed = Arc::clone(&feed);
+                    changes.spawn(async move {
+                        feed.apply(started).await;
+                        engine
+                    });
+                }
+            }
             let event = tokio::select! {
                 _ = stop.wait_for(|stop| *stop) => break,
-                event = events.recv() => event,
+                changed = signals.changed() => if changed.is_ok() { None } else { break },
+                event = events.recv() => Some(event),
                 Some(ended) = removals.join_next() => {
                     reaped(ended);
                     continue;
                 }
+                Some(ended) = changes.join_next() => {
+                    if let Some(engine) = reaped(ended) {
+                        running.remove(&engine);
+                        waiting.ready.push(engine);
+                    }
+                    continue;
+                }
+            };
+            let Some(event) = event else {
+                self.reconcile_signals(&mut told, &mut waiting);
+                continue;
             };
             match event {
                 Ok(
@@ -100,16 +143,23 @@ impl<G: Generation> KvFeed<G> {
                         ..
                     },
                 ) => {
-                    self.tell(&worker_id, &worker).await;
                     told.insert(worker.url().to_owned());
+                    self.note(&mut waiting, worker_id, worker, Ask::Told);
                 }
                 Ok(WorkerEvent::Removed { worker, .. }) => {
                     self.removed(worker.url(), &mut told, &mut removals);
                 }
                 Ok(WorkerEvent::StatusChanged { .. }) => {}
-                Err(RecvError::Lagged(_)) => self.reconcile(&mut told, &mut removals).await,
+                Err(RecvError::Lagged(_)) => {
+                    self.reconcile(&mut told, &mut removals, &mut waiting);
+                }
                 Err(RecvError::Closed) => break,
             }
+        }
+        drop(signals);
+        let _ = self.objects.take_signals_reset();
+        while let Some(ended) = changes.join_next().await {
+            reaped(ended);
         }
         while let Some(ended) = removals.join_next().await {
             reaped(ended);
@@ -117,16 +167,76 @@ impl<G: Generation> KvFeed<G> {
         self.collector.stop().await;
     }
 
-    async fn reconcile(&self, told: &mut HashSet<String>, removals: &mut JoinSet<()>) {
+    /// Leaves out a worker that the registry no longer holds: its event may be read behind a pass over
+    /// the registry, whose change of the current worker must stay.
+    fn note(&self, waiting: &mut Waiting, id: WorkerId, worker: Arc<dyn Worker>, ask: Ask) {
+        if !self.registry.is_current_handle(&worker) {
+            return;
+        }
+        let engine = worker.base_url().to_owned();
+        // An engine that has changes is in `ready` already, or its running task puts it there.
+        let changes = waiting.changes.entry(engine).or_insert_with_key(|engine| {
+            waiting.ready.push(engine.clone());
+            Changes::new()
+        });
+        let place = (worker.dp_rank(), worker.url().to_owned());
+        let ask = changes
+            .get(&place)
+            .map_or(ask, |before| before.ask.max(ask));
+        changes.insert(place, Change { id, worker, ask });
+    }
+
+    fn reconcile(
+        &self,
+        told: &mut HashSet<String>,
+        removals: &mut JoinSet<()>,
+        waiting: &mut Waiting,
+    ) {
         let mut present = HashSet::new();
         for (id, worker) in self.registry.get_all_with_ids() {
-            self.tell(&id, &worker).await;
             present.insert(worker.url().to_owned());
+            self.note(waiting, id, worker, Ask::Told);
         }
         for url in told.difference(&present) {
             self.leave(url, removals);
         }
         *told = present;
+    }
+
+    fn reconcile_signals(&self, told: &mut HashSet<String>, waiting: &mut Waiting) {
+        let reset = self.objects.take_signals_reset();
+        for (id, worker) in self.registry.get_all_with_ids() {
+            if *worker.connection_mode() == ConnectionMode::Grpc {
+                told.insert(worker.url().to_owned());
+                let ask = if reset.contains(&id) {
+                    Ask::Reset
+                } else {
+                    Ask::Signals
+                };
+                self.note(waiting, id, worker, ask);
+            }
+        }
+    }
+
+    async fn apply(&self, changes: Changes) {
+        for Change { id, worker, ask } in changes.into_values() {
+            if ask == Ask::Told || *worker.connection_mode() != ConnectionMode::Grpc {
+                self.tell(&id, &worker).await;
+                continue;
+            }
+            // Read once and passed as is: read again under the slot lock, an off-then-on reload
+            // in between would keep the old stream after its reset was already taken.
+            let desired = self.stream_of(&id, &worker);
+            #[cfg(all(test, feature = "controller"))]
+            tests::after_desired_read(worker.url());
+            if desired == Some(SubscriptionKind::Events) && ask == Ask::Reset {
+                self.collector
+                    .restart_worker_stream(&worker, SubscriptionKind::Events)
+                    .await;
+            } else {
+                self.collector.reconcile_worker(&worker, |_| desired).await;
+            }
+        }
     }
 
     pub(crate) async fn tell(&self, id: &WorkerId, worker: &Arc<dyn Worker>) {
@@ -146,7 +256,6 @@ impl<G: Generation> KvFeed<G> {
         if *worker.connection_mode() != ConnectionMode::Grpc {
             return None;
         }
-        // Use the same row facts the holder used to create the lane.
         let indexed = worker.dp_rank().is_none_or(|rank| rank == 0)
             && self
                 .objects
@@ -175,8 +284,6 @@ impl<G: Generation> KvFeed<G> {
         self.leave(url, removals);
     }
 
-    /// The slot lock orders calls per address. An add behind a removal waits for the old task
-    /// to end. If the add wins and starts the current registry object's stream, removal spares it.
     fn leave(&self, url: &str, removals: &mut JoinSet<()>) {
         let collector = Arc::clone(&self.collector);
         let url = url.to_owned();
@@ -184,9 +291,11 @@ impl<G: Generation> KvFeed<G> {
     }
 }
 
-fn reaped(ended: Result<(), JoinError>) {
-    if let Some(panic) = ended.err().and_then(|error| error.try_into_panic().ok()) {
-        std::panic::resume_unwind(panic);
+fn reaped<T>(ended: Result<T, JoinError>) -> Option<T> {
+    match ended.map_err(JoinError::try_into_panic) {
+        Ok(done) => Some(done),
+        Err(Ok(panic)) => std::panic::resume_unwind(panic),
+        Err(Err(_)) => None,
     }
 }
 

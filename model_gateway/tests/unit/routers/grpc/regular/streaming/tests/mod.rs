@@ -28,17 +28,6 @@ use openai_protocol::chat::ChatCompletionStreamResponse;
 
 use super::{frames::TextDelta, *};
 
-/// The frames write exactly the bytes of the serialized whole chunk
-/// structs, so a field added to a struct turns up here, not on the wire
-/// of the per-token chunks alone. The completion choice, written in one
-/// pass, is pinned over the shapes the stream writes: texts that need
-/// escaping (quotes, a backslash, control bytes, a tab, a newline, a
-/// carriage return, characters of two, three and four bytes, a line
-/// separator, an empty text, a JSON-looking text), four indices, the
-/// logprobs absent and present (a missing and a non-finite value among
-/// them; a top-logprobs entry present, missing and empty) and the finish
-/// reason absent, `stop` and `length`, with and without the fingerprint and
-/// the usage placeholder.
 #[test]
 fn chunk_frames_write_the_bytes_of_the_whole_structs() {
     use openai_protocol::common::LogProbs;
@@ -141,8 +130,6 @@ fn chunk_frames_write_the_bytes_of_the_whole_structs() {
                 choices: vec![choice.clone()],
                 usage: usage.clone(),
             };
-            // The chunk that carries the rendered prompt is the same struct
-            // with the prompt, its quotes and line end escaped as serde's.
             let prompt = "user: say \"hi\"\nassistant: ";
             let mut with_prompt = BytesMut::new();
             frame.write_chunk_with_prompt(
@@ -194,10 +181,6 @@ fn chunk_frames_write_the_bytes_of_the_whole_structs() {
     }
 }
 
-/// A bare text delta written in one pass is byte for byte the serialized
-/// choice: over both text fields, the indices, texts that need escaping and
-/// the usage tail's three shapes; and the shapes the one-pass writer does
-/// not take are not read as text deltas.
 #[test]
 fn text_delta_frames_write_the_bytes_of_the_serialized_choice() {
     use std::borrow::Cow;
@@ -282,19 +265,8 @@ fn text_delta_frames_write_the_bytes_of_the_serialized_choice() {
     assert!(text_delta(&neither).is_none(), "no text");
 }
 
-/// A generate event written from the choice's escaped text is byte for byte
-/// the serialized event with the raw text: the chunks (quotes, a backslash,
-/// control bytes, a tab, a newline, a carriage return, characters of two,
-/// three and four bytes, a line separator, an empty chunk, a JSON-looking
-/// text) pushed one at a time, each step written as a chunk event and as a
-/// finish event (the finish reasons length, stop, a raw object and a raw
-/// string), without logprobs and with each of the two logprob lists present
-/// or absent, over several indices, ids and weight versions that are empty,
-/// escaped and non-ASCII, with and without the frame's room owed.
 #[test]
 fn generate_event_frames_write_the_bytes_of_the_serialized_event() {
-    /// The event as serde serializes it from the raw text and the rows of
-    /// its logprob lists: the oracle.
     #[derive(Serialize)]
     struct SerializedEvent<'a> {
         text: &'a str,
@@ -302,9 +274,6 @@ fn generate_event_frames_write_the_bytes_of_the_serialized_event() {
         meta_info: SerializedMetaInfo<'a>,
         index: u32,
     }
-    /// The `meta_info` as serde serializes it, the logprob pair flattened
-    /// into the object and written from its rows: the shape an event writes
-    /// by hand, the pair from the texts kept for it.
     #[derive(Serialize)]
     struct SerializedMetaInfo<'a> {
         id: &'a str,
@@ -398,8 +367,6 @@ fn generate_event_frames_write_the_bytes_of_the_serialized_event() {
                             with_output.then_some(output_logprobs.as_slice()),
                         )
                     });
-                    // The texts an event copies, made as a stream makes them:
-                    // the prompt's rows at once, the output rows chunk by chunk.
                     let input_text = prompt_logprobs_text(lists.and_then(|(input, _)| input));
                     let mut output_text = LogprobRowsText::default();
                     for row in &output_logprobs {
@@ -469,11 +436,6 @@ fn generate_event_frames_write_the_bytes_of_the_serialized_event() {
     }
 }
 
-/// The text kept for a choice's output logprob rows is the list serde writes
-/// for the rows so far at every step: appended chunk by chunk (a chunk with
-/// no row, a row with no value, values serde writes as `null`) and started
-/// over by a cumulative chunk; the prompt's text is the value serde writes
-/// for its rows, `null` with none.
 #[test]
 fn the_kept_logprob_texts_are_the_bytes_serde_writes_for_the_rows() {
     let chunks: [&[Vec<Option<f64>>]; 6] = [
@@ -498,7 +460,6 @@ fn the_kept_logprob_texts_are_the_bytes_serde_writes_for_the_rows() {
             "the prompt rows of step {step}"
         );
     }
-    // A cumulative chunk starts the list over.
     text.clear();
     assert_eq!(text.as_bytes(), b"[]");
     text.extend(chunks[5]);
@@ -586,8 +547,6 @@ fn continuous_chat_usage_accumulates_delta_ids_without_double_counting_complete(
     assert_eq!(tracker.snapshot(0, None).completion_tokens, 3);
 }
 
-/// Wire contract: cache counters serialize as integer zeros, never null,
-/// in both the message_start skeleton and the final message_delta usage.
 #[test]
 fn messages_usage_cache_counters_serialize_as_integer_zeros() {
     let start = serde_json::to_value(StreamingProcessor::initial_messages_usage(0)).unwrap();
@@ -609,10 +568,6 @@ fn messages_usage_cache_counters_serialize_as_integer_zeros() {
     assert_eq!(delta["cache_read_input_tokens"], 0);
 }
 
-/// The final message_delta splits the engine's prompt count as the wire
-/// does: the input outside the cache beside the hit as
-/// `cache_read_input_tokens`, both integers, their sum the prompt; the
-/// creation counter stays zero.
 #[test]
 fn message_delta_cache_read_input_tokens_is_the_engines_hit() {
     let delta = serde_json::to_value(StreamingProcessor::final_messages_delta_usage(
@@ -627,14 +582,9 @@ fn message_delta_cache_read_input_tokens_is_the_engines_hit() {
     assert_eq!(delta["cache_creation_input_tokens"], 0);
 }
 
-/// The `message_start` skeleton carries every key the public API writes
-/// on a message's usage; the final delta carries the thinking tokens of a
-/// turn that ran with thinking and no such key otherwise.
 #[test]
 fn messages_usage_always_present_keys_and_thinking_tokens() {
     let start = serde_json::to_value(StreamingProcessor::initial_messages_usage(25)).unwrap();
-    // The skeleton reports the prompt's count, as the public API's reference
-    // stream does, and no output yet.
     assert_eq!(start["input_tokens"], 25);
     assert_eq!(start["output_tokens"], 0);
     assert_eq!(
@@ -674,8 +624,6 @@ fn message_delta_input_tokens_null_without_authoritative_usage() {
     assert_eq!(delta["cache_creation_input_tokens"], 0);
 }
 
-/// Tokenizer whose decode always fails, simulating a broken deployment
-/// (corrupt or mismatched tokenizer files).
 struct FailingTokenizer {
     special_tokens: llm_tokenizer::SpecialTokens,
 }
@@ -768,8 +716,6 @@ fn finish_preserves_pending_decode_errors() {
     assert!(error.to_string().contains("pending token decode failed"));
 }
 
-/// The SSE frame of a Messages event written the plain way: the event's type line, then the
-/// whole event through serde.
 fn serialized_messages_event(event: &MessageStreamEvent) -> Vec<u8> {
     let mut bytes = format!(
         "event: {}\ndata: ",
@@ -852,12 +798,6 @@ fn messages_delta_frames_write_the_bytes_of_the_serialized_event() {
     );
 }
 
-/// The chat writer stops at the flush bound and resumes: a step of many
-/// events (content and reasoning in turns, since consecutive content events
-/// merge on push) is written by calls that each return at the bound, the
-/// caller splitting the frame off between them, and the frames hold every
-/// event's text in order, each frame at most the bound plus the event that
-/// crossed it.
 #[test]
 fn the_chat_writer_returns_at_the_bound_and_resumes_with_the_next_event() {
     use super::character_tokenizer::CharacterTokenizer;
@@ -929,15 +869,6 @@ fn the_chat_writer_returns_at_the_bound_and_resumes_with_the_next_event() {
     );
 }
 
-/// A bare text delta's logprobs written straight from the engine message's
-/// view are byte for byte the serialized choice carrying the converted
-/// object (which [`text_delta`] reads as a bare delta): over a column wire
-/// and the record wire, requested candidate counts of none, fewer than, as
-/// many as and more than the engine ranked, a position without candidates,
-/// tokens whose text needs escaping, is empty or holds a replacement
-/// character, logprobs that are negative, zero, large, tiny and not finite,
-/// an empty view (`"content":null`), both text fields and the usage tail's
-/// three shapes.
 #[test]
 fn text_delta_logprobs_frames_write_the_bytes_of_the_serialized_choice() {
     use std::{borrow::Cow, cell::Cell};
@@ -1000,7 +931,6 @@ fn text_delta_logprobs_frames_write_the_bytes_of_the_serialized_choice() {
         token_ids: vec![],
         top_logprobs: vec![],
     };
-    // Counts include the chosen tokens and the requested candidates with different IDs.
     let cases = [
         (ProtoOutputLogProbs::Vllm(&columns), [4, 5, 7, 11, 11]),
         (ProtoOutputLogProbs::Trtllm(&records), [2, 3, 3, 3, 3]),

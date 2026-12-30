@@ -21,9 +21,7 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamRouting {
-    /// Send to all connected peers (e.g., tenant deltas).
     Broadcast,
-    /// Send to exactly one peer (e.g., tree repair requests/pages).
     Targeted,
 }
 
@@ -34,25 +32,22 @@ pub struct StreamConfig {
     pub routing: StreamRouting,
 }
 
-/// Each subscriber has a bounded channel. A full channel drops the event without blocking gossip.
-/// Capacity depends on the namespace prefix, even for a sub-prefix subscription.
-/// `worker:` gets 1000 events, `td:` 50, `tree:page:` 32 and all other prefixes 100.
+/// A full subscriber channel drops the event without blocking gossip. Capacity comes from the
+/// namespace prefix, even for a sub-prefix subscription.
 pub struct Subscription {
     /// `(key, value)` with `None` for deletion. Values keep one `Bytes` fragment for a
     /// single-value write or one per chunk after reassembly.
     pub receiver: mpsc::Receiver<SubscriptionEvent>,
 }
 
-/// On `sync_stream`, the sender is the validated connection peer on the acceptor or the
-/// dialed peer on the dialer. `None` means no name was supplied, as for local or unnamed
-/// senders. The shared `Arc<str>` is routing metadata and does not authenticate the sender.
+/// `None` means no sender name was supplied; the sender name is routing metadata and does not
+/// authenticate the sender.
 pub struct PeerSubscription {
-    /// Receives `(source_peer, key, value)` triples.
     pub receiver: mpsc::Receiver<PeerSubscriptionEvent>,
 }
 
-/// A broadcast drain for [`MeshKV::collect_round_batch`]. `Bytes` lets per-peer senders
-/// share the drained payloads.
+/// A callback that a `Broadcast` namespace runs each gossip round to hand over its `(key, value)`
+/// entries, through [`MeshKV::collect_round_batch`].
 pub type StreamDrainFn = Box<dyn Fn() -> Vec<(String, Bytes)> + Send + Sync>;
 
 /// Dropping the handle unregisters the drain callback.
@@ -223,7 +218,7 @@ fn assert_key_in_prefix(key: &str, prefix: &str) {
     );
 }
 
-/// Durable, mergeable state. Keys passed to `put`, `get` and `delete` must start with the prefix.
+/// A namespace whose values persist and merge across nodes by the namespace's merge strategy.
 pub struct CrdtNamespace {
     prefix: String,
     store: Arc<CrdtOrMap>,
@@ -242,14 +237,14 @@ impl CrdtNamespace {
             .notify(key, canonical.map(|v| vec![Bytes::from(v)]));
     }
 
-    /// Get the current value for a key, or None if not present or tombstoned.
+    /// Get the current value for a key, or `None` if not present or tombstoned.
     pub fn get(&self, key: &str) -> Option<Vec<u8>> {
         assert_key_in_prefix(key, &self.prefix);
         self.store.get(key)
     }
 
-    /// Gossip propagates the tombstone, which wins over older versions. For metadata removal,
-    /// see [`MeshKV::gc_tombstones`].
+    /// Delete `key` and notify subscribers; gossip propagates the tombstone, which wins over older
+    /// versions.
     pub fn delete(&self, key: &str) {
         assert_key_in_prefix(key, &self.prefix);
         self.store.remove(key);
@@ -284,7 +279,8 @@ impl CrdtNamespace {
     }
 }
 
-/// Lossy traffic that the application regenerates. Routing is fixed per namespace.
+/// Lossy: an entry dropped on overflow or backpressure is not resent, so the application
+/// regenerates it.
 pub struct StreamNamespace {
     prefix: String,
     routing: StreamRouting,
@@ -296,8 +292,8 @@ pub struct StreamNamespace {
 }
 
 impl StreamNamespace {
-    /// Only for `Targeted` namespaces. The key must start with the namespace prefix.
-    /// See [`StreamConfig::max_buffer_bytes`] for eviction.
+    /// Queue `value` for `peer_id` in the next round, evicting the oldest entries past the byte
+    /// budget; panics unless the namespace is `Targeted`.
     pub fn publish_to(&self, peer_id: &str, key: &str, value: Bytes) {
         assert_eq!(
             self.routing,
@@ -330,7 +326,8 @@ impl StreamNamespace {
         Subscription { receiver: rx }
     }
 
-    /// Watch a relative sub-prefix with the sender information described by [`PeerSubscription`].
+    /// Watch keys under `sub_prefix` relative to the namespace prefix, each event carrying the
+    /// optional sender name.
     pub fn subscribe_with_sender(&self, sub_prefix: &str) -> PeerSubscription {
         let full_prefix = format!("{}{}", self.prefix, sub_prefix);
         let capacity = subscriber_capacity_for_prefix(&self.prefix);
@@ -380,11 +377,8 @@ impl StreamNamespace {
 /// Entries shared by the per-peer senders for one gossip round.
 #[derive(Debug, Default)]
 pub struct RoundBatch {
-    /// `(peer_id, key, value)` for one peer.
     pub targeted_entries: Vec<(String, String, Bytes)>,
-    /// Broadcasts such as `td:*` come from drains instead of the targeted buffer.
     pub drain_entries: Vec<(String, Bytes)>,
-    /// Senders filter by peer watermark. See [`CrdtOrMap::operation_log_snapshot`] for reuse.
     pub crdt_ops: Arc<OperationLog>,
 }
 
@@ -436,20 +430,18 @@ impl MeshKV {
         }
     }
 
-    /// Shared handle for cluster-wide configuration. See [`Self::new`] for the merge strategy.
+    /// The `config:` namespace, for cluster-wide configuration.
     pub fn configs(&self) -> Arc<CrdtNamespace> {
         self.configs.clone()
     }
 
-    /// All inbound streams on this node share one assembler.
     pub(crate) fn chunk_assembler(&self) -> Arc<ChunkAssembler> {
         self.chunk_assembler.clone()
     }
 
-    /// Reclaim tombstone metadata across engines after the default 300 s grace period and return
-    /// the count removed. Only dead-node cleanup may call this, once every live peer has acked
-    /// past the tombstones and absent peers have been declared dead. Never schedule it by time
-    /// alone. A returning peer could replay an older insert and resurrect a deleted key.
+    /// Only dead-node cleanup may call this, after every live peer has acked past the tombstones
+    /// and absent peers are declared dead; never by time alone, or a returning peer can resurrect a
+    /// deleted key.
     pub fn gc_tombstones(&self) -> usize {
         self.store.gc_tombstones()
     }
@@ -465,7 +457,6 @@ impl MeshKV {
             .notify_from(source_peer, key, value);
     }
 
-    /// Truncating BLAKE3 to 64 bits gives a collision probability of 2^-64 per pair.
     fn derive_replica_id(server_name: &str) -> u64 {
         let hash = blake3::hash(server_name.as_bytes());
         // blake3::Hash::as_bytes() returns &[u8; 32], so first_chunk is infallible.
@@ -473,8 +464,6 @@ impl MeshKV {
         u64::from_le_bytes(*bytes)
     }
 
-    /// # Panics
-    /// Panics if the prefix is already configured (fail-closed).
     pub fn configure_crdt_prefix(
         &self,
         prefix: &str,
@@ -499,8 +488,6 @@ impl MeshKV {
         })
     }
 
-    /// # Panics
-    /// Panics if the prefix is already configured (fail-closed).
     pub fn configure_stream_prefix(
         &self,
         prefix: &str,

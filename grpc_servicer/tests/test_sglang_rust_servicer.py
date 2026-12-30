@@ -887,6 +887,9 @@ def _stub_rank_launch(monkeypatch, *, ranks: int = 2) -> dict:
         publish=lambda args, role: recorded["calls"].append(f"publish:{role}"),
     )
     _install(monkeypatch, "sglang.srt.server_args", PortArgs=PortArgs)
+    monkeypatch.setattr(
+        rust, "resolve_auto_parsers", lambda args: recorded["calls"].append("resolve_auto_parsers")
+    )
     # SGLang's own setup sets the spawn method; the launcher's guard reads it
     # and must not switch this test process over.
     recorded["start_method_calls"] = []
@@ -957,6 +960,7 @@ def test_launch_scheduler_ranks_starts_them_from_this_process_as_the_headless_la
         "set_envs_and_config",
         "load_plugins",
         "check_server_args",
+        "resolve_auto_parsers",
         "publish:tokenizer",
         "port_args",
         "launch",
@@ -1744,8 +1748,8 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     # The xgrammar installed beside the engine predates the structural-tag
     # nodes the Router writes (0.1.33 is the first release with them): the
     # key says so under the backends that run xgrammar (the engine's default
-    # included); a current xgrammar, or a backend with a vocabulary of its
-    # own, leaves no key.
+    # included), and `xgrammar-0.2.7` from that release on; a backend with
+    # a vocabulary of its own leaves no key.
     monkeypatch.setattr(rust, "pairing_protocol_from_env", lambda: "")
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
     older = json.loads(rust.server_facts(_server_args(grammar_backend=None))["server_args_json"])
@@ -1755,11 +1759,11 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
         rust.server_facts(_server_args(grammar_backend="llguidance"))["server_args_json"]
     )
     assert "structural_tag_vocabulary" not in other
-    monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.33")
+    monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
     current = json.loads(
         rust.server_facts(_server_args(grammar_backend="xgrammar"))["server_args_json"]
     )
-    assert "structural_tag_vocabulary" not in current
+    assert current["structural_tag_vocabulary"] == "xgrammar-0.2.7"
 
 
 def test_native_media_processor_launch_options(monkeypatch):
@@ -1877,6 +1881,22 @@ def test_launcher_facts_share_resolved_dtype(monkeypatch, dtype):
     facts = rust.SglangLauncher().facts(args)
     assert calls == [args]
     assert json.loads(facts["server_args_json"])["multimodal_encoder_dtype"] == dtype
+
+
+def test_launcher_facts_advertise_the_reasoning_parser_detected_for_auto(monkeypatch):
+    """An ``auto`` reasoning parser is detected before the facts are read, so
+    the worker advertises the parser its ranks run instead of no label."""
+
+    def detect(args):
+        # SGLang keeps the argument as typed and records what detection chose.
+        args._resolved_overrides = [("template_detection", {"reasoning_parser": "qwen3"})]
+
+    monkeypatch.setattr(rust, "_model_config", lambda args: _model_config(dtype="torch.bfloat16"))
+    monkeypatch.setattr(rust, "resolve_auto_parsers", detect)
+    facts = rust.SglangLauncher().facts(_server_args(reasoning_parser="auto"))
+    labels = json.loads(facts["server_args_json"])
+    assert labels["engine_reasoning_parser"] == "qwen3"
+    assert labels["constrained_decoding_start"] == "after_reasoning"
 
 
 def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkeypatch):

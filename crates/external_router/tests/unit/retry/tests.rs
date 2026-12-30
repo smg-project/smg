@@ -109,8 +109,6 @@ async fn test_execute_with_retry_exhausted() {
     assert_eq!(calls.load(Ordering::Relaxed), cfg.max_retries);
 }
 
-/// The gateway's answer for a request its timeout cut carries a status
-/// the retry layer would replay and the mark that it must not.
 #[test]
 fn a_request_timeout_answer_is_a_504_the_retry_layer_does_not_replay() {
     let response = request_timeout_response("the worker did not answer in time");

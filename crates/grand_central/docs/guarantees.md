@@ -74,7 +74,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   So are incompatible pair or encode workers in a host's own process.
 
 - No built-in stage emits a queue ticket.
-  The engine over worker lists answers one under an admission in `enforce`, where its host holds requests.
+  The engine over worker lists answers one under an admission with a written `scheduler`, where its host holds requests.
 
 - Hosts decide how to map sheds to request status and retry behavior.
 
@@ -102,7 +102,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 | An incoming `Decide` frame, unknown fields included | 64 KiB |
 | A request ID | 1 to 256 bytes |
 | The headers of a request | 256, at positions 0 to 255 |
-| The credits of a decide stream | 128 |
+| The credits of a decide stream | 1,024 |
 | The decide streams of a gateway | 256 |
 | The wait for `Hello` | 5 seconds |
 | The wait for each `HelloPage` behind a `Hello` that counts a lease or a pin | 5 seconds |
@@ -174,7 +174,7 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 - Five are a request's own: `queue_depth`, `no_credit`, `budget_gone_on_arrival`, `not_leader` and `unspecified`.
 
-- The five cover a full shard queue, exhausted stream credit, expired budgets or dispatch span, and a fenced replica.
+- The five cover a full or over-budget shard queue, exhausted stream credit, expired budgets or dispatch span, and a fenced replica.
 
 - They also cover cases such as raw prompt text, an unsupported side, a decider fault or exit, spent lease IDs or a controller that holds no spec.
 
@@ -346,14 +346,27 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 - A shared lease keeps a ring of watched events for replication.
   Load reports are not replicated.
 
-- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies`.
-  The leader confirms with the response header `x-smg-rate-limit-copies` set to `1`.
-  Older peers can still follow without copies.
+- A standby requests rate-limit spending with `ReplicaHello.rate_limit_copies` and changed-only deltas with the request header `x-smg-rate-limit-deltas` set to `1`.
+  The leader confirms with `x-smg-rate-limit-copies` and `x-smg-rate-limit-deltas` set to `1`.
+  Older peers still follow with whole-table copies (`base_seq` zero) or without copies.
+
+- A leader sets the response header `x-smg-take-verified` to `1` when it resumes a standby from a nonzero place.
+
+- Live per-tenant deltas set `RateLimitCopy.base_seq` to the standby's installed sequence for that limit.
+  Omitted keyed tenants keep spending, zero amounts remove one, and mismatches or gaps send a whole-table copy (`base_seq` zero).
+  Deltas repeat both fallback rows in full whenever nonzero; omitting them resets both budgets to zero.
 
 - On reconnect, the optional request header `x-smg-rate-limit-through-bin` gives the generation followed by one position per limit in policy order.
   Each field is a big-endian 64-bit integer.
   Each position covers installed spending in the hello's term.
   Zero means the limit still needs its first copy.
+
+- A standby sending the request header `x-smg-rate-limit-fallbacks` set to `1` also receives fallback spending for each by-tenant limit.
+  When fallback spending is nonzero, the final page appends two rows with no fingerprint under the default budget: no-tenant then past-bound.
+  A standby without the header receives only the tenant rows.
+
+- A standby sending the request header `x-smg-snapshot-generation` set to `1` receives the leader's standing generation number on snapshot part zero even when no document is held, including generation 0.
+  An older standby omitting the header receives a snapshot generation only when the leader holds a document.
 
 - With copies enabled, `StepDown` waits for all initial copies, their replacements or the policy that removes the limits.
   Pointers earn no credit.
@@ -392,12 +405,15 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
   Regaining sync restores eligibility for the shorter wait.
 
 - A standby loses sync immediately when its leader requests a restore, an event is rejected, a message cannot be decoded or read, or the lease names another take.
-  So does a new stream whose first batch shows the standby behind the head.
+
+- A new stream also loses sync if its first batch shows the standby behind the head, or arrives without `x-smg-take-verified` from another take than the standby recorded.
 
 - A stream that only ends or times out keeps the last frame until the sync bound lapses.
 
 - After a restore request the standby regains sync once it applies a complete snapshot and catches up to the head the leader reports.
-  A new stream after a plain break resumes from the standby's place.
+
+- A new stream after a plain break resumes from the standby's place only when `ReplicaHello` fields 8 and 9 match the take that wrote that place.
+  Otherwise the leader sends a snapshot, so older standbys restore in full on every nonzero reconnect.
 
 - The last frame at the head must be younger than the load poll interval, with a minimum bound of 2 s.
   Reads and readiness check its age now.
@@ -469,10 +485,10 @@ A pick carries a **lease** that books its worker.
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight.
   A dispatch said in that time files it again.
 
-- A pair is filed again by its prefill's dispatch.
+- A pair is filed again by its prefill's dispatch, or by its decode's while that side waited or stood chosen: a parallel dispatch reports the decode first.
   One whose prefill had ended is filed again by its decode's: a decode sent later than its own deadline behind that prefill's end.
 
-- Each side that waited then books its worker again, and the request is counted until its end.
+- Each side that waited then books its worker again, a chosen decode books its worker at its dispatch, and the request is counted until its end.
 
 - A pair with a side in flight stays on file and is remembered too: a decode a call issued, or a prefill whose decode was sent first.
   A dispatch of the side given up, said in that time, takes that side up again on file.
@@ -566,7 +582,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Each take reaches at least the starting second and exceeds every term the controller has seen, saved or accepted as a floor.
   A controller cannot start past the last 31-bit term.
 
-- A lone controller rechecks its clock after locking any spec store and waits out each term's second before taking it.
+- A lone controller rechecks its clock and waits out each term's second before taking it.
   Successive runs get distinct terms while the clock advances.
   An initial wait of up to one second is silent.
   Longer waits and retake waits warn once per term.
@@ -698,8 +714,8 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - Its sides are two entries under one id, joined whatever their pages and their order.
   The lease returns a side at a time, and whole or not at all: a side on a worker the controller does not list restores neither.
 
-- A prefill the page says was dispatched files the pair, and the decode's dispatch follows where its entry states one.
-  A pair both sides of which wait is filed by its prefill's own `Dispatched` frame.
+- A side the page says was dispatched files the pair, prefill ahead of decode when both are stated dispatched.
+  A pair both sides of which wait is filed by its own `Dispatched` frame: its prefill's, or its decode's where a parallel dispatch says that first.
 
 - A decode side stated chosen is restored chosen.
   It books nothing until its own `Dispatched` frame.
@@ -712,7 +728,6 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Each stage of the controller's own hears the issue.
 
 - A prefill listed with no decode is read and not restored.
-  Neither is a pair whose decode is stated dispatched beside a prefill that waits.
 
 - A pair the controller holds takes the dispatch its page states for a side that waits and for a decode that stands chosen.
   So does a side the dispatch deadline ended while the pair's other side was in flight, while its file remembers the lease.
@@ -900,67 +915,13 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   The limit is the identity's, with change notices or without: a notice wakes a look and adds no word of its own.
   An update that stays unstable can be rejected.
 
-### From a spec store
-
-- `--spec-store` uses an existing directory with a lock and support for hard links.
-  It runs with a process-local lease.
-
-- Startup loads the newest file that runs, or starts with no spec in an empty store.
-  An empty store can report ready.
-  Until the first apply its controller answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
-
-- Enforce persists before publishing, and retains the newest eight files normally.
-
-- A competing start waits up to the shutdown grace for the lock.
-
-- As a rule startup runs the newest file under the number in its name.
-  It does so also where the host's store already runs that spec under a lower number.
-
-- Where newer files do not run, startup runs the newest one that does: so a spec an older build stored under a looser rule stops no start.
-  A file does not run where this build cannot parse it, or its validator refuses it.
-
-- Each refused file counts once in `smg_policy_spec_apply_total{result="rejected"}` and logs one `policy spec rejected` line with its number and reason.
-
-- `smg_grand_central_spec_store_refused` counts the refused files above the running spec, until an apply runs above them.
-  It is the series to alert on: the start counts its refusals before the first scrape, so the counter's rate shows none.
-
-- A file that cannot be read refuses the start, and no older file is tried: a fault of the storage never starts an older spec.
-  A link under a file's name is not followed, and only a regular file is read.
-
-- After the start, the running spec is the file it applied: its number, digest and bytes.
-  Where the host's store runs a higher number already, the start is refused.
-
-- A refused file stays on file, and the read call answers its bytes as stored.
-  Where this build cannot parse them, as for an unknown key, the answer has no digest and no mode.
-
-- The read call refuses a file over the size bound, by that bound.
-
-- The next apply takes a number above a refused file, and a rollback to it is refused with its reason.
-
-- Where no file runs, the spec store is not bound, and the refusal names the newest file and its reason.
-
-- Where a refused file holds the largest number a `u64` holds, no number is left: each change is refused as `no number is left`, its dry run too.
-  The running spec applied again is no change, and is answered, as is an audit that composes it again.
-
-- To go on from there, stop the controller and move that file out of the store: the next start numbers above the files left.
-
-**A generation the store refuses behind its write.**
-
-- If the file cannot be removed, the apply fails as `not persisted` and says both.
-
-- The store tries to remove that file again before its next write.
-
-- A process that starts before that write reads it as a generation on file, and runs it if it is the newest that runs.
-
 ### Generation numbers
 
 - A zero or omitted number starts at 1 and increments on change.
   A file can claim a higher number.
   Behind the largest number a `u64` holds, a change that states none is refused as `no number is left`.
 
-- Enforce through the store takes the next number.
-
-- Changed content under the standing number, a stale number, or an out-of-order store number is refused.
+- Changed content under the standing number or a stale number is refused.
 
 - An apply of a spec identical to the standing one, with the standing or automatic number, puts no new generation in force.
 
@@ -968,42 +929,33 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 
 ### The three calls
 
-- `ApplyPolicySpec` requires a mode.
-  Use `yaml` or `json` for the spec's format.
+- `ApplyPolicySpec` serves `APPLY_MODE_DRY_RUN` only, with `yaml` or `json` as the format.
+  `APPLY_MODE_ENFORCE` and `APPLY_MODE_AUDIT` return `UNIMPLEMENTED`.
+  An omitted or unknown mode returns `INVALID_ARGUMENT`.
 
-- `DRY_RUN` on either source checks the candidate under that source's rules.
-  `ENFORCE` writes only under a store.
-  `AUDIT` runs under either source, and writes only under a store.
-
-- Both can take the current `expected_digest` as a guard.
+- `DRY_RUN` checks the candidate spec against the running generation and changes nothing.
+  It can take the current `expected_digest` as a guard.
 
 - A verdict can include before and after needs, or one issue with a field path when one applies.
-
-- `AUDIT` runs the spec it is handed as shadows of the standing one: see [An audit](#an-audit).
+  Every `DRY_RUN` answer carries `read_only` true.
 
 - `GetPolicySpec` returns this replica's standing spec, or a generation by number if held.
   It returns `NOT_FOUND` when none is held.
 
-- A controller with no spec source and no spec held serves none of the three calls: each returns `UNIMPLEMENTED`.
-  A replica built with no source serves them once it follows a leader's spec: `GetPolicySpec` at once, the other two where it leads.
+- A controller with no spec source and no spec held serves neither `GetPolicySpec` nor `ApplyPolicySpec`: both return `UNIMPLEMENTED`.
+  A replica built with no source serves them once it follows a leader's spec: `GetPolicySpec` at once, `ApplyPolicySpec` dry-run where it leads.
 
-- `RollbackPolicySpec` under a store reapplies a named retained generation using a new number.
-  A rollback to the spec that stands changes nothing.
+- `RollbackPolicySpec` returns `UNIMPLEMENTED` on every controller.
+  Edit `--spec-file` to change or roll back the policy spec.
 
-- Enforce and rollback under a file return `read_only` before the spec is validated.
-  An audit there is taken: see [An audit under a file](#an-audit-under-a-file).
+- The dry-run queue has room for up to 32 waiting.
 
-- A replica built with no source takes no audit.
-  `AUDIT` there returns `read_only` as `ENFORCE` does: it has no file whose next spec would end one.
-
-- Each dry-run and write queue has room for up to 32 waiting.
-
-- Both use the same 128 KiB cap as the file, with a separate bound on decoded YAML expansion.
+- Dry runs use the same 128 KiB cap as the file, with a separate bound on decoded YAML expansion.
 
 ### An audit
 
 - `AUDIT` hands over a spec that serves no request.
-  Its profiles run as [shadows](policy-spec.md#a-shadow-profile) beside the standing spec's bindings.
+  Its profiles run as [compare profiles](policy-spec.md#a-compare-profile) beside the standing spec's bindings.
 
 - The controller composes one spec of the two and applies it as the next generation.
   It is the standing spec, with each audited profile copied in under `audit/` and its own name.
@@ -1016,17 +968,17 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
 - The two specs agree on `view`, `index`, `signals`, `sessions`, `admissions`, [`tenants`](policy-spec.md#tenants), `plans`, `explain` and every `plugins` entry both name.
   A `plugins` entry is added where a copied profile names it.
 
-- A binding takes a shadow where its audited profile states something else than its standing one.
-  A pair names its shadows by side, and its encode side takes none.
+- A binding takes a compare profile where its audited profile states something else than its standing one.
+  A pair names its compare profiles by side, and its encode side takes none.
 
 - A profile the audited spec states unlike the standing one, or adds, is one a binding names for its live decisions.
-  One that no binding names so, or that a canary or a shadow names, refuses the audit by its name.
+  One that no binding names so, or that a canary or a compare profile names, refuses the audit by its name.
 
 - An audit that would change anything else is refused, by the first path that differs.
-  So is one that differs in no profile, and one that is due beside a shadow the standing binding names itself.
+  So is one that differs in no profile, and one that is due beside a compare profile the standing binding names itself.
 
 - The composed spec passes the validator as every spec does.
-  What a shadow cannot do in a build, an audit cannot.
+  What a compare profile cannot do in a build, an audit cannot.
 
 - The controller writes the composed spec out as YAML, under the cap of 128 KiB, which it refuses by the composed spec's own size.
 
@@ -1034,26 +986,24 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   They hold no comment and no layout of the standing spec's.
 
 - The status says `AUDIT` while the audit stands.
-  Under a store an `ENFORCE` ends it.
   A second `AUDIT` replaces it and holds nothing of the first.
 
 - The same audit sent again changes nothing, whether its spec writes no `generation`, the standing one or the next.
 
-- Under a store, a rollback to an audited generation runs it again as an audit, and a start reads the mark off the newest file.
-
 - No spec handed to a host's door writes a profile under `audit/`.
   A file, an apply in every mode and a dry run refuse it by the name, on a controller and in a host's own process.
 
-- A spec store of an older build can hold a spec whose binding names a profile under `audit/` as its shadow.
-  This build answers `AUDIT` for it until another spec is enforced, and the next audit replaces that shadow.
+- A standby of this version follows no older leader's audit.
+  Such an audit names its compare profile under the old key `shadow`, which the standby refuses.
+  It then stops following and does not become ready.
 
 - A gateway that follows is pushed the composed spec.
   One that refuses it keeps its spec, and the audit then runs at the controller alone.
 
-- An audit's agreement is read in the shadow counts, by the standing binding's place.
+- An audit's agreement is read in the compare counts, by the standing binding's place.
 
 - A request that names its profile under `override: allowed` is decided by the standing spec's profile of that name.
-  An audit's shadow runs at the binding that names the profile for its own decisions.
+  An audit's compare profile runs at the binding that names the profile for its own decisions.
 
 - Not built: a dry run of an audit.
   `DRY_RUN` checks a spec as an enforce's.
@@ -1077,47 +1027,7 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   Such a pair, encode request or decode call counts no side.
 
 - A served pair, encode request or decode call whose workers its gateway vetoes is decided by its profiles.
-  Where they shed it, its shadows are counted as `skipped`.
-
-### An audit under a file
-
-- Under a file `AUDIT` is taken as under a store, and nothing is written.
-  The composed spec enters as the next generation, in memory.
-
-- The answer is accepted, with the composed spec's number and digest.
-  It reads `read_only`: the source takes no write.
-
-- The file then states the audit's base, and not what runs.
-  `GetPolicySpec` answers what runs.
-
-- The audit takes the next number, which no line of the file states.
-  A file that then states that number is refused as changed under its line.
-
-- A write of the file ends the audit: an `ENFORCE` and a rollback stay `read_only`.
-  Write the next spec with no `generation` line, or with a number above the audit's.
-
-- Two moves of the file end an audit through a take-over: a changed spec, and a `generation` line above the audit's number.
-
-- The same bytes written again end it at the look of the replica that leads, where the file states no number.
-  A standby holds that file as stood, so a take-over ahead of that look keeps the audit.
-
-- A take-over ends no audit.
-  A standby follows the audit's generation and says `AUDIT`, one that starts beside it too.
-
-- A standby holds its own file as stood where the file is the audit's base, under no number or a lower one.
-  Its take then reads no file, and it reads no difference from its leader.
-
-- The base is the file with its bindings as written.
-  A file of one profile is the base with its one binding written out, and with none.
-
-- A restart of every replica ends an audit: each starts from its file, and the audit is on no file.
-
-- The call is checked as under a store.
-  A format nobody names returns `INVALID_ARGUMENT`, and a stale `expected_digest` returns `FAILED_PRECONDITION`.
-
-- A full write queue returns `RESOURCE_EXHAUSTED`, and a leader that holds no spec returns `NOT_FOUND`.
-
-- An audit whose replica stops leading under the call enters nothing, and the call answers `UNAVAILABLE`.
+  Where they shed it, its compare profiles are counted as `skipped`.
 
 ### In a host's process
 
@@ -1178,9 +1088,23 @@ A host that embeds the store takes the same door with the crate's `operator` fea
 - `smg_grand_central_spec_file_differs` reads 1 while that difference lasts, the replica does not lead, its standby is synced and no restore's loss stands.
   A file that cannot be read, or that the pass refuses for another reason than its line, differs in nothing.
 
-- A restore from a snapshot with no generation keeps the replica's own, which may not be its leader's.
-  It compares nothing until a leader's document lands, the leader confirms its bytes, or its own take starts a term above the snapshot's.
-  Following a newer leader's place ends nothing.
+- `smg_grand_central_spec_file_fault` reads 1 from such a reading until one passes, on a leader too.
+  A standby also warns once for each such state of the file.
+
+- A file that moves at several looks in a row counts as one that cannot be read, until it rests.
+  A file that passed and is unchanged keeps 0 when a later read of it fails.
+
+- A path that cannot be looked up, as on a stale network mount, counts as a file that cannot be read, until a look finds it.
+  What was known of the file stands meanwhile: the same file found again is no change, a missing one is.
+
+- A file that a volume mounted anew shows under another device number counts as a change.
+  So does an empty mount point, which has no file.
+
+- A leader's snapshot always states its standing generation number to a standby sending `x-smg-snapshot-generation` set to `1`, even at generation 0 or with no document held.
+  A standby whose generation differs from a document-less snapshot refuses it, drops sync and requests another snapshot on retry.
+
+- A snapshot from an older leader with no generation, or a document-less one at the standby's nonzero generation, keeps the replica's own.
+  It compares nothing until a document lands, its bytes are confirmed, or a take starts a higher term.
 
 - On promotion it may apply its file after it settles.
   A file already observed running since the last change is skipped.
@@ -1195,7 +1119,7 @@ A host that embeds the store takes the same door with the crate's `operator` fea
   It answers each request `Busy` with no reason, and the request's gateway decides it, or asks again where the request holds a ticket.
   A first ask of a band the gateway's own spec holds waits on the gateway's own ticket.
 
-- So it is for a controller with no spec source, for one whose spec store is empty, and for a new leader awaiting its first spec.
+- So it is for a controller with no spec source and for a new leader awaiting its first spec.
 
 **A file lease on slow storage.**
 
@@ -1287,8 +1211,8 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
 
 `InProcess::apply` puts a spec in force on an engine that stays.
 
-- A worker list's cell keeps one value for each spec that asked the list, until the host publishes the list again.
-  A read passes the values made ahead of its spec's: as a rule the newest spec's read passes the older ones.
+- A host must publish each worker list again after `InProcess::apply`, as the gateway and controller do with `WorkerRegistry::publish_again`.
+  Without republishing, each apply appends a value to the cell's chain, and old values stay allocated and walked past until the list is published again.
 
 - A dispatch can be said behind a new spec for a decision made under an earlier one.
   Where that decision holds a lease, every tally of sends in force counts it once, whether the tally stands since that spec or was built since.
@@ -1334,8 +1258,15 @@ A row with 49,152 folded sends folds no more: where it would fold, it lets go th
   Among them it tells those that hear an issue.
   It tells none where a sessions rule keeps the side from the profile.
 
-- A profile's name in a spec is kept for the life of the process, and so is the name of a header that a key source reads.
-  The exception is a profile named `<preset>:<model id>`, the id not empty, that places that model's single requests: the preset's name labels it.
+- Up to 1,024 custom profile names per process (at most 256 bytes each) are kept for the life of the process.
+  Overflow or longer names collapse to `other`, shared with a profile named `other`.
+  Built-in presets, `encode`, `prefill` and `decode` take no custom slot.
+
+- Up to 1,024 distinct plugin names per process (at most 256 bytes each) are kept for the life of the process.
+  Reloading an already-kept plugin name reuses its entry; loading a new distinct plugin name beyond either limit is refused.
+
+- A profile named `<preset>:<model id>`, the id not empty, that places that model's single requests is labelled by its preset's name.
+  Routing-key header names stay owned by their key sources and are released when no spec or caller holds them.
 
 - `Members::standing` and `Members::facts_of` can run under the lock a change of membership is told under: `InProcess::apply` calls them so.
   Neither may call `forget`, `joined` or `apply`.

@@ -2,7 +2,7 @@ use std::{future::Future, sync::mpsc};
 
 use llm_tokenizer::{
     chat_template::{ChatTemplateContentFormat, ThinkingKeyName},
-    traits::RendererCapabilities,
+    traits::{RendererCapabilities, ToolCallArgumentsPolicies},
 };
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
@@ -15,7 +15,16 @@ use openai_protocol::{
 use serde_json::json;
 
 use super::*;
-use crate::observability::logging::test_support::TestSubscriber;
+use crate::observability::logging::test_support::{every_line, TestSubscriber};
+
+/// The door as these tests ask it: under the profile the request's own model name selects.
+fn validate_chat_template_content_parts(
+    request: &ChatCompletionRequest,
+    media: MediaListing,
+) -> Result<(), String> {
+    let provider = ProviderProfile::for_model(&request.model);
+    super::validate_chat_template_content_parts(request, provider, media)
+}
 
 /// The error frame is `data: {"error":{"message":..,"type":..}}` with
 /// the message escaped as JSON, whatever it carries.
@@ -1141,6 +1150,8 @@ fn the_openai_transform_leaves_a_text_part_uncopied() {
             ChatTemplateContentFormat::OpenAI,
             None,
             MediaPartOrder::Authored,
+            0,
+            &mut Vec::new(),
         )
         .unwrap();
     });
@@ -1482,6 +1493,140 @@ fn a_named_tool_choice_renders_every_tool() {
     assert_eq!(
         names(&request_as_rendered(&auto)),
         ["get_weather", "get_time"]
+    );
+}
+
+/// A DeepSeek V4 or V4.1 prompt lists only the tools the choice lets the
+/// model call, as DeepSeek's API renders it (`ProviderProfile::prompt_tools`):
+/// a named choice renders its tool alone and `none` renders no tool, while
+/// `auto` and `required` render every tool and the constraint still reads the
+/// named tool. DeepSeek V3.2, outside the DeepSeek profile, and any other
+/// model render every tool as before.
+#[test]
+fn a_deepseek_prompt_lists_only_the_tools_the_choice_lets_the_model_call() {
+    let request = |model: &str, tool_choice: Value| -> ChatCompletionRequest {
+        serde_json::from_value(json!({
+                "model": model,
+                "messages": [{"role": "user", "content": "q"}],
+                "tools": [
+                    {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}}},
+                    {"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {}}}}
+                ],
+                "tool_choice": tool_choice,
+            }))
+            .expect("chat request")
+    };
+    let names = |request: &ChatCompletionRequest| -> Vec<String> {
+        request
+            .tools
+            .as_deref()
+            .into_iter()
+            .flatten()
+            .map(|tool| tool.function.name.clone())
+            .collect()
+    };
+    let named = || json!({"type": "function", "function": {"name": "get_time"}});
+
+    for model in [
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+        "deepseek-ai/DeepSeek-V4-Flash",
+    ] {
+        assert_eq!(
+            names(&request_as_rendered(&request(model, named()))),
+            ["get_time"],
+            "{model}"
+        );
+        assert!(
+            names(&request_as_rendered(&request(model, json!("none")))).is_empty(),
+            "{model}"
+        );
+        for choice in [json!("auto"), json!("required")] {
+            assert_eq!(
+                names(&request_as_rendered(&request(model, choice.clone()))),
+                ["get_weather", "get_time"],
+                "{model} {choice}"
+            );
+        }
+        let callable: Vec<String> = request(model, named())
+            .callable_tools()
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .collect();
+        assert_eq!(callable, ["get_time"], "{model}");
+    }
+    for model in ["deepseek-ai/DeepSeek-V3.2", "m"] {
+        for choice in [named(), json!("none")] {
+            assert_eq!(
+                names(&request_as_rendered(&request(model, choice.clone()))),
+                ["get_weather", "get_time"],
+                "{model} {choice}"
+            );
+        }
+    }
+}
+
+/// Through the DeepSeek V4 encoder, a DeepSeek prompt under `none` is the
+/// prompt of the same request without tools, and under a named choice the
+/// prompt of the request that declares that tool alone: the pairs DeepSeek's
+/// API counts the same prompt tokens for.
+#[test]
+fn a_deepseek_v4_prompt_under_none_or_a_named_choice_drops_the_other_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+                "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+                "post_processor": null, "decoder": null,
+                "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4"}"#,
+    )
+    .unwrap();
+    let tokenizer = llm_tokenizer::HuggingFaceTokenizer::from_file(
+        dir.path().join("tokenizer.json").to_str().unwrap(),
+    )
+    .unwrap();
+    let weather = json!({"type": "function", "function": {"name": "get_weather",
+        "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}});
+    let time = json!({"type": "function", "function": {"name": "get_time",
+        "parameters": {"type": "object", "properties": {"timezone": {"type": "string"}}}}});
+    let render = |tools: Option<Value>, tool_choice: Option<Value>| -> String {
+        let mut body = json!({
+            "model": "deepseek-v4-pro",
+            "messages": [{"role": "user", "content": "Weather in Paris?"}],
+        });
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
+        if let Some(tool_choice) = tool_choice {
+            body["tool_choice"] = tool_choice;
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        process_chat_messages(&request_as_rendered(&request), &tokenizer, None)
+            .unwrap_or_else(|e| panic!("{request:?}: {e}"))
+            .text
+    };
+    let both = json!([weather, time]);
+
+    let under_auto = render(Some(both.clone()), Some(json!("auto")));
+    assert!(
+        under_auto.contains("get_weather") && under_auto.contains("get_time"),
+        "{under_auto:?}"
+    );
+    assert_eq!(
+        render(Some(both.clone()), Some(json!("none"))),
+        render(None, None)
+    );
+    assert_eq!(
+        render(
+            Some(both),
+            Some(json!({"type": "function", "function": {"name": "get_time"}}))
+        ),
+        render(Some(json!([time])), Some(json!("auto")))
     );
 }
 
@@ -2207,6 +2352,9 @@ const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
     thinking_mode_words: false,
     native_assistant_continuation: true,
     raw_tool_call_arguments: false,
+    tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
+        ToolCallArgumentsPolicy::StrictJson,
+    ),
     leading_system_only: false,
     json_requires_separate_reasoning: false,
     json_requires_empty_assistant_prefix: false,
@@ -2217,6 +2365,9 @@ const RAW_ARGUMENTS: RendererCapabilities = RendererCapabilities {
     thinking_mode_words: false,
     native_assistant_continuation: false,
     raw_tool_call_arguments: true,
+    tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
+        ToolCallArgumentsPolicy::StrictJson,
+    ),
     leading_system_only: false,
     json_requires_separate_reasoning: false,
     json_requires_empty_assistant_prefix: false,
@@ -2397,6 +2548,326 @@ fn rendered_markers_are_anchored_before_tokenizing() {
     let anchored = render(Some(&placeholders));
     assert!(anchored.contains("<SPECIAL_30>") && !anchored.contains("<video>"));
     assert!(render(None).contains("<video>"));
+}
+
+/// A tekken vocabulary whose template takes one string per message. `[IMG]` is the control 10.
+pub(crate) fn tekken_with_string_template() -> llm_tokenizer::TiktokenTokenizer {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    const PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+    let vocab: Vec<Value> = (0u8..=255)
+        .map(|byte| json!({"rank": byte, "token_bytes": STANDARD.encode([byte])}))
+        .collect();
+    let controls = [
+        (0, "<unk>"),
+        (1, "<s>"),
+        (2, "</s>"),
+        (3, "[INST]"),
+        (4, "[/INST]"),
+        (10, "[IMG]"),
+    ]
+    .map(|(rank, text)| json!({"rank": rank, "token_str": text, "is_control": true}));
+    let file = json!({
+        "config": {
+            "pattern": PATTERN,
+            "num_vocab_tokens": vocab.len(),
+            "default_vocab_size": 267,
+            "default_num_special_tokens": 11,
+            "version": "v13",
+        },
+        "vocab": vocab,
+        "special_tokens": controls,
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tekken.json");
+    std::fs::write(&path, file.to_string()).unwrap();
+    std::fs::write(
+        dir.path().join("chat_template.jinja"),
+        "{{ bos_token }}{% for m in messages %}{% if m['role'] == 'user' %}\
+         [INST]{{ m['content'] }}[/INST]{% else %}{{ m['content'] }}{% endif %}{% endfor %}",
+    )
+    .unwrap();
+    llm_tokenizer::TiktokenTokenizer::from_tekken_file(&path).unwrap()
+}
+
+/// The ids the tokenize step sends for a rendered prompt.
+pub(crate) fn prompt_ids(
+    tokenizer: &dyn Tokenizer,
+    text: &str,
+    encoding: PromptEncoding,
+) -> Vec<u32> {
+    match encoding {
+        PromptEncoding::FromText => tokenizer.encode(text, false).unwrap().token_ids().to_vec(),
+        PromptEncoding::Deferred(job) => job.run().unwrap().into_token_ids(),
+    }
+}
+
+#[tokio::test]
+async fn a_string_template_takes_the_gateways_media_anchor_as_a_control_and_a_typed_one_as_text() {
+    const INST: u32 = 3;
+    const INST_END: u32 = 4;
+    const IMG: u32 = 10;
+    let tokenizer: Arc<dyn Tokenizer> = Arc::new(tekken_with_string_template());
+    assert_eq!(
+        tokenizer.chat_template_content_format(),
+        ChatTemplateContentFormat::String
+    );
+    let placeholders = placeholders(&[(Modality::Image, "[IMG]")]);
+    let image = json!({"type": "image_url", "image_url": {"url": "https://a/i.png"}});
+    let typed = json!({"type": "text", "text": "what is [IMG]?"});
+    for (order, parts, controls, prompt) in [
+        (
+            MediaPartOrder::MediaFirst,
+            json!([typed, image]),
+            vec![[INST, IMG]],
+            "[INST][IMG]\nwhat is [IMG]?[/INST]",
+        ),
+        (
+            MediaPartOrder::Authored,
+            json!([image, typed, image]),
+            vec![[INST, IMG], [IMG, INST_END]],
+            "[INST][IMG]\nwhat is [IMG]?\n[IMG][/INST]",
+        ),
+        (
+            MediaPartOrder::MediaFirst,
+            json!([typed]),
+            vec![],
+            "[INST]what is [IMG]?[/INST]",
+        ),
+    ] {
+        let request: Arc<ChatCompletionRequest> = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [
+                {"role": "system", "content": "No [IMG] here."},
+                {"role": "user", "content": parts}
+            ]
+        }))
+        .map(Arc::new)
+        .unwrap();
+        let of_bindings =
+            process_with_derived_profile(&request, &*tokenizer, Some(&placeholders), order)
+                .unwrap();
+        let (processed, encoding, _) = render_chat_blocking(
+            &request,
+            &mut request_as_rendered(&request),
+            &tokenizer,
+            Some(&placeholders),
+            order,
+            ProviderProfile::Generic,
+            None,
+            &CallTurns::default,
+            &|| false,
+            &|| false,
+            || (CallTurns::default, || false, || false),
+        )
+        .await
+        .unwrap();
+        for (route, (processed, encoding)) in
+            [("bindings", of_bindings), ("chat", (processed, encoding))]
+        {
+            assert!(processed.text.ends_with(prompt), "{}", processed.text);
+            let ids = prompt_ids(&*tokenizer, &processed.text, encoding);
+            let images = ids.iter().filter(|&&id| id == IMG).count();
+            assert_eq!(images, controls.len(), "{route}: {prompt}");
+            for control in &controls {
+                assert!(
+                    ids.windows(2).any(|pair| pair == control),
+                    "{route}: no {control:?} in {ids:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A template that refuses a turn of several calls, as Llama 3.1's does.
+pub(crate) const ONE_CALL_TEMPLATE: &str = "{% for m in messages %}{% if m.tool_calls %}\
+     {% if m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
+     <call>{{ m.tool_calls[0].function.name }}{% else %}<{{ m.role }}>{{ m.content }}{% endif %}\
+     {% endfor %}";
+
+#[test]
+fn a_turn_of_several_calls_reaches_a_template_that_refuses_it_as_one_message_a_call() {
+    let mut tokenizer =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tokenizer
+        .set_chat_template(ONE_CALL_TEMPLATE.to_string())
+        .unwrap();
+    let media = placeholders(&[(Modality::Image, "<image>")]);
+    let render = |messages: Value, continued: bool| {
+        let request: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m", "messages": messages, "continue_final_message": continued,
+            "add_generation_prompt": !continued,
+        }))
+        .unwrap();
+        let order = MediaPartOrder::MediaFirst;
+        process_with_derived_profile(&request, &tokenizer, Some(&media), order)
+            .map(|(processed, _)| processed.text)
+    };
+    let call = |id: &str, name: &str| json!({"id": id, "type": "function", "function": {"name": name, "arguments": "{}"}});
+    let turn = |text: Option<&str>| json!({"role": "assistant", "content": text, "tool_calls": [call("a", "f"), call("b", "g")]});
+    let result =
+        |id: &str, content: Value| json!({"role": "tool", "tool_call_id": id, "content": content});
+    let image = json!({"type": "image_url", "image_url": {"url": "https://a/i.png"}});
+    let user = json!({"role": "user", "content": [{"type": "text", "text": "hi"}, image]});
+    let (of_f, of_g) = (result("a", json!("of f")), result("b", json!("of g")));
+
+    let served = "<user><image>\nhi<call>f<tool>of f<call>g<tool>of g";
+    assert_eq!(
+        render(json!([user, turn(None), of_g, of_f]), false).unwrap(),
+        served
+    );
+    let answer = json!({"role": "assistant", "content": "The answer is"});
+    let continued = render(json!([user, turn(None), of_f, of_g, answer]), true).unwrap();
+    assert!(continued.starts_with(served), "{continued}");
+    assert!(continued.ends_with("The answer is"), "{continued}");
+
+    // The text of a turn of several calls that is itself continued stays last.
+    let continued = render(json!([user, turn(Some("The answer is"))]), true).unwrap();
+    assert!(continued.ends_with("The answer is"), "{continued}");
+    // An image in a result of the multi-call turn stays whole; an image in an earlier single-call
+    // result does not block splitting a later text-only multi-call turn.
+    let refused = render(
+        json!([user, turn(None), result("a", json!([image])), of_g]),
+        false,
+    );
+    let refusal = refused.unwrap_err();
+    assert!(refusal.contains("single tool-calls at once"), "{refusal}");
+    // An intervening assistant message detaches a multi-call turn's results, so it stays whole.
+    let detached = render(
+        json!([
+            user,
+            turn(None),
+            {"role": "assistant", "content": "Let me check."},
+            result("b", json!([image])),
+            of_f
+        ]),
+        false,
+    )
+    .unwrap_err();
+    assert!(detached.contains("single tool-calls at once"), "{detached}");
+    // A second result for the same call outside the adjacent tool run also stays whole.
+    let repeated = render(
+        json!([
+            user,
+            turn(None),
+            result("a", json!("first")),
+            {"role": "user", "content": "more"},
+            result("a", json!("second"))
+        ]),
+        false,
+    )
+    .unwrap_err();
+    assert!(repeated.contains("single tool-calls at once"), "{repeated}");
+    // A later turn that reissues the same call id does not block splitting the earlier turn.
+    let reused = json!({"role": "assistant", "content": null, "tool_calls": [call("a", "e")]});
+    assert_eq!(
+        render(
+            json!([
+                user,
+                turn(None),
+                of_f,
+                of_g,
+                reused,
+                result("a", json!("reissued"))
+            ]),
+            false,
+        )
+        .unwrap(),
+        "<user><image>\nhi<call>f<tool>of f<call>g<tool>of g<call>e<tool>reissued"
+    );
+    // Missing or repeated results inside the adjacent run still split cleanly.
+    assert_eq!(
+        render(json!([user, turn(None), of_f]), false).unwrap(),
+        "<user><image>\nhi<call>f<tool>of f<call>g"
+    );
+    assert_eq!(
+        render(
+            json!([
+                user,
+                turn(None),
+                result("a", json!("first")),
+                result("a", json!("second")),
+                of_g
+            ]),
+            false,
+        )
+        .unwrap(),
+        "<user><image>\nhi<call>f<tool>first<tool>second<call>g<tool>of g"
+    );
+    let one_call = json!({"role": "assistant", "content": null, "tool_calls": [call("x", "e")]});
+    // A result of an earlier turn or an unknown id inside the run keeps the turn whole (400).
+    let second_turn = json!({"role": "assistant", "content": null, "tool_calls": [call("c", "h"), call("d", "k")]});
+    for foreign in [
+        json!([
+            user,
+            one_call,
+            turn(None),
+            result("x", json!("of e")),
+            of_f,
+            of_g
+        ]),
+        json!([user, turn(None), result("z", json!("unknown")), of_f, of_g]),
+        json!([
+            user,
+            turn(None),
+            of_g,
+            {"role": "user", "content": "next"},
+            reused,
+            second_turn,
+            result("a", json!("of e")),
+            result("c", json!("of h")),
+            result("d", json!("of k"))
+        ]),
+    ] {
+        let err = render(foreign, false).unwrap_err();
+        assert!(err.contains("single tool-calls at once"), "{err}");
+    }
+    assert_eq!(
+        render(
+            json!([
+                user,
+                one_call,
+                result("x", json!([image])),
+                turn(None),
+                of_g,
+                of_f
+            ]),
+            false,
+        )
+        .unwrap(),
+        "<user><image>\nhi<call>e<tool><image><call>f<tool>of f<call>g<tool>of g"
+    );
+
+    // Splitting follows the request's own declared tools.
+    let tools_only = "{% for m in messages %}{% if m.tool_calls %}\
+         {% if tools and m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
+         <call>{% for c in m.tool_calls %}{{ c.function.name }}{% endfor %}\
+         {% else %}<{{ m.role }}>{{ m.content }}{% endif %}{% endfor %}";
+    tokenizer.set_chat_template(tools_only.to_string()).unwrap();
+    let plain_user = json!({"role": "user", "content": "hi"});
+    let with_tools = |tools: Option<Value>| {
+        let mut body = json!({"model": "m", "messages": [plain_user, turn(None), of_g, of_f]});
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        process_with_derived_profile(&request, &tokenizer, None, MediaPartOrder::MediaFirst)
+            .map(|(processed, _)| processed.text)
+    };
+    assert_eq!(
+        with_tools(None).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    assert_eq!(
+        with_tools(Some(json!([]))).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    let declared =
+        json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+    assert_eq!(
+        with_tools(Some(declared)).unwrap(),
+        "<user>hi<call>f<tool>of f<call>g<tool>of g"
+    );
 }
 
 /// An assistant turn that opens with a header the generation prompt
@@ -2614,7 +3085,7 @@ fn arguments_text_in_history_reaches_the_template_as_the_engines_hand_it() {
                 "function": {"name": "apply_patch", "arguments": arguments}
             }]
         })];
-        process_tool_call_arguments(&mut messages);
+        process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::StrictJson);
         messages[0]["tool_calls"][0]["function"]["arguments"].take()
     };
     let parsed = rendered(json!("{\"patch\": \"x\", \"at\": 1}"));
@@ -3417,6 +3888,19 @@ fn a_prompt_lent_to_the_blocking_pool_is_not_copied() {
     );
 }
 
+#[tokio::test]
+async fn a_pool_jobs_panic_text_is_logged_at_debug_only() {
+    let logs = every_line();
+    let quoting = "begin <= end (4 <= 2) when slicing `my private prompt`";
+    let failed = tokio::task::spawn_blocking(move || std::panic::panic_any(quoting))
+        .await
+        .expect_err("the panic");
+
+    assert_eq!(panicked_on_pool(&failed), POOL_JOB_PANICKED);
+    assert!(logs.contain("A job on the blocking pool panicked"));
+    logs.assert_only_debug_quotes("my private prompt");
+}
+
 /// A failed encode hands the lent text back beside its error; an encode that
 /// panics takes the text with its task: the call answers the one fixed text
 /// of a job that panicked, nothing of the panic's own, and leaves the text
@@ -3927,8 +4411,11 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             None,
             MediaPartOrder::MediaFirst,
             &key,
+            None,
+            &mut Vec::new(),
         )
         .expect("the message as a template value")
+        .0
         .remove(0)
     };
     let thought = "I will look it up.";
@@ -3976,7 +4463,7 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
             ..CallTurns::default()
         }
     };
-    let values = process_content_format_keyed(
+    let (values, _) = process_content_format_keyed(
         &[
             turn(Value::Null, Some(thought), true),
             turn(Value::Null, Some(thought), true),
@@ -3985,6 +4472,8 @@ fn a_thought_beside_calls_takes_the_tables_key_only_where_the_turn_hands_no_cont
         None,
         MediaPartOrder::MediaFirst,
         &key,
+        None,
+        &mut Vec::new(),
     )
     .expect("the messages as template values");
     assert!(
@@ -4017,8 +4506,17 @@ fn a_turn_of_several_calls_is_handed_one_call_a_message_where_the_table_says_so(
                 one_call_a_message,
             }
         };
-        process_content_format_keyed(messages, format, None, MediaPartOrder::MediaFirst, &table)
-            .expect("the messages as template values")
+        process_content_format_keyed(
+            messages,
+            format,
+            None,
+            MediaPartOrder::MediaFirst,
+            &table,
+            None,
+            &mut Vec::new(),
+        )
+        .expect("the messages as template values")
+        .0
     };
     // A message in short: its role, its thought, the ids of its calls, the id a result names.
     let read = |values: &[Value]| -> Vec<String> {
@@ -4151,8 +4649,11 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
             None,
             MediaPartOrder::MediaFirst,
             &table,
+            None,
+            &mut Vec::new(),
         )
         .expect("the messages as template values")
+        .0
     };
 
     // One id named by two calls and by two results.
@@ -4197,6 +4698,54 @@ fn a_long_turn_of_calls_is_split_in_one_walk_of_its_results() {
     }
 }
 
+#[test]
+fn one_call_a_message_mapped_carries_index_map_and_anchors_across_splits_and_reordered_results() {
+    let call = |id: &str| {
+        json!({
+            "id": id,
+            "type": "function",
+            "function": {"name": "lookup", "arguments": "{}"}
+        })
+    };
+    let values = vec![
+        json!({"role": "user", "content": "hi"}),
+        json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]}),
+        json!({"role": "tool", "tool_call_id": "x", "content": "unmatched"}),
+        json!({"role": "tool", "tool_call_id": "b", "content": "res_b"}),
+        json!({"role": "tool", "tool_call_id": "a", "content": "res_a"}),
+        json!({"role": "user", "content": "next"}),
+    ];
+    let orig_map = [Some(0), Some(1), Some(3), Some(4), Some(5), Some(6)];
+    // One in the turn that is split, one in the result of `a`, which moves ahead of two others,
+    // and one in the last turn.
+    let mut anchors = [1, 4, 5].map(|message| ControlSpan {
+        message,
+        range: 0..3,
+    });
+    let (split, mapped) = one_call_a_message_mapped(
+        values,
+        ChatTemplateContentFormat::String,
+        Some(&orig_map),
+        &mut anchors,
+    );
+    assert_eq!(split[2]["content"], "res_a");
+    assert_eq!(anchors.map(|anchor| anchor.message), [1, 2, 6]);
+    let mapped = mapped.expect("split index map");
+    assert_eq!(split.len(), mapped.len());
+    assert_eq!(
+        mapped,
+        vec![
+            Some(0),
+            Some(1),
+            Some(5),
+            Some(1),
+            Some(4),
+            Some(3),
+            Some(6)
+        ]
+    );
+}
+
 /// The arguments of an assistant turn's tool calls are parsed wherever the
 /// turn's fields stand, and nothing else is touched: a turn of another role
 /// that carries calls, a turn whose calls are no list and a value that is no
@@ -4224,7 +4773,7 @@ fn tool_call_arguments_are_parsed_in_any_field_order_and_of_an_assistant_alone()
         json!({"role": "assistant", "tool_calls": [call]}),
     ];
     messages.extend(untouched.iter().cloned());
-    process_tool_call_arguments(&mut messages);
+    process_tool_call_arguments(&mut messages, ToolCallArgumentsPolicy::StrictJson);
     for turn in &messages[..2] {
         assert_eq!(
             turn["tool_calls"][0]["function"]["arguments"],
@@ -4371,6 +4920,47 @@ fn a_tool_reference_is_judged_alike_scanned_and_gathered() {
             );
         }
     }
+}
+
+#[test]
+fn resolved_chat_tool_references_follow_worker_card_aliases() {
+    const OPAQUE_PROD: &str = "chat-utils-card/prod";
+    const SHADOWED_PROD: &str = "chat-utils-shadowed/prod";
+    ProviderProfile::register_model_aliases([(SHADOWED_PROD, "chat-utils-shadowed/glm-5.4")]);
+    let tools = vec![function_tool("search"), function_tool("weather")];
+    let content = vec![Value::Array(vec![tool_reference("weather")])];
+
+    let mut glm54_card = tool_reference_request(tools.clone(), content.clone());
+    glm54_card.model = "glm-5.4".to_string();
+    let provider = ProviderProfile::for_resolved_model("glm-5.4", Some(OPAQUE_PROD));
+    assert_eq!(provider, ProviderProfile::Zai);
+    provider
+        .prepare_resolved_chat(&mut glm54_card, "glm-5.4", Some(OPAQUE_PROD))
+        .expect("resolved glm-5.4");
+    glm54_card.model = OPAQUE_PROD.to_string();
+    assert_eq!(
+        super::validate_chat_template_content_parts(
+            &glm54_card,
+            provider,
+            MediaListing::AsRendered
+        ),
+        Ok(())
+    );
+
+    let mut glm52_card = tool_reference_request(tools, content);
+    glm52_card.model = "glm-5.2".to_string();
+    let provider = ProviderProfile::for_resolved_model("glm-5.2", Some(SHADOWED_PROD));
+    assert_eq!(provider, ProviderProfile::Zai);
+    provider
+        .prepare_resolved_chat(&mut glm52_card, "glm-5.2", Some(SHADOWED_PROD))
+        .expect("resolved glm-5.2");
+    glm52_card.model = SHADOWED_PROD.to_string();
+    assert!(super::validate_chat_template_content_parts(
+        &glm52_card,
+        provider,
+        MediaListing::AsRendered
+    )
+    .is_err());
 }
 
 /// A tokenizer with a chat template that records the thread of every render
@@ -4549,6 +5139,7 @@ fn a_render_takes_the_blocking_pool_from_the_bound_on_and_answers_the_same() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -4611,6 +5202,7 @@ fn a_narrowed_request_is_lent_to_the_pool_and_handed_back() {
             None,
             MediaPartOrder::MediaFirst,
             provider,
+            None,
             &CallTurns::default,
             &|| false,
             &|| false,
@@ -4683,6 +5275,7 @@ fn a_render_that_panics_unwinds_in_place_and_answers_an_error_on_the_pool() {
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -4751,6 +5344,7 @@ fn a_render_the_pool_never_ran_is_narrowed_again_and_rendered_in_place() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -4824,6 +5418,7 @@ fn a_render_of_long_tool_call_arguments_takes_the_blocking_pool_from_the_bound_o
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -4977,6 +5572,7 @@ fn a_render_on_the_blocking_pool_runs_inside_the_span_of_its_request() {
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -5070,7 +5666,7 @@ fn a_body_read_on_the_blocking_pool_is_normalized_inside_the_span_of_its_request
 /// two cases that take many at once can wait for each other with no end, and
 /// a render of another case takes a permit the moment one comes back, which
 /// hides a permit that came back too early from the case that counts them.
-static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+pub(crate) static PERMIT_CASES: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 /// A render on the blocking pool holds one of the [`encode_permits`] for as
 /// long as it runs: with all but one of them taken, the render reads none
@@ -5101,6 +5697,7 @@ fn a_render_on_the_blocking_pool_holds_a_permit_while_it_runs() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5141,6 +5738,7 @@ fn a_render_at_the_bound_waits_while_every_permit_is_taken() {
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5186,6 +5784,7 @@ fn a_request_dropped_while_its_prompt_is_rendered_holds_its_permit_until_the_ren
                 None,
                 MediaPartOrder::MediaFirst,
                 provider,
+                None,
                 &CallTurns::default,
                 &|| false,
                 &|| false,
@@ -5272,6 +5871,7 @@ fn a_request_dropped_while_its_render_waits_for_a_pool_thread_renders_nothing() 
                     None,
                     MediaPartOrder::MediaFirst,
                     provider,
+                    None,
                     &CallTurns::default,
                     &|| false,
                     &|| false,
@@ -5413,6 +6013,7 @@ fn rendered_with_told_askers(
             None,
             MediaPartOrder::MediaFirst,
             ProviderProfile::for_model("m"),
+            None,
             &|| {
                 tell(&told, "borrowed call turns");
                 turns()
@@ -5649,4 +6250,17 @@ fn a_v4_checkpoint_with_deepseek_v3s_template_renders_with_the_encoder() {
         tool_turn.contains("<tool_result>18C</tool_result>"),
         "{tool_turn:?}"
     );
+}
+
+#[test]
+fn a_prompt_error_is_logged_without_the_requests_text() {
+    let logs = every_line();
+    for error in [
+        PromptError::Refused("bad role: my private prompt".into()),
+        PromptError::Failed("bad value: my private prompt".into()),
+    ] {
+        error.log("test", "Failed to process");
+    }
+    assert!(logs.contain("Failed to process"));
+    logs.assert_only_debug_quotes("my private prompt");
 }

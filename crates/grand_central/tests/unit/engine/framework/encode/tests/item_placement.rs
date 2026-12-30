@@ -25,8 +25,6 @@ fn a_request_without_items_reads_no_encoder_and_places_none() {
     assert_eq!(bed.placed(), ((0, 0), vec![], false));
 }
 
-/// These shapes would decline a request with items, including an empty pool
-/// whose prefill class column omits the bed's prefill.
 fn shapes() -> [fn(&mut Bed); 4] {
     [
         |bed| {
@@ -57,14 +55,12 @@ fn a_request_without_items_takes_its_pair(images: u16, decode_images: bool) {
     }
 }
 
-/// The classic router reads the encoder pool on every request but needs encoders only for items.
 #[test]
 fn a_request_without_items_is_answered_whatever_the_encode_pools_columns_hold() {
     a_request_without_items_takes_its_pair(1, false);
     a_request_without_items_takes_its_pair(0, false);
 }
 
-/// Without items, the classic router still checks the pair's decodes for required vision.
 #[test]
 fn a_request_without_items_that_asks_images_of_its_decode_reads_no_encode_column() {
     a_request_without_items_takes_its_pair(1, true);
@@ -125,7 +121,6 @@ fn the_admitted_rows_answer_by_their_place_in_the_hosts_pools() {
     assert_eq!(bed.placed(), ((1, 1), vec![1], false));
 }
 
-/// The decode keeps its pool index. A renumbered encoder must keep its original affinity.
 #[test]
 fn each_row_a_stage_reads_carries_its_own_affinity() {
     let mut engine = engine();

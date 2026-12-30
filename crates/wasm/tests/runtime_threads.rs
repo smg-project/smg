@@ -1,7 +1,5 @@
-//! Thread pin of the module runtime: a worker of the pool keeps one thread of its own runtime,
-//! for the epoch ticker that ends a guest at its deadline, and not one a core.
-//!
-//! The target holds this one test, so no other test starts or ends a thread beside it.
+//! The target holds this test alone, so no other test starts or ends a thread beside its count.
+
 #![cfg(target_os = "linux")]
 
 use std::{fs, sync::Arc};
@@ -12,7 +10,6 @@ use smg_wasm::{
     WasmComponentInput, WasmRuntime, WasmRuntimeConfig,
 };
 
-/// The threads of this process, as the kernel lists them.
 fn threads() -> Option<usize> {
     fs::read_dir("/proc/self/task").ok().map(Iterator::count)
 }
@@ -25,8 +22,6 @@ fn a_worker_of_the_pool_adds_two_threads() {
         ..WasmRuntimeConfig::default()
     });
 
-    // One call through the worker: it answers only once its runtime and its engine stand.
-    // The bytes are no component, so the worker refuses them and nothing else is started.
     let driver = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();

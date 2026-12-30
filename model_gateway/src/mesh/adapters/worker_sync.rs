@@ -1,23 +1,5 @@
-//! `WorkerSyncAdapter` publishes shareable local workers under `worker:{worker_id}`.
-//! Imports belong to their peers. Local puts also notify subscribers, but the registry
-//! ignores mesh health updates for locally owned workers.
-//!
-//! Only the owner tombstones its keys. Mesh names must be unique or two nodes could
-//! tombstone each other's keys. Discovery can claim an import under its ID, so two nodes
-//! may publish that ID in turn. If the key still names a returning node and that node
-//! tombstones it as an orphan, imports can disappear until the other publisher sees
-//! the tombstone and republishes its shared worker.
-//!
-//! Gossip can precede startup registration. After a crash this node can import its own
-//! old key and claim the same ID at startup. If it never registers the endpoint again,
-//! the key escapes both `is_own_orphan` and the outbound publication history. While the
-//! owner is live, the `Mesh` import can persist here and on peers. It can route while
-//! probes pass. Failed probes mark it `Failed` without removing it, and it can import
-//! again after restart. Cleanup of unclaimed keys would have to wait for startup
-//! registrations to finish.
-//!
-//! Tombstone metadata accumulates per removal. Collection requires causal stability
-//! because expiring tombstones by age could resurrect deleted keys.
+//! `WorkerSyncAdapter` publishes shareable local workers under `worker:{worker_id}`. Only the owner
+//! tombstones its keys, so mesh names must be unique.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -46,17 +28,13 @@ const PREFIX: &str = "worker:";
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The grace outlasts gossip suspicion but fits within one `RECONCILE_INTERVAL`.
-/// A peer still gone one full interval after first observation counts as dead.
 const DEAD_OWNER_GRACE: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OwnerLiveness {
     /// Includes this node, unknown peers and empty owner names from legacy records.
     Live,
-    /// During a brief `Down` or `Leaving` spell, keep imports without refreshing health
-    /// and skip new imports even at startup. The next pass can import if the owner returns.
     GoneWithinGrace,
-    /// `Down` or `Leaving` for at least `DEAD_OWNER_GRACE`.
     Dead,
 }
 
@@ -71,8 +49,6 @@ pub struct WorkerSyncAdapter {
     retired: Mutex<RetiredEndpoints>,
 }
 
-/// Keep the URL and optional provider instance ID for retirement even after removal erases the
-/// worker's origin or broadcast lag loses the event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Published {
     url: String,
@@ -87,7 +63,6 @@ enum Publication {
     NoLocalWorker,
 }
 
-// Private claims include scheme and rank. Endpoint retirement covers all spellings.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum RetiredAddress {
     Registration(Endpoint, Option<usize>),
@@ -110,7 +85,6 @@ impl RetiredAddress {
     }
 }
 
-/// Past [`RETIRED_ENDPOINTS_CAP`] the oldest retirements are dropped.
 #[derive(Default)]
 struct RetiredEndpoints {
     entries: HashMap<RetiredAddress, RetiredEndpoint>,
@@ -133,7 +107,6 @@ impl std::fmt::Debug for WorkerSyncAdapter {
 }
 
 impl WorkerSyncAdapter {
-    /// Use this node's mesh server name as the owner. `cluster_state` supplies owner liveness.
     /// Panics on an empty name or a prefix other than `worker:`.
     pub fn new(
         workers: Arc<CrdtNamespace>,
@@ -160,13 +133,8 @@ impl WorkerSyncAdapter {
         })
     }
 
-    /// Subscribe to registry events before the initial resync to cover registrations between
-    /// the scan and the publish loop. Subscribe to the store before backfilling existing
-    /// keys, which may receive no further writes.
-    ///
-    /// Drain live events concurrently with the caller's backfill. The bounded `try_send`
-    /// can lose updates if backfill blocks the receiver. URL deduplication makes replay of
-    /// the same state safe.
+    /// Subscribe to registry events before the initial resync, and to the store before backfilling
+    /// existing keys, which may receive no further writes.
     pub fn start(self: &Arc<Self>) {
         let events = self.worker_registry.subscribe_events();
         let outbound = Arc::clone(self);
@@ -221,9 +189,8 @@ impl WorkerSyncAdapter {
             .batch_membership(keys.len(), || self.backfill_keys(keys));
     }
 
-    /// Process dead owners first. Otherwise a live key for the same URL could refresh an
-    /// import just before its removal, leaving the URL vacant until the next pass.
-    /// Use `sync_key_from_store` for the remaining keys so a tombstone can supersede the scan.
+    /// Process dead owners first, or a live key for the same URL could refresh an import just
+    /// before its removal.
     fn backfill_keys(&self, keys: impl IntoIterator<Item = String>) {
         let mut live = Vec::new();
         for key in keys {
@@ -248,12 +215,9 @@ impl WorkerSyncAdapter {
         }
     }
 
-    /// Recover missed puts and tombstones, including startup bursts. Merging the same CRDT
-    /// operation again does not repeat a dropped notification. Handle missing keys before
-    /// backfill so another publisher can refill the URL in this pass.
+    /// Handle missing keys before backfill so another publisher can refill the URL in this pass.
     fn reconcile_once(&self) {
         self.refresh_membership();
-        // Reuse one key scan for backfill without cloning values to test membership.
         let live: HashSet<String> = self.workers.keys("").into_iter().collect();
         let registered = self.worker_registry.get_all_with_ids();
         let writes = live.len() + registered.len();
@@ -263,7 +227,6 @@ impl WorkerSyncAdapter {
                 if live.contains(&key) {
                     continue;
                 }
-                // A local-only worker has no key to restore.
                 if matches!(
                     self.publication(&id, &worker),
                     Publication::Private | Publication::HostLocal
@@ -277,9 +240,7 @@ impl WorkerSyncAdapter {
     }
 
     /// Read the store because a queued snapshot could revive a removed worker or regress health.
-    /// An import adopts the publisher's ID, so a tombstone removes only that ID's import.
-    /// Without a following backfill, the caller should try `reimport_endpoint` on the
-    /// returned URL.
+    /// Without a following backfill, the caller should try `reimport_endpoint` on the returned URL.
     fn sync_key_from_store(&self, key: &str, worker_id: &str) -> Option<String> {
         match self.workers.get(key) {
             Some(bytes) => {
@@ -288,8 +249,6 @@ impl WorkerSyncAdapter {
             }
             None => {
                 let id = WorkerId::from_string(worker_id.to_string());
-                // A foreign tombstone or lost publication can leave a shared worker delisted
-                // on peers until its next status change. Reassert it immediately.
                 if let Some(worker) = self.worker_registry.get(&id) {
                     if self.publication(&id, &worker) == Publication::Shared {
                         warn!(
@@ -317,9 +276,6 @@ impl WorkerSyncAdapter {
         }
     }
 
-    /// Try to refill a vacated URL before the next reconcile pass. On restart or with several
-    /// publishers, another key may have arrived first and only refreshed the old import's
-    /// health. Rebinding to the new ID lets its later tombstone reach the import.
     fn reimport_endpoint(&self, url: &str) {
         for key in self.workers.keys("") {
             let Some(worker_id) = key.strip_prefix(PREFIX).filter(|s| !s.is_empty()) else {
@@ -340,9 +296,6 @@ impl WorkerSyncAdapter {
         }
     }
 
-    /// A key left by a crash is ours to retire only if it names this node, no worker here
-    /// holds its ID and a `Local` worker holds its URL under another ID. This protects
-    /// live echoes and keys still available for startup claims.
     fn is_own_orphan(&self, worker_id: &str, state: &WorkerState) -> bool {
         state.owner == self.node_name
             && self
@@ -358,10 +311,6 @@ impl WorkerSyncAdapter {
                 })
     }
 
-    /// A startup claim can advance past the version seen locally while a peer holds a later
-    /// publication from before the crash. For our shared key, publish above a higher version
-    /// or a conflicting specification at the same version so peers can replace the old spec.
-    /// At the same version, leave health-only changes to the outbound loop.
     fn republish_above_own_key(&self, worker_id: &str, state: &WorkerState) -> bool {
         if state.owner != self.node_name {
             return false;
@@ -414,7 +363,6 @@ impl WorkerSyncAdapter {
         }
     }
 
-    /// Clear the first-seen time unless membership still shows `Down` or `Leaving`.
     fn refresh_membership(&self) {
         let now = Instant::now();
         let state = self.cluster_state.read();
@@ -456,8 +404,6 @@ impl WorkerSyncAdapter {
             .filter(|id| self.worker_registry.origin_of(id) == Some(WorkerOrigin::Mesh))
     }
 
-    /// A crashed owner can leave `health=true` behind. Remove this key's import and ignore
-    /// its health, but leave the key for reimport on an event or pass if the owner returns.
     fn drop_dead_owner_import(&self, state: &WorkerState) {
         match self.import_of_key(state) {
             Some(id) => {
@@ -478,8 +424,6 @@ impl WorkerSyncAdapter {
         }
     }
 
-    /// An event or pass can import the endpoint between registry removal and outbound
-    /// retirement. Remove that import on the next event or pass that holds its key back.
     fn drop_held_back_import(&self, state: &WorkerState) {
         if let Some(id) = self.import_of_key(state) {
             if self.worker_registry.remove_remote(&id).is_some() {
@@ -531,7 +475,6 @@ impl WorkerSyncAdapter {
         }
     }
 
-    /// A lagging peer or an owner we cannot tell is gone may still advertise the endpoint.
     fn retire(&self, url: &str, instance: Option<String>) {
         if let Ok(key) = endpoint_key(url) {
             self.hold_back(RetiredAddress::Endpoint(key), instance);
@@ -561,7 +504,6 @@ impl WorkerSyncAdapter {
         }
     }
 
-    /// A shared ID new to `published` clears matching registration and endpoint holds.
     fn readmit(&self, url: &str) {
         let keys = RetiredAddress::matching(url);
         let mut retired = self.retired.lock();
@@ -572,9 +514,8 @@ impl WorkerSyncAdapter {
         }
     }
 
-    /// Each matching hold blocks import unless both instance IDs are known and differ.
-    /// An undecodable spec supplies no ID. On rejection the caller must remove any import
-    /// this key already created. Only the first rejection per hold is logged here.
+    /// Each matching hold blocks import unless both instance IDs are known and differ. On rejection
+    /// the caller must remove any import this key already created.
     fn holds_back(&self, state: &WorkerState) -> bool {
         let keys = RetiredAddress::matching(&state.url);
         let mut retired = self.retired.lock();
@@ -612,7 +553,6 @@ impl WorkerSyncAdapter {
                     | WorkerEvent::Replaced { worker_id, .. }
                     | WorkerEvent::StatusChanged { worker_id, .. },
                 ) => {
-                    // An earlier status event can arrive after a private claim.
                     if let Some(worker) = self.worker_registry.get(&worker_id) {
                         self.sync_publication(&mut published, worker_id, &worker, false);
                     }
@@ -705,7 +645,8 @@ impl WorkerSyncAdapter {
         states_match(&stored, state)
     }
 
-    /// Pass the registry's current state. The adapter formats the key and encodes the value.
+    /// Publishes `state` under the worker's mesh key; the caller passes the registry's current
+    /// state.
     pub fn on_worker_changed(&self, worker_id: &str, state: &WorkerState) {
         match bincode::serialize(state) {
             Ok(bytes) => self.workers.put(&format!("{PREFIX}{worker_id}"), bytes),
@@ -733,7 +674,6 @@ fn private_grpc_worker(worker: &Arc<dyn Worker>) -> bool {
         .requires_local_grpc_key(worker.api_key().map(String::as_str))
 }
 
-/// The registry ignores the owner and any load sent by older peers.
 fn remote_worker_state(state: WorkerState) -> RemoteWorkerState {
     RemoteWorkerState {
         worker_id: state.worker_id,
@@ -745,9 +685,8 @@ fn remote_worker_state(state: WorkerState) -> RemoteWorkerState {
     }
 }
 
-/// Peers can rebuild workers from `WorkerSpec` without the local `api_key`. Use JSON because
-/// positional bincode cannot round-trip skipped fields and imports could fall back to a
-/// minimal worker. `version` is the registry revision. Lamport clocks order CRDT writes.
+/// Use JSON because positional bincode cannot round-trip skipped fields. `version` is the registry
+/// revision; Lamport clocks order CRDT writes.
 fn worker_state_of(worker_id: &WorkerId, worker: &Arc<dyn Worker>, owner: &str) -> WorkerState {
     let spec = serde_json::to_vec(&worker.metadata().spec).unwrap_or_else(|err| {
         warn!(url = %worker.redacted_url(), %err, "failed to encode WorkerSpec; publishing without spec");
@@ -769,7 +708,6 @@ fn is_gone(status: i32) -> bool {
     status == NodeStatus::Down as i32 || status == NodeStatus::Leaving as i32
 }
 
-/// Ignore load from older peers when deciding whether to republish.
 fn states_match(stored: &WorkerState, state: &WorkerState) -> bool {
     stored.health == state.health
         && stored.version == state.version
@@ -786,7 +724,6 @@ fn specification_matches(stored: &WorkerState, state: &WorkerState) -> bool {
     {
         return false;
     }
-    // Re-encoding the same spec in process gives stable bytes, saving both JSON parses.
     if stored.spec == state.spec {
         return true;
     }

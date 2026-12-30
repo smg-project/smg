@@ -1,7 +1,3 @@
-//! HTTP and gRPC prefill workers accept and close bootstrap connections until shutdown.
-//! That suffices for the gateway's health probe. TokenSpeed encode workers also handle
-//! prefill rendezvous.
-
 use std::{
     collections::{HashSet, VecDeque},
     sync::{Arc, Mutex, PoisonError},
@@ -17,7 +13,6 @@ use tokio::{
 
 const MAX_ENCODE_ROOMS: usize = 4096;
 
-/// A stalled or failed encoder must not block mock prefill indefinitely.
 const ENCODE_RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 const ENCODE_RENDEZVOUS_MAGIC: &[u8; 16] = b"SMG_MOCK_ENC_V1\0";
@@ -28,7 +23,6 @@ struct EncodeRoomQueue {
     set: HashSet<i64>,
 }
 
-/// Bounded registry of TokenSpeed encode rendezvous rooms completed by an encode worker.
 #[derive(Default)]
 pub(crate) struct EncodeRooms {
     rooms: Mutex<EncodeRoomQueue>,
@@ -80,8 +74,6 @@ impl EncodeRooms {
     }
 }
 
-/// Bind any advertised port before serving so it is up when health answers.
-/// No port yields `None`. A bind error names the port and stops the worker.
 pub(crate) async fn bind(host: &str, port: Option<u16>) -> Result<Option<TcpListener>, String> {
     let Some(port) = port else {
         return Ok(None);
@@ -92,8 +84,6 @@ pub(crate) async fn bind(host: &str, port: Option<u16>) -> Result<Option<TcpList
         .map_err(|e| format!("bootstrap port bind {host}:{port} failed: {e}"))
 }
 
-/// A caller-supplied listener must match the configured bootstrap port.
-/// A mismatch or no advertised port stops the worker just like a bind failure.
 pub(crate) fn handed(
     listener: TcpListener,
     port: Option<u16>,
@@ -130,8 +120,6 @@ pub(crate) async fn accept_and_close(listener: TcpListener, mut stopped: watch::
     }
 }
 
-/// Probes that disconnect without a header close immediately. A prefill sending
-/// `ENCODE_RENDEZVOUS_MAGIC` plus a room waits for the encoder to record that room.
 pub(crate) async fn serve_encode_bootstrap(
     listener: TcpListener,
     rooms: Arc<EncodeRooms>,
@@ -176,7 +164,6 @@ async fn handle_encode_bootstrap_conn(
         return;
     }
     let room = i64::from_le_bytes(header[16..24].try_into().unwrap_or([0u8; 8]));
-    // Send `W` before waiting so tests can distinguish this server from `accept_and_close`.
     if conn.write_all(b"W").await.is_err() {
         return;
     }
@@ -192,9 +179,8 @@ async fn handle_encode_bootstrap_conn(
     }
 }
 
-/// To support synthetic test ports, allow prefill on connect, header write or ack read
-/// errors, or an ack other than `W`. After `W`, require `K`. Both the ack timeout and
-/// the overall timeout return errors.
+/// To support synthetic test ports, allow prefill on connect, header write or ack read errors, or
+/// an ack other than `W`. After `W`, require `K`. A timeout is an error.
 pub(crate) async fn await_encode_room(host: &str, port: u16, room: i64) -> Result<(), String> {
     tokio::time::timeout(ENCODE_RENDEZVOUS_TIMEOUT, async {
         let Ok(mut conn) = TcpStream::connect((host, port)).await else {

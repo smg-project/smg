@@ -1,13 +1,3 @@
-//! Foreground `POST /v1/responses` returns a full response by default or SSE for `stream: true`.
-//!
-//! ```text
-//! route_responses()
-//!   ├─► route_responses_sync()  → non_streaming::route_responses_internal()
-//!   └─► route_responses_streaming()
-//!       ├─► streaming::execute_tool_loop_streaming() (MCP tools)
-//!       └─► streaming::convert_chat_stream_to_responses_stream() (no MCP)
-//! ```
-
 use std::sync::Arc;
 
 use axum::{http, response::Response};
@@ -15,33 +5,35 @@ use openai_protocol::responses::{ResponsesRequest, ResponsesResponse};
 use tracing::debug;
 use uuid::Uuid;
 
-use super::{common::ResponsesCallContext, conversions, non_streaming, streaming};
+use super::{
+    common::{ResponsesCallContext, ResponsesProfile},
+    non_streaming, streaming,
+};
 use crate::{
     middleware::TenantRequestMeta,
     routers::{
         common::json_response,
-        error,
         grpc::common::responses::{
-            ensure_mcp_connection, load_history, streaming::with_issued_session, BackgroundStream,
-            ResponsesContext,
+            streaming::with_issued_session, BackgroundStream, ResponsesContext,
         },
     },
     tenant::storage_tenant,
 };
 
-/// Scope history to the caller's tenant. Preserve the HTTP status of errors from `load_history`.
 pub(crate) async fn route_responses(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
     headers: Option<http::HeaderMap>,
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
+    profile: ResponsesProfile,
 ) -> Response {
     let is_streaming = request.stream.unwrap_or(false);
     if is_streaming {
         let params = ResponsesCallContext {
             headers,
             model_id,
+            profile,
             response_id: None,
             tenant_request_meta,
         };
@@ -50,6 +42,7 @@ pub(crate) async fn route_responses(
         let params = ResponsesCallContext {
             headers,
             model_id,
+            profile,
             response_id: Some(format!("resp_{}", Uuid::now_v7())),
             tenant_request_meta,
         };
@@ -65,11 +58,13 @@ pub(crate) async fn route_responses_background(
     headers: Option<http::HeaderMap>,
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
+    profile: ResponsesProfile,
     response_id: String,
 ) -> Result<ResponsesResponse, Response> {
     let params = ResponsesCallContext {
         headers,
         model_id,
+        profile,
         response_id: Some(response_id),
         tenant_request_meta,
     };
@@ -78,19 +73,20 @@ pub(crate) async fn route_responses_background(
         .map(|(responses_response, _issued)| responses_response)
 }
 
-/// Stream under the queued ID, with `response.queued` between `response.created` and
-/// `response.in_progress`. The stream can return an issued session ID once the first turn starts.
+/// Emits `response.queued` between `response.created` and `response.in_progress`.
 pub(crate) async fn route_responses_background_stream(
     ctx: &ResponsesContext,
     request: Arc<ResponsesRequest>,
     headers: Option<http::HeaderMap>,
     tenant_request_meta: TenantRequestMeta,
     model_id: String,
+    profile: ResponsesProfile,
     background: BackgroundStream,
 ) -> Response {
     let params = ResponsesCallContext {
         headers,
         model_id,
+        profile,
         response_id: Some(background.id().to_string()),
         tenant_request_meta,
     };
@@ -117,29 +113,20 @@ async fn route_responses_streaming(
     background: Option<BackgroundStream>,
 ) -> Response {
     let tenant = storage_tenant(&params.tenant_request_meta);
-    let modified_request =
-        match load_history(ctx.history_stores(), &request, tenant.as_deref()).await {
-            Ok(req) => req,
-            Err(response) => return response,
-        };
-
-    let (has_mcp_tools, mcp_servers) = match ensure_mcp_connection(
-        &ctx.mcp_orchestrator,
-        &ctx.mcp_format_registry,
-        modified_request.tools.as_deref(),
-    )
-    .await
+    let (loaded, servers) = match params
+        .load_and_connect(ctx, &request, tenant.as_deref())
+        .await
     {
         Ok(result) => result,
         Err(response) => return response,
     };
 
-    if has_mcp_tools {
+    if let Some(mcp_servers) = servers {
         debug!("MCP tools detected in streaming mode, using streaming tool loop");
 
         return streaming::execute_tool_loop_streaming(
             ctx,
-            modified_request,
+            loaded,
             &request,
             params,
             mcp_servers,
@@ -148,17 +135,16 @@ async fn route_responses_streaming(
         .await;
     }
 
-    let chat_request = match conversions::responses_to_chat(&modified_request) {
-        Ok(req) => Arc::new(req),
-        Err(e) => {
-            return error::bad_request(e.code(), e.to_string());
-        }
+    let (chat_request, input_indices) = match params.to_chat(ctx, &loaded) {
+        Ok((req, indices)) => (Arc::new(req), Arc::new(indices)),
+        Err(response) => return response,
     };
 
     streaming::convert_chat_stream_to_responses_stream(
         ctx,
         chat_request,
-        modified_request.tools,
+        input_indices,
+        loaded.request.tools,
         params,
         &request,
         background,

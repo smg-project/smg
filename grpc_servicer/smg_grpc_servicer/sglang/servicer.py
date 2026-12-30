@@ -43,6 +43,13 @@ from smg_grpc_proto.generated import common_pb2
 
 from smg_grpc_servicer.engine_status import abort_for_constraint_failure
 from smg_grpc_servicer.health_probe import await_probe
+from smg_grpc_servicer.load_record import (
+    LoadSource,
+    SnapshotLoadSource,
+    dp_rank_mask,
+    stamp_dp_ranks,
+    stream_load_records,
+)
 from smg_grpc_servicer.redact import redact_secrets
 from smg_grpc_servicer.sglang.compat import (
     get_disaggregation_types,
@@ -51,17 +58,23 @@ from smg_grpc_servicer.sglang.compat import (
     redact_engine_secrets,
     resolved_server_args,
 )
-from smg_grpc_servicer.sglang.config_view import EngineConfigView, v41_vision
+from smg_grpc_servicer.sglang.config_view import (
+    EngineConfigView,
+    v41_image_tokens,
+    v41_patch_row_values,
+    v41_vision,
+)
 from smg_grpc_servicer.sglang.health_servicer import SGLangHealthServicer
 from smg_grpc_servicer.sglang.hidden_states import (
     refuse_hidden_states_above_server_mode,
     refuse_hidden_states_on_this_servicer,
 )
-from smg_grpc_servicer.sglang.kv_events import subscribe_kv_events
+from smg_grpc_servicer.sglang.kv_events import dp_rank_count, subscribe_kv_events
 from smg_grpc_servicer.sglang.loads import (
     convert_loads_to_protobuf,
     effective_running_window,
     load_record,
+    load_record_lookup,
     ranks_with_a_window,
 )
 from smg_grpc_servicer.sglang.lora import PreloadedLoras
@@ -112,14 +125,6 @@ PROFILE_COMM_TIMEOUT = 600.0
 # batch; GLM-5.3 Flash sends ``patches_per_image`` as well.
 V41_MARKER = "vit_grid"
 V41_PREFIX = "DeepSeek-V4.1 image batch:"
-
-
-def _v41_image_tokens(height: int, width: int, ratio: int) -> int:
-    """How many prompt positions SGLang's V4.1 model fills for a patch grid: the
-    length of its ``image_token_types`` for the downsampled grid, a start token,
-    each line's tokens and a newline, and an end token."""
-    lines, tokens_per_line = (height + ratio - 1) // ratio, (width + ratio - 1) // ratio
-    return lines * (tokens_per_line + 1) + 2
 
 
 def _deepseek_v41_items(feature, tensors: dict, offsets: list, vision=None) -> list:
@@ -175,11 +180,12 @@ def _deepseek_v41_items(feature, tensors: dict, offsets: list, vision=None) -> l
         # The model's patch embedding is a Linear(3 * patch_size**2, ...) over
         # each flattened row.
         row_values = math.prod(feature.shape[1:])
-        if row_values != 3 * patch_size**2:
+        expected_row_values = v41_patch_row_values(patch_size)
+        if row_values != expected_row_values:
             raise ValueError(
                 f"{prefix} each patch row holds {row_values} values, but the model's "
                 f"{patch_size}x{patch_size} patches take 3x{patch_size}x{patch_size} = "
-                f"{3 * patch_size**2}"
+                f"{expected_row_values}"
             )
     items = []
     start = 0
@@ -204,7 +210,7 @@ def _deepseek_v41_items(feature, tensors: dict, offsets: list, vision=None) -> l
                 f"{tokens[index]} tokens"
             )
         if vision is not None:
-            grid_tokens = _v41_image_tokens(height, width, vision[1])
+            grid_tokens = v41_image_tokens(height, width, vision[1])
             if span != grid_tokens:
                 raise ValueError(
                     f"{prefix} image {index} fills {span} prompt positions but its "
@@ -1110,7 +1116,22 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         context: grpc.aio.ServicerContext,
     ) -> AsyncIterator[common_pb2.KvEventBatch]:
         """Relay the scheduler's ZMQ KV cache events, every DP rank's publisher,
-        as one gRPC stream (see ``smg_grpc_servicer.kv_relay``)."""
+        as one gRPC stream (see ``smg_grpc_servicer.kv_relay``), or stream load
+        records alone when ``request.loads_only`` is set."""
+        if request.loads_only:
+            if getattr(self.request_manager, "load_snapshot_reader", None) is None:
+                await context.abort(
+                    grpc.StatusCode.UNIMPLEMENTED,
+                    "Load records unavailable: no load_snapshot_reader on request manager",
+                )
+                return
+            async for batch in stream_load_records(
+                self._load_source(),
+                context,
+                ranks=range(dp_rank_count(resolved_server_args(self.server_args))),
+            ):
+                yield batch
+            return
         if self._kv_events_config is None:
             await context.abort(
                 grpc.StatusCode.UNIMPLEMENTED,
@@ -1124,19 +1145,33 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             resolved_server_args(self.server_args),
             request.start_sequence_number,
             context,
-            load_source=self._load_record,
+            load_source=self._load_source(),
+            load_records_before_first_batch=request.load_records_before_first_batch,
+            requested_incarnation=getattr(request, "publisher_incarnation", 0),
         ):
             yield batch
+
+    def _load_snapshot(self) -> LoadSource:
+        """Read every published rank once and index by ``dp_rank`` for one tick."""
+        snapshots = list(self.request_manager.load_snapshot_reader.read_all())
+        if not snapshots:
+            return lambda _dp_rank: None
+        return load_record_lookup(snapshots, dp_rank_count=max(1, self._rank_count()))
 
     def _load_record(self, dp_rank: int | None) -> common_pb2.EngineLoad | None:
         """The load record the KV-event stream carries for ``dp_rank``: the
         scheduler's published snapshot as ``GetLoads`` reports it, read for
-        every batch and heartbeat; ``None`` while none is published. A read
+        stamped batches and single-rank callers (heartbeat sweeps use
+        :meth:`_load_snapshot`); ``None`` while none is published. A read
         that raises is the recorder's to report."""
         record = load_record(self.request_manager.load_snapshot_reader.read_all(), dp_rank)
-        if record is not None and "dp_rank_count" in record.DESCRIPTOR.fields_by_name:
-            record.dp_rank_count = max(1, self._rank_count())
+        if record is not None:
+            ranks = range(max(1, self._rank_count()))
+            stamp_dp_ranks(record, ranks, dp_rank_mask(ranks))
         return record
+
+    def _load_source(self) -> LoadSource:
+        return SnapshotLoadSource(self._load_record, self._load_snapshot)
 
     def _encode_dispatch_for(
         self,

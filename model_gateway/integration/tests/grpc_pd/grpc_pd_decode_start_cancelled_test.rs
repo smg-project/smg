@@ -1,7 +1,5 @@
-//! In sequential vLLM dispatch, a decode worker can die as the call arrives. If its connection
-//! closes under the call, the gateway can see `CANCELLED` before the stream opens. Charge the
-//! worker a backend error and retry on another decode worker if available. With no alternative,
-//! return 502 with the decode error code. A 400 would blame the request and discourage retry.
+//! In sequential vLLM dispatch, a decode worker can die as the call arrives, so the gateway can see
+//! `CANCELLED` before the stream opens. A 400 would blame the request and discourage retry.
 
 use std::{
     sync::{
@@ -27,18 +25,14 @@ use tonic::{Request, Response, Status};
 use crate::common;
 
 const MODEL: &str = "pd-decode-start-cancelled-test-model";
-/// The mock tokenizer knows token IDs 1 through 3.
 const OUTPUT_TOKENS: u32 = 3;
-/// Bound each wait for headers or body separately to catch hangs before the request timeout.
 const CASE_CAP: Duration = Duration::from_secs(30);
 /// The words tonic puts on a call whose connection closed under it.
 const CANCEL_MESSAGE: &str = "operation was canceled";
-/// Allow more than a full rotation over two workers. Round robin chooses its starting point.
 const CHATS: usize = 4;
 
 #[derive(Clone, Copy)]
 enum Behaviour {
-    /// `OUTPUT_TOKENS` tokens, then a `stop` completion.
     Completes,
     CancelsStart,
 }
@@ -132,7 +126,6 @@ async fn one_streaming_chat(router: &dyn RouterTrait) -> (http::StatusCode, Stri
     )
 }
 
-/// An absent counter and a counter with no matching samples both contribute zero.
 fn counter(rendered: &str, name: &str, labels: &[String]) -> f64 {
     let prefix = format!("{name}{{");
     rendered

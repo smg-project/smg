@@ -114,5 +114,5 @@ async fn the_sample_takes_only_its_rank_in_the_alternatives() {
             .collect::<String>();
         assert_eq!(tokens, expected, "{row}");
     }
-    logs_assert(|lines| log_count(lines, &["WARN", "without ranked output rows"], 2));
+    traced_lines_assert(|lines| log_count(lines, &["WARN", "without ranked output rows"], 2));
 }

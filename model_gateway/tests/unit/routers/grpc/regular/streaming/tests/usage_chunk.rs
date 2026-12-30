@@ -1,8 +1,5 @@
-//! The usage chunk of a streamed chat completion per provider profile: a
-//! stream the client sent without `stream_options` ends with one under the
-//! MiniMax profile (the vendor's API ends every stream with a usage chunk,
-//! which its clients read the token counts from) and under none of the
-//! profiles without that default, where the client asks for it.
+//! The usage chunk of a streamed chat completion per provider profile: MiniMax ends a stream sent
+//! without `stream_options` with one, profiles without that default do not.
 
 use axum::{body::Body, http::StatusCode};
 use http_body_util::BodyExt;
@@ -13,8 +10,6 @@ use super::{
     eof::{chunk, complete, processor, scripted_stream, CharacterTokenizer},
 };
 
-/// The spec of a streamed chat request for `model` with `fields` on top, as
-/// the request reaches the pipeline: normalized by its provider profile.
 fn spec_for(model: &str, fields: Value) -> ChatResponseSpec {
     let mut request = serde_json::json!({ "model": model, "messages": [], "stream": true });
     request
@@ -26,8 +21,6 @@ fn spec_for(model: &str, fields: Value) -> ChatResponseSpec {
     ChatResponseSpec::from(&request)
 }
 
-/// The `data:` payloads of one streamed chat completion for `spec`, in order
-/// (`[DONE]` included).
 async fn streamed_payloads(spec: ChatResponseSpec) -> Vec<String> {
     let (stream, server) = scripted_stream(vec![chunk(0, "hi"), complete(0, "stop")], "0").await;
     let dispatch = context::DispatchMetadata {
@@ -69,8 +62,6 @@ async fn streamed_payloads(spec: ChatResponseSpec) -> Vec<String> {
         .collect()
 }
 
-/// The `usage` field of every chunk before the one that closes the stream:
-/// `None` where the key is absent, `Some(Value::Null)` for the placeholder.
 fn earlier_usage_fields(payloads: &[String]) -> Vec<Option<Value>> {
     payloads[..payloads.len() - 2]
         .iter()
@@ -81,7 +72,6 @@ fn earlier_usage_fields(payloads: &[String]) -> Vec<Option<Value>> {
         .collect()
 }
 
-/// The usage object of the event before `[DONE]`, if that event carries one.
 fn closing_usage(payloads: &[String]) -> Option<Value> {
     assert_eq!(
         payloads.last().map(String::as_str),
@@ -138,8 +128,6 @@ async fn a_plain_served_models_stream_carries_usage_only_when_asked() {
     ))
     .await;
     assert!(closing_usage(&payloads).is_some(), "{payloads:?}");
-    // Under `include_usage` the public API writes `usage: null` on every
-    // chunk before the usage-only one; without the option the key is absent.
     let earlier = earlier_usage_fields(&payloads);
     assert!(!earlier.is_empty(), "{payloads:?}");
     assert!(

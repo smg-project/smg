@@ -1,7 +1,5 @@
-//! For requests that reach admission, only the first decision of a call is judged, and only
-//! in held bands. Under `count-only`, a would-hold result permits immediate placement.
-//! Send limits count owed sends at dispatch, even for retries and unheld bands. The model's
-//! first request populates its pools regardless of band.
+//! For requests that reach admission, only the first decision of a call is judged, and only in held
+//! bands. A written scheduler always enforces and holds requests past its load limits.
 
 use std::{
     cell::Cell,
@@ -47,16 +45,18 @@ use crate::{
     tracking::{lease::Side, Placement},
 };
 
+mod between_lists;
 mod ended;
 mod fleet;
 mod labels;
 mod limits;
+mod request_terms;
 mod sent_counts;
 mod shared;
 mod told;
+mod unscheduled;
 mod window;
 
-/// The first binding's `batch` scheduler defaults to `count-only` and holds all negative bands.
 fn admitting(mut document: PolicySpec, number: u64, load_limits: Value) -> PolicySpec {
     let written = json!({
         "load_limits": load_limits,
@@ -77,12 +77,11 @@ fn stock(name: &str) -> PolicySpec {
 }
 
 fn applied(document: &PolicySpec) -> AppliedSpec {
-    let catalog = StageRegistry::builtin();
+    let catalog = StageRegistry::builtin().holding_requests();
     let applied = AppliedSpec::validate_in(document, &catalog, &[]);
     applied.expect("the document validates")
 }
 
-/// Leak the engine to match the host's process lifetime.
 fn hosted(document: &PolicySpec) -> &'static InProcess {
     Box::leak(Box::new(InProcess::new(applied(document))))
 }
@@ -92,15 +91,14 @@ fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
     urls.map(|url| ready_worker(&url, MODEL)).collect()
 }
 
-/// Returns `batch` counts for the band in (passed, would hold) order.
 fn counted(engine: &InProcess, band: Option<i32>) -> (u64, u64) {
     let mut counts = (0, 0);
     engine.admission_counts(|row| {
         if row.admission == "batch" && row.band == band {
             match row.result {
                 AdmissionResult::Passed => counts.0 = row.count,
-                AdmissionResult::WouldHold => counts.1 = row.count,
-                AdmissionResult::Held
+                AdmissionResult::Held => counts.1 = row.count,
+                AdmissionResult::WouldHold
                 | AdmissionResult::Full
                 | AdmissionResult::Closed
                 | AdmissionResult::BandFull => {}
@@ -110,7 +108,6 @@ fn counted(engine: &InProcess, band: Option<i32>) -> (u64, u64) {
     counts
 }
 
-/// Returns (use, ceiling, worker count) in role order, then by limit index.
 fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64, u32)> {
     let mut load_limits = Vec::new();
     let mut last: Option<(usize, usize)> = None;
@@ -158,19 +155,17 @@ fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
         "each had room for its part"
     );
     assert_eq!(load_limits_of(engine), [(4.0, 4.0, 2)]);
-    let fifth = sent(-100, 0);
+    let fifth = engine.place(&request(-100, 0, WorkerLists::Single(members.lent())));
+    assert!(matches!(fifth, Err(crate::engine::Unplaced::Held(_))));
     assert_eq!(
         counted(engine, Some(-100)),
         (4, 1),
         "the load limit is at its ceiling"
     );
-    assert_eq!(
-        load_limits_of(engine),
-        [(5.0, 4.0, 2)],
-        "placed all the same"
-    );
+    assert_eq!(load_limits_of(engine), [(4.0, 4.0, 2)], "held, not placed");
     // Negative bands outside the four named by the contract share the `None` row.
-    let other = sent(-7, 0);
+    let other = engine.place(&request(-7, 0, WorkerLists::Single(members.lent())));
+    assert!(matches!(other, Err(crate::engine::Unplaced::Held(_))));
     assert_eq!(counted(engine, None), (0, 1));
     let unheld = [sent(0, 0), sent(100, 0), sent(-100, 1)];
     assert_eq!(
@@ -185,13 +180,12 @@ fn a_request_of_a_held_band_is_judged_counted_and_placed_at_once() {
     );
     assert_eq!(
         load_limits_of(engine),
-        [(9.0, 4.0, 2)],
-        "every send is in the load limit"
+        [(7.0, 4.0, 2)],
+        "every placed send is in the load limit"
     );
-    drop((first, fifth, other, unheld));
+    drop((first, unheld));
 }
 
-/// Each worker's ceiling is its own window, at the percent that the headroom leaves.
 #[test]
 fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
     let load_limits = json!({ "single": [{
@@ -211,7 +205,6 @@ fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
         worker.set_status(WorkerStatus::Ready);
         Arc::new(worker)
     };
-    // Headroom leaves one and three sends. The rotation gives the fifth to the larger worker.
     let list: Arc<[_]> = [2, 6].into_iter().enumerate().map(windowed).collect();
     let members = PublishedList::new(Arc::clone(&list));
     let sent = || {
@@ -225,9 +218,10 @@ fn a_load_limit_of_the_running_window_holds_each_worker_to_its_own() {
     let smaller = first.iter().filter(|p| Arc::ptr_eq(&p.worker, &list[0]));
     assert_eq!(smaller.count(), 1);
     assert_eq!(load_limits_of(engine), [(4.0, 4.0, 2)]);
-    let fifth = sent();
+    let fifth = engine.place(&request(-100, 0, WorkerLists::Single(members.lent())));
+    assert!(matches!(fifth, Err(crate::engine::Unplaced::Held(_))));
     assert_eq!(counted(engine, Some(-100)), (4, 1), "both windows filled");
-    drop((first, fifth));
+    drop(first);
 }
 
 #[derive(Debug)]
@@ -258,7 +252,6 @@ fn side(name: &str, worker_type: WorkerType, count: usize) -> Arc<[Arc<dyn Worke
     (0..count).map(ready).collect()
 }
 
-/// Each side counts its own sends. Either side at its ceiling determines the pair's answer.
 #[test]
 fn a_pair_is_judged_once_over_the_pool_of_each_side() {
     let load_limits = json!({
@@ -293,14 +286,27 @@ fn a_pair_is_judged_once_over_the_pool_of_each_side() {
     let first = [sent(), sent()];
     assert_eq!(counted(engine, Some(-100)), (2, 0), "one answer a pair");
     assert_eq!(load_limits_of(engine), [(2.0, 2.0, 2), (2.0, 4.0, 2)]);
-    let third = sent();
+    let third_lists = PairLists {
+        prefill: published[0].lent(),
+        decode: published[1].lent(),
+        classes: &classes,
+        admission: &Open,
+        prefill_places: None,
+        decode_places: None,
+        prefill_stalled: &[],
+        prefill_held: &[],
+        decode_stalled: &[],
+        decode_held: &[],
+    };
+    let third = engine.place(&request(-100, 0, WorkerLists::Pair(third_lists)));
+    assert!(matches!(third, Err(crate::engine::Unplaced::Held(_))));
     assert_eq!(
         counted(engine, Some(-100)),
         (2, 1),
         "the prefills' load limit is full"
     );
-    assert_eq!(load_limits_of(engine), [(3.0, 2.0, 2), (3.0, 4.0, 2)]);
-    drop((first, third));
+    assert_eq!(load_limits_of(engine), [(2.0, 2.0, 2), (2.0, 4.0, 2)]);
+    drop(first);
 }
 
 fn paired<'a>(published: &'a [PublishedList; 2], classes: &'a PartnerClasses) -> PairLists<'a> {
@@ -318,7 +324,6 @@ fn paired<'a>(published: &'a [PublishedList; 2], classes: &'a PartnerClasses) ->
     }
 }
 
-/// Admission runs outside the pair decision, so draws still write fewer than all 16 rows here.
 #[test]
 fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
     let load_limits =
@@ -331,7 +336,12 @@ fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
     let engine = hosted(&admitted);
     let prefills = side("prefill", WorkerType::Prefill, 8);
     let decodes = side("decode", WorkerType::Decode, 8);
-    let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
+    let published = [&prefills, &decodes].map(|list| {
+        PublishedList::with_summary(
+            Arc::clone(list),
+            smg_worker::runtime::PoolRoutingSummary::from_workers(list),
+        )
+    });
     let all: Vec<u32> = (0..8).collect();
     let classes = PartnerClasses::number(8, (0..8).map(|_| all.as_slice()));
     let written = || {
@@ -340,7 +350,6 @@ fn a_pair_under_an_admission_is_judged_once_and_keeps_its_draws() {
         drop(engine.place(&request).expect("a placement"));
         RECORDS_WRITTEN.with(Cell::get)
     };
-    // The lists' first decision fills their cells.
     let _filled = written();
     assert_eq!(counted(engine, Some(-100)), (1, 0), "judged, once");
     assert!((1..16).contains(&written()), "its draws, behind the judge");
@@ -394,7 +403,6 @@ impl LendsLists for Hands<'_> {
     }
 }
 
-/// Neither entry signals a retry here, so both calls count as first decisions.
 #[test]
 fn a_pair_decided_with_no_lease_is_judged_at_each_first_decision() {
     let load_limits =
@@ -419,21 +427,26 @@ fn a_pair_decided_with_no_lease_is_judged_at_each_first_decision() {
     assert!(own.pick().is_some(), "no pick: {own:?}");
     assert_eq!(
         counted(engine, Some(-100)),
-        (1, 0),
-        "the lists' own decision"
+        (0, 0),
+        "unleased decisions do not judge an enforcing scheduler"
     );
     let asked = engine.decide_without_lease(&Hands(stated, lists), now);
     let (asked, _) = asked.expect("a decision");
     assert!(asked.pick().is_some(), "no pick: {asked:?}");
     assert_eq!(
         counted(engine, Some(-100)),
-        (2, 0),
-        "a deciding thread's first decision"
+        (0, 0),
+        "unleased controller decision does not hold"
+    );
+    let leased = engine.decide_under(GatewayId::LOCAL, &Hands(stated, lists), now);
+    assert!(leased.is_ok(), "a leased decision");
+    assert_eq!(
+        counted(engine, Some(-100)),
+        (1, 0),
+        "a leased decision is judged once"
     );
 }
 
-/// The tenant cap applies to the host's request before admission and again on decode retry.
-/// Only the first decision counts the cut.
 #[test]
 fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
     let load_limits =
@@ -445,7 +458,9 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
         ..TenantSpec::default()
     };
     document.tenants.insert("*".to_owned(), highest);
-    let catalog = StageRegistry::builtin().stating_tenants();
+    let catalog = StageRegistry::builtin()
+        .stating_tenants()
+        .holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     let engine = InProcess::new(applied.expect("the document validates"));
     let prefills = side("prefill", WorkerType::Prefill, 2);
@@ -468,7 +483,6 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
     let mut request = Request::of(b"request", facts);
     let first = lists.decide(&engine, None, now, &mut request, None);
     assert_eq!(request.facts.priority, -100, "in the host's own request");
-    assert_eq!(counted(&engine, Some(-100)), (1, 0), "judged as cut");
     assert!(counts_one(), "the first decision is counted");
     let held = first.pick().and_then(|pick| pick.targets.first());
     let held = *held.expect("a target");
@@ -476,10 +490,15 @@ fn a_pair_handed_made_is_judged_in_its_band_as_cut_to_its_tenants_highest() {
     let _ = lists.decide(&engine, None, now, &mut again, Some(&held));
     assert_eq!(again.facts.priority, -100, "the decode decided again too");
     assert!(counts_one(), "and it counts nothing");
+    let leased = engine.decide_under(
+        GatewayId::LOCAL,
+        &Hands(Request::of(b"req", facts), lists),
+        now,
+    );
+    assert!(leased.is_ok(), "leased decision");
+    assert_eq!(counted(&engine, Some(-100)), (1, 0), "judged as cut");
 }
 
-/// Under `count-only` below full share, a pair decided without a lease sees existing bookings.
-/// Its own part ends immediately because no lease event can release it.
 #[test]
 fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothing() {
     let load_limits =
@@ -507,15 +526,14 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
         lists.decide(engine, None, now, &mut request, None)
     };
 
-    // At half share each prefill has one slot. Retaining both bookings would block the third pass.
     for _ in 0..4 {
         let own = decide();
         assert!(own.pick().is_some(), "no pick: {own:?}");
     }
     assert_eq!(
         counted(engine, Some(-100)),
-        (4, 0),
-        "the lists' own decision"
+        (0, 0),
+        "unleased decisions do not judge an enforcing scheduler"
     );
     assert_eq!(
         load_limits_of(engine),
@@ -528,7 +546,7 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
     let placed: Vec<_> = (0..2).map(place).collect();
     assert_eq!(
         counted(engine, Some(-100)),
-        (6, 0),
+        (2, 0),
         "a placed pair is counted once"
     );
     assert_eq!(
@@ -538,19 +556,9 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
     );
     let own = decide();
     assert!(own.pick().is_some(), "placed at once: {own:?}");
-    assert_eq!(
-        counted(engine, Some(-100)),
-        (6, 1),
-        "judged against the room the kept bookings leave"
-    );
     let asked = engine.decide_without_lease(&Hands(stated, lists), now);
     let (asked, _) = asked.expect("a decision");
     assert!(asked.pick().is_some(), "no pick: {asked:?}");
-    assert_eq!(
-        counted(engine, Some(-100)),
-        (6, 2),
-        "a deciding thread's first decision"
-    );
     assert_eq!(
         load_limits_of(engine),
         [(2.0, 4.0, 2)],
@@ -559,7 +567,6 @@ fn a_pair_decided_with_no_lease_at_a_share_under_one_is_counted_and_books_nothin
     drop(placed);
 }
 
-/// Both entry points check the wires before any other decision test.
 #[test]
 fn a_pair_declined_for_its_wires_is_not_judged() {
     let load_limits =
@@ -578,7 +585,6 @@ fn a_pair_declined_for_its_wires_is_not_judged() {
         ..RequestFacts::default()
     };
     let stated = Request::of(b"request", facts);
-    // No worker of either list is dialed on the wire the request states.
     let mut undialed = stated;
     undialed.constraints.wire_modes = WireModes::ZMQ;
     let now = Instant::now();
@@ -601,7 +607,6 @@ fn a_pair_declined_for_its_wires_is_not_judged() {
     );
 }
 
-/// Waiting requests by worker index, sampled now.
 fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     let sampled_at = Some(tokio::time::Instant::now().into_std());
     let report = |&waiting| WorkerLoadResponse {
@@ -612,13 +617,10 @@ fn queued(waiting: &[i32]) -> HashMap<String, WorkerLoadResponse> {
     stated.map(|(at, report)| (url(at), report)).collect()
 }
 
-/// The first ask uses the current snapshot. Later snapshots update limits without a request.
-/// Here upkeep excludes workers whose reports exceed the view's age limit.
 #[tokio::test(start_paused = true)]
 async fn the_load_limits_follow_the_snapshots_and_the_upkeep_of_the_engines_task() {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut document = admitting(stock("round_robin"), 1, load_limits);
-    document.view.max_report_age_ms = Some(15_000);
+    let document = admitting(stock("round_robin"), 1, load_limits);
     let engine = hosted(&document);
     assert!(
         engine.spec().needs().loads,
@@ -654,32 +656,29 @@ async fn the_load_limits_follow_the_snapshots_and_the_upkeep_of_the_engines_task
     sleep(Duration::from_secs(16)).await;
     assert_eq!(
         load_limits_of(engine),
-        [(0.0, 0.0, 0)],
-        "both reports are stale"
-    );
-    drop(engine.place(&request).expect("a placement"));
-    assert_eq!(
-        counted(engine, Some(-100)),
-        (1, 1),
-        "no counted worker, no room"
+        [(12.0, 20.0, 2)],
+        "the reports stand at any age"
     );
 
-    // With no workers counted, held bands have no room. A fresh report restores one worker here.
-    feed.publish(&queued(&[1]));
-    settle().await;
-    assert_eq!(load_limits_of(engine), [(1.0, 10.0, 1)]);
+    list[1].set_status(WorkerStatus::NotReady);
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(
+        load_limits_of(engine),
+        [(3.0, 10.0, 1)],
+        "the upkeep counts a worker that is not ready no more"
+    );
     task.abort();
 }
 
-/// Admission counts a pinned send hidden from the profile through upkeep until a report
-/// sampled after dispatch accounts for it.
 #[tokio::test(start_paused = true)]
 async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_load_limit() {
     let load_limits =
         json!({ "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits);
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let list = pool(2);
@@ -707,7 +706,6 @@ async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_lo
         let admitted = document.spec.engine().admitted();
         admitted.expect("an admission is on").untold_holds()
     };
-    // The profile handles the first request for the key. The next follows the pin.
     let first = sent();
     assert_eq!(load_limits_of(engine), [(1.0, 20.0, 2)]);
     assert!(!own_count_holds(), "a send its stages hear of");
@@ -728,15 +726,15 @@ async fn a_send_its_sessions_rule_keeps_from_the_profile_is_in_its_admissions_lo
     task.abort();
 }
 
-/// The admission count persists while a load limit counts sends, even if bindings change.
-/// It must cover pinned sends still unreported and earlier picks dispatched after the change.
 #[tokio::test(start_paused = true)]
 async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
     let load_limits =
         || json!({ "single": [{ "limit": 10, "metrics": [{ "name": "sent.requests" }] }] });
     let mut document = admitting(stock("round_robin"), 1, load_limits());
     document.view.headers = vec!["x-talk".to_owned()];
-    let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+    document.view.routing_key =
+        Some(serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#).expect("a routing key"));
+    let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
     document.set_rule(0, Some(rule.expect("a sessions rule")));
     let engine = hosted(&document);
     let list = pool(2);
@@ -762,37 +760,36 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
         let admitted = document.spec.engine().admitted();
         admitted.expect("an admission is on").untold_holds()
     };
-    // Both pinned picks precede the spec change, but their dispatches straddle it.
     let mut first = placed();
     first.sent(Side::Single);
     let mut before = placed();
     before.sent(Side::Single);
     let mut behind = placed();
     assert!(Arc::ptr_eq(&behind.worker, &first.worker), "the pin");
-    assert_eq!(load_limits_of(engine), [(2.0, 20.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(3.0, 20.0, 2)]);
 
     let later = applied(&admitting(stock("round_robin"), 2, load_limits()));
     engine
         .apply(later)
         .expect("a number above the standing one");
     assert!(own_count_holds(), "the later engine went on from the count");
-    // At full share under `count-only`, this placement populates the limits without adding a send.
     let fresh = placed();
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 20.0, 2)],
-        "the kept send stands behind the apply"
+        [(3.0, 20.0, 2)],
+        "the kept send and fresh booking stand behind the apply"
     );
     sleep(Duration::from_secs(2)).await;
     assert_eq!(
         load_limits_of(engine),
-        [(2.0, 20.0, 2)],
+        [(3.0, 20.0, 2)],
         "and behind a restate"
     );
     behind.sent(Side::Single);
-    assert_eq!(load_limits_of(engine), [(3.0, 20.0, 2)], "at its dispatch");
+    assert_eq!(load_limits_of(engine), [(4.0, 20.0, 2)], "at its dispatch");
     sleep(Duration::from_secs(2)).await;
-    assert_eq!(load_limits_of(engine), [(3.0, 20.0, 2)], "behind a restate");
+    assert_eq!(load_limits_of(engine), [(4.0, 20.0, 2)], "behind a restate");
+    drop(fresh);
     feed.publish(&queued(&[0, 0]));
     settle().await;
     assert_eq!(
@@ -800,11 +797,10 @@ async fn a_spec_that_drops_the_rule_keeps_the_sends_the_rule_kept() {
         [(0.0, 20.0, 2)],
         "ended by the reports"
     );
-    drop((first, before, behind, fresh));
+    drop((first, before, behind));
     task.abort();
 }
 
-/// Counts follow an admission name across spec changes. Removing it breaks continuity.
 #[test]
 fn a_count_goes_on_under_a_later_document_that_keeps_its_name() {
     let load_limits =
@@ -846,7 +842,6 @@ fn a_count_goes_on_under_a_later_document_that_keeps_its_name() {
     assert_eq!(counted(engine, Some(-100)), (1, 0));
 }
 
-/// An admission with no binding naming it is off.
 #[test]
 fn a_place_under_an_admission_that_is_on_is_not_one_pick() {
     let load_limits =
@@ -866,7 +861,6 @@ fn a_place_under_an_admission_that_is_on_is_not_one_pick() {
     assert_eq!(place(&unnamed), None);
 }
 
-/// Without the healthy filter, unsendable targets force all three decisions for one request.
 #[test]
 fn a_call_that_decides_again_judges_its_request_once() {
     let load_limits =
@@ -889,16 +883,11 @@ fn a_call_that_decides_again_judges_its_request_once() {
 
 struct Within {
     engine: OnceLock<&'static InProcess>,
-    /// The workers of the requests placed from inside: all ready.
     workers: Arc<[Arc<dyn Worker>]>,
-    /// Whether a pick of this picker stands inside another of its thread.
     inside: AtomicBool,
-    /// The requests placed from inside that took a worker.
     placed: AtomicUsize,
 }
 
-/// Each outer pick places one request on its own ready workers, then returns the filtered
-/// workers in list order.
 struct PlacesWithin(Arc<Within>);
 
 impl fmt::Debug for PlacesWithin {
@@ -937,7 +926,6 @@ impl Picker for PlacesWithin {
     }
 }
 
-/// A nested request starts its own call even inside another call's retry on the same thread.
 #[test]
 fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
     let load_limits =
@@ -954,7 +942,7 @@ fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
         inside: AtomicBool::new(false),
         placed: AtomicUsize::new(0),
     });
-    let mut catalog = StageRegistry::builtin();
+    let mut catalog = StageRegistry::builtin().holding_requests();
     let picker = Arc::clone(&within);
     let added = catalog.picker("places-within", move || {
         Box::new(PlacesWithin(Arc::clone(&picker)))
@@ -966,12 +954,16 @@ fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
         applied.expect("the document validates"),
     )));
     assert!(within.engine.set(engine).is_ok(), "set once");
-    let list = pool(2);
-    for worker in list.iter() {
-        worker.set_status(WorkerStatus::NotReady);
-    }
+    let list = pool(3);
+    list[0].set_status(WorkerStatus::NotReady);
+    list[1].set_status(WorkerStatus::NotReady);
     let members = PublishedList::new(Arc::clone(&list));
-    let request = request(-100, 0, WorkerLists::Single(members.lent()));
+    let ready_url = list[2].url().to_owned();
+    let skip_ready = |worker: &dyn Worker| worker.url() != ready_url;
+    let request = PlaceRequest {
+        admits: Some(&skip_ready),
+        ..request(-100, 0, WorkerLists::Single(members.lent()))
+    };
     assert!(engine.place(&request).is_err(), "no worker can be sent to");
     let inside = within.placed.load(Ordering::Relaxed);
     assert!(inside >= 2, "the call decided again: {inside} decisions");
@@ -984,7 +976,6 @@ fn a_request_a_stage_places_inside_another_calls_later_ask_is_judged() {
     );
 }
 
-/// With no sendable prefill, the pair exhausts its retries on the same request.
 #[test]
 fn a_pairs_call_that_decides_again_judges_its_pair_once() {
     let load_limits =
@@ -1020,7 +1011,6 @@ fn a_pairs_call_that_decides_again_judges_its_pair_once() {
     assert_eq!(passed + would_hold, 1, "the call's asks, one judgment");
 }
 
-/// Naming a worker spends the spare attempts up front. The sole decision is still the first ask.
 #[test]
 fn a_request_that_names_its_worker_is_judged_once() {
     let load_limits =
@@ -1041,8 +1031,6 @@ fn a_request_that_names_its_worker_is_judged_once() {
     );
 }
 
-/// An unleased placement can predate admission. Its owed send counts immediately under the
-/// spec in force at dispatch.
 #[test]
 fn a_send_that_no_lease_states_is_in_the_load_limits_of_the_document_in_force() {
     let engine = hosted(&stock("power_of_two"));
@@ -1058,25 +1046,21 @@ fn a_send_that_no_lease_states_is_in_the_load_limits_of_the_document_in_force() 
     let on = applied(&admitting(stock("power_of_two"), 2, load_limits));
     engine.apply(on).expect("a number above the standing one");
     let mut judged = place();
-    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)]);
     early.sent(Side::Single);
     assert_eq!(
         load_limits_of(engine),
-        [(1.0, 200.0, 2)],
+        [(2.0, 200.0, 2)],
         "the send that no lease states"
     );
     judged.sent(Side::Single);
     assert_eq!(
         load_limits_of(engine),
         [(2.0, 200.0, 2)],
-        "a dispatch beside it"
+        "a dispatch converts its booking"
     );
 }
 
-/// The `plain` binding bypasses admission. When counts serve only load limits, a plain pick
-/// owes a send if a pool has already named any worker on its list. Otherwise it owes none,
-/// even if the pool names a worker before dispatch. The limit then misses the send until
-/// the worker reports it.
 fn beside_a_plain_model(mut document: PolicySpec) -> PolicySpec {
     let mut plain = document.bindings[0].clone();
     plain.admission = None;
@@ -1119,16 +1103,16 @@ fn a_place_beside_another_bindings_admission_owes_its_send_once_a_pool_names_its
         .place(&request(-100, 0, lists()))
         .expect("a placement");
     assert!(ids() > before, "the admission's own binding is leased");
-    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)]);
     for placement in &mut early {
         placement.sent(Side::Single);
     }
     assert_eq!(
         load_limits_of(engine),
-        [(0.0, 200.0, 2)],
+        [(1.0, 200.0, 2)],
         "a send placed ahead of the pool's first request moves no load limit"
     );
-    let mut sent = 0.0;
+    let mut sent = 1.0;
     for mut placement in [plain(), plain()] {
         assert!(placement.owes_events(), "a send is owed");
         placement.sent(Side::Single);
@@ -1147,8 +1131,6 @@ fn a_place_beside_another_bindings_admission_owes_its_send_once_a_pool_names_its
     );
 }
 
-/// The two-row draw reads send counts across the list. Even before a pool names a worker,
-/// these plain placements owe sends without taking lease IDs.
 #[test]
 fn a_decision_over_bare_facts_beside_another_bindings_admission_holds_no_lease() {
     let load_limits =
@@ -1185,8 +1167,8 @@ fn a_decision_over_bare_facts_beside_another_bindings_admission_holds_no_lease()
         .place(&request(-100, 0, lists()))
         .expect("a placement");
     assert!(ids() > before, "the admission's own binding is leased");
-    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
-    let mut sent = 0.0;
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)]);
+    let mut sent = 1.0;
     for placement in &mut early {
         placement.sent(Side::Single);
         sent += 1.0;
@@ -1210,8 +1192,6 @@ fn beside_a_load_limit_of_sends(number: u64) -> PolicySpec {
     beside_a_plain_model(admitting(stock("round_robin"), number, load_limits))
 }
 
-/// With unchanged roles, pool membership for send accounting survives the push, even before
-/// the admitted model's first request under the new spec.
 #[test]
 fn a_pushed_document_keeps_the_workers_its_standing_pools_named() {
     let engine = hosted(&beside_a_load_limit_of_sends(1));
@@ -1232,6 +1212,7 @@ fn a_pushed_document_keeps_the_workers_its_standing_pools_named() {
     placement.sent(Side::Single);
     let judged = engine.place(&request(-100, 0, lists()));
     assert!(judged.is_ok(), "the admission's own request is placed");
+    drop(judged);
     assert_eq!(
         load_limits_of(engine),
         [(1.0, 200.0, 2)],
@@ -1239,8 +1220,6 @@ fn a_pushed_document_keeps_the_workers_its_standing_pools_named() {
     );
 }
 
-/// Upkeep removes members of a dropped list from the limits but remembers them for send
-/// accounting across list replacements.
 #[test]
 fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
     let engine = hosted(&beside_a_load_limit_of_sends(1));
@@ -1261,6 +1240,7 @@ fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
     placement.sent(Side::Single);
     let judged = engine.place(&request(-100, 0, lists()));
     assert!(judged.is_ok(), "the admission's own request is placed");
+    drop(judged);
     assert_eq!(
         load_limits_of(engine),
         [(1.0, 200.0, 2)],
@@ -1268,15 +1248,11 @@ fn a_pool_between_two_lists_of_its_host_keeps_its_workers_owing() {
     );
 }
 
-/// These cases stay within the report age limit.
 fn beside_a_load_limit_of_reports() -> PolicySpec {
     let load_limits = json!({ "single": [{ "limit": 10, "metrics": [{ "name": "load.queued" }, { "name": "sent.requests" }] }] });
-    let mut document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
-    document.view.max_report_age_ms = Some(15_000);
-    document
+    beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits))
 }
 
-/// Returns whether the plain placement owed an event.
 fn plain_sent(engine: &'static InProcess, list: &PublishedList) -> bool {
     let request = PlaceRequest {
         priority: -100,
@@ -1288,14 +1264,11 @@ fn plain_sent(engine: &'static InProcess, list: &PublishedList) -> bool {
     owed
 }
 
-/// Name the list's workers to the pool without dispatching a request.
 fn judged_over(engine: &'static InProcess, list: &PublishedList) {
     let request = request(-100, 0, WorkerLists::Single(list.lent()));
     drop(engine.place(&request).expect("a placement"));
 }
 
-/// Reports from both workers sampled after all three sends cover the two early sends and
-/// retire the one already counted.
 #[tokio::test(start_paused = true)]
 async fn a_send_ahead_of_its_pools_first_request_is_stated_by_its_workers_report() {
     let engine = hosted(&beside_a_load_limit_of_reports());
@@ -1334,8 +1307,6 @@ async fn a_send_ahead_of_its_pools_first_request_is_stated_by_its_workers_report
     task.abort();
 }
 
-/// Until the pool names the new worker, a plain pick still owes no send if its list shares
-/// no other worker with a pool.
 #[tokio::test(start_paused = true)]
 async fn a_send_to_a_worker_ahead_of_its_pools_next_request_is_stated_by_its_report() {
     let engine = hosted(&beside_a_load_limit_of_reports());
@@ -1355,11 +1326,9 @@ async fn a_send_to_a_worker_ahead_of_its_pools_next_request_is_stated_by_its_rep
     let (pooled, plain) = (listing(&[0]), listing(&[1]));
     judged_over(engine, &pooled);
     assert!(!plain_sent(engine, &plain), "a list of no pool's worker");
-    // The third registers for both models: each model's next list holds it.
     let (pooled, plain) = (listing(&[0, 2]), listing(&[1, 2]));
     let early = [plain_sent(engine, &plain), plain_sent(engine, &plain)];
     assert_eq!(early, [false; 2], "no pool named the new worker");
-    // Round robin sends one of the two early requests to the new worker.
     judged_over(engine, &pooled);
     assert_eq!(
         load_limits_of(engine),
@@ -1378,8 +1347,6 @@ async fn a_send_to_a_worker_ahead_of_its_pools_next_request_is_stated_by_its_rep
     task.abort();
 }
 
-/// The new stage inherits only sends the previous counts held. It misses unowed sends in
-/// flight until it reads a report sampled after them.
 #[test]
 fn a_stage_that_a_pushed_document_brings_reads_no_send_that_owed_none() {
     use crate::engine::{records::worker_id, view::LoadRow};
@@ -1419,28 +1386,39 @@ fn a_stage_that_a_pushed_document_brings_reads_no_send_that_owed_none() {
     let held = read(None);
     assert!(!held.is_empty(), "the stage's count stands");
     assert_eq!(held, vec![1; held.len()], "the send that was owed, alone");
-    // A report sampled a minute behind the sends, past any report delay.
     let behind = Instant::now() + Duration::from_secs(60);
     let held = read(Some(engine.clock.micros(behind)));
     assert_eq!(held, vec![0; held.len()], "the report states both sends");
 }
 
-/// `sent_ttl_ms` requires a stage in that profile to read the count. When only load limits
-/// read it, a worker report bounds the gap for unowed sends.
 #[test]
-fn a_spec_whose_counts_serve_its_load_limits_alone_writes_no_time_limit_of_a_send() {
+fn a_spec_whose_counts_serve_its_load_limits_alone_accepts_sent_settings_on_bound_profiles_only() {
     let mut document = beside_a_load_limit_of_sends(1);
     for profile in document.profiles.values_mut() {
         profile.sent_ttl_ms = Some(1_000);
+        profile.sent_report_delay_ms = Some(50);
     }
-    let catalog = StageRegistry::builtin();
+    let catalog = StageRegistry::builtin().holding_requests();
+    let built = AppliedSpec::validate_in(&document, &catalog, &[])
+        .expect("bound load limit reads sent.requests");
+    assert!(built.engine().sends_serve_load_limits());
+    assert_eq!(built.engine().sent_credits[0].settings.ttl_ms, Some(1_000));
+    assert_eq!(
+        built.engine().sent_credits[0].settings.report_delay_ms,
+        Some(50)
+    );
+
+    let mut plain_profile = document.profiles["round_robin"].clone();
+    plain_profile.sent_report_delay_ms = None;
+    document
+        .profiles
+        .insert("plain_only".to_owned(), plain_profile);
+    document.bindings[0].profile = Some("plain_only".into());
     let refused = AppliedSpec::validate_in(&document, &catalog, &[]).err();
-    let why = format!("{:?}", refused.expect("no stage reads the count"));
-    assert!(why.contains("sent_ttl_ms"), "{why}");
+    let why = format!("{:?}", refused.expect("unadmitted profile has no reader"));
+    assert!(why.contains("profiles.plain_only.sent_ttl_ms"), "{why}");
 }
 
-/// The plain pick can bypass request construction. The admitted model needs a decision,
-/// as does a plain pick that finds no worker.
 #[test]
 fn a_place_beside_another_bindings_admission_is_asked_ahead_of_its_maker() {
     use crate::engine::{decision::ShedReason, in_process::document::SingleFirst, Unplaced};
@@ -1487,7 +1465,6 @@ fn a_place_beside_another_bindings_admission_is_asked_ahead_of_its_maker() {
     assert_eq!(engine.place(&plain()).err(), Some(shed));
 }
 
-/// A route rule forces a decision first, even when its pass can pick the place.
 #[test]
 fn a_pick_inside_a_decision_owes_its_send_once_a_pool_names_its_list() {
     let engine = hosted(&beside_a_load_limit_of_sends(1));
@@ -1507,8 +1484,6 @@ fn a_pick_inside_a_decision_owes_its_send_once_a_pool_names_its_list() {
     assert!(later.owes_events(), "a send is owed");
 }
 
-/// A cached no-pick result applies only to its model. A different model on the same list
-/// consults the spec and may still use one pick.
 #[test]
 fn a_list_whose_word_names_no_pick_is_asked_a_decision_by_that_words_model_alone() {
     use crate::engine::in_process::document::SingleFirst;
@@ -1549,8 +1524,6 @@ fn a_list_whose_word_names_no_pick_is_asked_a_decision_by_that_words_model_alone
     assert!(engine.place(&ruled).is_ok(), "a request that states a rule");
 }
 
-/// With an unordered picker, a rejected worker joins the misses. The retry makes a full
-/// decision over workers the rule accepts. Only the leased placement owes a send here.
 #[test]
 fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decision() {
     use crate::engine::records::worker_id;
@@ -1563,7 +1536,6 @@ fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decisi
     let members = PublishedList::new(Arc::clone(&list));
     let lists = || WorkerLists::Single(members.lent());
     let ids = || engine.leases.0.load(Ordering::Relaxed);
-    // Reject whichever worker the random draw names first.
     let refused = OnceLock::new();
     let admits = |worker: &dyn Worker| {
         let id = worker_id(worker);
@@ -1582,13 +1554,12 @@ fn a_rule_that_refuses_a_pick_beside_an_admission_is_answered_by_a_leased_decisi
     assert!(ids() > before, "the decision behind the miss is leased");
     let judged = engine.place(&request(-100, 0, lists()));
     assert!(judged.is_ok(), "the admission's own request is placed");
+    drop(judged);
     assert_eq!(load_limits_of(engine), [(0.0, 400.0, 4)]);
     placement.sent(Side::Single);
     assert_eq!(load_limits_of(engine), [(1.0, 400.0, 4)], "the one send");
 }
 
-/// The plain pick reports no cached share, so its send counts the whole prompt like the
-/// leased dispatch here.
 #[test]
 fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill() {
     use crate::engine::Prompt;
@@ -1616,7 +1587,7 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
     };
     let mut judged = engine.place(&held).expect("a placement");
     assert_eq!(counted(engine, Some(-100)), (1, 0), "sized whole, it fits");
-    assert_eq!(load_limits_of(engine), [(0.0, 8192.0, 2)]);
+    assert_eq!(load_limits_of(engine), [(300.0, 8192.0, 2)]);
     let plain = PlaceRequest {
         prompt,
         ..PlaceRequest::of("plain", lists())
@@ -1626,19 +1597,119 @@ fn a_send_owed_under_no_lease_is_in_a_load_limit_of_the_tokens_left_to_prefill()
     owed.sent(Side::Single);
     assert_eq!(
         load_limits_of(engine),
-        [(300.0, 8192.0, 2)],
+        [(600.0, 8192.0, 2)],
         "by its worker"
     );
     judged.sent(Side::Single);
     assert_eq!(
         load_limits_of(engine),
         [(600.0, 8192.0, 2)],
-        "a dispatch too"
+        "a dispatch converts its booking"
     );
 }
 
-/// Pass both sent placements to `then`, leased first. The host's string tree records the
-/// leased worker as holding the entire text when the unleased pick reads it.
+#[test]
+fn an_unleased_counts_send_reports_send_and_end_once_through_every_end() {
+    use ended::swept;
+
+    use crate::tracking::lease::{Outcome, TransportClass};
+
+    let load_limits =
+        json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.requests" }] }] });
+    let document = beside_a_plain_model(admitting(stock("round_robin"), 1, load_limits));
+    let engine = hosted(&document);
+    assert!(engine.loaded().document.first_ask.owes_sends_unadmitted);
+    let list = pool(2);
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = || WorkerLists::Single(members.lent());
+    let ok = || Outcome::reported(200, TransportClass::Ok);
+
+    let mut standing = engine.place(&request(-100, 0, lists())).expect("leased");
+    standing.sent(Side::Single);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)]);
+
+    let place = || {
+        let asked = PlaceRequest::of("plain", lists());
+        let placement = engine.place(&asked).expect("unleased placement");
+        assert!(!placement.leased() && placement.owes_events());
+        placement
+    };
+
+    drop(place());
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "dropped unsent");
+
+    let mut sent_ended = place();
+    sent_ended.sent(Side::Single);
+    sent_ended.sent(Side::Single);
+    assert_eq!(load_limits_of(engine), [(2.0, 200.0, 2)], "sent once");
+    assert!(sent_ended.owes_events());
+    sent_ended.ended(Side::Single, ok());
+    assert!(!sent_ended.owes_events());
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "ended once");
+    sent_ended.ended(Side::Single, ok());
+    drop(sent_ended);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "no second end");
+
+    let mut sent_dropped = place();
+    sent_dropped.sent(Side::Single);
+    assert_eq!(load_limits_of(engine), [(2.0, 200.0, 2)], "sent");
+    drop(sent_dropped);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "ended at drop");
+
+    let mut ended_unsent = place();
+    ended_unsent.ended(Side::Single, ok());
+    assert!(!ended_unsent.owes_events());
+    assert_eq!(
+        load_limits_of(engine),
+        [(2.0, 200.0, 2)],
+        "send counted before end"
+    );
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "ended once");
+    drop(ended_unsent);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "drop adds none");
+
+    let (unsent_side, decode) = place().kept().sides();
+    assert!(decode.is_none());
+    drop(unsent_side);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "unsent side");
+
+    let (mut sent_side, decode) = place().kept().sides();
+    assert!(decode.is_none());
+    sent_side.sent();
+    sent_side.sent();
+    assert_eq!(load_limits_of(engine), [(2.0, 200.0, 2)], "side sent once");
+    drop(sent_side);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "side ended once");
+
+    let mut pair = [place(), place()];
+    pair[0].sent(Side::Single);
+    pair[1].sent(Side::Single);
+    assert_eq!(load_limits_of(engine), [(3.0, 200.0, 2)], "two in flight");
+    let [first, second] = pair;
+    let first = first.kept();
+    let second = second.kept();
+    std::thread::spawn(move || drop(first))
+        .join()
+        .expect("worker joined");
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(2.0, 200.0, 2)], "one left");
+    drop(second);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(1.0, 200.0, 2)], "both ended");
+
+    drop(standing);
+    swept(engine);
+    assert_eq!(load_limits_of(engine), [(0.0, 200.0, 2)]);
+}
+
 fn owed_behind_a_leased_send_of_text(
     then: impl FnOnce(&'static InProcess, Placement<'_>, Placement<'_>),
 ) {
@@ -1681,8 +1752,6 @@ fn owed_behind_a_leased_send_of_text(
     then(engine, leased, owed);
 }
 
-/// For text alone here, `sent.uncached_tokens` subtracts cached tokens from the estimate.
-/// A full hit still counts the floor, including after upkeep.
 #[test]
 fn a_send_of_text_owed_under_no_lease_counts_what_its_holder_leaves() {
     owed_behind_a_leased_send_of_text(|engine, _leased, _owed| {
@@ -1693,8 +1762,6 @@ fn a_send_of_text_owed_under_no_lease_counts_what_its_holder_leaves() {
     });
 }
 
-/// The end must use the same cached share as dispatch to return exactly the floor before
-/// any report arrives.
 #[test]
 fn the_end_of_a_send_of_text_owed_under_no_lease_gives_back_what_it_counted() {
     owed_behind_a_leased_send_of_text(|engine, leased, owed| {

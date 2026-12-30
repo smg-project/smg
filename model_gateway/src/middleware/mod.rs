@@ -1,9 +1,3 @@
-//! HTTP middleware stack for the gateway server.
-//!
-//! Each submodule owns a single concern; this `mod.rs` re-exports the
-//! types and functions that `server.rs` and other call sites already
-//! reference, so this split is invisible to downstream callers.
-
 use axum::http::StatusCode;
 
 pub mod auth;
@@ -61,20 +55,18 @@ pub use crate::tenant::{
     DataPlaneCaller, RouteRequestMeta, TenantIdentity, TenantKey, TenantResolutionError,
 };
 
+/// Lets clients and proxies tell a preemption 503 apart from an ordinary overload 503.
+pub const HEADER_X_SMG_PREEMPTED: &str = "X-SMG-Preempted";
+
 /// `Retry-After` seconds on overload sheds: sheds must signal back-off; 408
 /// reads as a client transport error and gets instant proxy retries.
 pub(crate) const SHED_RETRY_AFTER_SECS: u32 = 2;
 
-/// The admission queue's answer for a request it has no room for: its code
-/// and its status.
 pub(crate) const ADMISSION_QUEUE_FULL_CODE: &str = "admission_queue_full";
 pub(crate) const ADMISSION_QUEUE_FULL_STATUS: StatusCode = StatusCode::TOO_MANY_REQUESTS;
 
-/// The admission queue's answer for a request that outlives its wait: its
-/// code and its status.
 pub(crate) const ADMISSION_QUEUE_TIMEOUT_CODE: &str = "admission_queue_timeout";
 pub(crate) const ADMISSION_QUEUE_TIMEOUT_STATUS: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
 
-/// Backward-compatible alias for the older tenant metadata name used in a few
-/// router-path tests and plumbing call sites.
+/// Another name for [`RouteRequestMeta`].
 pub type TenantRequestMeta = RouteRequestMeta;

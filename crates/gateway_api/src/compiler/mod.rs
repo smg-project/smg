@@ -1,27 +1,5 @@
-//! [`compile`] is pure. Given the same config, resources and time it produces the same
+//! [`compile`] is pure: the same config, resources and time produce the same
 //! [`CompiledGatewayState`], so the controller can rebuild on any change without cluster I/O.
-//!
-//! The compiler fails closed in the following cases, among others.
-//!
-//! - Cross-namespace backend and certificate references need a matching `ReferenceGrant` in the
-//!   target namespace. Denials use `ResolvedRefs: False` and `RefNotPermitted`. See
-//!   [`crate::matcher::WeightedBackend`] for the refused backend's share of requests.
-//! - If set, `endpointPickerRef` must name the Service in [`CompilerConfig::self_endpoint_picker`].
-//!   SMG rejects other pickers with `UnsupportedEndpointPicker`.
-//!   See [`crate::crds::InferencePoolSpec::endpoint_picker_ref`] for version requirements.
-//! - Unsupported matches, filters or timeouts reject the whole route (`Accepted: False`).
-//!   This includes `CORS` and `ExternalAuth` to avoid bypassing policy. SMG can still accept
-//!   a route with an unresolved mirror target, skipping that mirror with `ResolvedRefs: False`.
-//! - For backend client certificate errors, see
-//!   [`CompiledGateway::backend_client_certificate_error`].
-//! - HTTPS frontend client validation supports `AllowValidOnly` with core ConfigMap CA refs.
-//!   Missing or invalid CA ConfigMaps fail closed even with the watch off
-//!   (`ResolvedRefs: False`, `InvalidCACertificateRef`). Unsupported modes such as
-//!   `AllowInsecureFallback` cause `Accepted: False` with `UnsupportedValue`.
-//! - SMG takes no class parameters and rejects a GatewayClass with `parametersRef`
-//!   (`InvalidParameters`).
-//! - Gateways share a data plane. Listeners that would shadow an older Gateway's listener
-//!   or take its hostnames are `Conflicted` and stay unprogrammed.
 
 pub(crate) mod conditions;
 mod listeners;
@@ -61,7 +39,7 @@ use crate::{
     ObjectKey,
 };
 
-/// The controller name SMG answers to in `GatewayClass.spec.controllerName`.
+/// The default `GatewayClass.spec.controllerName` that SMG claims.
 pub const SMG_CONTROLLER_NAME: &str = "smg.ai/gateway-controller";
 
 /// Base `status.supportedFeatures` of an accepted `GatewayClass` (GEP-2162).
@@ -73,7 +51,6 @@ pub const GATEWAY_CLASS_BASE_SUPPORTED_FEATURES: &[&str] =
 pub const BACKEND_TLS_POLICY_FEATURE: &str = "BackendTLSPolicy";
 
 /// Accepted classes advertise GEP-91 only with [`CompilerConfig::config_maps_watched`].
-/// They omit `GatewayFrontendClientCertificateValidationInsecureFallback` since SMG rejects it.
 pub const GATEWAY_FRONTEND_CLIENT_CERT_VALIDATION_FEATURE: &str =
     "GatewayFrontendClientCertificateValidation";
 
@@ -83,28 +60,20 @@ pub struct SelfEndpointPicker {
     pub name: String,
     /// If set, only pools here can name the Service. Picker references are namespace-local.
     pub namespace: Option<String>,
-    /// If set, any port specified by the reference must match.
     pub port: Option<u16>,
 }
 
-/// `GatewayController` enables `require_secret_objects` with `watch_tls_secrets` and sets
-/// the other watch flags from `watch_config_maps` and `watch_backend_tls_policies`.
-/// For missing frontend or `BackendTLSPolicy` CA ConfigMaps, a disabled watch changes
-/// the diagnostic from missing object to disabled watch. Traffic fails closed either way.
+/// For missing CA ConfigMaps, a disabled watch changes only the diagnostic; traffic fails closed
+/// either way.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompilerConfig {
-    /// The controller name GatewayClasses must name.
     pub controller_name: String,
-    /// The gateway's own Service, accepted as a pool's endpoint picker.
     pub self_endpoint_picker: Option<SelfEndpointPicker>,
-    /// The addresses reported in each Gateway's status.
     pub gateway_addresses: Vec<GatewayStatusAddress>,
     /// If true, listener and backend client cert refs must resolve in `GatewayInputs::secrets`
     /// with nonempty `tls.crt` and `tls.key` or fail with `ResolvedRefs: False`.
     pub require_secret_objects: bool,
-    /// Whether `GatewayInputs::config_maps` reflects the cluster's ConfigMaps.
     pub config_maps_watched: bool,
-    /// Whether `GatewayInputs::backend_tls_policies` reflects the cluster's policies.
     pub backend_tls_policies_watched: bool,
 }
 
@@ -125,16 +94,13 @@ impl Default for CompilerConfig {
 #[derive(Clone, Debug, Default)]
 pub struct GatewayInputs {
     pub gateway_classes: Vec<Arc<GatewayClass>>,
-    /// Pass only Gateways this instance serves. With `--gateway-name`, pass just that Gateway
-    /// because this data plane handles programming and status for each Gateway in scope.
+    /// Pass only Gateways this instance serves; with `--gateway-name`, pass just that Gateway.
     pub gateways: Vec<Arc<Gateway>>,
     pub http_routes: Vec<Arc<HTTPRoute>>,
     pub inference_pools: Vec<Arc<InferencePool>>,
     pub reference_grants: Vec<Arc<ReferenceGrant>>,
     pub backend_tls_policies: Vec<Arc<BackendTLSPolicy>>,
-    /// Secrets for listener and Gateway client certificates and `BackendTLSPolicy` CA refs.
     pub secrets: Vec<Arc<Secret>>,
-    /// ConfigMaps for frontend and `BackendTLSPolicy` CA refs.
     pub config_maps: Vec<Arc<ConfigMap>>,
     /// A missing namespace matches no listener's namespace selector.
     pub namespace_labels: BTreeMap<String, BTreeMap<String, String>>,
@@ -143,46 +109,34 @@ pub struct GatewayInputs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompiledGateway {
     pub key: ObjectKey,
-    /// The client certificate Secret the Gateway presents to backends
-    /// (GEP-3155), in its own namespace or permitted by a ReferenceGrant.
     pub backend_client_certificate: Option<ObjectKey>,
-    /// An unresolved `spec.tls.backend.clientCertificateRef` sets `ResolvedRefs: False`.
     /// Keep the error so backend TLS cannot silently drop the client identity.
     pub backend_client_certificate_error: Option<String>,
 }
 
-/// Status for this controller's objects. For route and pool parents, update only entries
-/// whose `parentRef` names a Gateway this instance serves. Preserve other entries even when
-/// another instance uses the same `controllerName`.
+/// For route and pool parents, update only entries naming a Gateway this instance serves, and
+/// preserve others even when another instance uses the same `controllerName`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StatusUpdates {
     pub gateway_classes: BTreeMap<String, GatewayClassStatus>,
     pub gateways: BTreeMap<ObjectKey, GatewayStatus>,
-    /// Parent entries for routes naming this controller's Gateways.
     pub http_routes: BTreeMap<ObjectKey, Vec<RouteParentStatus>>,
-    /// Parent entries for pools this controller's Gateways route to.
     pub inference_pools: BTreeMap<ObjectKey, Vec<InferencePoolParentStatus>>,
-    /// Ancestors for policies targeting backends this controller's Gateways route to.
     pub backend_tls_policies: BTreeMap<ObjectKey, Vec<PolicyAncestorStatus>>,
 }
 
-/// Swap the immutable Gateway API snapshot as a whole.
+/// The routes, pools, TLS material and status of one compile, published as one immutable snapshot.
 #[derive(Clone, Debug, Default)]
 pub struct CompiledGatewayState {
-    /// The routing table of every programmed listener.
     pub routes: RouteTable,
     pub gateways: Vec<CompiledGateway>,
     /// Serve only valid pools without external pickers that our accepted routes send traffic to.
     /// Skip status for pools without such traffic. Another implementation may own them.
     pub inference_pools: BTreeMap<ObjectKey, CompiledInferencePool>,
-    /// Listener and Gateway backend client certificates and private keys by Secret.
     pub tls_certificates: BTreeMap<ObjectKey, CompiledTlsCertificate>,
     /// Keep validation errors by target so callers cannot fall back to plaintext.
     pub backend_tls: BTreeMap<BackendTlsTargetKey, Result<Arc<CompiledBackendTls>, String>>,
-    /// Rejected Gateway and target pairs beyond the policy's 16-ancestor status limit.
     pub backend_tls_overflow: BTreeMap<(ObjectKey, BackendTlsTargetKey), String>,
-    /// For routed targets, merge a resolved client cert once per (Gateway, policy) per snapshot
-    /// to avoid PEM copies and hashing. [`Self::backend_tls_for`] merges other pairs on demand.
     pub backend_tls_with_client:
         BTreeMap<ObjectKey, BTreeMap<BackendTlsTargetKey, Arc<CompiledBackendTls>>>,
     pub status: StatusUpdates,
@@ -203,7 +157,7 @@ impl CompiledGatewayState {
             .match_request(listener_port, host, method, path, query, headers)
     }
 
-    /// The ports of every programmed listener, each once, in order.
+    /// The ports of every programmed listener, each once, in ascending order.
     pub fn listener_ports(&self) -> Vec<u16> {
         let ports: BTreeSet<u16> = self.routes.listeners().iter().map(|l| l.port).collect();
         ports.into_iter().collect()
@@ -214,11 +168,9 @@ impl CompiledGatewayState {
         self.tls_certificates.get(secret)
     }
 
-    /// An exact `section_name` takes precedence even if invalid. Try the target-wide policy
-    /// only if the section has none. Only a miss yields [`BackendTlsResolution::Plaintext`].
-    /// With a match, return [`BackendTlsResolution::Invalid`] for an invalid policy, ancestor
-    /// overflow or an unresolved Gateway client certificate ref. Without a cached merge,
-    /// a referenced Secret missing from `tls_certificates` also yields `Invalid`.
+    /// An exact `section_name` takes precedence even if invalid; only a miss yields
+    /// [`BackendTlsResolution::Plaintext`]; a matched invalid or overflowed policy, or an
+    /// unresolved Gateway client certificate, yields `Invalid`.
     pub fn backend_tls_for(
         &self,
         gateway: &ObjectKey,
@@ -281,7 +233,7 @@ fn sorted<K: kube::Resource>(objects: &[Arc<K>]) -> Vec<&Arc<K>> {
     out
 }
 
-/// `now` timestamps conditions. The status writer preserves transition times for unchanged ones.
+/// Compile the Gateway API inputs into routes, TLS and status; `now` timestamps conditions.
 pub fn compile(
     config: &CompilerConfig,
     inputs: &GatewayInputs,
@@ -467,7 +419,6 @@ pub fn compile(
     );
     status.backend_tls_policies = backend_tls_result.statuses;
 
-    // Explain failed policy attachment on the excess Gateway's affected HTTPRoute parents.
     for ((excess_gw, target), reason) in &backend_tls_result.overflowed_gateways {
         let ident = (
             target.group.clone(),

@@ -1,7 +1,5 @@
-//! TokenSpeed per-step batched output — the native `BatchTokenIDOutSlim` from
-//! `io_struct.py`, a tagged `msgspec.Struct(array_like=True)`: on the wire it is
-//! a positional msgpack array with the class-name tag string as element 0.
-//! **Field order is the wire contract** — do not reorder.
+//! TokenSpeed `BatchTokenIDOutSlim`, a tagged msgspec array_like struct: a positional msgpack array
+//! with the tag at element 0. Field order is the wire contract; do not reorder.
 
 use std::collections::BTreeMap;
 
@@ -24,18 +22,14 @@ use crate::{
 /// The msgspec tag for [`BatchTokenIDOutSlim`] (element 0 on the wire).
 pub const BATCH_TOKEN_ID_OUT_SLIM_TAG: &str = "BatchTokenIDOutSlim";
 
-/// The names of the two finish-detail columns an engine appends to its slim
-/// batch and declares in its ready response's `positional_layouts`: the
-/// HTTP-style status and the words of each request's finish reason (an abort
-/// at admission carries its 400 and the reason), parallel to
-/// `finished_reasons`.
+/// The column an engine may declare and append to its slim batch with each request's HTTP-style
+/// finish status, parallel to `finished_reasons`.
 pub const FINISHED_STATUS_CODES: &str = "finished_status_codes";
+/// The column an engine may declare beside it, with the words of each request's finish reason.
 pub const FINISHED_MESSAGES: &str = "finished_messages";
 
-/// The column a TokenSpeed engine carries each request's finish reason in
-/// full under, parallel to `finished_reasons`: a map with the finish's
-/// `type` and, for an abort, its `message` and `status_code` (`None` while
-/// the request runs). The status and words are read from it.
+/// The column a TokenSpeed engine carries each request's full finish reason under: a map with its
+/// `type` and, for an abort, `message` and `status_code` (`None` while the request runs).
 pub const FINISH_REASON_DETAILS: &str = "finish_reason_details";
 
 /// Optional per-rank context-token count, independent of allocator occupancy.
@@ -45,16 +39,14 @@ pub const NUM_WAITING_UNCACHED_TOKENS: &str = "num_waiting_uncached_tokens";
 const ESTIMATED_RUNNING_PREFILL_TOKENS: &str = "estimated_running_prefill_tokens";
 const ESTIMATED_PREFILL_TOKEN_RATE: &str = "estimated_prefill_token_rate";
 
-/// The prompt-logprob and ranked-candidate columns a TokenSpeed engine
-/// appends, by its names: per request, the prompt positions' logprobs
-/// (`None` for the first) and their tokens, each position's top-k
-/// alternatives (`None` for the first), and each new token's top-k. A
-/// column holds one entry per request in a frame where some request carries
-/// one, and is empty for the whole frame otherwise.
+/// A column holds one entry per request in a frame where some request carries one, and is empty for
+/// the whole frame otherwise.
 pub const INPUT_TOKEN_LOGPROBS_VAL: &str = "input_token_logprobs_val";
-/// See [`INPUT_TOKEN_LOGPROBS_VAL`].
+/// The column of each prompt position's token id, beside [`INPUT_TOKEN_LOGPROBS_VAL`]; empty for a
+/// frame where no request carries prompt logprobs.
 pub const INPUT_TOKEN_LOGPROBS_IDX: &str = "input_token_logprobs_idx";
-/// See [`INPUT_TOKEN_LOGPROBS_VAL`].
+/// The column of each prompt position's top-k logprobs; empty for a frame where no request
+/// carries them.
 pub const INPUT_TOP_LOGPROBS_VAL: &str = "input_top_logprobs_val";
 /// See [`INPUT_TOKEN_LOGPROBS_VAL`].
 pub const INPUT_TOP_LOGPROBS_IDX: &str = "input_top_logprobs_idx";
@@ -63,9 +55,8 @@ pub const OUTPUT_TOP_LOGPROBS_VAL: &str = "output_top_logprobs_val";
 /// See [`INPUT_TOKEN_LOGPROBS_VAL`].
 pub const OUTPUT_TOP_LOGPROBS_IDX: &str = "output_top_logprobs_idx";
 
-/// The columns every engine emits, in wire order (the field indices of a
-/// declared layout, the tag not counted). An optional column an engine
-/// declares sits at or past their end.
+/// The columns every engine emits, in wire order (the field indices of a declared layout, the tag
+/// not counted).
 pub const BASE_COLUMN_NAMES: [&str; 13] = [
     "rids",
     "output_ids",
@@ -82,32 +73,19 @@ pub const BASE_COLUMN_NAMES: [&str; 13] = [
     "kv_total_pages",
 ];
 
-/// Where a connected engine puts the optional columns of its slim batch,
-/// read once off its declared layout: `None` for a column the engine does not
-/// declare (an older engine), which the decoder then never reads. A column
-/// is found by its name, never by a pinned position, so engine revisions that
-/// append their columns in either order all decode.
+/// Optional column positions read off the engine's declared layout; `None` means the column is
+/// undeclared and never read. Columns are found by name, never by a pinned position.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SlimOutputLayout {
-    /// The field index of [`NUM_RESIDENT_TOKENS`].
     pub num_resident_tokens: Option<usize>,
-    /// The field index of [`NUM_WAITING_UNCACHED_TOKENS`].
     pub num_waiting_uncached_tokens: Option<usize>,
-    /// Position of the running-prefill work estimate.
     pub estimated_running_prefill_tokens: Option<usize>,
-    /// Position of its decay rate.
     pub estimated_prefill_token_rate: Option<usize>,
-    /// The field index of [`FINISHED_STATUS_CODES`].
     pub finish_status: Option<usize>,
-    /// The field index of [`FINISHED_MESSAGES`].
     pub finish_message: Option<usize>,
-    /// The field index of [`FINISH_REASON_DETAILS`].
     pub finish_details: Option<usize>,
-    /// The field index of [`INPUT_TOKEN_LOGPROBS_VAL`].
     pub input_logprobs_val: Option<usize>,
-    /// The field index of [`INPUT_TOKEN_LOGPROBS_IDX`].
     pub input_logprobs_idx: Option<usize>,
-    /// The field index of [`INPUT_TOP_LOGPROBS_VAL`].
     pub input_top_logprobs_val: Option<usize>,
     /// The field index of [`INPUT_TOP_LOGPROBS_IDX`].
     pub input_top_logprobs_idx: Option<usize>,
@@ -118,9 +96,8 @@ pub struct SlimOutputLayout {
 }
 
 impl SlimOutputLayout {
-    /// The layout an engine declared (the `positional_layouts` of its ready
-    /// response, keyed by the struct's tag). A name declared inside the base
-    /// prefix is not the column this client knows and is left unread.
+    /// A name declared inside the base prefix is not the column this client knows and is left
+    /// unread.
     pub fn declared(layouts: &BTreeMap<String, Vec<String>>) -> Self {
         let names = layouts.get(BATCH_TOKEN_ID_OUT_SLIM_TAG);
         let position = |name: &str| -> Option<usize> {
@@ -146,21 +123,19 @@ impl SlimOutputLayout {
         }
     }
 
-    /// Whether the engine reports prompt logprobs: it declares both columns.
+    /// Whether the engine reports prompt logprobs: it declares both their value and token-id
+    /// columns.
     pub fn carries_prompt_logprobs(&self) -> bool {
         self.input_logprobs_val.is_some() && self.input_logprobs_idx.is_some()
     }
 
-    /// Whether the engine reports each new token's top-k alternatives: it
-    /// declares both columns.
+    /// Whether the engine reports each new token's top-k alternatives: it declares both their value
+    /// and token-id columns.
     pub fn carries_top_logprobs(&self) -> bool {
         self.output_top_logprobs_val.is_some() && self.output_top_logprobs_idx.is_some()
     }
 }
 
-/// A request's finish reason in full ([`FINISH_REASON_DETAILS`]), as much of
-/// it as this client reads: the abort's words and status. Its other keys
-/// (the finish's `type`, a matched token or length) are skipped.
 #[derive(Debug, Deserialize)]
 struct FinishDetails {
     #[serde(default)]
@@ -169,43 +144,23 @@ struct FinishDetails {
     status_code: Option<u16>,
 }
 
-/// Decode one slim batch, reading the optional columns where `layout` puts
-/// them and skipping every other appended column.
+/// Decode one slim batch, reading the optional columns where `layout` puts them and skipping every
+/// other appended column.
 pub fn decode_slim_batch(bytes: &[u8], layout: &SlimOutputLayout) -> Result<BatchTokenIDOutSlim> {
     decode_msgpack_seed(bytes, layout)
 }
 
-/// A batch of per-request token outputs from one engine step. Mirrors Python
-/// `BatchTokenIDOutSlim`: the per-request slice of an engine step for a
-/// frontend that detokenizes itself.
-///
-/// Every field is a column indexed in parallel by request: `rids[i]` owns
-/// `output_ids[i]`, `finished_reasons[i]`, `prompt_tokens[i]`, etc. The two
-/// logprob columns are always present (length == `rids.len()`); the inner `Vec`
-/// is empty for a request that did not ask for logprobs.
+/// A batch of per-request token outputs from one engine step.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BatchTokenIDOutSlim {
-    /// Request ids, one per column.
-    /// The request ids, views of the frame they were decoded within.
     pub rids: Vec<FrameStr>,
-    /// Newly generated token ids per request this step.
     pub output_ids: Vec<Vec<u32>>,
-    /// Finish reason per request (`"stop"`, `"length"`, `"abort"`); an empty
-    /// string means "not finished".
+    /// An empty string means "not finished".
     pub finished_reasons: Vec<String>,
-    /// Prompt token count per request.
     pub prompt_tokens: Vec<u32>,
-    /// Completion token count so far, per request.
     pub completion_tokens: Vec<u32>,
-    /// Prefix-cache-hit token count per request.
     pub cached_tokens: Vec<u32>,
-    /// Sampled-token logprob value per newly decoded token, per request. `f64`
-    /// matches the Python float encoding. Empty inner `Vec` when logprobs were
-    /// not requested.
     pub output_token_logprobs_val: Vec<Vec<f64>>,
-    /// Token id each logprob in `output_token_logprobs_val` belongs to,
-    /// parallel to it per request. Empty inner `Vec` when logprobs were not
-    /// requested.
     pub output_token_logprobs_idx: Vec<Vec<u32>>,
     /// Producing DP rank's engine index. The output PULL socket carries no
     /// routing identity, so under DP the batch itself names its rank. Appended
@@ -219,40 +174,19 @@ pub struct BatchTokenIDOutSlim {
     /// snapshot" — the decoder then reports no load at all rather than a
     /// fabricated zero.
     pub num_running: u64,
-    /// Scheduler waiting-queue depth at send time.
     pub num_waiting: u64,
-    /// KV pages held by running requests (the usage ratio's numerator).
     pub kv_active_pages: u64,
-    /// Usable KV pages on the rank (the usage ratio's denominator).
     pub kv_total_pages: u64,
-    /// Prompt plus committed output tokens held by this rank; absent on older engines.
     pub num_resident_tokens: Option<u64>,
     /// Remaining uncached prompt tokens; absence differs from a reported zero.
     pub num_waiting_uncached_tokens: Option<u64>,
-    /// Estimated running prefill token-work at the report's sample time.
     pub estimated_running_prefill_tokens: Option<f64>,
-    /// Tokens per second for aging the running-work estimate.
     pub estimated_prefill_token_rate: Option<f64>,
-    /// The HTTP-style status of each request's finish reason, parallel to
-    /// `finished_reasons`: an abort at admission carries its 400; a finish
-    /// without one is `None`. Empty from an engine that does not declare the
-    /// column (an older engine).
     pub finished_status_codes: Vec<Option<u16>>,
-    /// The words of each request's finish reason (an abort's message),
-    /// parallel to `finished_reasons`; `None` for a finish without them.
-    /// Empty from an engine that does not declare the column.
     pub finished_messages: Vec<Option<String>>,
-    /// Each request's prompt logprobs (`None` for the first position) and
-    /// their tokens, in the one frame that carries them; empty from an engine
-    /// that does not declare the columns and in a frame where no request
-    /// carries them.
     pub input_logprobs_val: Vec<Vec<Option<f64>>>,
-    /// See `input_logprobs_val`.
     pub input_logprobs_idx: Vec<Vec<u32>>,
-    /// Each prompt position's top-k alternatives (`None` for the first),
-    /// beside `input_logprobs_val`.
     pub input_top_logprobs_val: Vec<Vec<Option<Vec<f64>>>>,
-    /// See `input_top_logprobs_val`.
     pub input_top_logprobs_idx: Vec<Vec<Option<Vec<u32>>>>,
     /// Each new token's top-k alternatives, when requested.
     pub output_top_logprobs_val: Vec<Vec<Vec<f64>>>,
@@ -308,8 +242,6 @@ impl Serialize for BatchTokenIDOutSlim {
 }
 
 impl<'de> Deserialize<'de> for BatchTokenIDOutSlim {
-    /// The layout-less decode: the base columns, every appended column
-    /// skipped (the view of an engine that declares none).
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         DeserializeSeed::deserialize(&SlimOutputLayout::default(), deserializer)
     }
@@ -344,10 +276,6 @@ impl<'de> DeserializeSeed<'de> for &SlimOutputLayout {
     }
 }
 
-/// The token batch's columns after the tag; shared by the struct's own
-/// decoder and the wire enum's. The columns past the base are read where
-/// `layout` puts the ones this client knows and skipped otherwise (a column
-/// of a newer engine, or one this client does not read).
 fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
     seq: &mut A,
     layout: &SlimOutputLayout,
@@ -361,11 +289,7 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
         cached_tokens: next_field(seq, "cached_tokens")?,
         output_token_logprobs_val: next_field(seq, "output_token_logprobs_val")?,
         output_token_logprobs_idx: next_field(seq, "output_token_logprobs_idx")?,
-        // Appended by the DP wire revision: a 9-element batch from
-        // an older sender means rank 0 (the only rank it can be).
         engine_index: seq.next_element::<u32>()?.unwrap_or(0),
-        // Appended by the load-piggyback revision; zeros from
-        // older senders decode as "no snapshot".
         num_running: seq.next_element::<u64>()?.unwrap_or(0),
         num_waiting: seq.next_element::<u64>()?.unwrap_or(0),
         kv_active_pages: seq.next_element::<u64>()?.unwrap_or(0),
@@ -384,7 +308,6 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
         output_top_logprobs_idx: Vec::new(),
     };
     let mut index = BASE_COLUMN_NAMES.len();
-    // Each optional column is read into its field where the layout puts it.
     macro_rules! column {
         ($field:expr) => {{
             let Some(column) = seq.next_element()? else {
@@ -461,18 +384,16 @@ fn read_token_batch_after_tag<'de, A: SeqAccess<'de>>(
     Ok(batch)
 }
 
-/// One output message on the wire, told apart by its tag: the token batch
-/// (boxed: by far the larger and the common case), or the control reply of a
-/// scheduler of the control-wire revision.
+/// One output message on the wire, told apart by its tag: the token batch (boxed: by far the larger
+/// and the common case), or the control reply of a scheduler of the control-wire revision.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenSpeedWireOutput {
     Tokens(Box<BatchTokenIDOutSlim>),
     ControlReply(ControlReplySlim),
 }
 
-/// The seed that decodes one wire output with a connection's layout
-/// ([`decode_wire_output`]): a token batch reads its optional columns where
-/// the layout puts them; a control reply has no layout to read.
+/// The decode seed for one wire output: a token batch reads its optional columns where the
+/// connection's layout puts them.
 pub struct WireOutputSeed<'a>(pub &'a SlimOutputLayout);
 
 impl<'de> DeserializeSeed<'de> for WireOutputSeed<'_> {
@@ -514,58 +435,34 @@ impl<'de> DeserializeSeed<'de> for WireOutputSeed<'_> {
 }
 
 impl<'de> Deserialize<'de> for TokenSpeedWireOutput {
-    /// The layout-less decode: a token batch's base columns, every appended
-    /// column skipped (the view of an engine that declares none).
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
         WireOutputSeed(&SlimOutputLayout::default()).deserialize(deserializer)
     }
 }
 
-/// Decode one wire output (a token batch or a control reply), reading the
-/// batch's optional columns where `layout` puts them.
+/// Decode one wire output (a token batch or a control reply), reading the batch's optional columns
+/// where `layout` puts them.
 pub fn decode_wire_output(bytes: &[u8], layout: &SlimOutputLayout) -> Result<TokenSpeedWireOutput> {
     decode_msgpack_seed(bytes, WireOutputSeed(layout))
 }
 
-/// One request's slice of a [`BatchTokenIDOutSlim`], in the engine-neutral
-/// shape the connector routes to per-request streams.
+/// One request's slice of a [`BatchTokenIDOutSlim`], in the engine-neutral shape the connector
+/// routes to per-request streams.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TokenSpeedOutput {
-    /// The request id this output belongs to, a view of the frame it was
-    /// decoded within.
     pub request_id: FrameStr,
-    /// Newly generated token ids this step.
     pub output_ids: Vec<u32>,
-    /// Finish reason; `None` while the request is still generating.
     pub finish_reason: Option<String>,
-    /// Prompt token count.
     pub prompt_tokens: u32,
-    /// Completion token count so far.
     pub completion_tokens: u32,
-    /// Prefix-cache-hit token count.
     pub cached_tokens: u32,
-    /// Sampled-token logprob value per decoded token this step. Empty when
-    /// logprobs were not requested.
     pub output_logprobs_val: Vec<f64>,
-    /// Token id each logprob in `output_logprobs_val` belongs to. Empty when
-    /// logprobs were not requested.
     pub output_logprobs_idx: Vec<u32>,
-    /// The HTTP-style status the finish reason carries (an abort at admission
-    /// carries its 400); `None` for a finish without one, and always `None`
-    /// from an engine that does not declare the column.
     pub finish_status: Option<u16>,
-    /// The words the finish reason carries (an abort's message); `None`
-    /// without them, and always `None` from an engine that does not declare
-    /// the column.
     pub finish_message: Option<String>,
-    /// The prompt logprobs (`None` for the first position) and their tokens,
-    /// in the one output that carries them; empty otherwise.
     pub input_logprobs_val: Vec<Option<f64>>,
-    /// See `input_logprobs_val`.
     pub input_logprobs_idx: Vec<u32>,
-    /// Each prompt position's top-k alternatives (`None` for the first).
     pub input_top_logprobs_val: Vec<Option<Vec<f64>>>,
-    /// See `input_top_logprobs_val`.
     pub input_top_logprobs_idx: Vec<Option<Vec<u32>>>,
     /// Each new token's top-k alternatives, when requested.
     pub output_top_logprobs_val: Vec<Vec<f64>>,
@@ -593,7 +490,6 @@ impl EngineOutput for TokenSpeedOutput {
 
 impl BatchTokenIDOutSlim {
     /// Split the parallel columns into one [`TokenSpeedOutput`] per request.
-    /// Errors if the columns are ragged (a length mismatch is a protocol bug).
     pub fn into_outputs(self) -> Result<Vec<TokenSpeedOutput>> {
         let n = self.rids.len();
         // An optional column is absent (empty) or parallel to the rest.
@@ -665,8 +561,6 @@ impl BatchTokenIDOutSlim {
             estimated_prefill_token_rate: _,
         } = self;
 
-        // Absent columns (an engine that declares none) read as `None` for
-        // every request; present ones are parallel to `rids` (checked above).
         let mut statuses = finished_status_codes.into_iter();
         let mut messages = finished_messages.into_iter();
         let mut input_val = input_logprobs_val.into_iter();
@@ -692,7 +586,6 @@ impl BatchTokenIDOutSlim {
                     TokenSpeedOutput {
                         request_id: rid,
                         output_ids: ids,
-                        // An empty finish-reason string means "still generating".
                         finish_reason: (!reason.is_empty()).then_some(reason),
                         prompt_tokens: prompt,
                         completion_tokens: completion,
@@ -721,24 +614,15 @@ mod tests {
     use super::*;
     use crate::codec::{decode_msgpack, decode_value, encode_msgpack, hex};
 
-    /// A slim output batch captured from the Python msgspec encoder: rids
-    /// ["vec-1"], output_ids [[10, 11]], finished_reasons ["length"], prompt 3
-    /// / completion 2 / cached 1, logprobs [[-0.5, -0.25]] over tokens
-    /// [[10, 11]], engine_index 1, load snapshot (2 running, 5 waiting,
-    /// 100/400 KV pages).
     const PYTHON_OUTPUT_VECTOR: &str =
         "9eb34261746368546f6b656e49444f7574536c696d91a57665632d3191920a0b91a66c656e\
          6774689103910291019192cbbfe0000000000000cbbfd000000000000091920a0b01020564\
          cd0190";
 
-    /// The same batch as encoded by the engine_index-era sender: 10 elements,
-    /// no load snapshot.
     const PYTHON_OUTPUT_VECTOR_PRE_LOAD: &str =
         "9ab34261746368546f6b656e49444f7574536c696d91a57665632d3191920a0b91a66c656e\
          6774689103910291019192cbbfe0000000000000cbbfd000000000000091920a0b01";
 
-    /// The same batch as encoded before the DP wire revision: 9 elements, no
-    /// engine_index tail field.
     const PYTHON_OUTPUT_VECTOR_PRE_DP: &str =
         "99b34261746368546f6b656e49444f7574536c696d91a57665632d3191920a0b91a66c656e\
          6774689103910291019192cbbfe0000000000000cbbfd000000000000091920a0b";
@@ -768,8 +652,6 @@ mod tests {
         }
     }
 
-    /// The pinned cross-language vector — the exact bytes the engine sends —
-    /// decodes into the full 14-element (tag + 8 columns + rank + load) batch.
     #[test]
     fn python_output_vector_decodes() {
         let decoded: BatchTokenIDOutSlim = decode_msgpack(&python_output_bytes()).unwrap();
@@ -787,8 +669,6 @@ mod tests {
         assert_eq!(outputs[0].output_logprobs_idx, vec![10, 11]);
     }
 
-    /// The Rust encoder mirrors the Python encoding byte-for-byte, so the mock
-    /// engine emits exactly what a real engine would.
     #[test]
     fn encoder_matches_python_bytes() {
         let encoded = encode_msgpack(&vector_batch()).unwrap();
@@ -807,15 +687,12 @@ mod tests {
         assert_eq!(array[3], Value::Array(vec![Value::from("length")])); // finished_reasons
         assert_eq!(array[6], Value::Array(vec![Value::from(1)])); // cached_tokens
         assert_eq!(array[9], Value::from(1)); // engine_index
-                                              // Load snapshot tail: running, waiting, active pages, total pages.
         assert_eq!(array[10], Value::from(2));
         assert_eq!(array[11], Value::from(5));
         assert_eq!(array[12], Value::from(100));
         assert_eq!(array[13], Value::from(400));
     }
 
-    /// A pre-DP sender emits 9 elements; the missing tail decodes as rank 0
-    /// (the only rank a single-engine worker can be) with no load snapshot.
     #[test]
     fn pre_dp_nine_element_batch_decodes_as_rank_zero() {
         let decoded: BatchTokenIDOutSlim =
@@ -833,8 +710,6 @@ mod tests {
         );
     }
 
-    /// An engine_index-era sender emits 10 elements; the missing load tail
-    /// decodes as the zero "no snapshot" defaults.
     #[test]
     fn pre_load_ten_element_batch_decodes_with_zero_snapshot() {
         let decoded: BatchTokenIDOutSlim =
@@ -853,7 +728,6 @@ mod tests {
 
     #[test]
     fn decode_rejects_wrong_tag() {
-        // Re-tag the batch as some other message type: decode must fail loudly.
         let mut bytes = python_output_bytes();
         bytes[2] = b'X'; // "BatchTokenIDOutSlim" -> "XatchTokenIDOutSlim"
         let error = decode_msgpack::<BatchTokenIDOutSlim>(&bytes).unwrap_err();
@@ -863,7 +737,6 @@ mod tests {
 
     #[test]
     fn decode_tolerates_appended_trailing_columns() {
-        // TokenSpeed appends new fields at the end; the decoder skips them.
         let mut with_extra = match decode_value(&python_output_bytes()).unwrap() {
             Value::Array(array) => array,
             other => panic!("expected array, got {other:?}"),
@@ -946,7 +819,6 @@ mod tests {
             prompt_tokens: vec![3, 4],
             completion_tokens: vec![1, 1],
             cached_tokens: vec![0, 0],
-            // Only one logprob column entry for two requests.
             output_token_logprobs_val: vec![vec![]],
             output_token_logprobs_idx: vec![vec![], vec![]],
             ..Default::default()
@@ -1049,7 +921,6 @@ mod tests {
             assert_eq!(decoded.num_resident_tokens, resident);
             assert_eq!(decoded.num_waiting_uncached_tokens, pending);
             assert_eq!(decoded.output_ids, vector_batch().output_ids);
-            // An undeclared extension must not be interpreted as a load count.
             assert_eq!(
                 decode_slim_batch(&bytes, &SlimOutputLayout::default()).unwrap(),
                 vector_batch()
@@ -1081,10 +952,6 @@ mod tests {
         }
     }
 
-    /// The layout names the columns by position; a column is found by its
-    /// name wherever the engine put it, and an engine that declares neither
-    /// (or declares a name inside the base prefix, which is not this column)
-    /// leaves both unread.
     #[test]
     fn the_layout_finds_the_detail_columns_by_name() {
         assert_eq!(
@@ -1126,9 +993,6 @@ mod tests {
         assert_eq!(layout_of(&inside_the_prefix), SlimOutputLayout::default());
     }
 
-    /// A batch with the two columns encodes as 16 elements and decodes whole
-    /// under the layout that declares them; the layout-less decode (an engine
-    /// that declares none, or a client that reads none) skips them.
     #[test]
     fn the_detail_columns_round_trip_under_the_declared_layout_and_are_skipped_without() {
         let batch = detailed_batch();
@@ -1154,17 +1018,12 @@ mod tests {
         );
     }
 
-    /// The columns are read where the engine declares them, behind columns
-    /// this client does not read (an engine that appended other columns
-    /// first), and a batch of an engine that declares them but ends before
-    /// them decodes with both empty.
     #[test]
     fn the_detail_columns_are_read_behind_columns_this_client_skips() {
         let mut array = match decode_value(&encode_msgpack(&vector_batch()).unwrap()).unwrap() {
             Value::Array(array) => array,
             other => panic!("expected array, got {other:?}"),
         };
-        // Two appended columns of another revision, then the two of this one.
         array.push(Value::Array(vec![Value::Array(vec![Value::from(-0.1)])]));
         array.push(Value::Array(vec![Value::Array(vec![Value::from(10)])]));
         array.push(Value::Array(vec![Value::from(429)]));
@@ -1191,14 +1050,10 @@ mod tests {
             },
             vector_batch()
         );
-        // The same layout over a 14-element batch: nothing to read.
         let short = decode_slim_batch(&python_output_bytes(), &layout).unwrap();
         assert_eq!(short, vector_batch());
     }
 
-    /// Per request, the finish details come out next to the finish reason;
-    /// absent columns read as `None`, a column of the wrong length is a
-    /// protocol bug.
     #[test]
     fn into_outputs_carries_the_finish_details_per_request() {
         let outputs = detailed_batch().into_outputs().unwrap();

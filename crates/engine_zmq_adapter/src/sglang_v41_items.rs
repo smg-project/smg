@@ -1,7 +1,5 @@
-//! The Router packs DeepSeek-V4.1 patches into one tensor for vLLM to split by field layout.
-//! SGLang's V4.1 model encodes one image per item with scalar `n_vit_h` and `n_vit_w`.
-//! Match the Python servicer's `_deepseek_v41_items` split and reject inconsistent counts
-//! before they can stop the engine in the scheduler.
+//! SGLang's DeepSeek-V4.1 model encodes one image per item with scalar `n_vit_h` and `n_vit_w`;
+//! this matches the Python servicer's `_deepseek_v41_items` split.
 
 use std::collections::BTreeMap;
 
@@ -21,9 +19,8 @@ const PREFIX: &str = "DeepSeek-V4.1 image batch:";
 /// Only the Router's V4.1 images carry this grid. GLM-5.3 Flash also uses `patches_per_image`.
 const MARKER: &str = "vit_grid";
 
-/// Read the ranks' shared geometry once per connection with [`Self::declared`].
-/// [`Self::claims`] identifies batches independently of that geometry.
-/// Pass every translated batch to [`Self::cut`].
+/// Read the ranks' shared geometry once per connection with [`Self::declared`]; pass every
+/// translated batch to [`Self::cut`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PerImageItems {
     vision: Option<V41Vision>,
@@ -36,14 +33,12 @@ impl PerImageItems {
         }
     }
 
-    /// Reject marked payloads missing required fields instead of sending them as one item.
+    /// When true, the fields [`Self::cut`] needs are required, so a batch missing one is refused,
+    /// not sent on as one item.
     pub(crate) fn claims(payload: &sglang_proto::MultimodalInputs) -> bool {
         payload.model_specific_tensors.contains_key(MARKER)
     }
 
-    /// Without `vit_grid`, return `None` so the batch stays one item and needs no image token ID
-    /// here. Otherwise split by image. Token counts (`types_per_image`) are optional, as in Python.
-    /// Only shared geometry enables the model-specific row width and grid-to-span checks.
     pub(crate) fn cut(
         self,
         batch: &SglangWireMmItem,
@@ -52,7 +47,6 @@ impl PerImageItems {
         if !batch.model_specific_data.contains_key(MARKER) {
             return Ok(None);
         }
-        // SGLang's V4.1 model has no video embedder.
         if batch.modality != SglangWireModality::Image {
             return Err(format!("{PREFIX} vit_grid on a video batch"));
         }
@@ -78,8 +72,6 @@ struct V41Vision {
 }
 
 impl V41Vision {
-    /// Both values must be positive. Non-V4.1 models, incomplete configs and older plugins
-    /// may omit the geometry.
     fn from_handshake(ready: &EngineCoreReadyResponse) -> Option<Self> {
         let declared = |value: Option<u64>| value.filter(|&value| value > 0);
         Some(Self {
@@ -151,7 +143,6 @@ fn deepseek_v41_items(
             return Err(format!("{PREFIX} {images} images but {count} {name}"));
         }
     }
-    // Patch rows must contain values even when the model geometry is unknown.
     let (rows, row_dims) = match feature.shape.split_first() {
         Some((&rows, row_dims)) if !row_dims.is_empty() && !row_dims.contains(&0) => {
             (rows, row_dims)
@@ -316,8 +307,7 @@ mod tests {
         test_support::connected_pair_declaring,
     };
 
-    /// `VISION` merges 2x2 patches per token. With line breaks and delimiters,
-    /// these grids need `1*(2+1)+2 = 5` and `1*(1+1)+2 = 4` positions.
+    /// These grids need `1*(2+1)+2 = 5` and `1*(1+1)+2 = 4` positions.
     const GRIDS: [(i64, i64); 2] = [(2, 3), (1, 2)];
     const PATCHES: [i64; 2] = [6, 2];
     const SPANS: [(u32, u32); 2] = [(1, 5), (7, 4)];
@@ -582,7 +572,6 @@ mod tests {
         }
     }
 
-    /// The grid alone sizes embeddings even if token counts match the spans or are absent.
     #[test]
     fn span_length_must_match_the_grid() {
         let twins = with_pixel_rows(
@@ -678,7 +667,6 @@ mod tests {
         }
     }
 
-    /// Only the handshake determines geometry, even when the model ID is not a local directory.
     #[tokio::test]
     async fn a_batch_is_checked_against_the_geometry_its_scheduler_declared() {
         let request = generate_request;
@@ -821,7 +809,6 @@ mod tests {
         assert_eq!((output.mm_items.len(), output.im_token_id), (1, None));
     }
 
-    /// The mixed request path reads the first item of each batch, so an empty one could panic.
     #[test]
     fn a_batch_without_images_is_refused() {
         let empty = v41_batch(&[], &[], &[]);

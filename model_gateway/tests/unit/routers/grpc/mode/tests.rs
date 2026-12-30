@@ -1,8 +1,5 @@
 use super::*;
 
-/// One row per mode: its worker selection, plan kind, PD-metadata
-/// injection, router label and the pools its multimodal wire dtype is
-/// resolved over.
 type Case = (
     Mode,
     WorkerSelectionMode,
@@ -61,15 +58,11 @@ fn mode_maps_to_stage_params() {
             "plan_settings {m:?}"
         );
         assert_eq!(m.router_type(), rt, "router_type {m:?}");
-        // The pools a request of the mode can reach: the wire dtype is
-        // resolved over exactly these before any worker is selected.
         assert_eq!(
             m.multimodal_wire_pools(),
             pools,
             "multimodal_wire_pools {m:?}"
         );
-        // The role the image rule judges: the workers the mode sends a
-        // request's pixels to.
         assert_eq!(m.pixels_go_to(), pixels, "pixels_go_to {m:?}");
     }
 }

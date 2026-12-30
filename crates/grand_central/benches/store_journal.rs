@@ -191,7 +191,6 @@ fn read(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_store_journal/read");
     let pool = pool_of(64, true);
     let log = pool.log.as_ref().expect("the journaled pool's log");
-    // All three reads use a full ring with another half ring written to force wraparound.
     let mut epoch = MemoryStore::epoch(&pool.store);
     for turn in 0..WATCHED + WATCHED / 2 {
         let (from, to) = if turn % 2 == 0 {
@@ -209,7 +208,6 @@ fn read(c: &mut Criterion) {
     after.term = 1;
     for events in [16usize, 256] {
         let mut out = Vec::with_capacity(events);
-        // Checked ahead of the timed id: a filtered run skips its routine.
         log.read(after, events, &mut out).expect("retained");
         assert_eq!(out.len(), events);
         group.bench_with_input(BenchmarkId::from_parameter(events), &events, |b, _| {

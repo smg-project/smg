@@ -1,11 +1,3 @@
-//! The exact SSE bytes of `/generate` streams, pinned per scenario: the plain
-//! loop and the loop that carries logprobs, driven over scripted engine frames
-//! and compared byte for byte with `fixtures/generate_<scenario>.sse`, the
-//! finish event's `e2e_latency` (the stream's clock) written as `0` on both
-//! sides. The fixtures hold the bytes the per-chunk JSON trees produced, so
-//! any change to the wire format of a generate event, intended or not, fails
-//! here. Set `SMG_RECORD_SSE_FIXTURES=1` to rewrite them from the current code.
-
 use smg_grpc_client::{
     sglang_scheduler::{proto as scheduler, proto::generate_response::Response as SchedulerEvent},
     vllm_engine::proto,
@@ -23,15 +15,11 @@ use super::{
 
 struct GenerateScenario {
     name: &'static str,
-    /// Drive the loop that carries logprobs (the prefill-decode and logprob
-    /// streams' loop) instead of the plain one.
     logprobs_loop: bool,
     input_token_logprobs: Option<Vec<Vec<Option<f64>>>>,
     weight_version: &'static str,
     expected_choices: u32,
     frames: Vec<proto::GenerateResponse>,
-    /// A substring the scenario's bytes must carry, so the scenario keeps
-    /// exercising the path it was written for.
     must_contain: &'static str,
 }
 
@@ -90,7 +78,6 @@ fn scenarios() -> Vec<GenerateScenario> {
     ]
 }
 
-/// The SSE bytes of one scenario, its `e2e_latency` values written as `0`.
 async fn stream_bytes(scenario: &GenerateScenario) -> Vec<u8> {
     let (stream, server) = scripted_stream(scenario.frames.clone(), "0").await;
     let ctx = GenerateStreamContext {
@@ -129,8 +116,6 @@ async fn stream_bytes(scenario: &GenerateScenario) -> Vec<u8> {
     without_latency(&bytes)
 }
 
-/// The bytes with every `e2e_latency` value written as `0`: the field is the
-/// stream's clock, the one part of a finish event that differs run to run.
 fn without_latency(bytes: &[u8]) -> Vec<u8> {
     const KEY: &[u8] = b"\"e2e_latency\":";
     let mut out = Vec::with_capacity(bytes.len());
@@ -166,9 +151,6 @@ async fn generate_stream_bytes_match_the_recorded_fixtures() {
     }
 }
 
-/// Text that needs escaping reaches the client as serde writes it, on both
-/// loops: every event's `text` is the choice's text so far, written as the
-/// JSON string literal serde makes of it, and it reads back as that text.
 #[tokio::test]
 async fn generate_events_write_text_that_needs_escaping_as_serde_does() {
     let chunks = [
@@ -183,7 +165,6 @@ async fn generate_events_write_text_that_needs_escaping_as_serde_does() {
         text.push_str(chunk);
         texts_so_far.push(text.clone());
     }
-    // The finish event carries the whole text once more.
     texts_so_far.push(text);
     for logprobs_loop in [false, true] {
         let mut frames: Vec<_> = chunks.iter().map(|text| chunk(0, text)).collect();
@@ -220,14 +201,6 @@ async fn generate_events_write_text_that_needs_escaping_as_serde_does() {
     }
 }
 
-/// A generate stream writes each logprob row to its JSON text once: the
-/// prompt's rows as the stream starts and a chunk's rows as the chunk arrives,
-/// while every event still carries the prompt's part and all output rows so
-/// far. Written from the rows at each event, a stream of `EVENTS` chunks
-/// wrote the prompt's rows once an event and the output rows a count that
-/// grows with the square of `EVENTS` (3,184 row writes here). The count is the
-/// test-only `LOGPROB_ROWS_WRITTEN` of the thread, which this test's runtime
-/// keeps the stream on.
 #[tokio::test]
 async fn a_generate_stream_writes_each_logprob_row_once() {
     const PROMPT_ROWS: usize = 16;
@@ -294,13 +267,6 @@ async fn a_generate_stream_writes_each_logprob_row_once() {
     );
 }
 
-/// Drive a stream of cumulative chunks through the loop that carries
-/// logprobs: chunk `i` brings `chunks[i]`, the (logprob, token id) rows of
-/// the one choice so far. Every chunk event and the finish event must carry
-/// the rows of its own chunk (the finish event those of the last), none of an
-/// earlier chunk twice, in the text serde writes for them. Returns the rows
-/// written to the kept text (the test-only `LOGPROB_ROWS_WRITTEN` of the
-/// thread, which the caller's runtime keeps the stream on).
 async fn cumulative_logprob_rows_written(chunks: &[Vec<(f32, u32)>]) -> usize {
     const ROWS_PART: &str = "\"output_token_logprobs\":";
     let token = u32::from('a');
@@ -365,8 +331,6 @@ async fn cumulative_logprob_rows_written(chunks: &[Vec<(f32, u32)>]) -> usize {
     server.abort();
     assert!(result.is_ok(), "{result:?}");
     let written = LOGPROB_ROWS_WRITTEN.with(std::cell::Cell::get) - written_before;
-    // A frame of the channel can hold several events: the blank line that
-    // ends an event tells them apart.
     let text = std::str::from_utf8(&bytes).expect("an SSE stream is text");
     let with_rows: Vec<&str> = text
         .split("\n\n")
@@ -398,12 +362,6 @@ async fn cumulative_logprob_rows_written(chunks: &[Vec<(f32, u32)>]) -> usize {
     written
 }
 
-/// A stream whose chunks each carry every output logprob row so far (every
-/// wire but the delta one) replaces the kept rows at each chunk: an event
-/// carries the rows of its own chunk, none of an earlier chunk twice, in the
-/// text serde writes for them, and the finish event carries the rows of the
-/// last chunk. A row is written to the kept text once for the stream: a chunk
-/// that repeats the rows before its own writes its own alone.
 #[tokio::test]
 async fn a_cumulative_generate_stream_replaces_its_logprob_rows_at_each_chunk() {
     const EVENTS: usize = 8;
@@ -418,27 +376,16 @@ async fn a_cumulative_generate_stream_replaces_its_logprob_rows_at_each_chunk() 
     );
 }
 
-/// A cumulative chunk that brings fewer rows than the last, or another
-/// logprob or token in a row the last brought, starts the kept text over: its
-/// event carries the rows of its own chunk as a rewrite of every row gives
-/// them (the sign of a zero is such a difference), and a chunk that then only
-/// adds rows writes those alone.
 #[tokio::test]
 async fn a_cumulative_chunk_that_changes_an_earlier_row_starts_the_rows_over() {
     let token = u32::from('a');
     let other = u32::from('b');
     let chunks: [Vec<(f32, u32)>; 6] = [
-        // Three rows written.
         vec![(-0.5, token), (0.0, token), (-2.5, token)],
-        // A row fewer: the two rows written again.
         vec![(-0.5, token), (0.0, token)],
-        // A row more: that row written.
         vec![(-0.5, token), (0.0, token), (-2.5, token)],
-        // The zero of the other sign in a kept row: all three written again.
         vec![(-0.5, token), (-0.0, token), (-2.5, token)],
-        // Another token in a kept row: all three written again.
         vec![(-0.5, token), (-0.0, token), (-2.5, other)],
-        // A row more: that row written.
         vec![(-0.5, token), (-0.0, token), (-2.5, other), (-3.5, token)],
     ];
     assert_eq!(
@@ -448,10 +395,6 @@ async fn a_cumulative_chunk_that_changes_an_earlier_row_starts_the_rows_over() {
     );
 }
 
-/// The kept text takes the two kinds of chunk in any order (no wire mixes
-/// them): rows a delta chunk appended are not rows a cumulative chunk
-/// repeats, so the cumulative chunk behind them makes the text its own rows
-/// alone, in the bytes serde writes for the rows a delta chunk appends.
 #[test]
 fn a_cumulative_chunk_behind_delta_rows_starts_the_rows_over() {
     let wire = scheduler::OutputLogProbs {

@@ -3,11 +3,6 @@ use image::codecs::bmp::BmpDecoder;
 use super::super::*;
 use crate::buffer_pool::BufferPool;
 
-/// A bitmap file: the 14-byte file header, an info header of `header_len`
-/// bytes (its first 40 written, the rest zero), `gap` bytes, then the rows
-/// (`height` of them, or its negation when it is negative: a top-down file)
-/// of `width` pixels of `bits` bits, each padded to four bytes. Every byte of
-/// the gap and of a row, the padding too, is a function of its place.
 fn bitmap(
     header_len: u32,
     width: i32,
@@ -36,14 +31,11 @@ fn bitmap(
     file
 }
 
-/// What the `image` crate's own decoder makes of the file.
 fn general(file: &[u8]) -> image::DynamicImage {
     let decoder = BmpDecoder::new(std::io::Cursor::new(file)).expect("a header");
     image::DynamicImage::from_decoder(decoder).expect("the pixels")
 }
 
-/// What the general branch makes of a bitmap without the direct reader: the
-/// crate's decoder behind the same reservation, or `None` for its refusal.
 fn general_or_refusal(file: &[u8]) -> Option<image::DynamicImage> {
     let mut decoder = BmpDecoder::new(std::io::Cursor::new(file)).ok()?;
     let mut limits = image::Limits::default();
@@ -52,9 +44,6 @@ fn general_or_refusal(file: &[u8]) -> Option<image::DynamicImage> {
     image::DynamicImage::from_decoder(decoder).ok()
 }
 
-/// The plain kind in every header size, row padding and row order, with and
-/// without a gap before the rows: the direct reader takes it and gives the
-/// pixels of the crate's decoder, and so does the whole decode.
 #[test]
 fn a_plain_bitmap_reads_the_general_decoders_pixels() {
     for header_len in [40, 52, 56, 108, 124] {
@@ -79,8 +68,6 @@ fn a_plain_bitmap_reads_the_general_decoders_pixels() {
     }
 }
 
-/// A bitmap of another kind is not the direct reader's: the crate's decoder
-/// reads it as before.
 #[test]
 fn a_bitmap_of_another_kind_stays_with_the_general_decoder() {
     for (kind, file) in [
@@ -120,8 +107,6 @@ fn a_bitmap_of_another_kind_stays_with_the_general_decoder() {
     }
 }
 
-/// A file one byte short of its last row's padding is the crate's decoder's
-/// to refuse: the direct reader takes no file short of its rows.
 #[test]
 fn a_bitmap_short_of_its_rows_is_refused_as_before() {
     let plain = bitmap(40, 5, 3, 24, 0, 0);
@@ -130,11 +115,6 @@ fn a_bitmap_short_of_its_rows_is_refused_as_before() {
     assert!(decode_image_bytes(short, None, TransparencyPolicy::KeepAlpha).is_err());
 }
 
-/// Every byte of the two headers set to every value, in a bottom-up and a
-/// top-down file. Whatever the change makes of the file (another size, kind
-/// or place of the rows, rows short of the file, a header the crate's decoder
-/// refuses), the whole decode gives what that decoder gives: its pixels, or a
-/// refusal where it refuses.
 #[test]
 fn every_one_byte_change_of_the_header_reads_as_the_general_decoder_reads_it() {
     for height in [3, -3] {
@@ -166,14 +146,11 @@ fn every_one_byte_change_of_the_header_reads_as_the_general_decoder_reads_it() {
     }
 }
 
-/// The decoded bitmap is a pooled buffer: the second decode takes the buffer
-/// the first one returned and writes the same pixels into it.
 #[test]
 fn a_plain_bitmap_decode_reuses_the_returned_buffer() {
     static MINE: BufferPool = BufferPool::new();
     buffer_pool::with_pool(&MINE, || {
-        // 320x320 pixels of three bytes: 307,200 bytes, the pool's 512 KiB
-        // class.
+        // 320x320 pixels of three bytes: 307,200 bytes, the pool's 512 KiB class.
         let file = bitmap(40, 320, 320, 24, 0, 0);
         let expected = general(&file);
         let first =

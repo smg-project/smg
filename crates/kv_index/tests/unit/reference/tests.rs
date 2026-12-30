@@ -60,3 +60,29 @@ fn removals_truncate_the_match() {
     assert!(reference.find_matches(&query).is_empty());
     assert!(reference.blocks().is_empty());
 }
+
+/// A place named by two hashes (a twin) stays held until both are removed, in either order.
+#[test]
+fn a_place_named_by_two_hashes_stays_until_the_last_is_removed() {
+    let query: Vec<ContentHash> = [1, 2].iter().map(|&c| ContentHash(c)).collect();
+    for first_removed in [0, 1] {
+        let mut reference = ReferenceIndexer::new();
+        let blocks = chain(&[1, 2]);
+        reference.apply_stored(4, &blocks, None).expect("store");
+        let twin = StoredBlock {
+            seq_hash: SequenceHash(blocks[1].seq_hash.0 ^ 0x7777),
+            content_hash: blocks[1].content_hash,
+        };
+        reference
+            .apply_stored(4, &[twin], Some(blocks[0].seq_hash))
+            .expect("twin");
+        assert_eq!(reference.blocks().len(), 2);
+        let names = [blocks[1].seq_hash, twin.seq_hash];
+        reference.apply_removed(4, &[names[first_removed]]);
+        assert_eq!(reference.find_matches(&query).get(&4), Some(&2));
+        assert_eq!(reference.blocks().len(), 2);
+        reference.apply_removed(4, &[names[1 - first_removed]]);
+        assert_eq!(reference.find_matches(&query).get(&4), Some(&1));
+        assert_eq!(reference.blocks().len(), 1);
+    }
+}

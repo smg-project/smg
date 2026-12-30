@@ -55,7 +55,6 @@ fn facts(url: &str) -> WorkerFacts {
     }
 }
 
-/// With `host_local_unchecked`, the monitor skips loads for rows only one gateway can reach.
 #[test]
 fn a_hosts_load_monitor_asks_no_worker_its_host_cannot_dial() {
     const LOCAL: &str = "http://loads-local:8000";
@@ -73,7 +72,6 @@ fn a_hosts_load_monitor_asks_no_worker_its_host_cannot_dial() {
     assert!(monitor.loads_wanted(slice::from_ref(&reached)));
     assert!(!monitor.loads_wanted(slice::from_ref(&unreached)));
 
-    // The default allows all workers. Even with checks off, an unknown URL remains eligible.
     let checking = Replica::new();
     let (_, stranger) = checking.add(local(STRANGER));
     let dialed = load_monitor(&checking.objects, PERIOD);
@@ -96,7 +94,6 @@ fn a_hosts_load_monitor_polls_at_the_interval_its_host_states() {
     }
 }
 
-/// Pushes and polls use the object's thresholds. Here 0.8 token usage meets the 0.8 limit.
 #[tokio::test]
 async fn a_hosts_load_monitor_judges_by_the_objects_thresholds_and_publishes_its_reports() {
     const OTHER: &str = "http://loads-b:8000";
@@ -119,7 +116,6 @@ async fn a_hosts_load_monitor_judges_by_the_objects_thresholds_and_publishes_its
     let published = monitor.subscribe();
     let period = format!("default_interval: {PERIOD:?}");
     assert!(format!("{monitor:?}").contains(&period), "{monitor:?}");
-    // Even a host with no thresholds wants loads from workers without thresholds.
     let bare = Replica::new();
     let (_, unjudged) = bare.add(facts(URL));
     let unjudging = load_monitor(&bare.objects, PERIOD);
@@ -130,7 +126,6 @@ async fn a_hosts_load_monitor_judges_by_the_objects_thresholds_and_publishes_its
         ..Default::default()
     };
     let now = Instant::now();
-    // The first row overrides the host's queue limit, while the second inherits it.
     monitor.apply_pushed_load(&strict, 0, &waiting(3), now);
     monitor.apply_pushed_load(&plain, 0, &waiting(3), now);
     assert!(strict.is_overloaded());
@@ -156,8 +151,6 @@ async fn a_hosts_load_monitor_judges_by_the_objects_thresholds_and_publishes_its
     };
     assert_eq!((waits(URL), waits(OTHER)), (Some(3), Some(9)));
 
-    // Readers keep the last snapshot on drop. Verdicts stay until the host clears them or
-    // another monitor starts its event loop.
     drop(monitor);
     assert!(strict.is_overloaded() && plain.is_overloaded());
     assert_eq!((waits(URL), waits(OTHER)), (Some(3), Some(9)));

@@ -1,5 +1,3 @@
-//! The membership ring must match the gateway's points and walks recorded in the wire contract.
-
 use std::sync::Arc;
 
 use smg_worker::{identity::basic::Worker, test_support::ready_worker};
@@ -14,7 +12,6 @@ const MODEL: &str = "m";
 const WORKERS: [&str; 3] = ["http://w0:8000", "http://w1:8000", "http://w2:8000"];
 const SESSION_A: u64 = 0xf73b_ad05_1bc2_1359;
 
-/// The ring over the workers at `urls`, in one list that states no id.
 fn ring_over(urls: &[&str]) -> MembersRing {
     laid_over(urls, None)
 }
@@ -25,7 +22,6 @@ fn laid_over(urls: &[&str], before: Option<&MembersRing>) -> MembersRing {
     MembersRing::over([list.lent()].into_iter(), before)
 }
 
-/// Reject every address to record the full walk in order.
 fn walk(ring: &MembersRing, position: u64) -> Vec<String> {
     let mut asked = Vec::new();
     ring.walk(position, &mut |address| {
@@ -63,7 +59,6 @@ fn every_point_stands_where_its_text_does() {
     }
 }
 
-/// Walk from the owner to the next worker on refusal. Item keys use hex content hashes.
 #[test]
 fn a_value_is_placed_and_walked_as_the_contract_records_it() {
     let ring = ring_over(&WORKERS);
@@ -92,7 +87,6 @@ fn the_lists_order_moves_no_point() {
     assert_eq!(walk(&turned, SESSION_A), recorded);
 }
 
-/// An empty ring still assigns positions to keys.
 #[test]
 fn a_walk_stops_where_a_worker_is_taken() {
     let ring = ring_over(&WORKERS);
@@ -108,7 +102,6 @@ fn a_walk_stops_where_a_worker_is_taken() {
     assert_eq!(none.position("session-a"), SESSION_A);
 }
 
-/// An exact match belongs to that point's worker. Positions past the highest wrap to the lowest.
 #[test]
 fn the_ring_wraps_to_its_lowest_point() {
     let ring = ring_over(&WORKERS);
@@ -129,7 +122,6 @@ fn the_ring_wraps_to_its_lowest_point() {
     assert_eq!(owner(lowest.0), lowest.1);
 }
 
-/// Deduplicate by address. If the first list gives no id, use the address-derived id.
 #[test]
 fn a_walk_names_a_worker_by_the_id_its_first_list_states() {
     let worker = |url| ready_worker(url, MODEL);
@@ -170,7 +162,6 @@ fn a_walk_over_many_workers_asks_each_once() {
     assert_eq!(asked.len(), many, "no worker is asked about twice");
 }
 
-/// Reusing an earlier ring must give the same workers and points as a full rebuild.
 #[test]
 fn a_ring_laid_over_another_is_the_ring_laid_whole() {
     let urls: Vec<String> = (0..40).map(|at| format!("http://w{at}:8000")).collect();
@@ -195,7 +186,6 @@ fn a_ring_laid_over_another_is_the_ring_laid_whole() {
     }
 }
 
-/// Break ties between retained points by the workers' new positions after removals and reordering.
 #[test]
 fn kept_points_stand_under_their_workers_new_places() {
     let moved = [1, GONE, 0];
@@ -216,7 +206,6 @@ fn kept_and_joined_points_stand_in_one_order() {
     assert_eq!(*merged(kept.clone(), Vec::new()), kept[..]);
 }
 
-/// The ring keeps addresses so a worker can drop with the last list that holds it.
 #[test]
 fn a_ring_holds_no_worker_object() {
     let worker = ready_worker(WORKERS[0], MODEL);
@@ -247,4 +236,99 @@ fn a_rings_debug_form_states_counts_and_no_address() {
         let form = format!("MembersRing {{ workers: {workers}, points: {points}, .. }}");
         assert_eq!(format!("{:?}", ring_over(urls)), form);
     }
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn carry_or_over_reuses_exact_ring_and_filters_subsets() {
+    let empty = PublishedList::new(Arc::new([]));
+    let list_of = |urls: &[&str], ids: Option<&[u64]>| {
+        let workers: Arc<[Arc<dyn Worker>]> =
+            urls.iter().map(|url| ready_worker(url, MODEL)).collect();
+        match ids {
+            Some(ids) => PublishedList::stating(
+                workers,
+                ids.iter()
+                    .map(|&id| FixedFacts {
+                        id: Some(WorkerId(id)),
+                        ..FixedFacts::default()
+                    })
+                    .collect(),
+            ),
+            None => PublishedList::new(workers),
+        }
+    };
+    let carried = Arc::new(ring_over(&WORKERS));
+
+    let same = list_of(&WORKERS, None);
+    let reused = MembersRing::carry_or_over(
+        [same.lent(), empty.lent(), empty.lent(), empty.lent()],
+        Some(&carried),
+    );
+    assert!(Arc::ptr_eq(&reused, &carried), "same order reuses Arc");
+
+    let rotated = list_of(&[WORKERS[2], WORKERS[0], WORKERS[1]], None);
+    let reused_rot = MembersRing::carry_or_over(
+        [rotated.lent(), empty.lent(), empty.lent(), empty.lent()],
+        Some(&carried),
+    );
+    assert!(
+        Arc::ptr_eq(&reused_rot, &carried),
+        "rotated order reuses Arc"
+    );
+
+    let re_id = list_of(&WORKERS, Some(&[10, 11, 12]));
+    let rebuilt_id = MembersRing::carry_or_over(
+        [re_id.lent(), empty.lent(), empty.lent(), empty.lent()],
+        Some(&carried),
+    );
+    assert!(
+        !Arc::ptr_eq(&rebuilt_id, &carried),
+        "changed WorkerId rebuilds"
+    );
+
+    let dup = list_of(&[WORKERS[0], WORKERS[0], WORKERS[1]], None);
+    let rebuilt_dup = MembersRing::carry_or_over(
+        [dup.lent(), empty.lent(), empty.lent(), empty.lent()],
+        Some(&carried),
+    );
+    assert!(
+        !Arc::ptr_eq(&rebuilt_dup, &carried),
+        "duplicate URL with matching len rebuilds"
+    );
+
+    let sub = list_of(&WORKERS[..2], None);
+    let filtered = MembersRing::carry_or_over(
+        [sub.lent(), empty.lent(), empty.lent(), empty.lent()],
+        Some(&carried),
+    );
+    assert!(!Arc::ptr_eq(&filtered, &carried));
+    assert_eq!(
+        walk(&filtered, SESSION_A),
+        walk(&ring_over(&WORKERS[..2]), SESSION_A)
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn lists_key_matches_ring_key_across_rotations() {
+    let empty = PublishedList::new(Arc::new([]));
+    let list_of = |urls: &[&str]| {
+        let workers: Arc<[Arc<dyn Worker>]> =
+            urls.iter().map(|url| ready_worker(url, MODEL)).collect();
+        PublishedList::new(workers)
+    };
+    let fleet = ring_over(&WORKERS);
+    let rotated = list_of(&[WORKERS[2], WORKERS[0], WORKERS[1]]);
+    assert_eq!(
+        MembersRing::lists_key(&[rotated.lent(), empty.lent(), empty.lent(), empty.lent()]),
+        fleet.key(),
+        "order-independent ring key matches across rotations"
+    );
+    let sub = list_of(&WORKERS[..2]);
+    assert_ne!(
+        MembersRing::lists_key(&[sub.lent(), empty.lent(), empty.lent(), empty.lent()]),
+        fleet.key(),
+        "subset has a distinct key"
+    );
 }

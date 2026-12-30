@@ -1,6 +1,6 @@
-//! Within a row's life, an omitted KV transfer ID preserves that rank's last ID if it fits
-//! the registration bounds. This happens before comparing facts. An explicit label wins.
-//! `REPLACE` starts a new life even for equal facts and takes the supplied labels.
+//! Within a row's life, an omitted KV transfer ID preserves that rank's last ID if it fits the
+//! registration bounds, before facts are compared. An explicit label wins; `REPLACE` starts a new
+//! life.
 
 use super::*;
 
@@ -13,7 +13,6 @@ fn tiered(spec: proto::WorkerSpec, tier: &str) -> proto::WorkerSpec {
     }
 }
 
-/// Mirror a successful probe by refreshing the object before the holder writes the row.
 fn engine_reports(
     store: &MemoryStore,
     door: &MembershipCalls,

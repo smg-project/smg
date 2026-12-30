@@ -12,16 +12,10 @@ use super::*;
 
 #[test]
 fn matched_path_label_defaults_to_other_when_absent() {
-    // No routing has run, so there is no MatchedPath extension.
     let extensions = http::Extensions::new();
     assert_eq!(matched_path_label(&extensions), "other");
 }
 
-/// Drive `request_uri` through a router that has one dynamic route and a
-/// fallback, returning the label `matched_path_label` observes at a
-/// `Router::layer`-applied middleware. The layer is the outermost wrap (it
-/// also covers the fallback) so both the matched and unmatched branches are
-/// exercised at the same layer the production metrics middleware uses.
 async fn label_at_layer(request_uri: &str) -> String {
     let captured: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let sink = captured.clone();
@@ -53,7 +47,6 @@ async fn label_at_layer(request_uri: &str) -> String {
 
 #[tokio::test]
 async fn matched_route_uses_template_label() {
-    // A matched dynamic route is labeled by its template, never the raw id.
     assert_eq!(
         label_at_layer("/v1/responses/resp_abc123").await,
         "/v1/responses/{response_id}"
@@ -62,13 +55,9 @@ async fn matched_route_uses_template_label() {
 
 #[tokio::test]
 async fn unmatched_path_collapses_to_other() {
-    // An unmatched path must collapse to "other", not echo the raw URI.
     assert_eq!(label_at_layer("/totally/unregistered/aaaa").await, "other");
 }
 
-/// A body the JSON extractor refused is labelled with the code its envelope
-/// shows (the extractor builds the envelope outside the gateway's error
-/// builder); the builder's own code keeps precedence; a success has none.
 #[tokio::test]
 async fn validation_rejections_carry_their_code_in_the_metric_label() {
     use axum::{http::header::CONTENT_TYPE, response::IntoResponse, routing::post};
@@ -111,9 +100,6 @@ async fn validation_rejections_carry_their_code_in_the_metric_label() {
     assert_eq!(error_code_label(&ok), "");
 }
 
-/// A body the extractor refused leaves with its code in
-/// `X-SMG-Error-Code`; the builder's refusal keeps the header it set and a
-/// success gets none.
 #[test]
 fn the_head_of_a_refused_body_gets_the_code_header() {
     use axum::response::IntoResponse;
@@ -138,10 +124,6 @@ fn the_head_of_a_refused_body_gets_the_code_header() {
     assert_eq!(header_after("ok".into_response()), None);
 }
 
-/// A code an upstream forges in `X-SMG-Error-Code` never becomes an
-/// `error_code` label; the code the gateway's own error builder sets
-/// does. Asked of each value by name, so what neighbouring tests intern
-/// meanwhile cannot move the verdict.
 #[tokio::test]
 async fn an_upstream_forged_error_code_never_becomes_a_label() {
     use axum::{
@@ -205,14 +187,8 @@ async fn an_upstream_forged_error_code_never_becomes_a_label() {
     );
 }
 
-/// A request id in the path of a matched route never becomes a `path`
-/// label; the route's template does. Asked of each value by name, so
-/// what neighbouring tests intern meanwhile cannot move the verdict.
 #[tokio::test]
 async fn a_request_id_on_a_matched_route_never_becomes_a_label() {
-    // Drive the real `HttpMetricsLayer`. Every request matches the dynamic
-    // route `/v1/responses/{response_id}`, so each distinct id must record
-    // the bounded template label and nothing of its own.
     const TEMPLATE: &str = "/v1/responses/{response_id}";
     let app = Router::new()
         .route(TEMPLATE, get(|| async { "ok" }))
@@ -246,8 +222,6 @@ async fn a_request_id_on_a_matched_route_never_becomes_a_label() {
     );
 }
 
-/// Build a router whose `/stream` handler hands out the given body once,
-/// wrapped by the real metrics layer over `tracker`.
 fn stream_app(tracker: Arc<InFlightRequestTracker>, body: Body) -> Router {
     let slot = Arc::new(Mutex::new(Some(body)));
     Router::new()
@@ -280,9 +254,6 @@ async fn streaming_body_holds_inflight_until_completion() {
         .await
         .unwrap();
 
-    // The handler has returned but the body is still open: the request
-    // must still count as in flight (this is exactly what a detached SSE
-    // producer looks like to the middleware).
     assert_eq!(tracker.len(), 1);
 
     tx.send(Ok(Bytes::from_static(b"chunk"))).await.unwrap();
@@ -303,7 +274,6 @@ async fn dropped_streaming_body_releases_inflight() {
     use tokio_stream::wrappers::ReceiverStream;
 
     let tracker = InFlightRequestTracker::new();
-    // Keep the sender alive: the stream never ends on its own.
     let (_tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(1);
     let app = stream_app(tracker.clone(), Body::from_stream(ReceiverStream::new(rx)));
 
@@ -318,8 +288,6 @@ async fn dropped_streaming_body_releases_inflight() {
         .unwrap();
     assert_eq!(tracker.len(), 1);
 
-    // Client disconnect: the response (and its body) is dropped while the
-    // stream is still open — the guard must release immediately.
     drop(response);
     assert_eq!(tracker.len(), 0);
 }
@@ -343,8 +311,6 @@ async fn already_complete_body_releases_at_wrap() {
         .await
         .unwrap();
 
-    // An empty body is end-of-stream at wrap time; a consumer may never
-    // poll it, so the guard must already be gone.
     assert_eq!(tracker.len(), 0);
     drop(response);
 }
@@ -366,10 +332,9 @@ async fn final_frame_releases_without_trailing_poll() {
         .unwrap();
     let mut body = response.into_body();
 
-    // A sized body is not end-of-stream before its data frame...
     assert_eq!(tracker.len(), 1);
 
-    // ...but after the final successful frame the http_body contract lets
+    // After the final successful frame the http_body contract lets
     // the consumer stop polling: release must not wait for the None.
     let frame = body.frame().await.expect("one frame").expect("frame ok");
     assert!(frame.is_data());

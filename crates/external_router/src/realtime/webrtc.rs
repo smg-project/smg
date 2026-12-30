@@ -1,9 +1,3 @@
-//! WebRTC signaling handlers for `/v1/realtime/calls`.
-//!
-//! SMG acts as a WebRTC relay: it terminates the client's peer connection,
-//! establishes its own peer connection to upstream, and bridges data-channel
-//! messages plus audio RTP packets between the two.
-
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
@@ -28,10 +22,8 @@ use crate::{
     worker::{redacted_url, ExternalWorker},
 };
 
-/// The WebRTC bind address when none is configured: the unspecified address
-/// of the serving host's family, so a gateway serving on an IPv6 address
-/// gathers IPv6 candidates. A `::` socket is dual-stack on Linux and still
-/// answers IPv4 peers through their mapped addresses.
+/// A `::` socket is dual-stack on Linux and still answers IPv4 peers through their mapped
+/// addresses.
 pub fn default_bind_addr(serving_host: &str) -> IpAddr {
     let literal = serving_host
         .trim()
@@ -44,9 +36,6 @@ pub fn default_bind_addr(serving_host: &str) -> IpAddr {
     }
 }
 
-/// The STUN server address a socket bound to `bind_addr` can talk to: the
-/// first answer of its family; for a `::` socket (dual-stack) an IPv4 answer
-/// through its mapped address when there is no IPv6 one.
 fn pick_stun_address(
     addrs: impl IntoIterator<Item = SocketAddr>,
     bind_addr: IpAddr,
@@ -66,11 +55,8 @@ fn pick_stun_address(
     }
 }
 
-/// Resolve a STUN server hostname to a `SocketAddr` of the bind address's
-/// family (see [`pick_stun_address`]).
-/// Times out after 3 seconds to avoid blocking bridge setup on slow DNS.
-/// Returns `None` if disabled ("none"), resolution fails or no answer fits
-/// the family.
+/// Returns `None` if disabled ("none"), resolution fails, or no answer fits the bind address's
+/// family.
 async fn resolve_stun_server(server: Option<&str>, bind_addr: IpAddr) -> Option<SocketAddr> {
     use std::time::Duration;
 
@@ -101,26 +87,15 @@ async fn resolve_stun_server(server: Option<&str>, bind_addr: IpAddr) -> Option<
     }
 }
 
-// ---------------------------------------------------------------------------
-// Request parsing
-// ---------------------------------------------------------------------------
-
-/// Pre-parsed WebRTC signaling request.
-///
-/// Created by [`parse_webrtc_request`] so the router can extract the model
-/// for worker selection before handing off to the bridge setup.
+/// A signaling request parsed by [`parse_webrtc_request`], so the router can read the model to
+/// select a worker before bridge setup.
 pub struct WebRtcParsedRequest {
     pub model: String,
     pub sdp: String,
     pub session_config: Option<serde_json::Value>,
 }
 
-/// Parse a WebRTC signaling request body.
-///
-/// Supports two content types:
-/// - `multipart/form-data`: Contains `sdp` (SDP offer) and `session` (JSON
-///   session config) fields. Model is extracted from `session.model`.
-/// - `application/sdp`: Raw SDP offer body. Model comes from `query_model`.
+/// Parse a WebRTC signaling request; an `Err` holds the error response to send the client.
 pub async fn parse_webrtc_request(
     parts: &Parts,
     body: &Bytes,
@@ -131,7 +106,6 @@ pub async fn parse_webrtc_request(
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    // The media type without its parameters (a multipart boundary, say).
     let media_type = content_type
         .split_once(';')
         .map_or(content_type, |(media_type, _parameters)| media_type)
@@ -153,7 +127,6 @@ pub async fn parse_webrtc_request(
     }
 }
 
-/// Parse a `multipart/form-data` body into SDP + session config.
 async fn parse_multipart(
     content_type: &str,
     body: &Bytes,
@@ -229,8 +202,7 @@ async fn parse_multipart(
 
     let sdp = validate_sdp(&sdp_bytes)?;
 
-    // Trim the model in place so the normalized value is used for both
-    // local worker selection and the upstream request body.
+    // Trimmed in place: the same value selects the worker and goes upstream.
     if let Some(m) = session_json
         .as_mut()
         .and_then(|s| s.get_mut("model"))
@@ -262,7 +234,6 @@ async fn parse_multipart(
     })
 }
 
-/// Parse an `application/sdp` body.
 fn parse_sdp(body: &Bytes, query_model: &str) -> Result<WebRtcParsedRequest, Response> {
     let query_model = query_model.trim();
     if query_model.is_empty() {
@@ -281,8 +252,6 @@ fn parse_sdp(body: &Bytes, query_model: &str) -> Result<WebRtcParsedRequest, Res
     })
 }
 
-/// Validate and decode raw bytes as a valid SDP offer, handed on with its
-/// `sha-256` fingerprint lines alone.
 fn validate_sdp(bytes: &[u8]) -> Result<String, Response> {
     let sdp = std::str::from_utf8(bytes)
         .map_err(|_| error::bad_request("invalid_sdp", "SDP is not valid UTF-8"))?;
@@ -292,23 +261,13 @@ fn validate_sdp(bytes: &[u8]) -> Result<String, Response> {
             "SDP offer must start with 'v=0'",
         ));
     }
-    // Full parse to reject malformed offers before any upstream work.
     str0m::change::SdpOffer::from_sdp_string(sdp)
         .map_err(|e| error::bad_request("invalid_sdp", format!("Malformed SDP offer: {e}")))?;
     sha256_fingerprints_only(sdp)
         .ok_or_else(|| error::bad_request("invalid_sdp", "SDP offer names no sha-256 fingerprint"))
 }
 
-// ---------------------------------------------------------------------------
-// Handler
-// ---------------------------------------------------------------------------
-
-/// Handle a pre-parsed realtime WebRTC signaling request.
-///
-/// The caller (router) is responsible for:
-/// 1. Parsing the request via [`parse_webrtc_request`]
-/// 2. Selecting a worker using the parsed model
-/// 3. Extracting the auth header
+/// Handles a pre-parsed realtime WebRTC signaling request.
 #[expect(
     clippy::too_many_arguments,
     reason = "bridge setup requires all params"
@@ -336,7 +295,6 @@ pub async fn handle_realtime_webrtc(
         }
     };
 
-    // Resolve auth: user-provided or fall back to worker's API key
     let auth_str = match resolve_auth(labels, &parsed.model, auth_header, worker.api_key()) {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -363,7 +321,6 @@ pub async fn handle_realtime_webrtc(
     .await
 }
 
-/// Resolve the effective auth string from user header or worker API key.
 fn resolve_auth(
     labels: RealtimeLabels,
     model: &str,
@@ -371,7 +328,6 @@ fn resolve_auth(
     worker_api_key: Option<&String>,
 ) -> Result<String, Response> {
     let effective_auth = auth_header.or_else(|| extract_auth_header(None, worker_api_key));
-    // Either refusal is the request's: no credential, or one that is not text.
     let refused = |response: Response| {
         Metrics::record_router_error(
             labels.router,
@@ -399,14 +355,6 @@ fn resolve_auth(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shared bridge setup
-// ---------------------------------------------------------------------------
-
-/// Bridge creation → spawn relay task → return SDP answer.
-///
-/// Shared by both multipart and direct SDP paths. Worker selection is done
-/// by the caller (router layer).
 #[expect(
     clippy::too_many_arguments,
     reason = "bridge setup requires all params"
@@ -423,9 +371,8 @@ async fn setup_and_spawn_bridge(
     realtime_registry: Arc<RealtimeRegistry>,
     label: &str,
 ) -> Response {
-    // Create the load guard now but move it into the spawned bridge task
-    // so the worker's load count remains elevated for the bridge lifetime,
-    // not just until the SDP answer is returned.
+    // Moved into the spawned bridge task so the worker's load stays counted for the bridge's
+    // lifetime, not just until the SDP answer returns.
     let load_guard = worker.hold_load(Some(headers));
 
     let query = url::form_urlencoded::Serializer::new(String::new())
@@ -469,10 +416,7 @@ async fn setup_and_spawn_bridge(
                     let status = error.status;
                     worker.record_outcome(status.as_u16());
                     warn!(call_id, model, %status, "Upstream rejected WebRTC bridge setup ({label})");
-                    // The provider's refusal as the bridge read it: its
-                    // account identifiers removed, its body bounded, under
-                    // its status. Nothing is awaited in this arm: the
-                    // finished setup future would be held across it.
+                    // Nothing is awaited here: the finished setup future would be held across it.
                     upstream_body::error_response(error)
                 }
                 BridgeSetupError::Other(ref err) => {
@@ -483,13 +427,12 @@ async fn setup_and_spawn_bridge(
         }
     };
 
-    // -- Register call and spawn bridge task --------------------------------
     let entry = realtime_registry.register_call(
         call_id.clone(),
         model.to_string(),
         worker.url().to_string(),
     );
-    // Use the registry's cancel token so hangup cancellation reaches the bridge.
+    // The registry's token, so a hangup cancels the bridge.
     bridge.set_cancel_token(entry.cancel_token);
 
     let bridge_registry = Arc::clone(&realtime_registry);
@@ -511,7 +454,6 @@ async fn setup_and_spawn_bridge(
 
     debug!(call_id, model, "WebRTC bridge started ({label})");
 
-    // -- Return SMG-generated SDP answer ------------------------------------
     #[expect(
         clippy::expect_used,
         reason = "infallible: static header names and valid body"

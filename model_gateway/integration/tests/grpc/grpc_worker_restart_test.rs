@@ -1,11 +1,3 @@
-//! On restart, probe promotion must put an open breaker on trial so requests can succeed
-//! without waiting for the gateway's breaker timeout (60 s by default).
-//!
-//! `RefusedAddress::reserve_shared` needs a Unix socket option to keep the port reserved
-//! but refusing connections between engine runs.
-
-#![cfg(unix)]
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -46,14 +38,10 @@ use crate::common;
 const MODEL: &str = "restart-test-model";
 
 const PROBE_INTERVAL: Duration = Duration::from_secs(1);
-/// When a demoted worker needs two passes, the first brings the next probe forward
-/// to one timeout later.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
-/// Far longer than the test: the breaker's own timeout must play no part.
 const BREAKER_TIMEOUT: Duration = Duration::from_secs(600);
 const RECOVERY_BOUND: Duration = Duration::from_secs(10);
 
-/// Stopping the mock closes its listener and connections like a killed engine.
 struct MockEngine {
     stop: oneshot::Sender<()>,
     served: JoinHandle<()>,
@@ -66,7 +54,7 @@ impl MockEngine {
                   which the test sends before it returns"
     )]
     fn start(address: &RefusedAddress) -> Self {
-        let listener = address.listen_shared();
+        let listener = address.listen();
         let port = address.port();
         let cfg = Arc::new(mock_worker::config::Config {
             admin_port: None,
@@ -129,8 +117,6 @@ async fn request_status(router: &dyn RouterTrait) -> u16 {
     request(router).await.status().as_u16()
 }
 
-/// One failed probe demotes the worker and one pass promotes it. The breaker opens after
-/// `breaker_failures` failed requests. Pass `None` to disable retries.
 async fn build_router(
     port: u16,
     breaker_failures: u32,
@@ -140,7 +126,6 @@ async fn build_router(
 }
 
 /// Round robin opens no stream, and the gateway skips demoted workers when polling load.
-/// Until promotion, only passing probes record contact with the restarted engine.
 #[expect(
     clippy::expect_used,
     reason = "test helper: a router that does not build fails the fixture"
@@ -212,7 +197,7 @@ async fn build_router_with(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_restarted_worker_is_routable_when_its_probes_pass_again() {
-    let address = RefusedAddress::reserve_shared();
+    let address = RefusedAddress::reserve();
     let port = address.port();
     let engine = MockEngine::start(&address);
     let (router, worker, mut manager) = build_router(port, 1, None).await;
@@ -223,8 +208,6 @@ async fn a_restarted_worker_is_routable_when_its_probes_pass_again() {
     .await;
     assert_eq!(request_status(router.as_ref()).await, 200);
 
-    // If a request hits the dead engine first, it opens the breaker. If a probe demotes
-    // the worker first, requests are refused before the breaker sees a failure.
     engine.kill().await;
     for _ in 0..20 {
         if worker.circuit_breaker_state() == CircuitState::Open
@@ -240,7 +223,6 @@ async fn a_restarted_worker_is_routable_when_its_probes_pass_again() {
             WorkerStatus::Ready,
             "twenty requests to a dead engine left the worker ready and its breaker closed"
         );
-        // Simulate the missed request failure so the engine returns with an open breaker.
         worker.record_circuit_breaker_outcome(false);
     }
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
@@ -283,11 +265,10 @@ async fn a_restarted_worker_is_routable_when_its_probes_pass_again() {
     manager.shutdown().await;
 }
 
-/// Restart just after demotion so the first probe is due a full interval later.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_kept_worker_returns_within_one_interval_under_a_success_threshold_of_two() {
     const INTERVAL: Duration = Duration::from_secs(3);
-    let address = RefusedAddress::reserve_shared();
+    let address = RefusedAddress::reserve();
     let port = address.port();
     let engine = MockEngine::start(&address);
     let (router, worker, mut manager) = build_router_with(port, 1, None, 2, INTERVAL).await;
@@ -306,9 +287,8 @@ async fn a_kept_worker_returns_within_one_interval_under_a_success_threshold_of_
     let restarted = Instant::now();
     let engine = MockEngine::start(&address);
 
-    // Measure the gap between the last two passes to exclude earlier stalls or missed probes.
-    // A probe records contact before promotion. Read status first so observing Ready orders
-    // the contact read after the promoting pass.
+    // A probe records contact before promotion. Read status first so observing Ready orders the
+    // contact read after the promoting pass.
     let mut passes: Vec<Duration> = Vec::new();
     common::wait_until("the worker's promotion", RECOVERY_BOUND, || {
         assert!(
@@ -327,9 +307,8 @@ async fn a_kept_worker_returns_within_one_interval_under_a_success_threshold_of_
         if restarted.elapsed() - from > PROBE_TIMEOUT / 10 {
             return false;
         }
-        // Contacts before the restart belong to the previous engine. The clocks round
-        // differently, so treat readings within a fifth of a timeout as the same pass
-        // and keep the later estimate.
+        // Contacts before the restart belong to the previous engine. The clocks round differently,
+        // so readings within a fifth of a timeout count as the same pass.
         if let Some(at) = from.checked_sub(age) {
             match passes.last_mut() {
                 Some(last) if at < *last + PROBE_TIMEOUT / 5 => *last = (*last).max(at),
@@ -365,8 +344,6 @@ async fn a_kept_worker_returns_within_one_interval_under_a_success_threshold_of_
     manager.shutdown().await;
 }
 
-/// Simulate death during a call by sending an empty HTTP/2 SETTINGS frame, reading the
-/// request and trying to reset the socket with zero linger before any gRPC reply.
 struct ResettingPeer {
     served: JoinHandle<()>,
     connections: Arc<AtomicUsize>,
@@ -378,7 +355,7 @@ impl ResettingPeer {
         reason = "test helper: the peer's accept loop is aborted by the test before it returns"
     )]
     fn start(address: &RefusedAddress) -> Self {
-        let listener = address.listen_shared();
+        let listener = address.listen();
         let connections = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&connections);
         let served = tokio::spawn(async move {
@@ -411,8 +388,6 @@ impl ResettingPeer {
     }
 }
 
-/// After the 24-byte preface, each 9-byte frame header holds a 24-bit length, type, flags
-/// and stream ID. Stop at a complete DATA or HEADERS frame with END_STREAM, EOF or a read error.
 async fn read_the_request(stream: &mut TcpStream) {
     const PREFACE: usize = 24;
     const DATA: u8 = 0x0;
@@ -442,14 +417,12 @@ async fn read_the_request(stream: &mut TcpStream) {
     }
 }
 
-/// A reset during a call gets 502 even on the last attempt, like other transport failures.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transport_reset_on_the_last_attempt_is_answered_like_the_attempts_before_it() {
     const ATTEMPTS: u32 = 3;
-    let address = RefusedAddress::reserve_shared();
+    let address = RefusedAddress::reserve();
     let port = address.port();
     let engine = MockEngine::start(&address);
-    // The breaker outlasts the attempts: every one of them reaches the worker.
     let (router, worker, mut manager) = build_router(
         port,
         ATTEMPTS + 1,

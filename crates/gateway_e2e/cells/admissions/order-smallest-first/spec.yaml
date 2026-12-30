@@ -3,7 +3,6 @@
 # so smg_worker_selection_total shows which request took each turn.
 apiVersion: smg.policy/v1
 view:
-  max_report_age_ms: 5000
   headers: [x-cell-request]
 profiles:
   shared:
@@ -19,7 +18,6 @@ admissions:
         - limit: 1
           metrics: [{ name: load.running }, { name: sent.requests }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 1, max: 5 }
       queues:
         - size: 10

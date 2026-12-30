@@ -1,11 +1,10 @@
-//! Engine path and query-string handling for proxied calls.
-
 use crate::error::RlError;
 
 /// Maximum path segments accepted for an engine route (`inference/v1/generate` is 3).
 pub const MAX_SEGMENTS: usize = 4;
 
-/// Normalize and validate an engine route path.
+/// Strip one leading `/` and accept the path only with at most [`MAX_SEGMENTS`] segments of
+/// `[A-Za-z0-9._-]`, none empty, `.` or `..`.
 pub fn validate_engine_path(raw: &str) -> Result<String, RlError> {
     let path = raw.strip_prefix('/').unwrap_or(raw);
     if path.is_empty() {

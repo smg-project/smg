@@ -1,17 +1,3 @@
-//! The relay's publisher-side cost and footprint with the live-block record
-//! ([`engine_servicer::kv_state`]) next to the history and the normalizer's
-//! own per-hash record, at the fleet's scale and above: eight data-parallel
-//! ranks holding 676k blocks each (the 8B workers' pool token count taken as
-//! a block count, sixteen times their 42k blocks of 16 tokens).
-//!
-//! Printed once at the start: the resident set after filling the state
-//! without and with the live-block record (bytes per live block), and the
-//! end-to-end rate of a real [`KvEventRelay`] absorbing a ZMQ publisher.
-//! Then criterion times one incoming batch on the publisher task's path
-//! (msgpack decode, normalize, history push; plus the record) in steady
-//! state, every batch storing a 64-block chain and evicting one, so the live
-//! set stays at its size: the throughput is reported in blocks per second.
-//!
 //! Run: `cargo bench -p engine-servicer --bench kv_relay_apply`.
 #![allow(
     clippy::expect_used,
@@ -41,12 +27,10 @@ use serde_json::json;
 use zeromq::{prelude::*, PubSocket, ZmqMessage};
 
 const RANKS: i32 = 8;
-/// Live blocks per rank: 676,144 / 64 chains of 64 blocks.
 const CHAINS_PER_RANK: u64 = 676_144 / BLOCKS_PER_BATCH as u64;
 const BLOCKS_PER_BATCH: usize = 64;
 const BLOCK_SIZE: usize = 16;
 const TOKENS_PER_BATCH: usize = BLOCKS_PER_BATCH * BLOCK_SIZE;
-/// Batches the ZMQ run publishes.
 const ZMQ_BATCHES: u64 = 20_000;
 
 fn hashes(rank: i32, chain: u64) -> Vec<i64> {
@@ -64,9 +48,6 @@ fn token(seed: u64) -> u32 {
     (x & 0x7FFF) as u32
 }
 
-/// A vLLM-style publisher batch on `rank`: one `BlockStored` of chain
-/// `chain` (64 blocks, 1,024 tokens, the engine's event keys) and, when
-/// `evict` names a chain, one `BlockRemoved` of its 64 hashes.
 fn payload(rank: i32, chain: u64, evict: Option<u64>) -> Vec<u8> {
     let stored = hashes(rank, chain);
     let token_ids: Vec<u32> = (0..TOKENS_PER_BATCH as u64)
@@ -95,7 +76,6 @@ fn payload(rank: i32, chain: u64, evict: Option<u64>) -> Vec<u8> {
     rmp_serde::to_vec_named(&json!([1_700_000_000.0, events, rank])).expect("encodes")
 }
 
-/// The publisher task's per-batch work, with or without the live-block record.
 struct Path {
     normalizer: Normalizer,
     history: History,
@@ -129,7 +109,6 @@ impl Path {
         }
     }
 
-    /// Every rank at its full live set.
     fn fill(&mut self) {
         for chain in 0..CHAINS_PER_RANK {
             for rank in 0..RANKS {
@@ -139,7 +118,6 @@ impl Path {
     }
 }
 
-/// Resident set in bytes, from `/proc/self/status`.
 fn rss_bytes() -> u64 {
     let status = fs::read_to_string("/proc/self/status").expect("/proc/self/status");
     status
@@ -154,8 +132,6 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
-/// Fill the publisher path without and with the record; print what each
-/// adds to the resident set.
 fn footprint() -> (Path, Path) {
     let live_blocks = u64::from(RANKS as u32) * CHAINS_PER_RANK * BLOCKS_PER_BATCH as u64;
     let baseline = rss_bytes();
@@ -200,9 +176,6 @@ fn footprint() -> (Path, Path) {
     (without, with)
 }
 
-/// A real relay behind a ZMQ publisher, absorbing `ZMQ_BATCHES` batches of
-/// 64 blocks as fast as the publisher sends them (a ring of 512 chains, so
-/// the record sees repeats as capped copies).
 fn relay_over_zmq() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -284,8 +257,6 @@ fn relay_over_zmq() {
     });
 }
 
-/// Steady state: each batch stores a new chain on the next rank and evicts
-/// that rank's oldest, keeping every rank at its live set.
 fn bench_apply(c: &mut Criterion, name: &str, mut path: Path) {
     let mut next = [CHAINS_PER_RANK; RANKS as usize];
     let mut rank = 0usize;

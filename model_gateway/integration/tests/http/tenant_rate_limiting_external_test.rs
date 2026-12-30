@@ -1,6 +1,3 @@
-//! Like the regular HTTP router's typed route, `ExternalRouterAdapter` reserves once per charged
-//! request before dispatch. Retries share that reservation, resolved once on the final response.
-
 #![expect(
     clippy::unwrap_used,
     reason = "test helpers - panicking on failure is intentional"
@@ -40,7 +37,6 @@ async fn external_router(
 
 const ALIAS: &str = "the-model-by-another-name";
 
-/// Retries are disabled for alias tests.
 async fn aliased_external_router(
     spec: ExternalRouterSpec,
     limiter: Limiter,
@@ -61,9 +57,6 @@ async fn chat_as(router: &dyn RouterTrait, model: &str) -> axum::response::Respo
         .await
 }
 
-// Admission.
-
-/// The first request reserves 3 of 6 tokens and settles 1 + 4, leaving 1 for a request needing 3.
 #[tokio::test]
 async fn a_denial_the_tenant_can_wait_out_carries_retry_after() {
     let worker = mock_worker().await;
@@ -82,7 +75,6 @@ async fn a_denial_the_tenant_can_wait_out_carries_retry_after() {
     assert_eq!(worker.requests(), 1, "a denied request is not dispatched");
 }
 
-/// On routes that charge a tenant, waiting cannot help if the estimate exceeds the whole budget.
 #[tokio::test]
 async fn an_impossible_request_is_denied_on_every_provider_route() {
     let tenant = tenant();
@@ -134,7 +126,6 @@ async fn an_impossible_request_is_denied_on_every_provider_route() {
     }
 }
 
-/// For the same tenant in the same state, refusal status, headers and body bytes must match.
 #[tokio::test]
 async fn the_refusal_is_the_regular_routers_answer() {
     let worker = mock_worker().await;
@@ -158,8 +149,6 @@ async fn the_refusal_is_the_regular_routers_answer() {
     assert_eq!(expected.0, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(refused, expected);
 }
-
-// Settlement.
 
 #[tokio::test]
 async fn a_buffered_success_settles_the_usage_its_body_reports() {
@@ -190,7 +179,6 @@ async fn a_buffered_success_settles_the_usage_its_body_reports() {
     }
 }
 
-/// The adapter relays successful streams unparsed. Dropping the body retains the estimate.
 #[tokio::test]
 async fn a_streamed_answer_resolves_when_its_body_drops() {
     let worker = mock_worker().await;
@@ -222,8 +210,6 @@ async fn a_streamed_answer_resolves_when_its_body_drops() {
     assert!(backend.settlements().is_empty());
     assert_eq!(backend.closes(), 0);
 }
-
-// Retries and failures.
 
 #[tokio::test]
 async fn a_retried_request_reserves_once_and_settles_its_final_answer() {
@@ -281,8 +267,6 @@ async fn a_failed_request_closes_its_reservation_at_the_estimate() {
         );
     }
 }
-
-// Scope.
 
 #[tokio::test]
 async fn without_a_tenant_policy_requests_are_served_as_before() {

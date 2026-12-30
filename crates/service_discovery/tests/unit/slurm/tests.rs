@@ -31,11 +31,6 @@ fn job(jobs: &Jobs, id: u64) -> &Job {
     jobs.jobs.iter().find(|job| job.id == id).unwrap()
 }
 
-// ---- What the recordings say. ----
-
-/// Both supported releases read into the same jobs: the requeued one with
-/// its restart count, the two array tasks under their own ids, the
-/// pending one, alice's, and the user `squeue` ran as.
 #[test]
 fn the_recorded_job_lists_read_alike() {
     for (recording, alice, pending, second_task) in
@@ -66,8 +61,6 @@ fn the_recorded_job_lists_read_alike() {
     }
 }
 
-/// 21.08 prints a different shape and has no `scontrol --json`: it is
-/// refused by its release, not by whatever field it lacks.
 #[test]
 fn an_older_release_is_refused_by_name() {
     let reason = parse_jobs(SQUEUE_21_08.as_bytes()).unwrap_err();
@@ -100,8 +93,6 @@ fn errors_in_an_answer_reject_it() {
     assert!(parse_jobs(b"squeue: error: Invalid user").is_err());
 }
 
-/// `NodeAddr` is reported whether set or not: unset, Slurm reports
-/// `NodeHostname`, and unset too, the node's name.
 #[test]
 fn the_recorded_nodes_report_an_address_for_each() {
     for recording in [NODES_23_11, NODES_24_11] {
@@ -135,21 +126,15 @@ fn hostname_expansion_refuses_what_is_not_a_node_list() {
     assert!(parse_hostnames(b"a b\n").is_err());
 }
 
-// ---- A poll, against a scripted Slurm. ----
-
-/// Answers from fixed data, and records the node lookups it was asked.
 struct FakeSlurm {
     jobs: Jobs,
     hostlists: HashMap<String, Vec<String>>,
     nodes: Vec<Node>,
     node_lookups: Mutex<Vec<Vec<String>>>,
-    /// `scontrol show hostnames` failing as a command, not answering badly.
     expansion_fails: bool,
 }
 
 impl FakeSlurm {
-    /// The 23.11 recording, which ignored every filter but `--user`, with
-    /// each job given its own node `n<id>` at `10.0.1.<id>`.
     fn recorded() -> Self {
         let mut jobs = parse_jobs(SQUEUE_23_11.as_bytes()).unwrap();
         let mut hostlists = HashMap::new();
@@ -229,9 +214,6 @@ async fn urls(slurm: &FakeSlurm, config: &SlurmProviderConfig) -> Vec<String> {
     urls
 }
 
-/// The recorded list holds a pending job, an unrelated name and another
-/// user's job beside the two running `smg-worker` jobs of `root`; only
-/// those two become workers, because the answer is filtered here.
 #[tokio::test]
 async fn the_answer_is_filtered_by_state_name_and_user() {
     let slurm = FakeSlurm::recorded();
@@ -245,7 +227,6 @@ async fn the_answer_is_filtered_by_state_name_and_user() {
         ..config(&["smg-worker"])
     };
     assert_eq!(urls(&slurm, &alice).await, ["10.0.1.8:8000"]);
-    // A numeric user is a uid; root's is 0.
     let uid = SlurmProviderConfig {
         user: Some("0".to_string()),
         ..config(&["smg-worker"])
@@ -253,9 +234,7 @@ async fn the_answer_is_filtered_by_state_name_and_user() {
     assert_eq!(urls(&slurm, &uid).await, ["10.0.1.1:8000", "10.0.1.2:8000"]);
 }
 
-/// Slurm stores a job's account lowercased (checked against Slurm 24.11:
-/// `-A ACCT-B` runs as `acct-b`), so a configured account matches in any
-/// case.
+/// Slurm stores a job's account lowercased.
 #[tokio::test]
 async fn the_account_matches_in_any_case() {
     let slurm = FakeSlurm::recorded();
@@ -266,13 +245,9 @@ async fn the_account_matches_in_any_case() {
     assert_eq!(urls(&slurm, &upper).await, ["10.0.1.2:8000"]);
 }
 
-/// 23.11 lists every job of the user, filters or not: one it would have
-/// filtered out may have no start time, and must not reject the poll. A
-/// job that is placed needs one, as its identity carries it.
 #[tokio::test]
 async fn only_a_placed_job_needs_a_start_time() {
     let mut slurm = FakeSlurm::recorded();
-    // The pending job, and one with a name no mapping lists.
     slurm.job_mut(6).start_time = None;
     slurm.job_mut(5).start_time = None;
     assert_eq!(
@@ -280,7 +255,6 @@ async fn only_a_placed_job_needs_a_start_time() {
         ["10.0.1.1:8000", "10.0.1.2:8000"]
     );
 
-    // A selected one is left out alone.
     slurm.job_mut(1).start_time = None;
     let outcome = poll(&slurm, &config(&["smg-worker"])).await.unwrap();
     assert_eq!(urls_of(&outcome), ["10.0.1.2:8000"]);
@@ -310,8 +284,6 @@ async fn the_answer_is_filtered_by_account_and_partition() {
     }
 }
 
-/// Each mapped name gives its jobs' workers that type, and only encode and
-/// prefill workers carry the bootstrap port.
 #[tokio::test]
 async fn job_names_map_to_worker_types() {
     let slurm = FakeSlurm::recorded();
@@ -347,9 +319,6 @@ async fn job_names_map_to_worker_types() {
     );
 }
 
-/// A multi-node allocation places a worker on each node: at `NodeAddr`
-/// (bracketed when IPv6), else `NodeHostname`. One lookup names every node
-/// once.
 #[tokio::test]
 async fn every_node_of_an_allocation_gets_a_worker() {
     let mut slurm = FakeSlurm::recorded();
@@ -360,9 +329,6 @@ async fn every_node_of_an_allocation_gets_a_worker() {
             .map(String::from)
             .to_vec(),
     );
-    // The recorded gpu01 (NodeAddr set) and gpu02 (unset, so Slurm reports
-    // NodeHostname), then an IPv6 NodeAddr and a record with only a
-    // hostname.
     let recorded = parse_nodes(NODES_24_11.as_bytes()).unwrap();
     slurm.nodes.extend(
         recorded
@@ -408,8 +374,6 @@ async fn every_node_of_an_allocation_gets_a_worker() {
     );
 }
 
-/// A requeued job keeps its id but starts again: its worker is a new
-/// instance at the same address.
 #[tokio::test]
 async fn a_requeue_is_a_new_instance_at_the_same_address() {
     let mut slurm = FakeSlurm::recorded();
@@ -431,8 +395,6 @@ async fn a_requeue_is_a_new_instance_at_the_same_address() {
     );
 }
 
-/// A job with a node `scontrol` does not know is left out whole; the rest
-/// of the poll stands.
 #[tokio::test]
 async fn a_job_on_a_node_scontrol_does_not_know_is_left_out() {
     let mut slurm = FakeSlurm::recorded();
@@ -448,15 +410,9 @@ async fn a_job_on_a_node_scontrol_does_not_know_is_left_out() {
     );
 }
 
-/// Slurm shares a node between jobs unless they run `--exclusive`, but
-/// only one server can listen on the port: the one of the job that
-/// started first, as a later server cannot bind a port in use. That job
-/// keeps the address, a later one is left out there, and every other
-/// placement stands, the later job's other nodes included.
 #[tokio::test]
 async fn two_jobs_on_one_node_leave_it_to_the_first_started() {
     let mut slurm = FakeSlurm::recorded();
-    // Job 2 shares job 1's node, and has a node of its own too.
     slurm.job_mut(2).nodes = "n1,n2".to_string();
     slurm
         .hostlists
@@ -479,7 +435,6 @@ async fn two_jobs_on_one_node_leave_it_to_the_first_started() {
         skip.message
     };
 
-    // Started in the same second as job 1, job 2 is taken as the later.
     let outcome = poll(&slurm, &config).await.unwrap();
     let urls = ["10.0.1.1:8000", "10.0.1.2:8000", "10.0.1.4:8000"];
     assert_eq!(urls_of(&outcome), urls);
@@ -491,7 +446,6 @@ async fn two_jobs_on_one_node_leave_it_to_the_first_started() {
         "{message}"
     );
 
-    // Started a second before job 1, job 2 keeps the node.
     let first = slurm.job_mut(1).start_time.unwrap();
     slurm.job_mut(2).start_time = Some(first - 1);
     let outcome = poll(&slurm, &config).await.unwrap();
@@ -504,8 +458,6 @@ async fn two_jobs_on_one_node_leave_it_to_the_first_started() {
     );
 }
 
-/// With no job to place, `scontrol` is not asked about nodes at all: asked
-/// about none, it lists every node.
 #[tokio::test]
 async fn no_selected_job_asks_about_no_node() {
     let slurm = FakeSlurm::recorded();
@@ -517,20 +469,14 @@ async fn no_selected_job_asks_about_no_node() {
     assert!(slurm.node_lookups.lock().unwrap().is_empty());
 }
 
-/// A federation can list its other clusters' jobs (an older release may
-/// ignore `--local` under `--json`, as 23.11 ignores most filters there).
-/// `scontrol` resolves node names in the local cluster only, so a remote
-/// job on a node named like a local one must not take that node's
-/// address, nor a remote-only node reject the poll: both are left out.
+/// `scontrol` resolves node names in the local cluster only, so a remote cluster's job must not
+/// take a local node's address.
 #[tokio::test]
 async fn jobs_of_another_cluster_are_left_out() {
     let mut slurm = FakeSlurm::recorded();
-    // Job 2 runs in a remote cluster, on a node named like job 1's.
     let remote = slurm.job_mut(2);
     remote.cluster = "remote".to_string();
     remote.nodes = "n1".to_string();
-    // Alice's job 8, as root's, runs remotely on a node the local cluster
-    // does not have.
     let only_remote = slurm.job_mut(8);
     only_remote.cluster = "remote".to_string();
     only_remote.user_name = "root".to_string();
@@ -568,8 +514,6 @@ async fn the_default_scope_needs_squeue_to_name_its_user() {
     assert_eq!(urls(&slurm, &named).await.len(), 2);
 }
 
-/// A hostlist `scontrol` cannot expand leaves its job out; `scontrol`
-/// failing as a command leaves the answer unread, and rejects the poll.
 #[tokio::test]
 async fn an_expansion_that_fails_leaves_its_job_out_and_a_failed_command_the_poll() {
     let mut slurm = FakeSlurm::recorded();
@@ -623,8 +567,6 @@ fn modes_without_worker_pools_cannot_use_slurm_discovery() {
     assert!(SlurmProviderConfig::new(&discovery_config(&["w"]), None).is_err());
 }
 
-// ---- The commands, against scripts standing in for them. ----
-
 /// Written by a child process: a write descriptor of this process could live
 /// on in another test's fork, and a file open for writing cannot be run.
 #[cfg(unix)]
@@ -652,9 +594,6 @@ fn cli(squeue: PathBuf, scontrol: PathBuf) -> SlurmCli {
     }
 }
 
-/// The start refuses an image without the commands: the first one missing
-/// is named, looked up on the given `PATH` for a bare name and as the
-/// file it names otherwise, and the error names the image that has them.
 #[cfg(unix)]
 #[test]
 fn a_missing_command_is_named_before_the_first_poll() {
@@ -683,8 +622,6 @@ fn a_missing_command_is_named_before_the_first_poll() {
     assert!(error.contains("`-slurm` variant"), "{error}");
 }
 
-/// The real command path end to end: the arguments `squeue` and `scontrol`
-/// are given, and their recorded answers read back.
 #[cfg(unix)]
 #[tokio::test]
 async fn the_commands_are_run_with_their_arguments_and_read() {
@@ -771,8 +708,6 @@ async fn a_command_that_fails_says_how() {
     assert!(error.to_string().contains("could not start"), "{error}");
 }
 
-/// An answer that exits 0 but cannot be used is invalid, and carries what
-/// the command wrote to stderr.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_unusable_answer_is_invalid() {

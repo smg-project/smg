@@ -1,22 +1,5 @@
-//! [`compile`] lowers a template's pattern trees into a symphony [`Format`]. Streaming
-//! uses literal markers and state transitions without running regexes. At any chunking,
-//! the table matches transformers' whole-text `parse_response(output, prefix=prompt, tools=tools)`,
-//! subject to the streaming differences and API policies in the README.
-//!
-//! - Prompt replay starts after the last turn anchor. Literal anchors and finite literal
-//!   patterns retain the order in which the template tries them.
-//! - Explicit fields open from the outside and close back into it. Outside text is
-//!   implicit `content` or discarded framing. Content and reasoning (`thinking` or
-//!   `reasoning_content`) trim unless `strip: false`.
-//! - Each delimiter alternative needs a literal marker, first in an open after optional
-//!   whitespace or last in a close before it. See [`Construct::SlackBeforeMarker`]
-//!   and [`Construct::MarkerInsideMarker`] for conflicts.
-//! - Repeating `tool_calls` use [`CallSyntax::Shaped`]. Tagged parameters use [`Transformers`].
-//!   A plain JSON envelope supplies `name` and `arguments` and preserves argument text,
-//!   including string members that transformers would type by schema.
-//!
-//! For tagged parameters, [`layout::learn`] tries to infer the structural tag layout
-//! from probe conversations rendered by the model's chat template.
+//! [`compile`] lowers a template's pattern trees into a symphony [`Format`] that streams on literal
+//! markers without running regexes.
 
 pub mod layout;
 mod lower;
@@ -61,17 +44,16 @@ fn transformers() -> Arc<dyn ValueRead> {
     Arc::clone(&SHARED)
 }
 
-/// The summary is one line for logs and pinned outcomes.
+/// The symphony format compiled from a response template, with a one-line summary for logs and
+/// tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compiled {
     pub format: Format,
     pub summary: String,
 }
 
-/// Pass the texts of the model's end-of-sequence and stop tokens in `stops`.
-/// The decoder hides them. The stream ends there, so an outside close that is a stop
-/// adds no row. The table marks matching terminals as stops.
-/// Compilation collects [`Refusals`] across fields before checking the assembled table.
+/// `stops` are the texts of the model's end-of-sequence and stop tokens; the stream ends there, so
+/// an outside close that is a stop adds no row.
 pub fn compile(template: &ResponseTemplate, stops: &[&str]) -> Result<Compiled, Refusals> {
     let mut compiler = Compiler {
         template: &template.0,
@@ -160,9 +142,8 @@ impl Compiler<'_> {
             Ok(branches) => branches,
             Err(refused) => return self.refuse_all(TEMPLATE, refused),
         };
-        match anchor_literals(&lowered) {
-            Ok(texts) => self.table.anchors = texts,
-            Err(refused) => self.refuse(TEMPLATE, refused),
+        if let Err(refused) = self.table.anchors_from(&lowered) {
+            self.refuse(TEMPLATE, refused);
         }
     }
 
@@ -188,13 +169,13 @@ impl Compiler<'_> {
                 }
             },
         };
-        self.table.states.push(State {
-            name: "0:outside".to_owned(),
-            field: implicit.map(|field| field.name.clone()),
+        self.table.state(
+            "outside",
+            implicit.map(|field| field.name.as_str()),
             emits,
             framing,
             trims,
-        });
+        );
         if let Some(field) = implicit {
             self.implicit_closes(field);
         }
@@ -242,10 +223,7 @@ impl Compiler<'_> {
             if self.stops.contains(&close.as_str()) {
                 continue;
             }
-            let on = self.table.terminal(&close);
-            if !self.table.states[0].framing {
-                self.table.row(0, on, 0);
-            }
+            self.table.implicit_close(&close);
         }
     }
 
@@ -290,29 +268,16 @@ impl Compiler<'_> {
             }
             Kind::Calls | Kind::Other => (Emits::Content, true, false),
         };
-        let state = self.table.states.len();
-        self.table.states.push(State {
-            name: format!("{state}:{}", field.name),
-            field: Some(field.name.clone()),
+        let state = self.table.state(
+            &field.name,
+            Some(field.name.as_str()),
             emits,
             framing,
             trims,
-        });
+        );
         if let Some(open) = &field.open {
             if let Some(opens) = self.opens(&scope, open, state) {
-                for marker in opens {
-                    let on = self.table.terminal(&marker);
-                    if let Some(to) = self.table.row(0, on, state) {
-                        let other = self.table.states[to].field.clone().unwrap_or_default();
-                        self.refuse(
-                            &scope,
-                            Refused::new(
-                                Construct::SharedOpenMarker,
-                                format!("the open {marker:?} also opens {other:?}"),
-                            ),
-                        );
-                    }
-                }
+                self.shared_open_markers(&scope, &opens, state);
             }
         }
         if let Some(close) = &field.close {
@@ -437,12 +402,7 @@ impl Compiler<'_> {
         if slack.is_empty() {
             return false;
         }
-        let kept = &self.table.states[state];
-        if !kept.trims && !kept.framing {
-            let name = kept
-                .field
-                .clone()
-                .unwrap_or_else(|| "the outside".to_owned());
+        if let Some(name) = self.table.keeps_slack(state) {
             self.refuse(
                 scope,
                 Refused::new(
@@ -472,8 +432,6 @@ impl Compiler<'_> {
         }
     }
 
-    /// Each call region has a header after its open marker and, if closed by a marker,
-    /// a trailer before it. See [`Construct::CallAlternatives`] and `call_arguments`.
     fn calls(&mut self, field: &ResponseTemplateField) {
         let scope = scope(field);
         if !field.repeats {
@@ -487,14 +445,13 @@ impl Compiler<'_> {
         }
         let named = self.call_name(&scope, field);
         let arguments = self.call_arguments(&scope, &field.content, named.as_ref());
-        let state = self.table.states.len();
-        self.table.states.push(State {
-            name: format!("{state}:{}", field.name),
-            field: Some(field.name.clone()),
-            emits: Emits::Arguments,
-            framing: false,
-            trims: false,
-        });
+        let state = self.table.state(
+            &field.name,
+            Some(field.name.as_str()),
+            Emits::Arguments,
+            false,
+            false,
+        );
         let header = self.call_open(field, named.as_ref(), state);
         let close = self.call_close(field, state);
         let (Some(named), Some((arguments, described, clean)), Some(header), Some(trailer)) =
@@ -523,15 +480,8 @@ impl Compiler<'_> {
         if !clean {
             return;
         }
-        let mut summary = format!("header [{}] {described}", describe(&header));
-        if !trailer.is_empty() {
-            let _ = write!(summary, " trailer [{}]", describe(&trailer));
-        }
-        self.table.calls = Some(Calls {
-            state,
-            shape,
-            summary,
-        });
+        self.table
+            .call_region(state, shape, &header, &described, &trailer);
     }
 
     fn call_name(&mut self, scope: &str, field: &ResponseTemplateField) -> Option<Named> {
@@ -551,8 +501,6 @@ impl Compiler<'_> {
         }
     }
 
-    /// Tagged parameters need a name from the open or template. Plain JSON must name the
-    /// call without `allow_non_json`. Even a bad name permits further content checks.
     fn call_arguments(
         &mut self,
         scope: &str,
@@ -591,9 +539,7 @@ impl Compiler<'_> {
         arguments
     }
 
-    /// `xml-inline` follows `finditer`. A single path through the value can have several ends,
-    /// each split into consumed text and optional final lookahead (e.g. the next tag).
-    /// Keep partial results for shape checks. Only a clean result can build a call.
+    /// Keep partial results for shape checks; only a clean result can build a call.
     fn params(&mut self, scope: &str, content: &Content) -> Option<(Arguments, String, bool)> {
         let values = match value_parser(content.value_parser()) {
             Ok(values) => Some(values),
@@ -676,7 +622,6 @@ impl Compiler<'_> {
         Some((regex, key, value))
     }
 
-    /// When the transform names a group, the header must capture the tool name there.
     fn call_open(
         &mut self,
         field: &ResponseTemplateField,
@@ -778,9 +723,7 @@ impl Compiler<'_> {
     /// One marker cannot lead from the outside to two different states.
     fn shared_open_markers(&mut self, scope: &str, markers: &[String], state: usize) {
         for marker in markers {
-            let on = self.table.terminal(marker);
-            if let Some(to) = self.table.row(0, on, state) {
-                let other = self.table.states[to].field.clone().unwrap_or_default();
+            if let Some(other) = self.table.open(marker, state) {
                 self.refuse(
                     scope,
                     Refused::new(
@@ -869,41 +812,15 @@ impl Compiler<'_> {
         }
     }
 
-    /// See [`Construct::SlackBeforeMarker`]. Check the adjacent state's transitions,
-    /// excluding the delimiter's own marker when checking leading whitespace.
     fn slack_before_markers(&self) -> Vec<Refused> {
         let after = self
             .slack_after
             .iter()
-            .map(|(state, slack, scope)| (*state, slack, scope, None));
-        let before = self
-            .slack_before
-            .iter()
-            .map(|(state, slack, scope, own)| (*state, slack, scope, Some(own.as_str())));
-        let mut out = Vec::new();
-        let rows = self.table.by_state();
-        for (state, slack, scope, own) in after.chain(before) {
-            for &(on, _) in Table::rows_of(&rows, state) {
-                let marker = self.table.terminals[on].as_str();
-                if own == Some(marker) {
-                    continue;
-                }
-                let Some(first) = marker.chars().next() else {
-                    continue;
-                };
-                if slack.iter().any(|item| item.takes(first)) {
-                    let place = match own {
-                        Some(own) => format!("before {own:?}"),
-                        None => "after a marker".to_owned(),
-                    };
-                    out.push(Refused::new(
-                        Construct::SlackBeforeMarker,
-                        format!("{scope}: whitespace {place} can take the start of {marker:?}"),
-                    ));
-                }
-            }
-        }
-        out
+            .map(|(state, slack, scope)| (*state, slack.as_slice(), scope.as_str(), None));
+        let before = self.slack_before.iter().map(|(state, slack, scope, own)| {
+            (*state, slack.as_slice(), scope.as_str(), Some(own.as_str()))
+        });
+        self.table.slack_before_markers(after.chain(before))
     }
 }
 
@@ -923,11 +840,8 @@ fn is_empty(value: &Value) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Named {
-    /// A group the open captures.
     Group(String),
-    /// The template's own text.
     Literal(String),
-    /// The arguments' own object (`"function": "{content}"`).
     Envelope,
 }
 
@@ -986,7 +900,6 @@ fn describe_params(tag: &Tag, parser: &str) -> String {
     )
 }
 
-/// Without a `value_parser`, keep the raw text.
 fn value_parser(content: Option<&Content>) -> Result<(ValueParser, String), Refused> {
     let Some(content) = content else {
         return Ok((ValueParser::Raw, "raw".to_owned()));
@@ -1046,8 +959,7 @@ fn value_parser(content: Option<&Content>) -> Result<(ValueParser, String), Refu
     })
 }
 
-/// Individual parts already report pattern and trigger errors. With a trailer,
-/// a lookahead or final run, `\b` or optional literal can read past a value's end.
+/// Individual parts already report pattern and trigger errors.
 fn shape_refusal(error: ShapeError) -> Option<Refused> {
     let construct = match &error {
         ShapeError::Pattern { .. } | ShapeError::NoTrigger => return None,
@@ -1141,8 +1053,6 @@ struct Table {
 
 #[cfg(test)]
 thread_local! {
-    /// The rows the lowering was handed to read, the rows of one state at a time: for a test
-    /// to count.
     static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -1157,7 +1067,30 @@ impl Table {
         }
     }
 
-    /// The rows of each state, in their order: the marker and where it moves.
+    fn state(
+        &mut self,
+        label: &str,
+        field: Option<&str>,
+        emits: Emits,
+        framing: bool,
+        trims: bool,
+    ) -> usize {
+        let index = self.states.len();
+        self.states.push(State {
+            name: format!("{index}:{label}"),
+            field: field.map(str::to_owned),
+            emits,
+            framing,
+            trims,
+        });
+        index
+    }
+
+    fn anchors_from(&mut self, lowered: &Branches) -> Result<(), Refused> {
+        self.anchors = anchor_literals(lowered)?;
+        Ok(())
+    }
+
     fn by_state(&self) -> Vec<Vec<(usize, usize)>> {
         let mut out = vec![Vec::new(); self.states.len()];
         for &(from, on, to) in &self.rows {
@@ -1193,6 +1126,29 @@ impl Table {
                 None
             }
         }
+    }
+
+    fn implicit_close(&mut self, marker: &str) {
+        let on = self.terminal(marker);
+        if !self.states[0].framing {
+            self.row(0, on, 0);
+        }
+    }
+
+    /// Returns the field `marker` already opens from the outside, if that is not `state`.
+    fn open(&mut self, marker: &str, state: usize) -> Option<String> {
+        let on = self.terminal(marker);
+        let to = self.row(0, on, state)?;
+        Some(self.states[to].field.clone().unwrap_or_default())
+    }
+
+    fn keeps_slack(&self, state: usize) -> Option<String> {
+        let kept = &self.states[state];
+        (!kept.trims && !kept.framing).then(|| {
+            kept.field
+                .clone()
+                .unwrap_or_else(|| "the outside".to_owned())
+        })
     }
 
     /// For a marker without a direct row, try the transitions of its parts.
@@ -1275,6 +1231,36 @@ impl Table {
         out
     }
 
+    fn slack_before_markers<'a>(
+        &self,
+        delimiters: impl Iterator<Item = (usize, &'a [Item], &'a str, Option<&'a str>)>,
+    ) -> Vec<Refused> {
+        let mut out = Vec::new();
+        let rows = self.by_state();
+        for (state, slack, scope, own) in delimiters {
+            for &(on, _) in Self::rows_of(&rows, state) {
+                let marker = self.terminals[on].as_str();
+                if own == Some(marker) {
+                    continue;
+                }
+                let Some(first) = marker.chars().next() else {
+                    continue;
+                };
+                if slack.iter().any(|item| item.takes(first)) {
+                    let place = match own {
+                        Some(own) => format!("before {own:?}"),
+                        None => "after a marker".to_owned(),
+                    };
+                    out.push(Refused::new(
+                        Construct::SlackBeforeMarker,
+                        format!("{scope}: whitespace {place} can take the start of {marker:?}"),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     fn format(&self, stops: &[&str]) -> Format {
         let mut format = Format::new("response_template").reads_values_with(transformers());
         for text in &self.terminals {
@@ -1312,6 +1298,25 @@ impl Table {
                 .closes_at_stop(&self.states[calls.state].name);
         }
         format.stop_tokens(stops.iter().copied())
+    }
+
+    fn call_region(
+        &mut self,
+        state: usize,
+        shape: CallShape,
+        header: &[Item],
+        arguments: &str,
+        trailer: &[Item],
+    ) {
+        let mut summary = format!("header [{}] {arguments}", describe(header));
+        if !trailer.is_empty() {
+            let _ = write!(summary, " trailer [{}]", describe(trailer));
+        }
+        self.calls = Some(Calls {
+            state,
+            shape,
+            summary,
+        });
     }
 
     fn summary(&self, format: &Format) -> String {

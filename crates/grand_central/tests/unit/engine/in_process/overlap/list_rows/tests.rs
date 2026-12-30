@@ -1,11 +1,7 @@
-//! A list's rows at an address against a search of its rows sorted by
-//! address hash.
-
 use smg_worker::test_support::ready_worker;
 
 use super::*;
 
-/// The next draw of a xorshift stream.
 fn next(state: &mut u64) -> u64 {
     *state ^= *state << 13;
     *state ^= *state >> 7;
@@ -13,8 +9,6 @@ fn next(state: &mut u64) -> u64 {
     *state
 }
 
-/// The rows at `address` that a search of the rows sorted by address hash
-/// finds, ascending and checked against the address.
 fn searched(workers: &[Arc<dyn Worker>], address: &str) -> Vec<u32> {
     let word = |worker: &Arc<dyn Worker>| address_word(worker.url());
     let mut sorted: Vec<(u64, u32)> = workers.iter().map(word).zip(0u32..).collect();

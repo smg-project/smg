@@ -1,16 +1,9 @@
-//! Decoding helpers for the dialects whose messages are tagged positional
-//! msgpack arrays (`msgspec.Struct(array_like=True)` on the engine side):
-//! read a required element, check the class-name tag at element 0, and skip
-//! the trailing fields a newer engine may append.
-
 use std::collections::BTreeMap;
 
 use serde::de::{Deserialize, Error as _, IgnoredAny, SeqAccess};
 
 use crate::error;
 
-/// Read the next positional element, failing loudly when the array is shorter
-/// than the modeled prefix (every modeled field is required on decode).
 pub(crate) fn next_field<'de, A, T>(seq: &mut A, name: &'static str) -> Result<T, A::Error>
 where
     A: SeqAccess<'de>,
@@ -20,8 +13,7 @@ where
         .ok_or_else(|| A::Error::custom(format!("missing positional field `{name}`")))
 }
 
-/// Validate the msgspec tag string at element 0. A wrong tag means the payload
-/// is a different message type — fail loudly instead of misreading fields.
+/// A wrong tag means the payload is a different message type; fail instead of misreading fields.
 pub(crate) fn expect_tag<'de, A>(seq: &mut A, expected: &'static str) -> Result<(), A::Error>
 where
     A: SeqAccess<'de>,
@@ -35,9 +27,8 @@ where
     Ok(())
 }
 
-/// Drain positional elements beyond the modeled prefix. TokenSpeed appends new
-/// fields at the end of its structs, so unknown trailing elements are skipped
-/// rather than treated as a decode error.
+/// TokenSpeed appends new fields at the end of its structs, so unknown trailing elements are
+/// skipped rather than treated as a decode error.
 pub(crate) fn drain_trailing<'de, A>(seq: &mut A) -> Result<(), A::Error>
 where
     A: SeqAccess<'de>,
@@ -46,14 +37,6 @@ where
     Ok(())
 }
 
-/// Compare the field order this side encodes for `struct_name` (`sent`, the
-/// prefix its encoder fills) with the order the engine declared for it at
-/// the handshake. A struct the engine did not declare passes: there is
-/// nothing to compare against. One it declared passes only when every sent
-/// field sits at the same index on the engine's side; the error names the
-/// struct and the first field that differs, or the engine's shorter array,
-/// so a mismatch is read once at connect time rather than off every request
-/// the engine refuses.
 pub(crate) fn check_prefix(
     struct_name: &str,
     sent: &[&str],

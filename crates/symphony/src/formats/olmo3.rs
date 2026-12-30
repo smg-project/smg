@@ -1,14 +1,11 @@
-//! Olmo 3: the turn's calls between `<function_calls>` and `</function_calls>`, written as
-//! Python, one per line (`get_weather(city="Paris")`); everything else content, and no thought.
-//! A turn opens with `<|im_start|>assistant`, so the prompt's replay starts there. Recorded as
-//! `olmo-3-7b-instruct` (allenai/Olmo-3-7B-Instruct).
+//! Olmo 3: the turn's calls between `<function_calls>` and `</function_calls>`, written as Python,
+//! one per line; everything else content, and no thought.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
     pythonic::Dialect,
 };
 
-/// The Olmo 3 table.
 pub fn olmo3() -> Format {
     Format::new("olmo3")
         .terminal("calls_open", "<function_calls>")
@@ -53,8 +50,6 @@ mod tests {
 
     #[test]
     fn the_prompt_is_replayed_from_the_turn_opener_the_table_names() {
-        // A marker quoted in the user's turn moves nothing: the replay starts at the last
-        // `<|im_start|>assistant` (smg #2843, claude[bot]'s probe).
         let prompt = "<|im_start|>user\nWhy did you print <function_calls> there?<|im_end|>\n\
                       <|im_start|>assistant\n";
         let events = run(prompt, "The marker opens a calls block.");
@@ -67,11 +62,8 @@ mod tests {
 
     #[test]
     fn a_cut_inside_a_surrogate_pair_leaves_the_pair_out_of_the_open_string() {
-        // The turn ends inside the second escape of a pair, or right behind the first: half a
-        // pair is no character, so the open string ends ahead of it, as it does ahead of any
-        // escape the cut left unfinished. A whole pair is its character, and a first half that
-        // an escape of another character follows was never half a pair: that text stands as
-        // written, as it did. Each row is the arguments as they left, to the byte.
+        // Half a surrogate pair is no character, so the open string ends ahead of it; a first half
+        // followed by an escape of another character stands as written.
         let pair = format!("{0}ud83d{0}ude00", '\\');
         let olmo = |escapes: &str| {
             let output = format!("<function_calls>\nsay(text=\"hi {escapes}");
@@ -119,9 +111,6 @@ mod tests {
 
     #[test]
     fn a_stray_sentence_where_a_call_belongs_is_text_between_calls() {
-        // Words no call follows are prose, the reason a sentence between calls has in every
-        // table; a name alone on its line still names a tool and writes no call. One reader
-        // serves the three pythonic tables, so each has a row.
         let text = MalformedReason::TextBetweenCalls;
         let name = MalformedReason::NameWithoutACall;
         let chatml = "<|im_start|>assistant\n";
@@ -138,21 +127,18 @@ mod tests {
                 "<function_calls>\nget_weather\n</function_calls>",
                 vec![name],
             ),
-            // The prose ends with its line: the name on the next line stands alone again.
             (
                 olmo3(),
                 chatml,
                 "<function_calls>\nParis is sunny\nget_weather\n</function_calls>",
                 vec![text, text, text, name],
             ),
-            // The list of LFM2.5: the last word ends at the `]`, not at a newline.
             (
                 lfm2_5(),
                 chatml,
                 "<|tool_call_start|>[Paris is sunny today.]<|tool_call_end|>",
                 vec![text; 4],
             ),
-            // The bare list of Llama 4, once a call opened it.
             (
                 llama4(),
                 "<|header_start|>assistant<|header_end|>\n\n",
@@ -179,11 +165,8 @@ mod tests {
 
     #[test]
     fn an_escaped_slash_olmo_writes_is_the_slash_and_one_lfm_writes_keeps_its_backslash() {
-        // Olmo 3's template writes each value with `tojson`: a double-quoted string is a JSON
-        // string, where an escaped slash is the slash, whether the value is whole or the turn
-        // ends behind it or inside it. LFM2.5 writes Python, where a backslash before a slash
-        // stays; a single-quoted string is Python's under both, and so is an escape JSON does
-        // not have. Each row is the arguments as they left, to the byte.
+        // Olmo 3's template writes each value with `tojson`, so in a double-quoted string an
+        // escaped slash is the slash; LFM2.5 writes Python, where the backslash stays.
         let whole =
             |value: &str| format!("<function_calls>\nopen(path={value})\n</function_calls>");
         let cut = |value: &str| format!("<function_calls>\nopen(path={value}");

@@ -1,7 +1,5 @@
-//! For held priorities with a prefill profile that reads holders, admission sizes encode
-//! requests like pairs during the decision, with or without an item. `sent.uncached_tokens`
-//! counts the prefill estimate and the whole decode prompt. It excludes encoder sends,
-//! so encoder limits do not read this metric.
+//! `sent.uncached_tokens` counts the prefill estimate and the whole decode prompt, and excludes
+//! encoder sends, so encoder limits do not read this metric.
 
 use super::*;
 use crate::{
@@ -13,10 +11,8 @@ use crate::{
     store::EncodeHandoff,
 };
 
-/// One item, under a key its host holds as a fingerprint.
 const KEYS: [Identity<'static>; 1] = [Identity::hashed(1)];
 
-/// The encoder shares both prefills' class and uses no push.
 const PLAIN: EncoderFacts = EncoderFacts {
     class: 1,
     handoff: EncodeHandoff::Rendezvous,
@@ -30,7 +26,6 @@ fn item() -> EncodeItems<'static> {
     }
 }
 
-/// Only the prefill profile reads who holds the prompt.
 fn encode_presets() -> PolicySpec {
     let side = "round_robin";
     PolicySpec::epd_presets(side, "cache_aware", side).expect("the encode presets")
@@ -49,7 +44,6 @@ impl Three {
         }
     }
 
-    /// [`Self::new`] with one prefill that is ready ([`Sides::one_prefill`]).
     fn one_prefill() -> Self {
         Self {
             sides: Sides::one_prefill(),
@@ -66,6 +60,7 @@ impl Three {
             encoders_held: &[],
             facts: &[PLAIN],
             prefill_classes: &[1, 1],
+            prepared_input: false,
         }
     }
 }
@@ -88,9 +83,6 @@ fn encoding<'a>(
     }
 }
 
-/// With a hash boundary at every block, a held priority books the floor on a full prefill
-/// hit in the sent-prefix record. At the sole ready prefill's limit, a ticket records no
-/// prefix and books no part. The turn holds no part until the pick applies the issue estimate.
 async fn encode_told(encode: Option<EncodeItems<'static>>) {
     let engine = kept(InProcess::new(pair_sized(keyed_by_block(encode_presets()))));
     let three = Three::one_prefill();
@@ -195,8 +187,6 @@ async fn an_encode_request_books_what_its_prefills_holder_leaves() {
     encode_told(None).await;
 }
 
-/// When the prefill profile reads no holder, sizing uses the whole prompt before the
-/// decision. The pick reports no overlap and the send counts the whole prompt.
 #[test]
 fn an_encode_request_whose_prefill_profile_reads_no_holder_is_sized_whole() {
     let side = "round_robin";
@@ -224,53 +214,42 @@ fn an_encode_request_whose_prefill_profile_reads_no_holder_is_sized_whole() {
 }
 
 #[test]
-fn an_encode_request_counts_at_its_estimate_under_count_only_as_under_enforce() {
-    let presets = || keyed_by_block(encode_presets());
-    let limits = || pair_limits_of(TRACED);
-    let enforced = hosted(&holding(presets(), 1, limits(), 8));
-    let logged = log_hosted(&logging(presets(), 1, limits(), 1.0));
+fn an_encode_request_counts_at_its_estimate() {
+    let presets = keyed_by_block(encode_presets());
+    let engine = hosted(&holding(presets, 1, pair_limits_of(TRACED), 8));
     let whole = f64::from(PROMPT);
-    for (engine, over) in [
-        (enforced, AdmissionResult::Held),
-        (logged, AdmissionResult::WouldHold),
-    ] {
-        let three = Three::one_prefill();
-        let place = |priority: i32, tokens: &[u32]| {
-            let entry = Entry(tokens);
-            let asked = encoding(priority, None, &three, &entry, Some(item()));
-            engine.place(&asked).map(Placement::kept)
-        };
-        let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
-        let mut sent = Vec::new();
-        for (priority, tokens) in [(0, &seen), (-100, &other), (-100, &seen)] {
-            let mut request = place(priority, tokens).expect("room");
-            request.sent(Side::Prefill);
-            sent.push(request);
-        }
-        assert_eq!(held(engine).0[0], 2.0 * whole + FLOOR, "{over:?}");
-        assert_eq!(counted(engine, AdmissionResult::Passed), 2, "{over:?}");
-
-        let mut fits = place(-100, &seen).expect("the prefill has room");
-        assert_eq!(counted(engine, AdmissionResult::Passed), 3, "{over:?}");
-        fits.sent(Side::Prefill);
-        assert_eq!(held(engine).0[0], f64::from(TRACED), "{over:?}");
-
-        let last = place(-100, &unseen).map(|_| ());
-        assert_eq!(
-            counted(engine, over),
-            1,
-            "{over:?}: the prefill has no room"
-        );
-        assert_eq!(counted(engine, AdmissionResult::Passed), 3, "{over:?}");
-        match over {
-            AdmissionResult::Held => assert!(matches!(last, Err(Unplaced::Held(_))), "{last:?}"),
-            _ => assert!(last.is_ok(), "placed at once: {last:?}"),
-        }
-        drop((sent, fits));
+    let three = Three::one_prefill();
+    let place = |priority: i32, tokens: &[u32]| {
+        let entry = Entry(tokens);
+        let asked = encoding(priority, None, &three, &entry, Some(item()));
+        engine.place(&asked).map(Placement::kept)
+    };
+    let (seen, other, unseen) = (prompt(0), prompt(1_000_000), prompt(2_000_000));
+    let mut sent = Vec::new();
+    for (priority, tokens) in [(0, &seen), (-100, &other), (-100, &seen)] {
+        let mut request = place(priority, tokens).expect("room");
+        request.sent(Side::Prefill);
+        sent.push(request);
     }
+    assert_eq!(held(engine).0[0], 2.0 * whole + FLOOR);
+    assert_eq!(counted(engine, AdmissionResult::Passed), 2);
+
+    let mut fits = place(-100, &seen).expect("the prefill has room");
+    assert_eq!(counted(engine, AdmissionResult::Passed), 3);
+    fits.sent(Side::Prefill);
+    assert_eq!(held(engine).0[0], f64::from(TRACED));
+
+    let last = place(-100, &unseen).map(|_| ());
+    assert_eq!(
+        counted(engine, AdmissionResult::Held),
+        1,
+        "the prefill has no room"
+    );
+    assert_eq!(counted(engine, AdmissionResult::Passed), 3);
+    assert!(matches!(last, Err(Unplaced::Held(_))), "{last:?}");
+    drop((sent, fits));
 }
 
-/// Use the held priority and one item through the lists' decision entry.
 fn decided_by_the_lists(engine: &InProcess, three: &Three, tokens: &[u32]) -> (Decision, usize) {
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
     let mut request = stated();
@@ -285,64 +264,6 @@ fn decided_by_the_lists(engine: &InProcess, three: &Three, tokens: &[u32]) -> (D
 }
 
 #[test]
-fn the_lists_own_decision_judges_an_encode_request_as_the_placing_call_does_under_count_only() {
-    let (seen, unseen) = (prompt(0), prompt(1_000_000));
-    let whole = f64::from(PROMPT);
-    for (share, limit) in [(1.0, HOSTS_PART), (0.75, 2 * PROMPT)] {
-        let presets = keyed_by_block(encode_presets());
-        let engine = log_hosted(&logging(presets, 1, pair_limits_of(limit), share));
-        let three = Three::one_prefill();
-        let mut sent = Vec::new();
-        let mut send = |priority: i32| {
-            let entry = Entry(&seen);
-            let asked = encoding(priority, None, &three, &entry, Some(item()));
-            let placed = engine.place(&asked).map(Placement::kept);
-            let mut request = placed.expect("the prefill has room");
-            request.sent(Side::Prefill);
-            sent.push(request);
-        };
-        send(0);
-        send(-100);
-        assert_eq!(
-            loads(engine),
-            [whole + FLOOR],
-            "share {share}: a floor under this host's part"
-        );
-        let (before, passed) = (stood(engine), counted(engine, AdmissionResult::Passed));
-
-        let decide = |tokens: &[u32]| {
-            let (decision, encoders) = decided_by_the_lists(engine, &three, tokens);
-            assert!(decision.pick().is_some(), "share {share}: {decision:?}");
-            assert_eq!(encoders, 1, "share {share}: the item's encoder");
-        };
-        (0..3).for_each(|_| decide(&seen));
-        assert_eq!(
-            counted(engine, AdmissionResult::Passed),
-            passed + 3,
-            "share {share}: the prefill has room"
-        );
-        assert_eq!(
-            stood(engine),
-            before,
-            "share {share}: nothing stays on the prefill, and no turn is out"
-        );
-
-        send(-100);
-        decide(&seen);
-        decide(&unseen);
-        assert_eq!(
-            counted(engine, AdmissionResult::WouldHold),
-            2,
-            "share {share}: the prefill has no room"
-        );
-        let passes = counted(engine, AdmissionResult::Passed);
-        assert_eq!(passes, passed + 4, "share {share}: the one send more");
-    }
-}
-
-/// The lists' entry issues no lease to end a booking, so `enforce` skips admission here
-/// while still placing the item's encoder.
-#[test]
 fn the_lists_own_decision_takes_no_step_for_a_sized_encode_request_under_enforce() {
     let presets = keyed_by_block(encode_presets());
     let engine = hosted(&holding(presets, 1, pair_load_limits(), 8));
@@ -355,8 +276,6 @@ fn the_lists_own_decision_takes_no_step_for_a_sized_encode_request_under_enforce
     assert_eq!(passed, 0, "and nothing is counted");
 }
 
-/// Under a token limit the pair's lease covers both the booking and the charge. The prefill
-/// send ends the booking, but the charge word must survive until decode ends.
 #[test]
 fn a_charged_encode_request_books_its_estimate_and_keeps_its_word() {
     let presets = keyed_by_block(encode_presets());
@@ -373,7 +292,6 @@ fn a_charged_encode_request_books_its_estimate_and_keeps_its_word() {
     };
     let whole = f64::from(PROMPT);
 
-    // The unheld request seeds the prefill's record and keeps its charge until decode ends.
     let mut first = place(0);
     first.sent(Side::Prefill);
     first.sent(Side::Decode);
@@ -399,8 +317,6 @@ fn a_charged_encode_request_books_its_estimate_and_keeps_its_word() {
     assert_eq!(words(engine), 1, "the decode's end takes the word");
 }
 
-/// Unheld priorities skip admission sizing. The pick still reports overlap, so a send to
-/// the full prompt's holder counts the floor.
 #[test]
 fn an_encode_request_of_a_band_that_is_not_held_counts_what_its_prefill_leaves() {
     let whole = f64::from(PROMPT);
@@ -435,8 +351,6 @@ fn an_encode_request_of_a_band_that_is_not_held_counts_what_its_prefill_leaves()
     }
 }
 
-/// With an item, a pair binding declines before admission and leaves placement to the host.
-/// Without an item the request can book as a pair.
 #[test]
 fn no_step_takes_a_request_with_an_item_of_a_pairs_binding() {
     let engine = kept(InProcess::new(pair_sized(keyed_by_block(pair_presets()))));
@@ -473,9 +387,7 @@ async fn an_overloaded_encoder_holds_no_sized_request() {
         "decode": [{ "limit": 1_000_000, "metrics": [{ "name": "sent.uncached_tokens" }] }],
         "encode": [{ "limit": 4, "metrics": [{ "name": "load.queued" }] }],
     });
-    let mut document = keyed_by_block(encode_presets());
-    document.view.max_report_age_ms = Some(15_000);
-    let engine = hosted(&holding(document, 1, lines, 8));
+    let engine = hosted(&holding(keyed_by_block(encode_presets()), 1, lines, 8));
     let three = Three::new();
     let encoder = three.encoders.workers()[0].url().to_owned();
     let queued = |waiting: i32| {
@@ -526,7 +438,6 @@ async fn an_overloaded_encoder_holds_no_sized_request() {
     drop((first, with_an_item, bare, placed, last));
 }
 
-/// These cases pass a preset whose first binding names no admission.
 fn beside_another_model(mut document: PolicySpec, beside: PolicySpec) -> PolicySpec {
     let mut other = beside.bindings[0].clone();
     "other".clone_into(&mut other.matcher.model);
@@ -537,8 +448,6 @@ fn beside_another_model(mut document: PolicySpec, beside: PolicySpec) -> PolicyS
     document
 }
 
-/// `sizes_encode` requires an `epd` binding anywhere in the spec with both a sized admission
-/// and a prefill profile that reads holders. A different binding cannot supply either half.
 #[test]
 fn the_documents_word_for_an_encode_request_is_of_its_epd_bindings() {
     let words = |document: PolicySpec| {
@@ -563,8 +472,6 @@ fn the_documents_word_for_an_encode_request_is_of_its_epd_bindings() {
     assert_eq!(words(beside), (true, false), "another model's reads");
 }
 
-/// Without an admission, requests skip the sizing check on these lists. With a whole-send
-/// limit, the lists cache false at first use and later requests still reach admission.
 #[test]
 fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
     let may = |engine: &InProcess, three: &Three| {
@@ -580,7 +487,6 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
         placed.map(|placed| placed.kept().overlap.of)
     };
 
-    // Only the other model has an admission.
     let mut document = keyed_by_block(encode_presets());
     let mut other = document.bindings[0].clone();
     "other".clone_into(&mut other.matcher.model);
@@ -604,7 +510,6 @@ fn a_lists_first_ask_says_whether_sized_load_limits_may_hold_its_requests() {
             "prefill": [{ "limit": 1000, "metrics": [{ "name": "sent.requests" }] }],
         },
         "scheduler": {
-            "mode": "enforce",
             "retry_after_s": { "min": 1, "max": 2 },
             "queues": [{ "priority": -1, "size": 8, "timeout_ms": 1000 }],
         },

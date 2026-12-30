@@ -16,6 +16,7 @@ import sys
 import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -545,3 +546,34 @@ def test_invalid_embedding_usage_finishes_consumers(manager, layout):
             await asyncio.gather(*futures, return_exceptions=True)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    ("enabled", "flags", "traced"),
+    [(False, "01", False), (True, "00", False), (True, "01", True)],
+)
+def test_request_timing_and_trace_handoff(manager, monkeypatch, enabled, flags, traced):
+    from smg_grpc_servicer import trace_context
+
+    monkeypatch.setattr(trace_context, "_drops_unsampled_parent", lambda: True)
+    stats = Mock()
+    module = sys.modules[type(manager).__module__]
+    monkeypatch.setattr(module, "APIServerReqTimeStats", Mock(return_value=stats))
+    manager.enable_trace = enabled
+    obj = SimpleNamespace(rid="r1")
+    headers = {"traceparent": f"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-{flags}"}
+    context = SimpleNamespace(invocation_metadata=headers.items) if enabled else SimpleNamespace()
+
+    manager._req_stats_init(obj, context)
+
+    assert manager.rid_to_state[obj.rid].time_stats is stats
+    if traced:
+        assert stats.method_calls == [
+            call.init_trace_ctx(obj.rid, None, headers),
+            call.set_created_time(),
+            call.set_tokenize_finish_time(),
+        ]
+        assert obj.time_stats is stats
+    else:
+        assert stats.method_calls == [call.set_created_time()]
+        assert not hasattr(obj, "time_stats")

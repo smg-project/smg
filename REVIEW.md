@@ -64,6 +64,7 @@ warning otherwise.
 - Worker data kept outside `crates/worker`: a second map of load, health or cache state in `model_gateway/` or `crates/grand_central/`. State only the host can compute (its KV index, bookings, dispatch credits, sticky pins) is derived, not a copy
 - A read of worker data on a request's path that is not O(1): a scan of the worker list or a candidate set, a keyed lookup repeated per candidate, a table built per request
 - A wait, gate or branch on a missing or late load report (a first-report wait, a report-age rule, "no report means overloaded")
+- A comment that restates the code, tells the history of a change, or passes a cap of the [comment limits](CONTRIBUTING.md#comments) (🟡 Nit). Keep what the code cannot say: an invariant, a lock or ordering rule, a duty of the caller, a unit, a reason
 
 ## Domain knowledge
 

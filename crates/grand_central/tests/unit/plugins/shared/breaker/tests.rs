@@ -107,7 +107,6 @@ fn a_failure_that_finds_none_counted_starts_its_own_window() {
     );
     assert_eq!(b.opens(), 2);
 
-    // The first burst straddles a window measured from the clock's origin.
     let fresh = Breaker::new(spec);
     fresh.failure(600);
     fresh.failure(900);
@@ -129,7 +128,6 @@ fn a_failure_reported_while_open_neither_counts_nor_opens() {
     b.failure(0);
     b.failure(0);
     assert!(b.is_open(1));
-    // Three calls already out at the open fail during the cool-down.
     b.failure(10);
     b.failure(20);
     b.failure(30);
@@ -146,7 +144,6 @@ fn a_failure_reported_while_open_neither_counts_nor_opens() {
     assert_eq!(b.opens(), 2);
 }
 
-/// Decisions still in flight at the open can complete a slow window during cooldown.
 #[test]
 fn a_slow_window_reported_while_open_does_not_open_again() {
     let b = Breaker::new(spec());
@@ -156,7 +153,6 @@ fn a_slow_window_reported_while_open_does_not_open_again() {
     assert!(!b.is_open(5_100), "the cool-down was not restarted");
 }
 
-/// A closed read must preserve the cooldown end so late reports are judged by their timestamps.
 #[test]
 fn a_report_stamped_inside_the_cooldown_is_dropped_after_a_closed_read() {
     let b = Breaker::new(BreakerSpec {
@@ -206,7 +202,6 @@ fn wait(ready: impl Fn() -> bool) {
     }
 }
 
-/// In each round, all racers report the same timestamp after the first failure's window expires.
 fn race(racers: usize, failures: u32) -> Vec<Breaker> {
     const ROUNDS: usize = 4_000;
     let spec = BreakerSpec {
@@ -342,7 +337,6 @@ fn a_record_says_what_the_ring_did_with_the_call() {
     assert_eq!(ring.record(10, 100), Recorded::Sample);
 }
 
-/// The ring's marks are 50% and 100% of a frame. A mark separates shares if exactly one exceeds it.
 #[cfg(feature = "wasm")]
 #[test]
 fn a_mark_stands_between_two_charges_on_its_two_sides() {
@@ -353,7 +347,6 @@ fn a_mark_stands_between_two_charges_on_its_two_sides() {
         (1_001, 1_000, 1_000, true),
         (9_000, 1_001, 1_000, false),
         (1_001, 0, 1_000, true),
-        // No frame, no sample, no mark.
         (700, 5, 0, false),
     ];
     for (micros, other_micros, frame_micros, between) in table {

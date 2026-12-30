@@ -1,14 +1,9 @@
-//! ZMQ handshake and data addresses, IPC directory checks and stale socket cleanup.
-
 use std::path::Path;
 
-/// Worker-side socket derivation shares this host for local binds and TCP handshakes.
 pub(crate) const ZMQ_LOOPBACK_HOST: &str = "127.0.0.1";
 
 /// Keep FNV-1a and the test vectors in sync with `_zmq_handshake_port` in
-/// `bindings/python/src/smg/serve.py`. Operators can derive vLLM's headless
-/// `--data-parallel-rpc-port` from the IPC path across builds and processes.
-/// Ports 20000..=29999 avoid well-known ports and Linux's default ephemeral range.
+/// `bindings/python/src/smg/serve.py`; ports 20000..=29999 avoid Linux's default ephemeral range.
 pub(crate) fn derive_handshake_port(path: &str) -> u16 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in path.as_bytes() {
@@ -23,9 +18,7 @@ pub(crate) fn derive_handshake_port(path: &str) -> u16 {
 pub enum Handshake<'a> {
     /// The loopback `tcp://` address derived from the worker's `ipc://` base.
     Derived,
-    /// On an IPC base, a registered worker's `zmq_handshake_address` must use TCP.
     Tcp(&'a str),
-    /// A servicer may also use IPC for a local engine. One socket per test avoids port races.
     TcpOrIpc(&'a str),
 }
 
@@ -35,15 +28,8 @@ impl<'a> Handshake<'a> {
     }
 }
 
-/// Return `(handshake, input, output)`. SMG binds the sockets and sends data addresses in INIT.
-/// For TCP handshakes, engines dial `--data-parallel-address` and `--data-parallel-rpc-port`.
-///
-/// - A remote `tcp://<host>:<port>` base is the handshake and takes no override.
-///   Data sockets use ephemeral ports on the same host. Engines must resolve and reach it,
-///   so wildcards are invalid. Use a trusted network because these sockets lack authentication.
-/// - A local `ipc://<path>` base gives `<path>-in.sock` and `<path>-out.sock`.
-///   [`Handshake`] overrides replace only the derived handshake, verbatim. TokenSpeed's
-///   headless default, `tcp://127.0.0.1:30500`, lies outside the derived port range.
+/// Remote `tcp://` data sockets use ephemeral ports on the same host and lack authentication;
+/// wildcards are invalid since engines must reach the host.
 pub(crate) fn zmq_socket_addresses(
     base_url: &str,
     handshake: Handshake<'_>,
@@ -94,7 +80,6 @@ pub(crate) fn zmq_socket_addresses(
     Ok((handshake, input, output))
 }
 
-/// Pass the portion of the TCP base after `tcp://` as `authority`.
 fn tcp_socket_addresses(
     base_url: &str,
     authority: &str,
@@ -107,7 +92,6 @@ fn tcp_socket_addresses(
             masked(base_url)
         ));
     }
-    // Userinfo could be mistaken for part of the host or bound verbatim.
     if authority.contains('@') {
         return Err(format!(
             "ZMQ worker URL must be tcp://<host>:<port> without userinfo, got '{}'",
@@ -148,7 +132,6 @@ fn tcp_socket_addresses(
 /// Mask all userinfo in refusals. Secrets could reach startup logs and add-worker responses.
 fn masked(url: &str) -> String {
     // A schemeless URL may contain `://` in its path or userinfo.
-    // Only a scheme prefix may move the split past the start of the string.
     let (prefix, authority) = match url.split_once("://") {
         Some((scheme, rest))
             if !scheme.is_empty()
@@ -167,8 +150,8 @@ fn masked(url: &str) -> String {
     }
 }
 
-/// Return the registered worker's TCP handshake address. Registration must reject
-/// misconfiguration before repeated connection attempts, so propagate errors verbatim.
+/// The TCP handshake address of the worker at `base_url`: `handshake_override` when given, else
+/// one derived from `base_url`.
 pub fn zmq_handshake_address(
     base_url: &str,
     handshake_override: Option<&str>,
@@ -177,10 +160,8 @@ pub fn zmq_handshake_address(
         .map(|(handshake, _, _)| handshake)
 }
 
-/// Keep address derivation pure and use async I/O to avoid blocking a runtime thread.
-/// Unauthenticated IPC sockets require a real parent directory. On Unix, check ownership
-/// against the effective user and request mode 0700 at creation to avoid a chmod window.
-/// Leave existing permissions alone because the directory may be shared.
+/// Unauthenticated IPC sockets require a real parent directory; on Unix, mode 0700 is requested at
+/// creation to avoid a chmod window, and existing permissions stay since it may be shared.
 pub(crate) async fn ensure_ipc_socket_dir(base_url: &str) -> Result<(), String> {
     let Some(path) = base_url.strip_prefix("ipc://") else {
         return Ok(());
@@ -228,20 +209,15 @@ pub(crate) async fn ensure_ipc_socket_dir(base_url: &str) -> Result<(), String> 
     Ok(())
 }
 
-/// Try one nonblocking connect and close on success. A socket without a listener
-/// returns `ConnectionRefused`. A full backlog returns `WouldBlock` on Linux
-/// but can also cause refusal on macOS and the BSDs.
+/// A socket without a listener returns `ConnectionRefused`; a full backlog returns `WouldBlock` on
+/// Linux but can also cause refusal on macOS and the BSDs.
 #[cfg(unix)]
 pub async fn knock_ipc_socket(path: &Path) -> std::io::Result<()> {
     tokio::net::UnixStream::connect(path).await.map(drop)
 }
 
-/// Only Linux sweeps stale IPC handshakes before binding (see [`knock_ipc_socket`]).
-/// The data directory is checked earlier. The caller chooses the handshake directory
-/// and may share it, so require a directory component and verify that the effective
-/// user owns both directory and socket. Neither may be a symlink.
-/// Only `ConnectionRefused` qualifies. Another process may be listening on the same
-/// address, in which case leave the socket in place so the bind fails as in use.
+/// Only `ConnectionRefused` qualifies; a socket another process listens on stays in place so the
+/// bind fails as in use.
 #[cfg(target_os = "linux")]
 pub async fn is_leftover_handshake_socket(address: &str) -> bool {
     let uid = rustix::process::geteuid().as_raw();
@@ -253,7 +229,6 @@ pub fn is_leftover_handshake_socket(_address: &str) -> std::future::Ready<bool> 
     std::future::ready(false)
 }
 
-/// Separate IDs let unprivileged tests exercise each ownership check independently.
 #[cfg(target_os = "linux")]
 async fn leftover_handshake_socket_of(address: &str, dir_owner: u32, socket_owner: u32) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -274,9 +249,8 @@ async fn leftover_handshake_socket_of(address: &str, dir_owner: u32, socket_owne
         .is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
 }
 
-/// For IPC, verify directory ownership and staleness before calling. Refuse non-sockets.
-/// A retry may race a previous bind's teardown or another sweep. If the socket
-/// vanishes between stat and unlink, the path is already free.
+/// For IPC, verify directory ownership and staleness before calling; a socket vanishing between
+/// stat and unlink means the path is already free.
 #[cfg(unix)]
 pub(crate) async fn unlink_stale_socket(address: &str) -> Result<(), String> {
     let Some(path) = address.strip_prefix("ipc://") else {
@@ -324,7 +298,6 @@ mod tests {
 
         let listener = UnixListener::bind(&path).unwrap();
         assert!(!leftover(&address, uid, uid).await, "a listener answers");
-        // Dropping the listener simulates a process that died without cleanup.
         drop(listener);
         assert!(leftover(&address, uid, uid).await);
         assert!(is_leftover_handshake_socket(&address).await);
@@ -398,7 +371,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("vanishing.sock");
         let addr = format!("ipc://{}", sock_path.display());
-        // Churn the socket to race the helper's stat and unlink.
         let stop = Arc::new(AtomicBool::new(false));
         let cycles = Arc::new(AtomicU32::new(0));
         let churn = std::thread::spawn({
@@ -413,7 +385,6 @@ mod tests {
             }
         });
         let deadline = Instant::now() + Duration::from_secs(10);
-        // Yield until the thread first cycles: on a busy machine it may not have run yet.
         while cycles.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }

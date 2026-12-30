@@ -1,9 +1,3 @@
-//! As for singles, admission, rules and picks share one budget in microseconds.
-//! For timed calls here, the first ask gets the full budget unless a hold starts timing earlier.
-//! Later asks get the remainder. Expiry before a retry overrides even a wait or saturation shed.
-//! A hold can skip the budget clock here if the cell already has answers for both lists.
-//! `Counted` and `Full` count decisions via one limit check per prefill per decision.
-
 use super::*;
 
 #[derive(Debug)]
@@ -57,7 +51,6 @@ fn a_pairs_later_decision_is_given_what_the_call_has_left_of_the_budget() {
     assert_eq!(lists.places(&placement), (1, 0));
     drop(placement);
     let given = std::mem::take(&mut *budgets.lock());
-    // Two decisions, each side's pick told its decision's budget.
     assert_eq!(given.len() % 2, 0, "{given:?}");
     let (first, second) = given.split_at(given.len() / 2);
     assert_eq!(first.first(), Some(&10_000_000), "{given:?}");
@@ -77,7 +70,6 @@ fn a_pairs_later_decision_is_given_what_the_call_has_left_of_the_budget() {
     assert_eq!(one, first.len(), "one decision and no second");
 }
 
-/// A zero budget is unlimited. The call skips the budget clock and shows stages `u32::MAX`.
 #[test]
 fn a_pairs_first_ask_keeps_its_instant_for_a_request_that_states_a_budget() {
     let (engine, _, budgets) = paired_told(false, DecodePick::default());
@@ -121,7 +113,6 @@ fn a_pairs_first_ask_keeps_its_instant_for_a_request_that_states_a_budget() {
     );
 }
 
-/// The rule rejects the first pair, so its work falls between decisions.
 #[test]
 fn a_pairs_decision_behind_its_rule_is_given_what_the_rule_left_of_the_budget() {
     let (engine, _, budgets) = paired_told(false, DecodePick::default());
@@ -161,7 +152,6 @@ fn a_pairs_decision_behind_its_rule_is_given_what_the_rule_left_of_the_budget() 
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// With only prefills accepted, expiry skips their saturation check and preserves the rule's shed.
 #[test]
 fn a_spent_budget_leaves_the_rules_own_shed_where_one_decision_more_was_due() {
     let told = Unplaced::Shed {
@@ -195,7 +185,6 @@ fn a_spent_budget_leaves_the_rules_own_shed_where_one_decision_more_was_due() {
     }
 }
 
-/// Neither picker rotates, so the rule may narrow the prefill list after the first saturation shed.
 #[test]
 fn a_spent_budget_answers_a_pairs_call_as_it_answers_a_single_requests() {
     let (single, _, _) = in_order_budgets(false);
@@ -250,7 +239,6 @@ fn a_spent_budget_answers_a_pairs_call_as_it_answers_a_single_requests() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Here both pickers rotate, so the hold checks the rule before the first decision.
 #[test]
 fn a_pairs_hold_ahead_spends_the_requests_budget() {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -285,7 +273,6 @@ fn a_pairs_hold_ahead_spends_the_requests_budget() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Even if filling the cell exhausts the budget, reusing both answers leaves the next budget whole.
 #[test]
 fn a_request_that_fills_its_cell_spends_its_budget_on_the_rules_asks() {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -321,7 +308,6 @@ fn a_request_that_fills_its_cell_spends_its_budget_on_the_rules_asks() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Once held to the rule's workers, a wait needs neither a second rule check nor another decision.
 #[test]
 fn a_call_held_to_its_rules_workers_counts_the_hold_and_answers_its_wait() {
     for (budget_micros, answer, decisions) in
@@ -383,7 +369,6 @@ impl PairAdmission for Full {
     }
 }
 
-/// Without a prior hold, the first wait here triggers a rule check on both lists.
 #[test]
 fn a_spent_budget_answers_behind_a_first_decisions_wait_once_its_rule_was_asked() {
     for (budget_micros, answer, decisions) in
@@ -419,7 +404,6 @@ fn a_spent_budget_answers_behind_a_first_decisions_wait_once_its_rule_was_asked(
     }
 }
 
-/// Rejecting all prefills leaves decodes unchecked, so a later hold may still need the rule.
 #[test]
 fn a_demanding_pair_that_reads_a_standing_cell_reads_no_clock_at_its_hold() {
     use super::super::super::pair::Ahead;
@@ -498,7 +482,6 @@ fn a_demanding_pair_that_reads_a_standing_cell_reads_no_clock_at_its_hold() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// For a pair's own hard demand, `kept_held` needs whole lists and proof every worker qualifies.
 #[test]
 fn a_demand_every_worker_meets_is_held_as_a_request_that_states_none() {
     use super::super::super::pair::{kept_held, Ahead};
@@ -528,8 +511,6 @@ fn a_demand_every_worker_meets_is_held_as_a_request_that_states_none() {
         ..PlaceRequest::of(MODEL, WorkerLists::Pair(pair))
     };
     let mut call = Call::default();
-    // Missing records or a failed demand leave filtering to the hold. In either case,
-    // `kept_held` neither builds the records nor starts the budget clock.
     let sent_on = kept_held(engine.loaded(), &demanding, &pair, &mut call).is_none();
     assert!(sent_on, "no decision has read the lists");
     let made = engine.loaded().members_kept(pair.prefill).is_some();

@@ -8,11 +8,6 @@ use crate::routers::{
 
 mod window_rows;
 
-/// Only multimodal vLLM EPD owns EC state absent from its retained plan.
-/// The plan's kind, its media and the handoff kind each decide it
-/// alone: a text-only plan encoded nothing, a rendezvous handoff keeps
-/// its rooms across a re-selected pair, and no handoff has nothing to
-/// replay.
 #[test]
 fn only_an_epd_plan_with_media_under_a_push_handoff_replays_a_replica_bound_handoff() {
     use smg_grpc_client::{tokenspeed_proto, vllm_proto};
@@ -53,8 +48,6 @@ fn only_an_epd_plan_with_media_under_a_push_handoff_replays_a_replica_bound_hand
     }
 }
 
-/// The status of a failure a stage reports and the code of its JSON
-/// error object.
 async fn failure_shape(failure: axum::response::Response) -> (http::StatusCode, String) {
     let status = failure.status();
     let body = axum::body::to_bytes(failure.into_body(), usize::MAX)
@@ -68,8 +61,6 @@ async fn failure_shape(failure: axum::response::Response) -> (http::StatusCode, 
     (status, code)
 }
 
-/// The failure a read of a missing output reports (the outputs have no
-/// `Debug` to `expect_err` against).
 fn failure_of<T>(read: Result<T, axum::response::Response>) -> axum::response::Response {
     match read {
         Ok(_) => panic!("the output was there"),
@@ -77,10 +68,6 @@ fn failure_of<T>(read: Result<T, axum::response::Response>) -> axum::response::R
     }
 }
 
-/// A disaggregated selection's wire is the prefill side's, which builds
-/// the request: a direct-ZMQ prefill worker pins the plan to the ZMQ wire
-/// of the pair's runtime whatever the decode side's transport, and a gRPC
-/// prefill worker to gRPC.
 #[test]
 fn a_disaggregated_selections_wire_is_the_prefill_sides() {
     use smg_worker::identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType};
@@ -387,10 +374,6 @@ fn completion_preparation_routes_by_first_item_or_joined_text() {
     assert_eq!(batch.token_ids(), &[0]);
 }
 
-/// `token_ids()` is deliberately a single-item routing-affinity proxy
-/// (see the test above), but a batched Completion's real input cost is
-/// every prompt in the batch -- `total_input_token_count()` must sum
-/// them all, not just echo the first item like `token_ids()` does.
 #[test]
 fn total_input_token_count_sums_every_batched_completion_item() {
     let batch = PreparationOutput::Completion {
@@ -407,19 +390,13 @@ fn total_input_token_count_sums_every_batched_completion_item() {
         joined_routing_text: Some("short much longer prompt".to_string()),
     };
 
-    // The routing proxy only ever sees the first item...
     assert_eq!(batch.token_ids().len(), 1);
-    // ...but reservation accounting must see the whole batch's cost.
     assert_eq!(batch.total_input_token_count(), 6);
 
     let scalar = completion_prep(&["hello"], None);
     assert_eq!(scalar.total_input_token_count(), scalar.token_ids().len());
 }
 
-/// The context window bounds each engine request, and a batched
-/// Completion dispatches one per prompt: the length check must see the
-/// longest item, not the batch total (which would reject a batch of
-/// short prompts) nor the first item (which would miss a long later one).
 #[test]
 fn max_input_token_count_is_the_longest_batched_completion_item() {
     let batch = PreparationOutput::Completion {
@@ -453,9 +430,6 @@ fn max_input_token_count_is_the_longest_batched_completion_item() {
     assert_eq!(empty.max_input_token_count(), 0);
 }
 
-/// An embedding batch goes to the engine one input per call, so the
-/// window applies to its longest input: neither the first alone (which
-/// would let a long later input through) nor their sum.
 #[test]
 fn max_input_token_count_is_the_longest_embedding_input() {
     let batch = PreparationOutput::Embedding {
@@ -488,8 +462,6 @@ fn batch_execution_plan_reports_shared_id_and_kind_label() {
     assert_eq!(plan.mode_label(), "prefill_decode");
 }
 
-/// The ids a retry routes by, per plan shape: what the first selection
-/// used (a batch's first prompt), and none for a prompt that went as text.
 #[test]
 fn a_retry_routes_by_the_plans_prompt_ids_whatever_the_plans_shape() {
     use smg_grpc_client::vllm_proto as vllm;
@@ -557,6 +529,84 @@ fn a_retry_routes_by_the_plans_prompt_ids_whatever_the_plans_shape() {
 }
 
 #[test]
+fn a_plans_total_input_token_count_sums_every_prompt_whatever_its_shape() {
+    use smg_grpc_client::vllm_proto as vllm;
+    let tokenized = |ids: &[u32]| {
+        ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+            request_id: "r".to_string(),
+            input: Some(vllm::generate_request::Input::Tokenized(
+                vllm::TokenizedInput {
+                    original_text: String::new(),
+                    input_ids: ids.to_vec(),
+                },
+            )),
+            ..Default::default()
+        }))
+    };
+    let as_text = ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
+        request_id: "r".to_string(),
+        input: Some(vllm::generate_request::Input::Text("as text".to_string())),
+        ..Default::default()
+    }));
+    let embed = |ids: &[u32]| {
+        ProtoEmbedRequest::Vllm(Box::new(vllm::EmbedRequest {
+            tokenized: Some(vllm::TokenizedInput {
+                original_text: String::new(),
+                input_ids: ids.to_vec(),
+            }),
+            ..Default::default()
+        }))
+    };
+    let batch = |requests: Vec<ProtoGenerateRequest>| ExecutionPlan::Batch {
+        kind: ExecutionPlanKind::Single,
+        shared_request_id: "b".to_string(),
+        requests,
+    };
+    let embed_batch = |requests: Vec<ProtoEmbedRequest>| ExecutionPlan::EmbedBatch {
+        shared_request_id: "eb".to_string(),
+        requests,
+    };
+    let cases: [(&str, ExecutionPlan, usize); 9] = [
+        (
+            "a single request",
+            ExecutionPlan::generate(ExecutionPlanKind::Single, tokenized(&[1, 2, 3])),
+            3,
+        ),
+        (
+            "a single request that went as text",
+            ExecutionPlan::generate(ExecutionPlanKind::Single, as_text),
+            0,
+        ),
+        (
+            "prefill-decode",
+            ExecutionPlan::generate(ExecutionPlanKind::PrefillDecode, tokenized(&[6, 7])),
+            2,
+        ),
+        (
+            "encode-prefill-decode",
+            ExecutionPlan::generate(ExecutionPlanKind::EncodePrefillDecode, tokenized(&[7])),
+            1,
+        ),
+        ("an embed request", ExecutionPlan::embed(embed(&[4, 5])), 2),
+        (
+            "a batch: sum of every prompt",
+            batch(vec![tokenized(&[8, 9]), tokenized(&[10, 11, 12])]),
+            5,
+        ),
+        ("an empty batch", batch(Vec::new()), 0),
+        (
+            "an embed batch: sum of every input",
+            embed_batch(vec![embed(&[1, 2]), embed(&[3, 4, 5])]),
+            5,
+        ),
+        ("an empty embed batch", embed_batch(Vec::new()), 0),
+    ];
+    for (shape, plan, expected) in cases {
+        assert_eq!(plan.total_input_token_count(), expected, "{shape}");
+    }
+}
+
+#[test]
 fn load_guards_report_completion_for_each_side_they_hold() {
     use smg_worker::identity::basic::{RequestCompletionSink, WorkerType};
 
@@ -590,7 +640,6 @@ fn load_guards_report_completion_for_each_side_they_hold() {
         worker.set_completion_sink(Some(Arc::clone(&sink)));
     }
 
-    // The regular gRPC path: one guard, one completion when the stream ends.
     drop(LoadGuards::new(
         &WorkerSelection::Single {
             worker: Arc::clone(&single).into(),
@@ -599,8 +648,6 @@ fn load_guards_report_completion_for_each_side_they_hold() {
     ));
     assert_eq!(spy.0.lock().unwrap().as_slice(), ["grpc://single"]);
 
-    // The disaggregated path: the decode side completes with the guards,
-    // the prefill side with its own guard when the prefill phase ends.
     let guards = LoadGuards::new(&pd_selection(&prefill, &decode), None);
     let prefill_guard = PrefillLoadGuard::Unbounded {
         _guard: WorkerLoadGuard::with_key(Arc::clone(&prefill), None),
@@ -616,7 +663,6 @@ fn load_guards_report_completion_for_each_side_they_hold() {
         Some("grpc://decode")
     );
 
-    // A batched fan-out reports once per sub-request.
     let before = spy.0.lock().unwrap().len();
     drop(LoadGuards::scaled(
         &WorkerSelection::Single {
@@ -628,12 +674,9 @@ fn load_guards_report_completion_for_each_side_they_hold() {
     assert_eq!(spy.0.lock().unwrap().len(), before + 3);
 }
 
-/// The handle on a request's end is asked of its guard under whatever
-/// rides with the guards: the dispatch's upstream span, an admission
-/// claim. A request told through that handle hears its outcome.
 #[test]
 fn the_guards_hand_a_requests_end_under_what_rides_with_them() {
-    use smg_worker::identity::basic::WorkerType;
+    use smg_worker::identity::basic::{ConnectionMode, WorkerType};
 
     use crate::routers::{
         common::{
@@ -643,13 +686,13 @@ fn the_guards_hand_a_requests_end_under_what_rides_with_them() {
         grpc::backend_client::BasicWorkerBuilder,
     };
 
-    // A ride takes the guards and hands them back under itself.
     type Ride = Box<dyn FnOnce(LoadGuards) -> LoadGuards>;
 
     let window = [("max_running_requests".to_string(), "1".to_string())];
     let windowed: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new("grpc://windowed")
             .worker_type(WorkerType::Decode)
+            .connection_mode(ConnectionMode::Grpc)
             .labels(window.into_iter().collect())
             .build(),
     );
@@ -687,9 +730,6 @@ fn the_guards_hand_a_requests_end_under_what_rides_with_them() {
     }
 }
 
-/// The client-shape mismatch answers an executor takes from the
-/// selection: one status and code per shape, whichever executor asks;
-/// a selection of the asked shape hands its clients out.
 #[tokio::test]
 async fn a_selection_of_the_other_shape_answers_the_mismatch() {
     let (url, server) = mock_engine("test-model").await;
@@ -725,9 +765,8 @@ async fn a_selection_of_the_other_shape_answers_the_mismatch() {
     server.abort();
 }
 
-/// The dispatch context, boxed once per request, fits the allocator's
-/// 2,560-byte class on 64-bit targets. A field that grows the context past
-/// the class needs its own read.
+/// The dispatch context is boxed once per request and must fit the allocator's 2,560-byte size
+/// class on 64-bit targets.
 #[test]
 fn the_dispatch_context_fits_its_class() {
     assert!(

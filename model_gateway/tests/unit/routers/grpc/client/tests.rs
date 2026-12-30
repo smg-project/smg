@@ -127,9 +127,6 @@ async fn a_retained_grpc_client_cannot_abort_after_its_pool_revokes_plaintext() 
     }
 }
 
-/// The predicate and the connect name the same runtimes. A connect
-/// with a wire dials, and nothing listens here. A connect with none
-/// refuses the name ahead of the dial.
 #[tokio::test]
 async fn the_client_has_a_wire_for_each_runtime_its_connect_takes() {
     let all = [
@@ -155,10 +152,6 @@ async fn the_client_has_a_wire_for_each_runtime_its_connect_takes() {
     }
 }
 
-/// On the gRPC SGLang lane, `first_token_grammar` clears `require_reasoning`
-/// at build time (mirroring the ZMQ SGLang lane in `backend_client.rs`), while
-/// leaving `require_reasoning` intact when the grammar is not led from the
-/// first token.
 #[tokio::test]
 async fn sglang_grpc_build_clears_require_reasoning_for_first_token_grammar() {
     let (url, server) = mock_engine("test-model").await;

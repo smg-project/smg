@@ -43,8 +43,6 @@ fn the_default_policy_serializes_without_a_tenant_key() {
 
 #[test]
 fn misspelled_field_is_rejected_not_silently_ignored() {
-    // `tenant:` typo'd for `tenants:` -- without deny_unknown_fields
-    // this silently falls back to an empty tenants list.
     let raw = "default_policy:\n  tokens_per_minute: 1000\n  requests_per_minute: 60\ntenant:\n  - tenant_key: auth:team-red\n    tokens_per_minute: 5000\n    requests_per_minute: 300\n";
     assert!(serde_yaml::from_str::<RateLimitYaml>(raw).is_err());
 }
@@ -105,8 +103,6 @@ fn tenant_padded_key_rejected() {
 
 #[test]
 fn tenant_non_canonical_key_rejected() {
-    // Bare tenant_id, missing the auth:/header:/ip: prefix a real
-    // resolved key always has.
     for tenant_key in ["team-red", "auth:", "ip:not-an-ip", "tenant:team-red"] {
         let yaml = RateLimitYaml {
             default_policy: policy(None, 1000, 60),

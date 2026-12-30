@@ -1,6 +1,3 @@
-//! What a request costs the controller when more gateways share one load:
-//! the leader's CPU time for each answered request at 1, 4 and 16 gateways.
-
 use std::{
     fs::File,
     io::{self, Write},
@@ -15,18 +12,11 @@ use crate::{
     load::Load,
 };
 
-/// Each count runs twice, in turned order: 1, 4, 16, 16, 4, 1.
 const GATEWAYS: [usize; 3] = [1, 4, 16];
 const WORKERS: usize = 16;
-/// The spec sets no limit, so no request waits: at 400 a second a worker
-/// runs a quarter of a request on average.
 const HOLD: Duration = Duration::from_millis(10);
 const WARM: Duration = Duration::from_secs(5);
-/// A run's controller pair, gateway starts, load drains and stops, with
-/// room for a loaded machine.
 const STARTS_AND_STOPS: Duration = Duration::from_secs(25);
-/// Every count runs the same loads, dealt round its gateways, so that only
-/// the gateways differ; each sends at a sixteenth of the rate.
 const LOADS: usize = 16;
 /// Linux counts a process's CPU time in ticks of 1/100 s on x86 and Arm.
 const TICK_NANOS: u64 = 10_000_000;
@@ -42,8 +32,6 @@ bindings:
     profile: round_robin
 "#;
 
-/// The total rate split over the gateways, and the length of the idle and
-/// of the loaded window.
 struct Mode {
     name: &'static str,
     rate: u32,
@@ -61,7 +49,6 @@ impl Mode {
         } else {
             Self {
                 name: "fast",
-                // 200 does not split evenly over 16 loads.
                 rate: 192,
                 window: Duration::from_secs(10),
             }
@@ -74,8 +61,6 @@ impl Mode {
     }
 }
 
-/// One count of gateways over one window: the requests the controller
-/// decided, and those the gateways placed without it.
 struct Run {
     gateways: usize,
     leader_nanos: u64,
@@ -88,9 +73,6 @@ struct Run {
 impl Run {
     const HEADER: &str = "gateways\trun\tleader_cpu_ns\tbackground_cpu_ns\tdecided\talone\tcpu_us_a_request\tstandby_cpu_ns";
 
-    /// Charges the requests the controller decided with the leader's CPU
-    /// beyond its idle rate over the loaded window. Refuses a run that leaves
-    /// them none, so that no cost or ratio read is zero, negative or infinite.
     fn new(
         gateways: usize,
         idle: &Spent,
@@ -139,7 +121,6 @@ impl Run {
 #[ignore = "needs the smg program built with the test's profile: cargo build --release -p smg, then cargo test --release"]
 async fn what_a_request_costs_the_controller_at_1_4_and_16_gateways() {
     let mode = Mode::from_env();
-    // Kept whether the case passes or not: it holds the table of runs.
     let mut dir = tempfile::tempdir().expect("a temp dir");
     dir.disable_cleanup(true);
     let logs = dir.path();
@@ -195,9 +176,6 @@ fn results(runs: &[Run]) {
     .expect("stdout");
 }
 
-/// Starts the fleet, then measures each count of gateways in turn, as
-/// `GATEWAYS` and then reversed, each run in `logs/run-<n>`. Each run's row
-/// goes to `logs/runs.tsv` as the run ends.
 async fn measured(mode: &Mode, logs: &Path) -> Vec<Run> {
     let workers = Fleet::start(WORKERS, HOLD, logs)
         .await
@@ -218,8 +196,6 @@ async fn measured(mode: &Mode, logs: &Path) -> Vec<Run> {
     runs
 }
 
-/// One run on a controller pair of its own, so that no gateway of an
-/// earlier run is still present in its window.
 async fn run(workers: &Fleet, count: usize, mode: &Mode, dir: &Path) -> Run {
     // The controllers watch their spec's folder: a gateway's log there would
     // wake the leader at each request.
@@ -240,18 +216,12 @@ async fn run(workers: &Fleet, count: usize, mode: &Mode, dir: &Path) -> Run {
     measure(&gateways, &cpu, mode).await
 }
 
-/// Warms the gateways, then reads the leader's CPU time over an idle
-/// window and over one window of the mode's rate, and the requests the
-/// controller decided in it.
 async fn measure(gateways: &[Gateway], cpu: &[ProcessCpu; 2], mode: &Mode) -> Run {
     let count = gateways.len();
     let warm = loaded(gateways, mode.rate).await;
     time::sleep(WARM).await;
     answered(warm, count).await;
-    // With no request in flight, the reads at both ends of the window
-    // count the same requests.
     let decided_before = decisions(gateways).await;
-    // The leader's load polls and lease renewals, which no request causes.
     let at_rest = Reading::of(cpu);
     time::sleep(mode.window).await;
     let before = Reading::of(cpu);
@@ -272,7 +242,6 @@ async fn measure(gateways: &[Gateway], cpu: &[ProcessCpu; 2], mode: &Mode) -> Ru
     for (gateway, (start, end)) in decided_before.iter().zip(&decided_after).enumerate() {
         let by_controller = end.by_controller() - start.by_controller();
         let by_itself = end.alone() - start.alone();
-        // `loaded` deals the loads round the gateways in order.
         let dealt: u64 = by_load.iter().skip(gateway).step_by(count).sum();
         assert_eq!(
             by_controller + by_itself,
@@ -283,8 +252,6 @@ async fn measure(gateways: &[Gateway], cpu: &[ProcessCpu; 2], mode: &Mode) -> Ru
         alone += by_itself;
     }
     let answered: u64 = by_load.iter().sum();
-    // A gateway places a request itself when the controller's answer comes
-    // late; the leader's CPU is divided by the requests it decided.
     assert!(
         alone * 1000 <= answered,
         "{alone} of {answered} requests at {count} gateways placed without the controller"
@@ -299,7 +266,6 @@ async fn measure(gateways: &[Gateway], cpu: &[ProcessCpu; 2], mode: &Mode) -> Ru
     .expect("a run that leaves its requests some of the leader's CPU")
 }
 
-/// Both controllers' CPU time at one moment, the leader's first.
 struct Reading {
     nanos: [u64; 2],
     at: Instant,
@@ -325,15 +291,11 @@ impl Reading {
     }
 }
 
-/// The CPU time both controllers spent between two readings, and the time
-/// between them.
 struct Spent {
     nanos: [u64; 2],
     elapsed: Duration,
 }
 
-/// Starts `count` gateways under the controllers, one at a time, each
-/// logging to `<dir>/gateway-<n>.log`.
 async fn started(
     controllers: &Controllers,
     workers: &Fleet,
@@ -350,8 +312,6 @@ async fn started(
     gateways
 }
 
-/// `LOADS` loads at an even share of `rate`, dealt round the gateways and
-/// started one send apart so that their sends interleave evenly.
 async fn loaded(gateways: &[Gateway], rate: u32) -> Vec<Load> {
     let loads = u32::try_from(LOADS).expect("a small count");
     assert_eq!(
@@ -369,8 +329,6 @@ async fn loaded(gateways: &[Gateway], rate: u32) -> Vec<Load> {
     started
 }
 
-/// Stops the loads at once and counts each one's requests, in the loads'
-/// order, once all are answered.
 async fn answered(loads: Vec<Load>, count: usize) -> Vec<u64> {
     let mut stopping = JoinSet::new();
     for (n, load) in loads.into_iter().enumerate() {
@@ -400,7 +358,6 @@ async fn decisions(gateways: &[Gateway]) -> Vec<Decisions> {
     decisions
 }
 
-/// The CPU time of a controller process, its exited threads included.
 struct ProcessCpu {
     stat: PathBuf,
 }
@@ -418,9 +375,6 @@ impl ProcessCpu {
     }
 }
 
-/// `utime` plus `stime` of a `/proc/<pid>/stat` line, which keep the time
-/// of threads that ended. An exited child keeps a readable line, its times
-/// frozen, until the bed reaps it.
 fn cpu_ticks(stat: &str) -> Result<u64, String> {
     // The command's name may hold spaces and parentheses; the state follows it.
     let (_, fields) = stat.rsplit_once(") ").ok_or("no command name")?;
@@ -467,7 +421,6 @@ fn a_run_charges_its_requests_the_leaders_cpu_beyond_its_idle_rate() {
     let idle = spent(200, 10_000);
     let cases = [
         (spent(400, 10_000), 1_000, Some(200.0)),
-        // A quarter longer than the idle window, a quarter more at its rate.
         (spent(450, 12_500), 1_000, Some(200.0)),
         (spent(200, 10_000), 1_000, None),
         (spent(150, 10_000), 1_000, None),

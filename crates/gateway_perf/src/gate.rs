@@ -1,19 +1,11 @@
-//! The verdict rule of `scripts/bench_gate.py`, applied to a run's results: a gated id
-//! regresses only when its change is worse than the threshold AND every head repeat is
-//! worse than every base repeat; a change beyond the threshold whose repeats overlap is
-//! suspect, never a failure; an id no gate pattern matches is reported, never failed; a
-//! pattern that fails at match time is an error, never a skipped gate.
-//! The gate file is the same TOML (`repeats`, `filter`, `bench_args`, `[[gate]]` with
-//! `pattern`, `threshold`, `note`), checked the same way; the patterns are matched by
-//! `fancy-regex`, which takes the look-around the Python patterns use to exclude a
-//! renamed id from a group (`^(?!latency/encode_4KB$)(encode_throughput|latency)/`).
+//! The verdict rule, the gate file's checks and the table must match `scripts/bench_gate.py`.
 
 use std::{fs, path::Path};
 
 use anyhow::{anyhow, bail, Context, Result};
 use fancy_regex::Regex;
 
-use crate::{cells::Results, median, py_float, py_g, report::per_side, round3};
+use crate::{median, py_float, py_g, report::per_side, results::Results, round3};
 
 #[derive(Clone, Debug)]
 pub struct Gate {
@@ -35,9 +27,8 @@ impl Gate {
         })
     }
 
-    /// Whether the pattern matches the id. A look-around or back-reference pattern can
-    /// fail at match time (past the backtracking limit); that is an error naming the
-    /// pattern and the id, never a miss, because a miss would skip the gate.
+    /// A look-around or back-reference pattern can fail at match time (past the backtracking
+    /// limit); that is an error, never a miss, because a miss would skip the gate.
     pub fn matches(&self, bench_id: &str) -> Result<bool> {
         self.regex
             .is_match(bench_id)
@@ -54,7 +45,6 @@ pub struct Gates {
 }
 
 impl Gates {
-    /// The first gate whose pattern matches wins; None means report only.
     pub fn threshold_for(&self, bench_id: &str) -> Result<Option<&Gate>> {
         for gate in &self.gates {
             if gate.matches(bench_id)? {
@@ -68,10 +58,6 @@ impl Gates {
 const GATE_FILE_KEYS: [&str; 4] = ["repeats", "filter", "bench_args", "gate"];
 const GATE_ENTRY_KEYS: [&str; 3] = ["pattern", "threshold", "note"];
 
-/// The gate file, checked: an unknown key, a value of the wrong type, a `[[gate]]`
-/// without `pattern` or `threshold`, a pattern or filter that does not compile, a
-/// threshold outside (0, 1) or a repeat count under 1 is an error (exit 2, a usage
-/// error), never a silent default.
 pub fn load_gates(path: &Path) -> Result<Gates> {
     let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     parse_gates(&text).map_err(|err| anyhow!("{}: {err}", path.display()))
@@ -169,7 +155,6 @@ pub fn parse_gates(text: &str) -> Result<Gates> {
     Ok(gates)
 }
 
-/// One id's two samples and its verdict.
 #[derive(Clone, Debug)]
 pub struct Row {
     pub bench_id: String,
@@ -188,10 +173,8 @@ impl Row {
         median(&self.pr)
     }
 
-    /// The relative change of the medians against the base median's magnitude (an
-    /// idle-subtracted count can sit below zero: a rise stays a rise); None without both
-    /// sides, or when the base median is zero (a count that was zero before: the absolute
-    /// values tell).
+    /// The change is against the base median's magnitude, since an idle-subtracted count can sit
+    /// below zero; None when the base median is zero.
     pub fn change(&self) -> Option<f64> {
         let (bm, pm) = (self.base_median()?, self.pr_median()?);
         if bm == 0.0 {
@@ -200,7 +183,6 @@ impl Row {
         Some((pm - bm) / bm.abs())
     }
 
-    /// The larger of the two sides' (max - min) / |median|: the noise of this job.
     pub fn spread(&self) -> Option<f64> {
         let mut spreads = Vec::new();
         for values in [&self.base, &self.pr] {
@@ -220,7 +202,6 @@ impl Row {
         spreads.into_iter().reduce(f64::max)
     }
 
-    /// Every pull-request run worse than every base run (or the reverse).
     pub fn separated(&self) -> bool {
         if self.base.is_empty() || self.pr.is_empty() {
             return false;
@@ -265,9 +246,6 @@ pub fn judge(row: &Row) -> String {
         return "report only".to_string();
     };
     let Some(change) = row.change() else {
-        // A zero base median: the absolute head values tell. Above zero, every head
-        // run above every base run is a regression and an overlap is suspect, as for a
-        // change beyond the threshold; below zero and separated, an improvement.
         let pm = row.pr_median().unwrap_or(0.0);
         if pm > 0.0 {
             return if row.separated() {
@@ -328,9 +306,6 @@ fn fmt_time(ns: f64, unit_ns: f64) -> String {
     format!("{} {unit}", py_g(ns / scale, 4))
 }
 
-/// A criterion median is nanoseconds and is scaled to a time unit; a results file
-/// that names its own `unit` (an empty string for a bare count: the ids then carry the
-/// unit in their names) prints its values as they are, with that unit.
 fn fmt_value(value: f64, unit_ns: f64, unit: Option<&str>) -> String {
     match unit {
         None => fmt_time(value, unit_ns),
@@ -367,7 +342,6 @@ fn py_list(values: &[f64]) -> String {
     format!("[{}]", items.join(", "))
 }
 
-/// The verdict table, as `bench_gate.py` prints it.
 pub fn markdown(results: &Results, rows: &[Row]) -> String {
     let repeats = results.repeats;
     let unit = results.unit.as_deref();
@@ -449,8 +423,6 @@ pub fn markdown(results: &Results, rows: &[Row]) -> String {
     lines.join("\n") + "\n"
 }
 
-/// The verdict table over a run's results (report only without a gate file); returns
-/// the markdown and the exit code the gate would give.
 pub fn gate_report(results: &Results, gates_path: Option<&Path>) -> Result<(String, i32)> {
     let gates = match gates_path {
         Some(path) => load_gates(path)?,

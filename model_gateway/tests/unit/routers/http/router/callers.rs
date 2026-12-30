@@ -1,7 +1,3 @@
-//! `callers_engine_on` gives one tenant its own profile. For other callers, bands above
-//! `default` select `high`. The routes here pass caller identity separately from charging.
-//! Without tenant metadata, transcription, streamed relay and realtime setup state no caller.
-
 use openai_protocol::model_card::ModelCard;
 use serde_json::json;
 use smg_worker::test_support::no_health_check;
@@ -27,7 +23,6 @@ use crate::{
 
 const MODEL: &str = "m";
 
-/// Try each request once so the profile record reflects one attempt.
 async fn router_over(paths: &[&str]) -> (Router, Said) {
     let (url, _hits) = fixed_status_upstream(paths, StatusCode::OK).await;
     let worker = BasicWorkerBuilder::new(&url)
@@ -130,7 +125,6 @@ async fn a_transcription_is_decided_by_the_binding_its_caller_names() {
     }
 }
 
-/// Streamed requests rely on tenant resolution because the relay parses no body.
 #[tokio::test]
 async fn a_streamed_request_states_the_caller_its_tenant_resolution_left() {
     let (url, _captured) = spawn_capture_stub("application/json", "{}").await;
@@ -168,7 +162,6 @@ async fn realtime_router() -> (Router, Said) {
     (router, said)
 }
 
-/// Selection looks up metadata at decision time and reads priority even when metadata is absent.
 #[tokio::test]
 async fn a_realtime_set_up_is_decided_by_the_binding_its_caller_names() {
     let (router, said) = realtime_router().await;
@@ -210,7 +203,6 @@ async fn a_rest_set_up_states_the_caller_its_handler_lent() {
     }
 }
 
-/// The SDP check accepts a session and SHA-256 fingerprint without media.
 const OFFER: &str = concat!(
     "v=0\r\no=- 1 0 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n",
     "a=fingerprint:sha-256 ",
@@ -218,7 +210,6 @@ const OFFER: &str = concat!(
     "10:11:12:13:14:15:16:17:18:19:1A:1B:1C:1D:1E:1F\r\n",
 );
 
-/// Match the request extensions left by tenant resolution.
 fn set_up_request(tenant: Option<&str>, body: &'static str) -> Request<Body> {
     let offer = Request::builder().header("content-type", "application/sdp");
     let mut request = offer.body(Body::from(body)).unwrap();
@@ -228,7 +219,6 @@ fn set_up_request(tenant: Option<&str>, body: &'static str) -> Request<Body> {
     request
 }
 
-/// Here the WebSocket setup lacks credentials, so it fails after worker selection.
 #[tokio::test]
 async fn a_set_up_on_a_socket_states_the_caller_its_request_holds() {
     let (router, said) = realtime_router().await;
@@ -239,7 +229,6 @@ async fn a_set_up_on_a_socket_states_the_caller_its_request_holds() {
     }
 }
 
-/// WebRTC validates the offer before looking up the caller.
 #[tokio::test]
 async fn a_set_up_by_an_offer_states_the_caller_its_request_holds() {
     let (router, said) = realtime_router().await;
@@ -275,7 +264,6 @@ async fn a_handlers_taken_meta_leaves_the_request() {
     }
 }
 
-/// Only Linux and macOS build the controller.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod under_controller {
     use std::collections::BTreeSet;
@@ -292,19 +280,17 @@ mod under_controller {
         observability::cache_trace,
     };
 
-    /// Allow extra time for a controller placement on busy machines.
     const WITHIN: Duration = Duration::from_secs(20);
 
-    /// `x-tier: talk` keys the ring by `x-talk`. Other chats use `x-chat`.
     const KEYED: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
-        "view":{"headers":["x-tier","x-talk","x-chat"]},
-        "profiles":{"ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"}},
-        "sessions":{"talk":{"sticky_header":"x-talk","inflight_cap":65535},
-                    "chat":{"sticky_header":"x-chat","inflight_cap":65535}},
+        "view":{"headers":["x-tier","x-talk","x-chat"],"routing_key":{"sources":[{"header":"x-talk"}]}},
+        "profiles":{"ring":{"filter":["healthy"],"score":["consistent-hash"],"pick":"best"},
+                    "turns":{"filter":["healthy"],"pick":"round-robin"}},
+        "sessions":{"talk":{"inflight_cap":65535}},
         "bindings":[
             {"match":{"model":"*","header":{"name":"x-tier","values":["talk"]}},
              "profile":"ring","sessions":"talk"},
-            {"match":{"model":"*"},"profile":"ring","sessions":"chat"}]}"#;
+            {"match":{"model":"*"},"profile":"turns"}]}"#;
 
     fn stating(
         tier: Option<&'static str>,
@@ -322,7 +308,6 @@ mod under_controller {
         stated
     }
 
-    /// For a placed chat, the selection row names the worker and `policy` identifies the placer.
     async fn traced_chat(router: &Router, headers: Option<&HeaderMap>) -> (StatusCode, Vec<Value>) {
         let written = json!({
             "model": MODEL,
@@ -345,8 +330,6 @@ mod under_controller {
         (worker.to_owned(), row["policy"] == "controller")
     }
 
-    /// `chat` must return one chat's result and whether the controller placed it. A late
-    /// answer leaves placement to the local engine, so try another chat.
     async fn the_controller_places<T, F>(chat: impl Fn() -> F) -> T
     where
         T: std::fmt::Debug,
@@ -368,7 +351,6 @@ mod under_controller {
         })
     }
 
-    /// The gateway must supply the matching binding's key. The controller derives none.
     #[tokio::test]
     async fn a_controller_places_a_chat_by_the_key_of_its_own_binding() {
         let spec: PolicySpec = serde_json::from_str(KEYED).expect("a policy spec");
@@ -386,33 +368,30 @@ mod under_controller {
             until("the controller's spec in force", in_force).await;
 
             let rows = [
-                (Some("talk"), "x-talk", "x-chat"),
-                (None, "x-chat", "x-talk"),
+                (Some("talk"), "x-talk", "x-chat", true),
+                (Some("talk"), "x-chat", "x-talk", false),
+                (None, "x-talk", "x-chat", false),
             ];
-            for (tier, own, other) in rows {
-                for (kept, varied) in [(own, other), (other, own)] {
-                    let mut keyed = BTreeSet::new();
-                    for n in 0..16 {
-                        let stated = stating(tier, kept, varied, n);
-                        let chat = || keyed_chat(&router, &stated);
-                        keyed.insert(the_controller_places(chat).await);
-                    }
-                    let row = format!("x-tier: {tier:?}, one value of {kept}");
-                    assert_eq!(keyed.len() == 1, kept == own, "{row}: {keyed:?}");
+            for (tier, kept, varied, one) in rows {
+                let mut keyed = BTreeSet::new();
+                for n in 0..16 {
+                    let stated = stating(tier, kept, varied, n);
+                    let chat = || keyed_chat(&router, &stated);
+                    keyed.insert(the_controller_places(chat).await);
                 }
+                let row = format!("x-tier: {tier:?}, one value of {kept}");
+                assert_eq!(keyed.len() == 1, one, "{row}: {keyed:?}");
             }
             assert!(link(&app).stands(), "the session stood throughout");
         };
         under_a_controller(&spec, case).await;
     }
 
-    /// Only priorities above `default` have a binding.
     const BANDS: &str = r#"{"apiVersion":"smg.policy/v1","generation":1,
         "tenants":{"*":{"max_priority":200}},
         "profiles":{"p":{"filter":["healthy"],"pick":"round-robin"}},
         "bindings":[{"match":{"model":"*","priority":{"min":1}},"profile":"p"}]}"#;
 
-    /// The flag is absent without a worker and true for controller placement.
     async fn banded_chat(
         router: &Router,
         class: Option<&'static str>,
@@ -423,8 +402,6 @@ mod under_controller {
         (status, placed.map(|row| row["policy"] == "controller"))
     }
 
-    /// The gateway sends the band from the priority header. Both engines use `BANDS`, so even
-    /// on fallback a chat without a matching plan gets 501.
     #[tokio::test]
     async fn a_chat_under_a_controller_is_taken_by_the_binding_its_band_names() {
         let spec: PolicySpec = serde_json::from_str(BANDS).expect("a policy spec");
