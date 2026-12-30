@@ -245,6 +245,8 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
   `smg_grand_central_decide_busy_total` holds those answers under `unspecified`.
   `smg_grand_central_worker_list_unproven` reads 1 meanwhile.
 
+- A `DecideRequest.mirror` ask answered by a decider updates neither `smg_grand_central_decide_busy_total` nor `smg_grand_central_decide_no_decision_total`.
+
 **`smg_policy_faults_total`.**
 This is the family an embedded gateway publishes.
 

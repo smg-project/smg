@@ -521,6 +521,10 @@ impl Reads {
         self.counts.record_busy(reason);
         wire::busy(id, self.lead.known_term(), reason)
     }
+
+    fn busy_uncounted(&self, id: Vec<u8>, reason: Reason) -> proto::DecideAnswer {
+        wire::busy(id, self.lead.known_term(), reason)
+    }
 }
 
 pub(crate) struct Job {
@@ -613,7 +617,8 @@ impl Shard {
     }
 
     fn submit(&self, job: Job, clock: &Clock) -> Option<(Refused, Job)> {
-        let admitted = self.backlog.try_admit(job.request.again(), || {
+        let retry = job.request.again() && !job.request.is_mirror();
+        let admitted = self.backlog.try_admit(retry, || {
             job.request
                 .budget()
                 .saturating_sub(clock().saturating_duration_since(job.received))
@@ -981,7 +986,12 @@ impl Deciding {
                 if caught {
                     self.fault_said();
                 }
-                wire::Decided::Frame(self.reads.busy(request.into_id(), reason))
+                let frame = if mirror {
+                    self.reads.busy_uncounted(request.into_id(), reason)
+                } else {
+                    self.reads.busy(request.into_id(), reason)
+                };
+                wire::Decided::Frame(frame)
             }
             Err(payload) => {
                 // A payload's own drop can panic and would unwind this thread with the request
@@ -1041,10 +1051,12 @@ impl Deciding {
         let term = lead.leading(now).ok_or(Reason::NotLeader)?;
         if request.says_more() {
             if request.has_text() {
-                counts.texts.fetch_add(1, Ordering::Relaxed);
+                if !request.is_mirror() {
+                    counts.texts.fetch_add(1, Ordering::Relaxed);
+                }
                 return Err(Reason::Unspecified);
             }
-            if request.again() {
+            if request.again() && !request.is_mirror() {
                 // Beside a lease's decode side the word reaches that side alone: a search by the
                 // id's fingerprint could end another request's lease.
                 match request.decode_of() {
@@ -1101,8 +1113,17 @@ impl Deciding {
             at_work.apply();
         }
         let (term, taken) = judged?;
+        if request.is_mirror() {
+            return store.deciding(|world| {
+                if world.spec().digest().is_none() {
+                    return Err(Reason::Unspecified);
+                }
+                let (seed, generation) = (taken.request.seed(), world.spec().generation());
+                let declined = shed(ShedReason::PolicyDeclined, BINDING, seed, generation);
+                Ok((term, declined, None))
+            });
+        }
         let entry = match request.phase() {
-            Phase::Single if request.is_mirror() => Entry::Mirror,
             Phase::Single => Entry::Single,
             Phase::Prefill => Entry::Prefill,
             Phase::Decode => match request.decode_of() {
@@ -1133,11 +1154,6 @@ impl Deciding {
                         (decision, filed, FiledBeside::Alone)
                     })
                 }
-                Entry::Mirror => {
-                    let (seed, generation) = (taken.request.seed(), world.spec().generation());
-                    let declined = shed(ShedReason::PolicyDeclined, BINDING, seed, generation);
-                    Ok((declined, Ok(None), FiledBeside::Alone))
-                }
                 Entry::Prefill => {
                     let theirs = (&mut *frames, loads, own);
                     prefill(store, world, objects, &taken, term, theirs, caught)
@@ -1158,9 +1174,7 @@ impl Deciding {
             backlog.record_service(since, service_ns);
             let (decision, filed, beside) = engine?;
             if matches!(filed, Ok(None)) && world.spec().digest().is_none() {
-                if !matches!(entry, Entry::Mirror) {
-                    counts.awaited.fetch_add(1, Ordering::Relaxed);
-                }
+                counts.awaited.fetch_add(1, Ordering::Relaxed);
                 return Err(Reason::Unspecified);
             }
             // The dispatch span counts from the first read, and under a millisecond left is none to
@@ -1182,13 +1196,9 @@ impl Deciding {
                             if over_no_worker(&decision) && store.list_unproven(now) {
                                 return Err(Reason::Unspecified);
                             }
-                            if !matches!(entry, Entry::Mirror) {
-                                world.front().count_answered(&decision);
-                            }
+                            world.front().count_answered(&decision);
                         }
-                        if !matches!(entry, Entry::Mirror) {
-                            world.spec().refusals().note_asked_overload(&decision);
-                        }
+                        world.spec().refusals().note_asked_overload(&decision);
                         Ok((term, decision, None))
                     }
                     Ok(Some(lease)) => Ok((
@@ -1234,7 +1244,7 @@ impl Deciding {
             Err(busy)
         };
         let answered = store.deciding(|world| {
-            if world.samples_decisions() && !matches!(entry, Entry::Mirror) {
+            if world.samples_decisions() {
                 self.shared.sampled(
                     (self.index, store.decision_slots()),
                     &mut self.sample_count,
@@ -1247,7 +1257,7 @@ impl Deciding {
             }
         })?;
         let stated = request.token_block_size();
-        if stated != 0 && !matches!(entry, Entry::Mirror) {
+        if stated != 0 {
             let (first, second) = self.frames.index_models(request.model());
             self.block_sizes
                 .check(first, stated, &self.shared.block_sizes);
@@ -1332,7 +1342,6 @@ fn over_no_worker(decision: &Decision) -> bool {
 #[derive(Clone, Copy)]
 enum Entry {
     Single,
-    Mirror,
     Prefill,
     Decode(LeaseId),
     DecodeAlone,

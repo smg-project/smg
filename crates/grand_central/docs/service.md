@@ -1169,10 +1169,10 @@ The call takes no principal.
   A client that never sends its id back leaves one pin a request, and a full table records no new key.
 
 - A single-phase frame can set `DecideRequest.mirror` on protocol 4 to ask for a worker of a binding's `shadow`.
-  A `Link` refuses `mirror` unsent below protocol 4 so an older controller never places a copy on the live side.
+  Both `Link` and `Client` refuse `mirror` unsent below protocol 4 so an older controller never places a copy on the live side.
 
-- Pairing `mirror` with another phase, `decode_later`, `decode_of`, `encode`, `named_profile` or `ticket` is out of range.
-  The controller still refuses `shadow` in its policy spec and declines a valid `mirror` ask under `binding`.
+- Pairing `mirror` with another phase, `decode_later`, `decode_of`, `encode`, `named_profile` or `ticket` is out of range, and `again` on a mirror ask reaches no live lease.
+  The controller still refuses `shadow` in its policy spec and declines a valid `mirror` ask under `binding` without touching live counters.
 
 **A request's end.**
 A `Completed` frame on `Session` ends the side of the lease it names.

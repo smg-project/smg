@@ -505,11 +505,6 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
         frame_ranges::named_profile(&request.named_profile)?;
         frame_ranges::canary_ring_positions(&request.canary_ring_positions)?;
         if request.mirror {
-            let phase = if request.encode.is_some() {
-                Phase::Prefill
-            } else {
-                phase
-            };
             frame_ranges::asked_mirror(phase, decode_of, ticket, later, &request.named_profile)?;
         }
         Ok(())

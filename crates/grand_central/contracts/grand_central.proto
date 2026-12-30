@@ -984,11 +984,12 @@ message DecideRequest {
   // under the copies' own pins, turns and sent-prefix record, with no
   // admission or rate limit. Valid on a single-phase frame that states no
   // `decode_later`, `decode_of`, `encode`, `named_profile` or `ticket`:
-  // any other frame is out of range, by this field. A host states it only
-  // on a session whose Welcome chose protocol 4 or later, and never decides
-  // a copy itself: a controller older than protocol 4 ignores the field and
-  // would place the copy on the live side. A controller that speaks
-  // protocol 4 reads it on a session of either version.
+  // any other frame is out of range, by this field. A frame's `again`
+  // reaches no live lease. A host states it only on a session whose Welcome
+  // chose protocol 4 or later, and never decides a copy itself: a controller
+  // older than protocol 4 ignores the field and would place the copy on the
+  // live side. A controller that speaks protocol 4 reads it on a session of
+  // either version.
   bool mirror = 16;
 }
 
