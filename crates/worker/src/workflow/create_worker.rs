@@ -96,8 +96,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             model_id
         };
 
-        let model_card = build_model_card(model_id, config, &labels, &settings.model_aliases);
-        let explicit_card_fields = config.models.find(model_id).map_or(
+        let worker_models = build_worker_models(model_id, config, &labels, &settings.model_aliases);
+        let primary = config.models.primary().filter(|card| card.id == model_id);
+        let explicit_card_fields = primary.map_or(
             ExplicitCardFields::empty(),
             ExplicitCardFields::from_operator_card,
         );
@@ -220,7 +221,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             .into_iter()
             .map(|dp| {
                 let mut builder: BasicWorkerBuilder = BasicWorkerBuilder::from_spec(spec.clone())
-                    .model(model_card.clone())
+                    .models(worker_models.clone())
                     .connection_mode(*connection_mode)
                     .engine_connector(host.engine_connector())
                     .runtime_type(runtime_type)
@@ -505,7 +506,8 @@ pub fn build_model_card(
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
     let name = config.redacted_url();
-    build_model_card_inner(model_id, config, labels, model_aliases, Some(&name))
+    let own = config.models.find(model_id);
+    build_model_card_inner(own, model_id, labels, model_aliases, Some(&name))
 }
 
 /// As [`build_model_card`], without logging skipped labels.
@@ -515,17 +517,34 @@ pub fn build_model_card_quiet(
     labels: &HashMap<String, String>,
     model_aliases: &HashMap<String, String>,
 ) -> ModelCard {
-    build_model_card_inner(model_id, config, labels, model_aliases, None)
+    let own = config.models.find(model_id);
+    build_model_card_inner(own, model_id, labels, model_aliases, None)
 }
 
-fn build_model_card_inner(
+fn build_worker_models(
     model_id: &str,
     config: &WorkerSpec,
     labels: &HashMap<String, String>,
     model_aliases: &HashMap<String, String>,
+) -> crate::worker::WorkerModels {
+    let name = config.redacted_url();
+    let enrich = |card, id| build_model_card_inner(card, id, labels, model_aliases, Some(&name));
+    let (first, rest) = config.models.all().split_first().unzip();
+    let primary = first.filter(|card| card.id == model_id);
+    std::iter::once(enrich(primary, model_id))
+        .chain(rest.into_iter().flatten().map(|c| enrich(Some(c), &c.id)))
+        .collect::<Vec<_>>()
+        .into()
+}
+
+fn build_model_card_inner(
+    operator_card: Option<&ModelCard>,
+    model_id: &str,
+    labels: &HashMap<String, String>,
+    model_aliases: &HashMap<String, String>,
     worker: Option<&str>,
 ) -> ModelCard {
-    let mut card = card_from_labels(config.models.find(model_id), model_id, labels, worker);
+    let mut card = card_from_labels(operator_card, model_id, labels, worker);
 
     // Attach each new alias once. The map names an alias once, so only the card's own
     // aliases (searched here) can repeat one.

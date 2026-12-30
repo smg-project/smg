@@ -800,6 +800,58 @@ fn model_alias_map_is_case_sensitive_and_skips_self_reference() {
     assert!(card.aliases.is_empty());
 }
 
+#[tokio::test]
+async fn create_local_worker_preserves_and_enriches_secondary_model_cards() {
+    let settings = RegistrationSettings {
+        model_aliases: alias_map(&[("alias-a", "model-a"), ("alias-b", "model-b")]),
+        ..registration_settings()
+    };
+    let host = ProbingHost::with_settings(settings, ScriptedConnector::default());
+    let mut spec = WorkerSpec::new("http://worker-multi:8000");
+    spec.models = WorkerModels::from(vec![
+        ModelCard::new("model-a").with_context_length(4096),
+        ModelCard::new("model-b")
+            .with_tool_parser("hermes")
+            .with_chat_template("/tpl/b.jinja"),
+    ]);
+    let mut data = local_data(spec, ConnectionMode::Http, Arc::clone(&host));
+    data.discovered_labels = labels_of(&[
+        ("context_length", "8192"),
+        ("tool_parser", "json"),
+        ("model_type", "llama"),
+        ("supports_vision", "true"),
+    ]);
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        CreateLocalWorkerStep.execute(&mut ctx).await.unwrap(),
+        StepResult::Success
+    );
+
+    let worker = &ctx.data.actual_workers.as_ref().unwrap()[0];
+    let cards = worker.models();
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].id, "model-a");
+    assert_eq!(cards[0].context_length, Some(4096));
+    assert_eq!(cards[0].tool_parser.as_deref(), Some("json"));
+    assert_eq!(cards[0].aliases, ["alias-a"]);
+    assert_eq!(cards[1].id, "model-b");
+    assert_eq!(cards[1].context_length, Some(8192));
+    assert_eq!(cards[1].tool_parser.as_deref(), Some("hermes"));
+    assert_eq!(cards[1].chat_template.as_deref(), Some("/tpl/b.jinja"));
+    assert_eq!(cards[1].hf_model_type.as_deref(), Some("llama"));
+    assert!(cards[1].model_type.supports_vision());
+    assert_eq!(cards[1].aliases, ["alias-b"]);
+    assert_eq!(
+        crate::registry::worker_model_ids(worker),
+        ["model-a", "model-b"]
+    );
+    let registry = WorkerRegistry::new();
+    registry.register(Arc::clone(worker)).unwrap();
+    assert_eq!(registry.get_by_model("model-a").len(), 1);
+    assert_eq!(registry.get_by_model("model-b").len(), 1);
+    assert_eq!(registry.get_by_model("alias-b").len(), 1);
+}
+
 #[test]
 fn zmq_request_timeout_takes_the_workers_pool_timeout_over_the_routers() {
     let mut spec = WorkerSpec::new("ipc:///tmp/smg-zmq/bound.ipc");
