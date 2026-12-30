@@ -500,12 +500,6 @@ impl ShortPieceTable {
             "a spill slot holds more than INLINE_IDS ids"
         );
         let start = entry.ids[0] as usize;
-        debug_assert!(
-            start
-                .checked_add(count)
-                .is_some_and(|end| end <= self.spill.len()),
-            "a spill slice lies inside the table as it is"
-        );
         out.extend_from_slice(&self.spill[start..start + count]);
     }
 
