@@ -545,38 +545,12 @@ mod tests {
             .as_array()
             .expect("fifteen slots")
             .clone();
-        for idx in [0, 1, 2, 3, 4, 5, 11, 12, 13, 14] {
+        for idx in [0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14] {
             assert_eq!(
                 cslots[idx]["content"]["elements"][3]["type"], "any_text",
                 "slot {idx} stays marker-safe any_text"
             );
         }
-        let record_item = &cslots[6]["content"]["elements"][4]["content"]["content"]["elements"][0];
-        assert_eq!(
-            record_item["type"], "tag",
-            "records items uses Python open object tag"
-        );
-        assert_eq!(record_item["begin"], "{", "records items opens with {{");
-        assert!(
-            record_item.to_string().contains(r#""begin":"["#),
-            "nested open object admits 2-level Python lists"
-        );
-        assert!(
-            record_item
-                .to_string()
-                .contains(r#""excludes":["\"","\\","\n","\r","</parameter>""#),
-            "open_python_string excludes markers"
-        );
-        let req_str = cslots[7].to_string();
-        assert!(
-            req_str.contains("'headers': ") && req_str.contains("'ref_open': "),
-            "request keeps nested open headers and ref_open: {req_str}"
-        );
-        assert_eq!(
-            cslots[8]["content"]["elements"][4]["content"]["elements"][0]["elements"][1]["begin"],
-            "[",
-            "nested open array uses Python list tag"
-        );
         assert_eq!(
             cslots[9]["content"]["elements"][4]["type"], "tag",
             "2-hop $ref array resolves to Python array tag"
@@ -620,10 +594,9 @@ mod tests {
             .expect("nested open forms grammar");
         let forms_str = nested_open_forms.payload_text();
         assert!(
-            forms_str.contains("'a': ")
-                && forms_str.contains("'b': ")
-                && forms_str.contains("'c': "),
-            "nested items:{{}}, additionalProperties:{{}}, minProperties:0 stay Python open containers: {forms_str}"
+            forms_str.contains(r#""type":"any_text""#)
+                && !forms_str.contains(r#""type":"json_schema""#),
+            "nested open containers fall back cleanly to marker-safe any_text: {forms_str}"
         );
 
         let mut four_open = value!({"type": "array", "items": true});
