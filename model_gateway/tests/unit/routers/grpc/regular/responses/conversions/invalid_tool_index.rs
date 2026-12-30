@@ -482,7 +482,7 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
     )
     .expect("interleaved converts");
     assert_eq!(chat_mid.messages.len(), idx_mid.len());
-    assert_eq!(idx_mid, vec![Some(0), Some(1), Some(4), Some(2), Some(5)]);
+    assert_eq!(idx_mid, vec![Some(0), Some(1), Some(2), Some(4), Some(5)]);
 
     let trailing_deferred: ResponsesRequest = serde_json::from_value(json!({
         "model": "custom-v32",
@@ -962,6 +962,38 @@ async fn responses_duplicate_hosted_output_blames_the_clients_output_index() {
     assert!(
         dup_client_err.contains("Invalid messages at 5:"),
         "duplicate client output must blame input 5, got: {dup_client_err}"
+    );
+
+    // Stored partial continuation: duplicate client output ahead of an unrelated stored MCP call
+    // blames the caller's duplicate at input 1 rather than the stored MCP call.
+    store_turn(
+        &ctx,
+        "resp_mcp_partial_dup",
+        &turn_1,
+        json!([
+            {"type": "function_call", "id": "fc_a", "call_id": "call_a", "name": "lookup",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "id": "fc_b", "call_id": "call_b", "name": "lookup",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "id": "fc_c", "call_id": "call_c", "name": "lookup",
+             "arguments": "{}", "status": "completed"},
+            mcp,
+        ]),
+    )
+    .await;
+    let partial_dup_err = responses_error_message(
+        &ctx,
+        model,
+        json!({
+            "model": model,
+            "previous_response_id": "resp_mcp_partial_dup",
+            "input": [fn_output("call_a"), fn_output("call_a")],
+        }),
+    )
+    .await;
+    assert!(
+        partial_dup_err.contains("Invalid messages at 1:"),
+        "stored partial duplicate must blame input 1, got: {partial_dup_err}"
     );
 }
 

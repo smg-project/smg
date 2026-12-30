@@ -949,8 +949,8 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
          <tool_output>c1</tool_output><tool_output>c2</tool_output><tool_output>a</tool_output>"
     );
 
-    // Interleaved hosted and client calls merge hosted results at their call positions while
-    // keeping client outputs in their supplied order.
+    // Interleaved hosted/client turns and turns with repeated call ids keep flush-before-outputs
+    // order (only trailing-hosted distinct-id turns defer behind client outputs).
     let user = serde_json::json!({"type": "message", "role": "user", "content": "Hi"});
     let interleaved = responses_to_chat(&items_request(
         "gpt-4o",
@@ -966,14 +966,7 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
     .expect("interleaved mixed turn converts");
     assert_eq!(
         describe_turn_messages(&interleaved.messages),
-        ["calls a,m,b", "a", "m", "b"]
-    );
-    assert_eq!(
-        process_chat_messages(&interleaved, &idless_tok, None)
-            .unwrap()
-            .text,
-        "<user>Hi<call>first</call><call>search</call><call>second</call>\
-         <tool_output>a</tool_output><tool_output>m</tool_output><tool_output>b</tool_output>"
+        ["calls a,m,b", "m", "a", "b"]
     );
     let two_between = responses_to_chat(&items_request(
         "gpt-4o",
@@ -990,7 +983,7 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
     .expect("two hosted calls between client calls convert");
     assert_eq!(
         describe_turn_messages(&two_between.messages),
-        ["calls a,m1,m2,b", "a", "m1", "m2", "b"]
+        ["calls a,m1,m2,b", "m1", "m2", "a", "b"]
     );
     let out_of_order = responses_to_chat(&items_request(
         "gpt-4o",
@@ -1006,7 +999,7 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
     .expect("interleaved turn with out-of-order client outputs converts");
     assert_eq!(
         describe_turn_messages(&out_of_order.messages),
-        ["calls a,m,b", "b", "m", "a"]
+        ["calls a,m,b", "m", "b", "a"]
     );
     let partial_first = responses_to_chat(&items_request(
         "deepseek-v3.2",
@@ -1015,7 +1008,23 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
     .expect("partial reply answering first client call converts");
     assert_eq!(
         describe_turn_messages(&partial_first.messages),
-        ["calls a,m,b", "a", "m"]
+        ["calls a,m,b", "m", "a"]
+    );
+    let repeated_client_with_mcp = responses_to_chat(&items_request(
+        "deepseek-v3.2",
+        serde_json::json!([
+            user.clone(),
+            call("x"),
+            call("x"),
+            mcp("m"),
+            {"type": "function_call_output", "call_id": "x", "output": "r1"},
+            {"type": "function_call_output", "call_id": "x", "output": "r2"}
+        ]),
+    ))
+    .expect("repeated client call id with trailing mcp converts");
+    assert_eq!(
+        tool_id_and_text(&repeated_client_with_mcp.messages),
+        [("m", "m"), ("x", "r1"), ("x", "r2")]
     );
     let hosted_first = responses_to_chat(&items_request(
         "gpt-4o",
@@ -1096,6 +1105,28 @@ fn shared_hosted_and_client_id_refuses_a_duplicate_output_and_keeps_every_call()
         describe_turn_messages(&generic_dup.messages),
         ["calls dup,dup,c2", "dup", "dup"]
     );
+    assert_eq!(
+        tool_id_and_text(&generic_dup.messages),
+        [("dup", "from_mcp"), ("dup", "from_client")]
+    );
+
+    let shared_ooo = responses_to_chat(&items_request(
+        "deepseek-v3.2",
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "x", "name": "price", "arguments": "{}"},
+            {"type": "mcp_call", "id": "x", "name": "mcp_search", "server_label": "wiki",
+             "arguments": "{}", "output": "from_mcp", "status": "completed"},
+            {"type": "function_call", "call_id": "b", "name": "weather", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "b", "output": "from_b"},
+            {"type": "function_call_output", "call_id": "x", "output": "from_client"}
+        ]),
+    ))
+    .expect("out-of-order shared id turn converts");
+    assert_eq!(
+        tool_id_and_text(&shared_ooo.messages),
+        [("x", "from_mcp"), ("b", "from_b"), ("x", "from_client")]
+    );
 
     let single_result = serde_json::json!([
         {"type": "message", "role": "user", "content": "Hi"},
@@ -1120,10 +1151,86 @@ fn shared_hosted_and_client_id_refuses_a_duplicate_output_and_keeps_every_call()
             _ => Vec::new(),
         };
         assert_eq!(names, ["first", "second", "mcp_search", "price"], "{model}");
-        let mut results = tool_id_and_text(&chat.messages);
-        results.sort_unstable();
-        assert_eq!(results, [("a", "from_a"), ("dup", "from_mcp")], "{model}");
+        assert_eq!(
+            tool_id_and_text(&chat.messages),
+            [("dup", "from_mcp"), ("a", "from_a")],
+            "{model}"
+        );
     }
+}
+
+#[test]
+fn large_alternating_and_trailing_mixed_turns_fold_in_linear_time() {
+    let build_alt = |pairs: usize| {
+        let mut items =
+            vec![serde_json::json!({"type": "message", "role": "user", "content": "Hi"})];
+        for i in 0..pairs {
+            items.push(serde_json::json!({
+                "type": "function_call", "call_id": format!("c{i}"), "name": "f", "arguments": "{}"
+            }));
+            items.push(serde_json::json!({
+                "type": "mcp_call", "id": format!("m{i}"), "name": "s", "server_label": "srv",
+                "arguments": "{}", "output": format!("mo{i}"), "status": "completed"
+            }));
+        }
+        for i in 0..pairs {
+            items.push(serde_json::json!({
+                "type": "function_call_output", "call_id": format!("c{i}"), "output": format!("co{i}")
+            }));
+        }
+        items_request("deepseek-v3.2", serde_json::Value::Array(items))
+    };
+    let build_trailing = |pairs: usize| {
+        let mut items =
+            vec![serde_json::json!({"type": "message", "role": "user", "content": "Hi"})];
+        for i in 0..pairs {
+            items.push(serde_json::json!({
+                "type": "function_call", "call_id": format!("c{i}"), "name": "f", "arguments": "{}"
+            }));
+        }
+        for i in 0..pairs {
+            items.push(serde_json::json!({
+                "type": "mcp_call", "id": format!("m{i}"), "name": "s", "server_label": "srv",
+                "arguments": "{}", "output": format!("mo{i}"), "status": "completed"
+            }));
+        }
+        for i in 0..pairs {
+            items.push(serde_json::json!({
+                "type": "function_call_output", "call_id": format!("c{i}"), "output": format!("co{i}")
+            }));
+        }
+        items_request("deepseek-v3.2", serde_json::Value::Array(items))
+    };
+
+    let small_alt = build_alt(400);
+    let large_alt = build_alt(8_000);
+    drop(responses_to_chat(&small_alt).expect("warmup"));
+
+    let t0 = std::time::Instant::now();
+    drop(responses_to_chat(&small_alt).expect("small alt"));
+    let small_dt = t0.elapsed().max(std::time::Duration::from_micros(1));
+
+    let t1 = std::time::Instant::now();
+    let alt_chat = responses_to_chat(&large_alt).expect("large alt");
+    let large_dt = t1.elapsed();
+    let alt_results = tool_id_and_text(&alt_chat.messages);
+    assert_eq!(alt_results.len(), 16_000);
+    assert_eq!(alt_results[0], ("m0", "mo0"));
+    assert_eq!(alt_results[7_999], ("m7999", "mo7999"));
+    assert_eq!(alt_results[8_000], ("c0", "co0"));
+    assert_eq!(alt_results[15_999], ("c7999", "co7999"));
+    assert!(
+        large_dt <= small_dt * 60,
+        "alternating mixed turn must scale linearly: small(400)={small_dt:?} large(8000)={large_dt:?}"
+    );
+
+    let trailing_chat = responses_to_chat(&build_trailing(4_000)).expect("large trailing");
+    let trailing_results = tool_id_and_text(&trailing_chat.messages);
+    assert_eq!(trailing_results.len(), 8_000);
+    assert_eq!(trailing_results[0], ("c0", "co0"));
+    assert_eq!(trailing_results[3_999], ("c3999", "co3999"));
+    assert_eq!(trailing_results[4_000], ("m0", "mo0"));
+    assert_eq!(trailing_results[7_999], ("m3999", "mo3999"));
 }
 
 #[test]

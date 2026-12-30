@@ -104,7 +104,7 @@ pub(crate) fn responses_to_chat(
     responses_to_chat_mapped(req, &[], profile).map(|(request, _)| request)
 }
 
-/// Incremental parity requires each carry to start at a flush boundary (`!keeps_pending_results`)
+/// Incremental parity requires each carry to start at a flush boundary (not kept or named output)
 /// and hold no `McpCall` before closing an open assistant turn. A turn folds only the items past
 /// the last fold, so earlier items must not change between turns (`build_next_request` appends).
 #[derive(Default)]
@@ -301,7 +301,7 @@ fn chat_request_over(
 }
 
 /// Defer `McpCall` results while an unanswered client call is open in the
-/// current assistant turn; merge each at its call's position around client outputs.
+/// current assistant turn; flush behind client outputs when hosted calls trail distinct client calls.
 fn fold_items(
     messages: &mut Vec<ChatMessage>,
     input_indices: &mut Vec<Option<usize>>,
@@ -309,23 +309,23 @@ fn fold_items(
     start_index: usize,
     input_item_indices: &[Option<usize>],
 ) -> Result<(), ConversionError> {
-    use std::collections::HashMap;
     use ResponseInputOutputItem as I;
     let mut pending_results = Vec::new();
     let mut pending_indices = Vec::new();
     let mut client_call_open = false;
-    let (mut pending_pos, mut open_clients) = (Vec::new(), None::<HashMap<&str, usize>>);
-    let (mut turn_start, mut calls, mut emitted) = (0, 0, 0);
+    let mut pending_ids = HashSet::new();
+    let (mut turn_ok, mut saw_mcp, mut interleaved) = (None, false, false);
     for (offset, item) in items.iter().enumerate() {
         let input_index = input_item_indices
             .get(start_index + offset)
             .copied()
             .flatten();
         let answered = matches!(messages.last(), Some(ChatMessage::Tool { .. }));
-        let is_call = matches!(
+        let client = matches!(
             item,
-            I::McpCall { .. } | I::CustomToolCall { .. } | I::FunctionToolCall { output: None, .. }
+            I::CustomToolCall { .. } | I::FunctionToolCall { output: None, .. }
         );
+        let is_call = client || matches!(item, I::McpCall { .. });
         let output_id = match item {
             I::FunctionCallOutput { call_id: id, .. } => id.as_deref().filter(|s| !s.is_empty()),
             I::CustomToolCallOutput { call_id: id, .. } => Some(id.as_str()),
@@ -333,25 +333,8 @@ fn fold_items(
         };
         let stays = match output_id {
             Some(id) if !pending_results.is_empty() => {
-                let open = open_clients.get_or_insert_with(|| {
-                    let mut m = HashMap::new();
-                    for it in &items[turn_start..offset] {
-                        if let I::FunctionToolCall {
-                            call_id: k,
-                            output: None,
-                            ..
-                        }
-                        | I::CustomToolCall { call_id: k, .. } = it
-                        {
-                            *m.entry(k.as_str()).or_insert(0) += 1;
-                        }
-                    }
-                    m
-                });
-                open.get_mut(id).filter(|c| **c > 0).is_some_and(|c| {
-                    *c -= 1;
-                    true
-                })
+                *turn_ok.get_or_insert_with(|| !interleaved && distinct_call_ids(messages.last()))
+                    && !pending_ids.contains(id)
             }
             Some(_) => true,
             None => !(answered && is_call) && keeps_pending_results(item),
@@ -360,37 +343,39 @@ fn fold_items(
             let flushed = !pending_results.is_empty();
             messages.append(&mut pending_results);
             input_indices.append(&mut pending_indices);
-            pending_pos.clear();
+            pending_ids.clear();
             if flushed || answered || !continues_assistant_turn(item) {
                 client_call_open = false;
-                (open_clients, turn_start, calls, emitted) = (None, offset, 0, 0);
+                (turn_ok, saw_mcp, interleaved) = (None, false, false);
             }
         }
+        interleaved |= saw_mcp && client;
+        let before = pending_results.len();
         let inserted_front =
             push_item(messages, &mut pending_results, &mut client_call_open, item)?;
+        if let I::McpCall { id, .. } = item {
+            saw_mcp = true;
+            pending_ids.extend((pending_results.len() > before).then_some(id.as_str()));
+        }
         if inserted_front {
             input_indices.insert(0, input_index);
         } else {
             input_indices.resize(messages.len(), input_index);
         }
         pending_indices.resize(pending_results.len(), input_index);
-        calls += usize::from(is_call);
-        pending_pos.extend((pending_results.len() > pending_pos.len()).then(|| calls - 1));
-        if output_id.is_some() && stays {
-            emitted += 1;
-            let mut ready = 0;
-            while pending_pos.get(ready).is_some_and(|&p| p <= emitted) {
-                (ready, emitted) = (ready + 1, emitted + 1);
-            }
-            messages.extend(pending_results.drain(..ready));
-            input_indices.extend(pending_indices.drain(..ready));
-            pending_pos.drain(..ready);
-        }
     }
     messages.append(&mut pending_results);
     input_indices.append(&mut pending_indices);
     debug_assert_eq!(messages.len(), input_indices.len());
     Ok(())
+}
+
+fn distinct_call_ids(msg: Option<&ChatMessage>) -> bool {
+    matches!(
+        msg,
+        Some(ChatMessage::Assistant { tool_calls: Some(c), .. })
+            if c.iter().map(|t| t.id.as_str()).collect::<HashSet<_>>().len() == c.len()
+    )
 }
 
 fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
