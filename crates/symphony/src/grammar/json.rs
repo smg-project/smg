@@ -6,7 +6,6 @@ use serde_json::Value;
 use super::{calls, CallMarkers, Count, Grammar, Tag, WayIn};
 use crate::{
     format::{Emits, Format, Whitespace},
-    json::list::BETWEEN_CALLS,
     shape::Layout,
 };
 
@@ -157,7 +156,7 @@ fn list_open(tools: &[&Tool], count: Count<'_>) -> Vec<Grammar> {
     let mut list = vec![Grammar::ConstString("[".to_string()), one_call.clone()];
     if !count.one {
         list.push(Grammar::Star(Box::new(Grammar::Sequence(vec![
-            Grammar::ConstString(BETWEEN_CALLS.to_string()),
+            Grammar::ConstString(", ".to_string()),
             one_call,
         ]))));
     }
@@ -192,7 +191,7 @@ pub(super) fn list_tag(markers: &CallMarkers<'_>, tools: &[&Tool], count: Count<
     } else {
         (list(tools, inside), markers.call_close)
     };
-    count.of_blocks().triggered(
+    count.one_block().triggered(
         vec![markers.call_open.to_string()],
         vec![Tag::new(markers.call_open, content, close)],
     )

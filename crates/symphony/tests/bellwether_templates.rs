@@ -1552,10 +1552,6 @@ const ONE_CALL_OF: &[(&str, &str, &str)] = &[
     ),
 ];
 
-const JSON_CALL: &str = r#"{"name": "get_weather", "arguments": {"city": "Paris"}}"#;
-const PY_CALL: &str = r#"get_weather(city="Paris")"#;
-const PY_CALL_SINGLE: &str = "get_weather(city='Paris')";
-
 const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
     (
         "deepseek_v3.1",
@@ -1602,22 +1598,6 @@ const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
             "\n</ifm|tool_calls>",
         ],
     ),
-    ("command", ", ", ["<|START_ACTION|>[", JSON_CALL, "]<|END_ACTION|>"]),
-    ("llama_nemotron", ", ", ["<TOOLCALL>[", JSON_CALL, "]</TOOLCALL>"]),
-    ("mistral", ", ", ["[TOOL_CALLS][", JSON_CALL, "]"]),
-    (
-        "minimax_m3",
-        "",
-        [
-            "<tool_call>\n",
-            "]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>Paris]<]minimax[>[</city>]<]minimax[>[</invoke>\n",
-            "]<]minimax[>[</tool_call>",
-        ],
-    ),
-    ("lfm2.5", ", ", ["<|tool_call_start|>[", PY_CALL, "]<|tool_call_end|>"]),
-    ("lfm2.5_quoted", ", ", ["<|tool_call_start|>[", PY_CALL, "]<|tool_call_end|>"]),
-    ("lfm2.5_single_quoted", ", ", ["<|tool_call_start|>[", PY_CALL_SINGLE, "]<|tool_call_end|>"]),
-    ("olmo3", "\n", ["<function_calls>", PY_CALL, "</function_calls>"]),
 ];
 
 #[test]
@@ -1705,6 +1685,132 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
 }
 
 #[test]
+fn a_required_tag_of_a_one_block_table_ends_after_one_block_and_auto_stays_open() {
+    const JSON_CALL: &str = r#"{"name": "get_weather", "arguments": {"city": "Paris"}}"#;
+    const PY_CALL: &str = r#"get_weather(city="Paris")"#;
+    const PY_CALL_SINGLE: &str = "get_weather(city='Paris')";
+    const TABLES: &[(&str, &str, [&str; 3])] = &[
+        (
+            "command",
+            ", ",
+            ["<|START_ACTION|>[", JSON_CALL, "]<|END_ACTION|>"],
+        ),
+        (
+            "llama_nemotron",
+            ", ",
+            ["<TOOLCALL>[", JSON_CALL, "]</TOOLCALL>"],
+        ),
+        ("mistral", ", ", ["[TOOL_CALLS][", JSON_CALL, "]"]),
+        (
+            "minimax_m3",
+            "",
+            [
+                "<tool_call>\n",
+                "]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<city>Paris]<]minimax[>[</city>]<]minimax[>[</invoke>\n",
+                "]<]minimax[>[</tool_call>",
+            ],
+        ),
+        (
+            "lfm2.5",
+            ", ",
+            ["<|tool_call_start|>[", PY_CALL, "]<|tool_call_end|>"],
+        ),
+        (
+            "lfm2.5_quoted",
+            ", ",
+            ["<|tool_call_start|>[", PY_CALL, "]<|tool_call_end|>"],
+        ),
+        (
+            "lfm2.5_single_quoted",
+            ", ",
+            ["<|tool_call_start|>[", PY_CALL_SINGLE, "]<|tool_call_end|>"],
+        ),
+        ("olmo3", "\n", ["<function_calls>", PY_CALL, "</function_calls>"]),
+    ];
+    let tools: [Tool; 1] = [serde_json::from_value(json!({
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "parameters": {
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+                "required": ["city"],
+            },
+        },
+    }))
+    .expect("a tool")];
+    let mut wrong = Vec::new();
+    for &(name, between, [open, call, close]) in TABLES {
+        let format = symphony::formats::Table::ALL
+            .iter()
+            .find(|table| table.name() == name)
+            .unwrap_or_else(|| panic!("{name}: not a table of the registry"))
+            .format();
+        let one = format!("{open}{call}{close}");
+        let two_inside = format!("{open}{call}{between}{call}{close}");
+        let with_words = format!("{one}Done.");
+        let two_blocks = format!("{one}{one}");
+        let spaced_blocks = format!("{one}\n{one}");
+
+        let required = format
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|| panic!("{name}: no required tag"));
+        for (text, taken, what) in [
+            (&one, true, "required: one call"),
+            (&two_inside, true, "required: two calls in one block"),
+            (&with_words, false, "required: words after the block"),
+            (&two_blocks, false, "required: two blocks back to back"),
+            (&spaced_blocks, false, "required: two blocks with a newline"),
+        ] {
+            if accepts(&required, text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+
+        let auto = format
+            .grammar_for(&tools, Options::default())
+            .unwrap_or_else(|| panic!("{name}: no auto tag"));
+        for (text, taken, what) in [
+            (&with_words, true, "auto: words after the block"),
+            (&two_blocks, true, "auto: two blocks"),
+        ] {
+            if accepts(&auto, text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+
+        let auto_one = format
+            .grammar_for(
+                &tools,
+                Options {
+                    one_call: true,
+                    ..Options::default()
+                },
+            )
+            .unwrap_or_else(|| panic!("{name}: no auto one-call tag"));
+        for (text, taken, what) in [
+            (&one, true, "auto one_call: one call"),
+            (&two_inside, false, "auto one_call: two calls"),
+            (&with_words, false, "auto one_call: words after the block"),
+        ] {
+            if accepts(&auto_one, text) != taken {
+                let read = if taken { "refused" } else { "taken" };
+                wrong.push(format!("{name}: {what}: {read}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
 fn a_first_token_tag_takes_the_thoughts_close_once_before_its_block() {
     let tools: [Tool; 1] = [serde_json::from_value(json!({
         "type": "function",
@@ -1764,17 +1870,8 @@ fn a_first_token_tag_takes_the_thoughts_close_once_before_its_block() {
             }
         }
     }
-    let tables = [
-        "deepseek_v3.1",
-        "deepseek_v3",
-        "hy_v3",
-        "llama_nemotron",
-        "lfm2.5",
-        "lfm2.5_quoted",
-        "lfm2.5_single_quoted",
-    ];
-    let twice: Vec<&str> = tables.into_iter().flat_map(|name| [name, name]).collect();
-    assert_eq!(led, twice, "the tables whose lead takes </think>");
+    let twice = ["deepseek_v3.1", "deepseek_v3", "hy_v3"].map(|name| [name, name]);
+    assert_eq!(led, twice.concat(), "the tables whose lead takes </think>");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 

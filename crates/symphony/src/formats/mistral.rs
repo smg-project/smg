@@ -2,10 +2,7 @@
 //! its `arguments`, an `id` member the model may or may not write. The generation prompt ends at
 //! `[/INST]` whatever the request says.
 
-use crate::{
-    format::{CallSyntax, Emits, Format},
-    json::list::BETWEEN_CALLS,
-};
+use crate::format::{CallSyntax, Emits, Format};
 
 pub fn mistral() -> Format {
     Format::new("mistral")
@@ -15,7 +12,6 @@ pub fn mistral() -> Format {
         .transition("content", "calls_open", "calls")
         .transition("calls", "calls_open", "calls")
         .calls(CallSyntax::JsonList)
-        .with_layout(super::calls_layout(BETWEEN_CALLS))
         .opens_turn("[/INST]")
 }
 

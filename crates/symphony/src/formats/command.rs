@@ -1,10 +1,7 @@
 //! Command: the turn in parts, each between its own pair of markers, as Command A's chat template
 //! renders it; the calls are one JSON list between `<|START_ACTION|>` and `<|END_ACTION|>`.
 
-use crate::{
-    format::{CallSyntax, Emits, Format},
-    json::list::BETWEEN_CALLS,
-};
+use crate::format::{CallSyntax, Emits, Format};
 
 pub fn command() -> Format {
     Format::new("command")
@@ -28,7 +25,6 @@ pub fn command() -> Format {
         .transition("content", "text_open", "content")
         .transition("content", "text_close", "content")
         .calls(CallSyntax::JsonAlone(None))
-        .with_layout(super::calls_layout(BETWEEN_CALLS))
         .opens_turn("<|START_OF_TURN_TOKEN|><|CHATBOT_TOKEN|>")
 }
 

@@ -43,7 +43,6 @@ pub fn minimax_m3() -> Format {
         .transition("calls", "calls_close", "after_calls")
         .drops_closers_behind("separator", &["invoke_close", "calls_close"])
         .calls(CallSyntax::Xml)
-        .with_layout(super::calls_layout(""))
         .opens_turn("]~b]ai\n")
         .bounds_answer_whitespace(32)
 }

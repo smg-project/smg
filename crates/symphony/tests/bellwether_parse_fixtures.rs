@@ -1274,7 +1274,7 @@ fn the_text_between_two_calls_is_read_between_the_last_calls_tags() {
         let says = format.layout().is_some_and(|layout| {
             layout.between_calls.is_some() && layout.call == CallLayout::default()
         });
-        if says && !matches!(table, Table::Mistral | Table::MistralV13) {
+        if says && !matches!(table, Table::MistralV13) {
             assert!(call_tags(&format).is_some(), "{}", table.name());
         }
     }

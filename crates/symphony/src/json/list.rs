@@ -8,9 +8,6 @@ use crate::{
     json,
 };
 
-/// What a JSON list writes between two calls; the grammar and the list tables' layouts share it.
-pub(crate) const BETWEEN_CALLS: &str = ", ";
-
 /// The events of a JSON list of calls, each call with its own index from `first` and its id from
 /// the engine's [`CallIds`].
 #[derive(Clone, Debug)]

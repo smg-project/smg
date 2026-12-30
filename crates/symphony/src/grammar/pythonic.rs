@@ -22,7 +22,7 @@ pub(super) fn calls(
     count: Count<'_>,
 ) -> Grammar {
     let (open, between, close) = framing(dialect.framing);
-    count.of_blocks().triggered(
+    count.one_block().triggered(
         vec![markers.call_open.to_string()],
         vec![Tag::new(
             format!("{}{open}", markers.call_open),
@@ -121,10 +121,9 @@ enum Keys {
 }
 
 fn framing(framing: Framing) -> (&'static str, &'static str, &'static str) {
-    let between = framing.between();
     match framing {
-        Framing::OnePerLine => ("", between, ""),
-        Framing::List => ("[", between, "]"),
+        Framing::OnePerLine => ("", "\n", ""),
+        Framing::List => ("[", ", ", "]"),
     }
 }
 
@@ -515,7 +514,8 @@ mod tests {
         assert_eq!(
             payload,
             value!({"format": {
-                "type": "tags_with_separator",
+                "type": "triggered_tags",
+                "triggers": ["<function_calls>"],
                 "tags": [{
                     "type": "tag",
                     "begin": "<function_calls>",
@@ -528,8 +528,8 @@ mod tests {
                     ]},
                     "end": "</function_calls>",
                 }],
-                "separator": "",
                 "at_least_one": true,
+                "stop_after_first": true,
             }})
         );
     }

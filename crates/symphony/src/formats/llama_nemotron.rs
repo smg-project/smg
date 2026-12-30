@@ -1,10 +1,7 @@
 //! Llama Nemotron: the calls as one JSON list between `<TOOLCALL>` and `</TOOLCALL>`, content
 //! before the list; the thought between `<think>` and `</think>`, which the model opens itself.
 
-use crate::{
-    format::{CallSyntax, Emits, Format},
-    json::list::BETWEEN_CALLS,
-};
+use crate::format::{CallSyntax, Emits, Format};
 
 pub fn llama_nemotron() -> Format {
     Format::new("llama_nemotron")
@@ -20,7 +17,6 @@ pub fn llama_nemotron() -> Format {
         .transition("content", "call_open", "calls")
         .transition("calls", "call_close", "content")
         .calls(CallSyntax::JsonList)
-        .with_layout(super::calls_layout(BETWEEN_CALLS))
         .opens_turn("<|start_header_id|>assistant<|end_header_id|>")
 }
 

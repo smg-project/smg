@@ -25,17 +25,6 @@ pub enum Framing {
     List,
 }
 
-impl Framing {
-    /// What this framing writes between two calls inside one block; the grammar and the table's
-    /// layout share it.
-    pub(crate) const fn between(self) -> &'static str {
-        match self {
-            Self::OnePerLine => "\n",
-            Self::List => ", ",
-        }
-    }
-}
-
 /// How a template writes a value: LFM2.5 as Python, Olmo 3 through `tojson`, Llama 4 between
 /// double quotes whatever its type. The grammar writes the dialect's spelling; the assembler reads
 /// every spelling, and a value in Llama 4's quotes by the type the request's tool declares for the

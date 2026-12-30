@@ -15,7 +15,6 @@ pub fn olmo3() -> Format {
         .transition("content", "calls_open", "calls")
         .transition("calls", "calls_close", "content")
         .calls(CallSyntax::Pythonic(Dialect::OLMO3))
-        .with_layout(super::calls_layout(Dialect::OLMO3.framing.between()))
         .opens_turn("<|im_start|>assistant")
 }
 
