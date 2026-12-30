@@ -27,19 +27,25 @@ pub(super) fn arguments(
         .unwrap_or_default();
     let required = Required::from(required);
     let definitions = Definitions::of(parameters);
-    Grammar::Sequence(
-        properties
-            .iter()
-            .map(|(key, schema)| {
-                let argument = each(key, schema, definitions);
-                if required.holds(key) {
-                    argument
-                } else {
-                    Grammar::Optional(Box::new(argument))
-                }
-            })
-            .collect(),
-    )
+    let flags: Vec<bool> = properties.keys().map(|key| required.holds(key)).collect();
+    let mut built: Vec<Option<Grammar>> = vec![None; properties.len()];
+    // Build required properties first so optional ones cannot starve them of a shared budget.
+    for want_required in [true, false] {
+        for ((slot, &is_required), (key, schema)) in
+            built.iter_mut().zip(&flags).zip(properties.iter())
+        {
+            if is_required != want_required {
+                continue;
+            }
+            let argument = each(key, schema, definitions);
+            *slot = Some(if is_required {
+                argument
+            } else {
+                Grammar::Optional(Box::new(argument))
+            });
+        }
+    }
+    Grammar::Sequence(built.into_iter().flatten().collect())
 }
 
 /// The separator stands between two present pairs only, so there is one start per pair that may
@@ -189,18 +195,32 @@ pub(super) fn string_enum<'a>(schema: &'a Value, target: Option<&'a Value>) -> O
         .map(Vec::as_slice)
 }
 
-pub(super) fn string_const<'a>(schema: &'a Value, definitions: Definitions<'a>) -> Option<&'a str> {
+pub(super) struct StringConst<'a> {
+    pub(super) value: &'a str,
+    pub(super) nullable: bool,
+}
+
+pub(super) fn string_const<'a>(
+    schema: &'a Value,
+    definitions: Definitions<'a>,
+) -> Option<StringConst<'a>> {
     if !definitions.pointers_resolve(schema) {
         return None;
     }
-    let target = definitions.target_of(schema);
-    if keyword(schema, target, "type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| kind != "string")
-    {
-        return None;
+    let mut nullable = definitions
+        .first_keyword(schema, "nullable")
+        .and_then(Value::as_bool)
+        == Some(true);
+    match definitions.first_keyword(schema, "type") {
+        None => {}
+        Some(Value::String(kind)) if kind == "string" => {}
+        Some(Value::Array(kinds)) if kinds.iter().any(|k| k.as_str() == Some("string")) => {
+            nullable |= kinds.iter().any(|k| k.as_str() == Some("null"));
+        }
+        Some(_) => return None,
     }
-    keyword(schema, target, "const").and_then(Value::as_str)
+    let value = definitions.first_keyword(schema, "const")?.as_str()?;
+    Some(StringConst { value, nullable })
 }
 
 pub(super) fn shape(
@@ -275,6 +295,21 @@ impl<'a> Definitions<'a> {
     /// One hop; a cycle of definitions is the engine's to expand.
     pub(super) fn target_of(self, schema: &'a Value) -> Option<&'a Value> {
         self.resolve(schema.get("$ref")?.as_str()?)
+    }
+
+    /// First occurrence of `name` along a `$ref` chain (bounded and cycle-safe).
+    fn first_keyword(self, mut schema: &'a Value, name: &str) -> Option<&'a Value> {
+        let mut seen: HashSet<*const Value> = HashSet::new();
+        loop {
+            if let Some(value) = schema.get(name) {
+                return Some(value);
+            }
+            let next = self.target_of(schema)?;
+            if !seen.insert(std::ptr::from_ref(next)) || seen.len() > 64 {
+                return None;
+            }
+            schema = next;
+        }
     }
 
     /// A pending list, not recursion, keeps a long chain of definitions to one definition's stack;

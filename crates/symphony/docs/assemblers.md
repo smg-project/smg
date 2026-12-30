@@ -300,8 +300,8 @@ What the syntax says, and what the assembler does with it:
   On the non-compact keyed tables the structural tag is narrower than the reader there: under a
   tag, a value written as text does not hold the next key's opening word (`<arg_key` or the
   table's prefixed/suffixed spelling) and cannot go on over the next key's tag. A bare `<` remains
-  text, a string `const` that holds no closing tag or call exit is written as a literal, and the
-  reader's rule is unchanged for a worker that takes no grammar.
+  text, a string `const` within the literal byte budget that holds no closing tag or call exit is
+  written as a literal, and the reader's rule is unchanged for a worker that takes no grammar.
 - **Two endings.** `Assembler::close` is the call's closing marker, or the block's end before
   it: after the last value it names the call if it has not, closes the object when the syntax
   read the call whole and pushes `ToolCallEnd` with the marker's bytes; inside a key or a value

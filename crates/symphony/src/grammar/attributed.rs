@@ -7,8 +7,8 @@ use openai_protocol::common::Tool;
 use serde_json::Value;
 
 use super::{
-    calls::{self, Ends},
-    schema::{self, kind, string_const, Definitions},
+    calls::{self, Ends, Literal},
+    schema::{self, kind, Definitions},
     values::{Kind, Root, Source},
     Block, CallMarkers, Count, Grammar, Tag,
 };
@@ -144,35 +144,54 @@ fn string_attribute_calls(
         cdata: tags.cdata,
     };
     let nothing = || Grammar::ConstString(String::new());
-    let invokes = tools
+    let invokes: Option<Vec<Tag>> = tools
         .iter()
         .map(|tool| {
             let parameters = tool.function.parameters_schema();
             let arguments = if tool.function.strict == Some(true) {
+                let required_names: HashSet<&str> = parameters
+                    .get("required")
+                    .and_then(Value::as_array)
+                    .map(|names| names.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
                 let mut budget = calls::LITERAL_BYTES;
+                let mut declined = false;
                 let held = |key: &str, property: &Value, definitions: Definitions<'_>| {
                     let value =
                         held_value(Root(parameters), property, definitions, &ends, &mut budget);
-                    value.map_or_else(nothing, |value| {
-                        parameter(format!("{}{key}\" string=\"", tags.parameter_open), value)
-                    })
+                    match value {
+                        Some(value) => {
+                            parameter(format!("{}{key}\" string=\"", tags.parameter_open), value)
+                        }
+                        None => {
+                            if required_names.contains(key) {
+                                declined = true;
+                            }
+                            nothing()
+                        }
+                    }
                 };
-                schema::arguments(parameters, held, || {
+                let args = schema::arguments(parameters, held, || {
                     match parameters.get("additionalProperties") {
                         Some(Value::Bool(false)) => nothing(),
                         _ => any(),
                     }
-                })
+                });
+                if declined {
+                    return None;
+                }
+                args
             } else {
                 any()
             };
-            Tag::new(
+            Some(Tag::new(
                 format!("{}{}\">\n", markers.call_open, tool.function.name),
                 arguments,
                 format!("{}\n", markers.call_close),
-            )
+            ))
         })
         .collect();
+    let invokes = invokes?;
     let bare = Some(markers.call_open);
     Some(block_of_invokes(
         tags, block, bare, in_thought, invokes, count,
@@ -208,11 +227,6 @@ fn held_value(
     ends: &Ends<'_>,
     budget: &mut usize,
 ) -> Option<Grammar> {
-    if let Some(literal) =
-        string_const(property, definitions).and_then(|value| ends.literal(value, budget))
-    {
-        return Some(typed(true, Grammar::ConstString(literal)));
-    }
     let declared = kind(property, definitions);
     let resolves = definitions.pointers_resolve(property);
     let whole = || json(definitions.attached_to(property));
@@ -225,6 +239,7 @@ fn held_value(
         return one_of([Some(value), null].into_iter().flatten().collect());
     }
     let mut strings = Vec::new();
+    let mut free_text = false;
     let mut values = Vec::new();
     let mut held = HashSet::new();
     for option in options {
@@ -232,11 +247,12 @@ fn held_value(
             (Kind::String, _) if declared.is_some_and(|kind| kind != "string") => {}
             (Kind::String, Source::Literal(Value::String(word))) => {
                 match ends.literal(word, budget) {
-                    Some(literal) => strings.push(Grammar::ConstString(literal)),
-                    None => strings.push(ends.text()),
+                    Literal::Written(literal) => strings.push(Grammar::ConstString(literal)),
+                    Literal::OverBudget => free_text = true,
+                    Literal::Unsafe => {}
                 }
             }
-            (Kind::String, _) => strings.push(ends.text()),
+            (Kind::String, _) => free_text = true,
             (kind, source) => {
                 let alone = !resolves || kind == Kind::Null || matches!(source, Source::Any);
                 let alone = alone.then_some(kind);
@@ -245,6 +261,9 @@ fn held_value(
                 }
             }
         }
+    }
+    if free_text {
+        strings.push(ends.text());
     }
     let written = |string, ways| Some(typed(string, one_of(ways)?));
     let ways = [written(true, strings), written(false, values)];
@@ -308,7 +327,7 @@ mod tests {
         format::Format,
         formats,
         grammar::{
-            Grammar,
+            calls, Grammar,
             GrammarStart::{AfterReasoning, Either, Unknown},
             Options,
         },
@@ -840,27 +859,54 @@ mod tests {
             "check",
             value!({
                 "type": "object",
+                "$defs": {
+                    "A": {"$ref": "#/$defs/B"},
+                    "B": {"type": "string", "const": "i<parameter_count"},
+                },
                 "properties": {
                     "expr": {"type": "string", "const": "i<parameter_count"},
                     "unsafe_close": {"type": "string", "const": "a</parameter>b"},
                     "unsafe_exit": {"type": "string", "const": "a</invoke>b"},
                     "wrong_type": {"type": "integer", "const": "bad"},
+                    "lt_raw": {"type": "string", "const": "<"},
+                    "nullable_str": {"type": "string", "const": "abc", "nullable": true},
+                    "array_null": {"type": ["string", "null"], "const": "abc"},
+                    "wrong_array": {"type": ["integer", "null"], "const": "bad"},
+                    "unresolved": {"$ref": "#/$defs/Missing", "const": "abc"},
+                    "two_hop": {"$ref": "#/$defs/A"},
                 },
-                "required": ["expr", "unsafe_close", "unsafe_exit", "wrong_type"],
+                "required": [
+                    "expr", "unsafe_close", "unsafe_exit", "wrong_type", "lt_raw",
+                    "nullable_str", "array_null", "wrong_array", "unresolved", "two_hop",
+                ],
                 "additionalProperties": false,
             }),
         )];
         let tags = invokes(&formats::minimax_m2(), &tools);
         let params = tags[0]["content"]["elements"]
             .as_array()
-            .expect("four parameters");
+            .expect("ten parameters");
+        let val = |i: usize| &params[i]["elements"][3];
         assert_eq!(
-            params[0]["elements"][3],
+            *val(0),
             value!({"type": "const_string", "value": "i<parameter_count"})
         );
-        assert_eq!(params[1]["elements"][3]["type"], "any_text");
-        assert_eq!(params[2]["elements"][3]["type"], "any_text");
-        assert_eq!(params[3]["elements"][3]["type"], "json_schema");
+        assert_eq!(val(1)["type"], "any_text");
+        assert_eq!(val(2)["type"], "any_text");
+        assert_eq!(val(3)["type"], "json_schema");
+        assert_eq!(*val(4), value!({"type": "const_string", "value": "<"}));
+        let abc_or_null = value!({"type": "or", "elements": [
+            {"type": "const_string", "value": "abc"},
+            {"type": "const_string", "value": "null"},
+        ]});
+        assert_eq!(*val(5), abc_or_null);
+        assert_eq!(*val(6), abc_or_null);
+        assert_eq!(val(7)["type"], "any_text");
+        assert_eq!(val(8)["type"], "any_text");
+        assert_eq!(
+            *val(9),
+            value!({"type": "const_string", "value": "i<parameter_count"})
+        );
     }
 
     fn read_single_call(format: &Format, tools: &[Tool], output: &str) -> Value {
@@ -967,6 +1013,28 @@ mod tests {
         let param = &payload["format"]["content"]["elements"][0]["elements"][0]["content"]
             ["elements"][0]["elements"];
         assert_eq!(param[3]["type"], "any_text");
+
+        // CDATA framing (+12 bytes) counts against the literal byte budget.
+        let fits = format!("<![CDATA[{}", "a".repeat(calls::LITERAL_BYTES - 9 - 12));
+        let over = format!("<![CDATA[{}", "a".repeat(calls::LITERAL_BYTES - 9 - 11));
+        for (raw, expected_type) in [(fits, "const_string"), (over, "any_text")] {
+            let t = [strict_tool(
+                "check",
+                value!({
+                    "type": "object",
+                    "properties": {"s": {"type": "string", "const": raw}},
+                    "required": ["s"],
+                    "additionalProperties": false,
+                }),
+            )];
+            let p = format
+                .grammar(&t, true, false)
+                .expect("a grammar")
+                .payload();
+            let node = &p["format"]["content"]["elements"][0]["elements"][0]["content"]["elements"]
+                [0]["elements"][3];
+            assert_eq!(node["type"], expected_type);
+        }
     }
 
     #[test]
@@ -998,11 +1066,20 @@ mod tests {
                     "$defs": {
                         "S": {"type": "string"},
                         "N": {"type": "integer"},
+                        "HopInt": {"$ref": "#/$defs/N"},
                     },
                     "properties": {
                         "note": {"$ref": "#/$defs/S", "const": "<｜DSML｜note>"},
                         "unsafe_close": {"$ref": "#/$defs/S", "const": format!("a{close_param}b")},
                         "wrong_type": {"$ref": "#/$defs/N", "const": "<｜DSML｜note>"},
+                        "nullable_direct": {"type": "string", "const": "x", "nullable": true},
+                        "nullable_ref": {"$ref": "#/$defs/S", "const": "<｜DSML｜note>", "nullable": true},
+                        "sibling_enum": {"$ref": "#/$defs/S", "enum": ["<｜DSML｜note>", "ok"]},
+                        "anyof_ref": {"anyOf": [{"$ref": "#/$defs/S", "const": "<｜DSML｜note>"}, {"type": "integer"}]},
+                        "plain": {"type": "string"},
+                        "prop_ref": {"$ref": "#/properties/plain", "const": "<｜DSML｜note>"},
+                        "two_hop_int": {"$ref": "#/$defs/HopInt", "const": "<｜DSML｜note>"},
+                        "mixed_enum": {"type": "string", "enum": ["ok", close_param]},
                     },
                     "required": ["note"],
                     "additionalProperties": false,
@@ -1011,7 +1088,17 @@ mod tests {
             let tags = invokes(&format, &tools);
             let params = tags[0]["content"]["elements"]
                 .as_array()
-                .expect("three parameters");
+                .expect("eleven parameters");
+            let null_arm = value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": "false\">"},
+                {"type": "json_schema", "json_schema": {"type": "null"}},
+            ]});
+            let str_arm = |word: &str| {
+                value!({"type": "sequence", "elements": [
+                    {"type": "const_string", "value": "true\">"},
+                    {"type": "const_string", "value": word},
+                ]})
+            };
             assert_eq!(
                 params[0]["content"]["elements"][1],
                 value!({"type": "const_string", "value": "<｜DSML｜note>"}),
@@ -1019,9 +1106,9 @@ mod tests {
                 format.name()
             );
             assert_eq!(
-                params[1]["content"]["content"]["elements"][1]["type"],
-                "any_text",
-                "{}",
+                params[1]["content"],
+                value!({"type": "const_string", "value": ""}),
+                "{}: optional unsafe const does not widen to any_text",
                 format.name()
             );
             assert_eq!(
@@ -1030,6 +1117,67 @@ mod tests {
                 "{}",
                 format.name()
             );
+            assert_eq!(
+                params[3]["content"]["content"],
+                value!({"type": "or", "elements": [str_arm("x"), null_arm]}),
+                "{}: nullable direct const",
+                format.name()
+            );
+            assert_eq!(
+                params[4]["content"]["content"],
+                value!({"type": "or", "elements": [str_arm("<｜DSML｜note>"), null_arm]}),
+                "{}: nullable ref const",
+                format.name()
+            );
+            assert_eq!(
+                params[5]["content"]["content"]["elements"][1],
+                value!({"type": "or", "elements": [
+                    {"type": "const_string", "value": "<｜DSML｜note>"},
+                    {"type": "const_string", "value": "ok"},
+                ]}),
+                "{}: sibling enum beside $ref",
+                format.name()
+            );
+            assert_eq!(
+                params[6]["content"]["content"]["elements"][0],
+                str_arm("<｜DSML｜note>"),
+                "{}: anyOf $ref + const",
+                format.name()
+            );
+            assert_eq!(
+                params[8]["content"]["content"],
+                str_arm("<｜DSML｜note>"),
+                "{}: #/properties $ref + const",
+                format.name()
+            );
+            assert_eq!(
+                params[9]["content"]["content"]["elements"][0],
+                value!({"type": "const_string", "value": "false\">"}),
+                "{}: multi-hop $ref to integer stays non-string",
+                format.name()
+            );
+            assert_eq!(
+                params[10]["content"]["content"],
+                str_arm("ok"),
+                "{}: mixed safe+unsafe enum keeps only safe member",
+                format.name()
+            );
+
+            let required_unsafe = [strict_tool(
+                "bad",
+                value!({
+                    "type": "object",
+                    "properties": {"x": {"type": "string", "enum": [close_param]}},
+                    "required": ["x"],
+                    "additionalProperties": false,
+                }),
+            )];
+            assert!(
+                format.grammar(&required_unsafe, true, false).is_none(),
+                "{}: required all-unsafe enum declines grammar",
+                format.name()
+            );
+
             let written = format!(
                 "{open_block}{open_invoke}{open_param}<｜DSML｜note>{close_param}{close_invoke}{close_block}"
             );
@@ -1040,6 +1188,123 @@ mod tests {
                 format.name()
             );
         }
+    }
+
+    #[test]
+    fn literal_budget_protects_required_consts_skips_enum_expansion_and_deduplicates_dsml_fallback()
+    {
+        let big = "a".repeat(64 * 1024);
+        // 1. Four optional 64 KiB $ref consts before a required excluded-word const.
+        for (format, word, is_dsml) in [
+            (formats::minimax_m2(), "i<parameter_count", false),
+            (formats::minicpm5(), "i<param_count", false),
+            (formats::deepseek_v4_1(), "<｜DSML｜note>", true),
+        ] {
+            let tools = [strict_tool(
+                "req_after_opt",
+                value!({
+                    "type": "object",
+                    "$defs": {"Big": {"type": "string", "const": big}},
+                    "properties": {
+                        "a0": {"$ref": "#/$defs/Big"},
+                        "a1": {"$ref": "#/$defs/Big"},
+                        "a2": {"$ref": "#/$defs/Big"},
+                        "a3": {"$ref": "#/$defs/Big"},
+                        "z_req": {"type": "string", "const": word},
+                    },
+                    "required": ["z_req"],
+                    "additionalProperties": false,
+                }),
+            )];
+            let payload = format
+                .grammar(&tools, true, false)
+                .expect("a grammar")
+                .payload();
+            let elements = if is_dsml {
+                invokes(&format, &tools)[0]["content"]["elements"].clone()
+            } else if format.name() == "minicpm5" {
+                payload["format"]["content"]["elements"][0]["elements"][0]["content"]["elements"]
+                    .clone()
+            } else {
+                invokes(&format, &tools)[0]["content"]["elements"].clone()
+            };
+            let req_val = if is_dsml {
+                &elements[4]["content"]["elements"][1]
+            } else {
+                &elements[4]["elements"][3]
+            };
+            assert_eq!(
+                *req_val,
+                value!({"type": "const_string", "value": word}),
+                "{}: required const must not be starved by optional literals",
+                format.name()
+            );
+            let last_opt = if is_dsml {
+                &elements[3]["content"]["content"]["elements"][1]
+            } else {
+                &elements[3]["content"]["elements"][3]
+            };
+            assert_eq!(
+                last_opt["type"],
+                "any_text",
+                "{}: a3 falls back",
+                format.name()
+            );
+        }
+
+        // 2. Budget exhaustion on const beside a $ref enum does not call shape() to copy the enum.
+        let mut props = serde_json::Map::new();
+        props.insert(
+            "a_drain".to_string(),
+            value!({"type": "string", "const": "b".repeat(calls::LITERAL_BYTES)}),
+        );
+        for i in 0..1024 {
+            props.insert(
+                format!("p{i:04}"),
+                value!({"$ref": "#/$defs/E", "const": "ok"}),
+            );
+        }
+        let enum_ref_schema = value!({
+            "type": "object",
+            "$defs": {"E": {"type": "string", "enum": ["ok", big]}},
+            "properties": props,
+            "additionalProperties": false,
+        });
+        for format in [formats::minimax_m2(), formats::glm4()] {
+            let mut t = tool("no_enum_bypass", enum_ref_schema.clone());
+            t.function.strict = Some(true);
+            let text = format
+                .grammar(&[t], true, false)
+                .expect("a grammar")
+                .payload_text();
+            assert!(
+                text.len() < 1024 * 1024,
+                "{}: {} bytes (bypassed budget via enum)",
+                format.name(),
+                text.len()
+            );
+        }
+
+        // 3. Large DSML enum pushes at most one any_text after budget exhaustion.
+        let words: Vec<String> = (0..20)
+            .map(|i| format!("{i:02}{}", "x".repeat(64 * 1024 - 2)))
+            .collect();
+        let dsml_enum_tools = [strict_tool(
+            "big_enum",
+            value!({
+                "type": "object",
+                "properties": {"k": {"type": "string", "enum": words}},
+                "required": ["k"],
+                "additionalProperties": false,
+            }),
+        )];
+        let dsml_tags = invokes(&formats::deepseek_v4_1(), &dsml_enum_tools);
+        let alts = dsml_tags[0]["content"]["elements"][0]["content"]["elements"][1]["elements"]
+            .as_array()
+            .expect("or alternatives");
+        let any_texts = alts.iter().filter(|n| n["type"] == "any_text").count();
+        assert_eq!(alts.len(), 5, "4 literals + 1 deduplicated any_text");
+        assert_eq!(any_texts, 1);
     }
 
     #[test]

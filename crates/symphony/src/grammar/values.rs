@@ -239,7 +239,33 @@ impl<'a> Root<'a> {
                 expanded.skipped = true;
                 return Vec::new();
             }
-            return self.options_at(target, depth + 1, expanded);
+            let target_options = self.options_at(target, depth + 1, expanded);
+            if let Some(value) = schema.get("const") {
+                let option = ValueOption::literal(value);
+                if target_options
+                    .iter()
+                    .any(|allowed| allowed.kind == option.kind)
+                {
+                    return vec![option];
+                }
+                return target_options;
+            }
+            if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+                let narrowed: Vec<ValueOption<'a>> = values
+                    .iter()
+                    .map(ValueOption::literal)
+                    .filter(|option| {
+                        target_options
+                            .iter()
+                            .any(|allowed| allowed.kind == option.kind)
+                    })
+                    .collect();
+                if !narrowed.is_empty() {
+                    return narrowed;
+                }
+                return target_options;
+            }
+            return target_options;
         }
         if let Some(value) = schema.get("const") {
             return vec![ValueOption::literal(value)];

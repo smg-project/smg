@@ -42,10 +42,17 @@ pub(super) fn in_block(
     }
 }
 
-/// Bytes of string `const` literals one call may spell before falling back to value text.
+/// Bytes of string literals (`const`, and on DSML `enum` words too) one call may spell before
+/// falling back to value text; required arguments draw before optional ones.
 pub(super) const LITERAL_BYTES: usize = 256 * 1024;
 const CDATA_OPEN: &str = "<![CDATA[";
 const CDATA_CLOSE: &str = "]]>";
+
+pub(super) enum Literal {
+    Written(String),
+    OverBudget,
+    Unsafe,
+}
 
 fn needs_cdata(value: &str) -> bool {
     !value.is_empty() && (CDATA_OPEN.starts_with(value) || value.starts_with(CDATA_OPEN))
@@ -62,12 +69,19 @@ pub(super) fn arguments(
     schema::arguments(
         parameters,
         |key, property, definitions| {
-            let value = string_const(property, definitions)
-                .and_then(|value| ends.literal(value, &mut budget))
-                .map(Grammar::ConstString)
-                .unwrap_or_else(|| {
-                    shape(property, definitions, text).map_or_else(text, |(_, value)| value)
-                });
+            let value = match string_const(property, definitions) {
+                Some(found) => match ends.literal(found.value, &mut budget) {
+                    Literal::Written(literal) if found.nullable && literal != "null" => {
+                        Grammar::Or(vec![
+                            Grammar::ConstString(literal),
+                            Grammar::ConstString("null".to_string()),
+                        ])
+                    }
+                    Literal::Written(literal) => Grammar::ConstString(literal),
+                    Literal::OverBudget | Literal::Unsafe => ends.text(),
+                },
+                None => shape(property, definitions, text).map_or_else(text, |(_, value)| value),
+            };
             argument(Grammar::ConstString(key.to_string()), value)
         },
         || Grammar::Star(Box::new(any())),
@@ -93,16 +107,10 @@ impl Ends<'_> {
         !value.contains(self.close) && !self.call_exits.iter().any(|exit| value.contains(exit))
     }
 
-    /// `value` as the literal the reader reads back verbatim, within `budget`; `None` when it
-    /// holds a delimiter, needs CDATA while holding `]]>`, or exceeds `budget`.
-    pub(super) fn literal(&self, value: &str, budget: &mut usize) -> Option<String> {
-        if !self.takes_literal(value) {
-            return None;
-        }
+    /// `value` as the literal the reader reads back verbatim, checking `budget` in O(1) before
+    /// scanning `value` for delimiters or `]]>`.
+    pub(super) fn literal(&self, value: &str, budget: &mut usize) -> Literal {
         let wrap = self.cdata && needs_cdata(value);
-        if wrap && value.contains(CDATA_CLOSE) {
-            return None;
-        }
         let cost = value.len()
             + if wrap {
                 CDATA_OPEN.len() + CDATA_CLOSE.len()
@@ -110,10 +118,13 @@ impl Ends<'_> {
                 0
             };
         if cost > *budget {
-            return None;
+            return Literal::OverBudget;
+        }
+        if !self.takes_literal(value) || (wrap && value.contains(CDATA_CLOSE)) {
+            return Literal::Unsafe;
         }
         *budget -= cost;
-        Some(if wrap {
+        Literal::Written(if wrap {
             format!("{CDATA_OPEN}{value}{CDATA_CLOSE}")
         } else {
             value.to_string()

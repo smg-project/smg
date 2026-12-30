@@ -542,12 +542,24 @@ mod tests {
             "check",
             value!({
                 "type": "object",
+                "$defs": {
+                    "A": {"$ref": "#/$defs/B"},
+                    "B": {"type": "string", "const": "i<arg_key_count"},
+                    "Big": {"type": "string", "const": "a".repeat(64 * 1024)},
+                },
                 "properties": {
+                    "a0": {"$ref": "#/$defs/Big"},
+                    "a1": {"$ref": "#/$defs/Big"},
+                    "a2": {"$ref": "#/$defs/Big"},
+                    "a3": {"$ref": "#/$defs/Big"},
                     "expr": {"type": "string", "const": "i<arg_key_count"},
                     "unsafe_close": {"type": "string", "const": "a</arg_value>b"},
                     "unsafe_exit": {"type": "string", "const": "a<tool_call>b"},
+                    "lt_raw": {"type": "string", "const": "<"},
+                    "nullable_str": {"type": "string", "const": "abc", "nullable": true},
+                    "two_hop": {"$ref": "#/$defs/A"},
                 },
-                "required": ["expr", "unsafe_close", "unsafe_exit"],
+                "required": ["expr", "unsafe_close", "unsafe_exit", "lt_raw", "nullable_str", "two_hop"],
                 "additionalProperties": false,
             }),
         );
@@ -558,13 +570,32 @@ mod tests {
             .payload();
         let pairs = required_calls(&payload)[0]["content"]["elements"]
             .as_array()
-            .expect("three pairs");
+            .expect("ten pairs");
         assert_eq!(
-            pairs[0]["elements"][3],
+            pairs[3]["content"]["elements"][3]["type"], "any_text",
+            "optional a3 falls back after required literals take priority"
+        );
+        assert_eq!(
+            pairs[4]["elements"][3],
             value!({"type": "const_string", "value": "i<arg_key_count"})
         );
-        assert_eq!(pairs[1]["elements"][3]["type"], "any_text");
-        assert_eq!(pairs[2]["elements"][3]["type"], "any_text");
+        assert_eq!(pairs[5]["elements"][3]["type"], "any_text");
+        assert_eq!(pairs[6]["elements"][3]["type"], "any_text");
+        assert_eq!(
+            pairs[7]["elements"][3],
+            value!({"type": "const_string", "value": "<"})
+        );
+        assert_eq!(
+            pairs[8]["elements"][3],
+            value!({"type": "or", "elements": [
+                {"type": "const_string", "value": "abc"},
+                {"type": "const_string", "value": "null"},
+            ]})
+        );
+        assert_eq!(
+            pairs[9]["elements"][3],
+            value!({"type": "const_string", "value": "i<arg_key_count"})
+        );
     }
 
     #[test]
