@@ -240,6 +240,7 @@ fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
             MediaPartOrder::MediaFirst,
             &CallTurns::default,
             as_objects,
+            &mut Vec::new(),
         )
         .unwrap()
     };
@@ -383,6 +384,62 @@ fn test_user_media_order_follows_contract() {
     };
     assert_eq!(string(MediaPartOrder::MediaFirst), "<image>\nquestion");
     assert_eq!(string(MediaPartOrder::Authored), "question\n<image>");
+}
+
+#[test]
+fn a_string_template_takes_the_gateways_image_anchor_as_a_control_and_a_typed_one_as_text() {
+    let tokenizer = chat_utils::tekken_with_string_template();
+    let mut tokens = PlaceholderTokens::default();
+    tokens.insert(Modality::Image, "[IMG]".to_string());
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
+    for system in [None, Some("Answer in one word.")] {
+        // The turn with the tool result renders as two messages, so the image turn stands one place
+        // further in the prompt than in the request.
+        let request: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": 1,
+            "system": system,
+            "messages": [
+                {"role": "user", "content": "What does [IMG] mean?"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "look_up", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "An image."},
+                    {"type": "text", "text": "Is that so?"}
+                ]},
+                {"role": "assistant", "content": "It is."},
+                {"role": "user", "content": [{"type": "text", "text": "And this [IMG]?"}, image]}
+            ]
+        }))
+        .unwrap();
+        for (order, prompt, control) in [
+            (
+                MediaPartOrder::MediaFirst,
+                "[INST][IMG]\nAnd this [IMG]?[/INST]",
+                [3, 10],
+            ),
+            (
+                MediaPartOrder::Authored,
+                "[INST]And this [IMG]?\n[IMG][/INST]",
+                [10, 4],
+            ),
+        ] {
+            let (processed, encoding) = process_messages(
+                &request,
+                &tokenizer,
+                None,
+                Some(&tokens),
+                order,
+                ProviderProfile::Generic,
+            )
+            .unwrap();
+            assert!(processed.text.ends_with(prompt), "{}", processed.text);
+            let ids = chat_utils::prompt_ids(&tokenizer, &processed.text, encoding);
+            assert_eq!(ids.iter().filter(|&&id| id == 10).count(), 1, "{prompt}");
+            assert!(ids.windows(2).any(|pair| pair == control), "{ids:?}");
+        }
+    }
 }
 
 #[test]
