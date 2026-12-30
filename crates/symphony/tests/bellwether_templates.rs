@@ -2571,6 +2571,83 @@ fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
             assert!(accepts(&tag, empty) && accepts(&tag, bogus), "{} open", table.name());
         }
     }
+    for (table, unread) in [
+        (T::Olmo3, "<function_calls>ping(ok)</function_calls>"),
+        (T::Lfm2_5, "<|tool_call_start|>[ping(ok)]<|tool_call_end|>"),
+        (T::MinimaxM3, "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">ok]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"),
+        (T::KimiK3, "<|open|>tools<|sep|><|open|>call tool=\"ping\" index=\"1\"<|sep|><|open|>argument key=\"x\" type=\"integer\"<|sep|>1<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>"),
+    ] {
+        for open_tools in &opens {
+            let tag = table.format().grammar_for(open_tools, opts).expect("a tag");
+            assert!(!accepts(&tag, unread), "{} open unread", table.name());
+        }
+    }
+    let lfm_tag = T::Lfm2_5
+        .format()
+        .grammar_for(&opens[0], opts)
+        .expect("a tag");
+    assert!(
+        accepts(
+            &lfm_tag,
+            "<|tool_call_start|>[ping(x=True)]<|tool_call_end|>"
+        ) && accepts(
+            &lfm_tag,
+            "<|tool_call_start|>[ping(a='x)y', b=\"z)w\")]<|tool_call_end|>"
+        ),
+        "lfm2.5 open arguments allow closing paren inside strings"
+    );
+    let olmo_tag = T::Olmo3
+        .format()
+        .grammar_for(&opens[0], opts)
+        .expect("a tag");
+    assert!(
+        accepts(
+            &olmo_tag,
+            "<function_calls>ping(a=\"x)y\")</function_calls>"
+        ),
+        "olmo3 open arguments allow closing paren inside strings"
+    );
+    let m3_open_keys = "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<max-results>5]<]minimax[>[</max-results>]<]minimax[>[<$filter>a]<]minimax[>[</$filter>]<]minimax[>[<\u{1000}\u{167F}키워드中文🔥>1]<]minimax[>[</\u{1000}\u{167F}키워드中文🔥>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>";
+    let m3_open_tag = T::MinimaxM3
+        .format()
+        .grammar_for(&opens[0], opts)
+        .expect("a tag");
+    assert!(
+        accepts(&m3_open_tag, m3_open_keys),
+        "minimax_m3 non-ident keys"
+    );
+    for ws in ['\u{3000}', '\u{0085}'] {
+        let bad_key = format!(
+            "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<a{ws}b>1]<]minimax[>[</a{ws}b>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"
+        );
+        assert!(
+            !accepts(&m3_open_tag, &bad_key),
+            "minimax_m3 rejects U+{:04X} in key",
+            ws as u32
+        );
+    }
+    let mut m3_parser = Engine::new(T::MinimaxM3.format(), Declared::of(&opens[0]));
+    let m3_ev = replay_after(
+        &mut m3_parser as &mut dyn Parser,
+        "",
+        m3_open_keys,
+        &[],
+        &EngineFinish::Stop,
+        false,
+    )
+    .expect("parse");
+    let m3_args = adapt::chat::message(0, &m3_ev)
+        .message
+        .tool_calls
+        .expect("call")[0]
+        .function
+        .arguments
+        .clone()
+        .expect("args");
+    assert_eq!(
+        serde_json::from_str::<Value>(&m3_args).expect("json"),
+        json!({"max-results": 5, "$filter": "a", "\u{1000}\u{167F}키워드中文🔥": 1})
+    );
     let nested = mk(Some(json!({
         "type": "object",
         "properties": {

@@ -19,6 +19,10 @@ use crate::tagged::value::Kind;
 const BOOLEAN_WORDS: [&str; 4] = ["true", "false", "True", "False"];
 const ITEM: &str = "item";
 const DEPTH: usize = 16;
+/// Positive complement of Unicode `White_Space` and `<`, `>`, `/`: xgrammar <= 0.2.7 rejects
+/// non-ASCII codepoints inside `[^...]`, drops U+1000-U+167F and U+D000-U+D7FF across lead bytes,
+/// and `\s` omits U+3000 (<= 0.2.8) and U+0085 (<= 0.2.9).
+const TAG_NAME: &str = r"[\x00-\x08\x0E-\x1F!-.0-;=?-\x7F\x80-\x84\x86-\x9F\u00A1-\u0FFF\u1000-\u167F\u1681-\u1FFF\u200B-\u2027\u202A-\u202E\u2030-\u205E\u2060-\u2FFF\u3001-\uCFFF\uD000-\uD7FF\uE000-\uFFFF\U00010000-\U0010FFFF]+";
 /// An acyclic schema unfolds as k^d elements, which the depth cap alone does not bound; past this
 /// per-invoke budget, the values still to write are any text.
 const NODES: usize = 1024;
@@ -206,7 +210,10 @@ impl Writer<'_> {
         let Some(properties) = properties else {
             return if depth == DEPTH && is_closed_empty_root(schema, definitions) {
                 Grammar::ConstString(String::new())
-            } else if depth < DEPTH && is_closed_empty(schema, definitions) {
+            } else if depth == DEPTH {
+                // The reader refuses text between a call's elements; inside one it is the value.
+                self.any_members()
+            } else if is_closed_empty(schema, definitions) {
                 Grammar::ConstString(if Kind::of(self.root, schema) == Some(Kind::Object) {
                     String::new()
                 } else {
@@ -345,6 +352,23 @@ impl Writer<'_> {
         Grammar::Star(Box::new(item))
     }
 
+    /// The members of a call whose tool declares none: elements of a name and text, as the reader
+    /// takes them. Nothing pairs a closing tag's name with its opening one.
+    fn any_members(&self) -> Grammar {
+        let name = Grammar::Regex(TAG_NAME.to_string());
+        Grammar::Star(Box::new(Grammar::Sequence(vec![
+            Grammar::ConstString(format!("{}<", self.separator)),
+            name.clone(),
+            Grammar::ConstString(">".to_string()),
+            Grammar::AnyText {
+                excludes: vec!["<".to_string()],
+            },
+            Grammar::ConstString(format!("{}</", self.separator)),
+            name,
+            Grammar::ConstString(">".to_string()),
+        ])))
+    }
+
     fn text(&self, close: &str) -> Grammar {
         self.excluding(&[self.separator, close])
     }
@@ -466,7 +490,15 @@ mod tests {
         let ping = value!({
             "type": "tag",
             "begin": format!("{SEP}<invoke name=\"ping\">"),
-            "content": {"type": "any_text", "excludes": exits()},
+            "content": {"type": "star", "content": {"type": "sequence", "elements": [
+                {"type": "const_string", "value": format!("{SEP}<")},
+                {"type": "regex", "pattern": r"[\x00-\x08\x0E-\x1F!-.0-;=?-\x7F\x80-\x84\x86-\x9F\u00A1-\u0FFF\u1000-\u167F\u1681-\u1FFF\u200B-\u2027\u202A-\u202E\u2030-\u205E\u2060-\u2FFF\u3001-\uCFFF\uD000-\uD7FF\uE000-\uFFFF\U00010000-\U0010FFFF]+"},
+                {"type": "const_string", "value": ">"},
+                {"type": "any_text", "excludes": ["<"]},
+                {"type": "const_string", "value": format!("{SEP}</")},
+                {"type": "regex", "pattern": r"[\x00-\x08\x0E-\x1F!-.0-;=?-\x7F\x80-\x84\x86-\x9F\u00A1-\u0FFF\u1000-\u167F\u1681-\u1FFF\u200B-\u2027\u202A-\u202E\u2030-\u205E\u2060-\u2FFF\u3001-\uCFFF\uD000-\uD7FF\uE000-\uFFFF\U00010000-\U0010FFFF]+"},
+                {"type": "const_string", "value": ">"},
+            ]}},
             "end": format!("{SEP}</invoke>\n"),
         });
         assert_eq!(
@@ -489,6 +521,18 @@ mod tests {
                 "stop_after_first": true,
             }))]}})
         );
+        use crate::tagged::xml::is_tag_byte;
+        let re = regex::Regex::new(&format!(r"\A(?:{TAG_NAME})\z")).expect("tag name regex");
+        let mut buf = [0u8; 4];
+        for c in '\0'..=char::MAX {
+            let want = is_tag_byte(c) && c != '/';
+            assert_eq!(
+                re.is_match(c.encode_utf8(&mut buf)),
+                want,
+                "U+{:04X}",
+                c as u32
+            );
+        }
     }
 
     #[test]

@@ -7,6 +7,7 @@ use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
+    repeated,
     schema::{
         alternatives, is_closed_empty_root, joined, keyword, shape, takes_alternatives,
         Definitions, Required,
@@ -146,22 +147,29 @@ fn calls_joined(dialect: Dialect, tools: &[&Tool], count: Count<'_>, between: &s
     count.calls_between(one_call, between)
 }
 
+/// An open call is a tag, not a sequence: xgrammar 0.1.33 refuses an element of any length that
+/// does not end its sequence.
 fn call(name: &str, parameters: &Value, values: Values) -> Grammar {
-    Grammar::Sequence(vec![
-        Grammar::ConstString(format!("{name}(")),
-        arguments(parameters, values),
-        Grammar::ConstString(")".to_string()),
-    ])
+    match known_arguments(parameters, values) {
+        Some(known) => Grammar::Sequence(vec![
+            Grammar::ConstString(format!("{name}(")),
+            known,
+            Grammar::ConstString(")".to_string()),
+        ]),
+        None => Grammar::Tag(Tag::new(format!("{name}("), any_arguments(values), ")")),
+    }
 }
 
-fn arguments(parameters: &Value, values: Values) -> Grammar {
-    pairs(parameters, values, Keys::Keyword).unwrap_or_else(|| {
-        if is_closed_empty_root(parameters, Definitions::of(parameters)) {
-            Grammar::ConstString(String::new())
-        } else {
-            any_arguments()
-        }
+fn known_arguments(parameters: &Value, values: Values) -> Option<Grammar> {
+    pairs(parameters, values, Keys::Keyword).or_else(|| {
+        is_closed_empty_root(parameters, Definitions::of(parameters))
+            .then(|| Grammar::ConstString(String::new()))
     })
+}
+
+#[cfg(test)]
+fn arguments(parameters: &Value, values: Values) -> Grammar {
+    known_arguments(parameters, values).unwrap_or_else(|| any_arguments(values))
 }
 
 fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
@@ -329,8 +337,20 @@ fn any_value() -> Grammar {
     }
 }
 
-fn any_arguments() -> Grammar {
-    any_value()
+/// Where the tool declares no parameters: keyword pairs of declared JSON values, which the reader
+/// takes as members.
+fn any_arguments(values: Values) -> Grammar {
+    let root = Value::Null;
+    let definitions = Definitions::of(&root);
+    let value = ["string", "number", "boolean", "null", "array", "object"]
+        .into_iter()
+        .filter_map(|kind| pinned(&json!({ "type": kind }), definitions, values))
+        .collect();
+    let pair = Grammar::Sequence(vec![
+        Grammar::Regex("[A-Za-z_][A-Za-z0-9_]*=".to_string()),
+        Grammar::Or(value),
+    ]);
+    Grammar::Optional(Box::new(repeated(pair, ", ")))
 }
 
 /// A double-quoted string that is a JSON string is read by the strict JSON read first, so JSON's
@@ -405,7 +425,7 @@ mod tests {
             grammar.to_json(),
             alternatives(&own(&schema(past), Keys::Keyword), ", ").to_json()
         );
-        assert_ne!(grammar.to_json(), any_arguments().to_json());
+        assert_ne!(grammar.to_json(), any_arguments(Values::Python).to_json());
         assert_eq!(
             pairs(&schema(past), Values::Python, Keys::Dict).map(|pairs| pairs.to_json()),
             Some(alternatives(&own(&schema(past), Keys::Dict), ", ").to_json())
@@ -540,11 +560,32 @@ mod tests {
             ]},
             {"type": "const_string", "value": ")"},
         ]});
-        let ping = value!({"type": "sequence", "elements": [
-            {"type": "const_string", "value": "ping("},
-            {"type": "any_text", "excludes": [")"]},
-            {"type": "const_string", "value": ")"},
+        let pair = value!({"type": "sequence", "elements": [
+            {"type": "regex", "pattern": "[A-Za-z_][A-Za-z0-9_]*="},
+            {"type": "or", "elements": [
+                json_string_json(),
+                {"type": "json_schema", "json_schema": {"type": "number"}},
+                {"type": "or", "elements": [
+                    {"type": "const_string", "value": "true"},
+                    {"type": "const_string", "value": "false"},
+                ]},
+                {"type": "const_string", "value": "null"},
+                {"type": "json_schema", "json_schema": {"type": "array"}},
+                {"type": "json_schema", "json_schema": {"type": "object"}},
+            ]},
         ]});
+        let ping = value!({
+            "type": "tag",
+            "begin": "ping(",
+            "content": {"type": "optional", "content": {"type": "sequence", "elements": [
+                pair,
+                {"type": "star", "content": {"type": "sequence", "elements": [
+                    {"type": "const_string", "value": ", "},
+                    pair,
+                ]}},
+            ]}},
+            "end": ")",
+        });
         let one_call = value!({"type": "or", "elements": [weather, ping]});
         assert_eq!(
             payload,

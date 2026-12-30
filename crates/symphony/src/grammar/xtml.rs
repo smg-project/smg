@@ -7,9 +7,9 @@ use serde_json::Value;
 use super::{
     block_of,
     schema::{self, shape, Definitions},
-    CallMarkers, Count, Grammar, WayIn,
+    words, CallMarkers, Count, Grammar, WayIn,
 };
-use crate::tagged::attributed::Tags;
+use crate::tagged::attributed::{Tags, TYPES};
 
 /// The call's count of the turn's calls, from one.
 const INDEX: &str = "[1-9][0-9]*";
@@ -79,12 +79,13 @@ fn argument(tags: &Tags, key: &str, schema: &Value, definitions: Definitions<'_>
     }
 }
 
+/// The type is one the reader reads: it refuses an argument of any other.
 fn any_argument(tags: &Tags) -> Grammar {
     Grammar::Sequence(vec![
         Grammar::ConstString(tags.parameter_open.to_string()),
         attribute_text(),
         Grammar::ConstString("\" type=\"".to_string()),
-        attribute_text(),
+        words(&TYPES),
         Grammar::ConstString(format!("\"{}", tags.tag_end.text())),
         any_value(tags),
         Grammar::ConstString(tags.parameter_close.to_string()),
