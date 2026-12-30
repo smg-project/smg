@@ -748,6 +748,8 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
 }
 
 async fn launched_harness(launched: Option<(&str, VllmLayout)>, reported: &str) -> Harness {
+    // These builds are held to the stop-id cap, whose value the servicer reads from the shell.
+    std::env::remove_var("VLLM_MAX_STOP_TOKEN_IDS");
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
     let model = VllmModelInfo {
