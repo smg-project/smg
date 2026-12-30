@@ -843,6 +843,10 @@ fn duration_bucket_override_leaves_the_token_timing_families_alone() {
     for (family, edges) in [
         (TIME_TO_FIRST_TOKEN_SECONDS, TIME_TO_FIRST_TOKEN_BUCKETS),
         (
+            "smg_mirror_first_token_seconds",
+            TIME_TO_FIRST_TOKEN_BUCKETS,
+        ),
+        (
             REQUEST_TIME_PER_OUTPUT_TOKEN_SECONDS,
             REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS,
         ),

@@ -133,6 +133,7 @@ fn a_file_remembers_the_last_4096_ends_and_the_oldest_leaves_first() {
         }
     }
     assert!(remembers(&mut table, 1, t0), "deadline stands");
+    assert!(remembers_of(&mut table, 2, 1, t0) && !remembers_of(&mut table, 4, 1, t0));
     assert!(remembers_of(&mut table, 4, REMEMBERED as u64 / 2 + 1, t0));
 
     // Gone deadline places leave too, so a full table of a gone gateway blocks no live repeat.
@@ -144,6 +145,65 @@ fn a_file_remembers_the_last_4096_ends_and_the_oldest_leaves_first() {
     assert_eq!((table.held(), table.room()), ((0, 0), (0, 0)));
     assert!(keep_again(&mut table, key(2, 1), t0));
     assert!(remembers_of(&mut table, 2, 1, t0));
+
+    // Dead repeat slots do not count against a gateway's live repeats at the bound.
+    let mut table = Remembered::default();
+    keep_again(&mut table, key(1, 1), t0);
+    for id in 2..=2_501_u64 {
+        keep_again(&mut table, key(1, id), t0);
+        assert!(table.take(&key(1, id)).is_some());
+    }
+    let second_live = REMEMBERED as u64 - 2_501;
+    for id in 1..=second_live + 1 {
+        keep_again(&mut table, key(2, id), t0);
+    }
+    assert!(
+        remembers_of(&mut table, 1, 1, t0) && remembers_of(&mut table, 2, 1, t0),
+        "dead slot reclaimed before evicting either gateway's live repeat"
+    );
+    for id in second_live + 2..=REMEMBERED as u64 {
+        keep_again(&mut table, key(2, id), t0);
+    }
+    assert!(
+        remembers_of(&mut table, 1, 1, t0),
+        "gateway 1 keeps its live repeat"
+    );
+    assert!(
+        !remembers_of(&mut table, 2, 1, t0),
+        "gateway 2 gives up its oldest"
+    );
+
+    // Dead slots of another gateway leave ahead of a live repeat (even with 0 live of its own).
+    let mut table = Remembered::default();
+    keep_again(&mut table, key(1, 1), t0);
+    for id in 1..=REMEMBERED as u64 {
+        keep_again(&mut table, key(2, id), t0);
+        table.forget(&key(2, id));
+    }
+    assert!(remembers_of(&mut table, 1, 1, t0), "dead slots yield first");
+
+    // Duplicate same-instant repeat slots still evict the busiest gateway's oldest.
+    let mut table = Remembered::default();
+    keep_again(&mut table, key(1, 1), t0);
+    keep_again(&mut table, key(1, 1), t0);
+    for id in 1..=REMEMBERED as u64 {
+        keep_again(&mut table, key(2, id), t0);
+    }
+    assert!(remembers_of(&mut table, 1, 1, t0));
+    assert!(!remembers_of(&mut table, 2, 1, t0));
+
+    // Taking one of a busy gateway's repeats keeps its remaining live count intact.
+    let mut table = Remembered::default();
+    for id in 1..=3 {
+        keep_again(&mut table, key(1, id), t0);
+    }
+    for id in 1..=REMEMBERED as u64 - 2 {
+        keep_again(&mut table, key(2, id), t0);
+    }
+    assert!(table.take(&key(2, REMEMBERED as u64 - 2)).is_some());
+    keep_again(&mut table, key(2, REMEMBERED as u64), t0);
+    keep_again(&mut table, key(2, REMEMBERED as u64 + 1), t0);
+    assert!(remembers_of(&mut table, 1, 1, t0) && !remembers_of(&mut table, 2, 1, t0));
 }
 
 #[test]
@@ -323,6 +383,20 @@ fn a_held_lease_is_let_go_by_no_later_end_and_leaves_no_table_behind() {
     alone.hold(next, single(next, t0), false, (false, 0, 0, false), t0);
     assert!(!alone.keep_held(next, false, Some(later)));
     assert_eq!(alone.held(), (2, 2));
+
+    // Replacing a remembered repeat with hold uncounts its gateway's live repeats.
+    let mut table = Remembered::default();
+    keep_again(&mut table, key(1, 1), t0);
+    for id in 2..=2_501_u64 {
+        keep_again(&mut table, key(1, id), t0);
+        let k = key(1, id);
+        table.hold(k, single(k, t0), false, (false, 0, 0, false), t0);
+    }
+    for id in 1..=REMEMBERED as u64 {
+        keep_again(&mut table, key(2, id), t0);
+    }
+    assert!(remembers_of(&mut table, 1, 1, t0));
+    assert!(!remembers_of(&mut table, 2, 1, t0));
 }
 
 #[cfg(feature = "controller")]

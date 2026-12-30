@@ -45,7 +45,7 @@ struct Tables {
     order: VecDeque<(Instant, Key)>,
     /// The places repeats made. At the bound they leave ahead of those in `order`.
     repeats: VecDeque<(Instant, Key)>,
-    /// The places in `repeats` by gateway.
+    /// Live repeat-ended leases in `leases` by gateway.
     repeated: FxHashMap<GatewayId, usize>,
     #[cfg(feature = "controller")]
     offers: FxHashMap<Key, KeptOffer>,
@@ -56,29 +56,30 @@ impl Tables {
         self.order.len() + self.repeats.len()
     }
 
-    fn let_go(&mut self, (ended, key): (Instant, Key), again: bool) {
-        let kept = self.leases.get(&key);
-        if kept.is_some_and(|kept| (kept.ended, kept.again) == (ended, again)) {
-            self.remove(&key);
+    fn live(&self, (ended, key): (Instant, Key), again: bool) -> bool {
+        self.leases
+            .get(&key)
+            .is_some_and(|kept| (kept.ended, kept.again) == (ended, again))
+    }
+
+    fn let_go(&mut self, place: (Instant, Key), again: bool) {
+        if self.live(place, again) {
+            self.remove(&place.1);
         }
     }
 
-    fn let_repeat_go(&mut self, at: usize) {
-        let Some(place) = self.repeats.remove(at) else {
-            return;
-        };
-        let gateway = place.1 .0;
-        if let Some(places) = self.repeated.get_mut(&gateway) {
-            *places -= 1;
-            if *places == 0 {
+    fn uncount(&mut self, gateway: GatewayId, again: bool) {
+        if let Some(n) = again.then(|| self.repeated.get_mut(&gateway)).flatten() {
+            *n -= 1;
+            if *n == 0 {
                 self.repeated.remove(&gateway);
             }
         }
-        self.let_go(place, true);
     }
 
     fn remove(&mut self, key: &Key) -> Option<Box<Kept>> {
         let kept = self.leases.remove(key)?;
+        self.uncount(key.0, kept.again);
         #[cfg(feature = "controller")]
         if !self.offers.is_empty() {
             self.offers.remove(key);
@@ -146,7 +147,9 @@ impl Remembered {
         if !tables.offers.is_empty() {
             tables.offers.remove(&key);
         }
-        tables.leases.insert(key, Box::new(kept));
+        if let Some(old) = tables.leases.insert(key, Box::new(kept)) {
+            tables.uncount(key.0, old.again);
+        }
         first
     }
 
@@ -181,16 +184,18 @@ impl Remembered {
             ended: held,
         };
         let tables = self.0.get_or_insert_with(Box::default);
-        tables.leases.insert(key, Box::new(kept));
+        if let Some(old) = tables.leases.insert(key, Box::new(kept)) {
+            tables.uncount(key.0, old.again);
+        }
     }
 
     #[cfg(feature = "controller")]
     pub(super) fn keep_held(&mut self, key: Key, again: bool, at: Option<Instant>) -> bool {
-        let Some(kept) = self.take(&key) else {
+        let Some(k) = self.take(&key) else {
             return false;
         };
-        let ended = at.unwrap_or(kept.ended);
-        self.keep_as(key, kept.sides, (kept.keyed, again), kept.said(), ended)
+        let at = at.unwrap_or(k.ended);
+        self.keep_as(key, k.sides, (k.keyed, again), k.said(), at)
     }
 
     #[cfg(feature = "controller")]
@@ -253,20 +258,22 @@ impl Remembered {
     }
 
     fn let_aged_go(&mut self, now: Instant, places: usize) {
-        let is_aged = |first: Option<&(Instant, Key)>| first.is_some_and(|&(at, _)| aged(at, now));
+        let pop = |q: &mut VecDeque<(Instant, Key)>| {
+            let due = q.front().is_some_and(|&(at, _)| aged(at, now));
+            due.then(|| q.pop_front()).flatten()
+        };
         for _ in 0..places {
-            let Some(tables) = &mut self.0 else {
+            let Some(t) = &mut self.0 else {
                 break;
             };
-            let repeat = is_aged(tables.repeats.front());
-            if repeat {
-                tables.let_repeat_go(0);
+            let (r, f) = (pop(&mut t.repeats), pop(&mut t.order));
+            if let Some(p) = r {
+                t.let_go(p, true);
             }
-            let first = is_aged(tables.order.front());
-            if first {
-                self.let_first_go();
+            if let Some(p) = f {
+                t.let_go(p, false);
             }
-            if !first && !repeat {
+            if r.is_none() && f.is_none() {
                 break;
             }
         }
@@ -280,17 +287,24 @@ impl Remembered {
         }
     }
 
-    /// The repeats of the gateway with the most places give up the oldest: `false` where none has one.
+    /// Reclaims a dead repeat slot first; else the gateway with the most live repeats gives up its
+    /// oldest.
     fn let_most_repeated_go(&mut self) -> bool {
-        let Some(tables) = &mut self.0 else {
+        let Some(t) = self.0.as_mut().filter(|t| !t.repeats.is_empty()) else {
             return false;
         };
-        let most = tables.repeated.iter().max_by_key(|&(_, places)| places);
-        let Some((&gateway, _)) = most else {
-            return false;
-        };
-        let oldest = tables.repeats.iter().position(|(_, key)| key.0 == gateway);
-        oldest.inspect(|&at| tables.let_repeat_go(at)).is_some()
+        let dead = t.repeats.len() != t.repeated.values().sum::<usize>();
+        let at = dead
+            .then(|| t.repeats.iter().position(|&p| !t.live(p, true)))
+            .flatten()
+            .or_else(|| {
+                let (&g, _) = t.repeated.iter().max_by_key(|&(_, n)| n)?;
+                t.repeats.iter().position(|(_, k)| k.0 == g)
+            });
+        if let Some(place) = t.repeats.remove(at.unwrap_or(0)) {
+            t.let_go(place, true);
+        }
+        true
     }
 
     pub(super) fn keys(&self) -> impl Iterator<Item = &Key> {

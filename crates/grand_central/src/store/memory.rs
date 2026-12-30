@@ -2425,25 +2425,11 @@ impl Leases {
     fn waits(&self, key: &Key, held: &Held) -> bool {
         let issued = |state: LeaseState| state.is_issued();
         let decode = || self.decodes.get(held.decode, key);
-        issued(held.record.state)
-            || (held.record.decode.is_some()
-                && decode().is_some_and(|decode| issued(decode.side.state)))
-    }
-
-    fn waits_due(&self, key: &Key, held: &Held) -> bool {
-        #[cfg(not(feature = "controller"))]
-        {
-            self.waits(key, held)
-        }
         #[cfg(feature = "controller")]
-        {
-            self.waits(key, held)
-                || held.record.decode.is_some_and(|_| {
-                    self.decodes
-                        .get(held.decode, key)
-                        .is_some_and(|decode| decode.due_ended == DueEnded::Relisted)
-                })
-        }
+        let d_waits = |d: &FiledDecode| issued(d.side.state) || d.due_ended == DueEnded::Relisted;
+        #[cfg(not(feature = "controller"))]
+        let d_waits = |d: &FiledDecode| issued(d.side.state);
+        issued(held.record.state) || (held.record.decode.is_some() && decode().is_some_and(d_waits))
     }
 
     fn is_live(&self, key: &Key, held: &Held) -> bool {
@@ -2642,80 +2628,87 @@ impl Leases {
         })
     }
 
-    /// A page lists a lease filed again behind a repeat: it stays on file as one the page filed,
-    /// keeping its live offer and decode slot. A waiting side gets the page's deadline; a
-    /// `due_ended` side is held with no queue place until its dispatch, deadline or a repeat.
+    /// Prepares an on-file lease for a `Hello` page: clears an omitted `due_ended` prefill (and
+    /// drops it if zero-live); for a repeat-refiled lease, clears `again` unless a waiting side is
+    /// listed sent, refreshes a waiting side's deadline, holds a `due_ended` side (`Relisted`, no
+    /// remembered place, when waiting), or ends an unsent decode (`Some` if `acts` and prefill is
+    /// not live).
     #[cfg(feature = "controller")]
     fn relisted(
         &mut self,
         key: &Key,
         page: &Sides,
         sent: [bool; 2],
-        acts: bool,
-        now: Instant,
+        at: (bool, Instant),
     ) -> Option<Sides> {
-        let held = self.records.get(key).filter(|held| held.again)?;
+        let ((acts, now), held) = (at, self.records.get(key)?);
+        let (again, old_due) = (held.again, held.record.dispatch_deadline);
+        let (keyed, decode_at) = (held.keyed, held.decode);
+        let on = self.decodes.get(decode_at, key);
+        let due_ended = on.is_some_and(|on| on.due_ended != DueEnded::No);
+        if !again && !due_ended {
+            return None;
+        }
         let current = self.sides(key, held);
         listed_places(&current, page)?;
-        let (old_due, keyed, decode_at) = (held.record.dispatch_deadline, held.keyed, held.decode);
-        let (waits_own, deadline) = (current.record.state.is_issued(), now + DISPATCH_TTL);
-        let waits_decode = current.decode.is_some_and(|side| side.state.is_issued());
-        let sent_waiting = (waits_own && sent[0]) || (waits_decode && sent[1]);
-        let held = self.records.get_mut(key)?;
-        if !sent_waiting {
-            held.again = false;
-        }
-        let decode = self.decodes.get_mut(decode_at, key);
-        if let Some(on) = decode.filter(|on| on.due_ended != DueEnded::No) {
-            let abandoned = LeaseState::Released(ReleaseReason::Abandoned);
-            let prefill_ended = held.record.state == abandoned;
-            if prefill_ended && !page.record.state.is_issued() {
-                on.due_ended = DueEnded::No;
+        let omitted_prefill = page.decode.is_some() && !page.record.state.is_issued();
+        let deadline = now + DISPATCH_TTL;
+        if due_ended {
+            let prefill_ended =
+                current.record.state == LeaseState::Released(ReleaseReason::Abandoned);
+            if omitted_prefill && prefill_ended {
+                self.records.get_mut(key)?.again = false;
+                self.decodes.get_mut(decode_at, key)?.due_ended = DueEnded::No;
                 self.remembered.forget(key);
+                let dead = !current.decode.is_some_and(|s| s.state.is_live());
+                return dead.then(|| self.taken(key)).flatten();
+            }
+            if !again {
                 return None;
             }
-            let sent_side = if prefill_ended { sent[0] } else { sent[1] };
-            let (mut sides, said) = (current, on.said());
+            let (mut sides, sent_side) = (current, if prefill_ended { sent[0] } else { sent[1] });
             if prefill_ended {
                 sides.record.state = LeaseState::ISSUED;
             } else if let Some(side) = &mut sides.decode {
                 side.state = LeaseState::ISSUED;
             }
-            self.remembered.hold(*key, sides, keyed, said, now);
-            if sent_side {
-                on.due_ended = DueEnded::Held;
-            } else {
+            let held = self.records.get_mut(key)?;
+            held.again = false;
+            let on = self.decodes.get_mut(decode_at, key)?;
+            self.remembered.hold(*key, sides, keyed, on.said(), now);
+            if !sent_side {
                 on.due_ended = DueEnded::Relisted;
                 held.record.dispatch_deadline = deadline;
                 self.queue(deadline, *key);
             }
             return None;
         }
+        let waits_own = current.record.state.is_issued();
+        let waits_decode = current.decode.is_some_and(|side| side.state.is_issued());
+        let held = self.records.get_mut(key)?;
+        if !((waits_own && sent[0]) || (waits_decode && sent[1])) {
+            held.again = false;
+        }
         if waits_own || waits_decode {
-            if !held.record.state.is_live() && !sent[1] {
-                if acts {
+            let mut next = deadline;
+            if omitted_prefill && waits_decode && !sent[1] {
+                if acts && !current.record.state.is_live() {
                     return self.abandon_due(key, false, now);
                 }
                 if let Some(on) = self.decodes.get_mut(decode_at, key) {
                     on.own_deadline = true;
                 }
-                held.record.dispatch_deadline = now;
-                self.requeue(old_due, now, *key);
-                return None;
+                next = now;
             }
-            held.record.dispatch_deadline = deadline;
-            self.requeue(old_due, deadline, *key);
+            held.record.dispatch_deadline = next;
+            self.requeue(old_due, next, *key);
         }
         None
     }
 
     #[cfg(feature = "controller")]
-    fn requeue(&mut self, old_due: Instant, deadline: Instant, key: Key) {
-        if let Some(at) = self
-            .due
-            .iter()
-            .rposition(|&(at, queued)| at == old_due && queued == key)
-        {
+    fn requeue(&mut self, old: Instant, deadline: Instant, key: Key) {
+        if let Some(at) = self.due.iter().rposition(|&(t, k)| t == old && k == key) {
             self.due.remove(at);
         }
         self.queue(deadline, key);
@@ -2724,12 +2717,11 @@ impl Leases {
     #[cfg(feature = "controller")]
     fn settle_relisted(&mut self, key: &Key, again: bool, now: Instant) -> Option<Sides> {
         let held = self.records.get(key)?;
-        let live = self.is_live(key, held);
-        let found = self.sides(key, held);
-        let decode = self.decodes.get_mut(held.decode, key)?;
-        if decode.due_ended != DueEnded::Relisted {
-            return None;
-        }
+        let (live, found) = (self.is_live(key, held), self.sides(key, held));
+        let decode = self
+            .decodes
+            .get_mut(held.decode, key)
+            .filter(|d| d.due_ended == DueEnded::Relisted)?;
         decode.due_ended = DueEnded::Remembered;
         if !live {
             self.taken(key);
@@ -2817,19 +2809,13 @@ impl Leases {
             Some(side) => self.end_side(key, side, LeaseState::Released(reason)),
             None => {
                 #[cfg(feature = "controller")]
-                let held = self.records.get(key).is_some_and(|held| {
-                    held.record.decode.is_some_and(|_| {
-                        self.decodes.get(held.decode, key).is_some_and(|decode| {
-                            matches!(decode.due_ended, DueEnded::Held | DueEnded::Relisted)
-                        })
-                    })
-                });
-                let found = self.taken(key)?;
-                #[cfg(feature = "controller")]
-                if held {
-                    self.forgotten(key);
+                if let Some(h) = self.records.get(key) {
+                    let due = self.decodes.get(h.decode, key).map(|d| d.due_ended);
+                    if matches!(due, Some(DueEnded::Held | DueEnded::Relisted)) {
+                        self.forgotten(key);
+                    }
                 }
-                Some(found)
+                self.taken(key)
             }
         }
     }
@@ -2898,11 +2884,8 @@ impl Leases {
             if due != DueEnded::No {
                 self.left_due(key, side, ended);
                 #[cfg(feature = "controller")]
-                if due == DueEnded::Held {
-                    let first = self.remembered.keep_held(*key, false, None);
-                    if first {
-                        self.next_due.ask();
-                    }
+                if due == DueEnded::Held && self.remembered.keep_held(*key, false, None) {
+                    self.next_due.ask();
                 }
             }
         }
@@ -2946,9 +2929,10 @@ impl Leases {
     fn end_due(&mut self, now: Instant, steps: &mut usize) -> Option<Sides> {
         while *steps > 0 {
             let &(due, key) = self.due.front()?;
-            let waits = self.records.get(&key).is_some_and(|held| {
-                self.waits_due(&key, held) && held.record.dispatch_deadline == due
-            });
+            let waits = self
+                .records
+                .get(&key)
+                .is_some_and(|held| self.waits(&key, held) && held.record.dispatch_deadline == due);
             if waits && due > now {
                 return None;
             }
@@ -3049,7 +3033,7 @@ impl Leases {
             key.0 == gateway
                 && self.records.get(key).is_some_and(|held| {
                     // One filed again was sent in part, and its other side can still be sent.
-                    held.record.request == request && !held.again && self.waits_due(key, held)
+                    held.record.request == request && !held.again && self.waits(key, held)
                 })
         };
         let key = self.due.iter().map(|&(_, key)| key).find(waits)?;
@@ -3702,7 +3686,10 @@ impl MemoryStore {
         }
         let key = (record.gateway, id);
         let acts = self.applied(at, &mut leases);
-        if let Some(found) = leases.relisted(&key, &page, sent, acts, now) {
+        if let Some(found) = leases.relisted(&key, &page, sent, (acts, now)) {
+            if !waits(&found, Side::Prefill) && !waits(&found, Side::Decode) {
+                return Listed::OnFile;
+            }
             self.tell_abandoned(at, turn::OneLoad::default().world(self), &found);
         }
         let on_file = leases.records.get(&key);
@@ -3730,6 +3717,10 @@ impl MemoryStore {
                 if let Some(kept) = leases.remembered.get(&key, now) {
                     let (sides, keyed, said) = (kept.sides, kept.keyed, kept.said());
                     leases.remembered.hold(key, sides, keyed, said, now);
+                }
+                let at = leases.records.get(&key).map(|held| held.decode);
+                if let Some(on) = at.and_then(|at| leases.decodes.get_mut(at, &key)) {
+                    on.due_ended = DueEnded::Held;
                 }
             }
             return Listed::Sent([own, decode]);
@@ -3832,17 +3823,15 @@ impl MemoryStore {
             // What the file remembers of a gone gateway leaves with it,
             // unnotified: its end was notified at its deadline.
             leases.remembered.forget_gateways(&sorted);
-            let ended: Vec<(usize, Key, bool)> = leases
+            let ended: Vec<(usize, Key)> = leases
                 .records
-                .iter()
-                .filter_map(|(key, held)| {
-                    let at = sorted.binary_search(&key.0).ok()?;
-                    Some((at, *key, leases.is_live(key, held)))
-                })
+                .keys()
+                .filter_map(|key| sorted.binary_search(&key.0).ok().map(|at| (at, *key)))
                 .collect();
             let mut one = turn::OneLoad::default();
-            for (at, key, live) in ended {
-                if !live {
+            for (at, key) in ended {
+                let live = |h: &Held| leases.is_live(&key, h);
+                if !leases.records.get(&key).is_some_and(live) {
                     leases.taken(&key);
                     continue;
                 }

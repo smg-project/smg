@@ -712,6 +712,145 @@ async fn a_page_makes_no_place_for_a_side_that_waits_again() {
     );
 }
 
+#[tokio::test]
+async fn a_decode_only_page_clears_an_omitted_prefill_a_repeat_ended_on_file() {
+    let (mut bed, _, _) = later_bed();
+    let at = bed.script.taken;
+    let (_, sides) = pair_of(&bed.ask(pair_frame(1, false)).await);
+    let pair = LeaseId(sides[0].0);
+    say(&bed.store, pair, Side::Decode, at);
+    settled(|| bed.store.working() == 0).await;
+    let _ = bed.ask(again(pair_frame(1, false))).await;
+    let store = &bed.store;
+    let mut listed = store.sides(GATEWAY, pair).expect("on file");
+    listed.record.state = LeaseState::Released(ReleaseReason::Expired);
+    listed.decode.as_mut().expect("a pair").state = LeaseState::ISSUED;
+    let inside = at + Duration::from_secs(1);
+    assert_eq!(
+        store.remember(listed, [false, true], inside),
+        Listed::OnFile
+    );
+    assert!(store.dispatched(GATEWAY, pair, sent(Side::Prefill), inside));
+    assert!(
+        !states(store, pair)[0].is_live(),
+        "omitted prefill stays ended even when held.again is false"
+    );
+
+    // Zero-live Relisted pair whose second Hello omits prefill leaves records without re-filing decode.
+    let (mut bed, _, _) = later_bed();
+    let (pair, mut listed, at) = sent_in_part(&mut bed, 2, false, Side::Decode).await;
+    let store = &bed.store;
+    let later = at + DISPATCH_TTL;
+    assert_eq!(store.expire(later).len(), 2);
+    assert_eq!(store.remember(listed, [false, true], later), Listed::OnFile);
+    assert!(store.released(GATEWAY, pair, Some(Side::Decode), ReleaseReason::ClientGone));
+    assert_eq!(store.live(GATEWAY), 0);
+    assert!(
+        store.sides(GATEWAY, pair).is_some(),
+        "zero-live Relisted stays until deadline"
+    );
+    listed.record.state = LeaseState::Released(ReleaseReason::Expired);
+    assert_eq!(store.remember(listed, [false, true], later), Listed::OnFile);
+    assert!(
+        store.sides(GATEWAY, pair).is_none(),
+        "zero-live record freed"
+    );
+    assert_eq!(store.live(GATEWAY), 0);
+    assert!(!store.dispatched(GATEWAY, pair, sent(Side::Prefill), later));
+}
+
+#[tokio::test]
+async fn a_second_page_protects_a_relisted_side_from_an_intervening_retry() {
+    let (mut bed, _, _) = later_bed();
+    let at = bed.script.taken;
+    let (_, sides) = pair_of(&bed.ask(pair_frame(1, false)).await);
+    let pair = LeaseId(sides[0].0);
+    let (_, rep) = pair_of(&bed.ask(again(pair_frame(1, false))).await);
+    let store = &bed.store;
+    assert!(store.released(GATEWAY, LeaseId(rep[0].0), None, ReleaseReason::ClientGone));
+    say(store, pair, Side::Decode, at);
+    settled(|| bed.store.working() == 0).await;
+    let mut listed = store.sides(GATEWAY, pair).expect("on file");
+    listed.record.state = LeaseState::ISSUED;
+    listed.decode.as_mut().expect("a pair").state = LeaseState::ISSUED;
+    let later = at + DISPATCH_TTL;
+    assert_eq!(store.expire(later).len(), 1);
+    for request in 0..REMEMBERED as u64 {
+        issued(store, GatewayId(2), 30_000 + request, at);
+    }
+    assert_eq!(store.expire(later).len(), REMEMBERED);
+    assert_eq!(store.remember(listed, [false, true], later), Listed::OnFile);
+    assert_eq!(
+        store.remember(listed, [true; 2], later),
+        Listed::Sent([Some(0), None])
+    );
+    assert!(
+        !store.asked_again(GATEWAY, listed.record.request, later),
+        "second page promoted Relisted to Held before dispatch"
+    );
+    assert_eq!(store.expire(later + DISPATCH_TTL).len(), 0);
+    say(store, pair, Side::Prefill, later);
+    assert!(matches!(
+        states(store, pair)[0],
+        LeaseState::Dispatched { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_decode_only_page_while_working_schedules_immediate_expiry_ahead_of_queued_release() {
+    let (mut bed, told, _) = later_bed();
+    let at = bed.script.taken;
+    let (_, sides) = pair_of(&bed.ask(pair_frame(1, false)).await);
+    let pair = LeaseId(sides[0].0);
+    let (_, rep) = pair_of(&bed.ask(again(pair_frame(1, false))).await);
+    let store = &bed.store;
+    assert!(store.released(GATEWAY, LeaseId(rep[0].0), None, ReleaseReason::ClientGone));
+    say(store, pair, Side::Prefill, at);
+    settled(|| bed.store.working() == 0).await;
+    let mut listed = store.sides(GATEWAY, pair).expect("on file");
+    let expired = ReleaseReason::Expired;
+    listed.record.state = LeaseState::Released(expired);
+    listed.decode.as_mut().expect("a pair").state = LeaseState::ISSUED;
+
+    let (hold_tx, hold_rx) = std_mpsc::sync_channel::<()>(0);
+    let (drop_tx, drop_rx) = std_mpsc::sync_channel::<()>(0);
+    let worker_store = Arc::clone(store);
+    let holder = thread::spawn(move || {
+        let _at_work = worker_store.at_work();
+        hold_tx.send(()).expect("main waits");
+        drop_rx.recv().expect("main releases");
+    });
+    hold_rx.recv().expect("worker holds at_work");
+    let hand = Hand::new(GATEWAY);
+    store.hand(&hand, pair, Said::Released(Some(Side::Prefill), expired));
+    store.hand_back(hand);
+    let heard = told.lock().len();
+    assert_eq!(store.remember(listed, [false; 2], at), Listed::OnFile);
+    assert_eq!(
+        told.lock().len(),
+        heard,
+        "no concurrent callback while working"
+    );
+    drop_tx.send(()).expect("worker exits");
+    holder.join().expect("worker joined");
+    assert_eq!(
+        store.expire(at).len(),
+        1,
+        "decode expires at page time without extra deadlines"
+    );
+    assert!(store.sides(GATEWAY, pair).is_none());
+    let dispatch = Dispatch {
+        side: Side::Decode,
+        ..Dispatch::default()
+    };
+    assert!(store.dispatched(
+        GATEWAY,
+        pair,
+        dispatch,
+        at + REMEMBERED_FOR - Duration::from_secs(1)
+    ));
+}
+
 #[test]
 fn a_lease_is_remembered_from_its_repeat_on() {
     let (bed, _told, _) = later_bed();
@@ -886,6 +1025,9 @@ impl Controller<'_> {
                 frame.decode_of = Some(held.lease.0);
                 let answer = self.ask(gateway, &held.id, frame);
                 let Some(Answer::Decision(_)) = &answer.answer else {
+                    if held.sent[0] {
+                        held.shed = true;
+                    }
                     return false;
                 };
                 let Outcome::Pick(pick) = outcome(&answer) else {

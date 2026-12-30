@@ -88,7 +88,7 @@ use crate::{
                 REASON_NO_AVAILABLE_WORKER, REASON_POLICY_NEEDS_TEXT, REASON_WORKER_MUTATES_BODY,
             },
             cache_namespace::CacheNamespace,
-            copies::{Copies, RequestCopy},
+            copies::{Copies, LiveMirror, RequestCopy},
             decisions::{SglangDecisionAdapter, UPSTREAM_ROUTE},
             header_utils,
             kv_transfer::DATA_PARALLEL_RANK_HEADER,
@@ -1326,8 +1326,10 @@ impl Router {
         ) {
             Ok(body) => {
                 let outbound = self.outbound_for(worker.as_ref(), upstream_route, attempt.scope);
+                let mut source = RelaySource::new(attempt.model_id, route, Arc::clone(worker));
                 if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
-                    self.copy_attempt(copies, attempt, served, worker.as_ref(), &body);
+                    let (worker, slot) = (worker.as_ref(), &mut source.mirror);
+                    self.copy_attempt(copies, attempt, served, worker, &body, slot);
                 }
                 lease.release_dispatch();
                 if let Some(adapter) = decision_adapter.as_mut() {
@@ -1338,7 +1340,7 @@ impl Router {
                     body,
                     upstream_route,
                     mode,
-                    RelaySource::new(attempt.model_id, route, Arc::clone(worker)),
+                    source,
                     (load_guard, placed.take_count()),
                     outbound,
                 )
@@ -1357,6 +1359,7 @@ impl Router {
         served: &str,
         worker: &dyn Worker,
         body: &Bytes,
+        slot: &mut Option<LiveMirror>,
     ) {
         let policies = &self.policy_registry;
         Self::with_attempt_inputs(attempt, Reask::Fresh, |inputs, request| {
@@ -1381,7 +1384,7 @@ impl Router {
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);
                     let held = body.len() + head.sum::<usize>() + text;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
-                    return copies.send(binding, held, policies, || {
+                    return copies.send(binding, held, policies, slot, || {
                         (request.second_send() == SecondSend::Harmless).then(|| RequestCopy {
                             model: served.to_owned(),
                             route: attempt.route,
@@ -1395,6 +1398,8 @@ impl Router {
                             },
                             rid: inputs.rid.map(str::to_owned),
                             stated,
+                            is_stream: attempt.is_stream,
+                            hides_first_token: request.hides_first_token(),
                         })
                     });
                 }
@@ -2284,6 +2289,7 @@ impl Router {
                     cause(&e)
                 );
 
+                source.end_mirror("error");
                 return convert_reqwest_error(e);
             }
         };
@@ -2395,6 +2401,8 @@ impl Router {
                             let usage = usage.as_ref();
                             usage::read_whole(route, &body, usage, &end, callers, samples, cached);
                         }
+                    } else {
+                        source.end_mirror("error");
                     }
                     let mut response = Response::new(Body::from(body));
                     *response.status_mut() = status;
@@ -2403,6 +2411,7 @@ impl Router {
                     response
                 }
                 Err(mut error_response) => {
+                    source.end_mirror("error");
                     if status.is_success() {
                         if let Some(target) = usage {
                             InterruptedUsage::mark(&mut error_response, target);
