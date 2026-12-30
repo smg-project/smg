@@ -519,6 +519,15 @@ impl WorkerMetadata {
             .or(self.spec.provider.as_ref())
     }
 
+    /// Declared provider for `model_id`; discovered cards fall back to [`Self::default_provider`].
+    pub fn declared_provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        if self.has_discovered_models() {
+            self.default_provider()
+        } else {
+            self.provider_for_model(model_id)
+        }
+    }
+
     /// Get all model IDs this worker can serve.
     pub fn model_ids(&self) -> impl Iterator<Item = &str> {
         self.spec.models.iter().map(|m| m.id.as_str())

@@ -7,8 +7,8 @@ use crate::{
     retry::REQUEST_TIMEOUT_CODE,
     tenant::TenantKey,
     test_support::{
-        answering, counting_alloc, http_client, keeping_credentials, text_of, two_credentials,
-        upstream, RefusedAddress, StubWorker, CREDENTIAL_CASES,
+        answering, counting_alloc, http_client, keeping_credentials, text_of, upstream,
+        RefusedAddress, StubWorker, CREDENTIAL_CASES,
     },
     worker::{ExternalWorker, WorkerStats},
 };
@@ -276,21 +276,21 @@ async fn a_failed_chat_send_answers_without_the_workers_address() {
 async fn a_chat_request_carries_the_credential_as_the_models_provider_reads_it() {
     let provider_registry = ProviderRegistry::new();
     let tenant = TenantRequestMeta::new(TenantKey::new("t"));
-    for (provider, path, expected) in CREDENTIAL_CASES {
+    for case in &CREDENTIAL_CASES {
         let (addr, seen) = keeping_credentials("{}").await;
-        let worker = StubWorker::declaring(&format!("http://{addr}{path}"), provider);
+        let worker = StubWorker::for_case(&format!("http://{addr}{}", case.path), case);
         let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(worker));
         let deps = ChatRouterContext {
             workers: &workers,
             provider_registry: &provider_registry,
             retry_config: &RetryConfig::default(),
         };
-        let headers = two_credentials();
+        let headers = case.headers();
 
         let response = route_chat(&deps, Some(&headers), &tenant, chat_request(1), "m").await;
 
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(*seen.lock().expect("the credentials"), [expected]);
+        assert_eq!(*seen.lock().expect("the credentials"), [case.expected]);
     }
 }
 

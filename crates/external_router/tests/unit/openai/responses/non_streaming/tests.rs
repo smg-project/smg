@@ -19,7 +19,7 @@ use crate::{
     },
     tenant::{RouteRequestMeta, TenantKey},
     test_support::{
-        answering, keeping_credentials, text_of, two_credentials, RefusedAddress, StubWorker,
+        answering, keeping_credentials, text_of, RefusedAddress, StubWorker,
         CREDENTIALED_WORKER_URL, CREDENTIAL_CASES, MASKED_WORKER_URL,
     },
 };
@@ -157,21 +157,21 @@ async fn each_responses_path_sends_the_credential_as_the_models_provider_reads_i
         (json!([{"type": "web_search_preview"}]), false),
         (json!([{"type": "web_search_preview"}]), true),
     ] {
-        for (provider, path, expected) in CREDENTIAL_CASES {
+        for case in &CREDENTIAL_CASES {
             let (addr, seen) = keeping_credentials("{}").await;
-            let worker_url = format!("http://{addr}{path}");
+            let worker_url = format!("http://{addr}{}", case.path);
             let request: ResponsesRequest = serde_json::from_value(
                 json!({"model": "m", "input": "hi", "stream": stream, "store": false, "tools": tools}),
             )
             .expect("a request");
             let mut ctx = RequestContext::for_responses(
                 Arc::new(request),
-                Some(two_credentials()),
+                Some(case.headers()),
                 Some("m".to_string()),
                 ComponentRefs::Responses(Arc::clone(&components)),
             );
             ctx.state.worker = Some(WorkerSelection {
-                worker: StubWorker::declaring(&worker_url, provider),
+                worker: StubWorker::for_case(&worker_url, case),
                 provider: Arc::new(OpenAIProvider),
             });
             ctx.state.payload = Some(PayloadState {
@@ -187,9 +187,10 @@ async fn each_responses_path_sends_the_credential_as_the_models_provider_reads_i
             text_of(response).await;
 
             let sent = seen.lock().expect("the credentials").clone();
-            if sent != [expected] {
+            if sent != [case.expected] {
                 wrong.push(format!(
-                    "stream {stream}, tools {tools}: {sent:?}, not {expected}"
+                    "stream {stream}, tools {tools}, inferred {}: {sent:?}, not {}",
+                    case.inferred, case.expected
                 ));
             }
         }

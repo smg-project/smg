@@ -140,43 +140,85 @@ pub(crate) async fn answering(status: u16, body: &'static str, cut_short: bool) 
     addr
 }
 
-/// The provider of the requested model's card, the path of the worker's address, and the one
-/// credential of [`two_credentials`] that goes upstream.
+/// One credential case for `"m"` (not the worker's primary `"primary"`).
 #[cfg(feature = "openai")]
-pub(crate) const CREDENTIAL_CASES: [(ProviderType, &str, &str); 4] = [
-    // The address alone reads as another provider's.
-    (
-        ProviderType::OpenAI,
-        "/anthropic",
-        "authorization: Bearer caller-key",
-    ),
-    (ProviderType::OpenAI, "", "authorization: Bearer caller-key"),
-    // The router serves neither of these, as when discovery guessed from the model's id.
-    (
-        ProviderType::Anthropic,
-        "",
-        "authorization: Bearer caller-key",
-    ),
-    (
-        ProviderType::Gemini,
-        "/googleapis.com",
-        "x-goog-api-key: native-key",
-    ),
-];
+pub(crate) struct CredentialCase {
+    pub(crate) worker: ProviderType,
+    pub(crate) card: ProviderType,
+    pub(crate) inferred: bool,
+    pub(crate) path: &'static str,
+    pub(crate) lone_gemini_key: bool,
+    pub(crate) expected: &'static str,
+}
 
 #[cfg(feature = "openai")]
-pub(crate) fn two_credentials() -> HeaderMap {
-    HeaderMap::from_iter([
-        (
-            http::header::AUTHORIZATION,
-            http::HeaderValue::from_static("Bearer caller-key"),
-        ),
-        (
+impl CredentialCase {
+    pub(crate) fn headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::from_iter([(
             http::HeaderName::from_static("x-goog-api-key"),
             http::HeaderValue::from_static("native-key"),
-        ),
-    ])
+        )]);
+        if !self.lone_gemini_key {
+            headers.insert(
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_static("Bearer caller-key"),
+            );
+        }
+        headers
+    }
 }
+
+#[cfg(feature = "openai")]
+pub(crate) const CREDENTIAL_CASES: [CredentialCase; 6] = [
+    CredentialCase {
+        worker: ProviderType::Anthropic,
+        card: ProviderType::OpenAI,
+        inferred: false,
+        path: "/anthropic",
+        lone_gemini_key: false,
+        expected: "authorization: Bearer caller-key",
+    },
+    CredentialCase {
+        worker: ProviderType::Anthropic,
+        card: ProviderType::OpenAI,
+        inferred: false,
+        path: "",
+        lone_gemini_key: false,
+        expected: "authorization: Bearer caller-key",
+    },
+    CredentialCase {
+        worker: ProviderType::Gemini,
+        card: ProviderType::OpenAI,
+        inferred: false,
+        path: "/googleapis.com",
+        lone_gemini_key: true,
+        expected: "authorization: Bearer worker-key",
+    },
+    CredentialCase {
+        worker: ProviderType::Gemini,
+        card: ProviderType::OpenAI,
+        inferred: true,
+        path: "/googleapis.com",
+        lone_gemini_key: true,
+        expected: "x-goog-api-key: native-key",
+    },
+    CredentialCase {
+        worker: ProviderType::Anthropic,
+        card: ProviderType::Anthropic,
+        inferred: false,
+        path: "",
+        lone_gemini_key: false,
+        expected: "authorization: Bearer caller-key",
+    },
+    CredentialCase {
+        worker: ProviderType::Anthropic,
+        card: ProviderType::Gemini,
+        inferred: false,
+        path: "/googleapis.com",
+        lone_gemini_key: false,
+        expected: "x-goog-api-key: native-key",
+    },
+];
 
 /// An upstream that answers `answer` to every request and keeps the credential headers of each.
 #[cfg_attr(
@@ -194,7 +236,7 @@ pub(crate) async fn keeping_credentials(
     let keep = Arc::clone(&seen);
     let app = Router::new().fallback(move |headers: HeaderMap| {
         for name in ["authorization", "x-api-key", "x-goog-api-key"] {
-            if let Some(value) = headers.get(name) {
+            for value in headers.get_all(name) {
                 let value = value.to_str().expect("an ascii credential");
                 keep.lock()
                     .expect("the credentials")
@@ -216,7 +258,10 @@ pub(crate) struct StubWorker {
     redacted: String,
     healthy: bool,
     client: Arc<reqwest::Client>,
-    declared: Option<ProviderType>,
+    api_key: Option<String>,
+    worker_provider: Option<ProviderType>,
+    card_provider: Option<ProviderType>,
+    inferred: bool,
 }
 
 impl StubWorker {
@@ -230,23 +275,24 @@ impl StubWorker {
             redacted: worker::redacted_url(url).into_owned(),
             healthy: true,
             client: Arc::new(client),
-            declared: None,
+            api_key: None,
+            worker_provider: None,
+            card_provider: None,
+            inferred: false,
         })
     }
 
-    #[cfg_attr(
-        not(feature = "openai"),
-        expect(dead_code, reason = "read by the OpenAI paths' tests alone")
-    )]
-    /// The spec names Anthropic for every model. Only the live card of `m`, which is not the
-    /// worker's primary model, names `provider`.
-    pub(crate) fn declaring(url: &str, provider: ProviderType) -> Arc<dyn ExternalWorker> {
+    #[cfg(feature = "openai")]
+    pub(crate) fn for_case(url: &str, case: &CredentialCase) -> Arc<dyn ExternalWorker> {
         Arc::new(Self {
             url: url.to_string(),
             redacted: worker::redacted_url(url).into_owned(),
             healthy: true,
             client: Arc::new(http_client()),
-            declared: Some(provider),
+            api_key: Some("worker-key".to_owned()),
+            worker_provider: Some(case.worker.clone()),
+            card_provider: Some(case.card.clone()),
+            inferred: case.inferred,
         })
     }
 
@@ -260,7 +306,10 @@ impl StubWorker {
             redacted: worker::redacted_url(url).into_owned(),
             healthy: false,
             client: Arc::new(http_client()),
-            declared: None,
+            api_key: None,
+            worker_provider: None,
+            card_provider: None,
+            inferred: false,
         })
     }
 }
@@ -284,24 +333,30 @@ impl ExternalWorker for StubWorker {
     }
 
     fn api_key(&self) -> Option<&String> {
-        None
+        self.api_key.as_ref()
     }
 
     fn model_id(&self) -> &str {
-        self.declared.as_ref().map_or("m", |_| "primary")
+        self.card_provider.as_ref().map_or("m", |_| "primary")
     }
 
     fn is_healthy(&self) -> bool {
         self.healthy
     }
 
-    fn provider_for_model(&self, _model_id: &str) -> Option<&ProviderType> {
-        self.declared.as_ref().map(|_| &ProviderType::Anthropic)
+    fn provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        self.card_provider
+            .as_ref()
+            .filter(|_| model_id == "m")
+            .or(self.worker_provider.as_ref())
     }
 
-    fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
-        let live = self.declared.as_ref().filter(|_| model_id == "m");
-        live.or_else(|| self.provider_for_model(model_id)).cloned()
+    fn declared_provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        if self.inferred {
+            self.worker_provider.as_ref()
+        } else {
+            self.provider_for_model(model_id)
+        }
     }
 
     fn record_outcome(&self, _status_code: u16) {}

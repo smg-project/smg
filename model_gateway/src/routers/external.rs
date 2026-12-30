@@ -95,6 +95,10 @@ impl ExternalWorker for GatewayWorker {
         self.0.effective_provider_for_model(model_id)
     }
 
+    fn declared_provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        self.0.metadata().declared_provider_for_model(model_id)
+    }
+
     fn record_outcome(&self, status_code: u16) {
         self.0.record_outcome(status_code);
     }
@@ -152,6 +156,10 @@ impl ExternalWorker for PlacedWorker {
 
     fn effective_provider_for_model(&self, model_id: &str) -> Option<ProviderType> {
         self.worker.effective_provider_for_model(model_id)
+    }
+
+    fn declared_provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
+        self.worker.declared_provider_for_model(model_id)
     }
 
     fn record_outcome(&self, status_code: u16) {

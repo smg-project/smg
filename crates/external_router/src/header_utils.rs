@@ -295,14 +295,12 @@ impl ApiProvider {
         req
     }
 
-    /// Both a request's credential and its header follow this: the provider of the model's card or
-    /// its worker where the OpenAI router serves it, else the one `url` names. Discovery guesses a
-    /// card's provider from the model's id, so one the router does not serve says nothing here.
+    /// Declared provider of the model's card or its worker where this router serves it, else `url`.
     #[cfg(feature = "openai")]
     pub(crate) fn for_model(worker: &dyn ExternalWorker, model: &str, url: &str) -> Self {
-        let provider = worker.effective_provider_for_model(model);
+        let provider = worker.declared_provider_for_model(model);
         let served = provider.filter(|provider| crate::known::OPENAI.takes(Some(provider)));
-        Self::resolve(served.as_ref(), url)
+        Self::resolve(served, url)
     }
 }
 
