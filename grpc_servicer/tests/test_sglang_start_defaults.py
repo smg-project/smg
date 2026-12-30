@@ -599,7 +599,9 @@ def test_yaml_config_explicit_auto_vs_omitted_with_sglang_installed(tmp_path):
 def test_native_server_args_pickle_preserves_refused_decision_with_sglang_installed(monkeypatch):
     ServerArgs = pytest.importorskip("sglang.srt.server_args").ServerArgs
     overrides_mod = pytest.importorskip("sglang.srt.arg_groups.overrides")
+    validation_hook = pytest.importorskip("sglang.srt.arg_groups.validation_hook")
     runtime_ctx = pytest.importorskip("sglang.srt.runtime_context")
+    utils_mod = pytest.importorskip("sglang.srt.utils")
     pytest.importorskip("msgspec")
     pytest.importorskip("zmq")
     from smg_grpc_servicer.sglang import headless
@@ -641,13 +643,25 @@ def test_native_server_args_pickle_preserves_refused_decision_with_sglang_instal
         published.append(a.resolved_dict())
         raise _Stop
 
+    # Stub modules headless.run imports for the first time so none binds patched names.
+    for name, attrs in (
+        (
+            "sglang.srt.entrypoints.engine",
+            {"Engine": object, "_set_envs_and_config": lambda _a: None},
+        ),
+        ("sglang.srt.managers.scheduler", {"run_scheduler_process": lambda *_a: None}),
+        ("sglang.srt.plugins", {"load_plugins": lambda: None}),
+        (
+            "smg_grpc_servicer.sglang.scheduler_launcher",
+            {"terminate_scheduler_processes": lambda _p: None},
+        ),
+    ):
+        monkeypatch.setitem(sys.modules, name, _mod(name, **attrs))
     monkeypatch.setattr(runtime_ctx, "get_context", child_ctx)
     monkeypatch.setattr(overrides_mod, "get_context", child_ctx)
     monkeypatch.setattr(runtime_ctx, "publish", fake_publish)
-    monkeypatch.setattr("sglang.srt.entrypoints.engine._set_envs_and_config", lambda _a: None)
-    monkeypatch.setattr("sglang.srt.plugins.load_plugins", lambda: None)
-    monkeypatch.setattr("sglang.srt.utils.configure_logger", lambda _a: None)
-    monkeypatch.setattr("sglang.srt.arg_groups.validation_hook.check_server_args", lambda _a: None)
+    monkeypatch.setattr(utils_mod, "configure_logger", lambda _a: None)
+    monkeypatch.setattr(validation_hook, "check_server_args", lambda _a: None)
     monkeypatch.setattr(
         "smg_grpc_servicer.rust_lifecycle.ensure_spawn_start_method", lambda _w: None
     )
