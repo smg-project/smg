@@ -2093,6 +2093,7 @@ dependencies = [
  "openai-protocol",
  "opentelemetry 0.32.0",
  "opentelemetry-otlp",
+ "opentelemetry-proto 0.32.0",
  "opentelemetry_sdk 0.32.1",
  "parking_lot 0.13.0",
  "portpicker",

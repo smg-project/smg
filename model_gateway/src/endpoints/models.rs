@@ -2,10 +2,7 @@
 //! Registry models answer from published fleet entries (`ServedModels`) without reading workers.
 //! `include_external=true` requires a recognized gateway key and makes no upstream request.
 
-use std::{
-    collections::{BTreeMap, HashSet},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -28,7 +25,7 @@ use smg_worker::{
         basic::{RuntimeType, Worker},
         endpoint::Endpoint,
     },
-    registry::PublishedModelAlias,
+    registry::{ExternalReadinessScope, PublishedModelAlias},
 };
 use tracing::{debug, warn};
 
@@ -493,7 +490,7 @@ async fn registry_models_response(
     }
 }
 
-/// Restrict to providers the caller's `router` accepts, using `provider_of` as in admission.
+/// Restrict to providers the caller's `router` accepts.
 async fn fetch_upstream_models(
     registry: &WorkerRegistry,
     client: &reqwest::Client,
@@ -501,43 +498,38 @@ async fn fetch_upstream_models(
     router: ExternalRouterSpec,
     page: Option<&messages::ListModelsQuery>,
 ) -> Option<UpstreamModels> {
-    let unique_urls: Vec<_> = registry
-        .get_workers_filtered(None, None, None, Some(RuntimeType::External), true)
-        .iter()
-        .filter(|w| router.takes(provider_support::provider_of(&w.metadata().spec).as_ref()))
-        .map(|w| w.url().to_string())
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-
-    if unique_urls.is_empty() {
-        return None;
-    }
-
-    debug!(
-        "Trying {} upstream(s) for model discovery",
-        unique_urls.len()
-    );
-
-    let auth = match HeaderValue::from_str(&format!("Bearer {bearer_token}")) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            warn!("Bearer token contains invalid header characters: {e}");
-            return None;
+    let custom = router.may_take_custom_provider();
+    let scope = ExternalReadinessScope::new(None, None, false, |p| router.takes(p), custom);
+    let mut auth = None;
+    let mut pending = Vec::new();
+    for urls in registry.healthy_external_urls(scope) {
+        if urls.is_empty() {
+            continue;
         }
-    };
-
-    let mut pending: Vec<_> = unique_urls
-        .into_iter()
-        .map(|url| {
+        if auth.is_none() {
+            auth = match HeaderValue::from_str(&format!("Bearer {bearer_token}")) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    warn!("Bearer token contains invalid header characters: {e}");
+                    return None;
+                }
+            };
+        }
+        pending.extend(urls.iter().map(|url| {
             Box::pin(fetch_models_from(
                 client.clone(),
-                url,
+                Arc::clone(url),
                 auth.clone(),
                 page.cloned(),
             ))
-        })
-        .collect();
+        }));
+    }
+
+    if pending.is_empty() {
+        return None;
+    }
+
+    debug!("Trying {} upstream(s) for model discovery", pending.len());
 
     while !pending.is_empty() {
         let (models, _index, remaining) = select_all(pending).await;
@@ -552,7 +544,7 @@ async fn fetch_upstream_models(
 
 async fn fetch_models_from(
     client: reqwest::Client,
-    base_url: String,
+    base_url: Arc<str>,
     auth: Option<HeaderValue>,
     page: Option<messages::ListModelsQuery>,
 ) -> Option<UpstreamModels> {
