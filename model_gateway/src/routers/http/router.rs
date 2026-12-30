@@ -1373,12 +1373,11 @@ impl Router {
             let Some(binding) = binding else {
                 return;
             };
-            let reason = match (attempt.scope, request.get_model()) {
-                (Some(_), _) => "inference_pool",
-                (None, _) if worker.mutates_request() => "worker_edit",
-                (None, None | Some(UNKNOWN_MODEL_ID)) => "unjudged",
-                (None, _) if attempt.model_id == UNKNOWN_MODEL_ID => "unjudged",
-                (None, _) => {
+            let reason = match attempt.scope {
+                Some(_) => "inference_pool",
+                None if worker.mutates_request() => "worker_edit",
+                None if served == UNKNOWN_MODEL_ID => "unjudged",
+                None => {
                     let head = inputs.headers.into_iter().flatten();
                     let head = head.map(|(name, value)| name.as_str().len() + value.len());
                     let text = inputs.text.map_or(0, str::len) + inputs.rid.map_or(0, str::len);

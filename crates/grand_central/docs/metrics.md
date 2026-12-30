@@ -651,7 +651,7 @@ A copy that was sent counts in `smg_worker_requests_total` of the worker that go
 | `stale_tls` | The worker's client was built under an `InferencePool`'s `BackendTLSPolicy` that has since been rotated or removed. |
 | `send_failed` | The worker did not answer, or its answer broke off or passed the time limit. |
 | `worker_changed` | The worker left while the copy ran, or was registered again. |
-| `unjudged` | The request holds more than [what is copied](policy-spec.md#a-shadow), names no model or resolves to `unknown` (#14988), or its route has no copies. |
+| `unjudged` | The request holds more than [what is copied](policy-spec.md#a-shadow), stays `unknown` before placement, or its route has no copies. |
 | `inference_pool` | The request belongs to an `InferencePool`. |
 | `worker_edit` | The gateway edits the body for one worker's rank. |
 

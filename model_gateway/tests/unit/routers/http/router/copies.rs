@@ -1244,13 +1244,94 @@ fn a_request_that_names_no_model_gets_no_copy() {
 }
 
 #[test]
-fn an_igw_request_that_names_no_model_gets_no_copy() {
+fn a_model_less_generate_is_copied_when_one_model_is_served() {
+    let mut written = serde_json::to_value(document()).expect("it writes");
+    let (mut exact, mut any) = (
+        written["bindings"][0].clone(),
+        written["bindings"][0].clone(),
+    );
+    exact["match"] = json!({ "model": "m" });
+    any["match"] = json!({ "model": "*" });
+    any.as_object_mut().expect("object").remove("shadow");
+    written["bindings"] = json!([exact, any]);
+    let document = serde_json::from_value(written).expect("a policy document");
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let router = router_under(
+            &document,
+            vec![worker(&live.url, "live"), worker(&trial.url, "trial")],
+        );
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "text": "hello",
+            "stream": true
+        }))
+        .expect("a generate request");
+        let answer = router
+            .route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let _ = answer.into_body().collect().await.expect("live body");
+        until("copy finished", || {
+            trial.finished.load(Ordering::SeqCst) == 1
+                && free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 1));
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "ok", 1)
+        ]
+    );
+}
+
+#[test]
+fn a_model_less_generate_stays_unjudged_on_an_untagged_fleet() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let live_w = built(&live.url, "live")
+            .models(vec![ModelCard::new(UNKNOWN_MODEL_ID)])
+            .build();
+        let trial_w = built(&trial.url, "trial")
+            .models(vec![ModelCard::new(UNKNOWN_MODEL_ID)])
+            .build();
+        let router = router_under(&document(), vec![live_w, trial_w]);
+        let request: GenerateRequest =
+            serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+        let answer = router
+            .route_typed_request(None, None, request, "/generate", UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        until("no copy is in flight", || {
+            free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 0));
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+}
+
+#[test]
+fn an_igw_request_that_names_no_model_is_copied_when_one_model_is_served() {
+    let mut written = serde_json::to_value(document()).expect("it writes");
+    let (mut exact, mut any) = (
+        written["bindings"][0].clone(),
+        written["bindings"][0].clone(),
+    );
+    exact["match"] = json!({ "model": "m" });
+    any["match"] = json!({ "model": "*" });
+    any.as_object_mut().expect("object").remove("shadow");
+    written["bindings"] = json!([exact, any]);
+    let doc = serde_json::from_value(written).expect("a policy document");
     let page = page_of(async {
         let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
         let config = RouterConfig {
             grand_central: true,
             enable_igw: true,
-            policy_spec: Some(document()),
+            policy_spec: Some(doc),
             ..RouterConfig::default()
         };
         let ctx = Arc::new(
@@ -1265,21 +1346,35 @@ fn an_igw_request_that_names_no_model_gets_no_copy() {
         let gateway = Box::pin(Gateway::from_config(&ServerConfig::minimal(config), &ctx))
             .await
             .expect("igw gateway");
-        let request: GenerateRequest =
-            serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "text": "hello",
+            "stream": true
+        }))
+        .expect("a generate request");
         let answer = gateway
             .route_generate(None, &tenant(), request, UNKNOWN_MODEL_ID)
             .await;
         assert_eq!(answer.status(), StatusCode::OK);
+        let _ = answer.into_body().collect().await.expect("live body");
         let copies = ctx
             .policy_registry
             .copies
             .get()
             .expect("the copies' engine");
-        until("no copy is in flight", || free(copies).0 == 1024).await;
-        assert_eq!((live.seen(), trial.seen()), (1, 0));
+        until("copy finished", || {
+            trial.finished.load(Ordering::SeqCst) == 1 && free(copies) == (1024, 64 << 20)
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 1));
     });
-    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "ok", 1)
+        ]
+    );
 }
 
 #[test]
