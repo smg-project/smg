@@ -1119,25 +1119,37 @@ fn a_repair_names_holders_with_their_peer_age() {
 }
 
 #[test]
-fn a_flush_fences_stale_repairs_and_allows_newer_ones() {
-    let trees = owner(doc_with_ttl(3_600, 30));
-    let (old, fresh) = ("a prompt before flush", "a prompt after flush");
-    let before_flush = Instant::now();
-    assert_eq!(repair(&trees, before_flush, old, &[(A, 1), (B, 1)]), 2);
-    trees.forget_workers(&[A]);
-    assert_eq!(named_at(&trees, old), [B]);
+fn a_post_flush_repair_from_an_unswept_peer_still_applies() {
+    for doc in [document(1_000_000, 0), doc_with_ttl(u32::MAX, 30)] {
+        let (peer, local) = (owner(doc.clone()), owner(doc));
+        // Peer's store predates the local flush, restart, and lag purge.
+        sent_text(&peer, MODEL, "initial prompt before flush");
+        local.forget_workers(&[A]);
+        local.forget_the_removed(&Left {
+            addresses: vec![A.to_owned()],
+            unheard: 1,
+        });
 
-    // In-flight repair started before the flush is rejected for A even at idle_secs = 1.
-    assert_eq!(repair(&trees, before_flush, old, &[(A, 1), (B, 1)]), 1);
-    assert_eq!(named_at(&trees, old), [B]);
-
-    // Backdate A's purge by 30 s: age >= 30 stays fenced, age < 30 applies.
-    let now = Instant::now();
-    *trees.forgotten.lock().workers.get_mut(A).expect("recorded") = now - Duration::from_secs(30);
-    assert_eq!(repair(&trees, now, old, &[(A, 30)]), 0);
-    assert_eq!(named_at(&trees, old), [B]);
-    assert_eq!(repair(&trees, now, fresh, &[(A, 10)]), 1);
-    assert_eq!(named_at(&trees, fresh), [A]);
+        let fresh = "post-flush prompt from unswept peer";
+        sent_text(&peer, MODEL, fresh);
+        let (clock, peer_tree) = peer.dated_text_tree(MODEL).expect("peer tree");
+        let now = Instant::now();
+        let raw: Vec<(String, Vec<(TenantId, u32)>)> = peer_tree
+            .iter_entries()
+            .map(|(p, ts)| {
+                let aged = ts
+                    .into_iter()
+                    .map(|(w, s)| (w, clock.idle_secs(StampKind::String, s, now)))
+                    .collect();
+                (p, aged)
+            })
+            .collect();
+        let entries = raw
+            .iter()
+            .map(|(p, ts)| (p.as_str(), ts.iter().map(|(w, a)| (&**w, *a))));
+        assert!(local.apply_repair(MODEL, now, entries, |_| true) >= 1);
+        assert_eq!(holders_by_hash(&local, fresh), [A]);
+    }
 }
 
 #[test]
@@ -1148,7 +1160,6 @@ fn a_removed_worker_is_not_named_by_a_repair() {
     let id = registry
         .register(serving(A, WorkerType::Regular, &[MODEL]))
         .expect("register");
-    let before_remove = Instant::now();
     registry.remove(&id);
     let mut left = Left::default();
     while let Ok(event) = events.try_recv() {
@@ -1163,11 +1174,6 @@ fn a_removed_worker_is_not_named_by_a_repair() {
         0
     );
     assert!(trees.stores.lock().is_empty(), "no store for rejected hold");
-    assert_eq!(
-        repair(&trees, before_remove, text, &[(A, 1)]),
-        0,
-        "forgotten fence blocks even if takes were stale"
-    );
 }
 
 #[test]
@@ -1185,9 +1191,9 @@ fn a_purge_beside_a_credit_or_repair_waits_and_takes_it_out() {
             done.store(true, Ordering::Release);
         });
         let takes = || {
-            let held = trees.forgotten.try_lock().is_none();
+            let held = trees.purge.try_lock().is_none();
             gate.wait();
-            assert!(held, "holds forgotten lock");
+            assert!(held, "holds purge lock");
             for _ in 0..64 {
                 thread::yield_now();
             }
@@ -1199,9 +1205,6 @@ fn a_purge_beside_a_credit_or_repair_waits_and_takes_it_out() {
     });
     assert_eq!(named_at(&trees, known), [B]);
 
-    // Backdate A's purge so the repair is allowed when it enters, then race a fresh purge.
-    let now = Instant::now();
-    *trees.forgotten.lock().workers.get_mut(A).expect("recorded") = now - Duration::from_secs(30);
     let (gate, done) = (Barrier::new(2), AtomicBool::new(false));
     thread::scope(|scope| {
         let purge = scope.spawn(|| {
@@ -1210,9 +1213,9 @@ fn a_purge_beside_a_credit_or_repair_waits_and_takes_it_out() {
             done.store(true, Ordering::Release);
         });
         let takes = |_: &str| {
-            let held = trees.forgotten.try_lock().is_none();
+            let held = trees.purge.try_lock().is_none();
             gate.wait();
-            assert!(held, "holds forgotten lock");
+            assert!(held, "holds purge lock");
             for _ in 0..64 {
                 thread::yield_now();
             }
@@ -1220,41 +1223,12 @@ fn a_purge_beside_a_credit_or_repair_waits_and_takes_it_out() {
             true
         };
         assert_eq!(
-            trees.apply_repair(MODEL, now, [(repaired, [(A, 5)])], takes),
+            trees.apply_repair(MODEL, Instant::now(), [(repaired, [(A, 5)])], takes),
             1
         );
         purge.join().expect("purge");
     });
     assert!(named_at(&trees, repaired).is_empty());
-}
-
-#[test]
-fn a_restarted_worker_gets_no_old_prompts_from_a_repair() {
-    let trees = owner(doc_with_ttl(3_600, 30));
-    let registry = WorkerRegistry::new();
-    let mut events = registry.subscribe_events();
-    let id = registry
-        .register(serving(A, WorkerType::Regular, &[MODEL]))
-        .expect("register");
-    registry.remove(&id);
-    registry
-        .register(serving(A, WorkerType::Regular, &[MODEL]))
-        .expect("re-register");
-    let mut left = Left::default();
-    while let Ok(event) = events.try_recv() {
-        left.note(&event);
-    }
-    trees.forget_the_removed(&left);
-    assert!(registry.get_by_url(A).is_some());
-
-    let (old, fresh) = ("old process prompt", "new process prompt");
-    let now = Instant::now();
-    assert_eq!(repair(&trees, now, old, &[(A, 10)]), 0);
-    assert!(named_at(&trees, old).is_empty());
-
-    *trees.forgotten.lock().workers.get_mut(A).expect("recorded") = now - Duration::from_secs(30);
-    assert_eq!(repair(&trees, now, fresh, &[(A, 5)]), 1);
-    assert_eq!(named_at(&trees, fresh), [A]);
 }
 
 #[test]
@@ -1302,11 +1276,40 @@ fn an_expired_repair_holder_is_not_applied() {
     assert_eq!(repair(&trees, now, text, &[(A, 60), (B, 59)]), 1);
     assert_eq!(named_at(&trees, text), [B]);
 
-    let unswept = owner(document(1_000_000, 0));
-    assert_eq!(repair(&unswept, now, text, &[(A, 100_000)]), 1);
-    let (clock, _) = unswept.dated_text_tree(MODEL).expect("dated tree");
-    let stamp = stamp_of(&unswept, text, A).expect("stamped");
-    assert!(clock.idle_secs(StampKind::String, stamp, now) >= 100_000);
+    for undated in [
+        owner(document(1_000_000, 0)),
+        owner(doc_with_ttl(u32::MAX, 30)),
+    ] {
+        assert_eq!(repair(&undated, now, text, &[(A, 100_000)]), 1);
+        let (clock, _) = undated.dated_text_tree(MODEL).expect("dated tree");
+        let stamp = stamp_of(&undated, text, A).expect("stamped");
+        assert!(clock.idle_secs(StampKind::String, stamp, now) >= 100_000);
+    }
+}
+
+#[test]
+fn a_delayed_repair_adds_transit_time_to_expiry_and_stamp() {
+    let trees = owner(doc_with_ttl(60, 30));
+    let now = Instant::now();
+    let delayed = now - Duration::from_secs(20);
+    let text = "a prompt delayed in transit";
+    assert_eq!(
+        repair(&trees, delayed, text, &[(A, 50), (B, u32::MAX - 5)]),
+        0,
+        "50 + 20 >= 60 and saturating overflow both expire"
+    );
+    assert!(trees.stores.lock().is_empty(), "no store for expired delay");
+
+    assert_eq!(repair(&trees, delayed, text, &[(B, 10)]), 1);
+    let (clock, _) = trees.dated_text_tree(MODEL).expect("dated tree");
+    let stamp = stamp_of(&trees, text, B).expect("stamped");
+    assert!(
+        clock.idle_secs(StampKind::String, stamp, now) >= 30,
+        "10 s peer age + 20 s transit"
+    );
+    let store = Arc::clone(&trees.stores.lock()[0].trees);
+    store.evict_idle(Duration::from_secs(60), now + Duration::from_secs(35));
+    assert!(holders_by_hash(&trees, text).is_empty());
 }
 
 #[test]
@@ -1401,47 +1404,6 @@ fn an_unknown_worker_in_a_repair_is_not_named_and_makes_no_store() {
 }
 
 #[test]
-fn forgotten_is_bounded_and_cleared_without_weakening_fences() {
-    let trees = owner(doc_with_ttl(3_600, 30));
-    let now = Instant::now();
-    let old_base = now - Duration::from_secs(20);
-    let new_base = now - Duration::from_secs(5);
-    {
-        let mut forgotten = trees.forgotten.lock();
-        let half = SENT_KEPT / 2;
-        for i in 0..SENT_KEPT {
-            let at = if i <= half {
-                old_base + Duration::from_micros(i as u64)
-            } else {
-                new_base + Duration::from_micros(i as u64)
-            };
-            forgotten
-                .workers
-                .insert(TenantId::from(format!("http://w{i}:1")), at);
-        }
-    }
-    trees.forget_workers(&["http://newest:1"]);
-    {
-        let forgotten = trees.forgotten.lock();
-        assert!(forgotten.workers.len() < SENT_KEPT);
-        assert!(forgotten.floor.is_some());
-    }
-    let evicted = "http://w0:1";
-    let retained = format!("http://w{}:1", SENT_KEPT - 1);
-    assert_eq!(repair(&trees, now, "evicted old", &[(evicted, 25)]), 0);
-    assert_eq!(repair(&trees, now, "evicted fresh", &[(evicted, 10)]), 1);
-    assert_eq!(repair(&trees, now, "retained old", &[(&retained, 10)]), 0);
-    assert_eq!(repair(&trees, now, "retained fresh", &[(&retained, 2)]), 1);
-
-    trees.forget_the_removed(&Left {
-        addresses: Vec::new(),
-        unheard: 1,
-    });
-    assert!(trees.forgotten.lock().workers.is_empty());
-    assert_eq!(repair(&trees, now, "after lag", &[(B, 1)]), 0);
-}
-
-#[test]
 fn direct_repairs_share_single_multiturn_shared_prefix_and_repeated_prompts() {
     const WORKERS: [&str; 4] = ["http://w0:1", "http://w1:1", "http://w2:1", "http://w3:1"];
     let route = |trees: &LentTrees, text: &str, fallback: usize| -> (&'static str, bool) {
@@ -1518,7 +1480,7 @@ fn direct_repairs_share_single_multiturn_shared_prefix_and_repeated_prompts() {
         .count();
     assert_eq!(w1_hits, 8);
 
-    // W2: 8 conversations x 4 turns alternating A <-> B
+    // W2: 8 conversations x 4 turns alternating A <-> B, each starting with a distinct char.
     let (a, b) = (
         owner(doc_with_ttl(3_600, 30)),
         owner(doc_with_ttl(3_600, 30)),
@@ -1526,7 +1488,7 @@ fn direct_repairs_share_single_multiturn_shared_prefix_and_repeated_prompts() {
     a.keep_sent();
     b.keep_sent();
     let mut convs: Vec<String> = (0..8)
-        .map(|i| format!("conv-{i:02} {}", "system context ".repeat(20)))
+        .map(|i| format!("{i} conv {}", "system context ".repeat(20)))
         .collect();
     let mut last = [""; 8];
     let mut w2_hits = 0;
@@ -1540,7 +1502,10 @@ fn direct_repairs_share_single_multiturn_shared_prefix_and_repeated_prompts() {
             }
             last[i] = w;
         }
-        sync(cur, other);
+        assert_eq!(sync(cur, other), (8, 8));
+        for (i, prompt) in convs.iter().enumerate() {
+            assert_eq!(holders_by_hash(other, prompt), [last[i]]);
+        }
     }
     assert_eq!(w2_hits, 24);
 
