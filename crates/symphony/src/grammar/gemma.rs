@@ -32,6 +32,11 @@ struct Walk {
     depth: usize,
     values: usize,
     open: usize,
+    /// Deepest open level written in the current value or member try; a retry skips slots at or
+    /// below the next depth and stops when none wrote above depth 0.
+    used_open: usize,
+    #[cfg(test)]
+    calls: usize,
 }
 
 impl Walk {
@@ -41,6 +46,9 @@ impl Walk {
             depth: DEPTH,
             values: VALUES,
             open: OPEN_DEPTH,
+            used_open: 0,
+            #[cfg(test)]
+            calls: 0,
         }
     }
 }
@@ -78,21 +86,17 @@ struct Ends<'a> {
 
 impl Ends<'_> {
     /// Sorted ignoring case, as the template's `dictsort` does. Past [`NODES`] (estimated before
-    /// [`joined`] copies the pairs) the pairs are written again with open values a level
-    /// shallower, each try from the same budget of values, and only past it at no level does the
-    /// object take any pairs. A map without named members takes its values' own schema.
+    /// [`joined`] copies the pairs) any member that wrote an open value above the next level is
+    /// written again a level shallower, still within the tag's [`VALUES`] budget; the object takes
+    /// any pairs only when no level fits. Without named members, a closed object is empty and a
+    /// map follows its value schemas within [`NODES`].
     fn members(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
         let target = definitions.target_of(schema);
         let properties = keyword(schema, target, "properties")
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return match keyword(schema, target, "additionalProperties") {
-                Some(values) if values.is_object() => {
-                    any_pairs(self.value(values, definitions, walk))
-                }
-                _ => any_pairs(self.any_value(walk.open)),
-            };
+            return self.unlisted_members(schema, target, definitions, walk);
         };
         let required: Vec<&str> = keyword(schema, target, "required")
             .and_then(Value::as_array)
@@ -101,33 +105,106 @@ impl Ends<'_> {
         let required = Required::from(required);
         let mut sorted: Vec<(&String, &Value)> = properties.iter().collect();
         sorted.sort_by_cached_key(|(key, _)| key.to_lowercase());
-        let (values, open) = (walk.values, walk.open);
-        for depth in (0..=open).rev() {
-            (walk.values, walk.open) = (values, depth);
-            let pairs: Vec<(Grammar, bool)> = sorted
-                .iter()
-                .map(|(key, property)| {
-                    let pair = Grammar::Sequence(vec![
-                        Grammar::ConstString(format!("{key}:")),
-                        self.value(property, definitions, walk),
-                    ]);
-                    (pair, required.holds(key))
+        let flags: Vec<bool> = sorted.iter().map(|(key, _)| required.holds(key)).collect();
+        let pairs = fit_slots(
+            &sorted,
+            walk,
+            |(key, property), walk| {
+                Grammar::Sequence(vec![
+                    Grammar::ConstString(format!("{key}:")),
+                    self.value(property, definitions, walk),
+                ])
+            },
+            |pairs| {
+                let weights: Vec<(usize, bool)> = pairs
+                    .iter()
+                    .zip(&flags)
+                    .map(|(pair, &required)| (pair.nodes(), required))
+                    .collect();
+                (joined_nodes(&weights) <= NODES).then(|| {
+                    let tagged: Vec<(Grammar, bool)> = pairs
+                        .iter()
+                        .zip(&flags)
+                        .map(|(pair, &required)| (pair.clone(), required))
+                        .collect();
+                    joined(&tagged, ",")
                 })
-                .collect();
-            let weights: Vec<(usize, bool)> = pairs
-                .iter()
-                .map(|(pair, required)| (pair.nodes(), *required))
-                .collect();
-            if joined_nodes(&weights) <= NODES {
-                walk.open = open;
-                return joined(&pairs, ",");
+            },
+        );
+        pairs.unwrap_or_else(|| any_pairs(self.open_value(walk)))
+    }
+
+    /// Without `properties`: a closed object with no patterned keys is empty; otherwise the pair
+    /// value unions any `patternProperties` schemas with `additionalProperties` (xgrammar regexes
+    /// cannot complement arbitrary patterns), falling back locally past [`NODES`].
+    fn unlisted_members(
+        &self,
+        schema: &Value,
+        target: Option<&Value>,
+        definitions: Definitions<'_>,
+        walk: &mut Walk,
+    ) -> Grammar {
+        let mut schemas = Vec::new();
+        if let Some(patterns) =
+            keyword(schema, target, "patternProperties").and_then(Value::as_object)
+        {
+            for value in patterns.values() {
+                if value.is_object() {
+                    schemas.push(value);
+                } else if value == &Value::Bool(true) {
+                    return any_pairs(self.open_value(walk));
+                }
             }
         }
-        walk.open = open;
-        any_pairs(self.any_value(open))
+        match keyword(schema, target, "additionalProperties") {
+            Some(Value::Bool(false)) => {
+                if schemas.is_empty() {
+                    Grammar::ConstString(String::new())
+                } else {
+                    self.map_members(&schemas, definitions, walk)
+                }
+            }
+            Some(values) if values.is_object() => {
+                schemas.push(values);
+                self.map_members(&schemas, definitions, walk)
+            }
+            _ => any_pairs(self.open_value(walk)),
+        }
+    }
+
+    fn map_members(
+        &self,
+        schemas: &[&Value],
+        definitions: Definitions<'_>,
+        walk: &mut Walk,
+    ) -> Grammar {
+        let map = fit_slots(
+            schemas,
+            walk,
+            |schema, walk| self.value(schema, definitions, walk),
+            |values| {
+                let nodes = match values.len() {
+                    1 => values[0].nodes(),
+                    _ => 1 + values.iter().map(Grammar::nodes).sum::<usize>(),
+                };
+                // `any_pairs` duplicates its value via `repeated`: 2 * (value + 3) + 5.
+                (2 * nodes + 11 <= NODES).then(|| {
+                    let value = match values.len() {
+                        1 => values[0].clone(),
+                        _ => Grammar::Or(values.to_vec()),
+                    };
+                    any_pairs(value)
+                })
+            },
+        );
+        map.unwrap_or_else(|| any_pairs(self.open_value(walk)))
     }
 
     fn value(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
+        #[cfg(test)]
+        {
+            walk.calls += 1;
+        }
         let (Some(depth), Some(values)) = (walk.depth.checked_sub(1), walk.values.checked_sub(1))
         else {
             return self.any_value(0);
@@ -182,7 +259,7 @@ impl Ends<'_> {
                     Some(self.typed(&single, definitions, walk))
                 })
                 .collect();
-            return one_of(branches, || self.any_value(walk.open));
+            return one_of(branches, || self.open_value(walk));
         }
         for union in ["anyOf", "oneOf"] {
             if let Some(members) = keyword(schema, target, union).and_then(Value::as_array) {
@@ -190,7 +267,7 @@ impl Ends<'_> {
                     .iter()
                     .map(|member| self.value(member, definitions, walk))
                     .collect();
-                return one_of(branches, || self.any_value(walk.open));
+                return one_of(branches, || self.open_value(walk));
             }
         }
         if let Some(options) = keyword(schema, target, "enum").and_then(Value::as_array) {
@@ -220,7 +297,7 @@ impl Ends<'_> {
             Some(("array", _)) => self.list(schema, definitions, walk),
             Some(("null", _)) => Grammar::ConstString(self.spelling.null.to_string()),
             Some((_, value)) => value,
-            None => self.any_value(walk.open),
+            None => self.open_value(walk),
         }
     }
 
@@ -228,7 +305,7 @@ impl Ends<'_> {
         let target = definitions.target_of(schema);
         let item = match keyword(schema, target, "items") {
             Some(items) if items.is_object() => self.value(items, definitions, walk),
-            _ => self.any_value(walk.open),
+            _ => self.open_value(walk),
         };
         Grammar::Sequence(vec![
             Grammar::ConstString("[".to_string()),
@@ -250,6 +327,11 @@ impl Ends<'_> {
 
     fn literal(&self) -> String {
         format!("{LITERALS}|{}", self.spelling.null)
+    }
+
+    fn open_value(&self, walk: &mut Walk) -> Grammar {
+        walk.used_open = walk.used_open.max(walk.open);
+        self.any_value(walk.open)
     }
 
     fn any_value(&self, depth: usize) -> Grammar {
@@ -276,6 +358,48 @@ impl Ends<'_> {
             .map(|text| text.to_string())
             .collect()
     }
+}
+
+/// Builds `items` at `walk.open`, then retries only the slots whose open depth exceeded the next
+/// shallower level until `fits` passes or no slot wrote above depth 0.
+fn fit_slots<T>(
+    items: &[T],
+    walk: &mut Walk,
+    mut build: impl FnMut(&T, &mut Walk) -> Grammar,
+    fits: impl Fn(&[Grammar]) -> Option<Grammar>,
+) -> Option<Grammar> {
+    let (open, outer_used) = (walk.open, walk.used_open);
+    let mut grammars = Vec::with_capacity(items.len());
+    let mut used = Vec::with_capacity(items.len());
+    for item in items {
+        walk.used_open = 0;
+        grammars.push(build(item, walk));
+        used.push(walk.used_open);
+    }
+    let mut depth = open;
+    loop {
+        if let Some(grammar) = fits(&grammars) {
+            walk.open = open;
+            walk.used_open = outer_used.max(used.into_iter().max().unwrap_or(0));
+            return Some(grammar);
+        }
+        let next = used.iter().copied().max().unwrap_or(0).min(depth);
+        let Some(shallower) = next.checked_sub(1) else {
+            break;
+        };
+        depth = shallower;
+        walk.open = depth;
+        for (index, item) in items.iter().enumerate() {
+            if used[index] > depth {
+                walk.used_open = 0;
+                grammars[index] = build(item, walk);
+                used[index] = walk.used_open;
+            }
+        }
+    }
+    walk.open = open;
+    walk.used_open = outer_used;
+    None
 }
 
 fn any_pairs(value: Grammar) -> Grammar {
@@ -751,6 +875,7 @@ mod tests {
             VALUES - 110,
             "the values are walked before the cap is read"
         );
+        assert_eq!(walk.calls, 110, "no retry when no open value was written");
         assert_eq!(grammar.to_json(), any_pairs());
     }
 
@@ -883,7 +1008,11 @@ mod tests {
             OPEN_DEPTH,
         );
         let z = alone.to_json()["content"]["elements"][0].to_string();
-        for child in [object(5, &open), object(30, &value!({"type": "string"}))] {
+        for child in [
+            object(5, &open),
+            object(30, &open),
+            object(30, &value!({"type": "string"})),
+        ] {
             let parent = value!({"type": "object", "properties": {"big": child, "z": open}});
             assert!(members(&parent, OPEN_DEPTH)
                 .to_json()
@@ -895,6 +1024,100 @@ mod tests {
         }});
         let written = members(&map, OPEN_DEPTH).to_json().to_string();
         assert!(!written.contains(r#""value":"[""#) && !written.contains(r#""value":"{""#));
+
+        // Nested maps (and maps alternating with lists) around a 29-string object stay bounded,
+        // and a required map keeps its name.
+        let strings29 = object(29, &value!({"type": "string"}));
+        let mut nested = strings29.clone();
+        for _ in 0..7 {
+            nested = value!({"type": "object", "additionalProperties": nested});
+        }
+        assert!(members(&nested, OPEN_DEPTH).nodes() <= NODES);
+        let mut alt = strings29.clone();
+        for _ in 0..3 {
+            alt = value!({"type": "array", "items": alt});
+            alt = value!({"type": "object", "additionalProperties": alt});
+        }
+        assert!(members(&alt, OPEN_DEPTH).nodes() <= NODES);
+        let req_map = value!({
+            "type": "object",
+            "required": ["m"],
+            "properties": {"m": {"type": "object", "additionalProperties": strings29}},
+        });
+        let req_grammar = members(&req_map, OPEN_DEPTH);
+        assert!(req_grammar.nodes() <= NODES);
+        let req_json = req_grammar.to_json();
+        assert_eq!(req_json["type"], "sequence");
+        assert_eq!(req_json["elements"][0]["elements"][0]["value"], "m:");
+        assert_eq!(
+            req_json["elements"][0]["elements"][1]["elements"][1],
+            any_pairs()
+        );
+
+        // Patterned keys keep their own value schema alongside `additionalProperties`.
+        let patterned = value!({
+            "type": "object",
+            "patternProperties": {"^n$": {"type": "integer"}},
+            "additionalProperties": {"type": "boolean"},
+        });
+        let pat_written = members(&patterned, OPEN_DEPTH).to_json().to_string();
+        assert!(pat_written.contains(r#""type":"integer""#), "{pat_written}");
+        assert!(pat_written.contains(r#""value":"true""#), "{pat_written}");
+        assert!(!pat_written.contains(r#""value":"[""#), "{pat_written}");
+        let pat_closed = value!({
+            "type": "object",
+            "patternProperties": {"^n$": {"type": "integer"}},
+            "additionalProperties": false,
+        });
+        assert!(members(&pat_closed, OPEN_DEPTH)
+            .to_json()
+            .to_string()
+            .contains(r#""type":"integer""#));
+        let pat_open = value!({
+            "type": "object",
+            "patternProperties": {"^a": true},
+            "additionalProperties": {"type": "boolean"},
+        });
+        assert_eq!(members(&pat_open, OPEN_DEPTH).to_json(), any_pairs());
+
+        // An explicitly closed empty object inside a map admits no members.
+        let closed_items = value!({
+            "type": "object",
+            "additionalProperties": {
+                "type": "array",
+                "items": {"type": "object", "additionalProperties": false},
+            },
+        });
+        let closed_written = members(&closed_items, OPEN_DEPTH).to_json().to_string();
+        let empty_object = value!({"type": "sequence", "elements": [
+            {"type": "const_string", "value": "{"},
+            {"type": "const_string", "value": ""},
+            {"type": "const_string", "value": "}"},
+        ]})
+        .to_string();
+        assert!(closed_written.contains(&empty_object), "{closed_written}");
+
+        // Objects without open values are walked once, retries rebuild only open slots, and nested
+        // open objects stay within the value budget instead of multiplying.
+        let past = object(30, &value!({"type": "string"}));
+        let mut walk = Walk::new();
+        ends.members(&past, Definitions::of(&past), &mut walk);
+        assert_eq!(walk.calls, 30);
+        let mut walk = Walk::new();
+        ends.members(&http, Definitions::of(&http), &mut walk);
+        assert_eq!(walk.calls, 10);
+        let mut chain = object(11, &open);
+        for _ in 0..8 {
+            let mut props: serde_json::Map<String, Value> = (0..10)
+                .map(|at| (format!("k{at:02}"), open.clone()))
+                .collect();
+            props.insert("next".to_string(), chain);
+            chain = value!({"type": "object", "properties": props});
+        }
+        let mut walk = Walk::new();
+        let chain_grammar = ends.members(&chain, Definitions::of(&chain), &mut walk);
+        assert!(chain_grammar.nodes() <= NODES);
+        assert!(walk.calls <= 400, "walked {} values", walk.calls);
     }
 
     #[test]
