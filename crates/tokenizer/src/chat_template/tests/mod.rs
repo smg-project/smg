@@ -3811,53 +3811,101 @@ fn qwen4_detector_requires_all_four_native_efforts_pairwise_distinct() {
 }
 
 #[test]
-fn qwen4_default_template_forwards_effort_switch_to_boolean_tool_use_template() {
-    let boolean_tool_use = "{%- if enable_thinking is defined and not enable_thinking -%}off{%- else -%}on{%- endif -%}";
-    let state = ChatTemplateState::from_config(ConfigChatTemplates {
-        default: Some(QWEN4_TEST_TEMPLATE.to_string()),
-        tool_use: Some(boolean_tool_use.to_string()),
-    })
-    .unwrap();
+fn qwen4_named_pair_requires_every_template_to_match() {
     let messages = [serde_json::json!({"role": "user", "content": "hi"})];
     let tools = [serde_json::json!({"type": "function", "function": {"name": "f"}})];
-    for (effort, thinking, expected) in [
-        ("minimal", Some(false), "on"),
-        ("none", None, "off"),
-        ("off", None, "off"),
-    ] {
-        let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!(effort))]);
-        let rendered = state
-            .apply(
+    let boolean_tool_use =
+        "{%- if enable_thinking is defined and not enable_thinking -%}off{%- else -%}on{%- endif -%}";
+    let explicit_on_forces_high = "\
+{%- set enable_thinking = enable_thinking | default(none) -%}\
+{%- set reasoning_effort = reasoning_effort | default(none) -%}\
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}\
+{%- endif -%}\
+{%- if enable_thinking is none -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- elif enable_thinking -%}\
+{%- set effort = 'high' -%}\
+{%- else -%}\
+{%- set effort = 'off' -%}\
+{%- endif -%}effort={{ effort }}";
+    let call =
+        |state: &ChatTemplateState, with_tools: bool, effort: &str, thinking: Option<bool>| {
+            let kwargs =
+                HashMap::from([("reasoning_effort".to_string(), serde_json::json!(effort))]);
+            state.apply(
                 &messages,
                 ChatTemplateParams {
                     add_generation_prompt: true,
-                    tools: Some(&tools),
+                    tools: with_tools.then_some(tools.as_slice()),
                     template_kwargs: Some(&kwargs),
                     thinking,
                     ..Default::default()
                 },
             )
-            .unwrap();
-        assert_eq!(rendered, expected, "{effort}");
-    }
-    let reversed = ChatTemplateState::from_config(ConfigChatTemplates {
-        default: Some(boolean_tool_use.to_string()),
-        tool_use: Some(QWEN4_TEST_TEMPLATE.to_string()),
+        };
+
+    // Both default and tool_use match Qwen4: both map efforts.
+    let both = ChatTemplateState::from_config(ConfigChatTemplates {
+        default: Some(QWEN4_TEST_TEMPLATE.to_string()),
+        tool_use: Some(format!("tool:{QWEN4_TEST_TEMPLATE}")),
     })
     .unwrap();
-    let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!("minimal"))]);
-    assert!(reversed
-        .apply(
-            &messages,
-            ChatTemplateParams {
-                add_generation_prompt: true,
-                tools: Some(&tools),
-                template_kwargs: Some(&kwargs),
-                thinking: Some(false),
-                ..Default::default()
-            },
-        )
-        .is_err());
+    assert!(!both.native_reasoning_effort_values().is_empty());
+    assert_eq!(
+        call(&both, false, "minimal", Some(false)).unwrap(),
+        "effort=low:hi:<think>"
+    );
+    assert_eq!(
+        call(&both, true, "minimal", Some(false)).unwrap(),
+        "tool:effort=low:hi:<think>"
+    );
+    assert_eq!(
+        call(&both, true, "none", Some(false)).unwrap(),
+        "tool:effort=off:hi:<think></think>"
+    );
+
+    // Default matches Qwen4, boolean tool_use does not: neither maps nor infers.
+    let mixed_bool = ChatTemplateState::from_config(ConfigChatTemplates {
+        default: Some(QWEN4_TEST_TEMPLATE.to_string()),
+        tool_use: Some(boolean_tool_use.to_string()),
+    })
+    .unwrap();
+    assert!(mixed_bool.native_reasoning_effort_values().is_empty());
+    assert!(mixed_bool.native_reasoning_effort_off_values().is_empty());
+    assert!(call(&mixed_bool, false, "none", Some(false)).is_err());
+    assert_eq!(
+        call(&mixed_bool, true, "minimal", Some(false)).unwrap(),
+        "off"
+    );
+
+    // Default matches Qwen4, tool_use variant does not: low must not become high.
+    let mixed_variant = ChatTemplateState::from_config(ConfigChatTemplates {
+        default: Some(QWEN4_TEST_TEMPLATE.to_string()),
+        tool_use: Some(explicit_on_forces_high.to_string()),
+    })
+    .unwrap();
+    assert!(mixed_variant.native_reasoning_effort_values().is_empty());
+    assert_eq!(
+        call(&mixed_variant, true, "low", None).unwrap(),
+        "effort=low"
+    );
+
+    // Non-Qwen4 or absent default with Qwen4 tool_use: neither maps.
+    for default in [Some(boolean_tool_use.to_string()), None] {
+        let state = ChatTemplateState::from_config(ConfigChatTemplates {
+            default,
+            tool_use: Some(QWEN4_TEST_TEMPLATE.to_string()),
+        })
+        .unwrap();
+        assert!(state.native_reasoning_effort_values().is_empty());
+        assert!(call(&state, true, "none", Some(false)).is_err());
+        assert!(call(&state, true, "minimal", Some(false)).is_err());
+        assert_eq!(
+            call(&state, true, "off", None).unwrap(),
+            "effort=off:hi:<think></think>"
+        );
+    }
 }
 
 #[test]

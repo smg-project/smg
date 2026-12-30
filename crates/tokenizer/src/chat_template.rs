@@ -6742,7 +6742,7 @@ impl ChatTemplateState {
     /// `state`, the default template, paired with a configuration's
     /// `tool_use` one (see [`Self::from_config`]).
     fn with_tool_use(mut state: Self, tool_use: Option<Self>) -> Self {
-        if let Some(tool_use) = tool_use {
+        if let Some(mut tool_use) = tool_use {
             // A request is prepared (its thinking switch) and its answer read
             // (the prefill's think block) by the default template's answers
             // before the template is chosen; a pair that disagrees on them is
@@ -6775,6 +6775,10 @@ impl ChatTemplateState {
                     "the named chat templates disagree on how a request is prepared; \
                      requests are prepared by the default template's answers"
                 );
+            }
+            if !state.qwen4_efforts || !tool_use.qwen4_efforts {
+                state.qwen4_efforts = false;
+                tool_use.qwen4_efforts = false;
             }
             state.tool_use = Some(Box::new(tool_use));
         }
@@ -7025,7 +7029,6 @@ impl ChatTemplateState {
             messages,
             params,
             switch,
-            self.qwen4_efforts,
             wide,
             force_continuation_fallback,
         )
@@ -7097,7 +7100,6 @@ impl ChatTemplateState {
         mut messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         switch: Option<bool>,
-        default_qwen4_efforts: bool,
         mut wide: WideOwnedMessage,
         force_continuation_fallback: bool,
     ) -> Result<(String, bool)> {
@@ -7190,14 +7192,13 @@ impl ChatTemplateState {
             });
         }
 
-        let (mut params, mut switch, mut mapped_kwargs) = (params, switch, None);
+        let (mut params, mut mapped_kwargs) = (params, None);
         let sent_effort = params
             .template_kwargs
-            .filter(|_| self.qwen4_efforts && default_qwen4_efforts)
+            .filter(|_| self.qwen4_efforts)
             .and_then(|kwargs| kwargs.get("reasoning_effort"));
         if let Some(effort) = sent_effort.and_then(map_qwen4_effort) {
             // The effort outranks the typed toggle, matching parser arming.
-            switch = None;
             params.thinking = None;
             if sent_effort.and_then(JsonValue::as_str) != Some(effort) {
                 let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
@@ -8014,12 +8015,7 @@ impl ChatTemplateState {
                 self.enable_thinking_alias
                     .then(|| boolean("enable_thinking"))?
             }),
-            ThinkingKeyName::EnableThinking => boolean("enable_thinking").or_else(|| {
-                let v = self
-                    .qwen4_efforts
-                    .then(|| kwargs.get("reasoning_effort"))??;
-                Some(map_qwen4_effort(v)? != "off")
-            }),
+            ThinkingKeyName::EnableThinking => boolean("enable_thinking"),
             ThinkingKeyName::ReasoningEffort | ThinkingKeyName::ThinkingMode => None,
         })
     }
