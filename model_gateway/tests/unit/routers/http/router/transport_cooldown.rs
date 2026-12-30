@@ -381,10 +381,10 @@ async fn a_backpressured_transcription_stream_charges_breaker_before_disconnect_
     let worker: Arc<dyn Worker> = Arc::new(worker);
     let load_guard = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
 
-    // Fill the 32-slot relay channel, then yield an upstream body error behind a oneshot signal.
-    let (up_tx, mut up_rx) = mpsc::channel::<Result<Bytes, IoError>>(40);
+    // Fill the relay channel to capacity, then yield an upstream error behind a oneshot signal.
+    let (up_tx, mut up_rx) = mpsc::channel::<Result<Bytes, IoError>>(STREAM_RELAY_BUFFER + 8);
     let (err_seen_tx, err_seen_rx) = oneshot::channel();
-    for _ in 0..32 {
+    for _ in 0..STREAM_RELAY_BUFFER {
         up_tx.try_send(Ok(Bytes::from_static(b"x"))).expect("chunk");
     }
     up_tx
@@ -575,7 +575,28 @@ async fn only_a_lost_or_refused_http_connection_is_a_connection_failure() {
         .send()
         .await
         .expect_err("request timeout");
+    assert!(timeout_err.is_timeout() && !timeout_err.is_connect());
     assert_eq!(connection_failure(&timeout_err), None);
+
+    // Connect timeout: TLS handshake against a silent TCP listener sets both flags.
+    let connect_timeout_client = http_client_builder()
+        .connect_timeout(Duration::from_millis(50))
+        .build()
+        .expect("connect timeout client");
+    let https_silent = slow_url.replacen("http://", "https://", 1);
+    let connect_timeout_err = connect_timeout_client
+        .get(&https_silent)
+        .send()
+        .await
+        .expect_err("connect timeout");
+    assert!(
+        connect_timeout_err.is_connect() && connect_timeout_err.is_timeout(),
+        "must exercise the overlapping-flag case: {connect_timeout_err:?}"
+    );
+    assert_eq!(
+        connection_failure(&connect_timeout_err),
+        Some("connect failed")
+    );
 
     let (h2_cut_url, cut_tx) = spawn_h2_stub(false).await;
     let h2_resp = h2_client.get(&h2_cut_url).send().await.expect("h2 head");

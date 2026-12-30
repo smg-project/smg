@@ -82,13 +82,14 @@ pub(crate) fn cause(error: &reqwest::Error) -> String {
     text
 }
 
-/// How the HTTP worker's connection failed (`None` for timeouts, HTTP/2 resets, malformed replies).
+/// How the HTTP worker's connection failed (`None` for request timeouts, HTTP/2 resets, bad data).
 pub(crate) fn connection_failure(error: &reqwest::Error) -> Option<&'static str> {
-    use std::io::{Error as IoError, ErrorKind as K};
+    use std::io::{Error as Io, ErrorKind as K};
+    // A connect timeout sets both `is_connect()` and `is_timeout()`, so this check comes first.
     if error.is_connect() {
         return Some("connect failed");
     }
-    let lost_io = |e: &IoError| {
+    let lost_io = |e: &Io| {
         matches!(
             e.kind(),
             K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe
@@ -100,7 +101,7 @@ pub(crate) fn connection_failure(error: &reqwest::Error) -> Option<&'static str>
                 .is_some_and(hyper::Error::is_incomplete_message)
                 || e.downcast_ref::<smg_grpc_client::h2::Error>()
                     .is_some_and(smg_grpc_client::h2::Error::is_io)
-                || e.downcast_ref::<IoError>().is_some_and(lost_io)
+                || e.downcast_ref::<Io>().is_some_and(lost_io)
         });
     lost.then_some("connection lost")
 }

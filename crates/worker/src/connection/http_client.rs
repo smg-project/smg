@@ -954,22 +954,18 @@ impl LazyHttpClient {
             .is_none_or(PoolTlsPolicyGuard::is_current)
     }
 
-    /// Whether two HTTP client slots share the same effective transport.
     pub(crate) fn same_transport(&self, other: &Self) -> bool {
         use LazyHttpClientInner as I;
-        fn custom(s: &StaticSlot) -> Option<&Arc<reqwest::Client>> {
-            s.fallback.get().is_none().then(|| s.cell.get()).flatten()
-        }
         match (&self.inner, &other.inner) {
             (I::Cached(a), I::Cached(b)) => {
                 a.http2 == b.http2
                     && Arc::ptr_eq(&a.current.load().client, &b.current.load().client)
             }
-            (I::Static(a), I::Static(b)) => match (custom(a), custom(b)) {
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                (None, None) => true,
-                _ => false,
-            },
+            (I::Static(a), I::Static(b)) => {
+                let a = a.cell.get().filter(|_| a.fallback.get().is_none());
+                let b = b.cell.get().filter(|_| b.fallback.get().is_none());
+                (a.is_none() && b.is_none()) || a.zip(b).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+            }
             _ => false,
         }
     }

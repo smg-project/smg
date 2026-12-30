@@ -129,9 +129,7 @@ use crate::{
                 RequestBodyError,
             },
             request_stream::{CappedBodyStream, StreamProgress},
-            stream_failure::{
-                cause, cool_down_if_disconnected, head_success_recorded, RelaySource,
-            },
+            stream_failure::{self, cause, head_success_recorded, RelaySource},
             stream_relay::{relay_streaming_body, ChunkMode, Relay},
             tenant_rate_limit::{self, TenantEstimate, TenantReservation},
             token_estimate::TenantCharge,
@@ -983,15 +981,9 @@ impl Router {
             };
 
         // The guard drops behind the breaker's charge: the place it gives back wakes a held request.
-        let mut _load_guard = None;
+        let mut g = None;
         let response = self
-            .dispatch_attempt(
-                attempt,
-                served,
-                &placed,
-                &mut decision_adapter,
-                &mut _load_guard,
-            )
+            .dispatch_attempt(attempt, served, &placed, &mut decision_adapter, &mut g)
             .await;
 
         let head_success_recorded = head_success_recorded(&response);
@@ -2191,7 +2183,7 @@ impl Router {
         match sent {
             Ok(res) => Ok(res),
             Err(e) => {
-                cool_down_if_disconnected(placed.worker(), &e);
+                stream_failure::cool_down_if_disconnected(placed.worker(), &e);
                 error!(
                     "Failed to send multipart transcription request worker_url={} route={} error={}",
                     Endpoint::redacted_str(worker.url()),
@@ -2411,11 +2403,10 @@ impl Router {
                         // its handle behind the two readers' tests: an
                         // answer nobody reads asks it nothing.
                         let callers = self.policy_registry.callers();
-                        if let Some(guard) = load_guard
-                            .as_ref()
-                            .filter(|_| usage.is_some() || callers.limits_tokens())
-                        {
-                            let end = placement::RequestEnd::of(guard);
+                        if usage.is_some() || callers.limits_tokens() {
+                            let end = load_guard
+                                .as_ref()
+                                .map_or_else(Default::default, placement::RequestEnd::of);
                             let (route, cached) = (source.route(), usage::CachedPart::Stated);
                             let usage = usage.as_ref();
                             usage::read_whole(route, &body, usage, &end, callers, samples, cached);
@@ -3143,6 +3134,7 @@ fn worker_error(status: StatusCode) {
     }
 }
 
+const STREAM_RELAY_BUFFER: usize = 32;
 #[expect(
     clippy::too_many_arguments,
     reason = "the answer, its accounting and the request's end are passed separately"
@@ -3162,7 +3154,6 @@ fn relay_transcription_stream(
     let mut response_headers = header_utils::preserve_response_headers(res.headers());
     header_utils::insert_routed_worker_id(&mut response_headers, worker.redacted_url());
     let stream = res.bytes_stream();
-    const STREAM_RELAY_BUFFER: usize = 32;
     let (tx, rx) = mpsc::channel::<Result<Bytes, String>>(STREAM_RELAY_BUFFER);
     let worker_for_stream = worker.clone();
     let stream_header_status = status;
@@ -3191,7 +3182,7 @@ fn relay_transcription_stream(
                         }
                     }
                     Some(Err(e)) => {
-                        cool_down_if_disconnected(&worker_for_stream, &e);
+                        stream_failure::cool_down_if_disconnected(&worker_for_stream, &e);
                         stream_failed = true;
                         charges.record_outcome(worker_for_stream.as_ref(), 502);
                         let _ = tx.send(Err(format!("Stream error: {}", cause(&e)))).await;
@@ -3246,7 +3237,7 @@ async fn buffer_transcription_response(
     let response_headers = header_utils::preserve_response_headers(res.headers());
     let stream = res.bytes_stream().inspect(|item| {
         if let Err(e) = item {
-            cool_down_if_disconnected(placed.worker(), e);
+            stream_failure::cool_down_if_disconnected(placed.worker(), e);
         }
     });
     let (mut response, reason, read) =
@@ -3603,9 +3594,8 @@ impl Router {
         );
 
         // As in `route_typed_request_once`, the guard drops behind the breaker's charge.
-        let mut _load_guard = Some(
-            placed.guard_keeping_end(self.policy_registry.sticky_header_key(Some(req.headers()))),
-        );
+        let key = self.policy_registry.sticky_header_key(Some(req.headers()));
+        let mut g = Some(placed.guard_keeping_end(key));
         events::RequestSentEvent {
             url: worker.redacted_url(),
         }
@@ -3630,7 +3620,7 @@ impl Router {
                 route,
                 usage_target,
                 RelaySource::new(model_id, route, Arc::clone(worker)),
-                (&mut _load_guard, placed.take_count()),
+                (&mut g, placed.take_count()),
                 scope,
             )
             .await;
