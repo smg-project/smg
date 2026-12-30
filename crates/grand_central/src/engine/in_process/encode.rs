@@ -404,7 +404,7 @@ impl EncodeLists<'_> {
                     && pair.decode_stalled.is_empty()
                     // A pinned retry checks encoder holds in the encode pass, outside the cached rows.
                     && (self.encoders_stalled.is_empty()
-                        || (facts.pinned_retry(pair.prefill_places, pair.decode_places)
+                        || (facts.retry_prefill(pair.prefill_places, pair.decode_places).is_some()
                             && self.encoders_stalled == self.encoders_held))
                     && prefill_records.all_three_stand(decode_records, records)
             });

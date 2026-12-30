@@ -22068,8 +22068,8 @@ mod tests {
             },
         };
 
-        let (registry, classic, encoders) =
-            prepared_epd_overload_fixture(hashing_encoders(false), false);
+        let policies = PolicyRegistry::new(PolicyConfig::ConsistentHashing);
+        let (registry, classic, encoders) = prepared_epd_overload_fixture(policies, false);
         let model = "epd-overload-model";
         let add = |port, role| {
             let worker = prepared_worker(model, port, role, Some(&sample_capability(role)), None);
@@ -22143,11 +22143,13 @@ mod tests {
                 .unwrap();
         }
         registry.set_worker_overloaded(&encoders[1], true);
-        classic.reselect(&mut ctx, &plan).await.unwrap();
-        assert!(Arc::ptr_eq(
-            &ctx.workers.as_ref().unwrap().encode_assignments().unwrap()[0].worker,
-            &encoders[1]
-        ));
+        for selection in [&classic, &stage] {
+            selection.reselect(&mut ctx, &plan).await.unwrap();
+            assert!(Arc::ptr_eq(
+                &ctx.workers.as_ref().unwrap().encode_assignments().unwrap()[0].worker,
+                &encoders[1]
+            ));
+        }
         registry.set_worker_overloaded(&encoders[1], false);
         stage.reselect(&mut ctx, &plan).await.unwrap();
         registry.remove_by_url(prefill.url());

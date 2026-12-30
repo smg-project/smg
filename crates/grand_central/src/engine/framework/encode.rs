@@ -81,8 +81,15 @@ impl Asked {
 }
 
 impl RequestFacts<'_> {
-    pub(crate) fn pinned_retry(&self, prefill: Option<&[u32]>, decode: Option<&[u32]>) -> bool {
-        !self.tried.is_empty() && matches!((prefill, decode), (Some([_]), Some([_])))
+    pub(crate) fn retry_prefill(
+        &self,
+        prefill: Option<&[u32]>,
+        decode: Option<&[u32]>,
+    ) -> Option<u32> {
+        match (prefill, decode) {
+            (Some([p]), Some([_])) if !self.tried.is_empty() => Some(*p),
+            _ => None,
+        }
     }
 }
 
@@ -504,12 +511,12 @@ fn saturation(
     facts: &RequestFacts<'_>,
     cx: &Constraints<'_>,
     encode: &EncodePool<'_>,
-    wanted: &Wanted<'_>,
+    takes: impl Fn(usize, &Candidate, EncoderFacts) -> bool,
 ) -> Option<&'static str> {
     let hard = || profile.hard_filters();
     let taken = || {
         reached(encode, cx.places)
-            .filter(|(at, row, of)| of.class != 0 && wanted.takes(*at, row, **of))
+            .filter(|(at, row, of)| of.class != 0 && takes(*at, row, **of))
             .map(|(_, row, _)| row)
     };
     let last = taken()
@@ -763,12 +770,16 @@ impl Engine {
         let steered;
         let mut key_cx = encode_cx;
         let mut held_off = false;
-        // A retry keeping its pair must skip refused encoders even without healthy.
-        let pinned_retry = facts.pinned_retry(cx.places, decode_cx.places);
+        // Only untried encoders serving the pinned prefill can prevent overload fallback.
+        let retry_class = facts
+            .retry_prefill(cx.places, decode_cx.places)
+            .and_then(|p| encode.prefill_classes.get(p as usize));
+        let takes = |at, row: &Candidate, of: EncoderFacts| {
+            retry_class.is_none_or(|class| {
+                of.class == *class && encode_cx.held.binary_search(&row.position).is_err()
+            }) && wanted.takes(at, row, of)
+        };
         let open = |cx: &Constraints<'_>, row: &Candidate| {
-            if pinned_retry && cx.held.binary_search(&row.position).is_ok() {
-                return false;
-            }
             let hard = profile.hard_filters();
             hard.into_iter().all(|f| f.keep(&encode_facts, row, cx))
         };
@@ -777,7 +788,7 @@ impl Engine {
                 encode.encoders,
                 encode.facts,
                 encode_cx.places,
-                |at, row, of| wanted.takes(at, row, of),
+                takes,
                 |row| open(encode_cx, row),
             );
             if let Some(places) = encode_cx.places {
@@ -785,7 +796,7 @@ impl Engine {
                 let named = at_places.peek().is_some();
                 held_off = any_member
                     && named
-                    && !at_places.any(|(at, row, of)| of.class != 0 && wanted.takes(at, row, *of));
+                    && !at_places.any(|(at, row, of)| of.class != 0 && takes(at, row, *of));
                 unplaced = Constraints {
                     places: None,
                     ..*encode_cx
@@ -793,7 +804,7 @@ impl Engine {
                 key_cx = &unplaced;
             }
             if !side.encoders.any_open() && !held_off {
-                let veto = saturation(profile, &encode_facts, encode_cx, &encode, &wanted);
+                let veto = saturation(profile, &encode_facts, encode_cx, &encode, takes);
                 let Some(stage) = veto else {
                     *room = gap(encode_gap(&encode, &wanted, any_member));
                     return;
@@ -811,7 +822,7 @@ impl Engine {
                     encode.encoders,
                     encode.facts,
                     encode_cx.places,
-                    |at, row, of| wanted.takes(at, row, of),
+                    takes,
                     |row| open(&lifted, row),
                 );
                 if !opened {
