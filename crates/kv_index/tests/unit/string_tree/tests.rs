@@ -2807,7 +2807,6 @@ fn a_tree_told_to_keep_ends_hands_each_request_once_under_its_own_paths_hash() {
     let tree = Tree::new();
     sends(&tree, "hello world", "t1");
     assert_eq!(taken(&tree), (Vec::new(), 0), "a tree not told to");
-    assert!(tree.ends.log.get().is_none(), "and it makes no log");
 
     tree.keep_ends(8);
     let sent = ["hello world", "hello there", "hello", "hello there", ""];
@@ -2815,7 +2814,7 @@ fn a_tree_told_to_keep_ends_hands_each_request_once_under_its_own_paths_hash() {
         sends(&tree, text, "t1");
     }
     let named = sent[..4].iter().map(|text| end(text, "t1")).collect();
-    assert_eq!(taken(&tree), (named, 0), "the empty text has no name");
+    assert_eq!(taken(&tree), (named, 0), "the empty text is no prompt");
     assert_eq!(taken(&tree), (Vec::new(), 0), "once");
     assert_hashes_name_live_nodes(&tree);
     for text in &sent[..3] {
@@ -2852,6 +2851,31 @@ fn an_end_whose_worker_left_or_whose_node_was_evicted_is_not_handed() {
     assert_eq!(tree.hashed_paths(), 0);
 }
 
+/// An open iterator keeps the nodes of a cleared tree, and their names, alive.
+#[test]
+fn a_cleared_tree_hands_no_end_from_before() {
+    let tree = Tree::new();
+    tree.keep_ends(8);
+    sends(&tree, "hello world", "t1");
+    assert_eq!(taken(&tree), (vec![end("hello world", "t1")], 0));
+    sends(&tree, "hello world", "t1");
+    let open = tree.iter_entries();
+    tree.clear();
+    assert_eq!(taken(&tree), (Vec::new(), 0));
+    drop(open);
+    sends(&tree, "hello world", "t2");
+    assert_eq!(taken(&tree), (vec![end("hello world", "t2")], 0));
+}
+
+#[test]
+fn an_empty_request_takes_no_place_in_the_log() {
+    let tree = Tree::new();
+    tree.keep_ends(1);
+    sends(&tree, "", "t1");
+    sends(&tree, "alpha", "t1");
+    assert_eq!(taken(&tree), (vec![end("alpha", "t1")], 0));
+}
+
 #[test]
 fn a_full_log_counts_the_ends_it_leaves_out() {
     let tree = Tree::new();
@@ -2865,10 +2889,9 @@ fn a_full_log_counts_the_ends_it_leaves_out() {
     assert_eq!(taken(&tree), (vec![end("charlie", "t1")], 0));
 }
 
-/// The take starts right behind the log's push, on another thread: it hands the end once the split
+/// The take starts right behind the log's push, on another thread: it hands the end once the insert
 /// lets go of the edge that the new leaf hangs under.
-#[test]
-fn a_take_beside_a_split_hands_the_new_leafs_end() {
+fn a_take_beside_the_insert_of(text: &str) {
     let tree = Arc::new(Tree::new());
     tree.keep_ends(8);
     sends(&tree, "system prompt A", "t1");
@@ -2884,16 +2907,26 @@ fn a_take_beside_a_split_hands_the_new_leafs_end() {
                 let _ = tell.send(());
                 ends
             });
-            // Long enough for a take that waits for nothing to end inside the split.
+            // Long enough for a take that waits for nothing to end inside the insert.
             let _ = told.recv_timeout(Duration::from_millis(200));
             *kept.lock().expect("the lock") = Some(taker);
         }));
     });
-    sends(&tree, "system prompt B", "t1");
+    sends(&tree, text, "t1");
     let taker = started.lock().expect("the lock").take();
     let handed = taker.expect("the hook ran").join().expect("the taker");
-    assert_eq!(handed, (vec![end("system prompt B", "t1")], 0));
+    assert_eq!(handed, (vec![end(text, "t1")], 0));
     assert_eq!(taken(&tree), (Vec::new(), 0), "once");
+}
+
+#[test]
+fn a_take_beside_a_split_hands_the_new_leafs_end() {
+    a_take_beside_the_insert_of("system prompt B");
+}
+
+#[test]
+fn a_take_beside_a_fresh_leaf_hands_its_end() {
+    a_take_beside_the_insert_of("another prompt");
 }
 
 #[test]

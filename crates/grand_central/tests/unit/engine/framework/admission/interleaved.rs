@@ -446,6 +446,35 @@ fn a_pick_waits_for_the_restate_that_judges_its_worker_and_marks_it_behind_its_c
     assert!(waits, "the pick waited for the restate's judgment");
 }
 
+#[test]
+fn a_pick_on_a_leaving_worker_returns_with_the_latch_closed() {
+    let tally = Arc::new(DispatchCredit::new(SentSettings::default()));
+    let rule = load_limit(&[(CostTerm::SentRequests, 1.0)], 1.0, Some(&tally));
+    let mut room = room(vec![rule], 1);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[(0, 0)], start), start);
+    assert!(room.load_limits.open(), "the only worker has room");
+    // The host drops the list, so the next sweep lets its worker go.
+    room.workers = Arc::from([]);
+    let room: &'static Room = Box::leak(Box::new(room));
+    let (waited, returned_open) = (Rc::new(Cell::new(None)), Arc::new(AtomicBool::new(false)));
+    let (inside, seen) = (Rc::clone(&waited), Arc::clone(&returned_open));
+    at_the_latch(move || {
+        inside.set(Some(beside(move || {
+            assert!(room.pick(1, 0, Part::default()));
+            seen.store(room.load_limits.open(), SeqCst);
+        })));
+    });
+    room.admitted.swept(&room.clock, start);
+    let (waits, pick): Other = waited.take().expect("the departure closed the latch");
+    pick.join().expect("the pick ends");
+    assert!(
+        !returned_open.load(SeqCst),
+        "the pick returned while the latch still said that a worker has room"
+    );
+    assert!(waits, "the pick waited for the departure");
+}
+
 fn panic_text(panic: &(dyn Any + Send)) -> &str {
     panic
         .downcast_ref::<&str>()

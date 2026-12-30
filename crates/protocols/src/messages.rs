@@ -1498,6 +1498,10 @@ impl CreateMessageRequest {
 }
 
 impl GenerationRequest for CreateMessageRequest {
+    fn second_send(&self) -> common::SecondSend {
+        crate::second_send::judged(self)
+    }
+
     fn cache_partition(&self) -> CachePartition<'_> {
         CachePartition {
             cache_salt: self.other.get("cache_salt").and_then(Value::as_str),

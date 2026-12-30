@@ -124,7 +124,7 @@ pub(crate) struct LoadTracker {
     inner: Mutex<Inner>,
     /// One axis per tracker, so a rank's servicer-clock intervals union on it.
     epoch: Instant,
-    /// Bumped after every write here: the records-only stream reads when figures may have moved.
+    /// Bumped after every write here: a stream reads when figures may have moved.
     signal: LoadSignal,
 }
 

@@ -25,12 +25,13 @@ use smg_worker::{
 use tokio::sync::watch;
 
 use super::*;
-use crate::{
-    config::types::PolicyConfig,
-    routers::{
-        common::{pd_admission, snapshot::test_support::counted},
-        grpc::backend_client::BasicWorkerBuilder,
+use crate::routers::{
+    common::{
+        pd_admission,
+        placement::tests::{engine_registry, stock_engine_on},
+        snapshot::test_support::counted,
     },
+    grpc::backend_client::BasicWorkerBuilder,
 };
 
 const MODEL: &str = "decode-window-model";
@@ -165,9 +166,10 @@ fn pin(runtime: RuntimeType, connection: ConnectionMode) -> WireConstraint {
 }
 
 fn pd_stage(registry: Arc<WorkerRegistry>, mode: PdPairingMode) -> WorkerSelectionStage {
-    let policies =
-        Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(mode));
-    WorkerSelectionStage::new(registry, policies, WorkerSelectionMode::PrefillDecode, None)
+    let policies = engine_registry().with_pd_pairing_mode(mode);
+    stock_engine_on(&policies, "round_robin");
+    let mode = WorkerSelectionMode::PrefillDecode;
+    WorkerSelectionStage::new(registry, Arc::new(policies), mode, None)
 }
 
 fn build_worker(

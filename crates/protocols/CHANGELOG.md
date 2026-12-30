@@ -61,6 +61,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
 
 ### Added
 
+- `GenerationRequest::second_send` says whether a request may go to a second server too, as a
+  `SecondSend`. A chat, Messages, completions or `/generate` request is `Harmless` where it holds
+  nothing but text or token ids, sampling, tools that the client runs, and the fields that a
+  coding agent sends with each request. Anything else is `Unjudged`, media included.
 - Z.AI profile support for GLM-5.4 (`glm-5.4` / `glm_loop`), matching GLM-5.3-Flash sampling
   defaults, `temperature` in `[0, 1]`, `do_sample` boolean validation, `tool_reference` content
   parts, forced thinking (refusing `thinking.type: disabled`), and three-tier effort mapping
@@ -69,6 +73,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   Flash / GLM-5.4 decision recorded by `prepare_resolved_chat` across worker-card aliases before
   falling back to `supports_chat_tool_references`, and
   `ProviderProfile::validate_responses_reasoning_effort` for gRPC Responses effort validation.
+  It returns the level the model takes, or refuses `none`, for GLM-5.3 too: the model cannot
+  switch thinking off, and its template read the value as its deepest level.
+  `ProviderProfile::validate_messages_effort` does the same for a Messages
+  `output_config.effort`.
 - `ProviderProfile::for_resolved_model`, `ProviderProfile::responses_reasoning_effort`,
   `ProviderProfile::prepare_resolved_chat`, and (under `axum`)
   `validated::validation_error_response`. The first selects the profile a route applies given a

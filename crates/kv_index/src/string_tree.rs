@@ -4,11 +4,11 @@ use std::{
     hash::{BuildHasherDefault, Hasher},
     sync::{
         atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
-        Arc, OnceLock, Weak,
+        Arc, Weak,
     },
 };
 
-use crossbeam_queue::ArrayQueue;
+use crossbeam_queue::SegQueue;
 use crossbeam_utils::CachePadded;
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::RwLock;
@@ -27,8 +27,6 @@ use super::{
 use crate::snapshot::{SnapshotNode, TreeSnapshot};
 
 type NodeRef = Arc<Node>;
-
-type EndLog = ArrayQueue<(Weak<Node>, TenantKey)>;
 
 const ROOT_SHARD_COUNT: usize = 32;
 const NODE_SHARD_COUNT: usize = 2;
@@ -114,9 +112,9 @@ enum Naming<'t> {
 /// The nodes requests' inserts ended at, pushed without a lock.
 #[derive(Default)]
 struct Ends {
-    /// Zero keeps none, and then no log is made.
     most: AtomicUsize,
-    log: OnceLock<Box<EndLog>>,
+    /// Grows by small blocks that a take frees: most models' trees keep few ends.
+    log: Box<SegQueue<(Weak<Node>, TenantKey)>>,
     left_out: AtomicU64,
 }
 
@@ -127,9 +125,10 @@ impl Ends {
         if most == 0 {
             return;
         }
-        let log = self.log.get_or_init(|| Box::new(ArrayQueue::new(most)));
-        let end = (Arc::downgrade(node), TenantKey::clone(tenant));
-        if log.push(end).is_err() {
+        if self.log.len() < most {
+            let end = (Arc::downgrade(node), TenantKey::clone(tenant));
+            self.log.push(end);
+        } else {
             self.left_out.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(test)]
@@ -685,8 +684,7 @@ impl Tree {
         Some((path, tenants))
     }
 
-    /// From here on keeps where each request's insert ended for [`Self::take_ends`], `most` at a
-    /// time. The first such insert makes the log, and a later `most` does not resize it.
+    /// From here on keeps where each request's insert ended, about `most` between two takes.
     pub fn keep_ends(&self, most: usize) {
         self.ends.most.store(most, Ordering::Relaxed);
     }
@@ -695,11 +693,8 @@ impl Tree {
     /// hash and the tenant, and returns how many ends a full log left out. A path is hashed once
     /// in its node's life, on the caller's thread.
     pub fn take_ends(&self, mut each: impl FnMut(u64, &TenantId)) -> u64 {
-        let log = self.ends.log.get();
-        for _ in 0..log.map_or(0, |log| log.len()) {
-            let Some((node, tenant)) = log.and_then(|log| log.pop()) else {
-                break;
-            };
+        let log = &self.ends.log;
+        for (node, tenant) in (0..log.len()).map_while(|_| log.pop()) {
             let held = |node: &NodeRef| node.tenant_last_access_time.contains_key(&tenant);
             let named = node
                 .upgrade()
@@ -714,7 +709,7 @@ impl Tree {
 
     fn name_of(&self, node: &NodeRef) -> Option<u64> {
         if node.path_hash.load(Ordering::Relaxed) == 0 {
-            let path = self.path_of(node).filter(|path| !path.is_empty())?;
+            let path = self.path_of(node)?;
             self.record_if_live(node, Naming::Newest(crate::hash_node_path(&path)));
         }
         Some(node.path_hash.load(Ordering::Relaxed)).filter(|&path_hash| path_hash != 0)
@@ -781,7 +776,6 @@ impl Tree {
         parent: &NodeRef,
         text: &str,
         t: &TenantKey,
-        naming: Naming,
         stamp: Option<u64>,
     ) -> NodeRef {
         let leaf = Arc::new(Node {
@@ -797,7 +791,6 @@ impl Tree {
         self.add_tenant_chars(t, text.chars().count() + NODE_WEIGHT);
         leaf.tenant_last_access_time
             .insert(TenantKey::clone(t), stamp.unwrap_or_else(get_epoch));
-        self.record(&leaf, naming);
         leaf
     }
 
@@ -913,7 +906,11 @@ impl Tree {
 
             let step = match prev.children.entry(first_char) {
                 Entry::Vacant(entry) => {
-                    entry.insert(self.make_leaf(&prev, remaining, &tenant_id, naming, stamp));
+                    let leaf = self.make_leaf(&prev, remaining, &tenant_id, stamp);
+                    // Recorded linked, since a take reads the end's path, and under the edge's
+                    // lock, so no eviction comes between.
+                    let linked = entry.insert(leaf);
+                    self.record(linked.value(), naming);
                     InsertStep::Done
                 }
 
@@ -963,10 +960,8 @@ impl Tree {
                         }
                         let suffix = &remaining[shared_bytes..];
                         if let Some(suffix_first) = suffix.chars().next() {
-                            let leaf =
-                                self.make_leaf(&new_node, suffix, &tenant_id, Naming::None, stamp);
+                            let leaf = self.make_leaf(&new_node, suffix, &tenant_id, stamp);
                             new_node.children.insert(suffix_first, Arc::clone(&leaf));
-                            // A take reads the end's path, so the leaf is linked first.
                             self.record(&leaf, naming);
                         }
                         // Populate the split node's child link before exposing it via
@@ -1243,7 +1238,11 @@ impl Tree {
         );
 
         let sent_for = TenantKey::clone(&tenant_id);
-        let sent = Naming::Sent(&sent_for);
+        let sent = if text.is_empty() {
+            Naming::None
+        } else {
+            Naming::Sent(&sent_for)
+        };
 
         // Each attach is made under the parent's child entry after confirming it still names the
         // node, so it serializes with `detach_if_empty` and never credits a detached node.
@@ -1885,6 +1884,10 @@ impl Tree {
         self.root_tenants.clear();
         self.total_char_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
+        // An open iterator keeps the nodes, and so the names, of these ends.
+        for _ in 0..self.ends.log.len() {
+            self.ends.log.pop();
+        }
         *self.root.text.write() = NodeText::new(String::new());
         // Advance after clearing root so iterators created concurrently never
         // observe pre-clear entries as valid after clear() returns.

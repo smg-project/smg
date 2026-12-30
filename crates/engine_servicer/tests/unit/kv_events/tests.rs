@@ -2005,7 +2005,7 @@ async fn unavailable_load_sample_retries_trailing_refresh_without_spinning() {
 
     loads.available[1].store(false, Ordering::Relaxed);
     tokio::time::advance(Duration::from_millis(955)).await;
-    subscriber.queue_due_records(tokio::time::Instant::now(), true, &[], None);
+    subscriber.queue_due_records(tokio::time::Instant::now(), true, None, &[], None);
     assert_eq!(subscriber.clocks[1].trailing_refresh_at(), None);
 }
 
@@ -7512,7 +7512,7 @@ async fn buffered_due_rank_age_excludes_earlier_rank_read_time() {
         yield_before_next: false,
         has_unstamped_buffered: false,
     };
-    subscriber.queue_due_records(t0, true, &[], None);
+    subscriber.queue_due_records(t0, true, None, &[], None);
     assert_eq!(subscriber.due.len(), 2);
     assert_eq!(
         subscriber.clocks[1].stamp_gate(t0 + Duration::from_millis(95)),

@@ -119,8 +119,9 @@ pub(crate) trait Room {
         &BandEntries::NONE
     }
     fn ended(&self, band: i32, end: TicketEnd, waited: Duration);
-    /// Only an off-path caller may enable the open-pool scan.
-    fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut;
+    /// Only an off-path caller may enable the open-pool scan. `band` is the ticket's stated band,
+    /// and whether the ticket is starved.
+    fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan_open: bool) -> PutOut;
     /// Read without the file's lock: whether the request may be listed for eviction at its turn,
     /// and whether a listed request exists that it may evict.
     fn sought(&self, band: i32) -> (bool, bool);
@@ -210,7 +211,7 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).ended(band, end, waited);
     }
 
-    fn put_out_checked(&self, part: Part, pools: u8, band: i32, scan_open: bool) -> PutOut {
+    fn put_out_checked(&self, part: Part, pools: u8, band: (i32, bool), scan_open: bool) -> PutOut {
         (**self).put_out_checked(part, pools, band, scan_open)
     }
 
@@ -317,7 +318,7 @@ impl Room for Handed<'_> {
         self.room.ended(band, end, waited);
     }
 
-    fn put_out_checked(&self, _: Part, _: u8, _: i32, _: bool) -> PutOut {
+    fn put_out_checked(&self, _: Part, _: u8, _: (i32, bool), _: bool) -> PutOut {
         PutOut::None
     }
 
@@ -981,6 +982,8 @@ pub(crate) type TurnCharge = (u64, u32, bool, Charged);
 /// [`File`] immediately before executing outside the file lock.
 pub(super) struct DeferredSeek<R>(u64, u64, R);
 
+type Seeker = (Part, u8, (i32, bool));
+
 #[derive(Debug)]
 struct Ticket {
     admission: Arc<str>,
@@ -1023,6 +1026,14 @@ impl Ticket {
 
     fn counted_as(&self, end: TicketEnd) -> TicketEnd {
         self.counts.end_as(end)
+    }
+
+    fn aged(&self, entries: &BandEntries, now: Instant) -> bool {
+        let entry = entries.ageing().find(|entry| entry.names(self.band));
+        entry.is_some_and(|entry| {
+            let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
+            Starved::of((self.band, now, threshold)).at(self.issued)
+        })
     }
 
     fn listed(&mut self, listed: bool) {
@@ -1585,7 +1596,7 @@ impl File {
         (listed, looks): (bool, bool),
         entries: &BandEntries,
         now: Instant,
-    ) -> Option<(u64, (Part, u8, i32))> {
+    ) -> Option<(u64, Seeker)> {
         let ticket = self.tickets.get_mut(&id)?;
         if listed && ticket.counts == Counts::End {
             ticket.listed(true);
@@ -1607,7 +1618,7 @@ impl File {
                 ticket.band,
                 ticket.part,
                 ticket.pools,
-                ticket.stated,
+                (ticket.stated, ticket.aged(entries, now)),
             )
         };
         let held = self.held.get(&admission)?;
@@ -1623,6 +1634,7 @@ impl File {
         Some((self.under, (part, pools, stated)))
     }
 
+    /// Leaves out the order's first ticket: it is the one that seeks, and starved it takes the room.
     fn order_has_starved(
         tickets: &FxHashMap<u64, Ticket>,
         order: &Order,
@@ -1633,6 +1645,7 @@ impl File {
             let (lowest, highest) = entry.bands;
             let run = (Reverse(highest), u64::MIN)..=(Reverse(lowest), u64::MAX);
             let first = order.range(run).next();
+            let first = first.filter(|&key| Some(key) != order.first());
             let first = first.and_then(|(_, id)| tickets.get(id));
             let threshold = Duration::from_millis(entry.starvation_threshold_ms.into());
             let starved = Starved::of((highest, now, threshold));
@@ -1656,7 +1669,7 @@ impl File {
         lent: u64,
         room: &dyn Room,
         now: Instant,
-    ) -> Option<(Part, u8, i32)> {
+    ) -> Option<Seeker> {
         if lent != self.under {
             return None;
         }
@@ -1676,13 +1689,13 @@ impl File {
                 ticket.band,
                 ticket.part,
                 ticket.pools,
-                ticket.stated,
+                (ticket.stated, ticket.aged(room.entries(), now)),
             )
         };
         if room.unbooking_closed() {
             return None;
         }
-        let eligible = room.sought(stated).1
+        let eligible = room.sought(stated.0).1
             && self
                 .held
                 .get(&admission)
@@ -1928,20 +1941,8 @@ impl File {
         }
     }
 
-    fn sf_head_aged(ticket: &Ticket, entries: &BandEntries, (band, now, until): Asks) -> bool {
-        if now.saturating_duration_since(ticket.ordered) >= until {
-            return true;
-        }
-        entries.ages()
-            && entries.of_band(band).is_some_and(|e| {
-                e.starvation_threshold_ms != 0
-                    && Starved::of((
-                        band,
-                        now,
-                        Duration::from_millis(e.starvation_threshold_ms.into()),
-                    ))
-                    .at(ticket.issued)
-            })
+    fn sf_head_aged(ticket: &Ticket, entries: &BandEntries, (_, now, until): Asks) -> bool {
+        now.saturating_duration_since(ticket.ordered) >= until || ticket.aged(entries, now)
     }
 
     #[inline(never)]
@@ -3254,7 +3255,7 @@ impl Tickets {
         id: u64,
         lent: u64,
         room: &dyn Room,
-        mut seeker: (Part, u8, i32),
+        mut seeker: Seeker,
         now: Instant,
         scan_open: bool,
     ) {
@@ -3587,17 +3588,6 @@ impl Tickets {
             return None;
         };
         (ticket.gateway == gateway).then_some(room)
-    }
-
-    pub(crate) fn turned_for(&self, id: u64, model: &str, pools: u8) -> bool {
-        self.turned_under(id, model, pools).is_some()
-    }
-
-    /// The number of the spec that charged the request. After a spec change the end gives back only
-    /// by the ticket's record of that charge: a limit may have started to count tokens since.
-    pub(crate) fn turned_under(&self, id: u64, model: &str, pools: u8) -> Option<u64> {
-        self.turned_charged(id, "", model, pools)
-            .map(|(under, ..)| under)
     }
 
     pub(crate) fn turned_charged(

@@ -1469,6 +1469,10 @@ impl GenerateRequest {
 }
 
 impl GenerationRequest for GenerateRequest {
+    fn second_send(&self) -> crate::common::SecondSend {
+        crate::second_send::judged(self)
+    }
+
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
     }

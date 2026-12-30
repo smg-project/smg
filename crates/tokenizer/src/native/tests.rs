@@ -11536,9 +11536,10 @@ fn chain_walk_splits_window_long_and_edge_keys() {
             he_counts.chain_block_words,
             he_counts.chain_block_non_words,
             he_counts.chain_as_words,
+            he_counts.chain_as_ascii,
             he_counts.chain_as_non_words,
         ),
-        (0, 0, 0, 2),
+        (0, 0, 0, 0, 2),
         "non-ASCII template prose must run pieces_as::<false> only: {he_counts:?}"
     );
     assert!(
@@ -11555,10 +11556,23 @@ fn chain_walk_splits_window_long_and_edge_keys() {
             hello_counts.chain_block_words,
             hello_counts.chain_block_non_words,
             hello_counts.chain_as_words,
+            hello_counts.chain_as_ascii,
             hello_counts.chain_as_non_words,
         ),
-        (0, 0, 2, 0),
-        "short 5-byte ASCII unit must run pieces_as::<true> only: {hello_counts:?}"
+        (0, 0, 2, 2, 0),
+        "short 5-byte ASCII unit must run pieces_as::<true, true> only: {hello_counts:?}"
+    );
+    let mixed_counts = encode_and_check("hello world caf\u{e9}");
+    assert_eq!(
+        (
+            mixed_counts.chain_block_words,
+            mixed_counts.chain_block_non_words,
+            mixed_counts.chain_as_words,
+            mixed_counts.chain_as_ascii,
+            mixed_counts.chain_as_non_words,
+        ),
+        (0, 0, 2, 0, 0),
+        "unit with one non-ASCII byte must take general road: {mixed_counts:?}"
     );
     assert!(
         hello_counts.split_edges[Walks::CHAIN] > 0 && hello_counts.split_hits[Walks::CHAIN] == 0,
@@ -11609,16 +11623,23 @@ fn chain_walk_splits_window_long_and_edge_keys() {
     );
 
     let long_ascii = "Plain words and longer vocabulary runs for block scanning. ".repeat(16);
-    let block_counts = encode_and_check(&long_ascii);
+    let u511_counts = encode_and_check(&long_ascii[..block::MIN_BYTES - 1]);
+    assert_eq!(
+        (u511_counts.chain_block_words, u511_counts.chain_as_ascii),
+        (0, 2),
+        "511-byte pure-ASCII unit must take ASCII road: {u511_counts:?}"
+    );
+    let block_counts = encode_and_check(&long_ascii[..block::MIN_BYTES]);
     assert_eq!(
         (
             block_counts.chain_block_words,
             block_counts.chain_block_non_words,
             block_counts.chain_as_words,
+            block_counts.chain_as_ascii,
             block_counts.chain_as_non_words,
         ),
-        (2, 0, 0, 0),
-        "long ASCII unit over block threshold must run pieces_by_blocks::<true> only: {block_counts:?}"
+        (2, 0, 0, 0, 0),
+        "512-byte ASCII unit must hand off to pieces_by_blocks::<true>: {block_counts:?}"
     );
     assert!(
         block_counts.folded_reads[Walks::CHAIN] > 0
