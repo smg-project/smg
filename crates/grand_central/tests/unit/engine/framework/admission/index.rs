@@ -962,8 +962,9 @@ fn two_panicking_outgoing_workers_from_one_list_do_not_abort() {
     assert!(kept.workers.get(&(id2, 0)).expect("id2").holds(&new2));
 }
 
-/// The upkeep joins a list that replaces two workers whose last drops panic. They drop with its
-/// drops, behind its pass: one panic reaches the caller, and the process does not abort.
+/// The upkeep joins a list that replaces two workers whose last drops panic. They drop with the
+/// drops that the join hands back, neither in the join nor in its pass: one panic reaches the
+/// caller, and the process does not abort.
 #[test]
 fn two_panicking_workers_that_the_upkeep_replaces_drop_behind_its_pass() {
     let f = Fixture::new();
@@ -978,24 +979,23 @@ fn two_panicking_workers_that_the_upkeep_replaces_drop_behind_its_pass() {
     let new = [1, 2].map(|at| ready_worker(&format!("http://ahead-new-{at}:8000"), MODEL));
     let new_list: Arc<[Arc<dyn Worker>]> = Arc::from(new.clone());
     let join = [Some((0, (&new_list, None, &ids[..], None, 0)))];
+    let fired = || armed.iter().filter(|(_, fired)| fired.load(SeqCst)).count();
     armed
         .iter()
         .for_each(|(armed, _)| armed.store(true, SeqCst));
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let mut drops = DeferredDrops::default();
-        f.admitted
-            .joined_ahead(&f.plain, &join, (Some(&mut drops), None));
-        f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
-    }));
+    let mut drops = DeferredDrops::default();
+    f.admitted
+        .joined_ahead(&f.plain, &join, (Some(&mut drops), None));
+    let swept = f.admitted.swept(&f.clock, f.now + Duration::from_secs(1));
+    assert_eq!(fired(), 0, "neither drops in the join or in its pass");
+    let result = catch_unwind(AssertUnwindSafe(|| drop(drops)));
     armed
         .iter()
         .for_each(|(armed, _)| armed.store(false, SeqCst));
+    drop(swept);
 
     assert!(result.is_err(), "the first drop panic reaches the caller");
-    assert!(
-        armed.iter().all(|(_, fired)| fired.load(SeqCst)),
-        "both drops ran"
-    );
+    assert_eq!(fired(), 2, "both drops ran");
     let kept = f.admitted.kept.lock();
     assert!(kept
         .workers

@@ -707,7 +707,8 @@ The periodic check also runs once a second, and every 100 ms while a request wai
 So a held request gets its turn at most about 100 ms after a worker recovers, whatever the cause.
 A worker that is lost while a request waits is counted out within 100 ms too.
 The early check reads the workers of the lists that stand.
-Behind a pushed spec or a dropped list it knows no worker, and adds no turn until a request has asked the next list.
+Where the host hands its lists (`ModelLists::pools_of`), it first joins the host's next ones, so behind a pushed spec or a dropped list it reads their workers.
+Where the host hands none, behind a pushed spec or a dropped list it knows no worker, and adds no turn until a request has asked the next list.
 `InProcess::run` and `Gateways::run` make this early check.
 A host that calls `DecisionEngine::sweep` on its own timer gets none: its timer's period is its bound.
 
@@ -804,7 +805,7 @@ This section is a host's own process.
 
 - **Between two worker lists.**
   A host may drop a pool's list before a request asks the next.
-  A host that hands its lists (`ModelLists::pools_of`) has the engine take the next one itself: once a second, and at a join or a leave while a request waits.
+  A host that hands its lists (`ModelLists::pools_of`) has the engine take the next one itself: once a second, and while a request waits every 100 ms and at a join or a leave.
   It takes those of each phase that a binding of the model places, but no list that counts no worker, and no pair with such a side.
   No host hands them yet.
 
