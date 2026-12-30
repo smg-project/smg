@@ -79,10 +79,13 @@ impl RankState {
     }
 
     /// Starts the rank over after a sibling's large gap or restart dropped its live blocks: degraded
-    /// if `counted` and active. Keeps `incarnation` so a later restart still fires.
-    pub(crate) fn reset_after_sibling_gap(&mut self, counted: bool) {
+    /// if `counted` and active. Rebases a known incarnation to `incarnation` when nonzero.
+    pub(crate) fn reset_after_sibling_gap(&mut self, counted: bool, incarnation: u64) {
         let was_active = self.is_active();
         self.reset_sequence();
+        if incarnation != 0 && self.incarnation != 0 {
+            self.incarnation = incarnation;
+        }
         self.degraded = counted && was_active;
     }
 

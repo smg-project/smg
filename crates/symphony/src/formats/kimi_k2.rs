@@ -689,11 +689,8 @@ mod tests {
             got,
             value!({"format": {
                 "type": "triggered_tags",
-                "triggers": ["<|tool_calls_section_begin|>", "</think>"],
-                "tags": [
-                    tag("<|tool_calls_section_begin|>"),
-                    tag("</think><|tool_calls_section_begin|>"),
-                ],
+                "triggers": ["<|tool_calls_section_begin|>"],
+                "tags": [tag("<|tool_calls_section_begin|>")],
                 "at_least_one": true,
                 "stop_after_first": true,
             }})
@@ -703,11 +700,7 @@ mod tests {
             forced(false, false, GrammarStart::AfterReasoning),
         )
         .expect("a tag");
-        assert_eq!(
-            got["format"]["elements"][0],
-            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
-        );
-        let format = &got["format"]["elements"][1];
+        let format = &got["format"];
         assert_eq!(format["at_least_one"], true);
         assert_eq!(format["stop_after_first"], Value::Null);
         assert_eq!(
@@ -769,12 +762,8 @@ mod tests {
         )
         .expect("a tag");
         assert_eq!(
-            gated,
-            payload(
-                &[forecast()],
-                forced(false, true, GrammarStart::AfterReasoning)
-            )
-            .expect("a tag")
+            gated["format"]["triggers"],
+            value!(["<|tool_calls_section_begin|>", "</think>"])
         );
         let first =
             payload(&[forecast()], forced(true, true, GrammarStart::FirstToken)).expect("a tag");
@@ -789,6 +778,13 @@ mod tests {
             .expect("the ways in")
             .truncate(1);
         assert_eq!(first["format"]["elements"][1], block);
+        assert_eq!(
+            payload(
+                &[forecast()],
+                forced(false, true, GrammarStart::AfterReasoning)
+            ),
+            Some(value!({"format": block}))
+        );
         let unknown =
             payload(&[forecast()], forced(true, true, GrammarStart::Unknown)).expect("a tag");
         assert_eq!(unknown["format"]["elements"][0]["type"], "any_text");

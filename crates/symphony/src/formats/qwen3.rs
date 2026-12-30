@@ -1834,4 +1834,72 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn markers_in_strict_json_strings_stay_text_when_close_follows_newline() {
+        use crate::formats::{ergo, for_model, qwen2_5, ripple};
+        let mut layout = ergo().layout().expect("a layout").clone();
+        layout.call.trailer = "}\n".into();
+        let ergo_closing_after_newline = ergo().with_layout(layout);
+        let q3 = qwen3(CallSyntax::Json);
+        let ax = for_model("skt/A.X-4.0").expect("a group");
+        let two = |(o, c): (&str, &str), nl: &str, first: &str| {
+            format!(
+                "{o}{nl}{{\"name\": \"first\", \"arguments\": {first}{nl}{c}{nl}\
+                 {o}{nl}{{\"name\": \"second\", \"arguments\": {{\"b\": 1}}}}{nl}{c}"
+            )
+        };
+        let second = ("second".to_string(), r#"{"b": 1}"#.to_string());
+        let (qwen, ctrl) = (("<tool_call>", "</tool_call>"), ("<ctrl3>", "<ctrl4>"));
+        for (table, markers) in [
+            (&q3, qwen),
+            (&qwen2_5(), qwen),
+            (&ripple(), qwen),
+            (&ergo_closing_after_newline, ctrl),
+        ] {
+            let (o, c) = markers;
+            let arguments = format!(r#"{{"{c}": "a {c} {o} \"{c} \\"}}"#);
+            let output = two(markers, "\n", &format!("{arguments}}}"));
+            let said = the_same_at_every_cut(|p| read_with(table, p), &output);
+            assert_eq!(said.calls, [("first".into(), arguments), second.clone()]);
+            assert!(said.content.is_empty(), "{output}");
+        }
+        // Even with a newline after `<ctrl3>`, Ergo's layout trailer `}` keeps the rule off.
+        let ergo_open_nl =
+            "<ctrl3>\n{\"name\": \"first\", \"arguments\": {\"path\": \"C:\\\"}}<ctrl4>\
+             <ctrl3>{\"name\": \"second\", \"arguments\": {\"b\": 1}}<ctrl4>";
+        for (table, output) in [
+            (&q3, two(qwen, "\n", r#"{"code": "5" pipe"}}"#)),
+            (&q3, two(qwen, "\n", r#"{"path": "C:\"}}"#)),
+            (&ergo(), ergo_open_nl.to_string()),
+            (&ergo().without_reasoning(), ergo_open_nl.to_string()),
+            (&ax, two(qwen, "", r#"{"path": "C:\"}}"#)),
+        ] {
+            let said = the_same_at_every_cut(|p| read_with(table, p), &output);
+            assert_eq!(said.calls.last(), Some(&second), "{output}");
+        }
+        assert!(Format::new("bare")
+            .calls(CallSyntax::Json)
+            .json_call_closes_after_newline());
+        assert!(q3
+            .clone()
+            .without_reasoning()
+            .json_call_closes_after_newline());
+        assert!(ergo_closing_after_newline
+            .without_reasoning()
+            .json_call_closes_after_newline());
+        assert!(!q3.clone().without_calls().json_call_closes_after_newline());
+        assert!(!q3
+            .clone()
+            .without_calls_as_written()
+            .json_call_closes_after_newline());
+        assert!(!q3
+            .clone()
+            .with_forced_call(crate::ForcedCall::Arguments)
+            .json_call_closes_after_newline());
+        let cut =
+            "<tool_call>\n{\"name\": \"first\", \"arguments\": {\"p\": \"C:\\</tool_call>Sorry.";
+        let said = the_same_at_every_cut(|p| read_with(&q3, p), cut);
+        assert_eq!(said.content, "Sorry.");
+    }
 }
