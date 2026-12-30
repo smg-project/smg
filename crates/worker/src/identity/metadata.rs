@@ -13,7 +13,7 @@ use crate::{
     pd::pairing::PdPairing,
     worker::{
         ConnectionMode, ConstrainedDecoding, EngineDial, GrammarStart, HealthCheckConfig,
-        ProviderType, TagVocabulary, WorkerSpec, WorkerType, WorkerUpdateRequest,
+        ProviderType, TagBackend, TagVocabulary, WorkerSpec, WorkerType, WorkerUpdateRequest,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -133,6 +133,7 @@ pub struct DecodingLabels {
     pub policy: ConstrainedDecoding,
     pub start: GrammarStart,
     pub vocabulary: TagVocabulary,
+    pub backend: TagBackend,
     /// The engine says that it compiles `vocabulary`'s current form; without the label it is only
     /// assumed to.
     pub compiles_tags: bool,
@@ -142,12 +143,19 @@ impl DecodingLabels {
     /// The labels of `spec`, read once.
     pub fn of(spec: &WorkerSpec) -> Self {
         let vocabulary = spec.labels.get(TagVocabulary::LABEL).map(String::as_str);
+        let backend = match TagBackend::from_label(vocabulary) {
+            TagBackend::Xgrammar => {
+                TagBackend::from_label(spec.labels.get(TagBackend::LABEL).map(String::as_str))
+            }
+            other => other,
+        };
         Self {
             policy: ConstrainedDecoding::of(spec),
             start: GrammarStart::from_label(
                 spec.labels.get(GrammarStart::LABEL).map(String::as_str),
             ),
             vocabulary: TagVocabulary::from_label(vocabulary),
+            backend,
             compiles_tags: vocabulary == Some(TagVocabulary::XGRAMMAR_0_2_7),
         }
     }

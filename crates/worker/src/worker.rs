@@ -743,6 +743,11 @@ impl TagVocabulary {
     pub const XGRAMMAR_0_2_7: &'static str = "xgrammar-0.2.7";
     /// The label's value for [`Self::Older`].
     pub const OLDER: &'static str = "older";
+    /// The label's value when the worker runs a schema-only backend (`outlines`,
+    /// `lm-format-enforcer`) that compiles no structural tags.
+    pub const OUTLINES: &'static str = "outlines";
+    /// The label's value when the worker runs `llguidance` or `guidance`.
+    pub const LLGUIDANCE: &'static str = "llguidance";
 
     /// The vocabulary a worker's `structural_tag_vocabulary` label names;
     /// anything else, the label's absence included, is [`Self::Current`].
@@ -750,6 +755,35 @@ impl TagVocabulary {
         match value {
             Some(Self::OLDER) => Self::Older,
             _ => Self::Current,
+        }
+    }
+}
+
+/// The grammar backend a worker's decoding labels name; anything else, absence included, is
+/// [`Self::Xgrammar`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TagBackend {
+    #[default]
+    Xgrammar,
+    Llguidance,
+    Outlines,
+}
+
+impl TagBackend {
+    /// The worker label carrying the engine's grammar backend name directly (SGLang, TokenSpeed).
+    pub const LABEL: &'static str = "grammar_backend";
+
+    /// The backend a `structural_tag_vocabulary` or `grammar_backend` label names.
+    pub fn from_label(value: Option<&str>) -> Self {
+        let Some(value) = value else {
+            return Self::Xgrammar;
+        };
+        let base = value.trim().to_ascii_lowercase();
+        let base = base.split(':').next().unwrap_or("");
+        match base {
+            "outlines" | "lm-format-enforcer" => Self::Outlines,
+            "llguidance" | "guidance" => Self::Llguidance,
+            _ => Self::Xgrammar,
         }
     }
 }

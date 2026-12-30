@@ -122,7 +122,7 @@ fn a_messages_output_format_is_the_answers_schema_as_a_chat_response_format_is()
     ] {
         let tag = |answer: &Arc<AnswerTag>| {
             answer
-                .for_start(start, TagVocabulary::Current)
+                .for_start(start, TagBackend::Xgrammar, TagVocabulary::Current)
                 .expect("no hf")
                 .map(|constraint| constraint.to_tuple())
         };
@@ -152,7 +152,7 @@ fn the_workers_grammar_start_shapes_what_precedes_a_tables_answer_and_calls() {
     };
     let tag_of = |start| {
         answer
-            .for_start(start, TagVocabulary::Current)
+            .for_start(start, TagBackend::Xgrammar, TagVocabulary::Current)
             .expect("no hf")
             .map(|constraint| match constraint {
                 ToolConstraint::StructuralTag(tag) => {
@@ -281,6 +281,7 @@ fn a_forced_calls_tag_is_marked_only_where_it_opens_with_free_text() {
                         false,
                         thought_closed,
                         start,
+                        TagBackend::Xgrammar,
                         TagVocabulary::Current,
                         false,
                     )
@@ -952,6 +953,7 @@ fn found_where_the_thought_is_the_models(
             closed,
             false,
             start,
+            TagBackend::Xgrammar,
             TagVocabulary::Current,
             &templates(),
         )
@@ -1111,6 +1113,7 @@ fn a_table_that_bounds_the_answers_whitespace_hands_the_tag_for_the_schema_alone
                     false,
                     false,
                     start,
+                    TagBackend::Xgrammar,
                     TagVocabulary::Current,
                     false,
                 );
@@ -1258,6 +1261,7 @@ fn a_closed_prompt_turns_the_json_answer_of_the_table_that_leaves_the_thought_to
                         thought_closed,
                         false,
                         start,
+                        TagBackend::Xgrammar,
                         TagVocabulary::Current,
                     )
                     .and_then(|prepared| prepared.for_start(start, TagVocabulary::Current));
@@ -1460,6 +1464,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         false,
         false,
         symphony::GrammarStart::Unknown,
+        TagBackend::Xgrammar,
         TagVocabulary::Current,
         &templates(),
     )
@@ -1488,6 +1493,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         false,
         false,
         symphony::GrammarStart::Unknown,
+        TagBackend::Xgrammar,
         TagVocabulary::Current,
         &templates()
     )
@@ -1502,6 +1508,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         false,
         false,
         symphony::GrammarStart::Unknown,
+        TagBackend::Xgrammar,
         TagVocabulary::Current,
         &templates()
     )
@@ -1529,6 +1536,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
                 false,
                 false,
                 symphony::GrammarStart::Unknown,
+                TagBackend::Xgrammar,
                 TagVocabulary::Current,
                 &templates()
             )
@@ -1555,6 +1563,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
             false,
             false,
             symphony::GrammarStart::Unknown,
+            TagBackend::Xgrammar,
             TagVocabulary::Current,
             &templates()
         )
@@ -1570,6 +1579,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         false,
         false,
         symphony::GrammarStart::Unknown,
+        TagBackend::Xgrammar,
         TagVocabulary::Current,
         &templates()
     )
@@ -1588,6 +1598,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         false,
         false,
         symphony::GrammarStart::Unknown,
+        TagBackend::Xgrammar,
         TagVocabulary::Current,
         &templates()
     )
@@ -1843,6 +1854,7 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
                 policy,
                 start,
                 vocabulary: TagVocabulary::Current,
+                backend: TagBackend::Xgrammar,
                 strict_tools: false,
             },
             Ok(Prepared::None),
@@ -1875,6 +1887,7 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
                     policy: Requested,
                     start,
                     vocabulary: TagVocabulary::Current,
+                    backend: TagBackend::Xgrammar,
                     strict_tools: false,
                 },
                 Ok(Prepared::Constraint {
@@ -1927,6 +1940,7 @@ fn the_selected_workers_policy_decides_once() {
                 policy,
                 start,
                 vocabulary: TagVocabulary::Current,
+                backend: TagBackend::Xgrammar,
                 strict_tools: false,
             },
             prepared,
@@ -1953,7 +1967,11 @@ fn the_selected_workers_policy_decides_once() {
     let found = |text: &str| Ok((Some(text.to_string()), false, false, false));
     let auto = |start| {
         let text = auto_tag()
-            .for_start(grammar_start_from(start), TagVocabulary::Current)
+            .for_start(
+                grammar_start_from(start),
+                TagBackend::Xgrammar,
+                TagVocabulary::Current,
+            )
             .expect("a table")
             .map(|constraint| constraint.to_tuple().1);
         assert!(text.is_some(), "{start:?}");
@@ -2064,6 +2082,7 @@ fn the_selected_workers_policy_decides_once() {
             policy: Always,
             start: AfterReasoning,
             vocabulary: TagVocabulary::Current,
+            backend: TagBackend::Xgrammar,
             strict_tools: false,
         },
         Ok(Prepared::None),
@@ -2125,6 +2144,7 @@ fn a_json_answers_tag_derives_for_the_selected_worker_and_the_worker_a_retry_tak
                 policy: ConstrainedDecoding::Requested,
                 start,
                 vocabulary: TagVocabulary::Current,
+                backend: TagBackend::Xgrammar,
                 strict_tools: false,
             },
             Ok(Prepared::Answer(Arc::clone(&answer))),
@@ -2150,7 +2170,7 @@ fn a_json_answers_tag_derives_for_the_selected_worker_and_the_worker_a_retry_tak
             .expect("the derivation goes with the plan");
         assert_eq!(
             stamp
-                .tag_for(start, TagVocabulary::Current)
+                .tag_for(start, TagBackend::Xgrammar, TagVocabulary::Current)
                 .expect("a table"),
             None,
             "{start:?}"
@@ -2170,19 +2190,19 @@ fn a_json_answers_tag_derives_for_the_selected_worker_and_the_worker_a_retry_tak
     let stamp = first.table_tag.expect("the derivation goes with the plan");
     assert_eq!(
         stamp
-            .tag_for(AfterReasoning, TagVocabulary::Current)
+            .tag_for(AfterReasoning, TagBackend::Xgrammar, TagVocabulary::Current)
             .expect("a table"),
         None
     );
     assert_eq!(
         stamp
-            .tag_for(Unknown, TagVocabulary::Current)
+            .tag_for(Unknown, TagBackend::Xgrammar, TagVocabulary::Current)
             .expect("a table"),
         None
     );
     assert_eq!(
         stamp
-            .tag_for(FirstToken, TagVocabulary::Current)
+            .tag_for(FirstToken, TagBackend::Xgrammar, TagVocabulary::Current)
             .expect("a table")
             .as_deref(),
         Some(text.as_str())
@@ -2263,6 +2283,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
                     false,
                     false,
                     start,
+                    TagBackend::Xgrammar,
                     TagVocabulary::Current,
                     &templates,
                 ),
@@ -2275,6 +2296,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
                     false,
                     false,
                     start,
+                    TagBackend::Xgrammar,
                     TagVocabulary::Current,
                     &templates,
                 ),
@@ -2282,9 +2304,14 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
             tag_of(constraint)
         };
         let derived = |start| {
-            let tag = TagForStart::tag_for(auto_tag, start, TagVocabulary::Current)
-                .expect("a table")
-                .expect("a tag");
+            let tag = TagForStart::tag_for(
+                auto_tag,
+                start,
+                TagBackend::Xgrammar,
+                TagVocabulary::Current,
+            )
+            .expect("a table")
+            .expect("a tag");
             serde_json::from_str::<Value>(&tag).expect("a tag as JSON")
         };
         let unknown = derived(Unknown);
@@ -2314,7 +2341,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
     };
     for start in [Unknown, AfterReasoning, FirstToken] {
         assert_eq!(
-            TagForStart::tag_for(&none, start, TagVocabulary::Current),
+            TagForStart::tag_for(&none, start, TagBackend::Xgrammar, TagVocabulary::Current),
             Ok(None)
         );
     }
@@ -2486,6 +2513,7 @@ fn a_messages_choice_takes_the_turn_its_chat_twin_takes() {
                 Asks::for_messages(&messages, false),
                 &messages.chat_tools(),
                 prompt,
+                TagBackend::Xgrammar,
                 TagVocabulary::Current,
             )),
             tag(turn_of(
@@ -2493,6 +2521,7 @@ fn a_messages_choice_takes_the_turn_its_chat_twin_takes() {
                 Asks::Chat(&chat),
                 &chat.effective_tool_list(),
                 prompt,
+                TagBackend::Xgrammar,
                 TagVocabulary::Current,
             )),
             "{choice}"
@@ -2510,6 +2539,7 @@ fn only_the_response_templates_table_spells_a_whole_turn() {
                 Asks::Chat(&request),
                 &request.effective_tool_list(),
                 PROMPT,
+                TagBackend::Xgrammar,
                 TagVocabulary::Current,
                 &templates()
             ),
@@ -2521,6 +2551,7 @@ fn only_the_response_templates_table_spells_a_whole_turn() {
         Asks::Chat(&request),
         &request.effective_tool_list(),
         PROMPT,
+        TagBackend::Xgrammar,
         TagVocabulary::Current,
         &templates(),
     )
@@ -2565,6 +2596,50 @@ fn the_models_workers_name_the_vocabulary_when_one_takes_the_older() {
             worker(Encode, Some("older"))
         ]),
         TagVocabulary::Current
+    );
+}
+
+#[test]
+fn the_models_workers_name_the_backend_when_one_compiles_no_tags() {
+    use WorkerType::{Decode, Encode, Prefill, Regular};
+    let worker = |kind: WorkerType, labels: &[(&str, &str)]| -> Arc<dyn Worker> {
+        let mut builder = BasicWorkerBuilder::new("grpc://engine:50051").worker_type(kind);
+        for (k, v) in labels {
+            builder = builder.label(*k, *v);
+        }
+        Arc::new(builder.build())
+    };
+    assert_eq!(backend_of(&[]), TagBackend::Xgrammar);
+    assert_eq!(backend_of(&[worker(Regular, &[])]), TagBackend::Xgrammar);
+    assert_eq!(
+        backend_of(&[worker(Regular, &[(TagVocabulary::LABEL, "outlines")])]),
+        TagBackend::Outlines
+    );
+    assert_eq!(
+        backend_of(&[worker(Regular, &[(TagBackend::LABEL, "outlines")])]),
+        TagBackend::Outlines
+    );
+    assert_eq!(
+        backend_of(&[
+            worker(Regular, &[]),
+            worker(Decode, &[(TagVocabulary::LABEL, "outlines")]),
+        ]),
+        TagBackend::Outlines
+    );
+    assert_eq!(
+        backend_of(&[
+            worker(Regular, &[(TagVocabulary::LABEL, "outlines")]),
+            worker(Decode, &[(TagVocabulary::LABEL, "llguidance")]),
+        ]),
+        TagBackend::Llguidance
+    );
+    assert_eq!(
+        backend_of(&[
+            worker(Regular, &[]),
+            worker(Prefill, &[(TagVocabulary::LABEL, "outlines")]),
+            worker(Encode, &[(TagVocabulary::LABEL, "llguidance")]),
+        ]),
+        TagBackend::Xgrammar
     );
 }
 
@@ -2631,6 +2706,7 @@ fn a_worker_of_the_older_vocabulary_gets_its_tags_without_the_newer_nodes() {
                 false,
                 false,
                 symphony::GrammarStart::Unknown,
+                TagBackend::Xgrammar,
                 vocabulary,
                 &templates(),
             );
@@ -2641,6 +2717,7 @@ fn a_worker_of_the_older_vocabulary_gets_its_tags_without_the_newer_nodes() {
             Asks::Chat(&turn),
             &turn.effective_tool_list(),
             "user<|head|>assistant",
+            TagBackend::Xgrammar,
             vocabulary,
         );
         tags.push(("the whole turn".to_string(), parsed(whole)));
@@ -2672,6 +2749,7 @@ fn the_older_registrys_constraint_is_not_the_tables() {
                 policy: Requested,
                 start: Unknown,
                 vocabulary: TagVocabulary::Current,
+                backend: TagBackend::Xgrammar,
                 strict_tools: false,
             },
             Ok(Prepared::from(Some(constraint.clone()))),
@@ -2815,6 +2893,7 @@ fn forced_anew(
         false,
         false,
         symphony::GrammarStart::Unknown,
+        TagBackend::Xgrammar,
         TagVocabulary::Current,
         false,
     )
@@ -2861,6 +2940,7 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
                 parts.thought_closed,
                 false,
                 parts.start,
+                TagBackend::Xgrammar,
                 parts.vocabulary,
             )
             .expect("a tag"),
@@ -2882,6 +2962,7 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
             parts.model_opens_thought,
             parts.thought_closed,
             parts.start,
+            TagBackend::Xgrammar,
             parts.vocabulary,
             false,
         )
@@ -2894,6 +2975,7 @@ fn a_kept_forced_calls_constraint_is_the_one_built_anew_for_every_part_of_its_ke
             model_opens_thought: parts.model_opens_thought,
             thought_closed: parts.thought_closed,
             start: parts.start,
+            backend: TagBackend::Xgrammar,
             vocabulary: parts.vocabulary,
             continues: false,
             answer_opened: false,
@@ -3082,6 +3164,7 @@ fn a_kept_forced_call_from_inside_the_answer_is_kept_apart_from_the_turns() {
                 false,
                 answer_opened,
                 symphony::GrammarStart::Unknown,
+                TagBackend::Xgrammar,
                 TagVocabulary::Current,
             )
             .expect("a tag"),
@@ -3205,6 +3288,7 @@ async fn a_forced_call_reads_a_kept_constraint_only_where_a_template_prepared_it
                 false,
                 false,
                 symphony::GrammarStart::Unknown,
+                TagBackend::Xgrammar,
                 TagVocabulary::Current,
             )
             .expect("a tag");

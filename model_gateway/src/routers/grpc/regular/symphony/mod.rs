@@ -48,8 +48,8 @@ pub(crate) use self::constraint::Forbids;
 pub(crate) use self::{constraint::constraint, reader::assign};
 pub(crate) use self::{
     constraint::{
-        constraint_for, grammar_start_of, keeps_references, turn_constraint, vocabulary_of,
-        worker_constraint, Asks, AutoRequest, AutoTag, Prepared, PreparedConstraint,
+        backend_of, constraint_for, grammar_start_of, keeps_references, turn_constraint,
+        vocabulary_of, worker_constraint, Asks, AutoRequest, AutoTag, Prepared, PreparedConstraint,
         ToolConstraint,
     },
     names::{

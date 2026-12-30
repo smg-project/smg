@@ -145,6 +145,7 @@ const SGLANG_GRPC_KEYS: &[&str] = &[
     // name of its own.
     "engine_reasoning_parser",
     "constrained_decoding_start",
+    "grammar_backend",
     "structural_tag_vocabulary",
     // In `server_args` a servicer's `false` vision verdict is deliberate, unlike the proto3
     // `GetModelInfo.supports_vision` bool.
@@ -184,6 +185,7 @@ const TOKENSPEED_GRPC_KEYS: &[&str] = &[
     "mm_item_limits",
     "engine_reasoning_parser",
     "constrained_decoding_start",
+    "grammar_backend",
     "structural_tag_vocabulary",
     "rl.control_url",
     "rl.pause_modes",

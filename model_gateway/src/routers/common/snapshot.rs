@@ -42,6 +42,7 @@ pub(crate) struct ModelLabels {
     pub(crate) tool_parser: Option<String>,
     pub(crate) reasoning_parser: Option<String>,
     pub(crate) grammar_start: GrammarStart,
+    pub(crate) backend: openai_protocol::worker::TagBackend,
     pub(crate) vocabulary: TagVocabulary,
     pub(crate) table: Option<symphony::formats::Table>,
 }

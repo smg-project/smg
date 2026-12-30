@@ -2737,7 +2737,9 @@ def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     assert info["structured_outputs_backend"] == "xgrammar"
     assert info["structural_tag_vocabulary"] == "older"
     config.structured_outputs_config = SimpleNamespace(backend="guidance", reasoning_parser="")
-    assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == ""
+    assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == "llguidance"
+    config.structured_outputs_config = SimpleNamespace(backend="outlines", reasoning_parser="")
+    assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == "outlines"
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
     assert rust.model_info_from_config(_config())["structural_tag_vocabulary"] == "xgrammar-0.2.7"
     for refused in ("skip_tokenizer_init", "is_diffusion"):

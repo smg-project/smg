@@ -1758,7 +1758,15 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     other = json.loads(
         rust.server_facts(_server_args(grammar_backend="llguidance"))["server_args_json"]
     )
-    assert "structural_tag_vocabulary" not in other
+    assert other["structural_tag_vocabulary"] == "llguidance"
+    outlines = json.loads(
+        rust.server_facts(_server_args(grammar_backend="outlines"))["server_args_json"]
+    )
+    assert outlines["structural_tag_vocabulary"] == "outlines"
+    disabled = json.loads(
+        rust.server_facts(_server_args(grammar_backend="none"))["server_args_json"]
+    )
+    assert "structural_tag_vocabulary" not in disabled
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
     current = json.loads(
         rust.server_facts(_server_args(grammar_backend="xgrammar"))["server_args_json"]

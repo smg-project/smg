@@ -77,7 +77,7 @@ async fn the_build_copies_the_constraint_only_for_the_stamp_that_keeps_it() {
         proto_wrapper::ProtoRequest,
         regular::stages::testing::{components, mock_backend_client},
         testing::bytes_allocated_during,
-        utils::TagVocabulary,
+        utils::{TagBackend, TagVocabulary},
     };
 
     #[derive(Debug)]
@@ -87,6 +87,7 @@ async fn the_build_copies_the_constraint_only_for_the_stamp_that_keeps_it() {
         fn tag_for(
             &self,
             _start: GrammarStart,
+            _backend: TagBackend,
             _vocabulary: TagVocabulary,
         ) -> Result<Option<String>, String> {
             Ok(None)

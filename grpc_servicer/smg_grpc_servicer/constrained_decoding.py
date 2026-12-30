@@ -77,6 +77,8 @@ SGLANG_DEFAULT_GRAMMAR_BACKEND = "xgrammar"
 STRUCTURAL_TAG_VOCABULARY_KEY = "structural_tag_vocabulary"
 STRUCTURAL_TAG_VOCABULARY_OLDER = "older"
 STRUCTURAL_TAG_VOCABULARY_XGRAMMAR_0_2_7 = "xgrammar-0.2.7"
+STRUCTURAL_TAG_VOCABULARY_OUTLINES = "outlines"
+STRUCTURAL_TAG_VOCABULARY_LLGUIDANCE = "llguidance"
 # The first xgrammar release whose structural tags take every node the Router
 # writes (its 0.1.33 added the optional, plus, star and token-level formats).
 XGRAMMAR_CURRENT_VOCABULARY_SINCE = (0, 1, 33)
@@ -245,11 +247,16 @@ def structural_tag_vocabulary(grammar_backend: str, xgrammar_version: str | None
     (``xgrammar_version``; the distribution's metadata when not given)
     predates :data:`XGRAMMAR_CURRENT_VOCABULARY_SINCE`; ``xgrammar-0.2.7``
     from :data:`XGRAMMAR_STRICT_UNDER_AUTO_SINCE` on when the backend is
-    resolved; "" for a release between the two, no xgrammar at all, a version
-    that does not parse, and a backend with a vocabulary of its own or none
-    (``llguidance``, ``outlines``, ``none``), so nothing is said and the Router
-    keeps the current spelling."""
-    backend = str(grammar_backend or "").strip().lower()
+    resolved; ``outlines`` for schema-only backends (``outlines``,
+    ``lm-format-enforcer``) and ``llguidance`` for ``llguidance`` / ``guidance``
+    so the Router keeps the JSON-schema fallback instead of sending an xgrammar
+    structural tag; "" for a release between the two, no xgrammar at all, a
+    version that does not parse, or ``none``."""
+    backend = str(grammar_backend or "").strip().lower().split(":", 1)[0]
+    if backend in ("outlines", "lm-format-enforcer"):
+        return STRUCTURAL_TAG_VOCABULARY_OUTLINES
+    if backend in ("llguidance", "guidance"):
+        return STRUCTURAL_TAG_VOCABULARY_LLGUIDANCE
     if backend not in _XGRAMMAR_BACKENDS:
         return ""
     version = installed_xgrammar_version() if xgrammar_version is None else xgrammar_version

@@ -26,7 +26,8 @@ use crate::routers::grpc::{
     common::stages::helpers::TagForStart,
     spec::{scans_for_tool_calls_for, ChatResponseSpec},
     utils::{
-        ForcedCallKey, ForcedCalls, KeptCall, ModelNames, Names, TagVocabulary, WorkerDecoding,
+        ForcedCallKey, ForcedCalls, KeptCall, ModelNames, Names, TagBackend, TagVocabulary,
+        WorkerDecoding,
     },
 };
 
@@ -38,12 +39,21 @@ fn answer_schema(response_format: Option<&ResponseFormat>) -> Option<Cow<'_, Val
     }
 }
 
+fn grammar_backend_from(backend: TagBackend) -> GrammarBackend {
+    match backend {
+        TagBackend::Xgrammar => GrammarBackend::Xgrammar,
+        TagBackend::Llguidance => GrammarBackend::Llguidance,
+        TagBackend::Outlines => GrammarBackend::Outlines,
+    }
+}
+
 fn structural_tag(
     grammar: Grammar,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
 ) -> Result<ToolConstraint, Unspelled> {
     grammar
-        .spelled(GrammarBackend::Xgrammar, vocabulary)
+        .spelled(grammar_backend_from(backend), vocabulary)
         .map(|spelling| match spelling {
             Spelling::StructuralTag(text) => ToolConstraint::StructuralTag(text),
             Spelling::JsonSchema(text) => ToolConstraint::JsonSchema(text),
@@ -71,6 +81,7 @@ fn unspelled_tag(
 
 pub(super) fn tagged(
     grammar: Option<Grammar>,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
     compiled: bool,
     model: &str,
@@ -82,7 +93,7 @@ pub(super) fn tagged(
             "model '{model}' constrains {asked} from the start of a new assistant message, as its \
              response template writes one, so it cannot continue the assistant's message"
         ))),
-        Some(grammar) => match structural_tag(grammar, vocabulary) {
+        Some(grammar) => match structural_tag(grammar, backend, vocabulary) {
             Ok(constraint) => Ok(Some(constraint)),
             Err(unspelled) => unspelled_tag(unspelled, compiled, model, asked),
         },
@@ -117,6 +128,7 @@ fn calls_tag(
     model_opens_thought: bool,
     thought_closed: bool,
     start: GrammarStart,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
     continues: bool,
 ) -> PreparedConstraint {
@@ -136,6 +148,7 @@ fn calls_tag(
         grammar,
         compiled,
         model,
+        backend,
         vocabulary,
         continues,
         start == GrammarStart::FirstToken,
@@ -146,6 +159,7 @@ fn forced_tag(
     grammar: Option<Grammar>,
     compiled: bool,
     model: &str,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
     continues: bool,
     first_token: bool,
@@ -155,6 +169,7 @@ fn forced_tag(
     let free = !compiled && grammar.as_ref().is_some_and(opens_with_free_text);
     let tag = tagged(
         grammar,
+        backend,
         vocabulary,
         compiled,
         model,
@@ -276,6 +291,7 @@ fn answer_tag(
     model_opens_thought: bool,
     answer_opened: bool,
     start: GrammarStart,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
     continues: bool,
 ) -> Result<Option<ToolConstraint>, SymphonyError> {
@@ -300,6 +316,7 @@ fn answer_tag(
     }
     tagged(
         grammar,
+        backend,
         vocabulary,
         compiled,
         model,
@@ -358,6 +375,24 @@ pub(crate) fn vocabulary_of(workers: &[Arc<dyn Worker>]) -> TagVocabulary {
         TagVocabulary::Older
     } else {
         TagVocabulary::Current
+    }
+}
+
+/// A non-xgrammar backend wins when any generating worker runs it, so preparation never emits a
+/// structural tag that worker cannot compile.
+pub(crate) fn backend_of(workers: &[Arc<dyn Worker>]) -> TagBackend {
+    let mut outlines = false;
+    for worker in workers.iter().filter(|worker| generates(worker.as_ref())) {
+        match worker.metadata().decoding.backend {
+            TagBackend::Llguidance => return TagBackend::Llguidance,
+            TagBackend::Outlines => outlines = true,
+            TagBackend::Xgrammar => {}
+        }
+    }
+    if outlines {
+        TagBackend::Outlines
+    } else {
+        TagBackend::Xgrammar
     }
 }
 
@@ -663,6 +698,7 @@ pub(crate) fn constraint(
         thought_closed,
         false,
         start,
+        TagBackend::Xgrammar,
         vocabulary,
     )
 }
@@ -707,6 +743,7 @@ pub(crate) fn constraint_for(
     thought_closed: bool,
     answer_opened: bool,
     start: GrammarStart,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
 ) -> PreparedConstraint {
     let Reading(format, compiled) = read;
@@ -729,6 +766,7 @@ pub(crate) fn constraint_for(
             model_opens_thought,
             thought_closed,
             start,
+            backend,
             vocabulary,
             continues,
             answer_opened,
@@ -743,6 +781,7 @@ pub(crate) fn constraint_for(
                     Some(grammar),
                     compiled,
                     asks.model(),
+                    backend,
                     vocabulary,
                     continues,
                     true,
@@ -767,6 +806,7 @@ pub(crate) fn constraint_for(
             model_opens_thought,
             thought_closed,
             start,
+            backend,
             vocabulary,
             continues,
         )?;
@@ -824,6 +864,7 @@ pub(crate) fn auto_constraint(
     thought_closed: bool,
     only_strict: bool,
     start: GrammarStart,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
     templates: &Templates,
 ) -> Result<Option<ToolConstraint>, SymphonyError> {
@@ -837,6 +878,7 @@ pub(crate) fn auto_constraint(
             thought_closed,
             only_strict,
             start,
+            backend,
             vocabulary,
             one_call,
         )
@@ -861,6 +903,7 @@ pub(super) fn auto_tag(
     thought_closed: bool,
     only_strict: bool,
     start: GrammarStart,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
     one_call: bool,
 ) -> Option<ToolConstraint> {
@@ -886,7 +929,7 @@ pub(super) fn auto_tag(
     };
     grammar
         .filter(|grammar| !only_strict || format.leaves_the_answer_free(grammar))
-        .and_then(|grammar| structural_tag(grammar, vocabulary).ok())
+        .and_then(|grammar| structural_tag(grammar, backend, vocabulary).ok())
 }
 
 #[derive(Debug, Clone)]
@@ -990,7 +1033,7 @@ impl Prepared {
             Self::Constraint { constraint, .. } | Self::OpensWithFreeText { constraint, .. } => {
                 Ok(Some(constraint))
             }
-            Self::Answer(answer) => answer.for_start(start, vocabulary),
+            Self::Answer(answer) => answer.for_start(start, TagBackend::Xgrammar, vocabulary),
         }
     }
 }
@@ -1027,6 +1070,7 @@ impl AnswerTag {
     pub(crate) fn for_start(
         &self,
         start: GrammarStart,
+        backend: TagBackend,
         vocabulary: TagVocabulary,
     ) -> Result<Option<ToolConstraint>, SymphonyError> {
         // A prompt past the thought starts the answer where the prompt ends, so it is asked as
@@ -1045,6 +1089,7 @@ impl AnswerTag {
             self.model_opens_thought,
             self.answer_opened,
             start,
+            backend,
             vocabulary,
             self.continues,
         )
@@ -1055,9 +1100,10 @@ impl TagForStart for AnswerTag {
     fn tag_for(
         &self,
         start: WorkerGrammarStart,
+        backend: TagBackend,
         vocabulary: TagVocabulary,
     ) -> Result<Option<String>, String> {
-        self.for_start(grammar_start_from(start), vocabulary)
+        self.for_start(grammar_start_from(start), backend, vocabulary)
             .map(tag_text)
             .map_err(String::from)
     }
@@ -1141,6 +1187,7 @@ impl AutoTag {
     pub(crate) fn for_start(
         &self,
         start: GrammarStart,
+        backend: TagBackend,
         vocabulary: TagVocabulary,
     ) -> Result<Option<ToolConstraint>, SymphonyError> {
         let (asks, mut tools) = match &self.request {
@@ -1192,6 +1239,7 @@ impl AutoTag {
             self.thought_closed,
             self.only_strict,
             start,
+            backend,
             vocabulary,
             &self.templates,
         )
@@ -1228,9 +1276,10 @@ impl TagForStart for AutoTag {
     fn tag_for(
         &self,
         start: WorkerGrammarStart,
+        backend: TagBackend,
         vocabulary: TagVocabulary,
     ) -> Result<Option<String>, String> {
-        self.for_start(grammar_start_from(start), vocabulary)
+        self.for_start(grammar_start_from(start), backend, vocabulary)
             .map(tag_text)
             .map_err(String::from)
     }
@@ -1282,20 +1331,21 @@ pub(crate) fn worker_constraint(
         }
     }
     let start = grammar_start_from(decoding.start);
+    let backend = decoding.backend;
     let vocabulary = decoding.vocabulary;
     let derived_for_first_token =
         |tag: &Option<ToolConstraint>| tag.is_some() && start == GrammarStart::FirstToken;
     let (constraint, by_policy, table_tag, first_token, table) = match prepared? {
         Prepared::None if always || decoding.strict_tools => {
             let auto = auto();
-            let tag = auto.for_start(start, vocabulary)?;
+            let tag = auto.for_start(start, backend, vocabulary)?;
             let by_policy = tag.is_some();
             let first_token = derived_for_first_token(&tag);
             let table_tag = by_policy.then(|| -> Arc<dyn TagForStart> { Arc::new(auto) });
             (tag, by_policy, table_tag, first_token, by_policy)
         }
         Prepared::Answer(answer) => {
-            let tag = answer.for_start(start, vocabulary)?;
+            let tag = answer.for_start(start, backend, vocabulary)?;
             let first_token = answer.starts_at_once() || derived_for_first_token(&tag);
             let table = tag.is_some();
             (
@@ -1334,11 +1384,12 @@ pub(crate) fn turn_constraint(
     asks: Asks<'_>,
     declared: &[Tool],
     prompt: &str,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
     templates: &Templates,
 ) -> Result<Option<ToolConstraint>, SymphonyError> {
     match reading(names, asks.model(), templates)? {
-        Reading(format, true) => turn_of(&format, asks, declared, prompt, vocabulary),
+        Reading(format, true) => turn_of(&format, asks, declared, prompt, backend, vocabulary),
         _ => Ok(None),
     }
 }
@@ -1348,6 +1399,7 @@ pub(super) fn turn_of(
     asks: Asks<'_>,
     declared: &[Tool],
     prompt: &str,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
 ) -> Result<Option<ToolConstraint>, SymphonyError> {
     if asks.own_structural_tag() {
@@ -1367,6 +1419,7 @@ pub(super) fn turn_of(
             parallel: asks.parallel(),
             answer: asks.answer(schema.as_deref()),
         },
+        backend,
         vocabulary,
     )
 }
@@ -1384,13 +1437,14 @@ fn output_choice(choice: Option<&ToolChoice>) -> OutputChoice {
 pub(super) fn whole_turn(
     format: &Format,
     turn: &Turn<'_>,
+    backend: TagBackend,
     vocabulary: TagVocabulary,
 ) -> Result<Option<ToolConstraint>, SymphonyError> {
     format
         .turn_grammar(turn)
         .map_err(SymphonyError::Constraint)?
         .map(|grammar| {
-            structural_tag(grammar, vocabulary)
+            structural_tag(grammar, backend, vocabulary)
                 .map_err(|unspelled| SymphonyError::Constraint(unspelled.to_string()))
         })
         .transpose()
