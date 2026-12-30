@@ -1,0 +1,14 @@
+# A round-robin profile. The routing key has a session source, x-conv, and
+# a target source, x-worker. A target source is read only where the
+# profile scores by consistent-hash: under this one its header is carried
+# for nothing.
+apiVersion: smg.policy/v1
+view:
+  routing_key:
+    sources: [{ header: x-conv }, { header: x-worker, target: true }]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: rr

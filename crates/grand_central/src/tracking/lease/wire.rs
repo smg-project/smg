@@ -1,7 +1,3 @@
-//! The lifecycle's words as the protocol spells them. Every writer of a
-//! lifecycle frame says them through these: the plugin host's view and a
-//! gateway's client.
-
 use super::{LeaseId, Outcome, ReleaseReason, Side, TransportClass};
 use crate::service::proto;
 
@@ -38,11 +34,11 @@ impl From<ReleaseReason> for proto::released::Reason {
             ReleaseReason::CommitFailed => Self::CommitFailed,
             ReleaseReason::Expired => Self::Expired,
             ReleaseReason::WorkerRemoved => Self::WorkerRemoved,
+            ReleaseReason::Preempted => Self::Preempted,
         }
     }
 }
 
-/// The completion of `lease` as its frame carries it.
 pub(crate) fn completed(lease: LeaseId, outcome: &Outcome) -> proto::Completed {
     proto::Completed {
         lease_id: lease.0,

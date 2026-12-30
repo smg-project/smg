@@ -1,0 +1,52 @@
+shows: A queue timeout and a rate limit each use their own refusal status, headers, JSON error code and retry hint.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: prime }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  - send: { as: queued, headers: { x-smg-priority: bulk, x-request-id: queue-request } }
+  - send: { as: over-budget, headers: { x-request-id: budget-request } }
+
+expect:
+  - answers: { of: prime, status: 200, headers: { x-busy: { present: false } } }
+  - answers:
+      of: queued
+      status: 503
+      code: policy_hold_timeout
+      headers:
+        x-busy: queue
+        x-request-id: queue-request
+        x-smg-error-code: policy_hold_timeout
+        x-smg-preempted: { present: false }
+        retry-after: "60"
+  - answers:
+      of: over-budget
+      status: 403
+      code: policy_rate_limit_exceeded
+      headers:
+        x-busy: budget
+        x-request-id: budget-request
+        x-smg-error-code: policy_rate_limit_exceeded
+        x-smg-preempted: { present: false }
+        retry-after: { min: 1, max: 30 }
+  - received: { a: 1 }
+  - metric:
+      name: smg_router_request_errors_total
+      labels: { error_type: rate_limit_error, reason: overload_shed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "-100", end: waited }
+      is: 1
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, result: refused, amount: requests }
+      is: 1

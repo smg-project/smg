@@ -1,0 +1,28 @@
+apiVersion: smg.policy/v1
+generation: 1
+view:
+  headers: []
+  boundaries: []
+  max_block_hashes: 4096
+  routing_key:
+    sources: [{ header: x-smg-routing-key }]
+profiles:
+  prefix_hash:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - consistent-hash:
+          weight: 8.0
+          prefix_tokens: 512
+          bounded_load: { factor: 1.5, abs_margin: 5 }
+      - least-requests
+    pick: best
+admissions:
+  worker_load_single:
+    load_limits:
+      single:
+        - { limit: 8.0, metrics: [{ name: load.queued }] }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }] }
+bindings:
+  - match: { model: "*" }
+    profile: prefix_hash
+    admission: worker_load_single

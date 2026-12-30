@@ -1,0 +1,28 @@
+shows: Of three workers of three context lengths, the one whose length the binding's label names serves every request.
+
+workers:
+  - name: long
+    args: [--context-length, "65536"]
+  # The mock's own context length is 32768.
+  - name: mid
+  - name: short
+    args: [--context-length, "16384"]
+
+script:
+  - send: { as: ten, count: 10 }
+
+expect:
+  - answers:
+      of: ten
+      status: 200
+      worker: { mid: 10 }
+  - received: { long: 0, mid: 10, short: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rr }
+      is: 10
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 10

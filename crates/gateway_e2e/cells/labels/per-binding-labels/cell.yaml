@@ -1,0 +1,35 @@
+shows: A header binding with a label places on the one labelled worker, while the default binding without it takes all three in turn.
+
+workers:
+  - name: long
+    args: [--context-length, "65536"]
+  - name: a
+  - name: b
+
+script:
+  - send:
+      as: tiered
+      count: 4
+      headers: { x-tier: long }
+  - send: { as: plain, count: 6 }
+
+expect:
+  - answers:
+      of: tiered
+      status: 200
+      worker: { long: 4 }
+  # The default binding's label list is empty: long takes its turn too.
+  - answers:
+      of: plain
+      status: 200
+      worker: { long: 2, a: 2, b: 2 }
+      in_turn: true
+  - received: { long: 6, a: 2, b: 2 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: pinned }
+      is: 4
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: spread }
+      is: 6

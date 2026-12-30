@@ -89,6 +89,7 @@ crates/grand_central/tests/classic/sheets/
   constraint_decider.json
 model_gateway/src/         the gateway's recorders, each a test module beside the code it runs
   policies/classic_rows.rs                                                  power_of_two.json
+  policies/classic_rows/classic_least_load_rows.rs                          least_load.json
   policies/classic_manual_rows.rs                                           manual.json
   policies/classic_prefix_hash_rows.rs                                      prefix_hash.json
   policies/classic_all_vetoed_rows.rs                                       all_vetoed.json
@@ -481,16 +482,17 @@ directory. The sha256 is of the file as committed.
 
 | sheet | policy | recorded from (commit) | rows | sha256 | recorder |
 |---|---|---|---|---|---|
-| `power_of_two.json` | power of two, under each of its four load metrics | `1b141d03b5ca9097f54f0ebc4b95d72e810a62c3` | 44: 24 sequence, 20 drawn | `602e1fe790cc5368ad05de2297b6e482b7a8893704ee448699ec467df9e0d87c` | `classic_rows.rs` |
+| `power_of_two.json` | power of two, under each of its four load metrics | `7b281d51c3970c29bbd040dd318e3aa50d4c540d` | 44: 24 sequence, 20 drawn | `d1410a107ca5d9ebbd700af5097e46d3a0f5964957b98b9c654e7ba25296290e` | `classic_rows.rs` |
+| `least_load.json` | least load, by its tally of sends: what the requests sent to a worker since its last report weigh, held or ended, behind a report that omits them or shows them, by their size, beside another queue and a faster worker; two rows past the 8,192 sends the tally keeps one by one | `7b281d51c3970c29bbd040dd318e3aa50d4c540d` | 10: 10 sequence, 0 drawn | `f25b635d0de20a5f1da978c4f4540e425ffffa69c7702d5d12aa148890c84483` | `classic_least_load_rows.rs` |
 | `manual.json` | manual, under each of its assignment modes | `1b141d03b5ca9097f54f0ebc4b95d72e810a62c3` | 14: 9 sequence, 5 drawn | `d34189025a50a7a31f925c632ce1964a09dac0baab89370e6e87c5c842db9a5a` | `classic_manual_rows.rs` |
 | `prefix_hash.json` | prefix hash: a key from a prompt's prefix, from a routing key and from nothing; the load bound and where a passed key goes; how deep the key reads; the boundaries a prompt is keyed at and the hand-down between their workers | `d92647556e91a3601ef647f12ae5784df2080dc3` | 47: 31 sequence, 16 drawn | `7f64bde829f86aed7615d46a82332eaa4cd55b0cdbf1fff59ef1163b59679296` | `classic_prefix_hash_rows.rs` |
 | `all_vetoed.json` | every policy, over a pool whose every usable worker is over its overload thresholds or doubted by the liveness tracker; a routing key under consistent hashing whose own worker is over them or doubted; a pool behind open circuit breakers | `342e02185362a5f7fc3b1c2faff76e15233b3ae2` | 104: 98 sequence, 6 drawn | `c0d252e295e893e49490172a4a8db218d3800c9c4e684481653261670e015e9f` | `classic_all_vetoed_rows.rs` |
 | `pair_index.json` | the prefill and decode pair index, on both pair wires under each pairing mode; workers that state a prepared-input contract, another or none | `7b5a2d3dfde8ac24adc01c9a3ad84e39c487f49f` | 31 pair rows | `b6355a4204d2587b2408b0cf55932c16a3c4fef304d08eeb80ab40a9ee063a54` | `classic_pair_rows.rs` |
 | `encode_pair.json` | a request with encode items: the pair, the encoders offered and each item's encoder | `2142b16e83d8fff75dd16c478bb460a24dbb2ed4` | 75: 75 sequence, 0 drawn | `ecc5dcb2549b24e83ee08abd4f661d6d54e58abc9e1a81b777945820c0a5a9bc` | `classic_encode_pair_rows.rs` |
-| `pair_select.json` | the placement of a prefill and decode pair: each side under its policy, a side over its overload thresholds or doubted whole, a decode's rooms, the prefill admission's bound, the least-loaded default's own rules, a role with no worker | `4ba2a6431357be5411a2383cdc4916b41471d722` | 40: 23 sequence, 17 drawn | `bd8426316ae7337ede82b5a931c1d00cd9dee1aca22c528278f32b2671846eb8` | `classic_pair_select_rows.rs` |
+| `pair_select.json` | the placement of a prefill and decode pair: each side under its policy, a side over its overload thresholds or doubted whole, a decode's rooms, the prefill admission's bound, the least-loaded default's own rules, a role with no worker | `beb90858007f246ae9462bd7c41be89f7c678db9` | 40: 23 sequence, 17 drawn | `dd30aa6d8e9c24b600f9b2be531975a2faf98c23cf0b298b5bd2aac2111f2e65` | `classic_pair_select_rows.rs` |
 | `pair_bound.json` | the placement of a pair behind the prefill admission's bound: every prefill at its bound with no decode ready, the prefill at its bound with the only open partner, a decode pool over its thresholds or doubted on every worker, with shedding on and off, a prefill with room and an open partner | `7526c6664e4916620fad715f204d35968568e3ee` | 8: 8 sequence, 0 drawn | `a0af115d810052da2c48dc44fdb4bb5961a6c8e24dfb189f5cbdf0714d7ed426` | `classic_pair_bound_rows.rs` |
 | `pair_runtime.json` | the placement of a pair on the wire that carries one runtime's request: a pair on one known runtime beside workers of none, its prefill at the admission's bound, not ready or over its thresholds, its decode not ready, a decode pool and a prefill pool over their thresholds on every worker, two known runtimes, a prefill with no partner on its runtime | `adf621bcfd7c1a7921435a008a58fc297eff6747` | 10: 10 sequence, 0 drawn | `4519479db78be320591b87ff32e7bf8b161c3a23aae6b1d17155641ea0b42e9b` | `classic_pair_runtime_rows.rs` |
-| `pair_named.json` | the placement of a pair whose request names its worker: both sides, the prefill side alone and the decode side alone under the hash policy, a worker not ready or over its thresholds, a number past a side's workers, the admission's bound and a decode's rooms, a pool over its thresholds on every worker, no prefill open, a retry | `4541c6c312394e13b49ae89b91c7321a78ddd270` | 23: 23 sequence, 0 drawn | `5f46e1a268d338e93e907fd7ac82c14a175b2b1160a0cc25ff404f8758bc7605` | `classic_pair_named_rows.rs` |
+| `pair_named.json` | the placement of a pair whose request names its worker: both sides, the prefill side alone and the decode side alone under the hash policy, a worker not ready or over its thresholds, a number past a side's workers, the admission's bound and a decode's rooms, a pool over its thresholds on every worker, no prefill open, a retry | `beb90858007f246ae9462bd7c41be89f7c678db9` | 23: 23 sequence, 0 drawn | `a6863d0434b0a213bc3ea4b39aedc200ba8b27da9d136164ab26018d999b69a4` | `classic_pair_named_rows.rs` |
 | `pair_sticky.json` | the routing-key override on the two sides of a pair: a key's pair and its two pins, a key from a request's id, a key's turns and retries, a key seen first under the map's modes, each side's cap, each side's pinned worker down and the worker placed next down in its turn, a pinned decode that is no partner of the new prefill, a retry, a side under the hash policy | `0a3b3bfdf5b4a5789fc5b4b7e4ee216f84996318` | 25: 24 sequence, 1 drawn | `a5a522ce1d715fb25c0220e8d7f197e81dc9105e48893d76a8b3262541518994` | `classic_pair_sticky_rows.rs` |
 | `sticky_families.json` | the routing-key override on one key in a gateway of many routers: a key's single request and its pair under their own pins, its token count under the single request's, a key from a single request's id, a token count beside the single request and apart from the pair's prefill, a prefill's one count of the key, a single worker's cap, a single worker and a prefill down, a key seen first under the map's modes | `670e901da5fa6592a748534ef9c52c40753ff733` | 14: 13 sequence, 1 drawn | `1cad6b998e945ba9da0ad3a49d4415167b9c71d2c2489fcbba090edf5165fc86` | `classic_sticky_families_rows.rs` |
 | `overload.json` | the overload verdict of one worker: the gateway's thresholds and the worker's own, a poll's answer, a poll with no report, a pushed record, an eviction | `436f0c8c5725b0a408b990003d76eaddc72c4be4` | 25 verdict rows | `29c10ee8876e53d23a824a3b7bd0481efd118e8ac5a0d2822477729f6e21283a` | `classic_overload_rows.rs` |
@@ -523,6 +525,7 @@ The overload and minimum-tokens sheets' recorders are tests of the worker crate:
 | sheet | test path |
 |---|---|
 | `power_of_two.json` | `policies::classic_rows` |
+| `least_load.json` | `classic_rows::classic_least_load_rows` |
 | `manual.json` | `policies::classic_manual_rows` |
 | `prefix_hash.json` | `policies::classic_prefix_hash_rows` |
 | `all_vetoed.json` | `policies::classic_all_vetoed_rows` |
@@ -611,6 +614,9 @@ A limit is a recorded row the replay does not decide as recorded, with the reaso
 fails once the reason no longer holds.
 
 - `power_of_two.json`: none. All 44 rows replay.
+- `least_load.json`: none. All 10 rows replay, two of them past the 8,192 sends a tally keeps one by one. No
+  row records the far bound: a rank with 49,152 folded sends folds no more and lets go the oldest sends
+  outside its folds, where the gateway counts on.
 - `all_vetoed.json`: none. All 104 rows replay.
 - `pair_index.json`: none. All 31 rows replay.
 - `encode_pair.json`: all 75 rows replay. In the twenty-six that place items by consistent hashing a key's
@@ -745,5 +751,6 @@ fails once the reason no longer holds.
   The rule of every row takes a worker of each pool. The sheet records no rule that takes no worker of a
   pool, no request held to a wire, and no worker over its thresholds.
 - `context_window.json`: every row replays.
-- `constraint_decider.json`: owed whole. No module replays this sheet yet, and the replay names it as owed
-  until the change that brings its module.
+- `constraint_decider.json`: every row replays. A worker states its decoding class as a number, and a retry
+  demands its first worker's number. The gateway judges overload over every ready worker of the pool, whatever the
+  engine's reason. So a retry whose class alone is over its thresholds is unavailable where shedding is on.

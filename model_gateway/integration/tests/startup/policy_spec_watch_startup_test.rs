@@ -1,0 +1,116 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::allow_attributes
+)]
+
+use std::{
+    fs,
+    net::SocketAddr,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+use gateway_launch::{
+    base_args, free_ports, log_with_line, request, serial, Gateway, EXIT_TIMEOUT, IP,
+};
+
+use crate::gateway_launch;
+
+const ROTATES: &str =
+    "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: round-robin\n";
+
+const AT_RANDOM: &str =
+    "apiVersion: smg.policy/v1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
+
+const SWITCH_OFF: &str = r#"apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded]
+    pick: random
+bindings:
+  - match: { model: "*" }
+    profile: default
+    overload: { enabled: false }
+"#;
+
+/// A gateway states a request's own id by a layer it lays at its start alone, so under a spec in
+/// force that asks no such id the edit is refused.
+const KEEPS_A_SAMPLE: &str = "apiVersion: smg.policy/v1\nexplain:\n  sample: 1\nprofiles:\n  default:\n    filter: [healthy]\n    pick: random\n";
+
+fn edit(file: &Path, content: &str) {
+    let staged = file.with_extension("staged");
+    fs::write(&staged, content).unwrap();
+    fs::rename(&staged, file).unwrap();
+}
+
+fn within_ten_seconds(what: &str, mut reached: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !reached() {
+        assert!(Instant::now() < deadline, "{what} did not happen in time");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn logged(gateway: &Gateway, line: &str) -> String {
+    match log_with_line(&gateway.log, line, EXIT_TIMEOUT) {
+        Ok(log) => log,
+        Err(log) => panic!("the log does not say `{line}`:\n{log}"),
+    }
+}
+
+fn shown(addr: SocketAddr, row: &str) -> Option<String> {
+    let (_, page) = request(addr, "GET", "/metrics", None, None)?;
+    let value = page.lines().find_map(|line| line.strip_prefix(row))?;
+    Some(value.trim().to_owned())
+}
+
+#[test]
+fn an_edit_of_the_spec_file_is_in_force_with_no_restart() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spec = dir.path().join("policy.yaml");
+    fs::write(&spec, ROTATES).unwrap();
+    let [port, metrics_port] = free_ports();
+    let mut args = base_args(port, metrics_port);
+    let more = ["--grand-central", "on", "--policy-spec"];
+    args.extend(more.map(str::to_string));
+    args.push(spec.to_str().unwrap().to_owned());
+    let addr = SocketAddr::from((IP, port));
+    let metrics = SocketAddr::from((IP, metrics_port));
+    let gateway = Gateway::start(&args, addr, &dir.path().join("gateway.log"));
+    let number = || shown(metrics, "smg_policy_spec_generation ");
+    let runs = |wanted: &str| number().as_deref() == Some(wanted);
+    assert!(runs("1"), "the start's spec: {:?}", number());
+
+    edit(&spec, AT_RANDOM);
+    within_ten_seconds("the edit's taking force", || runs("2"));
+    let log = logged(&gateway, "an edit of the policy spec file is in force");
+    assert!(log.contains("generation=2"), "the edit's number:\n{log}");
+    assert!(log.contains("the policy spec file is watched"), "{log}");
+
+    edit(&spec, "apiVersion: smg.policy/v1\nprofiles: [");
+    let refused = "an edit of the policy spec file is refused: the spec in force stays";
+    logged(&gateway, refused);
+    let rejected = r#"smg_policy_spec_apply_total{result="rejected"} "#;
+    assert_eq!(shown(metrics, rejected).as_deref(), Some("1"));
+    assert!(runs("2"), "the spec in force stays: {:?}", number());
+
+    edit(&spec, SWITCH_OFF);
+    within_ten_seconds("the switch edit's taking force", || runs("3"));
+    let ignored = "The gateway ignores bindings[0].overload.enabled";
+    let log = logged(&gateway, ignored);
+    assert_eq!(log.matches(ignored).count(), 1, "{log}");
+    assert!(!log.contains("states no load limit"), "{log}");
+
+    edit(&spec, KEEPS_A_SAMPLE);
+    let words = "reads each at its start alone: restart it";
+    assert!(logged(&gateway, words).contains("explain.sample"));
+    assert_eq!(shown(metrics, rejected).as_deref(), Some("2"));
+    assert!(runs("3"), "the spec in force stays: {:?}", number());
+
+    edit(&spec, ROTATES);
+    within_ten_seconds("the mended file's taking force", || runs("4"));
+}

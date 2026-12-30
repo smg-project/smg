@@ -42,15 +42,12 @@ fn a_document_the_reader_refuses_stops_the_build_in_its_words() {
         panic!("a refused document fails the validation: {refusal:?}");
     };
     assert_eq!(reason, format!("Grand Central: {path}: {read_error}"));
-    // The refusal names the field by its path.
     assert!(
         reason.contains(": not a policy spec in yaml: unknown: unknown field `unknown`"),
         "{reason}"
     );
 }
 
-/// The refusal of `text`, supplied as the file `name`, in the words the
-/// start prints behind the file's path.
 fn refusal_of(name: &str, text: &str) -> String {
     let dir = tempdir().expect("a temporary directory");
     let path = dir.path().join(name);
@@ -70,9 +67,6 @@ fn refusal_of(name: &str, text: &str) -> String {
         .to_owned()
 }
 
-// Five kinds of document a typed YAML read took and the Grand Central crate's
-// read refuses. Each refusal names its place and what a writer does.
-
 #[test]
 fn a_bare_number_where_a_field_takes_text_is_refused_with_its_cure() {
     let text = "apiVersion: smg.policy/v1\nprofiles:\n  default: {pick: random}\n\
@@ -91,7 +85,7 @@ fn a_key_with_nothing_under_it_is_refused_with_its_cure() {
         refusal_of("routing.yaml", text),
         "not a policy spec in yaml: profiles.default.score: invalid type: null, \
              expected a sequence: a key with nothing under it is a null: take the key out, \
-             or write [] or {}"
+             or write []"
     );
 }
 
@@ -108,8 +102,6 @@ fn a_tag_is_refused_by_its_name_and_its_place() {
 
 #[test]
 fn aliases_past_the_readers_bounds_are_refused_by_the_bound() {
-    // One list of a thousand scorers, shared by a thousand profiles, each
-    // named by a binding.
     let shared = vec!["least-load"; 1000].join(", ");
     let sharing: Vec<String> = (0..1000)
         .map(|profile| format!("  p{profile}:\n    score: *s\n    pick: best\n"))
@@ -142,8 +134,6 @@ fn a_yaml_document_in_a_file_named_json_is_refused_by_the_name() {
     );
 }
 
-/// A whole number past 64 bits where a fraction stands reads as a
-/// fraction, in a YAML file as in a JSON file.
 #[test]
 fn a_whole_number_past_64_bits_reads_as_a_fraction_in_both_forms() {
     let dir = tempdir().expect("a temporary directory");
@@ -173,8 +163,6 @@ fn a_whole_number_past_64_bits_reads_as_a_fraction_in_both_forms() {
     assert_eq!(yaml, json);
 }
 
-/// A file's form is read off its name, and what the print of a
-/// document writes reads back as that document.
 #[test]
 fn a_json_file_and_a_printed_document_read_as_the_document() {
     let dir = tempdir().expect("a temporary directory");
@@ -233,7 +221,6 @@ fn a_document_with_the_switch_off_is_refused() {
 
 #[test]
 fn a_document_given_without_its_path_needs_the_switch_too() {
-    // A host hands the document itself, and no launcher stands before it.
     let document = PolicySpec::preset("random").expect("the preset");
     let config = RouterConfig {
         enable_igw: true,
@@ -264,8 +251,6 @@ fn a_path_with_no_loaded_document_is_refused() {
     ));
 }
 
-/// A policy document of `len` bytes: a small one, then one YAML comment
-/// that fills the file to the length.
 fn document_of(len: usize) -> String {
     let document = "apiVersion: smg.policy/v1\nprofiles: {default: {pick: random}}\n";
     let filler = "x".repeat(len - document.len() - 2);
@@ -293,8 +278,7 @@ fn a_document_over_the_size_bound_stops_the_build_by_its_size() {
     let dir = tempdir().expect("a temporary directory");
     let path = dir.path().join("over.yaml");
     let path = path.to_str().expect("a UTF-8 path");
-    // A document the reader would take, five bytes past the bound: the
-    // refusal states the file's whole size, so the file was not read.
+    // The refusal states the file's whole size, so the file was not read.
     let over = bound + 5;
     std::fs::write(path, document_of(over)).expect("the document is written");
     let refusal = RouterConfig::builder()
@@ -313,11 +297,9 @@ fn a_document_over_the_size_bound_stops_the_build_by_its_size() {
 #[test]
 fn a_source_that_holds_more_than_it_states_is_read_one_byte_past_the_bound() {
     let bound = usize::try_from(MAX_DOCUMENT_BYTES).expect("the bound fits");
-    // A source that states no size and holds ten bytes past the bound.
     let source = std::io::repeat(b'#').take(MAX_DOCUMENT_BYTES + 10);
     let read = bounded_document(0, source).expect("the read stops by itself");
     assert_eq!(read.len(), bound + 1);
-    // The Grand Central crate's read refuses what reached past the bound.
     let refusal = Format::Yaml
         .read(&read)
         .expect_err("the source is past the bound");
@@ -327,7 +309,6 @@ fn a_source_that_holds_more_than_it_states_is_read_one_byte_past_the_bound() {
     );
 }
 
-/// Test complex routing mode helper method
 #[test]
 fn test_builder_prefill_decode_mode() {
     let config = RouterConfigBuilder::new()
@@ -343,7 +324,6 @@ fn test_builder_prefill_decode_mode() {
     assert_eq!(config.mode.worker_count(), 2);
 }
 
-/// Test complex policy helper method with multiple parameters
 #[test]
 fn test_builder_cache_aware_policy() {
     let config = RouterConfigBuilder::new()
@@ -373,4 +353,155 @@ fn test_builder_storage_context_headers_round_trip() {
         .unwrap();
 
     assert_eq!(config.storage_context_headers, headers);
+}
+
+#[test]
+fn tls_client_ca_paths_requires_server_cert_and_key() {
+    let dir = tempdir().expect("temp dir");
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, b"dummy-ca").expect("write ca");
+    let err = RouterConfig::builder()
+        .add_server_client_ca_paths([ca.to_str().expect("utf8")])
+        .build()
+        .expect_err("client CAs without server cert/key must fail");
+    assert!(
+        matches!(err, ConfigError::IncompatibleConfig { ref reason } if reason.contains("--tls-cert-path")),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn tls_client_auth_requires_client_ca_paths() {
+    let dir = tempdir().expect("temp dir");
+    let cert = dir.path().join("server.crt");
+    let key = dir.path().join("server.key");
+    std::fs::write(&cert, b"dummy-cert").expect("write cert");
+    std::fs::write(&key, b"dummy-key").expect("write key");
+
+    let err = RouterConfig::builder()
+        .maybe_server_client_auth(Some(TlsClientAuthMode::Required))
+        .build()
+        .expect_err("client auth without CAs must fail");
+    assert!(
+        matches!(err, ConfigError::IncompatibleConfig { ref reason } if reason.contains("--tls-client-ca-paths")),
+        "unexpected error: {err}"
+    );
+
+    let err = RouterConfig::builder()
+        .maybe_server_cert_and_key(
+            Some(cert.to_str().expect("utf8")),
+            Some(key.to_str().expect("utf8")),
+        )
+        .maybe_server_client_auth(Some(TlsClientAuthMode::Optional))
+        .build()
+        .expect_err("client auth without CAs must fail even with server TLS");
+    assert!(
+        matches!(err, ConfigError::IncompatibleConfig { ref reason } if reason.contains("--tls-client-ca-paths")),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn tls_client_ca_paths_defaults_to_required_and_supports_optional() {
+    let dir = tempdir().expect("temp dir");
+    let cert = dir.path().join("server.crt");
+    let key = dir.path().join("server.key");
+    let ca1 = dir.path().join("ca1.pem");
+    let ca2 = dir.path().join("ca2.pem");
+    std::fs::write(&cert, b"cert-bytes").expect("write cert");
+    std::fs::write(&key, b"key-bytes").expect("write key");
+    std::fs::write(&ca1, b"ca1-bytes").expect("write ca1");
+    std::fs::write(&ca2, b"ca2-bytes").expect("write ca2");
+
+    let default_mode = RouterConfig::builder()
+        .maybe_server_cert_and_key(
+            Some(cert.to_str().expect("utf8")),
+            Some(key.to_str().expect("utf8")),
+        )
+        .add_server_client_ca_paths([ca1.to_str().expect("utf8"), ca2.to_str().expect("utf8")])
+        .build()
+        .expect("default client auth builds");
+    assert_eq!(default_mode.server_cert_path.as_deref(), cert.to_str());
+    assert_eq!(default_mode.server_key_path.as_deref(), key.to_str());
+    assert_eq!(default_mode.server_client_ca_paths().len(), 2);
+    assert_eq!(default_mode.server_client_ca_certs().len(), 2);
+    assert_eq!(
+        default_mode
+            .server_client_tls
+            .as_deref()
+            .and_then(|tls| tls.auth_mode),
+        None
+    );
+    assert_eq!(
+        default_mode.effective_server_client_auth(),
+        Some(TlsClientAuthMode::Required)
+    );
+
+    let optional_mode = RouterConfig::builder()
+        .maybe_server_cert_and_key(
+            Some(cert.to_str().expect("utf8")),
+            Some(key.to_str().expect("utf8")),
+        )
+        .add_server_client_ca_paths([ca1.to_str().expect("utf8")])
+        .maybe_server_client_auth(Some(TlsClientAuthMode::Optional))
+        .build()
+        .expect("optional client auth builds");
+    assert_eq!(
+        optional_mode.effective_server_client_auth(),
+        Some(TlsClientAuthMode::Optional)
+    );
+}
+
+#[test]
+fn router_config_validate_enforces_server_tls_invariants() {
+    let cfg = RouterConfig {
+        server_cert: Some(b"cert".to_vec()),
+        ..RouterConfig::default()
+    };
+    assert!(cfg.validate().is_err());
+
+    let cfg = RouterConfig {
+        server_client_tls: Some(Box::new(ServerClientTlsConfig {
+            ca_certs: vec![b"ca".to_vec()],
+            ..ServerClientTlsConfig::default()
+        })),
+        ..RouterConfig::default()
+    };
+    assert!(cfg.validate().is_err());
+
+    let mut cfg = RouterConfig {
+        server_cert: Some(b"cert".to_vec()),
+        server_key: Some(b"key".to_vec()),
+        server_client_tls: Some(Box::new(ServerClientTlsConfig {
+            auth_mode: Some(TlsClientAuthMode::Required),
+            ..ServerClientTlsConfig::default()
+        })),
+        ..RouterConfig::default()
+    };
+    assert!(cfg.validate().is_err());
+
+    cfg.server_client_tls = Some(Box::new(ServerClientTlsConfig {
+        ca_paths: vec!["ca.pem".to_string()],
+        ..ServerClientTlsConfig::default()
+    }));
+    let unloaded_err = cfg
+        .validate()
+        .expect_err("ca_paths without loaded ca_certs must fail validation");
+    assert!(
+        matches!(unloaded_err, ConfigError::ValidationFailed { ref reason } if reason.contains("--tls-client-ca-paths")),
+        "unexpected error: {unloaded_err}"
+    );
+
+    cfg.server_client_tls = Some(Box::new(ServerClientTlsConfig {
+        ca_certs: vec![b"ca".to_vec()],
+        ..ServerClientTlsConfig::default()
+    }));
+    assert!(cfg.validate().is_ok());
+
+    cfg.server_client_tls = Some(Box::new(ServerClientTlsConfig {
+        ca_certs: vec![b"ca".to_vec()],
+        auth_mode: Some(TlsClientAuthMode::Required),
+        ..ServerClientTlsConfig::default()
+    }));
+    assert!(cfg.validate().is_ok());
 }

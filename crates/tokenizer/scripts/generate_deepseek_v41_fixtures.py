@@ -626,6 +626,22 @@ cases += [
         continue_final_message=True,
         current=True,
     ),
+    case(
+        "tool_round_keeps_its_reasoning_current",
+        [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "reasoning_content": "r1", "content": "a1"},
+            {"role": "user", "content": "q2"},
+            {
+                "role": "assistant",
+                "reasoning_content": "r2",
+                "tool_calls": [tool_call("c1", "lookup", "{}")],
+            },
+            tool_result("c1", "value"),
+        ],
+        thinking_mode="thinking",
+        current=True,
+    ),
 ]
 
 tok = Tokenizer.from_file(str(TOKENIZER))

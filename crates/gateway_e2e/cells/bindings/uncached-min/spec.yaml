@@ -1,0 +1,15 @@
+# A request whose uncached tokens are 1000 or more uses the profile cold;
+# every other request uses warm. The spec keeps no index of cache events,
+# so no worker is known to hold any prefix: a request's uncached tokens
+# are its whole prompt.
+apiVersion: smg.policy/v1
+profiles:
+  cold:
+    pick: round-robin
+  warm:
+    pick: round-robin
+bindings:
+  - match: { model: "*", uncached_tokens: { min: 1000 } }
+    profile: cold
+  - match: { model: "*" }
+    profile: warm

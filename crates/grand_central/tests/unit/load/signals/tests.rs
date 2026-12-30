@@ -1,7 +1,6 @@
 use super::*;
 
 impl SignalCells {
-    /// The cells, row after row.
     #[cfg(feature = "in-process")]
     pub(crate) fn cells(&self) -> &[SignalCell] {
         &self.cells
@@ -13,9 +12,8 @@ const HELD: SignalCell = SignalCell {
     sampled_at_micros: 0,
 };
 
-/// Under a count of `2^32 + 1` a place of 64 bits wraps: left as
-/// handed, the second row's first cell would be read at the place of
-/// the first row's second.
+/// Under a count of `2^32 + 1` a 64-bit place wraps, so the second row's first cell would be read
+/// at the first row's second.
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn a_count_of_signals_past_a_u32_holds_no_signal() {
@@ -50,7 +48,6 @@ fn the_caps_count_stands_and_reads_inside_the_cells_alone() {
         cells.cell(u32::MAX, u16::MAX).is_none(),
         "a column past the count"
     );
-    // The last column under the cap, at the last position.
     assert!(cells.cell(u32::MAX, 63).is_none(), "the last place of all");
     assert!(cells.row(0).is_none(), "a row no cells hold whole");
     assert!(
@@ -71,9 +68,6 @@ fn a_refill_empties_the_cells_keeps_their_room_and_sets_the_count() {
     assert!(cells.cell(1, 2).is_none(), "the old count's third column");
 }
 
-/// A stated value is written at its row's place under its column, and
-/// nowhere a decision may not read it: under another unit than the
-/// column's, out of range, or at a place outside the cells.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_stated_value_is_written_under_its_columns_unit_in_range_inside_the_cells() {
@@ -98,25 +92,17 @@ fn a_stated_value_is_written_under_its_columns_unit_in_range_inside_the_cells() 
         let taken = held.write(&mut cells, position, unit, value, 9);
         assert!(!taken, "{value} {unit} at row {position}");
     }
-    // A column past the cells' count of signals names no cell.
     let past = SignalColumn::new("past", "tokens", 2, None);
     assert!(!past.write(&mut cells, 0, "tokens", 1.0, 9));
     assert_eq!(valued(&cells), 1, "none of them was written");
-    // The bound itself is in range, at either sign.
     assert!(held.write(&mut cells, 0, "tokens", 1e15, 9));
     assert!(held.write(&mut cells, 1, "tokens", -1e15, 9));
-    // Blank again, over fewer rows: no value stays, and the room does.
     let room = cells.cells_mut().capacity();
     cells.blank(2, 2);
     assert!(cells.fits(2) && valued(&cells) == 0);
     assert_eq!(cells.cells_mut().capacity(), room);
 }
 
-/// A told report's value is read by its column, with its own sample
-/// instant and at any age. The third signal ends past a millisecond at
-/// a decision, whose read of the same cells passes the value over. A
-/// cell with no value reads none. So does a column past the report's
-/// cells, as every column is under a report that states no value.
 #[test]
 fn a_told_value_is_read_by_its_column_with_its_instant_at_any_age() {
     let cell = |value, sampled_at_micros| SignalCell {
@@ -146,9 +132,6 @@ fn a_told_value_is_read_by_its_column_with_its_instant_at_any_age() {
     }
 }
 
-/// Two reports' values are equal cell by cell: each value by its bits,
-/// so the empty cell equals itself and the two zeros differ, and each
-/// sample instant. A report of fewer cells is another report.
 #[test]
 fn two_reports_values_are_equal_by_each_cells_bits_and_instant() {
     let cell = |value, sampled_at_micros| SignalCell {
@@ -182,11 +165,6 @@ fn the_default_cells_hold_no_signal() {
     assert!(cells.cell(0, 0).is_none());
 }
 
-/// A sum reads each term under that term's own maximum age, whatever its
-/// count of terms: none, one, the most of a short sum, one more, and as
-/// many as a document may declare. A value sampled at exactly its term's
-/// maximum age is read. One sampled a microsecond earlier adds nothing,
-/// and the sum is not whole.
 #[test]
 fn a_sum_of_any_length_reads_each_term_under_its_own_maximum_age() {
     const NOW: u64 = 1_000_000;
@@ -199,8 +177,6 @@ fn a_sum_of_any_length_reads_each_term_under_its_own_maximum_age() {
     }
     let row = Candidate::default();
     for count in [0, 1, SHORT_SUM, SHORT_SUM + 1, MAX_SIGNALS] {
-        // The term at `at` ends past `at + 1` milliseconds and prices its
-        // value at `at + 1`.
         let terms: Vec<SignalTerm> = (0..count)
             .map(|at| {
                 let ends = Some(at as u32 + 1);

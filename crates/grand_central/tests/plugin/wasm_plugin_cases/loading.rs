@@ -1,7 +1,3 @@
-//! What loads and what is refused: the guests' canonical layout, both worlds,
-//! the imports and exports a load turns away, the ABI's pin and range, and
-//! the sandbox's caps on memory and tables.
-
 use std::sync::Arc;
 
 use smg_grand_central::{
@@ -18,12 +14,8 @@ use crate::{
     the_close_rebuilt, tried, INIT_FRAME, TRIES,
 };
 
-/// Loads `spec` and returns what the load said. Its `init` ends at a
-/// deadline on the wall clock, so a runner that holds the loading thread for
-/// the init frame has the host end an `init` that did nothing. Such a load
-/// is made again, [`TRIES`] loads at most: its thread was off the CPU half
-/// the frame. A guest that spends the frame itself has the CPU, and its load
-/// ends here as it did.
+/// A load whose `init` was interrupted while its thread was off the CPU for half the init frame or
+/// more is made again, at most `TRIES` loads.
 fn load_unheld(runtime: &Arc<Runtime>, spec: PluginSpec) -> Result<Arc<Plugin>, LoadError> {
     let mut loads = 0;
     loop {
@@ -64,8 +56,8 @@ fn both_worlds_load_and_the_load_instantiates_on_the_applying_thread() {
     );
     assert_eq!(record.world(), World::Record);
     assert_eq!(packed.world(), World::Packed);
-    assert_eq!(record.abi(), Abi::V1_2);
-    assert_eq!(packed.abi(), Abi::V1_2);
+    assert_eq!(record.abi(), Abi::V1_3);
+    assert_eq!(packed.abi(), Abi::V1_3);
     assert!(record.is_warm() && packed.is_warm());
     assert_eq!(record.stats().instantiations, 1);
     assert_eq!(record.name(), "record");
@@ -114,10 +106,8 @@ fn a_component_of_another_world_has_no_policy_world() {
 
 #[test]
 fn a_component_with_an_async_export_is_refused_at_its_compile() {
-    // The runtime's own engine keeps no state for concurrent calls, so a
-    // component that needs the async component support does not compile. An
-    // engine that kept it would compile this one, and the loader would
-    // refuse it later, for having no policy world.
+    // The runtime's engine keeps no state for concurrent calls, so a component needing async
+    // component support fails to compile.
     let needs_it = wat::parse_str(
         r#"(component
             (core module $m
@@ -137,17 +127,21 @@ fn a_component_with_an_async_export_is_refused_at_its_compile() {
 fn the_abi_pin_the_memory_floor_the_init_failure_and_bad_bytes_are_refused() {
     let runtime = runtime();
     let mut pinned = spec("pinned", guest::record_guest(), mode::LEAST_IN_FLIGHT);
-    pinned.abi = Some(Abi::of(1, 3));
+    pinned.abi = Some(Abi::V1_2);
     let err = Plugin::load(&runtime, pinned).expect_err("refused");
     assert!(
         matches!(
             err,
             LoadError::AbiPin {
-                found: Abi::V1_2,
+                found: Abi::V1_3,
                 ..
             }
         ),
         "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "plugin pinned: targets smg:policy@1.3; the spec pins abi 1.2"
     );
 
     let mut no_memory = spec("tiny", guest::record_guest(), mode::LEAST_IN_FLIGHT);
@@ -218,9 +212,6 @@ fn the_memory_cap_is_the_specs_and_a_growth_past_it_traps() {
     );
 }
 
-/// The sandbox is one linear memory under the cap and tables of a bounded
-/// size: a second memory is refused at instantiation, a table grown past the
-/// cap traps.
 #[test]
 fn a_second_memory_and_a_table_past_the_cap_are_refused() {
     let runtime = runtime();
@@ -269,25 +260,27 @@ fn a_second_memory_and_a_table_past_the_cap_are_refused() {
     assert!(matches!(err, LoadError::Trap { .. }), "{err}");
 }
 
-/// A module built against an older minor of the world is refused by the
-/// host's range, both versions named, before anything of it is linked, in
-/// either world. Its shapes are today's here, so nothing but its version
-/// stops it.
 #[test]
 fn a_module_of_an_older_minor_is_refused_by_the_range() {
     let runtime = runtime();
     for world in ["policy", "policy-packed"] {
-        let older = spec(
-            "older",
-            guest::older_minor_guest(world),
-            mode::LEAST_IN_FLIGHT,
-        );
-        let err = Plugin::load(&runtime, older).expect_err("refused");
-        assert!(matches!(err, LoadError::Abi { .. }), "{world}: {err}");
-        assert_eq!(
-            err.to_string(),
-            "plugin older: targets smg:policy@1.1.0; this host accepts 1.2",
-            "{world}"
-        );
+        for pin in [None, Some(Abi::V1_2)] {
+            let mut older = spec(
+                "older",
+                guest::older_minor_guest(world),
+                mode::LEAST_IN_FLIGHT,
+            );
+            older.abi = pin;
+            let err = Plugin::load(&runtime, older).expect_err("refused");
+            assert!(
+                matches!(err, LoadError::Abi { .. }),
+                "{world}, {pin:?}: {err}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "plugin older: targets smg:policy@1.2.0; this host accepts 1.3",
+                "{world}, {pin:?}"
+            );
+        }
     }
 }

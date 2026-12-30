@@ -1,6 +1,3 @@
-//! Encode cache integration tests: the exact-match and prefix caches, their correctness and their
-//! parity with the uncached encoder.
-
 use std::io::{BufRead, BufReader};
 
 use serde_json::Value;
@@ -9,10 +6,6 @@ mod l0_exact_cache_parity;
 mod l1_prefix_cache_parity;
 mod tokenizer_cache_correctness_test;
 
-/// The recorded render prompts under `<root>/<name>/render/*.jsonl` (the
-/// `reference.text` field of each line), about `limit` of them spread over
-/// the files (at least one line read per file); none when the directory is
-/// missing.
 fn prompts(root: &str, name: &str, limit: usize) -> Vec<String> {
     let dir = std::path::Path::new(root).join(name).join("render");
     let mut files: Vec<_> = std::fs::read_dir(&dir)

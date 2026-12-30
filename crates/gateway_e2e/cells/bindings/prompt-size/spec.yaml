@@ -1,0 +1,13 @@
+# A request of 4096 prompt tokens or more uses the profile long; every other
+# request uses short. A text prompt is sized by its bytes over four.
+apiVersion: smg.policy/v1
+profiles:
+  long:
+    pick: round-robin
+  short:
+    pick: round-robin
+bindings:
+  - match: { model: "*", prompt_tokens: { min: 4096 } }
+    profile: long
+  - match: { model: "*" }
+    profile: short

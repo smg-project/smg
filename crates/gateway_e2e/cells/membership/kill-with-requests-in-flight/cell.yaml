@@ -1,0 +1,110 @@
+shows: A worker killed with two background responses in flight gives its two places in the load limit back, and the request held behind that limit is placed on the survivor.
+
+not_under:
+  - file: not-under-reported-load.yaml
+    why: Counted by its load report, a dead worker's two requests stay counted, so `waiting` gets its turn only when one of the survivor's own requests ends.
+
+gateway:
+  # The breaker opens at the first response that fails with its worker. With
+  # the default of ten failures the dead worker, which has nothing in flight,
+  # stays in the pick, and `waiting` is sent to it (#13439). Once that is
+  # fixed, the cell drops these flags.
+  # One runtime thread: the failed attempt charges the breaker before `waiting` runs its pick.
+  args: [--cb-failure-threshold, "1", --runtime-worker-threads, "1"]
+
+workers:
+  # One decode pass every 250 ms: a request of N output tokens runs N passes.
+  - name: a
+    wire: grpc
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+  - name: b
+    wire: grpc
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # A background response is answered at once, as queued, and runs on its
+  # worker behind that answer. An open request that its worker's death ends
+  # fails its cell, and no step reads how a background response ended.
+  # 48 passes of 250 ms: each of the four runs 12 seconds. Each leaves when
+  # the gateway counts the one before, so the fewest requests in flight give
+  # each worker two.
+  - send:
+      as: standing-1
+      path: /v1/responses
+      body: &standing { model: mock-model, input: hello, background: true, max_output_tokens: 48 }
+  - until:
+      metric: { name: smg_worker_requests_active, is: 1 }
+  - send: { as: standing-2, path: /v1/responses, body: *standing }
+  - until:
+      metric: { name: smg_worker_requests_active, is: 2 }
+  - send: { as: standing-3, path: /v1/responses, body: *standing }
+  - until:
+      metric: { name: smg_worker_requests_active, is: 3 }
+  - send: { as: standing-4, path: /v1/responses, body: *standing }
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 2 }
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${b}" }, is: 2 }
+  # Each worker's own report states its two: the spec beside this one counts
+  # them there.
+  - until:
+      report_read: { worker: a, running: 2 }
+  - until:
+      report_read: { worker: b, running: 2 }
+  # The load limit counts both workers, each at its two of two.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 2 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 1 }
+  # Bulk is band -100, which the queue holds. It stays held while the four
+  # run, so no request reaches `a` while the kill reads its count.
+  - send:
+      as: waiting
+      path: /v1/responses
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, input: hello, background: true, max_output_tokens: 8 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  - kill: a
+  # The gateway's own count of the requests on the dead worker.
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 0 }
+  # `waiting` has its turn. Under the spec beside this one it waits until the
+  # first of the survivor's two ends, twelve seconds in.
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+      within_ms: 20000
+  # The load limit counts the dead worker no more.
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  # The survivor's three have ended: nothing runs behind the script's end.
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${b}" }, is: 0 }
+      within_ms: 30000
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers: { of: standing-1, status: 200 }
+  - answers: { of: standing-2, status: 200 }
+  - answers: { of: standing-3, status: 200 }
+  - answers: { of: standing-4, status: 200 }
+  # It reached a worker once, and `b` is the only one left. The room that gave
+  # its turn was the dead worker's: a load limit caps no single worker, so `b`
+  # runs it beside its own two.
+  - answers: { of: waiting, status: 200, attempts: 1 }
+  - received: { a: 2, b: 3 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "-100", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "-100", end: turn }
+      is: 1
+  # The ticket waited under five seconds: its turn came with the dead
+  # worker's places, not with the survivor's eleven seconds later.
+  - metric:
+      name: smg_policy_admission_wait_seconds_bucket
+      labels: { admission: gate, le: "5" }
+      is: 1

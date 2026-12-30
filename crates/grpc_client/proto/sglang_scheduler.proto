@@ -634,6 +634,10 @@ message GetLoadsResponse {
 
   // Aggregate metrics across all DP ranks
   AggregateMetrics aggregate = 5;
+
+  // True when `dp_rank_count` states the servicer's managed rank width over
+  // real snapshots rather than a legacy `len(loads)` or placeholder rows.
+  bool dp_rank_count_verified = 6;
 }
 
 message SchedulerLoad {
@@ -668,12 +672,18 @@ message SchedulerLoad {
   // measurement; absent if unknown or stale. Numbered 18 (the next free
   // number) so the existing field numbers stay stable.
   optional double prefill_throughput = 18;
+  // Active KV occupancy, absent when unknown. A confirmed idle rank can
+  // report zero while retaining cached KV.
+  optional double active_token_usage = 19;
   // Values the engine reports by name, as a pushed record carries them
   // (smg.grpc.common.EngineLoad.values, under the same field number). An
   // answer's list is that answer's alone: a name it leaves out says nothing
   // about that value. A value's age_ms is its sample's age as the answer is
   // made. An old worker's answer has no list and states no value.
   repeated smg.grpc.common.NamedValue values = 24;
+  // True only for a rank the servicer zero-filled before its first snapshot.
+  // Older servicers omit this field. An idle reading alone implies nothing.
+  bool is_placeholder = 25;
 }
 
 message MemoryMetrics {

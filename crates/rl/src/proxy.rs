@@ -8,23 +8,21 @@ use std::{
 use axum::{
     body::Bytes,
     extract::{Path, RawQuery, State},
-    http::{
-        header::{AUTHORIZATION, CONTENT_TYPE},
-        HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
-    },
+    http::{header::CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
-use openai_protocol::rl::RlCallOutcome;
+use openai_protocol::{rl::RlCallOutcome, worker::ConnectionMode};
 use serde_json::Value;
 use tracing::info;
 
 use crate::{
     calls::{route_answer, CallFailure, RlControlCalls},
-    discovery::enum_str,
+    discovery::{enum_str, merged_labels},
     error::RlError,
     metrics::{op_label, record_control_call},
     path::{passthrough_query, validate_engine_path},
+    selector::Selector,
     state::RlState,
     view::RlWorkerInfo,
 };
@@ -86,11 +84,8 @@ impl ProxyRequest {
     }
 }
 
-/// JSON when the content type says JSON and the bytes parse; otherwise text,
-/// capped at `BODY_CAP`. When `truncated_by_read` is true, the bytes were
-/// already cut off while reading the response stream, so JSON parsing is
-/// skipped (the bytes are not valid JSON by construction) and the result is
-/// always reported truncated.
+/// When `truncated_by_read` is true the bytes were cut off while reading, so JSON parsing is
+/// skipped and the result is always reported truncated.
 pub(crate) fn parse_body(
     content_type: Option<&HeaderValue>,
     bytes: &[u8],
@@ -118,7 +113,6 @@ pub(crate) fn parse_body(
     )
 }
 
-/// The worker has nowhere to send control calls, or nothing to send them with.
 fn no_control_endpoint(worker: &RlWorkerInfo, message: &str) -> RlError {
     RlError::NoControlEndpoint {
         worker_id: worker.id.clone(),
@@ -128,6 +122,21 @@ fn no_control_endpoint(worker: &RlWorkerInfo, message: &str) -> RlError {
     }
 }
 
+fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
+    selected.url == live.url
+        && selected.base_url == live.base_url
+        && selected.api_key == live.api_key
+        && selected.model_id == live.model_id
+        && selected.runtime == live.runtime
+        && selected.worker_type == live.worker_type
+        && selected.connection_mode == live.connection_mode
+        && selected.is_dp_aware == live.is_dp_aware
+        && selected.dp_size == live.dp_size
+        && selected.labels == live.labels
+        && selected.control_url == live.control_url
+        && selected.control_dial_url == live.control_dial_url
+}
+
 /// Send `req` to `worker`. `Err` only for transport failures; an upstream
 /// 4xx/5xx is a successful proxy with that status in the outcome.
 pub async fn call_worker(
@@ -135,10 +144,41 @@ pub async fn call_worker(
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
 ) -> Result<RlCallOutcome, RlError> {
-    // Control is independent of the data transport: what matters is that the
-    // gateway knows an HTTP control endpoint and has a client to reach it, or,
-    // without one, that the worker's engine connection carries the calls.
-    let Some(base) = worker.control_url.as_deref() else {
+    call_worker_matching(state, worker, req, None).await
+}
+
+/// The selector is re-evaluated against the live worker at slot admission, so selector-dependent
+/// health transitions are rejected and unrelated health changes still succeed.
+pub(crate) async fn call_worker_matching(
+    state: &RlState,
+    worker: &RlWorkerInfo,
+    req: &ProxyRequest,
+    selector: Option<&Selector>,
+) -> Result<RlCallOutcome, RlError> {
+    // Re-read the worker at concurrency-slot admission so queued fan-out calls never use a stale
+    // TLS policy or a worker whose endpoint, labels or selector match changed.
+    let live = state.view.get(&worker.id).ok_or_else(|| {
+        no_control_endpoint(
+            worker,
+            "worker was removed from the registry before the control call started",
+        )
+    })?;
+    if !same_selected_target(worker, &live) {
+        return Err(no_control_endpoint(
+            worker,
+            "worker configuration or labels changed while the control call was queued",
+        ));
+    }
+    if let Some(sel) = selector {
+        if !sel.matches(&merged_labels(&live)) {
+            return Err(no_control_endpoint(
+                worker,
+                "worker no longer matches the fan-out selector",
+            ));
+        }
+    }
+    let worker = &live;
+    let Some(control_url) = worker.control_url.as_deref() else {
         if let Some(calls) = &worker.control_calls {
             return call_over_engine_connection(state, worker, calls.as_ref(), req).await;
         }
@@ -153,10 +193,10 @@ pub async fn call_worker(
             &format!("no HTTP client for the control endpoint: {e}"),
         )
     })?;
-    let url = req.url_for(base);
-    // The worker's client carries the gateway's request timeout; a refit
-    // can outlive it, so the control deadline is set per request, as the
-    // gateway's own flush/profile admin calls do.
+    let dial_base = worker.control_dial_url.as_deref().unwrap_or(control_url);
+    let url = req.url_for(dial_base);
+    // The worker's client carries the gateway's request timeout, which a refit can outlive, so the
+    // control deadline is set per request.
     let mut builder = client
         .request(req.method.clone(), &url)
         .timeout(Duration::from_secs(state.config.control_timeout_secs));
@@ -167,7 +207,15 @@ pub async fn call_worker(
         builder = builder.header(name.clone(), value.clone());
     }
     if let Some(key) = &worker.api_key {
-        builder = builder.header(AUTHORIZATION, format!("Bearer {key}"));
+        if worker.connection_mode == ConnectionMode::Grpc
+            && !reqwest::Url::parse(&url).is_ok_and(|target| target.scheme() == "https")
+        {
+            return Err(no_control_endpoint(
+                worker,
+                "a gRPC worker with an API key requires an HTTPS control URL",
+            ));
+        }
+        builder = builder.bearer_auth(key);
     }
     if !req.body.is_empty() {
         builder = builder.body(req.body.clone());
@@ -199,8 +247,6 @@ pub async fn call_worker(
     };
     let status = response.status().as_u16();
     let content_type = response.headers().get(CONTENT_TYPE).cloned();
-    // Bounded streaming read: stop once BODY_CAP bytes are collected instead
-    // of buffering an unbounded upstream body.
     let mut collected: Vec<u8> = Vec::new();
     let mut truncated_by_read = false;
     loop {
@@ -249,18 +295,13 @@ pub async fn call_worker(
     );
     info!(
         target: "smg_rl",
-        worker_id = %worker.id, url = %worker.url, control_url = %base,
+        worker_id = %worker.id, url = %worker.url, control_url = %control_url,
         method = %req.method, path = %req.path, status,
         latency_ms = outcome.latency_ms, "rl.proxy"
     );
     Ok(outcome)
 }
 
-/// Send `req` to `worker` as a control call on its engine connection: the
-/// route is the method, its JSON body (a map, or nothing) the argument, and
-/// the ranks' replies come back in the route's own shape (see
-/// [`route_answer`]). The connection carries the engine's POST operations
-/// only: any other method, or a route below one segment, has no call.
 async fn call_over_engine_connection(
     state: &RlState,
     worker: &RlWorkerInfo,
@@ -277,9 +318,8 @@ async fn call_over_engine_connection(
             ),
         ));
     }
-    // An empty object is the route's defaults, as no body is (callers send
-    // `{}` to the routes whose framework requires a JSON body), so it is a
-    // call without an argument.
+    // An empty object means the route's defaults, as no body does (callers send `{}` where the
+    // framework requires a JSON body), so it is a call without an argument.
     let body = if req.body.is_empty() {
         None
     } else {
@@ -317,8 +357,6 @@ async fn call_over_engine_connection(
                 message,
             });
         }
-        // The connection cannot carry the call: the same answer as a worker
-        // without a control endpoint, with the engine's reason and the way out.
         Err(CallFailure::Unsupported(message)) => {
             return Err(no_control_endpoint(
                 worker,

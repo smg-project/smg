@@ -1,5 +1,3 @@
-//! The exposure: what a row reveals to its plugin, and what it withholds.
-
 use smg_grand_central::{
     document::Needs,
     engine::{Header, Identity},
@@ -71,10 +69,6 @@ fn the_exposure_withholds_what_the_row_does_not_reveal() {
     );
 }
 
-/// A plugin's picker stands across a later document that changes the
-/// view's header list alone. Its row exposes the first place, so behind
-/// the new list the picker is shown the header that stands first there. A
-/// picker built anew from the later document is shown the same.
 #[test]
 fn a_picker_kept_across_a_new_header_list_is_shown_its_rows_place() {
     use std::sync::Arc;
@@ -109,8 +103,6 @@ fn a_picker_kept_across_a_new_header_list_is_shown_its_rows_place() {
         spec.expect("the stages hold the picker")
     };
     let candidates = pool(4);
-    // What the plugin is shown of a request that carries two headers, each
-    // stated by its place in the list of the document it is decided under.
     let shown = |spec: &AppliedSpec| {
         let carried = [("x-a", "one"), ("x-b", "two")];
         let stated = |(name, at): (&str, u8)| {
@@ -156,9 +148,6 @@ fn a_picker_kept_across_a_new_header_list_is_shown_its_rows_place() {
     assert_eq!(shown(&anew), first("two"), "a picker built anew");
 }
 
-/// A frame carries the request's block hashes to a plugin whose row
-/// declares them, in either form, and none to one whose row declares
-/// neither: a prompt's length sizes no frame of a plugin that reads none.
 #[test]
 fn a_frame_carries_block_hashes_to_a_row_that_declares_them_alone() {
     let runtime = runtime();
@@ -191,9 +180,6 @@ fn a_frame_carries_block_hashes_to_a_row_that_declares_them_alone() {
     assert_eq!(sent("reads-text", text), hashes);
 }
 
-/// A lease on the lifecycle carries the session's value, and a request
-/// shows the same value in the hash form, so a plugin matches the two: a
-/// row that withholds the session key withholds both.
 #[test]
 fn a_lease_and_its_request_show_one_session_value_or_none() {
     let mut keyed = facts(1);
@@ -203,7 +189,6 @@ fn a_lease_and_its_request_show_one_session_value_or_none() {
     let value = lease.session.get();
     assert_ne!(value, 0, "a keyed request has a session");
     let runtime = runtime();
-    // The session as the request's frame and as the lease's event show it.
     let shown_under = |name: &str, session_key: Reveal| {
         let served = TestPlugin::serve();
         let mut spec = spec(&served, name);
@@ -237,8 +222,6 @@ fn a_lease_and_its_request_show_one_session_value_or_none() {
     );
 }
 
-/// A row printed in its debug form writes none of its PEMs: one of them
-/// is the private key.
 #[test]
 fn a_printed_row_withholds_its_pems() {
     let pems: [&[u8]; 3] = [b"AUTHORITY", b"CERTIFICATE", b"PRIVATE"];
@@ -257,7 +240,6 @@ fn a_printed_row_withholds_its_pems() {
     let printed = format!("{row:?}");
     assert!(printed.contains("plugin.example"), "{printed}");
     for pem in pems {
-        // A byte vector prints as its numbers between brackets.
         let numbers = format!("{pem:?}");
         assert!(
             !printed.contains(&numbers[1..numbers.len() - 1]),

@@ -1,5 +1,3 @@
-//! Fan a proxied engine call out to every worker matching a selector.
-
 use std::{sync::Arc, time::Instant};
 
 use axum::{
@@ -18,7 +16,7 @@ use crate::{
     discovery::{collapse, merged_labels},
     error::RlError,
     metrics::record_fanout,
-    proxy::{call_worker, ProxyRequest},
+    proxy::{call_worker_matching, ProxyRequest},
     selector::Selector,
     state::RlState,
     view::{RlWorkerInfo, RlWorkerView},
@@ -38,8 +36,7 @@ pub fn resolve_targets(view: &dyn RlWorkerView, selector: &Selector) -> Vec<RlWo
         .collect()
 }
 
-/// HTTP status of a fan-out envelope. Partial success is never reported
-/// as success.
+/// 200 when no target of the fan-out failed, else 207 Multi-Status.
 pub fn fanout_status(report: &RlFanoutResponse) -> StatusCode {
     if report.failed.is_empty() {
         StatusCode::OK
@@ -48,17 +45,26 @@ pub fn fanout_status(report: &RlFanoutResponse) -> StatusCode {
     }
 }
 
-/// Run `req` against every target with bounded concurrency on the current
-/// task (no spawn: a client disconnect cancels outstanding engine calls).
+/// Runs on the current task, not spawned, so a client disconnect cancels outstanding engine calls.
 pub async fn run_fanout(
     state: &RlState,
     targets: Vec<RlWorkerInfo>,
     req: &ProxyRequest,
 ) -> RlFanoutResponse {
+    run_fanout_with_selector(state, targets, req, None).await
+}
+
+/// The selector is re-evaluated against each live worker at concurrency-slot admission.
+pub async fn run_fanout_with_selector(
+    state: &RlState,
+    targets: Vec<RlWorkerInfo>,
+    req: &ProxyRequest,
+    selector: Option<&Selector>,
+) -> RlFanoutResponse {
     let total = targets.len();
     let outcomes: Vec<(RlWorkerInfo, Result<RlCallOutcome, RlError>)> = stream::iter(targets)
         .map(|w| async move {
-            let r = call_worker(state, &w, req).await;
+            let r = call_worker_matching(state, &w, req, selector).await;
             (w, r)
         })
         .buffer_unordered(state.config.fanout_concurrency.max(1))
@@ -135,7 +141,7 @@ pub(crate) async fn fanout_handler(
         record_fanout("no_match", started.elapsed());
         return RlError::NoWorkersMatch(selector.source().to_string()).into_response();
     }
-    let report = run_fanout(&state, targets, &req).await;
+    let report = run_fanout_with_selector(&state, targets, &req, Some(&selector)).await;
     let elapsed = started.elapsed();
     record_fanout(
         if report.failed.is_empty() {

@@ -1,0 +1,8 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "bindings[1].plan"
+  - "a plan chosen by a fact of the request"
+  - "it differs from that of bindings[0], which takes requests of the same model"

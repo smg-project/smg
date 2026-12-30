@@ -52,9 +52,8 @@ GATEWAY_ADDRESSES="${GATEWAY_ADDRESSES:-}"
 SMG_ADMIN_PORT="${SMG_ADMIN_PORT:-30001}"
 CONFORMANCE_PROFILES="${CONFORMANCE_PROFILES:-GATEWAY-HTTP}"
 # Use `-` (not `:-`) so callers can explicitly pass SUPPORTED_FEATURES="" for
-# profile-core-only conformance runs (the suite is then given `Gateway`, since
-# nothing writes the GatewayClass's status.supportedFeatures yet).
-SUPPORTED_FEATURES="${SUPPORTED_FEATURES-BackendTLSPolicy}"
+# profile-core-only conformance runs (the suite is then given `Gateway`).
+SUPPORTED_FEATURES="${SUPPORTED_FEATURES-BackendTLSPolicy,GatewayFrontendClientCertificateValidation}"
 CONFORMANCE_TEST_REGEX="${CONFORMANCE_TEST_REGEX:-TestConformance}"
 CONFORMANCE_TIMEOUT="${CONFORMANCE_TIMEOUT:-30m}"
 REPORT_OUTPUT="${REPORT_OUTPUT:-}"
@@ -190,7 +189,9 @@ if [ "${SKIP_DEPLOY}" != "1" ]; then
   fi
   WATCH_ARGS=("--gateway-watch-secrets")
   case ",${SUPPORTED_FEATURES}," in
-    *,BackendTLSPolicy,*) WATCH_ARGS+=("--gateway-watch-backend-tls") ;;
+    *,BackendTLSPolicy,*|*,GatewayFrontendClientCertificateValidation,*)
+      WATCH_ARGS+=("--gateway-watch-backend-tls")
+      ;;
   esac
   # A rebuilt image keeps the same tag, so roll the pods on a new image ID;
   # otherwise `helm upgrade` renders an identical pod template and a re-run
@@ -258,10 +259,6 @@ if [ "${SKIP_DEPLOY}" != "1" ]; then
     CREATE_GATEWAY_CLASS=false
     GATEWAY_INDEX=$((GATEWAY_INDEX + 1))
   done
-  if [ "${GATEWAY_INDEX}" = "0" ]; then
-    echo "error: GATEWAY_NAMES is empty" >&2
-    exit 1
-  fi
 
   echo "==> Waiting for GatewayClass '${GATEWAY_CLASS_NAME}' to be Accepted"
   if ! kubectl wait --for=condition=Accepted "gatewayclass/${GATEWAY_CLASS_NAME}" --timeout=60s; then
@@ -280,8 +277,7 @@ CONFORMANCE_ARGS=(
   "--gateway-class=${GATEWAY_CLASS_NAME}"
   "--conformance-profiles=${CONFORMANCE_PROFILES}"
 )
-# An empty value would make the suite read the GatewayClass's
-# status.supportedFeatures, which nothing writes yet; name the core feature.
+# Fall back to `Gateway` when callers explicitly pass SUPPORTED_FEATURES="".
 CONFORMANCE_ARGS+=("--supported-features=${SUPPORTED_FEATURES:-Gateway}")
 # The suite deletes its base namespaces at the end, and with them the chart's
 # Role, RoleBinding and Lease in GATEWAY_NAMESPACE. Keep them when the cluster

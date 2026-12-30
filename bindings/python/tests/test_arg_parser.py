@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from smg.launch_router import RouterArgs, parse_router_args
+from smg.launch_router import CustomHelpFormatter, RouterArgs, parse_router_args
 from smg.router import Router, backend_from_str, policy_from_str
 from smg.smg_rs import (
     BackendType,
@@ -856,7 +856,7 @@ class TestParseRouterArgs:
         defaults = parse_router_args([])
         assert defaults.cache_boundaries == []
         assert defaults.cache_index == "tree"
-        assert defaults.cache_ttl_secs == 180
+        assert defaults.cache_ttl_secs is None
 
     def test_parse_worker_overload_args(self):
         """Both overload flags round-trip, and both default as the Rust CLI does.
@@ -969,7 +969,16 @@ class TestParseRouterArgs:
 
         defaults = parse_router_args([])
         assert defaults.worker_overload_shed is False
-        assert defaults.zmq_startup_timeout_secs == 3600
+        assert defaults.zmq_startup_timeout_secs is None
+        assert (
+            parse_router_args(["--zmq-startup-timeout-secs", "3600"]).zmq_startup_timeout_secs
+            == 3600
+        )
+        assert (
+            _prefixed(["--router-zmq-startup-timeout-secs", "3600"]).zmq_startup_timeout_secs
+            == 3600
+        )
+        assert _prefixed([]).zmq_startup_timeout_secs is None
         assert defaults.worker_stall_secs == 2
         assert defaults.worker_wedge_secs == 3
         assert defaults.worker_stale_secs == 15
@@ -982,6 +991,33 @@ class TestParseRouterArgs:
         assert defaults.selection_accounting_ttl_ms == 0
         assert defaults.balance_prefix_margin_tokens == 0
         assert defaults.balance_uncached_credit is False
+
+    @pytest.mark.parametrize("use_prefix", [False, True])
+    def test_zmq_startup_timeout_help_omits_none_default(self, use_prefix):
+        """CustomHelpFormatter must not append (default: None) after (default: 3600)."""
+        prefix = "--router-" if use_prefix else "--"
+        parser = argparse.ArgumentParser(
+            formatter_class=lambda prog: CustomHelpFormatter(prog, width=10_000)
+        )
+        RouterArgs.add_cli_args(parser, use_router_prefix=use_prefix)
+        help_text = parser.format_help()
+        match = re.search(
+            rf"^\s+{re.escape(prefix)}zmq-startup-timeout-secs\b.*?(?=\n\s+--|\Z)",
+            help_text,
+            re.MULTILINE | re.DOTALL,
+        )
+        assert match is not None
+        section = match.group(0)
+        assert "(default: 3600)" in section
+        assert "(default: None)" not in section
+
+        omitted = RouterArgs.from_cli_args(parser.parse_args([]), use_router_prefix=use_prefix)
+        assert omitted.zmq_startup_timeout_secs is None
+        explicit = RouterArgs.from_cli_args(
+            parser.parse_args([f"{prefix}zmq-startup-timeout-secs", "3600"]),
+            use_router_prefix=use_prefix,
+        )
+        assert explicit.zmq_startup_timeout_secs == 3600
 
     def test_removed_kv_index_flags_are_refused(self):
         """The deprecated --kv-index, --kv-indexer-ttl-secs and
@@ -1466,6 +1502,12 @@ class TestParseRouterArgs:
                 "/ca/one.pem",
                 "--ca-cert-paths",
                 "/ca/two.pem",
+                "--tls-client-ca-paths",
+                "/client-ca/one.pem",
+                "--tls-client-ca-paths",
+                "/client-ca/two.pem",
+                "--tls-client-auth",
+                "optional",
                 "--mesh-peer-urls",
                 "peer1:39527",
                 "--mesh-peer-urls",
@@ -1501,6 +1543,8 @@ class TestParseRouterArgs:
         assert router_args.request_id_headers == ["x-request-id", "x-trace-id"]
         assert router_args.cors_allowed_origins == ["http://a", "http://b"]
         assert router_args.ca_cert_paths == ["/ca/one.pem", "/ca/two.pem"]
+        assert router_args.tls_client_ca_paths == ["/client-ca/one.pem", "/client-ca/two.pem"]
+        assert router_args.tls_client_auth == "optional"
         assert router_args.mesh_peer_urls == ["peer1:39527", "peer2:39527"]
         assert router_args.prometheus_duration_buckets == [0.1, 0.5]
         assert router_args.control_plane_api_keys == [
@@ -1538,9 +1582,29 @@ class TestParseRouterArgs:
         assert router_args.worker_urls == []
         assert router_args.cors_allowed_origins == []
         assert router_args.ca_cert_paths == []
+        assert router_args.tls_client_ca_paths == []
         assert router_args.mesh_peer_urls == []
         assert router_args.control_plane_api_keys == []
         assert router_args.jwt_role_mapping == {}
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["--tls-client-ca-paths"],
+            [
+                "--tls-cert-path",
+                "server.crt",
+                "--tls-key-path",
+                "server.key",
+                "--tls-client-ca-paths",
+            ],
+            ["--tls-client-ca-paths", "--port", "8080"],
+        ],
+    )
+    def test_tls_client_ca_paths_rejects_empty_flag(self, argv):
+        """Bare --tls-client-ca-paths must fail parsing rather than disabling mTLS."""
+        with pytest.raises(SystemExit):
+            parse_router_args(argv)
 
     def test_prefixed_repeated_selector_accumulates(self):
         """Repeated --router-selector occurrences accumulate in prefixed mode."""
@@ -1997,6 +2061,12 @@ class TestHelpGroups:
         groups = self.options_by_group()
         assert flag in groups["Worker Configuration"], f"{flag} is listed under another heading"
         assert flag not in groups["PD/EPD Disaggregation"]
+
+
+def test_http2_connection_window_default_and_override():
+    assert parse_router_args([]).http2_connection_window_bytes is None
+    args = parse_router_args(["--http2-connection-window-bytes", "8388608"])
+    assert args.http2_connection_window_bytes == 8 * 1024 * 1024
 
 
 class TestConnectionTimeouts:
@@ -2468,8 +2538,8 @@ class TestSecretSources:
 
     def test_the_binding_reads_a_key_file_and_refuses_a_key_given_twice(self, tmp_path):
         """A RouterArgs naming a key file alone is taken: the binding reads the
-        file as the CLI does. A key beside its file is refused as given twice,
-        by the two keywords; no refusal carries a key."""
+        file as the CLI does. A key beside a file holding another is refused
+        by the file's path; no refusal carries a key."""
         key_file = tmp_path / "api-key"
         key_file.write_text("file-shared-key\n")
         tenants = tmp_path / "tenants"
@@ -2485,7 +2555,7 @@ class TestSecretSources:
                 control_plane_api_keys_file=str(operators),
             )
         )
-        with pytest.raises(ValueError, match=r"^api_key and api_key_file are both given"):
+        with pytest.raises(ValueError, match=r"^api_key_file \S+ no longer holds the api_key"):
             Router.from_args(
                 RouterArgs(worker_urls=worker_urls, api_key="k", api_key_file=str(key_file))
             )
@@ -2865,6 +2935,47 @@ class TestGrandCentral:
         assert keywords["grand_central"] == "on"
         assert keywords["policy_spec"] == "routing.yaml"
 
+    def test_the_two_policy_spec_switches_are_off_by_default(self):
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.print_policy_spec is False
+            assert args.check_policy_spec is False
+
+    def test_the_two_policy_spec_switches_parse(self):
+        assert parse_router_args(["--print-policy-spec"]).print_policy_spec is True
+        checked = parse_router_args(["--policy-spec", "routing.yaml", "--check-policy-spec"])
+        assert checked.check_policy_spec is True
+        assert checked.policy_spec == "routing.yaml"
+
+    @pytest.mark.parametrize(
+        ("line", "said"),
+        [
+            (["--check-policy-spec"], "--check-policy-spec needs --policy-spec FILE"),
+            (
+                ["--print-policy-spec", "--policy-spec", "routing.yaml"],
+                "--print-policy-spec cannot be used with --policy-spec",
+            ),
+            (
+                ["--print-policy-spec", "--check-policy-spec"],
+                "--print-policy-spec cannot be used with --check-policy-spec",
+            ),
+        ],
+    )
+    def test_the_parser_refuses_what_the_cli_refuses_of_the_two_switches(self, line, said, capsys):
+        with pytest.raises(SystemExit) as refused:
+            parse_router_args(line)
+        assert refused.value.code == 2
+        assert said in capsys.readouterr().err
+
+    @pytest.mark.parametrize("switch", ["--router-print-policy-spec", "--router-check-policy-spec"])
+    def test_the_serving_command_takes_neither_switch(self, switch):
+        with pytest.raises(SystemExit):
+            _prefixed([switch])
+
+    def test_the_two_policy_spec_switches_reach_the_native_constructor(self):
+        keywords = _rust_router_kwargs(print_policy_spec=True)
+        assert keywords["print_policy_spec"] is True
+        assert keywords["check_policy_spec"] is False
+
     def test_a_controllers_address_is_unset_by_default(self):
         for args in (RouterArgs(), parse_router_args([])):
             assert args.grand_central_address is None
@@ -2902,6 +3013,45 @@ class TestGrandCentral:
             grand_central_ca_cert_path=root,
         )
         assert keywords["grand_central_ca_cert_path"] == root
+
+    def test_controller_client_cert_and_key_default_parse_and_reach_native(self):
+        cert = "/etc/smg/controller/client.crt"
+        key = "/etc/smg/controller/client.key"
+        for args in (RouterArgs(), parse_router_args([])):
+            assert args.grand_central_client_cert_path is None
+            assert args.grand_central_client_key_path is None
+        defaults = _rust_router_kwargs()
+        assert defaults["grand_central_client_cert_path"] is None
+        assert defaults["grand_central_client_key_path"] is None
+        parsed = parse_router_args(
+            [
+                "--grand-central-client-cert-path",
+                cert,
+                "--grand-central-client-key-path",
+                key,
+            ]
+        )
+        assert parsed.grand_central_client_cert_path == cert
+        assert parsed.grand_central_client_key_path == key
+        prefixed = _prefixed(
+            [
+                "--router-grand-central-client-cert-path",
+                cert,
+                "--router-grand-central-client-key-path",
+                key,
+            ]
+        )
+        assert prefixed.grand_central_client_cert_path == cert
+        assert prefixed.grand_central_client_key_path == key
+        keywords = _rust_router_kwargs(
+            grand_central="on",
+            grand_central_address="controller:30100",
+            grand_central_ca_cert_path="/etc/smg/controller/ca.crt",
+            grand_central_client_cert_path=cert,
+            grand_central_client_key_path=key,
+        )
+        assert keywords["grand_central_client_cert_path"] == cert
+        assert keywords["grand_central_client_key_path"] == key
 
     def test_an_omitted_policy_stays_unset_through_parsing_and_keyword_conversion(self):
         assert parse_router_args([]).policy is None

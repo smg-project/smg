@@ -17,21 +17,25 @@ apiVersion: smg.policy/v1
 generation: 1
 view:
   headers: [x-session-id, x-smg-routing-key]
+  routing_key:
+    sources:
+      - header: x-session-id
+      - header: x-smg-routing-key
 profiles:
   least_load:
     filter: [healthy, not-overloaded, not-tried]
     score:
       - least-load: { kv_pressure_weight: 0.3 }
     pick: best
+sessions:
+  sticky:
+    ttl_s: 600
+    sweep_s: 120
+    assignment: min_load
+    inflight_cap: 2
+    issue_session_id: false
 bindings:
   - match: { model: "*" }
     profile: least_load
-    sessions:
-      sticky_header: x-session-id
-      headers: [x-session-id, x-smg-routing-key]
-      ttl_s: 600
-      sweep_s: 120
-      assignment: min_load
-      inflight_cap: 2
-      issue_session_id: false
+    sessions: sticky
 ```

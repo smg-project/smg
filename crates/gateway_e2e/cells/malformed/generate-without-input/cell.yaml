@@ -1,0 +1,19 @@
+shows: A /generate request with neither text nor input_ids is refused with 400 missing_required_parameter, and reaches no worker.
+
+workers:
+  - name: a
+
+script:
+  - send:
+      as: no-input
+      count: 3
+      path: /generate
+      body: { model: mock-model, sampling_params: { max_new_tokens: 1 } }
+
+expect:
+  # A request with no prompt at all is refused by the request's own check.
+  - answers:
+      of: no-input
+      status: 400
+      code: missing_required_parameter
+  - received: { a: 0 }

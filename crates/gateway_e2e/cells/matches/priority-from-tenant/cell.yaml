@@ -1,0 +1,41 @@
+shows: With no priority header a request's band is its tenant's priority, a header's value comes first, and the match reads the band cut to the tenant's cap.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+
+script:
+  # Counts of 1, 2, 4 and 8: each way of reading the band moves a total.
+  # Gold names no priority: its tenant's 100 is its band.
+  - send: { as: gold, count: 1, headers: { x-smg-tenant-id: gold } }
+  # Silver is no tenant the spec names: it reads `"*"`, which states the
+  # default, 0.
+  - send: { as: silver, count: 2, headers: { x-smg-tenant-id: silver } }
+  # Gold's header states -100, which stands ahead of its tenant's 100.
+  - send:
+      as: gold-bulk
+      count: 4
+      headers: { x-smg-tenant-id: gold, x-smg-priority: bulk }
+  # Silver asks 200 and is cut to its cap, 0.
+  - send:
+      as: silver-system
+      count: 8
+      headers: { x-smg-tenant-id: silver, x-smg-priority: system }
+
+expect:
+  - answers: { of: gold, status: 200 }
+  - answers: { of: silver, status: 200 }
+  - answers: { of: gold-bulk, status: 200 }
+  - answers: { of: silver-system, status: 200 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: raised }
+      is: 1
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rest }
+      is: 14
+  - received: { a: 15 }

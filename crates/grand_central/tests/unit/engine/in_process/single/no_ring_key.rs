@@ -1,24 +1,14 @@
-//! A request that states no key a hash ring places by, at a place whose one
-//! scorer is the ring keyed by a key's own text: one pick decides it, where
-//! its maker says it states no session's key and no client's value.
-
 use super::*;
 use crate::document::spec::{BoundedLoadParams, ConsistentHashParams};
 
-/// A request stated ahead whose maker says whether it states a session's
-/// key and, where it says that word too, whether it states a client's
-/// value, and how many times the engine asked each.
 struct Says<'a> {
     asks: Asks<'a>,
     session: bool,
-    /// None for a maker that says the session's word alone: the client's
-    /// word then answers as the trait's own does.
     client: Option<bool>,
     asked: Cell<(u32, u32)>,
 }
 
 impl<'a> Says<'a> {
-    /// A maker that says the request states neither.
     fn neither(request: Request<'a>, members: &'a PublishedList) -> Self {
         Self::of(request, members, false, Some(false))
     }
@@ -70,13 +60,11 @@ impl LendsLists for Says<'_> {
     }
 }
 
-/// What the one entry answers the request of `says`.
 fn answered_to(engine: &InProcess, says: &Says<'_>) -> Decided {
     let decided = engine.decide_under(GatewayId::LOCAL, says, Instant::now());
     decided.expect("an answer")
 }
 
-/// The whole decision the entry answers the request of `says`: no place.
 fn decided_for(engine: &InProcess, says: &Says<'_>) -> DecideOutcome {
     match answered_to(engine, says) {
         Decided::Whole(decided, _) => decided,
@@ -84,13 +72,11 @@ fn decided_for(engine: &InProcess, says: &Says<'_>) -> DecideOutcome {
     }
 }
 
-/// Where a decision's first target stands in the list.
 fn first_place(decided: &DecideOutcome) -> usize {
     let pick = decided.decision.pick().expect("a pick");
     pick.targets.first().expect("a target").position as usize
 }
 
-/// The `consistent_hashing` preset, and its one profile.
 fn ring() -> PolicySpec {
     let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
     document.generation = 1;
@@ -101,37 +87,81 @@ fn engine_of(document: &PolicySpec) -> InProcess {
     InProcess::new(AppliedSpec::validate(document).expect("the document validates"))
 }
 
-/// Under the `consistent_hashing` preset a request whose maker says it
-/// states no session's key and no client's value is decided by one pick:
-/// the place of a worker of the list, with no request made. Each word is
-/// asked once a decision, the client's behind the session's. The draw is
-/// the calling thread's own: one seed names many workers, and every worker
-/// is drawn over a run.
-#[test]
-fn a_ring_request_with_no_key_is_decided_by_one_pick_with_none_made() {
-    let engine = preset("consistent_hashing");
-    let list = pool(8);
-    let members = PublishedList::new(Arc::clone(&list));
-    let says = Says::neither(request(), &members);
-    let mut picked = [0_u32; 8];
-    for round in 1..=256 {
-        let place = match answered_to(&engine, &says) {
-            Decided::Alone(pick) => pick.place as usize,
-            Decided::Whole(decided, _) => panic!("round {round}: a place, not {decided:?}"),
-        };
-        picked[place] += 1;
-        assert_eq!(says.asked.get(), (round, round), "each word once");
-    }
-    assert_eq!(says.asks.made.get(), 0, "no request is made");
-    assert!(picked.iter().all(|&picks| picks > 0), "{picked:?}");
+fn ring_settings() -> [(&'static str, PolicySpec, bool); 3] {
+    let with_score = |score| {
+        let mut document = ring();
+        let profile = document.profiles.get_mut("consistent_hashing");
+        profile.expect("the ring profile").score = vec![score];
+        document
+    };
+    let disabled = serde_json::from_str(
+        r#"{"consistent-hash":{"weight":2,"session_key_keeps_overloaded_owner":false}}"#,
+    )
+    .expect("a weighted ring");
+    [
+        ("omitted", with_score("consistent-hash".into()), true),
+        ("false", with_score(disabled), false),
+        ("true", ring(), true),
+    ]
 }
 
-/// Draws that all land on workers that are not ready pick nobody: the
-/// request is made and takes the whole pass, where the ring ranks no row
-/// and the picker draws among the workers the filters keep. Its answer is
-/// the one the whole pass gives the same request from a maker that does
-/// not say, field for field. With one worker of 64 ready most requests go
-/// so, and both roads name that worker alone.
+#[test]
+fn a_ring_request_with_no_key_is_decided_by_one_pick_with_none_made() {
+    const SHARE: u32 = 256;
+    for (setting, document, _) in ring_settings() {
+        let engine = engine_of(&document);
+        for workers in [8_u32, 64, 512] {
+            let members = PublishedList::new(pool(workers as usize));
+            let says = Says::neither(request(), &members);
+            let mut picked = vec![0_u32; workers as usize];
+            for round in 1..=workers * SHARE {
+                let answer = answered_to(&engine, &says);
+                assert_eq!(says.asked.get(), (round, round), "{setting}");
+                let Decided::Alone(pick) = answer else {
+                    panic!("{setting} at {workers} workers required a whole decision");
+                };
+                picked[pick.place as usize] += 1;
+            }
+            assert_eq!(says.asks.made.get(), 0, "{setting}");
+            let band = (64 * SHARE * (workers - 1) / workers).isqrt();
+            for (place, count) in picked.into_iter().enumerate() {
+                assert!(
+                    count.abs_diff(SHARE) <= band,
+                    "{setting} at {workers} workers, place {place} got {count}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_ring_overload_setting_applies_only_to_session_keys() {
+    for (setting, document, keeps) in ring_settings() {
+        let engine = engine_of(&document);
+        let list = pool(8);
+        let members = PublishedList::new(Arc::clone(&list));
+        let mut keyed = request();
+        keyed.facts.session_key = Identity::plain("conversation-a");
+        let mut client = request();
+        client.facts.client_key = keyed.facts.ring_key();
+        let session = Says::of(keyed, &members, true, None);
+        let client = Says::of(client, &members, false, Some(true));
+        let owner = first_place(&decided_for(&engine, &session));
+        let client_owner = first_place(&decided_for(&engine, &client));
+        assert_eq!(client_owner, owner, "{setting}");
+        assert!(list[owner].set_overloaded(true), "{setting}");
+        let next = first_place(&decided_for(&engine, &client));
+        assert_ne!(next, owner, "{setting}");
+        assert_eq!(
+            first_place(&decided_for(&engine, &session)),
+            if keeps { owner } else { next },
+            "{setting}"
+        );
+        assert_eq!(session.asked.get(), (2, 0), "{setting}");
+        assert_eq!(client.asked.get(), (2, 2), "{setting}");
+    }
+}
+
 #[test]
 fn ring_draws_that_all_miss_leave_the_request_to_the_whole_pass() {
     let engine = preset("consistent_hashing");
@@ -162,9 +192,6 @@ fn ring_draws_that_all_miss_leave_the_request_to_the_whole_pass() {
     assert_eq!(says.asks.made.get(), whole, "made for the whole pass alone");
 }
 
-/// Over a list no worker of which is ready every draw picks nobody: each
-/// request is asked its two words once, made once and left to the whole
-/// pass, which answers it as it answers a maker that does not say.
 #[test]
 fn a_ring_list_with_nobody_ready_takes_the_whole_pass() {
     let engine = preset("consistent_hashing");
@@ -184,12 +211,6 @@ fn a_ring_list_with_nobody_ready_takes_the_whole_pass() {
     }
 }
 
-/// A maker written before the words exist says neither: its request may
-/// state a key. It is made and decided as before, by the picker's draw
-/// from the decision's seed over the rows the filters keep: one seed names
-/// one worker, the survivors are counted and the alternates named. So is
-/// the request of a maker that says the session's word alone: the
-/// client's word it does not say reads as a value stated.
 #[test]
 fn a_ring_maker_that_does_not_say_is_decided_as_before() {
     let engine = preset("consistent_hashing");
@@ -215,12 +236,6 @@ fn a_ring_maker_that_does_not_say_is_decided_as_before() {
     }
 }
 
-/// A request that states a session's key stays the ring's, and so does one
-/// that states a client's value alone, whatever its maker says of it. The
-/// maker of the first is asked the session's word and no other, the maker
-/// of the second both, and each request is made. Each decision reads as
-/// the same request's does from a maker that does not say, on an engine of
-/// its own: the key's worker, every time.
 #[test]
 fn a_request_that_states_a_key_stays_the_rings() {
     let list = pool(8);
@@ -264,8 +279,6 @@ fn a_request_that_states_a_key_stays_the_rings() {
             "{what}: {places:?}"
         );
     }
-    // The two keys are placed by the ring, not by one draw of a seed: a
-    // request with neither goes elsewhere for some key.
     let engine = preset("consistent_hashing");
     let mut owners = BTreeSet::new();
     for key in 1..=32_u64 {
@@ -280,30 +293,21 @@ fn a_request_that_states_a_key_stays_the_rings() {
     );
 }
 
-/// One pick decides such a request under that one shape of profile alone,
-/// at a place that asks nothing beside it. Under a sessions rule, a shadow,
-/// a health test left out, the prefix form, a bounded load, a second
-/// scorer and another picker the maker is not asked and its request is
-/// made.
 #[test]
 fn no_other_place_of_a_ring_asks_the_maker() {
     let profile = |document: &mut PolicySpec| {
         let profile = document.profiles.get_mut("consistent_hashing");
         profile.expect("the preset's profile").clone()
     };
-    // A rule beside a `routing_key` block takes its key from the block's
-    // sources and names no header of its own.
     let manual = PolicySpec::preset("manual").expect("a built-in preset");
-    let mut rule = manual.bindings[0].sessions.clone().expect("its rule");
-    rule.sticky_header = String::new();
-    rule.headers = Vec::new();
+    let rule = manual.rule(0).cloned().expect("its rule");
     let mut ruled = ring();
-    ruled.bindings[0].sessions = Some(rule);
+    ruled.set_rule(0, Some(rule));
     let mut shadowed = ring();
     let twin = PolicySpec::preset("random").expect("a built-in preset");
     let twin = twin.profiles.into_values().next().expect("its profile");
     shadowed.profiles.insert("twin".into(), twin);
-    shadowed.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    shadowed.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let mut unfiltered = ring();
     let mut changed = profile(&mut unfiltered);
     changed.filter = vec!["healthy".into(), "not-tried".into()];
@@ -324,10 +328,11 @@ fn no_other_place_of_a_ring_asks_the_maker() {
         .insert("consistent_hashing".into(), changed);
     let mut second = ring();
     let mut changed = profile(&mut second);
-    changed.score.push("least-load".into());
+    changed.score = vec!["consistent-hash".into(), "least-load".into()];
     second.profiles.insert("consistent_hashing".into(), changed);
     let mut drawn = ring();
     let mut changed = profile(&mut drawn);
+    changed.score = vec!["consistent-hash".into()];
     changed.pick = "random".into();
     drawn.profiles.insert("consistent_hashing".into(), changed);
     let documents = [
@@ -351,11 +356,6 @@ fn no_other_place_of_a_ring_asks_the_maker() {
     }
 }
 
-/// What the place owes its engine reads as the whole pass's. The document
-/// holds a second place whose picker takes a lease's words, so the short
-/// road's pick is noted and takes its lease: one that states no session,
-/// whose words the stages hear, as the lease of the whole pass's pick for
-/// the same request does.
 #[test]
 fn a_ring_request_with_no_key_takes_its_lease_as_the_whole_pass_issues_it() {
     let (stages, _) = hearing_stages();
@@ -398,8 +398,6 @@ fn a_ring_request_with_no_key_takes_its_lease_as_the_whole_pass_issues_it() {
     );
 }
 
-/// A request stated ahead says the client's word of itself: its facts
-/// state a client's key or none, whatever the document.
 #[test]
 fn a_request_stated_ahead_says_whether_it_states_a_clients_key() {
     let spec = AppliedSpec::validate(&ring()).expect("the document validates");

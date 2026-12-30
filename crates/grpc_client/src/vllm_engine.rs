@@ -5,6 +5,7 @@ use openai_protocol::{
 use tonic::Request;
 use tracing::{debug, warn};
 
+pub use crate::abort_on_drop::RANKED_LOGPROBS_HEADER;
 use crate::{
     channel::Channel,
     framed::{call_with_frames, vllm_frames},
@@ -16,7 +17,6 @@ use crate::{
     BoxedTraceInjector,
 };
 
-// Include the generated protobuf code
 #[expect(
     clippy::allow_attributes,
     reason = "the generator decides which lints fire, so these allows cannot be expects"
@@ -26,17 +26,15 @@ pub mod proto {
     tonic::include_proto!("vllm.grpc.engine");
 }
 
-/// Streaming `generate()` response that auto-aborts on drop. Concrete
-/// alias for the generic `crate::AbortOnDropStream`.
+/// Streaming `generate()` response that auto-aborts on drop.
 pub type AbortOnDropStream =
     crate::AbortOnDropStream<Box<proto::GenerateResponse>, VllmEngineClient>;
 
-/// gRPC client for vLLM scheduler
+/// gRPC client for the vLLM engine.
 #[derive(Clone)]
 pub struct VllmEngineClient {
     client: proto::vllm_engine_client::VllmEngineClient<Channel>,
     trace_injector: BoxedTraceInjector,
-    /// The client's own channel, the one its generated stub rides.
     channel: Channel,
 }
 
@@ -51,9 +49,6 @@ impl VllmEngineClient {
         proto::vllm_engine_server::SERVICE_NAME
     );
 
-    /// The request every builder of this client sends: the tokenized input, the
-    /// sampling, the stream flag and the multimodal inputs. The fields no
-    /// builder sets are named here, once.
     fn tokenized_request(
         request_id: String,
         original_text: String,
@@ -105,7 +100,7 @@ impl VllmEngineClient {
         Ok(response.into_inner())
     }
 
-    /// Build a single vLLM GenerateRequest from OpenAI ChatCompletionRequest
+    /// Build a single vLLM GenerateRequest from OpenAI ChatCompletionRequest.
     pub fn build_generate_request_from_chat(
         request_id: String,
         body: &ChatCompletionRequest,
@@ -114,7 +109,6 @@ impl VllmEngineClient {
         multimodal_inputs: Option<proto::MultimodalInputs>,
         constraint: OutputConstraint,
     ) -> Result<proto::GenerateRequest, String> {
-        // Build sampling params
         let sampling_params = Self::build_grpc_sampling_params_from_chat(body, constraint)?;
 
         Ok(Self::tokenized_request(
@@ -127,7 +121,7 @@ impl VllmEngineClient {
         ))
     }
 
-    /// Build a basic GenerateRequest from the vLLM spec GenerateRequest
+    /// Build a basic GenerateRequest from the vLLM spec GenerateRequest.
     pub fn build_plain_generate_request(
         request_id: String,
         body: &GenerateRequest,
@@ -147,7 +141,6 @@ impl VllmEngineClient {
         ))
     }
 
-    /// Build gRPC SamplingParams from ChatCompletionRequest
     #[expect(
         deprecated,
         reason = "ChatCompletionRequest.seed is marked Legacy by openai-protocol, but vLLM still honors it"
@@ -191,10 +184,9 @@ impl VllmEngineClient {
             n: request.n.unwrap_or(1),
             logprobs,
             logit_bias: logit_bias_by_token_id(request.logit_bias.as_ref()),
-            // The proto seed is a signed 32-bit word. `sampling_seed` (a u64) wins when a request
-            // sets it, with its bits folded; else the OpenAI-compatible `seed` (an int64) is
-            // itself when it fits, else its bits folded. Never -1, which the engine reads as
-            // "no seed"; None stays None and the engine picks its own.
+            // The proto seed is a signed 32-bit word: `sampling_seed` (u64) wins, bits folded; else
+            // `seed` as is when it fits, else folded. Never -1, which the engine reads as "no
+            // seed".
             seed: request
                 .sampling_seed
                 .map(seeded_folded_i32)
@@ -204,7 +196,6 @@ impl VllmEngineClient {
         })
     }
 
-    /// Build constraint for structured generation
     fn build_constraint_for_chat(
         request: &ChatCompletionRequest,
         OutputConstraint { tool, set_aside }: OutputConstraint,
@@ -216,7 +207,6 @@ impl VllmEngineClient {
             constraints.push(constraint);
         }
 
-        // vLLM supports: json_schema, regex, grammar, structural_tag, json_object, choice
         if let Some(ebnf) = format.ebnf {
             constraints.push(proto::sampling_params::Constraint::Grammar(
                 ebnf.to_string(),
@@ -227,9 +217,8 @@ impl VllmEngineClient {
             constraints.push(proto::sampling_params::Constraint::Regex(regex.to_string()));
         }
 
-        // Handle tool call constraint from preparation stage.
-        // If response_format already set a constraint, clear it — tool constraint wins
-        // (matches vLLM HTTP behavior where tool calling overrides response_format).
+        // Tool constraint wins over response_format, matching vLLM HTTP behavior where tool calling
+        // overrides response_format.
         if let Some((constraint_type, constraint_value)) = tool {
             if !constraints.is_empty() {
                 warn!(
@@ -256,12 +245,6 @@ impl VllmEngineClient {
         }
     }
 
-    /// Build the constraint of a Messages request
-    ///
-    /// Handles the constraint its preparation hands over as a kind and a value (a structural
-    /// tag, a JSON schema, a grammar or a regex).
-    ///
-    /// Note: Regular gRPC models use Chat API path with response_format, not this function.
     fn build_constraint_for_responses(
         constraint: Option<(String, String)>,
     ) -> Result<Option<proto::sampling_params::Constraint>, String> {
@@ -303,14 +286,12 @@ impl VllmEngineClient {
         ))
     }
 
-    /// Build gRPC SamplingParams from CreateMessageRequest
     fn build_grpc_sampling_params_from_messages(
         request: &CreateMessageRequest,
         tool_call_constraint: Option<(String, String)>,
     ) -> Result<proto::SamplingParams, String> {
         let stop_sequences = request.stop_sequences.clone().unwrap_or_default();
 
-        // Hardcode to true: gRPC backends return raw token IDs, not decoded text.
         let skip_special_tokens = true;
 
         Ok(proto::SamplingParams {
@@ -334,7 +315,6 @@ impl VllmEngineClient {
         })
     }
 
-    /// Build a GenerateRequest from CompletionRequest (`/v1/completions`)
     pub fn build_generate_request_from_completion(
         request_id: String,
         body: &CompletionRequest,
@@ -353,7 +333,7 @@ impl VllmEngineClient {
         ))
     }
 
-    /// Build an EmbedRequest for embedding/classify endpoints
+    /// Build an EmbedRequest for embedding/classify endpoints.
     #[expect(
         clippy::unused_self,
         reason = "method receiver kept for consistent public API across gRPC backends"
@@ -412,7 +392,6 @@ impl VllmEngineClient {
         })
     }
 
-    /// The engine's variant for the structured constraint a request names.
     fn constraint_of(
         constraint: Option<(ConstraintKind, String)>,
     ) -> Option<proto::sampling_params::Constraint> {
@@ -458,21 +437,12 @@ impl VllmEngineClient {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Proto → protocol type conversions (load metrics)
-// ---------------------------------------------------------------------------
-
 // The disaggregation fields stay absent until this wire exposes them.
-crate::impl_rank_load_conversions!(proto, values);
+crate::impl_rank_load_conversions!(proto, values, active_token_usage);
 
 impl VllmEngineClient {
-    /// `generate` with the request's large inline tensors as body frames of
-    /// their own (the crate's private `framed` module): no encode buffer of
-    /// the message's size, the same message on the wire. A plain fn like
-    /// `generate`, for the same reason: the request becomes its frames before
-    /// the future exists, so the boxed future holds the frame list and the
-    /// request id, not the request; the trace context is injected at the
-    /// first poll, as there.
+    /// Large inline tensors go as their own body frames; the request becomes frames before the
+    /// future exists, and the trace context is injected at the first poll.
     pub fn generate_framed(
         &self,
         req: proto::GenerateRequest,
@@ -486,7 +456,7 @@ impl VllmEngineClient {
                 warn!("Failed to inject trace context: {}", e);
             }
             let (metadata, _extensions, ()) = carrier.into_parts();
-            let stream = call_with_frames::<Box<proto::GenerateResponse>>(
+            let response = call_with_frames::<Box<proto::GenerateResponse>>(
                 self.channel(),
                 "/vllm.grpc.engine.VllmEngine/Generate",
                 metadata.into_headers(),
@@ -494,7 +464,7 @@ impl VllmEngineClient {
                 None,
             )
             .await?;
-            Ok(AbortOnDropStream::new(stream, request_id, self.clone()))
+            Ok(AbortOnDropStream::new(response, request_id, self.clone()))
         }
     }
 }
@@ -506,9 +476,6 @@ mod tests {
     use super::*;
     use crate::channel::testing::refused_endpoint;
 
-    /// Minimal valid CompletionRequest for tests that only care about
-    /// sampling-param passthrough. CompletionRequest doesn't derive Default,
-    /// so we provide the required fields here.
     fn minimal_completion_request() -> CompletionRequest {
         CompletionRequest {
             model: String::new(),
@@ -583,7 +550,6 @@ mod tests {
         if let Some(proto::generate_request::Input::Tokenized(ref tokenized)) = gen_req.input {
             assert_eq!(tokenized.original_text, "Hello world");
         }
-        // vLLM: logprobs are in SamplingParams, not GenerateRequest
 
         let params = gen_req.sampling_params.unwrap();
         assert_eq!(params.temperature, Some(0.7));
@@ -619,8 +585,6 @@ mod tests {
         assert_eq!(seed(seeded(None)), None);
     }
 
-    /// A chat or completion request's `sampling_seed` reaches the proto seed folded, as on the
-    /// plain route, and wins over `seed` when a request sets both; `seed` alone still arrives.
     #[test]
     fn chat_and_completion_sampling_seed_reaches_the_engine_request() {
         let chat = |sampling_seed: Option<u64>, seed: Option<i64>| {
@@ -657,32 +621,22 @@ mod tests {
     #[test]
     fn test_sampling_params_defaults() {
         let params = proto::SamplingParams::default();
-        // Optional float field defaults to None
         assert_eq!(params.temperature, None);
-        // Non-optional numeric fields have proto defaults (0)
         assert_eq!(params.top_p, 0.0);
         assert_eq!(params.top_k, 0);
         assert_eq!(params.repetition_penalty, 0.0);
         assert_eq!(params.n, 0);
-        // Bool fields have proto defaults (false)
         assert!(!params.skip_special_tokens);
         assert!(!params.spaces_between_special_tokens);
         assert!(!params.ignore_eos);
         assert!(!params.include_stop_str_in_output);
-        // Optional fields should be None
         assert_eq!(params.max_tokens, None);
         assert_eq!(params.logprobs, None);
-        // Other non-optional fields
         assert_eq!(params.min_p, 0.0);
         assert_eq!(params.frequency_penalty, 0.0);
         assert_eq!(params.presence_penalty, 0.0);
         assert!(params.stop.is_empty());
     }
-
-    // TODO: MultimodalInputs not in vLLM proto - skip test
-    // vLLM handles multimodal inputs differently than SGLang
-
-    // TODO: SessionParams not in current proto - skip test
 
     #[test]
     #[expect(
@@ -690,11 +644,6 @@ mod tests {
         reason = "ChatCompletionRequest.seed is marked Legacy by openai-protocol, but vLLM still honors it"
     )]
     fn test_chat_sampling_params_seed_is_passed_through() {
-        // Regression guard: build_grpc_sampling_params_from_chat() previously
-        // omitted the seed field, so `..Default::default()` filled proto seed
-        // with None even when the request set it. At temp=0 this was inert
-        // (vLLM's gumbel sampler gates seed use on temp != 0), but at temp>0
-        // it silently broke reproducibility.
         let request = ChatCompletionRequest {
             seed: Some(42),
             ..Default::default()
@@ -706,7 +655,6 @@ mod tests {
         .expect("build sampling params");
         assert_eq!(params.seed, Some(42));
 
-        // No seed in the request → proto seed stays None (vLLM picks one).
         let unset = ChatCompletionRequest {
             seed: None,
             ..Default::default()
@@ -718,9 +666,7 @@ mod tests {
         .expect("build sampling params");
         assert_eq!(unset_params.seed, None);
 
-        // A seed past the wire's width is folded, not clamped, so two distinct wide
-        // seeds stay distinct on the wire (a clamp sent every seed from 2^31 up to
-        // one value).
+        // A wide seed is folded, not clamped, so wide seeds do not all land on one value.
         let huge = ChatCompletionRequest {
             seed: Some(i64::MAX),
             ..Default::default()
@@ -759,9 +705,6 @@ mod tests {
 
     #[test]
     fn test_completion_sampling_params_seed_is_passed_through() {
-        // Regression guard: build_grpc_sampling_params_from_completion()
-        // previously omitted the seed field, so `..Default::default()`
-        // filled proto seed with None even when the request set it.
         let request = CompletionRequest {
             seed: Some(42),
             ..minimal_completion_request()
@@ -770,7 +713,6 @@ mod tests {
             .expect("build sampling params");
         assert_eq!(params.seed, Some(42));
 
-        // No seed → proto seed stays None.
         let unset = CompletionRequest {
             seed: None,
             ..minimal_completion_request()
@@ -779,8 +721,6 @@ mod tests {
             .expect("build sampling params");
         assert_eq!(unset_params.seed, None);
 
-        // A seed past the wire's width is folded, not clamped, so two distinct wide
-        // seeds stay distinct on the wire.
         let huge = CompletionRequest {
             seed: Some(i64::MAX),
             ..minimal_completion_request()
@@ -807,8 +747,6 @@ mod tests {
         }
     }
 
-    /// A chat or completion request's `logit_bias` reaches the proto keyed by
-    /// token id; a request without one sends an empty map.
     #[test]
     fn chat_and_completion_sampling_params_carry_logit_bias() {
         let bias: std::collections::HashMap<String, f32> =
@@ -837,9 +775,6 @@ mod tests {
         assert!(params.logit_bias.is_empty());
     }
 
-    /// A chat request's `min_tokens` reaches the proto, as a completion
-    /// request's does; a request without one sends the proto's zero, which the
-    /// engine reads as no minimum.
     #[test]
     fn chat_and_completion_sampling_params_carry_min_tokens() {
         let chat: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
@@ -869,8 +804,6 @@ mod tests {
 
     #[test]
     fn test_completion_sampling_params_pass_up_to_20_logprobs() {
-        // `logprobs` on /v1/completions goes up to 20, as chat's
-        // `top_logprobs`, and the backend gets the count as asked.
         for (logprobs, expected) in [(0, 0), (5, 5), (20, 20)] {
             let request = CompletionRequest {
                 logprobs: Some(logprobs),
@@ -899,7 +832,6 @@ mod tests {
                 "This is a test sentence for embedding"
             );
         }
-        // vLLM: no data_parallel_rank in EmbedRequest
     }
 
     #[tokio::test]
@@ -944,11 +876,6 @@ mod tests {
         assert_eq!(chunk.index, 0);
     }
 
-    // TODO: ModelInfo not in current proto - skip test
-
-    /// A grammar set aside for the builder reads as absent: the request's
-    /// `regex` is the constraint when nothing is set aside and no constraint is
-    /// built from it when the grammar is.
     #[test]
     fn a_format_field_set_aside_reads_as_absent() {
         use crate::request_fields::FormatSetAside;
@@ -988,7 +915,6 @@ mod tests {
         );
     }
 
-    /// Each constraint kind reaches the engine as its own variant; none stays none.
     #[test]
     fn constraint_of_maps_each_kind_to_the_engines_variant() {
         use crate::request_fields::ConstraintKind;

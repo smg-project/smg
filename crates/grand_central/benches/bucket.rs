@@ -1,19 +1,7 @@
-//! The `bucket` preset's cost per decision: the preset's own decision at 8,
-//! 64 and 512 candidates, and a prefill placement with its booking. Ids:
-//! `engine/decide/bucket/<n>`,
-//! `engine/decide/bucket_prefill/<n>`,
-//! `engine/decide/bucket_prefill_stale/<n>`,
-//! `engine/decide/bucket_prefill_64_models/8`,
-//! `engine/decide/bucket_prefill_64_models_shared/8`,
-//! `engine/decide/bucket_prefill_joined/512` and
-//! `engine/decide/bucket_prefill_two_rows/256`. The fleet is the one
-//! the `decision` bench decides over, and the first ids are the rows that
-//! bench times for every other preset, built by the one body the two
-//! binaries share (`common/preset.rs`). They stand here because that binary
-//! runs at its gate's bound: a preset's rows there are three rows more in
-//! every pull request's gate. This file is a pull-request gate's too
-//! (`.github/bench-gates/grand-central-engine-bucket.toml` runs the whole binary
-//! three times a side).
+//! `common/preset.rs` times `bucket` on the same fleet as the other presets at all three sizes.
+//! The `decision` gate is at its time limit, so the preset and prefill bookings run
+//! separately. `.github/bench-gates/grand-central-engine-bucket.toml` runs this binary
+//! three times per side.
 #![expect(
     clippy::expect_used,
     reason = "a bench's setup has no caller to answer; a preset that fails to validate is a bug the unit tests catch"
@@ -39,8 +27,6 @@ use smg_grand_central::{
     tracking::{Lease, Membership},
 };
 
-/// How often the stale rows tell their leave again: well inside the ten
-/// seconds its fence stands.
 const RETOLD: Duration = Duration::from_secs(1);
 
 fn decide(c: &mut Criterion) {
@@ -53,14 +39,6 @@ fn decide(c: &mut Criterion) {
     group.finish();
 }
 
-/// A prefill placement under the bucket preset, booked as a host books it.
-/// Each iteration decides for one request and issues the decision with the
-/// clock one millisecond on, so the preset's five-second window holds about
-/// five thousand bookings: each decision ages one out, and every
-/// five-thousandth reaches an interval's end, where a cut falls due. The
-/// first is made from the window, and none after it while each worker's
-/// share stays within a factor of two of the last cut's. The sizes step
-/// through the span, so the ranges' owners take turns.
 fn bucket_prefill(group: &mut BenchmarkGroup<'_, WallTime>) {
     for &n in &SIZES {
         let engine = engine_of("bucket");
@@ -95,12 +73,6 @@ fn bucket_prefill(group: &mut BenchmarkGroup<'_, WallTime>) {
     }
 }
 
-/// A prefill placement over a view older than a leave. The model's first
-/// decision lists every worker, the lifecycle prunes one the filters keep,
-/// and each timed decision's view still shows it: the decision finds a
-/// survivor its partition does not list, asks the fence of it, lists
-/// nothing new and seats the others. The fence stands ten seconds, so the
-/// leave is told again once a second, as a feed that repeats it would.
 fn bucket_prefill_stale(group: &mut BenchmarkGroup<'_, WallTime>) {
     for &n in &SIZES {
         let engine = engine_of("bucket");
@@ -117,8 +89,6 @@ fn bucket_prefill_stale(group: &mut BenchmarkGroup<'_, WallTime>) {
         listing.phase = Phase::Prefill;
         listing.now_micros = 1_000_000;
         black_box(engine.decide(&listing, &pool, &view, &cx, &mut scratch));
-        // The first healthy worker from the middle of the view on leaves: a
-        // row the filters keep, with half the view behind it.
         let gone = view[n / 2..]
             .iter()
             .find(|row| row.health.healthy)
@@ -153,13 +123,6 @@ fn bucket_prefill_stale(group: &mut BenchmarkGroup<'_, WallTime>) {
     }
 }
 
-/// The same placement where 64 models take turns: each over 8 workers of its
-/// own, then every model over the same 8. A decision finds its model's
-/// partition by the name and a booking its worker's, so the first cell
-/// reads what the count of models adds to a placement. A lease names no
-/// model: where the models list the same workers, the second cell books
-/// each issued decision in the 64 partitions that list its worker, one
-/// guard after the other.
 fn bucket_prefill_models(group: &mut BenchmarkGroup<'_, WallTime>) {
     const MODELS: usize = 64;
     let n = 8;
@@ -171,8 +134,6 @@ fn bucket_prefill_models(group: &mut BenchmarkGroup<'_, WallTime>) {
         let fleet = fleet(MODELS * n);
         let mut rows = Vec::with_capacity(MODELS * n);
         build_view(&fleet, &mut rows);
-        // A model's view is 8 rows, each at its place in that view: its own
-        // 8, or the fleet's first 8 where the models list the same workers.
         let views: Vec<(String, Vec<_>)> = rows
             .chunks(n)
             .enumerate()
@@ -217,18 +178,12 @@ fn bucket_prefill_models(group: &mut BenchmarkGroup<'_, WallTime>) {
     }
 }
 
-/// Two views that part from the listing's order, which a placement must not
-/// pay for by a search of the listing: at 512 workers one that joined in the
-/// middle of the view, and at 256 workers two rows a worker. Every row past
-/// the parting is found by its worker's id.
 fn bucket_prefill_parted(group: &mut BenchmarkGroup<'_, WallTime>) {
     let fleet = fleet(512);
     let mut whole = Vec::with_capacity(512);
     build_view(&fleet, &mut whole);
-    // The view before the join: every row but the middle one.
     let mut before = whole.clone();
     before.remove(256);
-    // Two rows a worker: each of the first 256 workers as two ranks.
     let mut twice = Vec::with_capacity(512);
     for row in &whole[..256] {
         for rank in 0..2 {
@@ -265,7 +220,6 @@ fn bucket_prefill_parted(group: &mut BenchmarkGroup<'_, WallTime>) {
             pool_facts.generation = 1;
             pool_facts
         };
-        // One decision lists the model's workers in the order of `listed`.
         black_box(engine.decide(
             &facts_of(0, 0, 1_000_000),
             &pool_of(listed.len()),

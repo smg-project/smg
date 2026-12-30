@@ -1,18 +1,12 @@
-//! The cases of the engine's own task, on a paused clock: each spawns the
-//! task as a host does, or the task's loop with a step of its own in the
-//! upkeep's place. Two cases beside them spawn nothing: a host's own call
-//! of the upkeep, which stands in a build with debug assertions, and a
-//! step of the case's own under the task's catch. A case that hands the
-//! engine a load channel takes it from the worker crate's test feed
-//! ([`monitor`]).
-
 use std::{
+    cell::RefCell,
     collections::HashMap,
     future::Future,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -40,6 +34,7 @@ use crate::{
         view::{Constraints, Identity, RequestFacts, WorkerId},
         PlaceRequest,
     },
+    load::SignalCells,
     store::GatewayId,
     tracking::{
         lease::{Outcome, Side, TransportClass},
@@ -47,14 +42,29 @@ use crate::{
     },
 };
 
+mod publication_order;
+
 pub(in crate::engine::in_process) const MODEL: &str = "model-a";
 
-/// The engine of a stock document, as a host that spawns its task holds it.
+thread_local! {
+    /// Runs once in `Loads::keep`, right before it borrows the feed's report.
+    static AT_THE_BORROW: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_at_the_borrow() {
+    if let Some(step) = AT_THE_BORROW.with(RefCell::take) {
+        step();
+    }
+}
+
+fn at_the_borrow(step: impl FnOnce() + 'static) {
+    AT_THE_BORROW.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
 fn preset(name: &str) -> Arc<InProcess> {
     Arc::new(InProcess::new(stock(name, 1)))
 }
 
-/// The stock document `name` as applied under the generation `number`.
 pub(in crate::engine::in_process) fn stock(name: &str, number: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset(name).expect("a built-in preset");
     document.generation = number;
@@ -71,8 +81,6 @@ fn pool(workers: usize) -> Arc<[Arc<dyn Worker>]> {
         .collect()
 }
 
-/// One report a worker: the worker at `short` has no queue, every other a
-/// long one.
 pub(in crate::engine::in_process) fn reports(
     workers: usize,
     short: usize,
@@ -85,9 +93,6 @@ pub(in crate::engine::in_process) fn reports(
         .collect()
 }
 
-/// A load monitor's stand-in that published `reports`, and its channel as
-/// a monitor's subscription hands it behind a publication: what was
-/// published is marked seen, so the channel says nothing until the next.
 pub(in crate::engine::in_process) fn monitor(
     reports: &HashMap<String, WorkerLoadResponse>,
 ) -> (TestFeed, LoadReceiver) {
@@ -95,12 +100,25 @@ pub(in crate::engine::in_process) fn monitor(
     let feed = TestFeed::attached_to(|loads| channel = loads);
     feed.publish(reports);
     let mut channel = channel.expect("the feed's channel");
+    // As if subscribed after the publication: the task must read it when it takes the channel.
     channel.mark_unchanged();
     (feed, channel)
 }
 
-/// A request stated ahead over one list, with the snapshot its host gives
-/// it, where it gives one.
+pub(in crate::engine::in_process) fn publish_reports(
+    engine: &InProcess,
+    reports: &HashMap<String, WorkerLoadResponse>,
+) {
+    let (_feed, mut channel) = monitor(reports);
+    let feed_gen = engine.loads.feed.lock().1;
+    engine.keep_loads(
+        &mut None,
+        &mut SignalCells::default(),
+        feed_gen,
+        Some(&mut channel),
+    );
+}
+
 pub(in crate::engine::in_process) struct Asks<'a> {
     pub(in crate::engine::in_process) request: Request<'a>,
     members: &'a PublishedList,
@@ -127,7 +145,6 @@ impl LendsLists for Asks<'_> {
     }
 }
 
-/// A request of `seed` over `members` that gives `loads`.
 pub(in crate::engine::in_process) fn asks(
     seed: u64,
     members: &PublishedList,
@@ -149,8 +166,6 @@ pub(in crate::engine::in_process) fn asks(
     }
 }
 
-/// The place in its list of the worker a request's whole decision names
-/// first.
 pub(in crate::engine::in_process) fn picked(engine: &InProcess, asks: &Asks<'_>) -> u32 {
     let decided = engine.decide_under(GatewayId::LOCAL, asks, Instant::now());
     let whole = decided.expect("an answer").whole();
@@ -159,12 +174,10 @@ pub(in crate::engine::in_process) fn picked(engine: &InProcess, asks: &Asks<'_>)
     pick.targets.first().expect("a target").position
 }
 
-/// Lets the task take what stands ready for it: no second passes.
 pub(in crate::engine::in_process) async fn settle() {
     sleep(Duration::from_millis(1)).await;
 }
 
-/// A task spawned as a host spawns the engine's, past its first step.
 pub(in crate::engine::in_process) async fn spawned(
     task: impl Future<Output = ()> + Send + 'static,
 ) -> JoinHandle<()> {
@@ -177,16 +190,12 @@ pub(in crate::engine::in_process) async fn spawned(
     task
 }
 
-/// The engine's task, spawned as a host spawns it, past its first step.
 pub(in crate::engine::in_process) async fn running(engine: &Arc<InProcess>) -> JoinHandle<()> {
     let engine = Arc::clone(engine);
     spawned(async move { engine.run().await }).await
 }
 
-/// The engine's task, spawned as a host spawns it and polled once, with
-/// the count of its upkeep's runs. The clock is first moved off a whole
-/// millisecond, where a program's clock stands: a tick due at once still
-/// waits there on the runtime's timer, and one yield does not reach it.
+/// Between millisecond boundaries, even an immediately due tick waits on the timer.
 async fn polled_once(engine: &Arc<InProcess>) -> (JoinHandle<()>, Arc<AtomicU64>) {
     advance(Duration::from_micros(500)).await;
     let runs = Arc::new(AtomicU64::new(0));
@@ -203,9 +212,6 @@ async fn polled_once(engine: &Arc<InProcess>) -> (JoinHandle<()>, Arc<AtomicU64>
     (task, runs)
 }
 
-/// The task's first upkeep runs at its first poll, and with it the task
-/// reads the registry its host handed: a host that spawns the task and
-/// yields once has stages that were told the workers that stand.
 #[tokio::test(start_paused = true)]
 async fn the_task_tells_the_workers_that_stand_at_its_first_poll() {
     let (engine, heard) = hearing(false);
@@ -219,9 +225,6 @@ async fn the_task_tells_the_workers_that_stand_at_its_first_poll() {
     task.abort();
 }
 
-/// The task takes the load channel its host handed at its first poll: a
-/// host that spawns the task and yields once has an engine that reads the
-/// channel's reports for a request that gives none.
 #[tokio::test(start_paused = true)]
 async fn the_task_takes_the_load_channel_at_its_first_poll() {
     let engine = preset("least_load");
@@ -238,11 +241,6 @@ async fn the_task_takes_the_load_channel_at_its_first_poll() {
     task.abort();
 }
 
-/// The task keeps the newest snapshot of its host's channel at hand: a
-/// decision whose request gives none picks by the reports the monitor
-/// published last, with no call of the host between a publication and the
-/// decision. Until the task runs the engine holds no snapshot and reads no
-/// report, and a monitor that ended leaves its last snapshot standing.
 #[tokio::test(start_paused = true)]
 async fn the_task_keeps_the_newest_snapshot_for_a_request_that_gives_none() {
     let engine = preset("least_load");
@@ -276,8 +274,6 @@ async fn the_task_keeps_the_newest_snapshot_for_a_request_that_gives_none() {
     task.abort();
 }
 
-/// A channel handed after the task's start is taken at the task's next
-/// upkeep, within a second: the order of a host's two calls is free.
 #[tokio::test(start_paused = true)]
 async fn the_task_finds_a_channel_handed_after_its_start() {
     let engine = preset("least_load");
@@ -294,9 +290,6 @@ async fn the_task_finds_a_channel_handed_after_its_start() {
     task.abort();
 }
 
-/// A later hand-over replaces the channel: the task follows the newest one
-/// from its next upkeep, and the monitor of the one before is heard no
-/// more. A host hands another channel where it builds another monitor.
 #[tokio::test(start_paused = true)]
 async fn a_later_hand_over_replaces_the_channel() {
     let engine = preset("least_load");
@@ -320,9 +313,6 @@ async fn a_later_hand_over_replaces_the_channel() {
     task.abort();
 }
 
-/// A decision reads the snapshot its request gives where it gives one, and
-/// the engine's own otherwise: a host that still hands a snapshot is
-/// answered by it, whatever the task holds.
 #[tokio::test(start_paused = true)]
 async fn a_requests_own_snapshot_is_read_ahead_of_the_engines() {
     let engine = preset("least_load");
@@ -341,20 +331,19 @@ async fn a_requests_own_snapshot_is_read_ahead_of_the_engines() {
     task.abort();
 }
 
-/// An engine whose document reads no load report and no named signal, and
-/// none of whose stages keeps a report, keeps its host's channel and no
-/// snapshot of it: its draws look no report up, so its list never converts
-/// one.
 #[tokio::test(start_paused = true)]
-async fn an_engine_whose_document_reads_no_report_keeps_no_snapshot() {
+async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
     let engine = preset("random");
     let list = pool(32);
     let members = PublishedList::new(Arc::clone(&list));
     let (_feed, channel) = monitor(&reports(32, 2));
+    let newest = Arc::clone(&channel.borrow());
     engine.set_loads(channel);
     let task = running(&engine).await;
-    assert!(engine.loads.feed.lock().1.is_some(), "the channel is kept");
-    assert!(engine.loads.newest().is_none(), "and no snapshot of it");
+    assert!(engine.loads.feed.lock().2.is_some(), "the channel is kept");
+    let kept = engine.loads.newest.load_full();
+    let kept = kept.expect("and its newest snapshot");
+    assert!(Arc::ptr_eq(&kept.1, &newest), "the one its host published");
     for seed in 0..256 {
         let _ = picked(&engine, &asks(seed, &members, None));
     }
@@ -363,40 +352,58 @@ async fn an_engine_whose_document_reads_no_report_keeps_no_snapshot() {
     task.abort();
 }
 
-/// The channel a host handed once serves each document put in force
-/// later. Under a document that reads no report the task keeps no
-/// snapshot of it. Under a document that reads reports, put in force with
-/// no second hand-over, the task keeps the newest from its next upkeep on,
-/// and a decision picks by it. A document that reads none again lets the
-/// snapshot go.
 #[tokio::test(start_paused = true)]
 async fn a_channel_handed_once_serves_each_document_put_in_force_later() {
     let engine = preset("random");
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));
-    let (_feed, channel) = monitor(&reports(4, 2));
+    let (feed, channel) = monitor(&reports(4, 2));
     engine.set_loads(channel);
     let task = running(&engine).await;
-    assert!(engine.loads.newest().is_none(), "none under the first");
+    assert!(engine.loads.newest().is_some(), "kept under the first");
 
+    feed.publish(&reports(4, 3));
+    settle().await;
+
+    // Do not yield until after the first picks. They must use the last snapshot the task kept.
+    feed.publish(&reports(4, 1));
     let applied = engine.apply(stock("least_load", 2));
     applied.expect("a number above the standing one");
-    sleep(Duration::from_secs(1)).await;
     for seed in 0..32 {
         let place = picked(&engine, &asks(seed, &members, None));
-        assert_eq!(place, 2, "seed {seed}: the shortest queue handed once");
+        assert_eq!(place, 3, "seed {seed}: the snapshot the task kept last");
+    }
+    settle().await;
+    for seed in 0..32 {
+        let place = picked(&engine, &asks(seed, &members, None));
+        assert_eq!(place, 1, "seed {seed}: the next one, behind its telling");
     }
 
     let applied = engine.apply(stock("random", 3));
     applied.expect("a number above the standing one");
     sleep(Duration::from_secs(1)).await;
-    assert!(engine.loads.newest().is_none(), "none under the third");
+    assert!(engine.loads.newest().is_some(), "kept under the third");
     task.abort();
 }
 
-/// The engine of a document that reads two named signals and no load
-/// report: its one rule keeps the workers whose report says they have
-/// room.
+#[tokio::test(start_paused = true)]
+async fn an_engine_with_no_task_reads_no_report_behind_a_document_that_reads_them() {
+    let engine = preset("random");
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let (_feed, channel) = monitor(&reports(4, 2));
+    engine.set_loads(channel);
+
+    let applied = engine.apply(stock("least_load", 2));
+    applied.expect("a number above the standing one");
+    assert!(engine.loads.newest().is_none(), "no snapshot is kept");
+    let mut unread = [0_u32; 4];
+    for seed in 0..64 {
+        unread[picked(&engine, &asks(seed, &members, None)) as usize] += 1;
+    }
+    assert!(unread.iter().all(|&picks| picks > 0), "{unread:?}");
+}
+
 fn by_signals_alone() -> Arc<InProcess> {
     let document: PolicySpec = serde_json::from_str(
         r#"{"apiVersion":"smg.policy/v1","generation":1,
@@ -413,8 +420,6 @@ fn by_signals_alone() -> Arc<InProcess> {
     Arc::new(InProcess::new(spec))
 }
 
-/// One report a worker, each stating the two token counts a report offers
-/// by name: the worker at `roomy` has room, every other is full.
 fn rooms(workers: usize, roomy: usize) -> HashMap<String, WorkerLoadResponse> {
     (0..workers)
         .map(|at| {
@@ -428,10 +433,6 @@ fn rooms(workers: usize, roomy: usize) -> HashMap<String, WorkerLoadResponse> {
         .collect()
 }
 
-/// An engine whose document reads a named signal and no load report keeps
-/// its host's channel: a signal's values stand in the same reports. A
-/// decision whose request gives no snapshot reads them in the newest the
-/// task keeps, and one whose request gives a snapshot reads them there.
 #[tokio::test(start_paused = true)]
 async fn an_engine_whose_document_reads_a_signal_keeps_the_channel() {
     let engine = by_signals_alone();
@@ -457,10 +458,6 @@ async fn an_engine_whose_document_reads_a_signal_keeps_the_channel() {
     task.abort();
 }
 
-/// A request placed with the engine's one call lends no snapshot and no
-/// cells ([`InProcess::place`]). Its decision reads the named values in
-/// the newest snapshot the task keeps: the one worker whose report says it
-/// has room takes every request, and the next publication moves them.
 #[tokio::test(start_paused = true)]
 async fn a_request_placed_with_one_call_reads_the_signals_the_task_keeps() {
     let engine: &'static Arc<InProcess> = Box::leak(Box::new(by_signals_alone()));
@@ -497,9 +494,6 @@ fn served(worker: WorkerId) -> Outcome {
     }
 }
 
-/// The task runs the engine's upkeep with no call of its host: a session
-/// key's pin is held through the rule's idle time and leaves the table at
-/// the rule's sweep behind it, by the task's own pass.
 #[tokio::test(start_paused = true)]
 async fn the_task_runs_the_upkeep_with_no_call_of_its_host() {
     let engine = preset("manual");
@@ -517,9 +511,6 @@ async fn the_task_runs_the_upkeep_with_no_call_of_its_host() {
     drop(first);
     let sessions = engine.standing_spec().engine().sessions();
     assert_eq!(sessions.len(), 1);
-    // The stock rule idles a key four hours and sweeps once a minute: the
-    // key ends at the first sweep at or after its idle time, and the pass
-    // that takes it out runs within a minute of that.
     sleep(Duration::from_secs(14_000)).await;
     assert_eq!(sessions.len(), 1, "inside the idle time");
     sleep(Duration::from_secs(600)).await;
@@ -527,9 +518,6 @@ async fn the_task_runs_the_upkeep_with_no_call_of_its_host() {
     task.abort();
 }
 
-/// A panic in the upkeep is held and counted by itself, beside the
-/// decisions' count, and the task goes on: the step that panics runs again
-/// each second, and a snapshot published afterwards is still kept at hand.
 #[tokio::test(start_paused = true)]
 async fn a_panic_in_the_upkeep_is_counted_and_the_task_goes_on() {
     let engine = preset("least_load");
@@ -553,29 +541,12 @@ async fn a_panic_in_the_upkeep_is_counted_and_the_task_goes_on() {
     task.abort();
 }
 
-/// A host that spawns no task of the engine runs the upkeep at a tick of
-/// its own. A panic in it is held and counted with the task's: the call
-/// returns to the host, and the host's next call sweeps.
-///
-/// The panic is the sweep's own, and the case stands on a ground of the
-/// build. Two records leave the map whose counts sum past the count's
-/// bound ([`Affinity::lone_records_past_the_bound`]): the sweep adds the
-/// two, and a build that checks that sum panics there. A build with
-/// debug assertions checks it unless its profile or a flag of the
-/// compiler says otherwise. The case asks the build first, by a sum of
-/// its own, and fails with one sentence where the build checks none.
-///
-/// A cure of the sweep's sum fails this case, which has no other ground.
-/// The case is then to be turned: it hands [`InProcess::held`] a step of
-/// its own that panics, and the line of [`InProcess::upkeep`] is read by
-/// eye.
-///
-/// [`Affinity::lone_records_past_the_bound`]: crate::engine::Affinity::lone_records_past_the_bound
 #[cfg(debug_assertions)]
 #[test]
 fn a_panic_in_a_hosts_upkeep_is_counted_and_the_call_returns() {
     use std::{hint::black_box, panic::catch_unwind};
 
+    // Profiles or compiler flags can disable overflow checks even with debug assertions.
     let sum = catch_unwind(|| black_box(u64::MAX) + black_box(1));
     assert!(
         sum.is_err(),
@@ -585,6 +556,8 @@ fn a_panic_in_a_hosts_upkeep_is_counted_and_the_call_returns() {
     let now = Instant::now();
     engine.upkeep(now);
     assert_eq!(engine.upkeep_faults(), 0, "a sweep with no fault");
+    // This relies on the sweep overflowing when it adds two evicted records' counts.
+    // If that sum is fixed, inject a panic into `held` and check `upkeep` by inspection.
     engine.affinity().lone_records_past_the_bound();
     engine.upkeep(now);
     assert_eq!(
@@ -597,16 +570,10 @@ fn a_panic_in_a_hosts_upkeep_is_counted_and_the_call_returns() {
     assert_eq!(engine.faults(), 0, "no decision panicked");
 }
 
-/// A step that panics under the task's catch is held and counted with the
-/// task's, and its caller goes on: the catch answers nothing for that
-/// step, and the next read of a load snapshot that a host tells runs
-/// whole. The step is the case's own: no case can make the read of a
-/// snapshot panic. So that a host's read runs under this catch
-/// ([`InProcess::reported`]) is read by eye.
 #[test]
 fn a_panic_under_the_tasks_catch_is_counted_and_its_caller_goes_on() {
     let engine = preset("least_load");
-    let (loads, now) = (LoadSnapshot::default(), Instant::now());
+    let (loads, now) = (Arc::new(LoadSnapshot::default()), Instant::now());
     engine.reported(&loads, now);
     assert_eq!(engine.upkeep_faults(), 0, "a read with no fault");
     let answered: Option<()> = engine.held(|| panic!("a step of the case's own"));
@@ -617,13 +584,10 @@ fn a_panic_under_the_tasks_catch_is_counted_and_its_caller_goes_on() {
     assert_eq!(engine.faults(), 0, "no decision panicked");
 }
 
-/// A task that was not run for a while runs its upkeep once for the seconds
-/// it missed, dated behind them, and again a second later.
 #[tokio::test(start_paused = true)]
 async fn the_upkeep_runs_once_for_the_seconds_a_stall_missed() {
     let engine = preset("least_load");
     let (runs, dated) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    // The runtime's clock, which the case holds still and moves itself.
     let start = tokio::time::Instant::now().into_std();
     let (step, counted, last) = (Arc::clone(&engine), Arc::clone(&runs), Arc::clone(&dated));
     let count = move |now: Instant| {
@@ -633,7 +597,6 @@ async fn the_upkeep_runs_once_for_the_seconds_a_stall_missed() {
     };
     let task = spawned(async move { step.run_with(count).await }).await;
     assert_eq!(runs.load(Ordering::Relaxed), 1, "the first run");
-    // Ten seconds pass with the task not run.
     advance(Duration::from_secs(10)).await;
     settle().await;
     assert_eq!(runs.load(Ordering::Relaxed), 2, "one run for ten seconds");
@@ -643,9 +606,6 @@ async fn the_upkeep_runs_once_for_the_seconds_a_stall_missed() {
     task.abort();
 }
 
-/// A monitor that ended does not end the task: the upkeep runs on behind
-/// it, and a channel handed afterwards is read within a second. A host
-/// builds another monitor where its first one ended.
 #[tokio::test(start_paused = true)]
 async fn the_task_outlives_its_monitor_and_reads_the_next_one() {
     let engine = preset("least_load");
@@ -674,4 +634,246 @@ async fn the_task_outlives_its_monitor_and_reads_the_next_one() {
         assert_eq!(place, 3, "seed {seed}: the monitor built afterwards");
     }
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn newest_if_returns_none_before_first_publication_and_when_unread() {
+    let engine = preset("power_of_two");
+    assert!(engine.loads.newest_if(true).is_none());
+    assert!(engine.loads.newest_if(false).is_none());
+    let (_feed, channel) = monitor(&reports(2, 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert!(engine.loads.newest_if(false).is_none());
+    assert!(engine.loads.newest_if(true).is_some());
+    task.abort();
+}
+
+#[test]
+fn newest_if_sees_first_publication_once_newest_does() {
+    let (_feed, mut channel) = monitor(&reports(2, 0));
+    let slots: Vec<super::Loads> = (0..50_000).map(|_| super::Loads::default()).collect();
+    let current = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                let loads = &slots[current.load(Ordering::Acquire)];
+                if loads.newest().is_some() {
+                    assert!(
+                        loads.newest_if(true).is_some_and(|guard| guard.is_some()),
+                        "newest() exposed the first snapshot while newest_if(true) still returned None"
+                    );
+                }
+            }
+        });
+        for (i, loads) in slots.iter().enumerate() {
+            current.store(i, Ordering::Release);
+            loads.keep(0, Some(&mut channel), |_| {});
+        }
+        done.store(true, Ordering::Release);
+    });
+}
+
+#[test]
+fn keep_publishes_newest_before_seen_published() {
+    use smg_worker::load::state::published_loads;
+
+    struct ExitGuard<'a>(&'a AtomicBool);
+    impl Drop for ExitGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    const SLOTS: usize = 2_000;
+    const STEP_TIMEOUT: Duration = Duration::from_secs(5);
+    let (feed, mut channel) = monitor(&reports(2, 0));
+    let slots: Vec<super::Loads> = (0..SLOTS)
+        .map(|_| {
+            let loads = super::Loads::default();
+            loads.hand_over(channel.clone());
+            loads.keep(1, Some(&mut channel), |_| {});
+            loads
+        })
+        .collect();
+    feed.publish(&reports(2, 1));
+    let target_pub = published_loads();
+    let ready = AtomicUsize::new(0);
+    let reader_exited = AtomicBool::new(false);
+    let observations = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let _guard = ExitGuard(&reader_exited);
+            for (i, loads) in slots.iter().enumerate() {
+                ready.store(i + 1, Ordering::Release);
+                let deadline = Instant::now() + STEP_TIMEOUT;
+                let mut spins = 0u32;
+                loop {
+                    let seen = loads.seen_published();
+                    if seen >= target_pub && seen != super::UNSEEN {
+                        observations.fetch_add(1, Ordering::Relaxed);
+                        let kept = loads.newest();
+                        let waiting = kept
+                            .as_deref()
+                            .and_then(|k| k.1.report(&url(1)))
+                            .map(|(r, _)| r.total_waiting_uncached_tokens());
+                        assert_eq!(
+                            waiting,
+                            Some(0),
+                            "seen_published advanced before newest published the new snapshot"
+                        );
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for slot {i} seen_published acknowledgment"
+                    );
+                    spins = spins.wrapping_add(1);
+                    if spins.is_multiple_of(1024) {
+                        thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        });
+        for (i, loads) in slots.iter().enumerate() {
+            let deadline = Instant::now() + STEP_TIMEOUT;
+            let mut spins = 0u32;
+            while ready.load(Ordering::Acquire) <= i {
+                if reader_exited.load(Ordering::Acquire) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for reader on slot {i}"
+                );
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(1024) {
+                    thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            loads.keep(1, Some(&mut channel), |_| {});
+        }
+    });
+    assert_eq!(
+        observations.load(Ordering::Relaxed),
+        SLOTS,
+        "reader must observe every slot's seen_published update"
+    );
+}
+
+#[test]
+fn a_feed_replaced_right_before_the_borrow_is_not_told() {
+    let (feed1, mut rx1) = monitor(&reports(2, 0));
+    let (_feed2, rx2) = monitor(&reports(2, 1));
+    let loads = Arc::new(super::Loads::default());
+    loads.hand_over(rx1.clone());
+    loads.keep(1, Some(&mut rx1), |_| {});
+    let kept = loads.kept().expect("the first feed's report is kept");
+
+    // Right before the borrow the feed is replaced, and the retired feed publishes once more.
+    let replaced = Arc::clone(&loads);
+    at_the_borrow(move || {
+        replaced.hand_over(rx2);
+        feed1.publish(&reports(2, 1));
+    });
+    let mut told = false;
+    loads.keep(1, Some(&mut rx1), |_| told = true);
+    assert!(!told, "a feed replaced before the borrow is not told");
+    assert!(
+        Arc::ptr_eq(&loads.kept().expect("a kept report"), &kept),
+        "the kept report stays the one of the first keep"
+    );
+    assert_eq!(loads.seen_published(), super::UNSEEN);
+}
+
+#[test]
+fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
+    let (feed1, mut rx1) = monitor(&reports(2, 0));
+    let (_feed2, mut rx2) = monitor(&reports(2, 1));
+    let (_feed3, rx3) = monitor(&reports(2, 0));
+    let loads = super::Loads::default();
+    loads.hand_over(rx1.clone());
+    assert_eq!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "hand_over must invalidate seen_published"
+    );
+    loads.keep(1, Some(&mut rx1), |_| {});
+    let seen_after_first = loads.seen_published();
+    assert_ne!(seen_after_first, super::UNSEEN);
+    assert_ne!(seen_after_first, 0);
+
+    loads.hand_over(rx2.clone());
+    assert_eq!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "second hand_over must reset seen_published to UNSEEN"
+    );
+
+    // Stale keep from feed_gen 1 must neither run tell nor clobber newest/seen_published, also
+    // when the retired feed has published since the hand-over.
+    feed1.publish(&reports(2, 1));
+    let mut stale_told = false;
+    loads.keep(1, Some(&mut rx1), |_| stale_told = true);
+    assert!(
+        !stale_told,
+        "stale feed_gen keep must not run its tell callback"
+    );
+    assert!(
+        !rx1.has_changed().expect("the retired feed is alive"),
+        "a stale keep must borrow the retired feed before its generation check"
+    );
+    assert_eq!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "stale feed_gen keep must not acknowledge seen_published"
+    );
+
+    // Spec reload (handed_again) bumps step token without bumping feed_gen.
+    loads.handed_again();
+    loads.keep(2, Some(&mut rx2), |_| {});
+    assert_ne!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "current feed_gen keep must commit after handed_again"
+    );
+    let waiting = loads
+        .newest()
+        .as_deref()
+        .and_then(|k| k.1.report(&url(1)))
+        .map(|(r, _)| r.total_waiting_uncached_tokens());
+    assert_eq!(waiting, Some(0), "newest must hold second feed's snapshot");
+
+    // Concurrent hand_over during tell must still be rejected by the final feed_gen check.
+    loads.keep(2, Some(&mut rx2), |_| {
+        loads.hand_over(rx3.clone());
+    });
+    assert_eq!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "concurrent hand_over during tell must prevent keep from committing"
+    );
+
+    #[cfg(feature = "controller")]
+    {
+        let mut rx3 = rx3;
+        loads.clear_kept();
+        assert_eq!(loads.seen_published(), super::UNSEEN);
+        let mut cleared_told = false;
+        loads.keep(3, Some(&mut rx3), |_| cleared_told = true);
+        assert!(
+            !cleared_told,
+            "keep from cleared feed_gen must not run its tell callback"
+        );
+        assert_eq!(
+            loads.seen_published(),
+            super::UNSEEN,
+            "keep from cleared feed_gen must be ignored"
+        );
+    }
 }

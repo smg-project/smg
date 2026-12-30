@@ -1,0 +1,35 @@
+shows: Of a budget of requests and a budget of tokens in one admission, the one that runs out first refuses, by its own amount and header.
+
+workers:
+  # Each answer states 450 output tokens.
+  - name: a
+    args: [--output-tokens, "450"]
+
+script:
+  - send: { as: run, count: 5 }
+
+expect:
+  # Each good end charges its answer's 450 tokens: three ends take the
+  # tokens past 1000, while the requests' budget has one left. The
+  # fifth is refused by the tokens too: a refused request charges no
+  # limit, so the budget of requests keeps that one.
+  - answers:
+      of: run
+      status: { 200: 3, 429: 2 }
+      worker: { a: 3 }
+  - answers:
+      of: run
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        x-limit: "tokens"
+  - received: { a: 3 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: both, rate_limit: "1", result: refused, amount: tokens }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: both, rate_limit: "0", result: passed }
+      is: 3

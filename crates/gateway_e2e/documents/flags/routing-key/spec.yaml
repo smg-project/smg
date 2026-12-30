@@ -1,0 +1,33 @@
+apiVersion: smg.policy/v1
+generation: 1
+view:
+  headers: []
+  boundaries: []
+  max_block_hashes: 4096
+  routing_key:
+    sources:
+      - header: x-conversation
+      - header: x-smg-routing-key
+      - rid: true
+      - { header: x-forwarded-for, client: true }
+      - { header: cookie, client: true }
+      - { header: x-smg-target-worker, target: true }
+    strip_lineage: true
+profiles:
+  consistent_hashing:
+    filter: [healthy, not-overloaded, not-tried]
+    score:
+      - consistent-hash:
+          weight: 1.0
+          session_key_keeps_overloaded_owner: true
+    pick: best
+admissions:
+  worker_load_single:
+    load_limits:
+      single:
+        - { limit: 8.0, metrics: [{ name: load.queued }] }
+        - { limit: 800.0, metrics: [{ name: load.active_kv_permille }] }
+bindings:
+  - match: { model: "*" }
+    profile: consistent_hashing
+    admission: worker_load_single

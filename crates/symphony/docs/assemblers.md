@@ -1,8 +1,8 @@
 # Notes on the assemblers
 
-Each call syntax has an assembler that turns a call's bytes into its events. The module docs say
-what each one reads and show one call; these notes say what each syntax says and what the assembler
-does with it, byte accounting included, and where a rule comes from.
+Each call syntax has an assembler that turns a call's bytes into its events. These notes say what
+each syntax says and what the assembler does with it, byte accounting included, and where a rule
+comes from.
 
 ## The JSON assembler (`json::assembler`)
 

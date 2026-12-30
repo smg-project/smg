@@ -1,0 +1,20 @@
+shows: A breaker of threshold 2 keeps a worker in turn after its first failure and opens at its second.
+
+gateway:
+  args: [--request-timeout-secs, "1", --cb-failure-threshold, "2", --retry-max-retries, "1"]
+
+workers:
+  - name: slow
+    args: [--gen-ms, "60000"]
+  - name: fast
+
+script:
+  # In turn: slow takes two of the four, the second after its first failure.
+  - send: { as: turns, count: 4 }
+  - send: { as: after, count: 6 }
+
+expect:
+  - answers: { of: turns, status: { 200: 2, 504: 2 } }
+  - answers: { of: turns, only: 504, status: 504, code: call_upstream_timeout }
+  - answers: { of: after, status: 200, worker: { fast: 6 } }
+  - received: { slow: 2, fast: 8 }

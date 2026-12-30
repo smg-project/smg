@@ -1,42 +1,22 @@
-//! The committed `smg:policy` WIT package, generated from the engine's types.
-//!
-//! `contracts/smg-policy.wit.in` is the hand-written template: the package
-//! header, the `host`, `plugin` and `plugin-packed` interfaces and the two
-//! worlds, prose for human readers. Its `{{types}}` marker is where this
-//! module renders the `types` interface from its descriptor table, every record,
-//! flags, enum and variant as data in the committed order with its
-//! documentation, each record tied to the engine's Rust struct by a probe in
-//! `probes` (an exhaustive destructuring, so a struct that gains, loses or
-//! renames a field fails to compile, and a field whose type moved fails the
-//! probe). `contracts/smg-policy.wit` is the rendering, committed: the test
-//! in `tests/plugin/wit.rs` renders the template again and compares it byte for
-//! byte, so neither the template nor the types can drift from the file a
-//! plugin is built against (`SMG_POLICY_WIT_WRITE=1` rewrites it).
+//! Renders `smg:policy` from `contracts/smg-policy.wit.in` and `types.rs`; edit those sources, then
+//! rewrite `contracts/smg-policy.wit` with `SMG_POLICY_WIT_WRITE=1`.
 
 mod probes;
 mod types;
 
 pub use probes::drift;
 
-/// The marker the template carries where the `types` interface goes.
 pub(crate) const TYPES_MARKER: &str = "{{types}}";
 
-/// The first line of every generated section, so a reader of the committed
-/// file tells the template's prose from the rendering and knows where to
-/// edit.
 const GENERATED: &str =
     "  // rendered from src/plugins/wit/types.rs by smg_grand_central::plugins::wit; edit the descriptors, not this file";
 
-/// One field of a WIT record: its name and type, both in WIT spelling.
 pub(crate) struct Field {
     pub(crate) name: &'static str,
     pub(crate) ty: &'static str,
 }
 
-/// One item of the `types` interface, in WIT spelling. `doc` is the lines of
-/// its documentation comment without the `///`; `blank_before` is the blank
-/// line that separates it from the item above; `inline` is a record or
-/// variant written on one line.
+/// Use WIT spelling and omit the `///` prefix from `doc`.
 pub(crate) enum Item {
     Flags {
         name: &'static str,
@@ -85,7 +65,6 @@ impl Item {
         }
     }
 
-    /// The item's record fields, for the probes.
     pub(crate) fn fields(&self) -> &'static [Field] {
         match self {
             Item::Record { fields, .. } => fields,
@@ -169,7 +148,6 @@ fn many_lines(out: &mut String, kind: &str, name: &str, entries: impl Iterator<I
     out.push_str("  }\n");
 }
 
-/// The `types` interface, rendered.
 pub fn render_types() -> String {
     let mut out = String::from("interface types {\n");
     out.push_str(GENERATED);
@@ -181,10 +159,8 @@ pub fn render_types() -> String {
     out
 }
 
-/// The whole package: the template with its markers rendered. A template
-/// without the marker, or with the marker anywhere but on a line of its own
-/// ending in a bare newline, is an error of the template, so the test reads
-/// it as a drift: the check and the replacement look for one string.
+/// The template must contain exactly one `{{types}}` on its own line ending in bare LF.
+/// Check and replace the same string so a malformed marker fails the drift test.
 pub fn render(template: &str) -> Result<String, String> {
     let marker_line = format!("{TYPES_MARKER}\n");
     let own_line = template
@@ -202,7 +178,6 @@ pub fn render(template: &str) -> Result<String, String> {
     Ok(template.replacen(&marker_line, &types, 1))
 }
 
-/// The records of the interface, by name, for the probes and their test.
 pub(crate) fn record(name: &str) -> Option<&'static Item> {
     types::TYPES
         .iter()

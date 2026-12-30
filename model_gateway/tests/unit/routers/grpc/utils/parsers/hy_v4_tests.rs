@@ -23,14 +23,10 @@ fn hy4_effort_arms_parser_like_template() {
         extract_template_effort_thinking(Some(&kwargs), None, &tok),
         Some(true)
     );
-    // The request-level off word is written over the kwargs entry.
     assert_eq!(
         extract_template_effort_thinking(Some(&kwargs), Some("no_think"), &tok),
         Some(false)
     );
-    // The parser follows the value the template sees: the request-level
-    // off word over the kwargs `high` disarms it, as the prompt renders
-    // thinking off; the kwargs entry alone arms it.
     assert_eq!(
         extract_thinking_from_kwargs(Some(&kwargs), Some("no_think"), &tok),
         Some(false)

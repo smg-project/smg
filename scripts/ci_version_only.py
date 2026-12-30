@@ -10,10 +10,11 @@ commit's GPU e2e lanes (the card tier) when that commit's own run passed, and `r
 reads that run for the head's card tier.
 
 This script is the decision. Every file changed between the two commits must be a version carrier,
-and every changed line of it a version line whose only difference is the version string; Cargo.lock
-is compared entry by entry, and only the entries of path packages (the workspace's own crates) may
-move. A file added or removed, a line beyond the version, a dependency moved in a manifest or in the
-lock: none of that is version-only. The carrier tables are scripts/check_release_versions.py's,
+and every changed line of it a version line whose only difference is the version string; a
+Cargo.lock (the root's, or a benchmark harness's: a workspace of its own) is compared entry by
+entry, and only the entries of path packages (the workspace's own crates) may move. A file added
+or removed, a line beyond the version, a dependency moved in a manifest or in the lock: none of
+that is version-only. The carrier tables are scripts/check_release_versions.py's,
 loaded from beside this file.
 
 Usage:
@@ -78,10 +79,10 @@ class Verdict:
 
 
 def carriers(crv) -> dict[str, str]:
-    """Path -> kind of every file a bump may rewrite: the checker's crates, packages and mirrors,
-    the root manifest (its pins of the workspace crates) and the lock file."""
+    """Path -> kind of every file a bump may rewrite: the checker's crates, packages and mirrors
+    (retired ones included), the root manifest (its pins of the workspace crates) and the lock file."""
     kinds = {component.version_file: "toml" for component in (*crv.CRATES, *crv.PACKAGES)}
-    for mirror in crv.MIRRORS:
+    for mirror in (*crv.MIRRORS, *crv.RETIRED_MIRRORS):
         kinds[mirror.file] = "toml" if mirror.kind in ("cargo", "pyproject") else mirror.kind
     kinds[ROOT_MANIFEST] = "workspace"
     kinds[LOCK] = "lock"
@@ -129,34 +130,52 @@ def text_reason(
     return None
 
 
-def lock_reason(base: str, head: str, moved: set[tuple[str, str]]) -> str | None:
-    """Why the lock file's change is more than the workspace crates' versions; None when it is
+def lock_reason(
+    path: str,
+    base: str,
+    head: str,
+    moved: set[tuple[str, str]],
+    crates: frozenset[str] | None = None,
+) -> str | None:
+    """Why a lock file's change is more than the workspace crates' versions; None when it is
     not. A path package (no ``source``) is one of the workspace's own crates: its version may
-    move; every other entry, and every other table of the file, must stay as it was."""
+    move; every other entry, and every other table of the file, must stay as it was. With
+    ``crates`` (a lock file of its own, which may reach other path packages) a moved path package
+    must be one of them."""
     try:
         before, after = tomllib.loads(base), tomllib.loads(head)
     except tomllib.TOMLDecodeError as error:
-        return f"{LOCK}: not readable as TOML: {error}"
+        return f"{path}: not readable as TOML: {error}"
     old, new = before.pop("package", []), after.pop("package", [])
     if before != after:
-        return f"{LOCK}: a table other than the packages changed"
+        return f"{path}: a table other than the packages changed"
     if len(old) != len(new):
-        return f"{LOCK}: the number of entries changed ({len(old)} -> {len(new)})"
+        return f"{path}: the number of entries changed ({len(old)} -> {len(new)})"
     for was, now in zip(old, new):
         if was == now:
             continue
         name = was.get("name")
         if name != now.get("name"):
-            return f"{LOCK}: an entry was added or removed ({name}, {now.get('name')})"
+            return f"{path}: an entry was added or removed ({name}, {now.get('name')})"
         if "source" in was or "source" in now:
             return (
-                f"{LOCK}: {name} {was.get('version')} -> {now.get('version')}: a dependency moved"
+                f"{path}: {name} {was.get('version')} -> {now.get('version')}: a dependency moved"
             )
+        if crates is not None and name not in crates:
+            return f"{path}: {name} {was.get('version')} -> {now.get('version')}: not a workspace crate"
         if {k: v for k, v in was.items() if k != "version"} != {
             k: v for k, v in now.items() if k != "version"
         }:
-            return f"{LOCK}: {name}: more than its version changed"
-        moved.add((str(was.get("version")), str(now.get("version"))))
+            return f"{path}: {name}: more than its version changed"
+        old_version, new_version = was.get("version"), now.get("version")
+        if (
+            not isinstance(old_version, str)
+            or not isinstance(new_version, str)
+            or not VERSION.fullmatch(old_version)
+            or not VERSION.fullmatch(new_version)
+        ):
+            return f"{path}: {name}: invalid or missing version string"
+        moved.add((old_version, new_version))
     return None
 
 
@@ -171,12 +190,13 @@ def classify(repo, base: str, head: str, crv=None) -> Verdict:
     """Whether ``head`` moves nothing but version strings on ``base``."""
     crv = crv or _checker()
     kinds, keys = carriers(crv), workspace_keys(crv)
+    names = frozenset(crate.name for crate in crv.CRATES)
     changes = changed(repo, base, head)
     if not changes:
         return Verdict(False, f"nothing changed between {base} and {head}")
     moved: set[tuple[str, str]] = set()
     for status, path in changes:
-        kind = kinds.get(path)
+        kind = kinds.get(path) or ("lock" if path.endswith(f"/{LOCK}") else None)
         if kind is None:
             return Verdict(False, f"{path}: not a version carrier")
         if status != "M":
@@ -185,7 +205,7 @@ def classify(repo, base: str, head: str, crv=None) -> Verdict:
         if before is None or after is None:
             raise Unreadable(f"{path}: not readable at both {base} and {head}")
         if kind == "lock":
-            reason = lock_reason(before, after, moved)
+            reason = lock_reason(path, before, after, moved, None if path == LOCK else names)
         else:
             reason = text_reason(path, kind, before, after, keys, moved)
         if reason:

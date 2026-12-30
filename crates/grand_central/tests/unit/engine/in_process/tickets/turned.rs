@@ -1,14 +1,5 @@
-//! The read the limits' step makes of a ticket, ahead of the hold: it says
-//! a turn exactly where the file passes a request on one.
-
 use super::*;
 
-/// A ticket reads turned for a request of its own model and pools, behind
-/// its turn, and for no other: one whose turn has not come, one of another
-/// model or of other pools, and a number the file never issued are no
-/// turn. The read takes nothing. The file then answers as the read said:
-/// it passes the ticket's own request on the turn's booking, and the
-/// ticket is on file no more.
 #[test]
 fn a_ticket_reads_turned_exactly_where_the_file_passes_its_request() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -39,10 +30,6 @@ fn a_ticket_reads_turned_exactly_where_the_file_passes_its_request() {
     assert!(!reads(MODEL, 1), "the ticket left the file");
 }
 
-/// The read asks no admission's name, as the file's pass asks none. A
-/// request that hands its turned ticket back under another admission's
-/// name, behind an apply that names its admission otherwise, reads its
-/// turn, and the file passes it.
 #[test]
 fn a_turn_is_read_whichever_admission_its_request_is_named_for() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -63,12 +50,6 @@ fn a_turn_is_read_whichever_admission_its_request_is_named_for() {
     );
 }
 
-/// The read of a ticket that a controller's ask states says the request's
-/// own exactly where the file answers the ask by the ticket: while it
-/// waits under the request's admission, where the file answers it again,
-/// and behind its turn, under any admission's name. A ticket that waits
-/// under another admission is none of the request's, and neither is one
-/// that another gateway holds, waiting or turned.
 #[test]
 fn a_gateways_ticket_reads_as_its_requests_own_waiting_and_turned() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
@@ -101,25 +82,74 @@ fn a_gateways_ticket_reads_as_its_requests_own_waiting_and_turned() {
     assert!(!wider, "other pools");
 }
 
-/// A ticket keeps the tokens that the limits charged its request as
-/// cached, said behind its issue, and the read of its turn hands them with
-/// the number of the document that issued it. That read says a turn
-/// exactly where the plain read does. A number the file never issued is
-/// said nothing, and keeps nothing.
 #[test]
 fn a_ticket_keeps_what_its_request_was_charged_as_cached_for_its_turn() {
     let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
     let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
     tickets.charged_cached(id, 4_096);
     tickets.charged_cached(id + 1, 7);
-    let reads = |model: &str, pools: u8| tickets.turned_charged(id, model, pools);
+    let reads = |model: &str, pools: u8| {
+        tickets
+            .turned_charged(id, ADMISSION, model, pools)
+            .map(|(u, c, here, _)| (u, c, here))
+    };
     assert_eq!(reads(MODEL, 1), None, "its turn has not come");
 
     spec.pool().free.set(1);
     wake(&tickets, ADMISSION, MODEL, spec.pool(), now);
     let under = tickets.turned_under(id, MODEL, 1).expect("its own turn");
-    assert_eq!(reads(MODEL, 1), Some((under, 4_096)));
+    assert_eq!(reads(MODEL, 1), Some((under, 4_096, true)));
     assert_eq!(reads("model-b", 1), None, "another model");
     assert_eq!(reads(MODEL, 3), None, "other pools");
-    assert_eq!(tickets.turned_charged(id + 1, MODEL, 1), None);
+    assert_eq!(tickets.turned_charged(id + 1, ADMISSION, MODEL, 1), None);
+}
+
+#[test]
+fn a_ticket_keeps_the_first_charge_of_its_request_until_one_has_a_cached_part() {
+    use crate::{document::spec::RateLimitBy, engine::framework::limits::Limit};
+
+    let limits = [Limit::new(RateLimitBy::Admission, None, Some(60), 1.0)];
+    let charge = |tokens| Charged::first(&limits, 0, 1, 0, tokens);
+    let (tickets, spec, now) = (Tickets::default(), Spec::of(0), Instant::now());
+    let id = held(tickets.admit(&asked(-100, 1), spec.pool(), &spec, now));
+    let back = Asked {
+        minted_under: PUT_BACK,
+        ..asked(-100, 2)
+    };
+    let back = held(tickets.admit(&back, spec.pool(), &spec, now));
+    let kept_by = |id| {
+        let file = tickets.file.lock();
+        let ticket = &file.tickets[&id];
+        (ticket.charged, ticket.charged_cached)
+    };
+    let kept = || kept_by(id);
+    tickets.charged(back, charge(10));
+    assert_eq!(kept_by(back), (Charged::NONE, 0), "a put-back keeps none");
+    let again = Charged::again(&limits, 0, 0, 10, true).holding(3);
+    tickets.charged(id, again);
+    assert_eq!(kept(), (Charged::NONE, 0), "a word made again is no charge");
+    tickets.charged(id, charge(10));
+    tickets.charged(id, again);
+    tickets.charged(id, charge(20));
+    assert_eq!(kept(), (charge(10), 0), "a later ask's is not kept");
+    tickets.charged(id, charge(20).holding(5));
+    assert_eq!(kept(), (Charged::NONE, 5), "an estimate stands alone");
+    tickets.charged(id, charge(20));
+    tickets.charged(id, again);
+    assert_eq!(kept(), (Charged::NONE, 5));
+}
+
+#[test]
+fn a_ticket_filed_for_the_one_found_keeps_its_charge_under_the_same_spec_and_term() {
+    use crate::{document::spec::RateLimitBy, engine::framework::limits::Limit};
+
+    let limits = [Limit::new(RateLimitBy::Admission, None, Some(60), 1.0)];
+    let charge = Charged::first(&limits, 0, 1, 0, 10);
+    let gateway = GatewayId(7);
+    found::keep(gateway, 5, Some((1, 2, charge)));
+    let files = |id, number, term| found::filed_under(gateway, Some(id), number, term);
+    assert_eq!(files(5, 1, 2), (2, charge));
+    assert_eq!(files(5, 3, 2), (UNCHARGED, Charged::NONE), "a push");
+    assert_eq!(files(5, 1, 4), (UNCHARGED, Charged::NONE), "a term");
+    assert_eq!(files(6, 1, 2), (2, Charged::NONE), "another ticket");
 }

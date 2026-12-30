@@ -1,0 +1,19 @@
+shows: A model that a binding takes but no worker serves is refused with 404 model_not_found, and reaches no worker.
+
+workers:
+  - name: plain
+
+script:
+  - send:
+      as: unserved
+      count: 3
+      body: { model: ghost-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send: { as: served, count: 2 }
+
+expect:
+  - answers:
+      of: unserved
+      status: 404
+      code: model_not_found
+  - answers: { of: served, status: 200, worker: { plain: 2 } }
+  - received: { plain: 2 }

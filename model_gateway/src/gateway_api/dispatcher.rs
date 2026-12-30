@@ -1,15 +1,9 @@
-//! Native Kubernetes Gateway API v1 request dispatcher.
-//!
-//! Wires together the compiled [`smg_gateway_api`] routing snapshot,
-//! [`EndpointSliceStore`], [`ServiceProxy`], and an optional injected Axum
-//! inference [`Router`] without touching existing gateway server or router
-//! code paths.
-
 use std::{
     collections::HashMap,
     future::Future,
     io,
     net::SocketAddr,
+    ops::Bound,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -57,8 +51,14 @@ use tracing::{debug, warn};
 use url::Url;
 
 use crate::{
-    gateway_api::service_proxy::{ListenerScheme, ProxyTarget, ServiceProxy, ServiceProxyClient},
-    routers::error::extract_error_code_from_response,
+    gateway_api::{
+        listeners::ClientCertIdentity,
+        service_proxy::{ListenerScheme, ProxyTarget, ServiceProxy, ServiceProxyClient},
+    },
+    routers::{
+        error::extract_error_code_from_response,
+        inference_pool::{InferencePoolScope, PoolTlsContext},
+    },
 };
 
 const DEFAULT_MAX_BUFFERED_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -67,24 +67,17 @@ const DEFAULT_MAX_INFLIGHT_MIRROR_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_MIRROR_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RETRY_ATTEMPTS: u32 = 16;
 
-/// Configuration for [`GatewayApiDispatcher`].
 #[derive(Clone, Debug)]
 pub struct GatewayApiDispatcherConfig {
-    /// Maximum request body bytes buffered in memory when a matched route
-    /// needs replay (async `RequestMirror` or `RouteRetry`). Routes without
-    /// mirrors or retries stream request bodies unbuffered, and requests whose
-    /// declared `Content-Length` exceeds this limit skip mirrors and retries
-    /// and stream to the primary backend instead.
+    /// Only routes with mirrors or retries buffer the body; requests whose declared
+    /// `Content-Length` exceeds this limit skip mirrors and retries and stream to the primary
+    /// backend.
     pub max_buffered_body_bytes: usize,
-    /// Maximum number of `RequestMirror` requests in flight at once. Mirrors
-    /// sampled while the cap is reached are dropped.
+    /// Mirrors sampled while the cap is reached are dropped.
     pub max_inflight_mirrors: usize,
-    /// Maximum aggregate request body bytes retained across all in-flight
-    /// `RequestMirror` tasks. Mirrors whose buffered body exceeds the
-    /// remaining budget are dropped.
+    /// Mirrors whose buffered body exceeds the remaining budget are dropped.
     pub max_inflight_mirror_bytes: usize,
-    /// Upper bound on a mirror request's lifetime when its rule sets no
-    /// (non-zero) `timeouts.request`.
+    /// Used when the mirror's rule sets no (non-zero) `timeouts.request`.
     pub mirror_timeout: Duration,
 }
 
@@ -102,42 +95,30 @@ impl Default for GatewayApiDispatcherConfig {
 /// One declared port of a Kubernetes Service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ServicePort {
-    /// The Service port (`spec.ports[].port`) a `backendRef` names.
     pub port: u16,
-    /// The port's name (`spec.ports[].name`); `None` for a Service's single
-    /// unnamed port. EndpointSlice ports carry the same name.
+    /// `None` for a Service's single unnamed port; EndpointSlice ports carry the same name.
     pub name: Option<String>,
 }
 
 /// How a `backendRef` Service port maps onto EndpointSlice ports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServicePortResolution {
-    /// The Service declares the port; endpoints are the ones whose
-    /// EndpointSlice port carries this name.
     Resolved(Option<String>),
-    /// The Service is known but declares no such port.
     MissingPort,
-    /// The Service is not (yet) known.
     Unknown,
 }
 
-/// Service port name lookup used to pick the EndpointSlice port backing a
-/// `backendRef` Service port.
-///
-/// EndpointSlices carry the Service port's *name* and its *target* port, never
-/// the Service port number a `backendRef` names, so a multi-port Service with
-/// `port != targetPort` can only be resolved through the Service spec. Feed
-/// this store from a Service watch.
+/// EndpointSlices carry the Service port's name and target port, never the Service port number a
+/// `backendRef` names, so a multi-port Service with `port != targetPort` resolves only through the
+/// Service spec.
 #[derive(Debug, Default)]
 pub struct ServicePortStore {
     services: RwLock<ServicePortsByNamespace>,
 }
 
-/// Declared Service ports keyed by namespace, then Service name.
 type ServicePortsByNamespace = HashMap<String, HashMap<String, Arc<[ServicePort]>>>;
 
 impl ServicePortStore {
-    /// Creates an empty store.
     pub fn new() -> Self {
         Self::default()
     }
@@ -189,15 +170,10 @@ impl ServicePortStore {
     }
 }
 
-/// A route's per-attempt time budget, keeping "not configured" distinct from
-/// "explicitly disabled" (`0s`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttemptBudget {
-    /// No route timeout is configured; the proxy's default applies.
     Default,
-    /// The route disables its timeouts; no limit applies.
     Unbounded,
-    /// The attempt must finish within this duration.
     Limit(Duration),
 }
 
@@ -206,8 +182,7 @@ impl AttemptBudget {
         self == Self::Limit(Duration::ZERO)
     }
 
-    /// The [`ProxyTarget::timeout`] value for this budget: `None` inherits the
-    /// proxy default and `Some(Duration::ZERO)` disables the timeout.
+    /// `None` inherits the proxy default and `Some(Duration::ZERO)` disables the timeout.
     fn proxy_timeout(self) -> Option<Duration> {
         match self {
             Self::Default => None,
@@ -217,7 +192,6 @@ impl AttemptBudget {
     }
 }
 
-/// Why a Service backend has no endpoint to forward to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EndpointUnavailable {
     NotSynced,
@@ -241,15 +215,24 @@ impl EndpointUnavailable {
     }
 }
 
-#[derive(Default)]
-struct TlsClientCacheSlot {
+struct SnapshotCacheSlot<T> {
     version: u64,
-    clients: HashMap<[u8; 32], ServiceProxyClient>,
-    previous: HashMap<[u8; 32], ServiceProxyClient>,
+    entries: HashMap<[u8; 32], T>,
+    previous: HashMap<[u8; 32], T>,
 }
 
-/// Request dispatcher executing the Gateway API v1 pipeline against a
-/// lock-free [`GatewaySnapshotHandle`].
+impl<T> Default for SnapshotCacheSlot<T> {
+    fn default() -> Self {
+        Self {
+            version: 0,
+            entries: HashMap::new(),
+            previous: HashMap::new(),
+        }
+    }
+}
+
+/// Request dispatcher executing the Gateway API v1 pipeline against a lock-free
+/// [`GatewaySnapshotHandle`].
 pub struct GatewayApiDispatcher {
     snapshot: GatewaySnapshotHandle,
     endpoint_slices: Arc<EndpointSliceStore>,
@@ -259,21 +242,14 @@ pub struct GatewayApiDispatcher {
     config: GatewayApiDispatcherConfig,
     mirror_permits: Arc<Semaphore>,
     mirror_byte_permits: Arc<Semaphore>,
-    /// Two-generation cache of per-backend TLS clients keyed by the compiled
-    /// policy digest. Unchanged policies are promoted across snapshot bumps so
-    /// unrelated Gateway/HTTPRoute edits do not flush warm TLS pools.
-    tls_clients: RwLock<TlsClientCacheSlot>,
+    tls_clients: RwLock<SnapshotCacheSlot<ServiceProxyClient>>,
+    pool_tls_contexts: RwLock<SnapshotCacheSlot<Arc<PoolTlsContext>>>,
 }
 
 impl GatewayApiDispatcher {
-    /// Creates a new dispatcher over the provided snapshot, endpoint store,
-    /// and service proxy.
-    ///
-    /// `inference_router` serves `InferencePool` backends. It receives the
-    /// selected [`InferencePoolKey`] (and any [`BackendTlsPolicyConfig`]) as
-    /// request extensions and MUST restrict worker selection to that pool and
-    /// enforce that TLS policy. When `None`, `InferencePool` backends fail
-    /// closed with `503 Service Unavailable`.
+    /// `inference_router` receives an `Arc<InferencePoolScope>` extension and MUST restrict worker
+    /// selection to that pool and enforce its TLS policy; when `None`, `InferencePool` backends
+    /// fail with 503.
     pub fn new(
         snapshot: GatewaySnapshotHandle,
         endpoint_slices: Arc<EndpointSliceStore>,
@@ -296,13 +272,12 @@ impl GatewayApiDispatcher {
             config,
             mirror_permits,
             mirror_byte_permits,
-            tls_clients: RwLock::new(TlsClientCacheSlot::default()),
+            tls_clients: RwLock::new(SnapshotCacheSlot::default()),
+            pool_tls_contexts: RwLock::new(SnapshotCacheSlot::default()),
         }
     }
 
-    /// Resolves `backendRef` Service ports to EndpointSlice port names through
-    /// `service_ports`, failing closed with `503` whenever a Service has not
-    /// been recorded in the store. Without a store, only Services whose ready
+    /// An unrecorded Service fails closed with `503`; without a store, only Services whose ready
     /// endpoints expose a single port are routable.
     #[must_use]
     pub fn with_service_ports(mut self, service_ports: Arc<ServicePortStore>) -> Self {
@@ -310,18 +285,14 @@ impl GatewayApiDispatcher {
         self
     }
 
-    /// Whether endpoint discovery has completed its initial sync, so a
-    /// readiness probe can hold traffic until Service backends are routable.
+    /// Whether endpoint discovery has completed its initial sync, so a readiness probe can hold
+    /// traffic until Service backends are routable.
     pub fn is_ready(&self) -> bool {
         self.endpoint_slices.is_synced()
     }
 
-    /// Wraps this dispatcher as an Axum [`Router`] bound to `listener_port`
-    /// without transport-scheme enforcement.
-    ///
-    /// Production listeners should prefer [`Self::into_router_with_scheme`] (or
-    /// [`Self::dispatch_with_scheme`]) so draining plaintext sockets reject
-    /// HTTPS-only listeners fail-closed with `421 Misdirected Request`.
+    /// Production listeners should prefer [`Self::into_router_with_scheme`] so draining plaintext
+    /// sockets reject HTTPS-only listeners with `421 Misdirected Request`.
     pub fn into_router(self: Arc<Self>, listener_port: u16) -> Router {
         let handler = move |req: Request<Body>| {
             let dispatcher = Arc::clone(&self);
@@ -330,8 +301,8 @@ impl GatewayApiDispatcher {
         Router::new().fallback(any(handler))
     }
 
-    /// Wraps this dispatcher as an Axum [`Router`] bound to `listener_port`
-    /// with transport-scheme enforcement enabled for `expected_scheme`.
+    /// Wraps this dispatcher as an Axum [`Router`] bound to `listener_port` with transport-scheme
+    /// enforcement enabled for `expected_scheme`.
     pub fn into_router_with_scheme(
         self: Arc<Self>,
         listener_port: u16,
@@ -348,8 +319,8 @@ impl GatewayApiDispatcher {
         Router::new().fallback(any(handler))
     }
 
-    /// Executes the full Gateway API v1 request pipeline for a request arriving
-    /// on `listener_port`.
+    /// Runs the Gateway API v1 pipeline on a request arriving on `listener_port`, with no check of
+    /// its transport scheme.
     pub async fn dispatch(
         self: &Arc<Self>,
         listener_port: u16,
@@ -358,14 +329,41 @@ impl GatewayApiDispatcher {
         self.dispatch_with_scheme(listener_port, None, req).await
     }
 
-    /// Executes the full Gateway API v1 request pipeline for a request arriving
-    /// on `listener_port`, verifying that the matched listener's protocol agrees
-    /// with `expected_scheme` when supplied by the accepting socket.
-    ///
-    /// Rejects protocol mismatches fail-closed with `421 Misdirected Request`
-    /// so a draining plaintext socket can never serve HTTPS-only routes during
-    /// a port protocol transition.
+    /// Runs the Gateway API v1 pipeline on a request arriving on `listener_port`, checking the
+    /// matched listener's protocol against `expected_scheme` when one is given.
     pub async fn dispatch_with_scheme(
+        self: &Arc<Self>,
+        listener_port: u16,
+        expected_scheme: Option<ListenerScheme>,
+        req: Request<Body>,
+    ) -> Response<Body> {
+        let mtls_access = req.extensions().get::<ClientCertIdentity>().map(|id| {
+            (
+                id.subject.clone(),
+                id.spiffe_uri().map(str::to_owned),
+                req.method().clone(),
+                req.uri().path().to_owned(),
+            )
+        });
+        let response = self
+            .dispatch_inner(listener_port, expected_scheme, req)
+            .await;
+        if let Some((subject, spiffe_uri, method, path)) = mtls_access {
+            debug!(
+                target: "smg::gateway_api::access",
+                %method,
+                path = %path,
+                listener_port,
+                status_code = response.status().as_u16(),
+                client_cert_subject = %subject,
+                client_cert_spiffe_uri = spiffe_uri.as_deref(),
+                "handled mTLS Gateway API request"
+            );
+        }
+        response
+    }
+
+    async fn dispatch_inner(
         self: &Arc<Self>,
         listener_port: u16,
         expected_scheme: Option<ListenerScheme>,
@@ -819,9 +817,6 @@ impl GatewayApiDispatcher {
         proxy_target.host_override = rewrite_host.map(str::to_owned);
         proxy_target.timeout = budget.proxy_timeout();
         let resp = match client {
-            // TLS clients pin the policy hostname as the wire SNI and
-            // verification identity while dialing the endpoint address, and
-            // never follow upstream redirects.
             Some(client) => {
                 self.service_proxy
                     .forward_with_client(&client, req, &proxy_target)
@@ -861,25 +856,39 @@ impl GatewayApiDispatcher {
             );
         };
 
+        if has_section_scoped_pool_tls_policy(state, namespace, name) {
+            warn!(
+                %gateway_key,
+                namespace,
+                name,
+                "failing closed on unsupported per-port (sectionName) BackendTLSPolicy for InferencePool"
+            );
+            return status_response(
+                StatusCode::BAD_GATEWAY,
+                "unsupported per-port backend TLS policy",
+            );
+        }
+
         let tls_key = BackendTlsTargetKey::inference_pool(namespace, name, None);
-        match state.backend_tls_for(gateway_key, &tls_key) {
+        let pool_tls = match state.backend_tls_for(gateway_key, &tls_key) {
             BackendTlsResolution::Invalid(reason) => {
                 warn!(%gateway_key, namespace, name, %reason, "failing closed on invalid InferencePool BackendTLSPolicy");
                 return status_response(StatusCode::BAD_GATEWAY, "invalid backend TLS policy");
             }
             BackendTlsResolution::Configured(compiled_tls) => {
-                if let Err(reason) = self.tls_client_for(snapshot_version, &compiled_tls) {
-                    warn!(%gateway_key, namespace, name, %reason, "failed to validate InferencePool backend TLS policy");
-                    return status_response(
-                        StatusCode::BAD_GATEWAY,
-                        "failed to build backend TLS client",
-                    );
+                match self.pool_tls_for(snapshot_version, &compiled_tls) {
+                    Ok(ctx) => Some(ctx),
+                    Err(reason) => {
+                        warn!(%gateway_key, namespace, name, %reason, "failed to validate InferencePool backend TLS policy");
+                        return status_response(
+                            StatusCode::BAD_GATEWAY,
+                            "failed to build backend TLS client",
+                        );
+                    }
                 }
-                req.extensions_mut()
-                    .insert(to_worker_tls_policy(&compiled_tls));
             }
-            BackendTlsResolution::Plaintext => {}
-        }
+            BackendTlsResolution::Plaintext => None,
+        };
 
         let Ok(pool_key) = InferencePoolKey::new(namespace, name) else {
             return status_response(
@@ -887,7 +896,8 @@ impl GatewayApiDispatcher {
                 "invalid InferencePool key",
             );
         };
-        req.extensions_mut().insert(pool_key);
+        req.extensions_mut()
+            .insert(Arc::new(InferencePoolScope::new(pool_key, pool_tls)));
 
         if let Some(host_override) = rewrite_host {
             match HeaderValue::from_str(host_override) {
@@ -994,7 +1004,7 @@ impl GatewayApiDispatcher {
             reason = "Gateway API RequestMirror is best-effort fire-and-forget and must not block the primary response; the task is bounded by count/byte semaphore permits and a deadline"
         )]
         tokio::spawn(async move {
-            let (_count_permit, _byte_permit) = (count_permit, byte_permit);
+            let (_count_permit, byte_permit) = (count_permit, byte_permit);
             apply_request_header_modifiers(mirror_target.filters(), req.headers_mut());
             let effective_host =
                 url_rewrite_host(mirror_target.filters()).or(rewrite_host.as_deref());
@@ -1009,9 +1019,25 @@ impl GatewayApiDispatcher {
                 timeouts,
                 req,
             );
-            match timeout(lifetime, forward).await {
-                Ok(resp) => {
-                    debug!(status = %resp.status(), "completed async RequestMirror dispatch");
+            let mirrored = async {
+                let resp = forward.await;
+                // The byte budget bounds a mirror until its reply's headers, not for a whole reply.
+                drop(byte_permit);
+                let status = resp.status();
+                // A model server aborts the generation when the connection closes, so the reply is
+                // read to its end.
+                let mut body = resp.into_body();
+                while let Some(frame) = body.frame().await {
+                    frame?;
+                }
+                Ok::<_, axum::Error>(status)
+            };
+            match timeout(lifetime, Box::pin(mirrored)).await {
+                Ok(Ok(status)) => {
+                    debug!(%status, "completed async RequestMirror dispatch");
+                }
+                Ok(Err(error)) => {
+                    debug!(%error, "async RequestMirror reply ended early");
                 }
                 Err(_) => {
                     debug!(
@@ -1053,17 +1079,11 @@ impl GatewayApiDispatcher {
             ServicePortResolution::MissingPort => return Err(EndpointUnavailable::MissingPort),
             ServicePortResolution::Unknown => {
                 if self.service_ports.is_some() {
-                    // A ServicePortStore is configured, so an unknown Service
-                    // either has not synced yet or does not exist. Fail closed
-                    // rather than inferring the port from ready EndpointSlices
-                    // (a multi-port Service whose pods currently expose only
-                    // one named targetPort would otherwise route a different
-                    // Service port to the wrong container port).
+                    // With a ServicePortStore configured, an unknown Service fails closed rather
+                    // than inferring the port from ready EndpointSlices, which could route to the
+                    // wrong container port.
                     return Err(EndpointUnavailable::UnknownService);
                 }
-                // Without a ServicePortStore the backendRef port cannot be
-                // mapped onto an EndpointSlice port; only a single-port Service
-                // is unambiguous.
                 let all = self.endpoint_slices.endpoints(namespace, name);
                 let Some(first) = all.first() else {
                     return Err(EndpointUnavailable::NoReadyEndpoints);
@@ -1086,62 +1106,103 @@ impl GatewayApiDispatcher {
         snapshot_version: u64,
         compiled: &CompiledBackendTls,
     ) -> Result<ServiceProxyClient, String> {
-        {
-            let guard = self.tls_clients.read();
-            if guard.version == snapshot_version {
-                if let Some(client) = guard.clients.get(&compiled.digest) {
-                    return Ok(client.clone());
-                }
+        cached_for(&self.tls_clients, snapshot_version, compiled.digest, || {
+            let policy = to_worker_tls_policy(compiled);
+            let tls_config = build_client_config(&policy, false).map_err(|err| err.to_string())?;
+            let server_name = policy
+                .sni_hostname
+                .map(|host| {
+                    ServerName::try_from(host)
+                        .map_err(|err| format!("invalid BackendTLSPolicy hostname: {err}"))
+                })
+                .transpose()?;
+            Ok(self
+                .service_proxy
+                .build_tls_client(Arc::new(tls_config), server_name))
+        })
+    }
+
+    fn pool_tls_for(
+        &self,
+        snapshot_version: u64,
+        compiled: &CompiledBackendTls,
+    ) -> Result<Arc<PoolTlsContext>, String> {
+        cached_for(
+            &self.pool_tls_contexts,
+            snapshot_version,
+            compiled.digest,
+            || PoolTlsContext::new(to_worker_tls_policy(compiled)).map(Arc::new),
+        )
+    }
+}
+
+fn cached_for<T: Clone>(
+    slot: &RwLock<SnapshotCacheSlot<T>>,
+    snapshot_version: u64,
+    digest: [u8; 32],
+    build: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    {
+        let guard = slot.read();
+        if guard.version == snapshot_version {
+            if let Some(entry) = guard.entries.get(&digest) {
+                return Ok(entry.clone());
             }
         }
-        {
-            let mut guard = self.tls_clients.write();
-            if snapshot_version > guard.version {
-                guard.previous = std::mem::take(&mut guard.clients);
-                guard.version = snapshot_version;
-            }
-            if snapshot_version == guard.version {
-                if let Some(client) = guard.clients.get(&compiled.digest) {
-                    return Ok(client.clone());
-                }
-                if let Some(client) = guard.previous.remove(&compiled.digest) {
-                    guard.clients.insert(compiled.digest, client.clone());
-                    return Ok(client);
-                }
-            } else if let Some(client) = guard
-                .clients
-                .get(&compiled.digest)
-                .or_else(|| guard.previous.get(&compiled.digest))
-            {
-                return Ok(client.clone());
-            }
-        }
-        let policy = to_worker_tls_policy(compiled);
-        let tls_config = build_client_config(&policy, false).map_err(|err| err.to_string())?;
-        let server_name = policy
-            .sni_hostname
-            .map(|host| {
-                ServerName::try_from(host)
-                    .map_err(|err| format!("invalid BackendTLSPolicy hostname: {err}"))
-            })
-            .transpose()?;
-        let client = self
-            .service_proxy
-            .build_tls_client(Arc::new(tls_config), server_name);
-        let mut guard = self.tls_clients.write();
+    }
+    {
+        let mut guard = slot.write();
         if snapshot_version > guard.version {
-            guard.previous = std::mem::take(&mut guard.clients);
+            guard.previous = std::mem::take(&mut guard.entries);
             guard.version = snapshot_version;
         }
         if snapshot_version == guard.version {
-            return Ok(guard
-                .clients
-                .entry(compiled.digest)
-                .or_insert(client)
-                .clone());
+            if let Some(entry) = guard.entries.get(&digest) {
+                return Ok(entry.clone());
+            }
+            if let Some(entry) = guard.previous.remove(&digest) {
+                guard.entries.insert(digest, entry.clone());
+                return Ok(entry);
+            }
+        } else if let Some(entry) = guard
+            .entries
+            .get(&digest)
+            .or_else(|| guard.previous.get(&digest))
+        {
+            return Ok(entry.clone());
         }
-        Ok(client)
     }
+    let built = build()?;
+    let mut guard = slot.write();
+    if snapshot_version > guard.version {
+        guard.previous = std::mem::take(&mut guard.entries);
+        guard.version = snapshot_version;
+    }
+    if snapshot_version == guard.version {
+        return Ok(guard.entries.entry(digest).or_insert(built).clone());
+    }
+    Ok(built)
+}
+
+/// Per-port (`sectionName`) `BackendTLSPolicy` on `InferencePool` is not supported; discovery and
+/// dispatch both check this to fail closed rather than fall back to plaintext.
+pub(crate) fn has_section_scoped_pool_tls_policy(
+    state: &CompiledGatewayState,
+    namespace: &str,
+    name: &str,
+) -> bool {
+    let base = BackendTlsTargetKey::inference_pool(namespace, name, None);
+    state
+        .backend_tls
+        .range((Bound::Excluded(&base), Bound::Unbounded))
+        .next()
+        .is_some_and(|(key, _)| {
+            key.group == base.group
+                && key.kind == base.kind
+                && key.namespace == base.namespace
+                && key.name == base.name
+                && key.section_name.is_some()
+        })
 }
 
 /// Converts a compiled Gateway API [`CompiledBackendTls`] policy into a worker
@@ -1286,7 +1347,6 @@ fn strip_host_port(host: &str) -> &str {
     }
 }
 
-/// The request body length declared by `Content-Length`, if any.
 fn declared_body_len(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(CONTENT_LENGTH)
@@ -1333,8 +1393,7 @@ fn request_deadline(timeouts: RouteTimeouts) -> Option<Instant> {
         .map(|d| Instant::now() + d)
 }
 
-/// The time budget of one backend attempt. A zero `request` or
-/// `backendRequest` disables that timeout, which is distinct from leaving it
+/// A zero `request` or `backendRequest` disables that timeout, which is distinct from leaving it
 /// unset (`AttemptBudget::Default`).
 fn attempt_budget(timeouts: RouteTimeouts, deadline: Option<Instant>) -> AttemptBudget {
     let remaining = deadline.map(|dl| dl.saturating_duration_since(Instant::now()));
@@ -1368,12 +1427,12 @@ fn rebuild_request(parts: &Parts, body_bytes: Bytes) -> Request<Body> {
     if let Some(connect_info) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
         req.extensions_mut().insert(*connect_info);
     }
+    if let Some(client_cert) = parts.extensions.get::<ClientCertIdentity>() {
+        req.extensions_mut().insert(client_cert.clone());
+    }
     req
 }
 
-/// Bounds an upstream response body stream by the matched route's deadline so
-/// an upstream that sends headers immediately and stalls mid-body cannot live
-/// past `timeouts.request` or `timeouts.backendRequest`.
 struct DeadlineBody {
     inner: Body,
     deadline: Pin<Box<Sleep>>,

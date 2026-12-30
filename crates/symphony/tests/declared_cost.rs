@@ -1,17 +1,5 @@
-//! What a request declares about its calls costs nothing to hold: [`Declared::shared`] over the
-//! request's tools allocates nothing, however many tools the request declares and however large
-//! their schemas, and a parameter's schema is read in place. And a steady stream costs nothing per
-//! delta: a delta read as text whole allocates nothing, its event borrows it and the buffer is the
-//! stream's, and the engine's hold-back of a possible marker costs the delta after a held byte one
-//! copy, the held bytes joined to it; inside a streamed call, a delta of the call's arguments the
-//! JSON syntax passes on whole allocates nothing of its own either, its fragment borrows the delta
-//! (the assembler's own copy of the call's bytes still grows by doubling as the value lengthens,
-//! the one cost that remains, outside the pin); and a tagged syntax's streamed string argument
-//! allocates nothing per delta either, on each of the four tagged assemblers, its fragment
-//! borrowing the delta as the JSON syntax's does. And a run of call objects in one delta costs in
-//! step with its length: an object copies about twice its own bytes at most, however much of the
-//! delta stands behind its close. A separate executable, so it can declare the counting allocator
-//! the pins need.
+//! Pins allocation counts of declared tools and streamed deltas; a separate executable so it can
+//! declare the counting allocator.
 
 #![expect(unsafe_code, reason = "a global allocator that counts allocations")]
 
@@ -31,10 +19,8 @@ use symphony::{formats::Table, Declared, Engine, EngineFinish, Event, Events, In
 struct Counting;
 
 thread_local! {
-    /// The allocations the thread made: each test counts its own, whichever run beside it. A
-    /// constant without a destructor, so the count is reached from the allocator without one.
+    /// A constant without a destructor, so the allocator reaches the count without one.
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-    /// The bytes those allocations asked for; a block that grows counts its new size.
     static ALLOCATED: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -79,7 +65,6 @@ fn allocations_during(work: impl FnOnce()) -> usize {
     allocations() - before
 }
 
-/// Ten function tools whose schemas run to about two kilobytes each.
 fn tools() -> Arc<[Tool]> {
     let filler =
         "a description long enough to make the schema weigh what a real one does ".repeat(24);
@@ -149,8 +134,6 @@ fn holding_what_a_request_declares_allocates_nothing() {
     );
 }
 
-/// Feeds `text` as one delta into the stream's buffer, reads the events in place and recycles
-/// the buffer, as a stream's reader does; the allocations it took.
 fn allocations_for_delta(engine: &mut Engine, spare: &mut Events<'static>, text: &str) -> usize {
     let mut fed = Ok(());
     let mut out = std::mem::take(spare);
@@ -184,9 +167,6 @@ fn a_delta_read_as_text_allocates_nothing_and_one_after_a_held_byte_one_copy() {
         )
         .expect("prompt");
     black_box(out.drain());
-    // The stream's first deltas: the content begins, the event list and the scanner's buffers
-    // take their capacity. Each `<` at the end of a delta may begin a marker, so it is held and
-    // the next delta is scanned after it.
     for text in ["The answer: ", "a<", "b. ", "c<", "d. "] {
         allocations_for_delta(&mut engine, &mut out, text);
     }
@@ -230,10 +210,6 @@ fn a_delta_of_a_calls_arguments_read_whole_allocates_nothing() {
         )
         .expect("prompt");
     black_box(out.drain());
-    // The call's opener and name: the start's events own the id, the name and the bytes before
-    // the arguments; the event list, the scanner's buffers, the object's outline and the judge's
-    // own buffers take their capacity as the first members, the first container and the first
-    // number arrive.
     for text in [
         "Let me look that up.\n",
         "<tool_call>\n",
@@ -244,18 +220,11 @@ fn a_delta_of_a_calls_arguments_read_whole_allocates_nothing() {
     ] {
         allocations_for_delta(&mut engine, &mut out, text);
     }
-    // The assembler keeps its own copy of the call's bytes in a buffer that grows by doubling, so
-    // a long run of the string value sets that buffer's length and the short delta after it is
-    // where the doubling lands: the measured deltas below stay a few hundred bytes within the room
-    // that leaves, and the pin reads the fragments' cost, not the buffer's growth (which is what
-    // remains of an arguments delta's cost, outside the pin).
+    // The assembler's own copy of the call's bytes grows by doubling, so a long run sets its length
+    // and the short delta after it takes the doubling.
     let long_run = "x".repeat(512);
     allocations_for_delta(&mut engine, &mut out, &long_run);
     allocations_for_delta(&mut engine, &mut out, "record ");
-    // Deltas inside a string value, each a fragment the JSON syntax passes on as the model wrote
-    // it: the fragment is a slice of the delta, as a content delta's event is, json and source
-    // alike. Each delta is fed twice: the first feed is where the fragment's borrow is read, the
-    // second, of the same bytes, where the count is read.
     for text in ["record is ", "open and ", "current, as ", "it always was"] {
         let mut events = std::mem::take(&mut out);
         engine
@@ -306,11 +275,6 @@ fn a_delta_of_a_calls_arguments_read_whole_allocates_nothing() {
     );
 }
 
-/// Drives one call whose string argument streams in four-byte deltas: `prompt` as the prompt,
-/// each of `opening` as a delta (the call's opener, its function and the parameter, whose bytes
-/// take the buffers' capacity), then five hundred deltas of `abcd`, then each of `closing`. The
-/// distinct allocation counts of the string's deltas past the first four (the warm-up), one more
-/// delta's events read for their shape (one fragment, borrowed whole), and the output's finish.
 fn streamed_string_argument(
     table: Table,
     prompt: &str,
@@ -328,8 +292,6 @@ fn streamed_string_argument(
     );
     assert!(fed.is_ok(), "the prompt is taken: {fed:?}");
     black_box(out.drain());
-    // The prompt's events borrowed the prompt; the deltas below are fed through the buffer as
-    // the stream's own, recycled between them.
     let mut out = out.recycle();
     for text in opening {
         allocations_for_delta(&mut engine, &mut out, text);
@@ -378,13 +340,6 @@ fn streamed_string_argument(
     (steady, finish)
 }
 
-/// A tagged syntax writes the call's JSON itself, and used to write every streamed piece of a
-/// string argument as its escaped text and carry it as its own source: two strings per delta.
-/// Now a piece of the delta reaches its fragment borrowed, text and source alike, as the JSON
-/// syntax's fragments do, and a steady stream of such pieces allocates nothing per delta; the
-/// pin holds that at zero for each of the four tagged assemblers, so a copy cannot return
-/// unnoticed. The escaped copy a piece with a quote, a backslash or a control character still
-/// takes is the fragment's own text; the pieces here have none.
 fn a_tagged_calls_string_argument_streams_borrowed(
     table: Table,
     prompt: &str,
@@ -473,11 +428,6 @@ fn an_xml_calls_string_argument_streams_borrowed() {
     );
 }
 
-/// A run of call objects in one delta costs in step with its length: an object takes the delta a
-/// piece at a time, each piece at most as long as the larger of 1,024 bytes and what the object
-/// holds, and stops at the piece that holds its close, so four times the calls allocate about
-/// four times the bytes. Every object appending the rest of the delta to its own copy allocated
-/// sixteen times the bytes.
 #[test]
 fn a_run_of_call_objects_in_one_delta_allocates_in_step_with_its_length() {
     let allocated_for = |calls: usize| {
@@ -525,14 +475,8 @@ fn a_run_of_call_objects_in_one_delta_allocates_in_step_with_its_length() {
     );
 }
 
-/// What a delta of text cut before a marker the table keeps as text allocates today: the
-/// marker's own text, once; the cut text's event borrows the delta.
 const PIN_CUT_TEXT_CALLS: usize = 1;
 
-/// A delta the scanner cuts, text before a marker: the text piece is a slice of the delta,
-/// and its event borrows it, as a delta read as text whole does; what the delta still pays is
-/// the marker's own text where the table keeps the marker as text (the table's bytes, which no
-/// event can borrow), one allocation.
 #[test]
 fn text_the_scanner_cuts_before_a_marker_keeps_its_borrow_of_the_delta() {
     let mut engine = Engine::new(Table::Qwen3.format(), Declared::of(&[]));
@@ -547,9 +491,6 @@ fn text_the_scanner_cuts_before_a_marker_keeps_its_borrow_of_the_delta() {
         )
         .expect("prompt");
     black_box(out.drain());
-    // The answer begins; then a thought's closer where no thought is open, which the table
-    // leaves as text after the text before it: the scan cuts the delta in two. The first
-    // deltas take the buffers' capacity; the pin reads a later one.
     allocations_for_delta(&mut engine, &mut out, "The answer: ");
     let mut costs = Vec::with_capacity(4);
     for _ in 0..4 {
@@ -579,16 +520,8 @@ fn text_the_scanner_cuts_before_a_marker_keeps_its_borrow_of_the_delta() {
     black_box(out.drain());
 }
 
-/// What a call's open (at the end of a text delta), its three argument deltas and its close
-/// allocate today, delta by delta: the call's id and its start's events, the fragments the JSON
-/// syntax owns as the value grows (the first argument delta takes the room of a usual object, so
-/// the next two do not grow the copy), the close's events; the text cut before the opener and
-/// the source of the call's end are borrowed.
 const PIN_CALL_BOUNDARY_CALLS: [usize; 5] = [3, 4, 4, 0, 2];
 
-/// A call opened at the end of a text delta, fed its arguments in three deltas and closed:
-/// what each delta allocates is the call's own (its id, its name, the fragments the syntax
-/// owns), never a copy of the text the scan cut before the opener.
 #[test]
 fn a_call_boundary_allocates_the_calls_own_and_no_copy_of_the_cut_text() {
     let mut engine = Engine::new(Table::Qwen3.format(), Declared::shared(tools()));
@@ -610,8 +543,6 @@ fn a_call_boundary_allocates_the_calls_own_and_no_copy_of_the_cut_text() {
         "}}\n",
         "</tool_call>",
     ];
-    // Two calls warm the buffers (the event list, the scanner's, the assembler's); the third
-    // call is read.
     let mut costs = [[0usize; 5]; 3];
     for call in &mut costs {
         for (delta, text) in call.iter_mut().zip(turn) {
@@ -644,14 +575,8 @@ fn a_call_boundary_allocates_the_calls_own_and_no_copy_of_the_cut_text() {
     );
 }
 
-/// The calls in each half of the long turn: enough for a cost that grows with the calls before
-/// a call to show, since the second half would then allocate three times what the first does.
 const LONG_TURN_HALF: usize = 256;
 
-/// A table whose header carries the call's id settles each id against the ids the output gave
-/// already, and a call costs the same wherever it stands in the turn: the engine holds those
-/// ids once, as a set. Copied to every call's reader, the list cost each call a copy of every
-/// id before it, and a turn of calls the square of their count.
 #[test]
 fn a_call_whose_header_carries_its_id_costs_the_same_late_in_a_long_turn() {
     let table = Table::named("kimi_k2").expect("the table whose header carries the id");

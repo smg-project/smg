@@ -1,5 +1,4 @@
-//! The worker host's test helpers that the stock controller's cases read.
-
+use super::KvTables;
 pub(crate) use super::{
     found::tests::{processing, PREPARED},
     membership_writer::tests::{
@@ -11,3 +10,10 @@ pub(crate) use super::{
         lay_standing, on_let_go, stand, stored_chain, stored_state_group, JournaledReplica,
     },
 };
+
+pub(crate) fn block_size_of_record(tables: &KvTables, model: &str, size: Option<u32>) {
+    match size {
+        Some(size) => tables.set_block_size(model, size),
+        None => tables.forget_block_size(model),
+    }
+}

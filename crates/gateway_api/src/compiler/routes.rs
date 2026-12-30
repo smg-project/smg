@@ -1,6 +1,3 @@
-//! The attachment of HTTPRoutes to listeners and the resolution of their
-//! backends.
-
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
@@ -28,45 +25,31 @@ use crate::{
     ObjectKey,
 };
 
-/// The largest weight a backend reference may carry.
 const MAX_WEIGHT: i32 = 1_000_000;
 
-/// `(group, kind, namespace, name)` identity of a resolved backend.
 pub(crate) type BackendIdentity = (String, String, String, String);
 
-/// What route attachment reads and updates.
 pub(crate) struct RouteContext<'a> {
     pub controller_name: &'a str,
     pub gateways: &'a mut BTreeMap<ObjectKey, GatewayPlan>,
     pub pools: &'a BTreeMap<ObjectKey, (PoolPlan, Option<i64>)>,
     pub grants: &'a ReferenceGrantIndex,
     pub namespace_labels: &'a BTreeMap<String, BTreeMap<String, String>>,
-    /// The Gateways each pool is routed to from, filled in by attachment.
     pub pool_parents: &'a mut BTreeMap<ObjectKey, BTreeSet<ObjectKey>>,
-    /// The Gateways each backend (Service or InferencePool) is routed to from,
-    /// used to compute `BackendTLSPolicy` ancestors.
     pub backend_gateways: &'a mut BTreeMap<BackendIdentity, BTreeSet<ObjectKey>>,
-    /// The attached routes reaching each `(Gateway, backend)` pair, used to
-    /// signal `BackendTLSPolicy` ancestor-limit overflow on affected routes.
     pub backend_routes: &'a mut BTreeMap<(ObjectKey, BackendIdentity), BTreeSet<ObjectKey>>,
     pub now: &'a Time,
 }
 
-/// A failed reference, as a reason and message.
 type RefError = (&'static str, String);
 
-/// The compiled rules of a route, each with the matches it lists.
 type Rules = Vec<(Arc<CompiledRule>, Vec<RequestMatcher>)>;
 
-/// The backend references of a route.
 #[derive(Default)]
 struct RouteRefs {
-    /// The first backend reference that did not resolve.
     unresolved: Option<RefError>,
-    /// The pools the route sends traffic to (same-namespace or ReferenceGrant-permitted).
     pools: BTreeSet<ObjectKey>,
-    /// The backends (Services and InferencePools) the route sends traffic to
-    /// (weight > 0); feeds `BackendTLSPolicy` ancestors and client-cert merges.
+    /// Only backends with weight > 0; feeds `BackendTLSPolicy` ancestors and client-cert merges.
     backends: BTreeSet<BackendIdentity>,
 }
 
@@ -196,8 +179,7 @@ fn resolve_backend(
     }
 }
 
-/// Compile the rules of a route and resolve its backends. Every rule is
-/// compiled even after one fails so the references of all are reported.
+/// Every rule is compiled even after one fails so the references of all are reported.
 fn compile_route(
     route: &HTTPRoute,
     key: &ObjectKey,
@@ -246,9 +228,8 @@ fn compile_route(
                 target,
             });
         }
-        // Resolve mirror targets up front, like `backendRefs`, so a missing
-        // or unauthorized mirror shows in `ResolvedRefs` even when the rule
-        // fails for another reason.
+        // Resolve mirror targets up front so a missing or unauthorized mirror shows in
+        // `ResolvedRefs` even when the rule fails for another reason.
         let mirrors: Vec<_> = r
             .filters
             .iter()
@@ -352,8 +333,6 @@ fn namespace_allowed(
     }
 }
 
-/// Resolve a Gateway parent reference (`group`, `kind`, `namespace`, `name`)
-/// against the referrer's namespace when it names a Gateway.
 pub(crate) fn gateway_parent_key(
     group: Option<&str>,
     kind: Option<&str>,
@@ -367,7 +346,6 @@ pub(crate) fn gateway_parent_key(
         .then(|| ObjectKey::new(namespace.unwrap_or(default_namespace), name))
 }
 
-/// The Gateway a parent reference names, when it names a Gateway.
 fn parent_gateway(parent: &ParentReference, route_ns: &str) -> Option<ObjectKey> {
     gateway_parent_key(
         parent.group.as_deref(),
@@ -378,9 +356,7 @@ fn parent_gateway(parent: &ParentReference, route_ns: &str) -> Option<ObjectKey>
     )
 }
 
-/// Attach a route to the listeners of this controller's Gateways that take
-/// it. Returns the route's status entries for those Gateways, or `None`
-/// when it names none of them.
+/// Returns `None` when the route names none of this controller's Gateways.
 pub(crate) fn attach_route(
     route: &HTTPRoute,
     ctx: &mut RouteContext<'_>,

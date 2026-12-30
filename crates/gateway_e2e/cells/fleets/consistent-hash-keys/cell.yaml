@@ -1,0 +1,58 @@
+shows: Under a bare consistent-hash scorer over eight workers, each of sixteen routing keys lands every request on one worker, and no worker holds most keys.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+  - name: d
+  - name: e
+  - name: f
+  - name: g
+  - name: h
+
+script:
+  # Four requests a key, one after the other: only the ring sends a
+  # key's four back to one worker.
+  - send: { as: key-0, count: 4, headers: { x-smg-routing-key: key-0 } }
+  - send: { as: key-1, count: 4, headers: { x-smg-routing-key: key-1 } }
+  - send: { as: key-2, count: 4, headers: { x-smg-routing-key: key-2 } }
+  - send: { as: key-3, count: 4, headers: { x-smg-routing-key: key-3 } }
+  - send: { as: key-4, count: 4, headers: { x-smg-routing-key: key-4 } }
+  - send: { as: key-5, count: 4, headers: { x-smg-routing-key: key-5 } }
+  - send: { as: key-6, count: 4, headers: { x-smg-routing-key: key-6 } }
+  - send: { as: key-7, count: 4, headers: { x-smg-routing-key: key-7 } }
+  - send: { as: key-8, count: 4, headers: { x-smg-routing-key: key-8 } }
+  - send: { as: key-9, count: 4, headers: { x-smg-routing-key: key-9 } }
+  - send: { as: key-10, count: 4, headers: { x-smg-routing-key: key-10 } }
+  - send: { as: key-11, count: 4, headers: { x-smg-routing-key: key-11 } }
+  - send: { as: key-12, count: 4, headers: { x-smg-routing-key: key-12 } }
+  - send: { as: key-13, count: 4, headers: { x-smg-routing-key: key-13 } }
+  - send: { as: key-14, count: 4, headers: { x-smg-routing-key: key-14 } }
+  - send: { as: key-15, count: 4, headers: { x-smg-routing-key: key-15 } }
+
+expect:
+  - answers: { of: key-0, status: 200, one_worker: true }
+  - answers: { of: key-1, status: 200, one_worker: true }
+  - answers: { of: key-2, status: 200, one_worker: true }
+  - answers: { of: key-3, status: 200, one_worker: true }
+  - answers: { of: key-4, status: 200, one_worker: true }
+  - answers: { of: key-5, status: 200, one_worker: true }
+  - answers: { of: key-6, status: 200, one_worker: true }
+  - answers: { of: key-7, status: 200, one_worker: true }
+  - answers: { of: key-8, status: 200, one_worker: true }
+  - answers: { of: key-9, status: 200, one_worker: true }
+  - answers: { of: key-10, status: 200, one_worker: true }
+  - answers: { of: key-11, status: 200, one_worker: true }
+  - answers: { of: key-12, status: 200, one_worker: true }
+  - answers: { of: key-13, status: 200, one_worker: true }
+  - answers: { of: key-14, status: 200, one_worker: true }
+  - answers: { of: key-15, status: 200, one_worker: true }
+  # Each worker stands at 150 points of the ring, hashed from its address,
+  # whose port moves from run to run. So a key's worker is a draw of about
+  # one in eight: one worker takes fourteen keys of sixteen with a chance
+  # under one in a billion. Thirteen keys are 52 requests.
+  - received: { a: { max: 52 }, b: { max: 52 }, c: { max: 52 }, d: { max: 52 }, e: { max: 52 }, f: { max: 52 }, g: { max: 52 }, h: { max: 52 } }
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 64

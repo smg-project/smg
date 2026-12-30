@@ -105,14 +105,6 @@ UNKNOWN_FILTER = {
 # the controller is passed.
 SPEC_MOUNT = "/etc/smg/policy-spec"
 SPEC_FILE = f"{SPEC_MOUNT}/spec.yaml"
-# The claim a spec store's cases name, the controller turned on over that
-# store, and where the pod mounts the claim: the directory the controller is
-# passed.
-CLAIM = "smg-policy-spec"
-STORED = (SWITCH, f"grandCentral.specStoreClaim={CLAIM}")
-STORE_MOUNT = "/var/lib/smg/spec"
-# The example on a spec store: it names its own source.
-STORE_EXAMPLE = "with-grand-central-spec-store.yaml"
 # The started controller is read on a loopback port: a proxy named in the
 # environment is not asked for it.
 DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -329,7 +321,7 @@ def test_only_its_own_examples_turn_the_controller_on():
     examples = sorted(EXAMPLES.glob("*.yaml"))
     assert examples, "the chart has examples"
     on = [example.name for example in examples if of_the_controller(render(files=(example,)))]
-    assert on == [STORE_EXAMPLE, STANDBY_EXAMPLE.name, "with-grand-central.yaml"]
+    assert on == [STANDBY_EXAMPLE.name, "with-grand-central.yaml"]
 
 
 @needs_helm
@@ -338,13 +330,10 @@ def test_an_example_on_a_release_with_no_controller_image_needs_the_tag_named():
     tag, or the example pins the router at a release with no controller
     image and the chart says so until the controller's tag is named."""
     for example in sorted(EXAMPLES.glob("*.yaml")):
-        # The store's example names its source: a document beside it is
-        # refused, so the switch alone turns it on.
-        switches = (SWITCH,) if example.name == STORE_EXAMPLE else ON
-        completed = helm_template(switches, files=(example,))
+        completed = helm_template(ON, files=(example,))
         if completed.returncode != 0:
             assert "grandCentral.image.tag is needed" in completed.stderr, example.name
-            named = render(*switches, "grandCentral.image.tag=mine", files=(example,))
+            named = render(*ON, "grandCentral.image.tag=mine", files=(example,))
             assert container(named)["image"].endswith(":mine"), example.name
 
 
@@ -614,132 +603,75 @@ def test_a_controller_with_no_spec_document_is_refused_by_name(tmp_path):
 
 
 @needs_helm
-def test_a_spec_store_renders_its_claim_its_mount_and_its_flag(tmp_path):
-    """A claim named as the spec store's is the pod's one volume, mounted for
-    writing where the controller is passed --spec-store. No ConfigMap is
-    rendered: the controller runs what an operator applies. The pod's
-    fsGroup hands the volume to the container's user: it follows runAsUser
-    and is left out with it."""
-    documents = render(*STORED)
-    assert sorted(document["kind"] for document in of_the_controller(documents)) == [
-        "Deployment",
-        "Service",
-    ]
-    deployment = one(documents, "Deployment")["spec"]
-    pod = deployment["template"]["spec"]
-    found = container(documents)
-    assert pod["volumes"] == [
-        {"name": "policy-spec-store", "persistentVolumeClaim": {"claimName": CLAIM}}
-    ]
-    assert found["volumeMounts"] == [{"name": "policy-spec-store", "mountPath": STORE_MOUNT}]
-    # The store's flag stands where the file's stood, and nothing else of
-    # the arguments is another.
-    assert found["args"][-2:] == ["--spec-store", STORE_MOUNT]
-    assert found["args"][:-2] == controller_args()[:-2]
-    assert "--spec-file" not in found["args"]
-    # An upgrade makes the store's new pod once the old one is gone, where
-    # the document's form waits for its stop signal alone: the store's own
-    # lock holds one pod at a time, and a pod made beside one that stops
-    # would wait on it. The rolling update's fields are named as nothing,
-    # which takes them off a live object.
-    assert deployment["strategy"] == {"type": "Recreate", "rollingUpdate": None}
-    assert one(render(*ON), "Deployment")["spec"]["strategy"] == LONE_STRATEGY
-    # The read-only root filesystem stands: the store is a volume of its own.
-    assert found["securityContext"]["readOnlyRootFilesystem"] is True
-    assert pod["securityContext"] == {"fsGroup": 65532}
-    other = render(*STORED, "grandCentral.securityContext.runAsUser=1000")
-    assert one(other, "Deployment")["spec"]["template"]["spec"]["securityContext"] == {
-        "fsGroup": 1000
-    }
-    unnamed = render(*STORED, "grandCentral.securityContext.runAsUser=null")
-    assert "securityContext" not in one(unnamed, "Deployment")["spec"]["template"]["spec"]
-    # A user of 0 is a user: its group is written, where a null names none.
-    zero = ("runAsUser=0", "runAsNonRoot=false")
-    root = render(*STORED, *(f"grandCentral.securityContext.{field}" for field in zero))
-    assert one(root, "Deployment")["spec"]["template"]["spec"]["securityContext"] == {"fsGroup": 0}
-    # A number of a values file is a float there: the group is written digit
-    # for digit, as the container's user is.
-    wide = tmp_path / "wide.yaml"
-    user = {"securityContext": {"runAsUser": 1000680000}}
-    wide.write_text(yaml.safe_dump({"grandCentral": user}))
-    written = helm_template(STORED, files=(wide,))
-    assert written.returncode == 0, written.stderr
-    assert "fsGroup: 1000680000\n" in written.stdout
-    assert "runAsUser: 1000680000\n" in written.stdout
-    # The document's form names no group: its mount is read-only.
+def test_a_spec_store_claim_is_refused_at_render_with_its_migration():
+    """Non-empty grandCentral.specStoreClaim is refused at render with migration guidance."""
+    for settings, skip in (
+        ((SWITCH, "grandCentral.specStoreClaim=smg-policy-spec"), False),
+        ((SWITCH, "grandCentral.specStoreClaim=smg-policy-spec", "grandCentral.spec=null"), False),
+        ((SWITCH, "grandCentral.specStoreClaim=smg-policy-spec"), True),
+        ((*ON, "grandCentral.specStoreClaim=smg-policy-spec"), False),
+        (("grandCentral.specStoreClaim=smg-policy-spec",), False),
+        ((*ON, "grandCentral.specStoreClaim=smg-policy-spec"), True),
+        (("grandCentral.specStoreClaim=smg-policy-spec",), True),
+        ((*ON, "grandCentral.specStoreClaim=5"), True),
+    ):
+        err = render_error(*settings, skip_schema=skip)
+        assert "grandCentral.specStoreClaim was removed" in err
+        assert "grandCentral.spec" in err
+        assert "audit/" in err
+    non_string_schema = render_error(*ON, "grandCentral.specStoreClaim=5")
+    assert "specStoreClaim" in non_string_schema
     assert "securityContext" not in one(render(*ON), "Deployment")["spec"]["template"]["spec"]
-    # A name of digits alone stays text in the manifest.
-    digits = tmp_path / "digits.yaml"
-    digits.write_text(yaml.safe_dump({"grandCentral": {"specStoreClaim": "123"}}))
-    (volume,) = one(render(SWITCH, files=(digits,)), "Deployment")["spec"]["template"]["spec"][
-        "volumes"
-    ]
-    assert volume["persistentVolumeClaim"] == {"claimName": "123"}
 
 
 @needs_helm
-def test_a_spec_store_is_refused_beside_what_the_controller_refuses(tmp_path):
-    """What the controller refuses at start beside a spec store is refused at
-    render, in its reasons: a document, since a start names one source of
-    its spec, and the election, since a standby does not follow an applied
-    generation. A second replica is refused with the one way out: a store
-    takes no election. A claim that is no text, or no name a claim can
-    have, is refused by the schema, and the first by the helper where the
-    schema's check is skipped."""
-    both = render_error(*STORED, "grandCentral.spec.apiVersion=smg.policy/v1")
-    assert (
-        f"grandCentral.specStoreClaim names {CLAIM} and grandCentral.spec holds a"
-        " document: the controller refuses a start that names two sources of its policy spec"
-    ) in both
-    # Over reused values an empty map clears nothing, and under
-    # --reuse-values a null does not either: the refusal says the null and
-    # the two flags under which it clears the document.
-    assert "Set grandCentral.spec to null" in both
-    assert "--reset-then-reuse-values or --reset-values" in both
-    assert "other overrides" in both
-    document = spec_values(tmp_path, LEAST_LOAD)
-    assert "names two sources of its policy spec" in render_error(*STORED, files=(document,))
-    for settings in ((ELECTION,), (ELECTION, "grandCentral.replicas=2")):
-        elected = render_error(*STORED, *settings)
-        assert (
-            f"grandCentral.specStoreClaim names {CLAIM} with"
-            " grandCentral.election.enabled on: another replica can take the controller's"
-            " lease, and a standby does not follow an applied generation in this build"
-        ) in elected, settings
-    pair = render_error(*STORED, "grandCentral.replicas=2")
-    assert (
-        "grandCentral.replicas is 2 beside grandCentral.specStoreClaim: each replica"
-        " would lead alone, and a spec store holds one controller's generations. Keep one"
-        " replica"
-    ) in pair
-    assert "Turn the election on" not in pair
-    number = "grandCentral.specStoreClaim=5"
-    assert "grandCentral.specStoreClaim: Invalid type" in render_error(SWITCH, number)
-    assert (
-        "grandCentral.specStoreClaim is 5: the name of a PersistentVolumeClaim, as text"
-    ) in render_error(SWITCH, number, skip_schema=True)
-    assert "grandCentral.specStoreClaim: Does not match pattern" in render_error(
-        SWITCH, "grandCentral.specStoreClaim=Not_A_Name"
-    )
+def test_upgrade_reusing_v1_17_1_spec_store_claim_default(chart_with_no_block):
+    """Charts 1.16.0-1.17.1 ship grandCentral.specStoreClaim: "" by default.
+    helm upgrade --reuse-values carries that empty key into this chart's schema
+    validation, both with the controller off and with it enabled on a spec."""
+    defaults = yaml.safe_load(VALUES.read_text())["grandCentral"]
+    reused_off = chart_with_no_block.parent / "v1_17_1_off.yaml"
+    reused_off.write_text(yaml.safe_dump({"grandCentral": {**defaults, "specStoreClaim": ""}}))
+    default_render = helm_template(())
+    assert default_render.returncode == 0, default_render.stderr
+    upgraded_off = helm_template((), files=(reused_off,), chart=chart_with_no_block)
+    assert upgraded_off.returncode == 0, upgraded_off.stderr
+    assert upgraded_off.stdout == default_render.stdout
 
-
-def test_the_chart_says_how_many_generations_a_store_keeps():
-    """A spec store keeps its last generations by the crate's own count. The
-    values, the README and the store's example each say that count in words:
-    a count that moves fails here until the three follow."""
-    store = REPO / "crates" / "grand_central" / "src" / "document" / "operator" / "spec_store.rs"
-    (retained,) = re.findall(
-        r"^pub\(crate\) const RETAINED: usize = (\d+);$", store.read_text(), re.M
+    upgraded_off_null = helm_template(
+        ("grandCentral.specStoreClaim=null",),
+        files=(reused_off,),
+        chart=chart_with_no_block,
     )
-    word = {"8": "eight"}[retained]
-    said = {
-        surface.name: " ".join(surface.read_text().replace("#", " ").split())
-        for surface in (VALUES, CHART / "README.md", EXAMPLES / STORE_EXAMPLE)
-    }
-    for name, text in said.items():
-        assert f"holds {word} documents" in text, name
-    for name in (VALUES.name, "README.md"):
-        assert f"the last {word} " in said[name], name
+    assert upgraded_off_null.returncode == 0, upgraded_off_null.stderr
+    assert upgraded_off_null.stdout == default_render.stdout
+
+    fresh_on = helm_template(ON)
+    assert fresh_on.returncode == 0, fresh_on.stderr
+    reused_on = chart_with_no_block.parent / "v1_17_1_on.yaml"
+    reused_on.write_text(
+        yaml.safe_dump(
+            {
+                "grandCentral": {
+                    **defaults,
+                    "enabled": True,
+                    "spec": DOCUMENT,
+                    "specStoreClaim": "",
+                }
+            }
+        )
+    )
+    upgraded_on = helm_template((), files=(reused_on,), chart=chart_with_no_block)
+    assert upgraded_on.returncode == 0, upgraded_on.stderr
+    assert upgraded_on.stdout == fresh_on.stdout
+
+    upgraded_on_null = helm_template(
+        ("grandCentral.specStoreClaim=null",),
+        files=(reused_on,),
+        chart=chart_with_no_block,
+    )
+    assert upgraded_on_null.returncode == 0, upgraded_on_null.stderr
+    assert upgraded_on_null.stdout == fresh_on.stdout
 
 
 def without_the_document(documents: list[dict]) -> list[dict]:
@@ -1504,10 +1436,27 @@ def unlisted(values: dict, schema: dict, path: str) -> list[str]:
     return found
 
 
+# Keys removed from values.yaml that the schema still lists as text or null, so
+# `helm upgrade --reuse-values` from charts 1.16.0-1.17.1 validates;
+# `smg.validateGrandCentral` refuses a non-empty one at render.
+RETIRED_SCHEMA_KEYS = {"specStoreClaim"}
+
+
 def test_the_schema_lists_every_value_of_the_block_and_no_other():
     values = yaml.safe_load(VALUES.read_text())["grandCentral"]
-    assert unlisted(values, schema_block(), "grandCentral") == []
-    assert schema_block()["additionalProperties"] is False
+    schema = schema_block()
+    assert RETIRED_SCHEMA_KEYS <= set(schema["properties"])
+    assert RETIRED_SCHEMA_KEYS.isdisjoint(values)
+    active = {
+        **schema,
+        "properties": {
+            key: prop
+            for key, prop in schema["properties"].items()
+            if key not in RETIRED_SCHEMA_KEYS
+        },
+    }
+    assert unlisted(values, active, "grandCentral") == []
+    assert schema["additionalProperties"] is False
 
 
 @needs_helm
@@ -1580,8 +1529,6 @@ SAME_AS_THE_DEFAULT = {
     "election",
     "election.enabled",
     "election.leaseName",
-    # No spec store: the document's form.
-    "specStoreClaim",
 }
 # These are legal too: each is a switch, and its null turns it off.
 SWITCHED_OFF_BY_A_NULL = {
@@ -1735,15 +1682,6 @@ def test_the_binary_parses_every_rendered_argument(binary, name):
 
 
 @needs_helm
-def test_the_binary_parses_a_spec_stores_rendered_arguments(binary):
-    """The store's form passes one flag no set above does: the binary reads
-    it where the file's flag stood."""
-    args = container(render(*STORED))["args"]
-    parsed = parse(binary, args)
-    assert parsed.returncode == 0, f"the controller refuses {args}: {parsed.stderr}"
-
-
-@needs_helm
 def test_the_binary_refuses_a_rendered_flag_spelled_wrong(binary):
     """The parse above has teeth: one flag of the rendered arguments spelled
     wrong, or one value the flag cannot read, and the binary refuses."""
@@ -1828,9 +1766,6 @@ def test_the_image_job_starts_on_what_these_cases_read():
         crate / "Cargo.toml",
         crate / "build.rs",
         crate / "src" / "bin" / "smg-grand-central.rs",
-        # The store's own count of the generations it keeps, which the
-        # chart's texts say in words.
-        crate / "src" / "document" / "operator" / "spec_store.rs",
         crate / "contracts" / "smg-policy.wit",
         # The engine wire's messages: the worker crate the binary links
         # compiles them.
@@ -1922,19 +1857,16 @@ def test_the_binary_refuses_at_start_what_the_chart_refuses_at_render(binary, tm
     """The refusals of the chart, as the controller words them: the rule, the
     default window, the listeners' names and the spec's source are the
     controller's, not the chart's guess."""
-    # A start that names no source of its spec is refused by the two flags'
-    # names: the chart passes the document's file, and refuses to render
-    # without the document.
+    # A start that names no spec file is refused by --spec-file: the chart
+    # passes the document's file, and refuses to render without the document.
     unsourced = refusal(binary, [])
-    assert "--spec-file" in unsourced and "--spec-store" in unsourced
-    # Every other start here names one, an empty store: its own refusal is
-    # the one read.
-    source = ["--spec-store", str(tmp_path)]
-    # A start that names both sources is refused by the two flags' names as
-    # well: the chart refuses a document beside a spec store's claim.
-    doubled = refusal(binary, ["--spec-file", str(tmp_path / "spec.yaml"), *source])
-    assert "--spec-file" in doubled and "--spec-store" in doubled
-    assert "cannot be used with" in doubled
+    assert "--spec-file" in unsourced and "--spec-store" not in unsourced
+    # --spec-store is no longer accepted.
+    stored = refusal(binary, ["--spec-store", str(tmp_path)])
+    assert "--spec-store" in stored
+    spec_path = tmp_path / "spec.yaml"
+    spec_path.write_text(yaml.safe_dump(RANDOM))
+    source = ["--spec-file", str(spec_path)]
     port = free_ports(1)[0]
     shared = refusal(
         binary,
@@ -2069,57 +2001,13 @@ def test_the_binary_starts_on_the_rendered_arguments(binary, tmp_path):
 
 
 @needs_helm
-def test_the_binary_starts_on_a_spec_stores_rendered_arguments(binary, tmp_path):
-    """The controller started with exactly what the Deployment passes on a
-    spec store's claim (ports free here, a short grace period, a directory of
-    the case's in place of the claim's mount) answers its readiness probe
-    with nothing on file, reads generation 0 on its series, writes no
-    generation before an apply, holds the store under its lock file and stops
-    clean on SIGTERM."""
-    gateway, control, replication, admin = free_ports(4)
-    documents = render(
-        *STORED,
-        f"grandCentral.ports.gateway={gateway}",
-        f"grandCentral.ports.control={control}",
-        f"grandCentral.ports.replication={replication}",
-        f"grandCentral.ports.admin={admin}",
-        "grandCentral.shutdownGracePeriodSeconds=4",
-        "grandCentral.shutdownSettleSeconds=1",
-    )
-    found = container(documents)
-    (mount,) = found["volumeMounts"]
+def test_the_binary_refuses_spec_store_flag(binary, tmp_path):
+    """Passing --spec-store to the controller binary exits non-zero."""
     store = tmp_path / "store"
     store.mkdir()
-    arguments = [
-        str(store) if argument == mount["mountPath"] else argument for argument in found["args"]
-    ]
-    assert arguments != found["args"], "no argument names the claim's mount"
-    probe = found["readinessProbe"]["httpGet"]
-    # Under Kubernetes HOSTNAME is the pod's name.
-    environment = {k: v for k, v in os.environ.items() if k not in LOG_VARIABLES}
-    environment["HOSTNAME"] = "smg-grand-central-6d5f7c9b8-x2x4z"
-    process = subprocess.Popen(
-        [binary, *arguments],
-        env=environment,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    try:
-        ready = first_ready(process, f"http://127.0.0.1:{admin}{probe['path']}")
-        assert ready == {"status": "ready", "role": "leader"}
-        with DIRECT.open(f"http://127.0.0.1:{admin}/metrics", timeout=2) as response:
-            series = response.read().decode().splitlines()
-        assert "smg_policy_spec_generation 0" in series
-        # No generation is on file: the store's own lock file stands alone.
-        assert [entry.name for entry in store.iterdir()] == [".lock"]
-        process.send_signal(signal.SIGTERM)
-        output, _ = process.communicate(timeout=15)
-        assert process.returncode == 0, output
-    finally:
-        if process.poll() is None:
-            process.kill()
-            process.wait()
+    said = refusal(binary, ["--spec-store", str(store)])
+    assert "--spec-store" in said
+    assert list(store.iterdir()) == []
 
 
 # The elected controller on the chart's own Lease and grant. No cluster: the
@@ -2430,50 +2318,6 @@ def one_leads_and_one_follows(pods: list[ElectedPod]) -> None:
 
 
 @needs_helm
-def test_the_binary_refuses_a_spec_store_beside_the_charts_election(binary, tmp_path):
-    """The chart refuses a spec store's claim beside the election, in the
-    controller's reason. The controller says it here: the elected
-    Deployment's own arguments over the chart's Lease, with a store named in
-    the document's place, are refused at start, and nothing is written."""
-    gateway, control, replication, admin = free_ports(4)
-    documents = render(
-        *ELECTED,
-        "grandCentral.replicas=2",
-        f"grandCentral.ports.gateway={gateway}",
-        f"grandCentral.ports.control={control}",
-        f"grandCentral.ports.replication={replication}",
-        f"grandCentral.ports.admin={admin}",
-    )
-    (rule,) = one(documents, "Role")["rules"]
-    stand_in = LeaseStandIn([rule])
-    try:
-        stand_in.apply(one(documents, "Lease"))
-        store = tmp_path / "store"
-        store.mkdir()
-        arguments = [
-            argument.replace("$(POD_IP)", "127.0.0.1") for argument in container(documents)["args"]
-        ]
-        at = arguments.index("--spec-file")
-        arguments[at : at + 2] = ["--spec-store", str(store)]
-        environment = {
-            key: value
-            for key, value in os.environ.items()
-            if key not in LOG_VARIABLES and key not in AMBIENT
-        }
-        environment["HOSTNAME"] = POD_NAMES[0]
-        environment["KUBECONFIG"] = str(client_configuration(tmp_path, stand_in.url))
-        completed = subprocess.run(
-            [binary, *arguments], capture_output=True, text=True, timeout=30, env=environment
-        )
-        said = completed.stdout + completed.stderr
-        assert completed.returncode != 0, f"the controller started on a store and a lease: {said}"
-        assert "another replica can take this controller's lease" in said
-        assert list(store.iterdir()) == []
-    finally:
-        stand_in.close()
-
-
-@needs_helm
 def test_two_elected_pods_lead_follow_and_hand_over_on_the_charts_lease_and_grant(binary, tmp_path):
     """Two controllers started as the elected Deployment's pods, over the
     Lease as the chart renders it, behind the Role as the chart renders it:
@@ -2609,22 +2453,15 @@ def test_a_lease_deleted_under_running_pods_leaves_them_ready_and_nobody_leading
         stand_in.close()
 
 
-# The standby. A replica that does not lead follows its leader only where
-# the standbys' listener takes identities as told. The chart says so in its
-# words, in one line of an install's notes and by one example.
+# The standby follows over mutual TLS or takes identities as told in the clear.
 
 STANDBY_EXAMPLE = EXAMPLES / "with-grand-central-standby.yaml"
 # The standbys' listener named among those that take identities as told.
 REPLICATION_AS_TOLD = "grandCentral.identityAsTold={replication}"
-# The notes' line of an elected controller whose standby follows nobody, and
-# its two reasons, in the order the controller tells them apart.
 NO_STANDBY_FOLLOWS = "  Standby:  follows no leader and takes over with no worker and no load"
 NOT_TOLD = "grandCentral.identityAsTold does not name replication"
-SERVES_TLS = "the controller's listeners serve TLS"
-# A server certificate for the controller's gRPC listeners, in the two
-# spellings of an option's value.
-TLS = "grandCentral.extraArgs={--tls-cert,/tls/tls.crt,--tls-key,/tls/tls.key}"
-TLS_BEHIND_SIGNS = "grandCentral.extraArgs={--tls-cert=/tls/tls.crt,--tls-key=/tls/tls.key}"
+NEEDS_CA = "TLS replication needs --replication-client-ca"
+REMOVE_TOLD = "remove replication from grandCentral.identityAsTold and --identity-as-told"
 # What the probe answers on a replica that follows its leader and is not
 # synced with it.
 SYNCING = (503, {"status": "not ready", "reason": "syncing"})
@@ -2693,6 +2530,29 @@ def notes(tmp_path):
     return printed
 
 
+def tls_args(scope: str = "", separator: str = ",", told: str = "") -> str:
+    flags = [f"--tls-cert{separator}/tls/tls.crt", f"--tls-key{separator}/tls/tls.key"]
+    if scope:
+        flags.append(f"--{scope}-client-ca{separator}/tls/ca.pem")
+    if told:
+        flags.append(f"--identity-as-told{separator}{told}")
+    return "grandCentral.extraArgs={" + ",".join(flags) + "}"
+
+
+@needs_helm
+def test_switching_the_standby_example_to_mutual_tls_requires_removing_the_stated_identity(notes):
+    files = (STANDBY_EXAMPLE,)
+    warning = notes(tls_args(), files=files)
+    assert NEEDS_CA in warning and REMOVE_TOLD in warning
+    conflict = render_error(tls_args("replication"), files=files)
+    assert "--replication-client-ca" in conflict and REMOVE_TOLD in conflict
+    for separator in (",", "="):
+        flags = tls_args("replication", separator, "control\\,replication")
+        assert REMOVE_TOLD in render_error(*ELECTED, flags)
+    fixed = notes("grandCentral.identityAsTold=null", tls_args("replication"), files=files)
+    assert "Standby" not in fixed
+
+
 @needs_helm
 @pytest.mark.parametrize(
     ("settings", "why"),
@@ -2700,28 +2560,16 @@ def notes(tmp_path):
         ((), NOT_TOLD),
         (("grandCentral.identityAsTold={gateway,control}",), NOT_TOLD),
         (("grandCentral.extraArgs={--identity-as-told,gateway}",), NOT_TOLD),
-        ((TLS,), NOT_TOLD),
-        ((REPLICATION_AS_TOLD, TLS), SERVES_TLS),
-        ((REPLICATION_AS_TOLD, TLS_BEHIND_SIGNS), SERVES_TLS),
-    ],
-    ids=[
-        "the defaults",
-        "the other two listeners named",
-        "another listener named by a flag",
-        "a certificate and the listener not named",
-        "the listener named behind a certificate",
-        "the listener named behind a certificate, by equals signs",
+        ((tls_args(),), NEEDS_CA),
+        ((REPLICATION_AS_TOLD, tls_args()), NEEDS_CA),
+        ((REPLICATION_AS_TOLD, tls_args(separator="=")), NEEDS_CA),
+        ((tls_args("gateway"),), NEEDS_CA),
     ],
 )
 def test_the_notes_of_an_elected_controller_say_that_its_standby_follows_nobody(
     notes, settings, why
 ):
-    """An install with the election on says in one line of its notes where a
-    standby follows no leader and takes over with no worker and no load, and
-    why, as the controller tells the two apart: the standbys' listener not
-    named to take identities as told, or named and serving TLS, where a
-    standby's dial has no credential yet. Either line ends by sending its
-    reader to the README's part."""
+    """The notes name the missing credential for the replication listener."""
     said = [line for line in notes(*ELECTED, *settings).splitlines() if "Standby" in line]
     assert len(said) == 1 and said[0].startswith(f"{NO_STANDBY_FOLLOWS}: {why}"), said
     assert said[0].endswith("(the chart's README, Standby)"), said
@@ -2731,6 +2579,8 @@ def test_the_notes_of_an_elected_controller_say_that_its_standby_follows_nobody(
 @pytest.mark.parametrize(
     "settings",
     [
+        (*ELECTED, tls_args("replication")),
+        (*ELECTED, tls_args("replication", separator="=", told="control")),
         (*ELECTED, REPLICATION_AS_TOLD),
         (*ELECTED, "grandCentral.identityAsTold={replication,gateway}"),
         (*ELECTED, "grandCentral.extraArgs={--identity-as-told,replication}"),
@@ -2740,23 +2590,9 @@ def test_the_notes_of_an_elected_controller_say_that_its_standby_follows_nobody(
         ON,
         (),
     ],
-    ids=[
-        "the value names it",
-        "the value names it among others",
-        "a flag names it",
-        "a flag names it among others",
-        "a flag names it behind an equals sign",
-        "the value names it and a flag names another",
-        "the election is off",
-        "the controller is off",
-    ],
 )
 def test_the_notes_say_nothing_of_a_standby_that_follows_or_where_none_stands_by(notes, settings):
-    """The line stands for nothing else. Not where the listener is named, by
-    the value or by a flag of extraArgs in either spelling of its value: the
-    notes read the arguments the pod is passed, each flag of them where the
-    option stands twice. And not with the election off, where no replica
-    stands by."""
+    """The notes read the arguments passed to the pod in either spelling."""
     assert "Standby" not in notes(*settings)
 
 
@@ -2767,6 +2603,10 @@ def test_the_readme_has_the_part_the_notes_name_and_lists_the_standby_example():
     assert "(the chart's README, Standby)" in (CHART / "templates" / "NOTES.txt").read_text()
     readme = (CHART / "README.md").read_text()
     assert "\n**Standby.** " in readme
+    for words in (readme, (CHART / "values.yaml").read_text()):
+        assert "--replication-client-ca" in words
+        assert "smg_grand_central_replication_off" in words
+        assert "serves TLS follows nobody" not in words
     assert f"| [`{STANDBY_EXAMPLE.name}`](examples/{STANDBY_EXAMPLE.name}) | " in readme
 
 
@@ -3154,28 +2994,39 @@ def test_a_mounted_document_that_does_not_run_is_rejected_and_the_running_one_st
 def test_the_image_job_builds_the_example_for_both_platforms_and_pushes_nothing():
     """The example controller's image is built by the image's file with the
     package argument naming the example: once for the runner's platform and
-    once for arm64 by the file's own cross build, behind an emulation step,
-    since the final stage runs the binary. No step of the job pushes an image
-    or logs in to a registry."""
+    once for arm64 by the file's own cross build, behind an emulation step in
+    the same job, since the final stage runs the binary. No step of any job
+    pushes an image or logs in to a registry."""
     document = yaml.safe_load(IMAGE_WORKFLOW.read_text())
-    steps = document["jobs"]["image"]["steps"]
+    jobs = document["jobs"]
     package = "--build-arg PACKAGE=grand-central-example"
-    builds = [at for at, step in enumerate(steps) if package in step.get("run", "")]
+    builds = [
+        (job_name, at, step)
+        for job_name, job in jobs.items()
+        for at, step in enumerate(job["steps"])
+        if package in step.get("run", "")
+    ]
     assert len(builds) == 2, f"{len(builds)} step(s) build the example's image"
-    for at in builds:
-        assert "--file docker/grand-central.Dockerfile" in steps[at]["run"]
-    (cross,) = [at for at in builds if "--platform" in steps[at]["run"]]
-    assert "--platform linux/arm64" in steps[cross]["run"]
+    for _, _, step in builds:
+        assert "--file docker/grand-central.Dockerfile" in step["run"]
+    ((cross_job, cross_at, cross_step),) = [
+        entry for entry in builds if "--platform" in entry[2]["run"]
+    ]
+    assert "--platform linux/arm64" in cross_step["run"]
+    cross_steps = jobs[cross_job]["steps"]
     emulated = [
         at
-        for at, step in enumerate(steps)
+        for at, step in enumerate(cross_steps)
         if step.get("uses", "").startswith("docker/setup-qemu-action@")
     ]
-    assert emulated and emulated[0] < cross, "the arm64 build's final stage runs the binary"
-    for step in steps:
-        told = step.get("run", "") + " " + step.get("uses", "")
-        for word in ("docker push", "--push", "docker login", "login-action"):
-            assert word not in told, f"the step {step.get('name')!r} holds {word!r}"
+    assert emulated and emulated[0] < cross_at, "the arm64 build's final stage runs the binary"
+    for job_name, job in jobs.items():
+        for step in job["steps"]:
+            told = step.get("run", "") + " " + step.get("uses", "")
+            for word in ("docker push", "--push", "docker login", "login-action"):
+                assert word not in told, (
+                    f"the step {step.get('name')!r} in job {job_name!r} holds {word!r}"
+                )
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="a port is kept on Linux alone")

@@ -1,12 +1,5 @@
-//! A lead lost between two rows. A registration asks the term ahead of
-//! each row it writes and each row it removes, and a life a row at a
-//! time. A refusal stops the write there, and what was written before
-//! stands. The same add under a term that holds lays the rest.
-
 use super::*;
 
-/// A life is asked a row at a time: a turn that may make no second life
-/// refuses there, and the row written before it stands.
 #[test]
 fn a_life_refused_between_two_rows_leaves_the_row_before() {
     struct OneLife<'a>(&'a MemoryStore, std::cell::Cell<bool>);
@@ -44,7 +37,13 @@ fn a_life_refused_between_two_rows_leaves_the_row_before() {
         .collect();
     let turn = OneLife(&store, std::cell::Cell::new(false));
     assert_eq!(
-        lay(&turn, &Registrant::Control, Precondition::Any, &rows),
+        lay(
+            &turn,
+            &Registrant::Control,
+            Precondition::Any,
+            &rows,
+            |_| Ok(())
+        ),
         Err(MembershipWriteRefused::NotLeading(
             "the term moved".to_owned()
         ))
@@ -53,7 +52,6 @@ fn a_life_refused_between_two_rows_leaves_the_row_before() {
     assert!(store.by_key(&two[1].key).is_none());
 }
 
-/// A turn whose term holds for a number of checks and is lost then.
 struct TermFor<'a>(&'a MemoryStore, std::cell::Cell<usize>);
 
 impl Turn for TermFor<'_> {
@@ -102,12 +100,9 @@ fn lay_as(
             state,
         })
         .collect();
-    lay(turn, &Registrant::Control, expect, &rows)
+    lay(turn, &Registrant::Control, expect, &rows, |_| Ok(()))
 }
 
-/// The term is asked ahead of every write, whatever the write makes of
-/// its row. A label laid in place and a rank that leaves are refused
-/// behind a lost lead, and what was written before it stands.
 #[test]
 fn a_term_lost_between_two_rows_stops_a_write_in_place_and_a_removal() {
     let (store, door) = door();
@@ -118,7 +113,6 @@ fn a_term_lost_between_two_rows_stops_a_write_in_place_and_a_removal() {
     ));
     let term = |checks| TermFor(&store, std::cell::Cell::new(checks));
 
-    // Every rank's label changes. The term holds for the first row.
     let mut labelled = three.clone();
     for facts in &mut labelled {
         facts.labels.insert("tier".to_owned(), "gold".to_owned());
@@ -130,8 +124,6 @@ fn a_term_lost_between_two_rows_stops_a_write_in_place_and_a_removal() {
         .collect();
     assert_eq!(labels, [Some(1), Some(0), Some(0)]);
 
-    // The worker comes back two wide. The term holds for the two rows
-    // that stay and is lost ahead of the third rank's removal.
     assert_eq!(lay_under(&term(2), &ranked(2)), lost);
     let widths: Vec<_> = three
         .iter()
@@ -140,7 +132,6 @@ fn a_term_lost_between_two_rows_stops_a_write_in_place_and_a_removal() {
     assert_eq!(widths, [Some(2), Some(2), Some(3)]);
 }
 
-/// A row laid alone asks the term ahead of its write.
 #[test]
 fn a_row_laid_alone_under_a_lost_term_writes_nothing() {
     let (store, _) = door();
@@ -156,9 +147,6 @@ fn a_row_laid_alone_under_a_lost_term_writes_nothing() {
     assert_eq!(store.all_rows(), (0, Vec::new()));
 }
 
-/// A lead lost behind an add's first row leaves that row. The same add
-/// under a term that holds lays the rest, and the row that stands
-/// answers unmoved.
 #[test]
 fn an_add_that_lost_its_lead_lays_the_rest_when_it_is_tried_again() {
     let (store, _) = door();
