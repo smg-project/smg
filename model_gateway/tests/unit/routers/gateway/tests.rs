@@ -18,6 +18,8 @@ use crate::{
     },
 };
 
+mod single_lists;
+
 #[derive(Debug)]
 struct StubRouter;
 

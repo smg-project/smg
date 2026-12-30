@@ -143,7 +143,7 @@ It keeps the value in a cell that the host lends:
   The last point names the one list a host lends with another cell.
 
 - The engine makes its value into the cell at the list's first ask, and reads it there from then on.
-  Where the host handed the engine its lists (section 8.2), the engine's own task asks first.
+  Where the host's `ModelLists::lists_of` hands the lists (section 8.2), the engine's own task asks first.
   Otherwise the first decision over the list does.
 
 - When the membership changes, the registry publishes a new list with an empty cell.

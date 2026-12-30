@@ -11,6 +11,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tokio::sync::OnceCell;
 
+pub use crate::worker::EngineConnectError;
 use crate::{
     common_proto::KvEventBatch,
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
@@ -263,7 +264,7 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
         &self,
         base_url: &str,
         runtime: RuntimeType,
-    ) -> Result<Arc<dyn EngineConnection>, String>;
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError>;
 
     /// [`Self::connect_grpc`] with what the dial brings beside the address: the worker's API key,
     /// which the connection sends on every call.
@@ -272,7 +273,7 @@ pub trait EngineConnector: fmt::Debug + Send + Sync {
         base_url: &str,
         runtime: RuntimeType,
         _dial: &EngineDial,
-    ) -> Result<Arc<dyn EngineConnection>, String> {
+    ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
         self.connect_grpc(base_url, runtime).await
     }
 

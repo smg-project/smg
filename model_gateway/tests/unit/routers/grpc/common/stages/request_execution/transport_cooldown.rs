@@ -42,15 +42,18 @@ fn sole_worker(url: &str, runtime: RuntimeType) -> (Arc<dyn Worker>, WorkerSelec
 async fn a_first_connect_that_fails_leaves_its_worker_in() {
     let nobody = RefusedAddress::reserve();
     let url = format!("grpc://{}", nobody.addr());
-    // One dial is refused, and one runtime has no client to dial with.
-    for runtime in [RuntimeType::Vllm, RuntimeType::Generic] {
+    // One dial is refused (503), and one runtime has no client to dial with (500).
+    for (runtime, expected_status) in [
+        (RuntimeType::Vllm, StatusCode::SERVICE_UNAVAILABLE),
+        (RuntimeType::Generic, StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
         let (worker, workers) = sole_worker(&url, runtime);
         let state = worker.runtime_state().expect("a basic worker's runtime");
         state.note_transport_failure();
         assert!(state.transport_failure_pending(), "{runtime}");
         let refusal = acquire_clients(&workers, "m", false).await.err();
         let refusal = refusal.expect("nobody answers the connect");
-        assert_eq!(refusal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(refusal.status(), expected_status, "{runtime}");
         let code = &refusal.headers()[error::HEADER_X_SMG_ERROR_CODE];
         assert_eq!(code, "get_backend_client_failed", "{runtime}");
         assert_eq!(state.stall_reason(), None, "{runtime}");

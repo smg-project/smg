@@ -2772,8 +2772,9 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
   A copy past either bound is dropped at once, before its request is judged.
 
-- The copy's answer is read to its end and thrown away, also where the client has left.
-  It is cut at the time limit of the gateway's requests, `--request-timeout-secs`.
+- The copy runs to its end, also after the live answer ends.
+  When the live client leaves before its first send ends, it is cut, and on a stream both sides count `cut`.
+  At `--request-timeout-secs`, it ends as `send_failed`, and on a stream as `error` on `shadow`.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.
@@ -2783,7 +2784,8 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   The copy carries the key that its worker is registered with, or none.
   `x-request-id` stays, so the two answers can be matched.
 
-- A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
+- Both sides of every sent streamed copy are counted in [`smg_mirror_answers_total`](metrics.md#copies-of-a-shadow), and its two time histograms take the times of clean answers (#15050).
+  A dropped copy is counted by its reason in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
 
 **Which requests get a copy.**
 
