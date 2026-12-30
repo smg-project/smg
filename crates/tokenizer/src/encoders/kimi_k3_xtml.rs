@@ -7524,7 +7524,7 @@ pub(crate) mod tests {
                 "c" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 110),
                 "par_7_zero_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 91),
                 "par_7_with_arg_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 140),
-                "par_7_blank_str_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 189),
+                "par_7_blank_str_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 140),
                 "par_7_non_object_calls" => assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 91),
                 "single_empty_call_declared_tools" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 25);
@@ -7539,7 +7539,7 @@ pub(crate) mod tests {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 123);
                 }
                 "par_4_one_key_str_calls" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 123);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 95);
                 }
                 "par_4_one_key_comma_val_str_calls" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 123);
@@ -7551,7 +7551,7 @@ pub(crate) mod tests {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 513);
                 }
                 "tool_calls_saturation_boundary" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 545);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 514);
                 }
                 "three_key_str_call_thinking_tools" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 51);
@@ -7675,12 +7675,12 @@ pub(crate) mod tests {
         assert_eq!(bonus_100, 483);
         assert_eq!(
             tool_calls_bonus(&calls_100[..16], usize::MAX),
-            2 + 16 * 20,
+            2 + 16 * 13,
             "16 cached-index calls must not add the idx >= 16 dynamic-index bonus"
         );
         assert_eq!(
             tool_calls_bonus(&calls_100[..17], usize::MAX),
-            2 + 16 * 20 + 22,
+            2 + 16 * 13 + 15,
             "17th call (idx == 16) must add +2 dynamic-index segments"
         );
         assert!(
@@ -9594,7 +9594,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn segment_estimate_covers_generated_shapes_for_flat_string_rule() {
+    fn segment_estimate_covers_generated_shapes_for_three_tier_strings() {
         let mut state = 0x5EED_C0A1_E5CE_0005u64;
         let mut next = || -> u64 {
             state ^= state << 13;
@@ -9773,7 +9773,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn string_tool_arguments_use_flat_allowance_without_reading_text() {
+    fn string_tool_arguments_match_main_three_tier_bounds() {
         let commas_code: String = (0..200).map(|i| format!("a{i},")).collect();
         let write_commas = serde_json::to_string(&json!({
             "path": "a.rs",
@@ -9835,27 +9835,57 @@ pub(crate) mod tests {
                 json!({"role": "user", "content": "done"}),
             ]
         };
-        let make_short_conv = |args: &str| {
-            vec![
-                json!({
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": [{
-                        "id": "c1",
+        let make_n_short_conv = |n: usize, args: &str| {
+            let calls: Vec<Value> = (0..n)
+                .map(|c| {
+                    json!({
+                        "id": format!("c{c}"),
                         "function": {"name": "f", "arguments": args}
-                    }]
-                }),
-                json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+                    })
+                })
+                .collect();
+            vec![
+                json!({"role": "assistant", "content": "", "tool_calls": calls}),
+                json!({"role": "tool", "tool_call_id": "c0", "content": "ok"}),
             ]
         };
+        let make_short_conv = |args: &str| make_n_short_conv(1, args);
+        let str_256 = format!(r#"{{"k":"{}"}}"#, "x".repeat(248));
+        assert_eq!(str_256.len(), 256);
+        let str_257 = format!(r#"{{"k":"{}"}}"#, "x".repeat(249));
+        assert_eq!(str_257.len(), 257);
+        let str_300 = format!(r#"{{"k":"{}"}}"#, "x".repeat(292));
+        assert_eq!(str_300.len(), 300);
 
+        // Recorded main capacities beside each shape: (label, msgs, params, main_cap, want_cap).
         let cases = [
+            (
+                "value_ipv6_colon",
+                make_short_conv(r#"{"ip":"::1"}"#),
+                &p_nogen,
+                64usize,
+                32usize,
+            ),
+            (
+                "six_one_key_calls",
+                make_n_short_conv(6, r#"{"a":1}"#),
+                &p_nogen,
+                256,
+                128,
+            ),
+            (
+                "thirteen_one_key_calls",
+                make_n_short_conv(13, r#"{"a":1}"#),
+                &p_nogen,
+                256,
+                256,
+            ),
             (
                 "write_200_commas",
                 make_write_conv(&write_commas),
                 &p_think,
-                128usize,
-                64usize,
+                128,
+                64,
             ),
             (
                 "nested_array_80",
@@ -9932,11 +9962,32 @@ pub(crate) mod tests {
                 make_short_conv(r#"{"separator":" : "}"#),
                 &p_nogen,
                 64,
+                32,
+            ),
+            (
+                "comma_free_256",
+                make_short_conv(&str_256),
+                &p_nogen,
+                64,
+                32,
+            ),
+            (
+                "comma_free_257",
+                make_short_conv(&str_257),
+                &p_nogen,
+                64,
                 64,
             ),
             (
-                "value_ipv6_colon",
-                make_short_conv(r#"{"ip":"::1"}"#),
+                "comma_free_300",
+                make_short_conv(&str_300),
+                &p_nogen,
+                64,
+                64,
+            ),
+            (
+                "short_with_comma",
+                make_short_conv(r#"{"a":1,"b":2}"#),
                 &p_nogen,
                 64,
                 64,
@@ -9961,29 +10012,44 @@ pub(crate) mod tests {
             );
         }
 
-        // Every non-empty string argument receives the same flat allowance without text parsing.
-        let want_flat = TOOLS_WRAPPER_SEGMENTS + NONEMPTY_STR_CALL_SEGMENTS;
-        for args in [
-            write_commas.as_str(),
-            write_prose.as_str(),
-            array_80.as_str(),
-            edits_args.as_str(),
-            list_50_args.as_str(),
-            deep_args.as_str(),
-            r#"{"a" :1,"b" :2}"#,
-            r#"{"a\\":1,"b\\":2}"#,
-            r#"{"separator":" : "}"#,
-            r#"{"ip":"::1"}"#,
-            ":",
-            "   \t\n:",
-        ] {
-            let call = json!({"id": "c1", "function": {"name": "f", "arguments": args}});
-            assert_eq!(
-                tool_calls_bonus(std::slice::from_ref(&call), usize::MAX),
-                want_flat,
-                "non-empty string call must take flat allowance: {args:?}"
-            );
+        // Wide nine-key string call matches structured object output across 64->128 buffer growth.
+        let mut nine_obj = Map::with_capacity(9);
+        for j in 0..9usize {
+            nine_obj.insert(format!("k{j}"), json!(j));
         }
+        let nine_str = serde_json::to_string(&nine_obj).unwrap();
+        let conv_nine_str = make_short_conv(&nine_str);
+        let conv_nine_obj = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c0",
+                    "function": {"name": "f", "arguments": Value::Object(nine_obj)}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c0", "content": "ok"}),
+        ];
+        INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+        let out_nine_str = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&conv_nine_str),
+            &p_nogen,
+            None,
+        )
+        .unwrap();
+        let cap_before = INITIAL_SEGMENT_CAP.with(Cell::get);
+        let out_nine_obj = render_kimi_k3_xtml_prompt_cow(
+            KimiXtml::K3,
+            Cow::Borrowed(&conv_nine_obj),
+            &p_nogen,
+            None,
+        )
+        .unwrap();
+        assert_eq!(cap_before, 64);
+        assert_eq!(out_nine_str.segments.capacity(), 128);
+        assert_eq!(out_nine_str.segments.len(), 82);
+        assert_eq!(out_nine_str.segments, out_nine_obj.segments);
     }
 
     #[test]
