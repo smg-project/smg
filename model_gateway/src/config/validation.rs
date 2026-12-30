@@ -328,9 +328,14 @@ pub fn is_mesh_peer_name(entry: &str) -> bool {
         (1..=63).contains(&label.len()) && label.bytes().all(taken)
     };
     let last = host.rsplit('.').next().unwrap_or_default();
+    let hexadecimal = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()));
     port.parse::<u16>().is_ok_and(|port| port != 0)
         && host.len() <= 253
         && host.split('.').all(is_label)
+        && !hexadecimal
         && !last.bytes().all(|b| b.is_ascii_digit())
 }
 

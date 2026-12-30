@@ -97,6 +97,8 @@ impl DialTarget {
 pub(crate) const ROUND_PERIOD: Duration = Duration::from_secs(1);
 /// A common resolver asks its second server only after 5 s.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// End-to-end bound on each named ping and default status broadcast.
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
 /// How many addresses of one name are dialed at a time, so that a dead one delays few others.
 const NAME_DIALS: usize = 8;
 
@@ -115,6 +117,7 @@ pub struct GossipController {
     init_peers: Vec<SocketAddr>,
     /// The `host:port` join peers, sought beside the rounds.
     init_peer_names: Vec<String>,
+    literals_sought: AtomicBool,
     names_unsought: AtomicUsize,
     look_up: Box<LookUp>,
     dialer: Arc<Dialer>,
@@ -141,6 +144,7 @@ impl GossipController {
                 peer.set_flowinfo(0);
             }
         }
+        let literals_sought = AtomicBool::new(init_peers.is_empty());
         Self {
             state,
             self_name: self_name.to_string(),
@@ -148,6 +152,7 @@ impl GossipController {
             peers_sought,
             init_peers,
             init_peer_names: Vec::new(),
+            literals_sought,
             names_unsought: AtomicUsize::new(0),
             look_up: Box::new(|name| Box::pin(look_up(name))),
             dialer,
@@ -188,11 +193,18 @@ impl GossipController {
 
     #[instrument(fields(name = %self.self_name), skip(self, signal))]
     pub async fn event_loop(self, signal: watch::Receiver<bool>) -> Result<()> {
+        self.literals_sought
+            .store(self.init_peers.is_empty(), Ordering::SeqCst);
         let mut stop = signal.clone();
-        let names = self.init_peer_names.iter().map(|name| self.seek_name(name));
-        let names = futures::future::join_all(names);
-        let seek_names = futures::future::select(Box::pin(stop.changed()), names);
-        let (ended, _) = tokio::join!(self.rounds(signal), seek_names);
+        let seek_names = async {
+            let names = self.init_peer_names.iter().map(|name| self.seek_name(name));
+            tokio::select! {
+                biased;
+                _ = stop.changed() => {}
+                _ = futures::future::join_all(names) => {}
+            }
+        };
+        let (ended, ()) = tokio::join!(self.rounds(signal), seek_names);
         ended
     }
 
@@ -209,7 +221,8 @@ impl GossipController {
                 Err(e) => self.log_failed_seek(&format!("Failed to look up join peer {name}: {e}")),
             }
             if retry.attempt_count() == 0 {
-                self.names_unsought.fetch_sub(1, Ordering::AcqRel);
+                self.names_unsought.fetch_sub(1, Ordering::SeqCst);
+                self.end_seeking();
             }
             retry.record_attempt();
             tokio::time::sleep(retry.next_delay()).await;
@@ -234,12 +247,19 @@ impl GossipController {
             (probe, Some(Probe::state_sync(&table, &self.self_name)))
         };
         let ping = gossip_message::Payload::Ping(Ping { state_sync });
-        match self.dialer.ping(&node, Some(ping)).await {
-            Ok(answer) => {
+        match tokio::time::timeout(PING_TIMEOUT, self.dialer.ping(&node, Some(ping))).await {
+            Ok(Ok(answer)) => {
                 let (state, membership) = (&self.state, self.membership.as_deref());
-                Self::record_in_table_with(state, &self.self_name, &probe, &answer, membership);
+                let (recorded, _) =
+                    Self::record_in_table_with(state, &self.self_name, &probe, &answer, membership);
+                if recorded.is_some() {
+                    self.end_seeking();
+                }
             }
-            Err(e) => self.log_failed_seek(&format!("Failed to dial {name} at {addr}: {e}")),
+            Ok(Err(e)) => self.log_failed_seek(&format!("Failed to dial {name} at {addr}: {e}")),
+            Err(_) => self.log_failed_seek(&format!(
+                "Failed to dial {name} at {addr}: no answer within {PING_TIMEOUT:?}"
+            )),
         }
     }
 
@@ -274,10 +294,14 @@ impl GossipController {
                     // Pick the peer after the round wait so a member marked
                     // Down or Leaving during the sleep is not treated as live.
                     let targets = self.round_targets(&mut join);
+                    if join.unprobed.is_empty() {
+                        self.literals_sought.store(true, Ordering::SeqCst);
+                        self.end_seeking();
+                    }
                     let Some(target) =
                         self.peer_to_dial(&targets, probe_round, &mut join, &retry_managers)
                     else {
-                        self.end_seeking(&join);
+                        self.end_seeking();
                         log::debug!("No peer address available to connect");
                         continue;
                     };
@@ -348,12 +372,15 @@ impl GossipController {
                     .retain(|&index| self.init_peers.get(index) != Some(&socket));
             }
         }
-        self.end_seeking(join);
+        self.literals_sought
+            .store(join.unprobed.is_empty(), Ordering::SeqCst);
+        self.end_seeking();
     }
 
-    fn end_seeking(&self, join: &JoinState) {
-        let names_sought = self.names_unsought.load(Ordering::Acquire) == 0;
-        if (names_sought && join.unprobed.is_empty() || self.has_another_member())
+    fn end_seeking(&self) {
+        let all_sought = self.literals_sought.load(Ordering::SeqCst)
+            && self.names_unsought.load(Ordering::SeqCst) == 0;
+        if (all_sought || self.has_another_member())
             && !self.peers_sought.swap(true, Ordering::AcqRel)
         {
             self.notify_membership_change();
@@ -1251,7 +1278,7 @@ pub(crate) async fn broadcast_node_states(
         return (0, target_nodes.len());
     }
 
-    let deadline = timeout.unwrap_or(Duration::from_secs(3));
+    let deadline = timeout.unwrap_or(PING_TIMEOUT);
     let broadcasts = target_nodes.iter().map(|target_node| {
         let nodes = nodes_to_broadcast.clone();
         let dialer = &dialer;
