@@ -846,8 +846,16 @@ mod tests {
         let mut props = serde_json::Map::new();
         props.insert("city".to_string(), value!({"type": "string"}));
         props.insert(
+            "forbid_runon".to_string(),
+            value!({"type": "string", "not": {"const": "London<parameter name=\"days\">3"}}),
+        );
+        props.insert(
             "expr".to_string(),
             value!({"type": "string", "const": "i<parameter_count"}),
+        );
+        props.insert(
+            "double_not".to_string(),
+            value!({"type": "string", "not": {"not": {"const": "i<parameter_count"}}}),
         );
         props.insert(
             "any_const".to_string(),
@@ -867,7 +875,15 @@ mod tests {
                 "type": "object",
                 "$defs": defs,
                 "properties": props,
-                "required": ["city", "expr", "any_const", "nullable_ref", "deep_ref"],
+                "required": [
+                    "city",
+                    "forbid_runon",
+                    "expr",
+                    "double_not",
+                    "any_const",
+                    "nullable_ref",
+                    "deep_ref",
+                ],
                 "additionalProperties": false,
             }),
         );
@@ -901,12 +917,17 @@ mod tests {
             excludes_of(0).contains(&"<parameter"),
             "plain sibling excludes"
         );
+        assert!(
+            excludes_of(1).contains(&"<parameter"),
+            "single not keeps <parameter excluded"
+        );
         for (idx, name) in [
-            (1, "expr"),
-            (2, "any_const"),
-            (3, "nullable_ref"),
-            (4, "deep_ref"),
-            (5, "r0"),
+            (2, "expr"),
+            (3, "double_not"),
+            (4, "any_const"),
+            (5, "nullable_ref"),
+            (6, "deep_ref"),
+            (7, "r0"),
         ] {
             let ex = excludes_of(idx);
             assert!(!ex.contains(&"<parameter"), "{name} omits <parameter");

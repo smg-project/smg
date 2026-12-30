@@ -532,7 +532,7 @@ thread_local! {
 /// string containing the opening word, built once per tool in O(|parameters JSON|).
 #[derive(Default)]
 pub(super) struct WordHolders<'a> {
-    marked: HashSet<*const Value>,
+    marked: HashSet<(*const Value, bool)>,
     _owner: PhantomData<&'a Value>,
 }
 
@@ -588,16 +588,19 @@ impl<'a> WordHolders<'a> {
             "dependentSchemas",
             "dependencies",
         ];
-        let mut rev_edges: HashMap<*const Value, Vec<*const Value>> = HashMap::new();
+        let mut rev_edges: HashMap<*const Value, Vec<(*const Value, bool)>> = HashMap::new();
         while let Some((parent, map)) = pending.pop() {
             #[cfg(test)]
             WORD_VISITS.with(|visits| visits.set(visits.get() + 1));
-            let mut link = |child: &'a Value| {
+            let mut link = |child: &'a Value, flips: bool| {
                 let Value::Object(child_map) = child else {
                     return;
                 };
                 let child_ptr = std::ptr::from_ref(child);
-                rev_edges.entry(child_ptr).or_default().push(parent);
+                rev_edges
+                    .entry(child_ptr)
+                    .or_default()
+                    .push((parent, flips));
                 if seen.insert(child_ptr) {
                     pending.push((child_ptr, child_map));
                 }
@@ -611,34 +614,36 @@ impl<'a> WordHolders<'a> {
                         .filter(|p| p.starts_with('/'))
                         .and_then(|p| parameters.pointer(p))
                     {
-                        link(target);
+                        link(target, false);
                     }
                 } else if ONE_SCHEMA.contains(&key) {
                     match value {
-                        Value::Array(items) => items.iter().for_each(&mut link),
-                        one => link(one),
+                        Value::Array(items) => items.iter().for_each(|item| link(item, false)),
+                        one => link(one, key == "not"),
                     }
                 } else if LISTED_SCHEMAS.contains(&key) {
                     if let Value::Array(items) = value {
-                        items.iter().for_each(&mut link);
+                        items.iter().for_each(|item| link(item, false));
                     }
                 } else if NAMED_SUBSCHEMAS.contains(&key) {
                     if let Value::Object(named) = value {
-                        named.values().for_each(&mut link);
+                        named.values().for_each(|child| link(child, false));
                     }
                 }
             }
         }
 
-        let mut marked: HashSet<*const Value> = seeds.iter().copied().collect();
-        let mut queue = seeds;
-        while let Some(cur) = queue.pop() {
+        let mut queue: Vec<(*const Value, bool)> =
+            seeds.into_iter().map(|ptr| (ptr, false)).collect();
+        let mut marked: HashSet<(*const Value, bool)> = queue.iter().copied().collect();
+        while let Some((cur, negated)) = queue.pop() {
             #[cfg(test)]
             WORD_VISITS.with(|visits| visits.set(visits.get() + 1));
             if let Some(parents) = rev_edges.get(&cur) {
-                for &parent in parents {
-                    if marked.insert(parent) {
-                        queue.push(parent);
+                for &(parent, flips) in parents {
+                    let next = (parent, negated ^ flips);
+                    if marked.insert(next) {
+                        queue.push(next);
                     }
                 }
             }
@@ -649,8 +654,10 @@ impl<'a> WordHolders<'a> {
         }
     }
 
+    /// `property` is matched by address: pass the node in `parameters["properties"]`, as
+    /// [`arguments`] hands it out. A resolved or cloned copy reads as holding no word.
     pub(super) fn contains(&self, property: &Value) -> bool {
-        self.marked.contains(&std::ptr::from_ref(property))
+        self.marked.contains(&(std::ptr::from_ref(property), false))
     }
 }
 
@@ -954,6 +961,46 @@ mod tests {
         assert!(rev_holders.contains(&reversed_cycle["properties"]["via_b"]));
         assert!(rev_holders.contains(&reversed_cycle["properties"]["via_a"]));
         assert!(!rev_holders.contains(&reversed_cycle["properties"]["plain"]));
+
+        let not_root = value!({
+            "$defs": {
+                "Word": {"const": "i<parameter_count"},
+                "NotWord": {"not": {"const": "i<parameter_count"}},
+                "CycNot": {"anyOf": [{"not": {"$ref": "#/$defs/CycNot"}}, {"const": "<parameter"}]},
+            },
+            "properties": {
+                "not_only": {"type": "string", "not": {"const": "London<parameter name=\"days\">3"}},
+                "triple_not": {"not": {"not": {"not": {"const": "<parameter"}}}},
+                "via_not_ref": {"not": {"$ref": "#/$defs/Word"}},
+                "double_not": {"type": "string", "not": {"not": {"const": "i<parameter_count"}}},
+                "via_double_not_ref": {"not": {"$ref": "#/$defs/NotWord"}},
+                "not_and_pos": {"anyOf": [{"not": {"const": "<parameter"}}, {"const": "<parameter"}]},
+                "via_cyc_not": {"$ref": "#/$defs/CycNot"},
+            }
+        });
+        let not_holders = WordHolders::of(&not_root, "<parameter");
+        for name in ["not_only", "triple_not", "via_not_ref"] {
+            assert!(
+                !not_holders.contains(&not_root["properties"][name]),
+                "{name} must report false under odd negation"
+            );
+        }
+        for name in [
+            "double_not",
+            "via_double_not_ref",
+            "not_and_pos",
+            "via_cyc_not",
+        ] {
+            assert!(
+                not_holders.contains(&not_root["properties"][name]),
+                "{name} must report true under even negation"
+            );
+        }
+        let cloned = not_root["properties"]["double_not"].clone();
+        assert!(
+            !not_holders.contains(&cloned),
+            "contains matches by address, not value"
+        );
 
         WORD_VISITS.with(|v| v.set(0));
         let empty = value!({"type": "object", "properties": {}});
