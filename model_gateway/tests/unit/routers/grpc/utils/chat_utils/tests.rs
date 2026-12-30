@@ -4120,23 +4120,43 @@ fn empty_tool_calls_list_is_omitted_from_the_template_turn() {
         "<user>Hi.</user><assistant></assistant><user>Still there?</user><assistant>"
     );
 
-    let plain: Vec<ChatMessage> = serde_json::from_value(json!([
-        {"role": "user", "content": "Hi."},
-        {"role": "assistant", "content": ""},
-        {"role": "user", "content": "Still there?"}
-    ]))
+    let tojson_template = "{%- for m in messages -%}{{ m | tojson }}{%- endfor -%}";
+    tok.set_chat_template(tojson_template.to_string()).unwrap();
+    let with_empty_and_reasoning: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "Hi."},
+            {"role": "assistant", "content": null, "tool_calls": [], "reasoning_content": "thought"}
+        ]
+    }))
     .unwrap();
-    for format in [
-        ChatTemplateContentFormat::String,
-        ChatTemplateContentFormat::OpenAI,
-    ] {
-        assert_eq!(
-            process_content_format(&request.messages, format, None).unwrap(),
-            process_content_format(&plain, format, None).unwrap(),
-            "{format:?}"
-        );
-    }
+    let without_calls_and_reasoning: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "m",
+        "messages": [
+            {"role": "user", "content": "Hi."},
+            {"role": "assistant", "content": null, "reasoning_content": "thought"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(
+        process_chat_messages(&with_empty_and_reasoning, &tok, None)
+            .unwrap()
+            .text,
+        process_chat_messages(&without_calls_and_reasoning, &tok, None)
+            .unwrap()
+            .text
+    );
 
+    let openai_template = "{%- for m in messages -%}<{{ m.role }}>\
+        {%- if 'tool_calls' in m -%}[]{%- else -%}\
+        {%- for p in m.content -%}{{ p.text }}{%- endfor -%}{%- endif -%}</{{ m.role }}>{%- endfor -%}";
+    tok.set_chat_template(openai_template.to_string()).unwrap();
+    assert_eq!(
+        process_chat_messages(&request, &tok, None).unwrap().text,
+        "<user>Hi.</user><assistant></assistant><user>Still there?</user>"
+    );
+
+    tok.set_chat_template(template.to_string()).unwrap();
     let with_call: ChatCompletionRequest = serde_json::from_value(json!({
         "model": "m",
         "messages": [

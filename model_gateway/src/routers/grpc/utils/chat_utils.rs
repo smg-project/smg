@@ -1494,16 +1494,13 @@ fn process_content_format_keyed(
                     ..
                 } = message
                 {
-                    if calls.is_empty() {
-                        obj.remove("tool_calls");
-                    } else {
-                        several_calls |= calls.len() > 1;
-                        let thought_beside_calls = reasoning
+                    several_calls |= calls.len() > 1;
+                    let thought_beside_calls = !calls.is_empty()
+                        && reasoning
                             .text
                             .as_deref()
                             .is_some_and(|text| !text.is_empty());
-                        hand_thought_beside_calls(obj, thought_beside_calls, &table, call_turns);
-                    }
+                    hand_thought_beside_calls(obj, thought_beside_calls, &table, call_turns);
                 }
             }
 
@@ -2574,6 +2571,23 @@ impl PreparedChat {
     }
 }
 
+fn omit_empty_tool_calls(raw: &[ChatMessage], messages: &mut [Value], tok: &dyn Tokenizer) {
+    use llm_tokenizer::traits::ToolTurn::{Calls, Other, Result};
+    let has = |m: &ChatMessage| matches!(m, ChatMessage::Assistant { tool_calls: Some(c), .. } if c.is_empty());
+    let order =
+        |m| tok.rendered_tool_result_order(&[Calls(vec!["a", "b"]), m, Result("b"), Result("a")]);
+    if !raw.iter().any(has) || (order(Other).is_some() && order(Calls(Vec::new())).is_none()) {
+        return;
+    }
+    // Templates testing `'tool_calls' in m` take `[]` as a call turn; renderers whose
+    // tool-result order clears on `[]` keep it (`message_utils.rs` omits empty lists too).
+    for obj in messages.iter_mut().filter_map(Value::as_object_mut) {
+        if obj.get("tool_calls") == Some(&Value::Array(Vec::new())) {
+            obj.shift_remove("tool_calls");
+        }
+    }
+}
+
 /// `anchors` stay out of [`PreparedChat`], which a request's future holds across a Python render.
 #[expect(
     clippy::too_many_arguments,
@@ -2609,6 +2623,7 @@ fn prepare_chat_template(
     {
         process_tool_call_arguments(&mut messages, policy);
     }
+    omit_empty_tool_calls(&request.messages, &mut messages, tokenizer);
 
     // Supply the empty description where the selected template requires one.
     let described = described_tools(request.tools.as_deref(), needs_tool_descriptions);
