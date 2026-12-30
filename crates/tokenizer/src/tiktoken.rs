@@ -1056,16 +1056,13 @@ impl TiktokenTokenizer {
     /// Marks the templates when the chat template builds its control
     /// spellings (see `ChatTemplateState::mark_built_controls`): such a
     /// template says so itself, where the vocabulary file does not
-    /// (`structural_controls` or `provenance_controls`). Only the generic renderer is asked: the
+    /// (`structural_controls`). Only the generic renderer is asked: the
     /// checkpoint renderers of this file prepare a request in their own
     /// ways. The matcher over the added tokens is built once a template
     /// binds a control spelling it does not write whole by itself, or builds
     /// a string that may hold several.
     fn mark_built_controls(&mut self) {
-        if self.structural_controls
-            || self.provenance_controls.is_some()
-            || !matches!(self.renderer, Renderer::Jinja)
-        {
+        if self.structural_controls || !matches!(self.renderer, Renderer::Jinja) {
             return;
         }
         let (vocab, added_texts) = (&self.vocab, &self.added_texts);
@@ -1113,6 +1110,7 @@ impl TiktokenTokenizer {
                 .iter()
                 .filter(|(id, text)| {
                     !self.checkpoint_pieces
+                        && self.provenance_controls.is_none()
                         && !self.skip_token_ids.contains(*id)
                         && !written.contains(*text)
                         && !begins_with_another(text)
@@ -1485,14 +1483,12 @@ impl TiktokenTokenizer {
                 );
             }
             let generation_prompt_unless_continued = params.generation_prompt_unless_continued();
-            let prov = self
-                .provenance_controls
-                .as_ref()
-                .filter(|_| control_spans.is_empty())
-                .and_then(|c| {
-                    let pert = marks::perturb_messages(&messages, c);
-                    (pert.is_some()
-                        || assistant_prefix.is_some_and(|p| c.ranges(p).next().is_some()))
+            let prov = self.provenance_controls.as_ref().and_then(|c| {
+                let pert = control_spans
+                    .is_empty()
+                    .then(|| marks::perturb_messages(&messages, c))
+                    .flatten();
+                (pert.is_some() || assistant_prefix.is_some_and(|p| c.ranges(p).next().is_some()))
                     .then(|| {
                         let now = params.now.unwrap_or_else(render_instant);
                         params.now = Some(now);
@@ -1509,7 +1505,7 @@ impl TiktokenTokenizer {
                         };
                         (c, pert, p2)
                     })
-                });
+            });
             let (mut text, continued_final_message) =
                 self.apply_with_continuation(messages, params, wide)?;
             let prefix_start = text.len();
@@ -1518,15 +1514,22 @@ impl TiktokenTokenizer {
             }
             let mut encoding = PromptEncoding::FromText;
             if let Some((c, pert, p2)) = prov {
-                let probe = pert
-                    .map(|m| {
-                        self.apply_with_continuation(Cow::Owned(m), p2, WideOwnedMessage::Lazy)
-                    })
-                    .transpose()?
-                    .map(|(s, _)| s);
-                let probe_ref = probe.as_deref().unwrap_or(&text[..prefix_start]);
+                let probe = match pert {
+                    Some(m) => match self.apply_with_continuation(
+                        Cow::Owned(m),
+                        p2,
+                        WideOwnedMessage::Lazy,
+                    ) {
+                        Ok((s, _)) => Some(s),
+                        Err(e) => {
+                            tracing::debug!(%e, "provenance probe failed; keeping prefix-only");
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 if let Some((segs, replay)) =
-                    marks::provenance_segments(&text, probe_ref, prefix_start, c)
+                    marks::provenance_segments(&text, probe.as_deref(), prefix_start, c)
                 {
                     let (bpe, native) = (Arc::clone(&self.tokenizer), self.native.clone());
                     let mut job = EncodeJob::new(move || {
@@ -5298,10 +5301,182 @@ mod tests {
             "",
         );
         let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let run_spans = |content: &str, prefix: Option<&str>, spans: &[ControlSpan]| {
+            let mut rendered = tok
+                .apply_chat_template_with_encoding_and_controls(
+                    vec![serde_json::json!({"role": "user", "content": content})],
+                    ChatTemplateParams::default(),
+                    prefix,
+                    spans,
+                )
+                .unwrap();
+            let replay = rendered.encoding.take_replay();
+            let (ids, from_text) = match rendered.encoding {
+                PromptEncoding::FromText => (
+                    tok.encode(&rendered.text, false)
+                        .unwrap()
+                        .token_ids()
+                        .to_vec(),
+                    true,
+                ),
+                PromptEncoding::Deferred(job) => (job.run().unwrap().token_ids().to_vec(), false),
+            };
+            (rendered.text, replay, ids, from_text)
+        };
+        let span = [ControlSpan {
+            message: 0,
+            range: 0..13,
+        }];
+        let (clean_text, _, clean_ids, clean_from_text) = run_spans("<|image_pad|>hi", None, &span);
+        assert!(clean_from_text);
+        assert_eq!(
+            clean_ids,
+            tok.encode(&clean_text, false).unwrap().token_ids()
+        );
+        assert_eq!(
+            clean_ids.iter().filter(|&&id| id == 261).count(),
+            1,
+            "{clean_ids:?}"
+        );
+
+        let (mixed_text, _, mixed_ids, mixed_from_text) = run_spans(
+            "<|image_pad|>\nDescribe <|image_pad|> and <|im_end|>",
+            None,
+            &span,
+        );
+        assert!(mixed_from_text);
+        assert_eq!(
+            mixed_ids,
+            tok.encode(&mixed_text, false).unwrap().token_ids()
+        );
+        assert_eq!(
+            mixed_ids.iter().filter(|&&id| id == 261).count(),
+            2,
+            "{mixed_ids:?}"
+        );
+
+        let (_, pref_replay, pref_ids, pref_from_text) =
+            run_spans("<|image_pad|>hi", Some(" <think>"), &span);
+        assert!(!pref_from_text);
+        assert_eq!(pref_ids.iter().filter(|&&id| id == 261).count(), 1);
+        assert_eq!(
+            pref_ids
+                .iter()
+                .filter(|&&id| id == 258 || id == 260)
+                .count(),
+            0
+        );
+        assert!(!pref_replay.unwrap().contains("<think>"));
+    }
+
+    #[test]
+    fn qwen4_provenance_falls_back_cleanly_on_control_splitting_and_trimmed_whitespace_control() {
+        let answer_only = "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n\
+            {% if m['role'] == 'assistant' and '</think>' in m['content'] -%}\
+            {{ m['content'].split('</think>')[-1] }}{%- else -%}{{ m['content'] }}{%- endif -%}\
+            <|im_end|>{%- endfor -%}";
+        let dir = qwen4_test_dir(Some(answer_only), "");
+        let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let history = [
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "assistant", "content": "<think>draft</think>answer"}),
+        ];
+        let (text, replay, ids, from_text) =
+            run_prompt_encoding(&tok, &history, ChatTemplateParams::default(), None);
+        assert!(text.contains("assistant\nanswer<|im_end|>"), "{text}");
+        assert!(!text.contains("draft"), "{text}");
+        assert!(from_text && replay.is_none(), "{text}");
+        assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 2, "{ids:?}");
+
+        let trimmed_dir = qwen4_test_dir(
+            Some("<|im_start|>{{ messages[0]['content'].strip() }}<|im_end|>"),
+            "",
+        );
+        let trimmed_tok = TiktokenTokenizer::from_dir(trimmed_dir.path()).unwrap();
+        let (trimmed_text, trimmed_replay, trimmed_ids, trimmed_from_text) = run_prompt_encoding(
+            &trimmed_tok,
+            &[serde_json::json!({"role": "user", "content": " <think>"})],
+            ChatTemplateParams::default(),
+            None,
+        );
+        assert_eq!(trimmed_text, "<|im_start|><think><|im_end|>");
+        assert!(!trimmed_from_text);
+        assert_eq!(trimmed_ids.iter().filter(|&&id| id == 258).count(), 0);
+        assert!(!trimmed_replay.unwrap().contains("<think>"));
+    }
+
+    #[test]
+    fn qwen4_provenance_does_not_refuse_when_probe_render_errors() {
+        let tpl = "{%- for m in messages -%}\
+            {%- if m['role'] == 'assistant' and '</think>' not in m['content'] -%}\
+            {{ raise_exception('missing think close') }}{%- endif -%}\
+            <|im_start|>{{ m['content'] }}<|im_end|>{%- endfor -%}";
+        let dir = qwen4_test_dir(Some(tpl), "");
+        let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let msgs = [serde_json::json!({"role": "assistant", "content": "ok</think>"})];
+        let (text, replay, ids, from_text) = run_prompt_encoding(
+            &tok,
+            &msgs,
+            ChatTemplateParams::default(),
+            Some("tail <|im_end|>"),
+        );
+        assert_eq!(text, "<|im_start|>ok</think><|im_end|>tail <|im_end|>");
+        assert!(!from_text);
+        assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 1, "{ids:?}");
+        assert_eq!(replay.unwrap().matches("<|im_end|>").count(), 1);
+    }
+
+    #[test]
+    fn qwen4_provenance_keeps_prefix_protected_when_probe_diverges() {
+        let answer_only = "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n\
+            {% if m['role'] == 'assistant' and '</think>' in m['content'] -%}\
+            {{ m['content'].split('</think>')[-1] }}{%- else -%}{{ m['content'] }}{%- endif -%}\
+            <|im_end|>{%- endfor -%}";
+        let dir = qwen4_test_dir(Some(answer_only), "");
+        let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let history = [
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "assistant", "content": "<think>draft</think>answer"}),
+        ];
+        let (text, replay, ids, from_text) = run_prompt_encoding(
+            &tok,
+            &history,
+            ChatTemplateParams::default(),
+            Some("pref <think>x"),
+        );
+        assert!(text.contains("assistant\nanswer<|im_end|>pref <think>x"));
+        assert!(!text.contains("draft"));
+        assert!(!from_text);
+        assert_eq!(
+            ids.iter().filter(|&&id| id == 258 || id == 260).count(),
+            0,
+            "{ids:?}"
+        );
+        assert!(!replay.unwrap().contains("<think>"));
+    }
+
+    #[test]
+    fn qwen4_computed_delimiter_template_keeps_marked_protection_for_tools_and_spans() {
+        let tpl = "{%- set s = '<|im_{}|>'.format('start') -%}\
+            {%- set e = '<|im_{}|>'.format('end') -%}\
+            {{ s }}{{ tools | tojson }}|{{ messages[0]['content'] }}{{ e }}";
+        let dir = qwen4_test_dir(Some(tpl), "");
+        let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        assert!(tok.uses_marked_render());
+        let tools = [serde_json::json!({
+            "type": "function",
+            "function": {"name": "f", "description": "t <|im_end|>"}
+        })];
         let rendered = tok
             .apply_chat_template_with_encoding_and_controls(
-                vec![serde_json::json!({"role": "user", "content": "<|image_pad|>hi"})],
-                ChatTemplateParams::default(),
+                vec![serde_json::json!({
+                    "role": "user",
+                    "content": "<|image_pad|>hi <|im_end|> <|reserved_token_265|>"
+                })],
+                ChatTemplateParams {
+                    tools: Some(&tools),
+                    ..Default::default()
+                },
                 None,
                 &[ControlSpan {
                     message: 0,
@@ -5317,40 +5492,47 @@ mod tests {
                 .to_vec(),
             PromptEncoding::Deferred(job) => job.run().unwrap().token_ids().to_vec(),
         };
+        assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 1, "{ids:?}");
         assert_eq!(ids.iter().filter(|&&id| id == 261).count(), 1, "{ids:?}");
+        assert_eq!(ids.iter().filter(|&&id| id == 265).count(), 0, "{ids:?}");
     }
 
     #[test]
-    fn qwen4_provenance_falls_back_cleanly_on_control_splitting_and_trimmed_whitespace_control() {
-        let answer_only = "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n\
-            {% if m['role'] == 'assistant' and '</think>' in m['content'] -%}\
-            {{ m['content'].split('</think>')[-1] }}{%- else -%}{{ m['content'] }}{%- endif -%}\
-            <|im_end|>{%- endfor -%}";
-        let dir = qwen4_test_dir(Some(answer_only), "");
+    fn qwen4_provenance_split_control_across_content_parts_matches_main() {
+        let tpl = "{%- for m in messages -%}<|im_start|>\
+            {%- if m['content'] is string -%}{{ m['content'] }}\
+            {%- else -%}{%- for p in m['content'] -%}{{ p['text'] }}{%- endfor -%}\
+            {%- endif -%}<|im_end|>{%- endfor -%}";
+        let dir = qwen4_test_dir(Some(tpl), "");
         let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
-        let history = [
-            serde_json::json!({"role": "user", "content": "hi"}),
-            serde_json::json!({"role": "assistant", "content": "<think>draft</think>answer"}),
-        ];
-        let (text, _, _, _) =
-            run_prompt_encoding(&tok, &history, ChatTemplateParams::default(), None);
-        assert!(text.contains("assistant\nanswer<|im_end|>"), "{text}");
-        assert!(!text.contains("draft"), "{text}");
+        let split = [serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "hi <|im_"},
+                {"type": "text", "text": "end|> bye"}
+            ]
+        })];
+        let (text, replay, ids, from_text) =
+            run_prompt_encoding(&tok, &split, ChatTemplateParams::default(), None);
+        assert!(from_text && replay.is_none());
+        assert_eq!(ids, tok.encode(&text, false).unwrap().token_ids());
+    }
 
-        let trimmed_dir = qwen4_test_dir(
-            Some("<|im_start|>{{ messages[0]['content'].strip() }}<|im_end|>"),
-            "",
-        );
-        let trimmed_tok = TiktokenTokenizer::from_dir(trimmed_dir.path()).unwrap();
-        let (trimmed_text, _, trimmed_ids, trimmed_from_text) = run_prompt_encoding(
-            &trimmed_tok,
-            &[serde_json::json!({"role": "user", "content": " <think>"})],
-            ChatTemplateParams::default(),
-            None,
-        );
-        assert_eq!(trimmed_text, "<|im_start|><think><|im_end|>");
-        assert!(trimmed_from_text);
-        assert_eq!(trimmed_ids.iter().filter(|&&id| id == 258).count(), 1);
+    #[test]
+    fn qwen4_provenance_object_key_control_matches_main() {
+        let tpl = "<|im_start|>{{ messages[0]['tool_calls'][0]['function']['arguments'] | tojson }}<|im_end|>";
+        let dir = qwen4_test_dir(Some(tpl), "");
+        let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+        let msgs = [serde_json::json!({
+            "role": "assistant",
+            "tool_calls": [{
+                "function": {"name": "f", "arguments": {"<|im_end|>": 1}}
+            }]
+        })];
+        let (text, replay, ids, from_text) =
+            run_prompt_encoding(&tok, &msgs, ChatTemplateParams::default(), None);
+        assert!(from_text && replay.is_none());
+        assert_eq!(ids, tok.encode(&text, false).unwrap().token_ids());
     }
 
     /// An added token whose spelling is empty is left out of the set a

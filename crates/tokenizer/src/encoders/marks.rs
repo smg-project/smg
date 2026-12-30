@@ -956,7 +956,14 @@ fn perturb_in_place(v: &mut Value, controls: &AddedTokens) {
             let (mut out, mut at) = (String::new(), 0);
             for r in controls.ranges(s) {
                 out.push_str(&s[at..r.start]);
-                out.extend(s[r.clone()].chars().map(|_| START));
+                let all_ws = s[r.clone()].chars().all(char::is_whitespace);
+                out.extend(s[r.clone()].chars().map(|c| {
+                    if !all_ws && c.is_whitespace() {
+                        c
+                    } else {
+                        START
+                    }
+                }));
                 at = r.end;
             }
             if at > 0 {
@@ -981,29 +988,35 @@ pub(crate) fn perturb_messages(messages: &[Value], controls: &AddedTokens) -> Op
 }
 
 /// Aligns Render 1 (`text`) against Render 2 (`probe`) up to `prefix_start` and builds segments
-/// with full-match masked replay; returns `None` on divergence or if no untrusted match remains.
+/// with full-match masked replay; on probe absence or divergence keeps `prefix_start..` protected.
 pub(crate) fn provenance_segments(
     text: &str,
-    probe: &str,
+    probe: Option<&str>,
     prefix_start: usize,
     controls: &AddedTokens,
 ) -> Option<(Vec<PromptSegment>, Box<str>)> {
-    let (mut untrusted, mut pi): (Vec<Range<usize>>, _) = (Vec::new(), probe.chars());
-    for (off, tc) in text[..prefix_start].char_indices() {
-        let pc = pi.next()?;
-        if tc != pc {
-            if pc != START {
-                return None;
-            }
-            let end = off + tc.len_utf8();
-            match untrusted.last_mut().filter(|r| r.end == off) {
-                Some(last) => last.end = end,
-                None => untrusted.push(off..end),
+    let mut untrusted: Vec<Range<usize>> = Vec::new();
+    if let Some(probe) = probe {
+        let (mut aligned, mut pi) = (true, probe.chars());
+        for (off, tc) in text[..prefix_start].char_indices() {
+            match pi.next() {
+                Some(pc) if tc == pc => {}
+                Some(pc) if pc == START => {
+                    let end = off + tc.len_utf8();
+                    match untrusted.last_mut().filter(|r| r.end == off) {
+                        Some(last) => last.end = end,
+                        None => untrusted.push(off..end),
+                    }
+                }
+                _ => {
+                    aligned = false;
+                    break;
+                }
             }
         }
-    }
-    if pi.next().is_some() {
-        return None;
+        if !aligned || pi.next().is_some() {
+            untrusted.clear();
+        }
     }
     if prefix_start < text.len() {
         untrusted.push(prefix_start..text.len());
