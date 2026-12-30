@@ -591,6 +591,12 @@ mod tests {
                 "mistralai/NemoChonk-Nano-95B-A7B-Preview",
                 Table::MistralV13,
             ),
+            ("reflection/Beam-1.0-501B-A23B-FP8", Table::Beam),
+            ("reflection/Beam-1.0-501B-A23B-NVFP4", Table::Beam),
+            ("Salesforce/xLAM-2-32b-fc-r", Table::Xlam),
+            ("Salesforce/xLAM-2-3b-fc-r", Table::Xlam),
+            ("Zyphra/ZAYA1-74B-preview-legacy", Table::Zaya),
+            ("Zyphra/ZAYA1-8B-legacy", Table::Zaya),
         ] {
             assert_eq!(table_for(model), Some(table), "{model}");
             assert!(for_model(model).is_some(), "{model}");

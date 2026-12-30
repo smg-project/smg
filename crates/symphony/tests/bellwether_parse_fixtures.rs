@@ -150,7 +150,12 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("ripple-65b-preview", GenerationPrompt::ModelDecides),
     ("ornith-1.5-122b", GenerationPrompt::OpensTheThought),
     ("zaya1-74b-preview", GenerationPrompt::OpensTheThought),
+    (
+        "zaya1-74b-preview-legacy",
+        GenerationPrompt::OpensTheThought,
+    ),
     ("zaya1-8b", GenerationPrompt::OpensTheThought),
+    ("zaya1-8b-legacy", GenerationPrompt::OpensTheThought),
     ("memt-1.0-nano", GenerationPrompt::OpensTheThought),
     ("sage-a1.5", GenerationPrompt::OpensTheThought),
     ("naive-n0.5-flash", GenerationPrompt::ModelWritesTheThought),
@@ -341,6 +346,8 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ),
     ("llama-xlam-2-8b-fc-r", GenerationPrompt::Plain),
     ("xlam-2-1b-fc-r", GenerationPrompt::Plain),
+    ("xlam-2-3b-fc-r", GenerationPrompt::Plain),
+    ("xlam-2-32b-fc-r", GenerationPrompt::Plain),
     (
         "command-a-reasoning-08-2025",
         GenerationPrompt::ModelDecides,
@@ -565,6 +572,8 @@ const MODELS: &[(&str, GenerationPrompt)] = &[
     ("llama-3.3-70b-instruct", GenerationPrompt::Plain),
     ("functiongemma-270m-it", GenerationPrompt::Plain),
     ("beam-1.0-501b-a23b", GenerationPrompt::ModelDecides),
+    ("beam-1.0-501b-a23b-fp8", GenerationPrompt::ModelDecides),
+    ("beam-1.0-501b-a23b-nvfp4", GenerationPrompt::ModelDecides),
     ("ergo", GenerationPrompt::OpensTheThought),
 ];
 
