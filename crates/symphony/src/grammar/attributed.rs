@@ -113,7 +113,7 @@ fn string_attribute_calls(
     let text = || Grammar::AnyText {
         excludes: vec![
             tags.parameter_close.to_string(),
-            tags.parameter_open.to_string(),
+            parameter_word(tags.parameter_open).to_string(),
             markers.call_close.to_string(),
             markers.call_open.to_string(),
             block.close.to_string(),
@@ -246,8 +246,16 @@ fn one_of(mut ways: Vec<Grammar>) -> Option<Grammar> {
     }
 }
 
-/// What ends a value: its own closing tag, and the terminals the table has a row for out of the
-/// arguments state, which the engine takes wherever they stand inside a call.
+/// The opener's word before its `name` attribute: a model that runs on writes the word first, and
+/// a stop at the attribute's quote would leave `<parameter name=` in the value.
+fn parameter_word(open: &str) -> &str {
+    open.trim_end_matches(" name=\"")
+}
+
+/// What a value cannot hold: its own closing tag, the next parameter's opening word (the value's
+/// text to the reader, held out only so a model that leaves out the close stops before it), and
+/// the terminals the table has a row for out of the arguments state, which the engine takes
+/// wherever they stand inside a call.
 struct Ends<'a> {
     parameter_open: &'a str,
     parameter_close: &'a str,
@@ -258,7 +266,7 @@ impl Ends<'_> {
     fn text(&self) -> Grammar {
         let mut excludes = vec![
             self.parameter_close.to_string(),
-            self.parameter_open.to_string(),
+            parameter_word(self.parameter_open).to_string(),
         ];
         excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
         Grammar::AnyText { excludes }
@@ -409,7 +417,7 @@ mod tests {
                 "type": "any_text",
                 "excludes": [
                     close,
-                    format!("<{dsml}parameter name=\""),
+                    format!("<{dsml}parameter"),
                     format!("</{dsml}invoke>"),
                     format!("<{dsml}invoke name=\""),
                     format!("</{dsml}{block}>"),
@@ -460,7 +468,7 @@ mod tests {
             "anyOf": [{"format": "date"}, {"format": "date-time"}]});
         let text = value!({"type": "any_text", "excludes": [
             "</｜DSML｜ parameter>",
-            "<｜DSML｜ parameter name=\"",
+            "<｜DSML｜ parameter",
             "</｜DSML｜ invoke>",
             "<｜DSML｜ invoke name=\"",
             "</｜DSML｜ calls>",
@@ -535,7 +543,13 @@ mod tests {
             .payload();
         let text = value!({
             "type": "any_text",
-            "excludes": ["</parameter>", "<parameter name=\"", "</invoke>", "<invoke name=\"", "</minimax:tool_call>"],
+            "excludes": [
+                "</parameter>",
+                "<parameter",
+                "</invoke>",
+                "<invoke name=\"",
+                "</minimax:tool_call>",
+            ],
         });
         let days =
             value!({"type": "json_schema", "json_schema": {"type": "integer", "minimum": 1}});
@@ -606,7 +620,7 @@ mod tests {
             .payload();
         let text = value!({
             "type": "any_text",
-            "excludes": ["</param>", "<param name=\"", "</function>"],
+            "excludes": ["</param>", "<param", "</function>"],
         });
         let newline =
             value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
@@ -653,7 +667,7 @@ mod tests {
             .payload();
         let text = value!({
             "type": "any_text",
-            "excludes": ["</parameter>", "<parameter name=\"", "</invoke>", "</dots_function_call>"],
+            "excludes": ["</parameter>", "<parameter", "</invoke>", "</dots_function_call>"],
         });
         assert_eq!(
             payload,

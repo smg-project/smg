@@ -3369,3 +3369,139 @@ async fn a_forced_call_reads_a_kept_constraint_only_where_a_template_prepared_it
     refused("beside the constraint of the request that starts its turn");
     assert_eq!(kept.kept().len(), 1);
 }
+
+/// Whether some text node of `tag` holds out `word` itself, as a value that stops at the next
+/// parameter's opening word does; the opener the tag writes as a constant does not count.
+fn holds_out(tag: &str, word: &str) -> bool {
+    fn walk(node: &Value, word: &str) -> bool {
+        match node {
+            Value::Object(map) => {
+                map.get("excludes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|excludes| excludes.iter().any(|exclude| exclude == word))
+                    || map.values().any(|child| walk(child, word))
+            }
+            Value::Array(items) => items.iter().any(|child| walk(child, word)),
+            _ => false,
+        }
+    }
+    walk(&serde_json::from_str(tag).expect("a JSON tag"), word)
+}
+
+/// The tables whose values stop at the next parameter's opening word, one keyed, two attributed,
+/// with that word.
+const STOPS_AT_THE_WORD: [(&str, &str, &str); 3] = [
+    (
+        "deepseek_v4.1",
+        "deepseek-ai/DeepSeek-V4.1-Flash",
+        "<｜DSML｜ parameter",
+    ),
+    ("minimax_m2", "MiniMaxAI/MiniMax-M2.5", "<parameter"),
+    ("glm4", "zai-org/GLM-4.6", "<arg_key"),
+];
+
+fn weather_tool(name: &str, strict: bool) -> Value {
+    json!({"type": "function", "function": {
+        "name": name,
+        "strict": strict,
+        "parameters": {
+            "type": "object",
+            "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+            "required": ["city"],
+            "additionalProperties": false,
+        },
+    }})
+}
+
+#[test]
+fn a_free_tool_beside_a_strict_one_gets_no_auto_tag_where_values_stop_at_the_next_word() {
+    let auto_for = |model: &str, tools: Value, only_strict: bool| -> Option<String> {
+        let auto = AutoTag {
+            labels: Names::default(),
+            flags: Names::default(),
+            by_alias: None,
+            request: auto_chat(request(json!({"model": model, "tools": tools}))),
+            reasoning_open: false,
+            model_opens_thought: false,
+            thought_closed: false,
+            only_strict,
+            templates: Arc::new(templates()),
+        };
+        auto.for_start(
+            symphony::GrammarStart::AfterReasoning,
+            TagVocabulary::Current,
+        )
+        .expect("no error")
+        .map(|constraint| constraint.to_tuple().1)
+    };
+    let strict = json!([weather_tool("forecast", true)]);
+    let mixed = json!([
+        weather_tool("forecast", true),
+        weather_tool("lookup", false)
+    ]);
+    for (table, model, word) in STOPS_AT_THE_WORD {
+        let tag = auto_for(model, strict.clone(), true)
+            .unwrap_or_else(|| panic!("{table}, every tool strict, only strict held: no tag"));
+        assert!(
+            holds_out(&tag, word),
+            "{table}, every tool strict, only strict held: the value takes {word}: {tag}"
+        );
+        assert_eq!(
+            auto_for(model, mixed.clone(), true),
+            None,
+            "{table}, a free tool beside a strict one, only strict held: a tag went out"
+        );
+        let tag = auto_for(model, mixed.clone(), false).unwrap_or_else(|| {
+            panic!("{table}, a free tool beside a strict one, every turn: no tag")
+        });
+        assert!(
+            holds_out(&tag, word),
+            "{table}, a free tool beside a strict one, every turn: the value takes {word}: {tag}"
+        );
+    }
+    let tag = auto_for("zai-org/GLM-4.7", mixed, true).unwrap_or_else(|| {
+        panic!("glm, a free tool beside a strict one, only strict held: no tag")
+    });
+    assert!(
+        !holds_out(&tag, "<arg_key"),
+        "glm, a free tool beside a strict one, only strict held: the compact style changed: {tag}"
+    );
+}
+
+#[test]
+fn a_forced_calls_value_stops_at_the_next_parameters_word_strict_or_not() {
+    for (table, model, word) in STOPS_AT_THE_WORD {
+        for strict in [false, true] {
+            for (ask, choice) in [
+                ("required", json!("required")),
+                (
+                    "named",
+                    json!({"type": "function", "function": {"name": "forecast"}}),
+                ),
+            ] {
+                let chat = request(json!({
+                    "model": model,
+                    "tools": [weather_tool("forecast", strict)],
+                    "tool_choice": choice,
+                }));
+                let callable = chat.callable_tools();
+                let prepared = super::constraint(
+                    &names(None, None),
+                    Asks::Chat(&chat),
+                    &callable,
+                    false,
+                    false,
+                    symphony::GrammarStart::AfterReasoning,
+                    TagVocabulary::Current,
+                    &templates(),
+                )
+                .unwrap_or_else(|why| panic!("{table}, {ask}, strict {strict}: {why}"));
+                let (tag, ..) = told(&prepared);
+                assert!(
+                    holds_out(&tag, word),
+                    "{table}, {ask}, strict {strict}: the value takes {word}: {tag}"
+                );
+            }
+        }
+    }
+}
