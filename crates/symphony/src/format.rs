@@ -2693,6 +2693,30 @@ mod tests {
     }
 
     #[test]
+    fn without_reasoning_drops_the_headers_of_harmony_messages() {
+        let prompt = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+        for table in [crate::formats::gpt_oss, crate::formats::beam] {
+            for format in [
+                table().without_reasoning(),
+                table().without_calls().without_reasoning(),
+            ] {
+                assert!(format.validate().is_ok());
+                for (output, bare) in [
+                    ("<|channel|>final<|message|>Hello", "Hello"),
+                    (
+                        "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+                         <|channel|>final<|message|>Hello",
+                        "Plan.Hello",
+                    ),
+                ] {
+                    let (content, reasoning, calls) = said(&events(format.clone(), prompt, output));
+                    assert_eq!((content.as_str(), reasoning.as_str(), calls), (bare, "", 0));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn without_reasoning_keeps_both_of_minimax_m3s_thought_markers() {
         let format = crate::formats::minimax_m3().without_reasoning();
         let output = "<mm:think>a thought</mm:think>an answer";

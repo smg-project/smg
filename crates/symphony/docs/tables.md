@@ -1305,6 +1305,10 @@ call, the recipient `to=functions.NAME`, before the channel or after it, then an
   response for calls only where the request declares a tool reads it beside the declaration: it
   keeps the table's calls there, where every other table goes without them
   (`Format::without_calls`).
+- **A request that keeps the reasoning in the content gets the bodies alone.** The turn is a run
+  of addressed messages, as Muse Spark's is (`Format::addressed_messages`), so the variant keeps
+  every header and message end dropped (`Format::without_reasoning`): the thought, a preamble and
+  the answer come back in the order the model wrote them, and a plain answer comes back bare.
 
 What it leaves open: the forced header is the former pipeline's spelling, with no space before
 `<|constrain|>`, where the turns the model writes hold one (`to=functions.NAME <|constrain|>json`,
@@ -1450,7 +1454,9 @@ The turn is the message frame of gpt-oss: a thought on the `analysis` channel, t
 before the channel where gpt-oss writes `to=functions.NAME`, on the `analysis` channel under
 `<|constrain|>xml`; its arguments are one `<rfl:parameter name="KEY">` element a key, the value
 on a line of its own. Parallel calls are consecutive messages, `<|end|><|start|>assistant`
-between two of them.
+between two of them. A request that keeps the reasoning in the content gets the bodies alone, as
+gpt-oss's does (`Format::addressed_messages`): the thought and the answer in the order the model
+wrote them, and a plain answer bare.
 
 The tag takes the newline the template writes after it and the end the one before
 `</rfl:parameter>`, so neither is the value's. The table names no reader, so a value reads as the
