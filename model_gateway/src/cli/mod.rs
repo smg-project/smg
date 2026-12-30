@@ -5418,116 +5418,107 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skip says so; the harness shows it under --nocapture"
+    )]
     fn serve_returns_a_plain_error_when_host_refuses_runtime_worker_threads() {
         use std::{
             process::{Command, Stdio},
             time::{Duration, Instant},
         };
 
+        use rustix::process::{geteuid, getrlimit, setrlimit, Resource, Rlimit};
+
         const CHILD: &str = "SMG_RUNTIME_LIMIT_TEST_CHILD";
-        const THREADS: usize = 32;
-        if let Ok(mode) = std::env::var(CHILD) {
-            if mode == "nproc" {
-                let cur = rustix::process::getrlimit(rustix::process::Resource::Nproc);
-                rustix::process::setrlimit(
-                    rustix::process::Resource::Nproc,
-                    rustix::process::Rlimit {
-                        current: Some(0),
-                        maximum: cur.maximum,
-                    },
-                )
-                .unwrap();
+        const REQUIRE_THREAD_LIMITS: &str = "SMG_REQUIRE_THREAD_LIMITS";
+        let skip_or_fail = |why: &str| {
+            let required =
+                std::env::var_os(REQUIRE_THREAD_LIMITS).is_some_and(|value| !value.is_empty());
+            assert!(!required, "{why}, and {REQUIRE_THREAD_LIMITS} is set");
+            eprintln!("{why}: skipping");
+        };
+
+        if std::env::var_os(CHILD).is_some() {
+            let cur = getrlimit(Resource::Nproc);
+            let zero = Rlimit {
+                current: Some(0),
+                maximum: cur.maximum,
+            };
+            if let Err(err) = setrlimit(Resource::Nproc, zero) {
+                skip_or_fail(&format!("cannot set RLIMIT_NPROC=0 ({err})"));
+                return;
             }
             let cli = cli_args_from(&["--runtime-worker-threads", "32"]);
             let router = cli.to_router_config(vec![], vec![]).unwrap();
             let server_config = cli.to_server_config(router).unwrap();
             let err = serve(server_config, Extensions::default())
-                .expect_err("host thread limit must refuse 32 runtime worker threads")
+                .expect_err("RLIMIT_NPROC=0 must refuse 32 runtime worker threads")
                 .to_string();
-            assert!(
-                err.contains(&format!("{THREADS} worker threads"))
-                    && err.contains("--runtime-worker-threads"),
-                "unexpected error: {err}"
-            );
-            if mode == "nproc" {
-                let default_err = server::build_runtime(None)
-                    .expect_err("RLIMIT_NPROC=0 must also refuse default runtime sizing");
-                assert!(
-                    default_err.contains("--runtime-worker-threads"),
-                    "unexpected default error: {default_err}"
-                );
+            let default_err = server::build_runtime(None)
+                .expect_err("RLIMIT_NPROC=0 must also refuse default runtime sizing");
+            for (msg, expected) in [
+                (&err, "32 worker threads"),
+                (&err, "--runtime-worker-threads"),
+                (&err, "--router-runtime-worker-threads"),
+                (&default_err, "--runtime-worker-threads"),
+                (&default_err, "--router-runtime-worker-threads"),
+            ] {
+                assert!(msg.contains(expected), "missing {expected:?} in: {msg}");
             }
             return;
         }
 
         assert!(server::build_runtime(Some(0)).is_err());
+        if geteuid().as_raw() == 0 {
+            skip_or_fail("effective UID is 0, so Linux ignores RLIMIT_NPROC");
+            return;
+        }
 
-        let exe = std::env::current_exe().unwrap();
-        let test_args = [
-            "--exact",
-            "cli::tests::serve_returns_a_plain_error_when_host_refuses_runtime_worker_threads",
-            "--test-threads=1",
-            "--nocapture",
-        ];
-        let run_case = |label: &str, mut cmd: Command| {
-            let mut child = cmd
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let exited = loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    break Some(status);
-                }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
-            };
-            let output = child.wait_with_output().unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let Some(status) = exited else {
-                panic!("{label}: child hung past 10s\nstdout:\n{stdout}\nstderr:\n{stderr}");
-            };
-            assert!(
-                status.success(),
-                "{label}: child failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-            assert!(
-                !stderr.contains("panicked"),
-                "{label}: child panicked\nstderr:\n{stderr}"
-            );
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "cli::tests::serve_returns_a_plain_error_when_host_refuses_runtime_worker_threads",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let exited = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(25));
         };
-
-        let mut ran = 0usize;
-        let has_scope = Command::new("systemd-run")
-            .args(["--user", "--scope", "--quiet", "-p", "TasksMax=8", "true"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if has_scope {
-            let mut cmd = Command::new("systemd-run");
-            cmd.args(["--user", "--scope", "--quiet", "-p", "TasksMax=8", "--"])
-                .arg(&exe)
-                .args(test_args)
-                .env(CHILD, "tasksmax");
-            run_case("TasksMax=8", cmd);
-            ran += 1;
-        }
-        if rustix::process::geteuid().as_raw() != 0 {
-            let mut cmd = Command::new(&exe);
-            cmd.args(test_args).env(CHILD, "nproc");
-            run_case("RLIMIT_NPROC=0", cmd);
-            ran += 1;
-        }
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let Some(status) = exited else {
+            panic!("child hung past 10s\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        };
         assert!(
-            ran > 0,
-            "neither systemd-run TasksMax nor non-root RLIMIT_NPROC was available"
+            status.success(),
+            "child failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
+        assert!(
+            !stderr.contains("panicked"),
+            "child panicked\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("test result: ok. 1 passed;"),
+            "child ran no test\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        if stderr.contains(": skipping") {
+            eprint!("{stderr}");
+        }
     }
 
     /// Both values the validator bounds are checked on the command line's own

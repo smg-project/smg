@@ -2238,7 +2238,10 @@ pub fn build_runtime(worker_threads: Option<usize>) -> Result<tokio::runtime::Ru
             err.kind(),
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory
         )
-        .then_some("; set --runtime-worker-threads lower or raise the host's thread limit")
+        .then_some(
+            "; set --runtime-worker-threads (or --router-runtime-worker-threads for smg serve) \
+             lower or raise the host's thread limit",
+        )
         .unwrap_or("");
         format!("failed to start the async runtime{sizing}: {err}{hint}")
     })
