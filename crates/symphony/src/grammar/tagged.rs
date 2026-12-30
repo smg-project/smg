@@ -171,12 +171,12 @@ fn call(
 }
 
 fn arguments(values: &Values<'_>, parameters: &Value) -> Grammar {
-    let optional_end_newline = values.framing_optional();
+    let framing_optional = values.framing_optional();
     let parameter = |key: &str, property: &Value, definitions: Definitions<'_>| {
         argument(
             Grammar::ConstString(key.to_string()),
             values.of(property, definitions),
-            optional_end_newline,
+            framing_optional,
         )
     };
     schema::arguments(parameters, parameter, || {
@@ -188,36 +188,29 @@ fn optional_newline() -> Grammar {
     Grammar::Optional(Box::new(Grammar::ConstString("\n".to_string())))
 }
 
-fn argument(key: Grammar, slot: Slot, optional_end_newline: bool) -> Grammar {
-    if optional_end_newline {
-        // Wrap the parameter in its own tag ending at `</parameter>` so values inside a nested
-        // `<function=…>` tag never inherit `</function>` as their nearest enclosing stop.
-        let mut body = vec![key, Grammar::ConstString(">".to_string())];
-        if slot.newlines {
-            body.extend([optional_newline(), slot.value, optional_newline()]);
-        } else {
-            body.push(slot.value);
-        }
-        return Grammar::Sequence(vec![
-            Grammar::Tag(Tag::new(
-                PARAMETER_OPEN,
-                Grammar::Sequence(body),
-                PARAMETER_CLOSE,
-            )),
-            optional_newline(),
-        ]);
-    }
-    let mut elements = vec![
-        Grammar::ConstString(PARAMETER_OPEN.to_string()),
-        key,
-        Grammar::ConstString(">".to_string()),
-    ];
+fn argument(key: Grammar, slot: Slot, framing_optional: bool) -> Grammar {
+    let free_text = matches!(slot.value, Grammar::AnyText { .. });
+    let mut body = vec![key, Grammar::ConstString(">".to_string())];
     if slot.newlines {
-        elements.extend([optional_newline(), slot.value, optional_newline()]);
+        body.extend([optional_newline(), slot.value, optional_newline()]);
     } else {
-        elements.push(slot.value);
+        body.push(slot.value);
     }
-    elements.push(Grammar::ConstString(format!("{PARAMETER_CLOSE}\n")));
+    if framing_optional && free_text {
+        // Free text stops at the nearest enclosing tag's end, so it gets its own tag ending at
+        // `</parameter>` rather than stopping at `</function>`. A JSON value ignores enclosing
+        // tags and stays flat, which keeps deep schemas within `serde_json`'s nesting limit.
+        let parameter = Tag::new(PARAMETER_OPEN, Grammar::Sequence(body), PARAMETER_CLOSE);
+        return Grammar::Sequence(vec![Grammar::Tag(parameter), optional_newline()]);
+    }
+    let mut elements = vec![Grammar::ConstString(PARAMETER_OPEN.to_string())];
+    elements.extend(body);
+    if framing_optional {
+        elements.push(Grammar::ConstString(PARAMETER_CLOSE.to_string()));
+        elements.push(optional_newline());
+    } else {
+        elements.push(Grammar::ConstString(format!("{PARAMETER_CLOSE}\n")));
+    }
     Grammar::Sequence(elements)
 }
 
@@ -410,24 +403,24 @@ mod tests {
         assert_eq!(
             slots[4]["content"],
             value!({"type": "sequence", "elements": [
-                {"type": "tag", "begin": "<parameter=", "content": {"type": "sequence", "elements": [
-                    key,
-                    {"type": "const_string", "value": ">"},
-                    units,
-                ]}, "end": "</parameter>"},
+                {"type": "const_string", "value": "<parameter="},
+                key,
+                {"type": "const_string", "value": ">"},
+                units,
+                {"type": "const_string", "value": "</parameter>"},
                 newline,
             ]})
         );
         assert_eq!(
             slots[1],
             value!({"type": "sequence", "elements": [
-                {"type": "tag", "begin": "<parameter=", "content": {"type": "sequence", "elements": [
-                    {"type": "const_string", "value": "days"},
-                    {"type": "const_string", "value": ">"},
-                    newline,
-                    days,
-                    newline,
-                ]}, "end": "</parameter>"},
+                {"type": "const_string", "value": "<parameter="},
+                {"type": "const_string", "value": "days"},
+                {"type": "const_string", "value": ">"},
+                newline,
+                days,
+                newline,
+                {"type": "const_string", "value": "</parameter>"},
                 newline,
             ]})
         );
@@ -435,6 +428,24 @@ mod tests {
 
     #[test]
     fn direct_json_placement_leaves_the_framing_newlines_optional() {
+        fn has_excluded_function_close(node: &Value) -> bool {
+            match node {
+                Value::Object(map) => {
+                    if map.get("type").and_then(Value::as_str) == Some("any_text")
+                        && map
+                            .get("excludes")
+                            .and_then(Value::as_array)
+                            .is_some_and(|list| list.iter().any(|item| item == "</function>"))
+                    {
+                        return true;
+                    }
+                    map.values().any(has_excluded_function_close)
+                }
+                Value::Array(items) => items.iter().any(has_excluded_function_close),
+                _ => false,
+            }
+        }
+
         let newline =
             value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
         let direct = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct));
@@ -477,13 +488,11 @@ mod tests {
             fns[1]["content"]["elements"][1]["content"]["elements"][1],
             newline
         );
-        // Parameter values keep `</function>` out of their excludes in both vocabularies.
+        // No `any_text` node in either vocabulary excludes `</function>`.
         let older = grammar.in_older_vocabulary();
         assert!(older.check().is_ok());
-        for view in [payload.to_string(), older.payload().to_string()] {
-            assert!(!view.contains(r#""</function>","</tool_call>""#), "{view}");
-            assert!(!view.contains(r#""<tool_call>","</function>""#), "{view}");
-        }
+        assert!(!has_excluded_function_close(&payload));
+        assert!(!has_excluded_function_close(&older.payload()));
         let one = direct
             .grammar(&weather_tools()[..1], true, false)
             .expect("a grammar")
@@ -491,6 +500,26 @@ mod tests {
         let single = &one["format"]["tags"][0]["content"]["elements"][1];
         assert_eq!(single["type"], "tag");
         assert_eq!(single["begin"], "<function=get_weather>");
+        // Typed slots stay flat so a 110-nested-array schema parses within serde_json's depth cap.
+        let mut deep = value!({"type": "integer", "multipleOf": 2});
+        for _ in 0..110 {
+            deep = value!({"type": "array", "items": deep});
+        }
+        let deep_tool = tool(
+            "forecast",
+            value!({"type": "object", "properties": {"x": deep}, "required": ["x"]}),
+        );
+        let spelled = direct
+            .grammar(&[deep_tool], true, false)
+            .expect("a grammar")
+            .payload()
+            .to_string();
+        let parsed: Value =
+            serde_json::from_str(&spelled).expect("110-nested schema stays below serde_json cap");
+        assert_eq!(
+            parsed["format"]["tags"][0]["content"]["elements"][1]["begin"],
+            "<function=forecast>"
+        );
     }
 
     #[test]

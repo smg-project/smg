@@ -1684,6 +1684,57 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
 }
 
 #[test]
+fn qwen3_tagged_direct_takes_literal_function_close_inside_parameter_values() {
+    let tools: [Tool; 2] = [
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "meta": {"type": "object"},
+                    },
+                    "required": ["city"],
+                },
+            },
+        }))
+        .expect("a tool"),
+        serde_json::from_value(json!({
+            "type": "function",
+            "function": {"name": "ping", "parameters": {"type": "object"}},
+        }))
+        .expect("a tool"),
+    ];
+    let format = symphony::formats::Table::Qwen3TaggedDirect.format();
+    let current = format
+        .grammar_for(
+            &tools,
+            Options {
+                at_least_one: true,
+                reasoning_open: false,
+                thought_closed: false,
+                one_call: false,
+                start: GrammarStart::FirstToken,
+            },
+        )
+        .expect("a tag");
+    let older = current.clone().in_older_vocabulary();
+    for call in [
+        "<tool_call><function=ping><parameter=patch>x</function>y</parameter></function></tool_call>",
+        "<tool_call>\n<function=ping>\n<parameter=patch>x</function>y</parameter>\n</function>\n</tool_call>",
+        "<tool_call><function=get_weather><parameter=city>x</function>y</parameter></function></tool_call>",
+        "<tool_call>\n<function=get_weather>\n<parameter=city>x</function>y</parameter>\n</function>\n</tool_call>",
+        r#"<tool_call><function=get_weather><parameter=city>x</function>y</parameter><parameter=meta>{"note":"x</function>y"}</parameter></function></tool_call>"#,
+        "<tool_call>\n<function=get_weather>\n<parameter=city>x</function>y</parameter>\n<parameter=meta>\n{\"note\":\"x</function>y\"}\n</parameter>\n</function>\n</tool_call>",
+    ] {
+        assert!(accepts(&current, call), "current refused {call}");
+        assert!(accepts(&older, call), "older refused {call}");
+    }
+}
+
+#[test]
 fn a_first_token_tag_takes_the_thoughts_close_once_before_its_block() {
     let tools: [Tool; 1] = [serde_json::from_value(json!({
         "type": "function",
