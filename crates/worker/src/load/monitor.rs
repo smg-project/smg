@@ -628,6 +628,7 @@ struct MergedPoll {
     replayed_push: bool,
     pushed_ranks: Vec<i32>,
     placeholder_observe: Vec<PlaceholderObserve>,
+    unread: Option<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -640,6 +641,7 @@ struct PollMerge {
     transient_window: bool,
     has_pushed: bool,
     placeholder_observe: Vec<PlaceholderObserve>,
+    unread: Option<u32>,
 }
 
 struct PolledWidth {
@@ -993,6 +995,11 @@ impl PushedFile {
             freshness,
             report_fresh,
         );
+        let unread = match (self.report.loads.as_slice(), self.samples.as_slice()) {
+            ([row], [sample]) if !sample.is_excluded() && row.worker.is_none() => sample.unread,
+            _ => None,
+        };
+        let outcome = outcome.with_unread(unread);
         Some(if transient {
             outcome.transient_window()
         } else {
@@ -1217,6 +1224,7 @@ struct RankSample {
     observe_at: Option<Instant>,
     /// Its record states a servicer of this rank alone.
     alone: bool,
+    unread: Option<u32>,
     excluded: Option<PollStamp>,
     pushed_width: usize,
     verification: RankVerification,
@@ -1271,6 +1279,7 @@ impl RankSample {
             total: Some(at),
             observe_at: None,
             alone: false,
+            unread: None,
             excluded: None,
             pushed_width,
             verification,
@@ -1631,6 +1640,10 @@ impl<G: Generation> WorkerMonitor<G> {
                 .then_some(observe_at)
                 .filter(|&obs| obs != sampled_at);
             stated.alone = alone;
+            stated.unread = record
+                .prefill_pending()
+                .filter(|_| alone)
+                .map(|t| u32::try_from(t).unwrap_or(u32::MAX));
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
@@ -1677,13 +1690,6 @@ impl<G: Generation> WorkerMonitor<G> {
             record.reports_every_step(),
             record.prefill_pending(),
         );
-        if let Some(s) = &runtime {
-            let unread = record
-                .prefill_pending()
-                .filter(|_| alone)
-                .map(|t| u32::try_from(t).unwrap_or(u32::MAX));
-            liveness::on_pushed_unread(worker, s, unread);
-        }
         // A record feeds the DP-rank token cache nothing: its one reader is the HTTP pair router's
         // rank pick, and an HTTP worker pushes no records.
         if !file.queued {
@@ -1987,6 +1993,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let on_file = file.report.loads.len();
         let listed = load.loads.len();
         let mut pushed = 0;
+        let mut pushed_unread = None;
         let mut replayed_push = true;
         let mut excluded = false;
         let mut cutoff = NewestSample::default();
@@ -2043,6 +2050,9 @@ impl<G: Generation> WorkerMonitor<G> {
             if !row.verdict_excluded {
                 cutoff.note(row);
                 pushed_ranks.push(row.dp_rank);
+                if pushed == 0 {
+                    pushed_unread = sample.unread;
+                }
                 if row.is_placeholder {
                     let observed = |obs| (row.dp_rank, obs, sample.alone);
                     placeholder_observe.extend(sample.observe_at.map(observed));
@@ -2076,14 +2086,6 @@ impl<G: Generation> WorkerMonitor<G> {
         }
         let retained = file.report.loads.len();
         let departed = retained < on_file;
-        if departed
-            || retained > 1
-            || (!stale_version && (width.polled > 1 || load.loads.len() > 1))
-        {
-            if let Some(s) = file.pusher.runtime_state() {
-                s.state_unread(0, None);
-            }
-        }
         if file.pusher.dp_rank().is_none() {
             let ranks = if same_members {
                 width.ranks
@@ -2146,6 +2148,10 @@ impl<G: Generation> WorkerMonitor<G> {
             replayed_push = false;
         }
         replayed_push &= pushed > 0 && pushed == load.loads.len() && !excluded && !departed;
+        let unread =
+            (!outside && pushed == 1 && load.loads.len() == 1 && file.report.loads.len() == 1)
+                .then_some(pushed_unread)
+                .flatten();
         MergedPoll {
             pushed,
             added_pushed: !same_members,
@@ -2153,6 +2159,7 @@ impl<G: Generation> WorkerMonitor<G> {
             replayed_push,
             pushed_ranks,
             placeholder_observe,
+            unread,
         }
     }
 
@@ -2304,6 +2311,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 let mut report =
                     LoadOutcome::report_with_observe(Arc::clone(&load), &merge.placeholder_observe)
                         .with_push_report(merge.revision, merge.freshness, merge.report_fresh);
+                report = report.with_unread(merge.unread);
                 if merge.has_pushed {
                     report = report.with_pushed();
                 }
@@ -2544,6 +2552,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 transient_window,
                 has_pushed,
                 placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
+                unread: merged.unread,
             });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {
@@ -2947,9 +2956,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 if let Some(file) = report {
                     self.unqueue(&file);
                     evicted_push = true;
-                    if let Some(s) = worker.runtime_state() {
-                        s.state_unread(0, None);
-                    }
                 }
             }
             if !self.worker_registry.is_current_handle(worker) {
@@ -13774,11 +13780,16 @@ mod native_loads_tests {
         };
         let push = |worker: &Arc<dyn Worker>| {
             monitor.apply_pushed_load(worker, 0, &record, Instant::now());
+            monitor.flush_pushed();
         };
         let marked =
             |worker: &Arc<dyn Worker>| worker.runtime_state().unwrap().pushes_load_records();
-        let unread =
-            |worker: &Arc<dyn Worker>| worker.runtime_state().unwrap().unread().map(|(t, _)| t);
+        let unread = |worker: &Arc<dyn Worker>| {
+            monitor
+                .load_snapshot()
+                .unread_for(worker.as_ref())
+                .map(|(t, _)| t)
+        };
         let replaced_by = |url: &str, runtime: RuntimeType| {
             let old = reg_worker(&registry, url, |b| {
                 grpc(b).runtime_type(RuntimeType::Sglang)
@@ -13792,6 +13803,7 @@ mod native_loads_tests {
                     .model(ModelCard::new("m"))
                     .build(),
             );
+            new.set_status(WorkerStatus::Ready);
             (old, new)
         };
 
@@ -13806,7 +13818,7 @@ mod native_loads_tests {
         assert_eq!(
             unread(&new),
             None,
-            "a replaced engine's late push must not restore unread tokens on a different engine"
+            "a replaced engine's late push must not appear on its replacement"
         );
         std::thread::sleep(Duration::from_millis(5));
         liveness::sweep_with(
@@ -13830,20 +13842,25 @@ mod native_loads_tests {
         assert_eq!(
             unread(&new),
             None,
-            "another engine's late push before registry swap must not write unread"
+            "another engine's record before swap must not match replacement"
         );
 
         // The same engine, whose replacement was added without a stream.
         let (old, new) = replaced_by("grpc://late-streamless.invalid:1", RuntimeType::Sglang);
         registry.register_or_replace(Arc::clone(&new));
         assert!(marked(&new), "the same engine's mark stays across the swap");
+        assert_eq!(
+            unread(&new),
+            None,
+            "replacement does not inherit predecessor's published unread"
+        );
         monitor.retire_pushed_loads(&new);
-        assert_eq!(unread(&new), None, "retiring pushed loads clears unread");
         push(&old);
         assert!(
             !marked(&new),
             "a record behind the retirement of its stream"
         );
+        assert_eq!(unread(&new), None);
         push(&new);
         assert!(marked(&new), "the replacement's own record marks it");
         assert_eq!(unread(&new), Some(9_000));

@@ -149,7 +149,7 @@ use crate::{
     identity::basic::{BasicWorker, StallReason, Worker, COLD_PREFILL_TOKENS_PER_SEC},
     metrics::writers::Metrics,
     runtime::{EngineActivity, WorkerRuntime},
-    worker::{WorkerStatus, WorkerType},
+    worker::WorkerStatus,
 };
 
 const DEFAULT_STALL: Duration = Duration::from_secs(2);
@@ -1186,30 +1186,6 @@ pub(crate) fn on_load_record(worker: &Arc<dyn Worker>, state: &WorkerRuntime) {
     if same_engine && !is_retired(worker) {
         state.note_load_record();
     }
-}
-
-/// Records or clears a pushed one-rank unread count under `liveness_lock` after verifying the
-/// handle still owns the runtime's engine activity.
-pub(crate) fn on_pushed_unread(
-    worker: &Arc<dyn Worker>,
-    state: &WorkerRuntime,
-    unread: Option<u32>,
-) {
-    let unread = unread.filter(|_| matches!(worker.worker_type(), WorkerType::Regular));
-    if unread.is_none() && state.unread().is_none() {
-        return;
-    }
-    let _liveness = state.liveness_lock();
-    if is_superseded(worker) {
-        return;
-    }
-    if worker
-        .engine_activity()
-        .is_some_and(|own| !Arc::ptr_eq(&own, &state.engine_activity()))
-    {
-        return;
-    }
-    state.state_unread(0, unread);
 }
 
 pub(crate) fn on_load_report(

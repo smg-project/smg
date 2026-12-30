@@ -7,9 +7,7 @@ use std::{
     fmt,
     marker::PhantomData,
     sync::{
-        atomic::{
-            fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
-        },
+        atomic::{fence, AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering},
         Arc, OnceLock, Weak,
     },
     time::{Duration, Instant},
@@ -964,29 +962,6 @@ impl LoadTimeline {
     }
 }
 
-const UNREAD_STATED_BIT: u64 = 1 << 39;
-static UNREAD_WORKERS: AtomicUsize = AtomicUsize::new(0);
-static NEXT_UNREAD_STREAM: AtomicU32 = AtomicU32::new(1);
-thread_local! { static UNREAD_STREAM: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
-
-/// Whether any regular worker runtime in this process currently states an unread prompt count.
-#[inline(always)]
-pub fn any_unread_workers() -> bool {
-    UNREAD_WORKERS.load(Ordering::Acquire) != 0
-}
-pub(crate) fn next_unread_stream() -> u32 {
-    (NEXT_UNREAD_STREAM.fetch_add(2, Ordering::Relaxed) & 0xFF_FFFF) | 1
-}
-pub(crate) struct UnreadStream(u32);
-impl Drop for UnreadStream {
-    fn drop(&mut self) {
-        UNREAD_STREAM.with(|c| c.set(self.0));
-    }
-}
-pub(crate) fn enter_unread_stream(stream_gen: u32) -> UnreadStream {
-    UnreadStream(UNREAD_STREAM.with(|c| c.replace(stream_gen)))
-}
-
 /// Shared mutable worker state preserved across same-URL replacements.
 #[derive(Debug)]
 pub struct WorkerRuntime {
@@ -1012,7 +987,6 @@ pub struct WorkerRuntime {
     worker_routing_key_load: WorkerRoutingKeyLoad,
     revision: AtomicU64,
     drained_at: AtomicU64,
-    unread: AtomicU64,
     /// When the transport cooldown ends, in [`super::health::liveness::now_ms`] milliseconds; 0 while
     /// none stands. Moves with the fact, under `liveness_lock`.
     cooldown_until_ms: AtomicU64,
@@ -1708,7 +1682,6 @@ impl WorkerRuntime {
             worker_routing_key_load: WorkerRoutingKeyLoad::new(url),
             revision: AtomicU64::new(0),
             drained_at: AtomicU64::new(0),
-            unread: AtomicU64::new(0),
             cooldown_until_ms: AtomicU64::new(0),
             liveness_lock: Mutex::new(()),
             liveness_signalled: AtomicBool::new(false),
@@ -2387,7 +2360,6 @@ impl WorkerRuntime {
     /// record ([`Self::note_load_record`]). Preserves `engine_stalled`.
     pub(crate) fn forget_load_records(&self) {
         self.pushed_loads.store(false, Ordering::Relaxed);
-        self.state_unread(0, None);
     }
 
     /// Clears `pushed_loads` and `engine_stalled` under `liveness_lock` if `expected_seq` matches.
@@ -2398,7 +2370,6 @@ impl WorkerRuntime {
         }
         self.pushed_loads.store(false, Ordering::Relaxed);
         self.engine_stalled.store(false, Ordering::Relaxed);
-        self.state_unread(0, None);
         true
     }
 
@@ -3249,55 +3220,6 @@ impl WorkerRuntime {
         self.processed_counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn update_unread(&self, only_gen: Option<u64>, next: Option<(u32, u32)>) {
-        let step = |cur: u64| match next {
-            Some((g, t)) => {
-                let seq = ((((cur >> 32) & 0x7F) as u8).wrapping_add(1) & 0x7F).max(1);
-                Some(
-                    u64::from(g & 0xFF_FFFF) << 40
-                        | UNREAD_STATED_BIT
-                        | u64::from(seq) << 32
-                        | u64::from(t),
-                )
-            }
-            None => (cur & UNREAD_STATED_BIT != 0 && only_gen.is_none_or(|g| cur >> 40 == g))
-                .then_some(cur & !(UNREAD_STATED_BIT | 0xFFFF_FFFF)),
-        };
-        if let Ok(prev) = self
-            .unread
-            .try_update(Ordering::Release, Ordering::Relaxed, step)
-        {
-            if (prev & UNREAD_STATED_BIT != 0) != next.is_some() {
-                let d = if next.is_some() { 1 } else { usize::MAX };
-                UNREAD_WORKERS.fetch_add(d, Ordering::AcqRel);
-            }
-        }
-    }
-
-    /// Records or clears a one-rank worker's full-width `u32` unread prompt tokens, tagged by
-    /// `stream_gen` (`0` uses the active stream's generation on this thread; outside a stream, `0`).
-    pub fn state_unread(&self, stream_gen: u32, stated: Option<u32>) {
-        let g = if stream_gen != 0 {
-            stream_gen
-        } else {
-            UNREAD_STREAM.with(std::cell::Cell::get)
-        };
-        self.update_unread(None, stated.map(|t| (g, t)));
-    }
-
-    /// Clears the unread count only if it was written under `stream_gen`.
-    pub fn forget_unread_of(&self, stream_gen: u32) {
-        self.update_unread(Some(u64::from(stream_gen & 0xFF_FFFF)), None);
-    }
-
-    /// Returns `(prefill_pending_tokens, report_seq)` (full `u32` wire count and `1..=127`
-    /// sequence) when this worker currently states an unread prompt count.
-    #[inline(always)]
-    pub fn unread(&self) -> Option<(u32, u8)> {
-        let w = self.unread.load(Ordering::Acquire);
-        (w & UNREAD_STATED_BIT != 0).then_some((w as u32, ((w >> 32) & 0x7F) as u8))
-    }
-
     pub fn is_overloaded(&self) -> bool {
         self.facts().overloaded()
     }
@@ -3346,14 +3268,6 @@ impl WorkerRuntime {
         // invalidates a node pushed concurrently, or `from_workers` sees the caller's `superseded`.
         fence(Ordering::SeqCst);
         self.touch_summaries(0, true);
-    }
-}
-
-impl Drop for WorkerRuntime {
-    fn drop(&mut self) {
-        if *self.unread.get_mut() & UNREAD_STATED_BIT != 0 {
-            UNREAD_WORKERS.fetch_sub(1, Ordering::AcqRel);
-        }
     }
 }
 

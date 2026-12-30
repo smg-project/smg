@@ -37,7 +37,7 @@ use crate::{
     load::monitor::WorkerMonitor,
     metrics::writers::Metrics,
     registry::Generation,
-    runtime::{enter_unread_stream, next_unread_stream, WorkerRuntime},
+    runtime::WorkerRuntime,
     worker::ConnectionMode,
 };
 
@@ -1272,9 +1272,9 @@ impl Rounds {
         load: &EngineLoad,
         received_at: Instant,
         sent_by: Instant,
-    ) -> Option<Arc<EngineRoster>> {
+    ) {
         let dp_rank = batch.dp_rank.unwrap_or(0);
-        let roster = sub.roster.load_full();
+        let roster = sub.roster.load();
         let mut resolved: Option<Option<Arc<dyn PushedLoadSink>>> = None;
         roster.for_rank_connected(dp_rank, |worker| {
             sub.note_record(worker);
@@ -1283,7 +1283,6 @@ impl Rounds {
                 Arc::clone(sink).push_load_sent_by(worker, dp_rank, load, received_at, sent_by);
             }
         });
-        resolved.is_some().then_some(roster)
     }
 
     async fn drain_stream_resync<S: KvEventSink<Batch = KvEventBatch>>(
@@ -1303,35 +1302,8 @@ impl Rounds {
         // Direct-ZMQ load streams replay cached samples on reopen, defeating liveness vetoes.
         let silence_timeout = (*sub.worker.connection_mode() == ConnectionMode::Grpc)
             .then_some(STREAM_SILENCE_TIMEOUT);
-        struct UnreadGuard(Option<Arc<EngineRoster>>, u32);
-        impl Drop for UnreadGuard {
-            fn drop(&mut self) {
-                for w in self.0.take().iter().flat_map(|r| r.all()) {
-                    if let Some(s) = w.runtime_state() {
-                        s.forget_unread_of(self.1);
-                    }
-                }
-            }
-        }
-        let mut last = UnreadGuard(None, next_unread_stream());
-        let on_load = |b: &KvEventBatch, l: &EngineLoad, r, s| {
-            let _s = enter_unread_stream(last.1);
-            if let Some(roster) = Self::forward_record(sub, b, l, r, s) {
-                if let Some(prev) = last.0.as_ref().filter(|p| !Arc::ptr_eq(p, &roster)) {
-                    for rt in prev.all().iter().filter_map(|w| w.runtime_state()) {
-                        let kept = roster
-                            .all()
-                            .iter()
-                            .filter_map(|w| w.runtime_state())
-                            .any(|cur| Arc::ptr_eq(&cur, &rt));
-                        if !kept {
-                            rt.forget_unread_of(last.1);
-                        }
-                    }
-                }
-                last.0 = Some(roster);
-            }
-        };
+        let on_load =
+            |b: &KvEventBatch, l: &EngineLoad, r, s| Self::forward_record(sub, b, l, r, s);
         let result = match sub.role {
             Role::Index { sink, id } => {
                 let on_batch = |rank: u16, batch: &KvEventBatch| {
@@ -1643,7 +1615,6 @@ mod tests {
     mod fallback_tests;
     mod offload_tests;
     mod silence_tests;
-    mod stream_end_tests;
 
     use std::sync::Mutex;
 
