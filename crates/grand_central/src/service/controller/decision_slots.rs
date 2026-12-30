@@ -1118,6 +1118,13 @@ impl Deciding {
                 if world.spec().digest().is_none() {
                     return Err(Reason::Unspecified);
                 }
+                let handed = clock();
+                if lead.leading(handed) != Some(term) {
+                    return Err(Reason::NotLeader);
+                }
+                if taken.outlasted(taken.since(handed)) {
+                    return Err(Reason::BudgetGoneOnArrival);
+                }
                 let (seed, generation) = (taken.request.seed(), world.spec().generation());
                 let declined = shed(ShedReason::PolicyDeclined, BINDING, seed, generation);
                 Ok((term, declined, None))

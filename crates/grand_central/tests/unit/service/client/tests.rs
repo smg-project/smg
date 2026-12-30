@@ -1475,15 +1475,57 @@ async fn a_serial_client_refuses_mirror_below_protocol_four_without_spending_cre
         "live ask still uses the intact credit: {live:?}"
     );
 
-    let (address4, _serving4) = deciding(|| (vec![told(0, b"copy", decision())], None)).await;
+    #[derive(Clone)]
+    struct Capturing;
+    impl StreamingService<DecideRequest> for Capturing {
+        type Response = DecideAnswer;
+        type ResponseStream = Pin<Box<dyn Stream<Item = Result<DecideAnswer, Status>> + Send>>;
+        type Future = Ready<Result<tonic::Response<Self::ResponseStream>, Status>>;
+
+        fn call(&mut self, request: Request<Streaming<DecideRequest>>) -> Self::Future {
+            let answers = iter([request.into_inner()])
+                .then(|mut inbound| async move {
+                    let frame = inbound
+                        .message()
+                        .await
+                        .expect("stream ok")
+                        .expect("request frame");
+                    if frame.request_id == b"copy" && frame.mirror {
+                        Ok(told(0, b"copy", decision()))
+                    } else {
+                        Err(Status::invalid_argument(format!(
+                            "expected mirror=true id=copy, got mirror={} id={:?}",
+                            frame.mirror, frame.request_id
+                        )))
+                    }
+                })
+                .chain(pending());
+            ready(Ok(tonic::Response::new(Box::pin(answers))))
+        }
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("a listener");
+    let address4 = listener.local_addr().expect("its address");
+    let app = Router::new().fallback(move |request: axum::extract::Request| async move {
+        Grpc::new(tonic_prost::ProstCodec::<DecideAnswer, DecideRequest>::default())
+            .streaming(Capturing, request)
+            .await
+            .map(Body::new)
+    });
+    let mut serving4 = JoinSet::new();
+    serving4.spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
     let (stream4, _stub4) = stream(address4, 1).await;
     let (mut client4, _welcoming4) = holding(stream4, ROOM).await;
     client4.welcome.protocol = 4;
     let allowed = client4.decide(mirror).await;
     assert!(
         matches!(allowed, Ok(Answer::Decision(..))),
-        "protocol 4 sends mirror: {allowed:?}"
+        "protocol 4 sends mirror=true with id=copy: {allowed:?}"
     );
+    drop(serving4);
 }
 
 #[tokio::test]

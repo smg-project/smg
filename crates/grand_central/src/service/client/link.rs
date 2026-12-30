@@ -855,7 +855,7 @@ impl State {
         self.refused(&why);
         self.ended = Some(Arc::new(why));
         for (id, waiting) in &open.pending {
-            if !waiting.answered {
+            if !waiting.answered && !waiting.mirror {
                 self.unanswered.keep(id);
             }
         }
@@ -1210,6 +1210,7 @@ struct Waiting {
     deadline: Option<Instant>,
     answer: Option<oneshot::Sender<Delivered>>,
     answered: bool,
+    mirror: bool,
 }
 
 impl Waiting {

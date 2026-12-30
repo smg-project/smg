@@ -1018,7 +1018,8 @@ impl Shared {
             return Err(DecisionUnavailable::NoCredit);
         }
         let id = Id::of(request.request_id.as_slice());
-        let again = state.unanswered.contains(&id);
+        let mirror = request.mirror;
+        let again = !mirror && state.unanswered.contains(&id);
         if again && !request.again {
             request.again = true;
             // The frame was fitted without the word; its two bytes can push it over the size, which
@@ -1044,6 +1045,7 @@ impl Shared {
                 deadline,
                 answer: Some(sender),
                 answered: false,
+                mirror,
             },
         );
         state.cut += cut;
