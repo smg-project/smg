@@ -113,8 +113,7 @@ use crate::{
             BodyReadError, BodyTokens, RerankResponseSpec, Router,
         },
         inference_pool::{pool_unsupported_mode, scope_of_extensions, scope_of_meta},
-        prefill_queue_full, prefill_queue_timeout, RouterTrait, PD_PREFILL_QUEUE_FULL,
-        PD_PREFILL_QUEUE_TIMEOUT,
+        is_prefill_queue_refusal, prefill_queue_full, prefill_queue_timeout, RouterTrait,
     },
 };
 
@@ -577,11 +576,7 @@ impl PDRouter {
     /// A Prefill admission rejection is this process's own backpressure;
     /// retrying it would only queue the request behind the same limit again.
     fn should_retry_pd_response(response: &Response) -> bool {
-        is_retryable_response(response)
-            && !matches!(
-                error::extract_error_code_from_response(response),
-                PD_PREFILL_QUEUE_FULL | PD_PREFILL_QUEUE_TIMEOUT
-            )
+        is_retryable_response(response) && !is_prefill_queue_refusal(response)
     }
 
     fn handle_server_selection_error(failure: PdSelectionFailure) -> Response {

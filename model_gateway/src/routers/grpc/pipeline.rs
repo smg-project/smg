@@ -88,6 +88,7 @@ use crate::{
             backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
             InferencePoolScope,
         },
+        is_prefill_queue_refusal,
     },
 };
 
@@ -434,6 +435,16 @@ impl RequestPipeline {
         )
     }
 
+    fn no_retry_placement(response: &Response) -> bool {
+        match response.status() {
+            http::StatusCode::BAD_REQUEST
+            | http::StatusCode::NOT_FOUND
+            | http::StatusCode::SERVICE_UNAVAILABLE => true,
+            http::StatusCode::TOO_MANY_REQUESTS => is_prefill_queue_refusal(response),
+            _ => false,
+        }
+    }
+
     fn stage_refusal(response: &Response) -> bool {
         let code = error::extract_error_code_from_response(response);
         response.extensions().get::<ReportedRefusal>().is_some()
@@ -758,12 +769,7 @@ impl RequestPipeline {
                         if let Some(mut original) = previous_failure.take() {
                             // The worker already answered. Preserve its error when the
                             // retained request has no eligible replacement.
-                            if matches!(
-                                response.status(),
-                                http::StatusCode::BAD_REQUEST
-                                    | http::StatusCode::NOT_FOUND
-                                    | http::StatusCode::SERVICE_UNAVAILABLE
-                            ) {
+                            if Self::no_retry_placement(&response) {
                                 mark_non_retryable(&mut original);
                                 self.record_error(metrics_endpoint, &dctx.model_id, &original);
                                 return Err(*original);
