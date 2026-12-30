@@ -14,13 +14,14 @@ script:
   - until:
       gateway_reads: { worker: b, running: 1, waiting: 8 }
   - send:
+      path: /v1/completions
       as: held-on-a
       open: true
-      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 64, prompt: hello }
   - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - until:
       gateway_reads: { worker: a, running: 1, waiting: 8 }
-  - send: { as: over, count: 4 }
+  - send: { as: over, count: 4, path: /v1/completions, body: { model: mock-model, prompt: hello, max_tokens: 4 } }
 
 expect:
   # The profile's round robin turns through both workers, though `a`

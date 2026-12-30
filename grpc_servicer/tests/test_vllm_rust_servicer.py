@@ -764,6 +764,14 @@ def test_model_info_advertises_the_engines_encoder_budget():
     assert rust.model_info_from_config(config, encoder_budget=192000)["mm_encoder_budget"] == 192000
 
 
+def test_model_info_advertises_an_initialized_thinking_token_budget():
+    config = _config()
+    assert rust.model_info_from_config(config)["supports_thinking_token_budget"] is False
+    config.reasoning_config = SimpleNamespace(enabled=True)
+    config.use_v2_model_runner = False
+    assert rust.model_info_from_config(config)["supports_thinking_token_budget"] is True
+
+
 def test_model_info_carries_where_the_engine_starts_a_grammar():
     # The Rust servicer advertises the engine's reasoning parser and where its
     # grammar starts on a thinking prompt, as the Python servicer does; a
@@ -1462,6 +1470,19 @@ def test_tracing_collects_engine_stats_even_when_logging_is_off(
     assert {"collect_stats", "log_stats"}.intersection(started.kwargs) == {keyword}
     assert facts["log_stats"] is collect
     assert facts.get("otlp_traces_endpoint") == endpoint
+
+
+@pytest.mark.parametrize("supports_keyword", [False, True])
+def test_launcher_only_passes_thinking_budget_to_a_binding_that_accepts_it(
+    monkeypatch, supports_keyword
+):
+    server = (
+        (lambda *, supports_thinking_token_budget: None) if supports_keyword else (lambda: None)
+    )
+    _install_fake_servicer(monkeypatch, server)
+    _stub_engine_core_launch(monkeypatch, _parallel())
+    facts = rust.VllmLauncher().facts(argparse.Namespace(model="org/m", host=None, port=50051))
+    assert ("supports_thinking_token_budget" in facts) is supports_keyword
 
 
 def test_older_binding_skips_request_tracing_with_a_warning(monkeypatch, caplog):
@@ -3781,6 +3802,7 @@ def test_vllm_launcher_facts_normalizes_bracketed_ipv6_dp_address(monkeypatch):
         data_parallel_address="[fd00::5]",
         data_parallel_rpc_port=13345,
     )
+    _install_fake_servicer(monkeypatch, lambda: None)
     launcher = rust.VllmLauncher()
     launcher.facts(args)
     assert len(seen) == 1

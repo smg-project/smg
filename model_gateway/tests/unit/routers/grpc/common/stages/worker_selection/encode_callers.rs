@@ -1093,6 +1093,7 @@ fn epd_after_prefill_decode_again_does_not_double_count_encoder_overload() {
         registry.set_worker_overloaded(&decode_worker, true);
 
         let routing = RoutingSnapshot {
+            needs_thinking_budget: false,
             prefill_image_prefix: None,
             context_requirements: ContextRequirements::default(),
             routing_text: None,

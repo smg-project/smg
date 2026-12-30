@@ -249,7 +249,7 @@ fn a_body_passed_on_unread_has_no_times() {
         say.send(TEXT).await.expect("the worker");
         drop(say);
         let request = streamed_request(&[b"{\"stream\":true}"]);
-        let passed_on = router.route_streaming_request(request, "/v1/chat/completions", false);
+        let passed_on = router.route_streaming_request(request, "/v1/completions", false);
         let answer = passed_on.await.expect("the body goes on unread");
         let body = answer.into_body().collect().await.expect("the body");
         assert_eq!(body.to_bytes(), TEXT);

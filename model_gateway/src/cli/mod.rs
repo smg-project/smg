@@ -1449,19 +1449,17 @@ struct ServingArgs {
     #[arg(long, default_value_t = 536870912, help_heading = "Request Handling")]
     max_payload_size: usize,
 
-    /// Most bytes the router may hold for a request it buffers only to keep
-    /// it retryable. The router decides per request: a request it must parse
-    /// (text-routing policy without a routing hint, body-mutating worker,
-    /// WASM request hooks, missing Content-Length, PD/batch backends) always
-    /// buffers, bounded by max-payload-size; an eligible request buffers up
-    /// to this many bytes under router retries or a `shadow`, and otherwise
-    /// streams to the worker verbatim — forfeiting router-level retries. A
+    /// Maximum bytes buffered for retries or shadowing. Required parsing
+    /// (plain or gzip Chat JSON, text routing without a hint, worker edits,
+    /// WASM hooks, missing Content-Length, PD/batch) uses --max-payload-size
+    /// per upload instead. Eligible requests over --max-buffered-request-bytes
+    /// stream to the worker without retries or shadowing. A
     /// streamed request reaches the worker as the client sent it: JSON
     /// validation defers to the worker, and the provider profile's request
     /// normalization (which the buffered path applies) is skipped. This also
     /// bounds the transcription audio held for one resend after a pre-response
     /// connection failure and for the retries that take a failed transcription
-    /// to another worker; 0 disables both kinds of buffering.
+    /// to another worker. Zero disables optional buffering for both.
     #[arg(long, default_value_t = 1_048_576, help_heading = "Request Handling")]
     max_buffered_request_bytes: u64,
 

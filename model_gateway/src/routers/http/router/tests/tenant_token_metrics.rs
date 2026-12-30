@@ -639,6 +639,9 @@ fn streamed_passthrough_records_json_and_sse_usage_for_chat_and_messages() {
                 .header(CONTENT_LENGTH, payload.len().to_string())
                 .body(Body::from(payload))
                 .unwrap();
+            if route == "/v1/chat/completions" {
+                req = holds::opaque_chat(req);
+            }
             req.extensions_mut().insert(tenant.clone());
             let resp = router
                 .route_streaming_request(req, route, false)
