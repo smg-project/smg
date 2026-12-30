@@ -415,6 +415,9 @@ struct Walks {
     walk: usize,
     units: [usize; Walks::COUNT],
     folded_reads: [usize; Walks::COUNT],
+    in_window_reads: [usize; Walks::COUNT],
+    in_window_longs: [usize; Walks::COUNT],
+    in_window_edges: [usize; Walks::COUNT],
     split_reads: [usize; Walks::COUNT],
     split_hits: [usize; Walks::COUNT],
     split_longs: [usize; Walks::COUNT],
@@ -448,6 +451,9 @@ impl Walks {
         walk: Self::NONE,
         units: [0; Self::COUNT],
         folded_reads: [0; Self::COUNT],
+        in_window_reads: [0; Self::COUNT],
+        in_window_longs: [0; Self::COUNT],
+        in_window_edges: [0; Self::COUNT],
         split_reads: [0; Self::COUNT],
         split_hits: [0; Self::COUNT],
         split_longs: [0; Self::COUNT],
@@ -488,6 +494,21 @@ impl Walks {
 
     fn count_folded_read() {
         Self::update(|walks| walks.folded_reads[walks.walk] += 1);
+    }
+
+    fn count_in_window_read() {
+        Self::update(|walks| {
+            walks.folded_reads[walks.walk] += 1;
+            walks.in_window_reads[walks.walk] += 1;
+        });
+    }
+
+    fn count_in_window_long() {
+        Self::update(|walks| walks.in_window_longs[walks.walk] += 1);
+    }
+
+    fn count_in_window_edge() {
+        Self::update(|walks| walks.in_window_edges[walks.walk] += 1);
     }
 
     fn count_split_arm(arm: WindowKey) {
@@ -4505,9 +4526,75 @@ impl NativeEncoder {
         cache: &mut PieceCache,
     ) -> Result<(), Fallback> {
         if CASED {
-            self.tokenize_piece_at(model, text, piece, mapped, ids, cache)
+            self.tokenize_piece_in_place_cased(model, text, piece, mapped, ids, cache)
         } else {
             self.tokenize_piece_at_folded(model, text, piece, mapped, ids, cache)
+        }
+    }
+
+    #[inline(always)]
+    fn tokenize_piece_in_place_cased(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        let bytes = text.as_bytes();
+        match ShortPieceKey::in_window(bytes, piece.start, piece.end) {
+            Some(key) => match cache.packed.lookup_inline_slot(key, ids) {
+                Ok(()) => Ok(()),
+                Err(short_pieces::InlineMiss::Vacant(vacancy))
+                    if self.seeded(vacancy, ids, cache) =>
+                {
+                    Ok(())
+                }
+                Err(miss) => {
+                    self.tokenize_cased_miss(model, text, piece, Some(miss), mapped, ids, cache)
+                }
+            },
+            None if piece.len() > SHORT_PIECE_MAX_BYTES => {
+                #[cfg(test)]
+                Walks::count_in_window_long();
+                self.tokenize_piece_slow(model, &bytes[piece], None, mapped, ids, cache)
+            }
+            None => {
+                #[cfg(test)]
+                Walks::count_in_window_edge();
+                self.tokenize_cased_miss(model, text, piece, None, mapped, ids, cache)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments)]
+    fn tokenize_cased_miss(
+        &self,
+        model: Option<&ModelWrapper>,
+        text: &str,
+        piece: Range<usize>,
+        miss: Option<short_pieces::InlineMiss>,
+        mapped: &mut String,
+        ids: &mut Vec<u32>,
+        cache: &mut PieceCache,
+    ) -> Result<(), Fallback> {
+        match miss {
+            Some(short_pieces::InlineMiss::Spill(slot)) => {
+                cache.packed.append_spill_at(slot, ids);
+                Ok(())
+            }
+            Some(short_pieces::InlineMiss::Vacant(vacancy)) => self.tokenize_piece_slow(
+                model,
+                &text.as_bytes()[piece],
+                Some(vacancy),
+                mapped,
+                ids,
+                cache,
+            ),
+            None => self.tokenize_piece_at(model, text, piece, mapped, ids, cache),
         }
     }
 

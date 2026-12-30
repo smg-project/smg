@@ -147,7 +147,7 @@ pub(super) fn calls(
         })
         .collect();
     let invokes = count.separated(invokes);
-    let block = count.triggered(
+    let block = count.one_block().triggered(
         vec![block.open.to_string()],
         vec![Tag::new(
             format!("{}\n", block.open),
@@ -475,6 +475,7 @@ mod tests {
                     "end": format!("{SEP}</tool_call>"),
                 }],
                 "at_least_one": true,
+                "stop_after_first": true,
             }))]}})
         );
     }
@@ -614,6 +615,7 @@ mod tests {
         assert_eq!(triggered["type"], "triggered_tags");
         assert_eq!(triggered["triggers"], value!(["<tool_call>"]));
         assert_eq!(triggered["at_least_one"], true);
+        assert_eq!(triggered["stop_after_first"], true);
         let open = formats::minimax_m3()
             .grammar(&tools, true, true)
             .expect("a grammar")
@@ -636,12 +638,17 @@ mod tests {
         assert_eq!(either["format"]["elements"][0], thought_first());
         let either_block = &either["format"]["elements"][1]["elements"][1];
         assert_eq!(either_block["at_least_one"], false);
+        assert!(either_block.get("stop_after_first").is_none());
         assert_eq!(
             either_block["tags"][0]["content"]["at_least_one"], true,
             "a block holds at least one invoke"
         );
         let mut same = block;
         same["elements"][1]["at_least_one"] = Value::Bool(false);
+        same["elements"][1]
+            .as_object_mut()
+            .expect("triggered_tags")
+            .remove("stop_after_first");
         assert_eq!(either["format"]["elements"][1], same);
     }
 

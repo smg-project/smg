@@ -158,7 +158,7 @@ impl std::fmt::Display for ConnectionMode {
 /// premature removal of workers that haven't been locally verified.
 ///
 /// Uses `#[repr(u8)]` with explicit discriminants so atomic storage
-/// (`AtomicU8`) and wire compatibility do not depend on enum ordering.
+/// (one byte) and wire compatibility do not depend on enum ordering.
 #[repr(u8)]
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, schemars::JsonSchema,
@@ -1081,6 +1081,12 @@ impl WorkerSpec {
             zmq_handshake_address: None,
             overload: OverloadUpdate::default(),
         }
+    }
+
+    /// The provider the spec names, else the one its URL names.
+    pub fn reached_provider(&self) -> Option<ProviderType> {
+        let named = self.provider.clone();
+        named.or_else(|| ProviderType::from_url(&self.url))
     }
 
     /// Whether [`Self::url`] carries a rank: it is the spec's base

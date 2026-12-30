@@ -334,6 +334,8 @@ pub struct PlaceRequest<'a> {
     pub asked_again: bool,
     #[cfg(feature = "follower")]
     pub without_controller: Option<super::series::ByHost>,
+    /// A retry keeps a pair already chosen by number. Its headers still select the policy.
+    pub pair_already_targeted: bool,
     pub decode_again: bool,
     pub counted_on_decode: bool,
     pub ring: Option<&'a dyn LentRing>,
@@ -385,6 +387,7 @@ impl<'a> PlaceRequest<'a> {
             asked_again: false,
             #[cfg(feature = "follower")]
             without_controller: None,
+            pair_already_targeted: false,
             decode_again: false,
             counted_on_decode: false,
             ring: None,

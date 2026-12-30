@@ -19,7 +19,7 @@ spelling, its values free of the markers that end a call as the other keyed valu
 table's own tags written one pair per property for Ling's newlines and Hy4's suffixed tags (the
 `keyed` module); `<function=` and `<parameter=` tags, one per property, for Qwen 3.5's and
 Seed-OSS's tagged syntax (the `tagged` module); a tag grammar per parameter for DSML,
-one per property for a strict tool; for
+one per property for a strict tool, with an optional blank line when an invoke may take none; for
 Kimi K3's XTML, one argument tag per property of the schema (the `xtml` module); `<invoke name="…">`
 blocks of `<parameter name="…">` tags for MiniMax M2 (the `attributed` module); Python calls, one
 per line or as a list, each value in the template's spelling, for Olmo 3 and LFM2.5 (the `pythonic`
@@ -53,7 +53,9 @@ the thought's close: the close follows the text, once or not at all, and the cal
 Where the calls sit in a block with a way in that writes that close first, the way in gives it up
 there and the block opens from its opener alone, so the close stands once. Where no lead writes
 it and blocks stand back to back (several calls the request owes), the tag writes that close
-once, before the first block alone: behind a block it would close nothing.
+once, before the first block alone: behind a block it would close nothing. On a prompt that opens
+no thought, a call the request owes takes no way in through the close at all: no thought stands
+open there, since the tag offers none or its lead writes the close itself.
 So no prose stands between a close the model writes and the call, and an engine that applies the
 grammar after the model's own close reads the text it read before. The Lark spelling keeps the
 close writable in the text, since its lexer ends a text at one following word.
@@ -134,9 +136,10 @@ turn ends). On the closed one-call-a-block tables, optional words that hold none
 (nor the turn's end) may follow the calls, so no call follows them and the turn's end comes last
 where the table writes one. Block syntaxes (`block_of`), markerless `mistral_v13`, and tags written
 from the layout (`beam`, `muse_spark`, where `layout.after_calls` follows the last) take no free
-text after the calls. A table that says no such text keeps the tag that opens in free text. In a
-block syntax the text between two calls is written inside the block, and none stands between two
-blocks.
+text after the calls. A table that says no such text keeps the tag that opens in free text, unless
+it writes its calls as a JSON list, Python's calls or MiniMax M3's XML block: then it takes that
+block once, the tag stops after it (`stop_after_first`), and several calls go inside it. In a block
+syntax the text between two calls is written inside the block, and none stands between two blocks.
 
 `Format::answer_grammar` is the tag for an answer that is JSON a schema accepts, the
 `response_format` of a request, from the same table: the rows into the state the answer is written
@@ -225,7 +228,10 @@ the grammar cannot start with it, cannot do so when the tag begins with the newl
 prompt leaves the thought closed and the engine starts the grammar at the first token, or does not
 say where (the grammar may then start at the turn's own start, where nothing stands after a close),
 such a table's tag is still the calls at once (the thought is not admitted before them: the shape
-MiniMax M3's bare-close row gives is the one that would). Where the prompt closed the thought itself
+MiniMax M3's bare-close row gives is the one that would), save Seed-OSS (`admits_thought_before_calls`):
+its template has no thinking toggle and opens no thought in the prompt, so before a call the request
+owes its tag admits `<seed:think>…</seed:think>` (holding call markers as thought text) and an
+optional newline ahead of the calls. Where the prompt closed the thought itself
 and wrote the template's text after it (a request with thinking switched off: Qwen3's
 `<think>\n\n</think>\n\n`), the tag owes that text on no start, or it would write the newlines a
 second time; the gateway reads it from the rendered prompt as it reads `reasoning_open`

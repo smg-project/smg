@@ -1,8 +1,10 @@
 mod engine_connection;
 mod no_client;
+mod one_moment;
 mod published_routing;
 mod readiness_observer;
 mod running_window_label;
+mod transport_cooldown;
 
 use std::{thread, time::Duration};
 
@@ -1725,11 +1727,12 @@ fn output_silence_is_read_only_while_a_stream_that_produced_output_is_open() {
     worker.runtime_state().unwrap().note_output_ended();
     assert!(worker.output_silence().is_none());
 }
-fn state_series(rendered: &str) -> Vec<((String, String), f64)> {
+fn state_series_for(rendered: &str, url: &str) -> Vec<((String, String), f64)> {
+    let prefix = format!("smg_worker_state{{worker=\"{url}\",");
     rendered
         .lines()
         .filter_map(|line| {
-            let rest = line.strip_prefix("smg_worker_state{worker=\"http://worker:8000\",")?;
+            let rest = line.strip_prefix(&prefix)?;
             let (labels, value) = rest.split_once("} ")?;
             let field = |name: &str| {
                 let after = labels.split_once(&format!("{name}=\""))?.1;
@@ -1740,8 +1743,12 @@ fn state_series(rendered: &str) -> Vec<((String, String), f64)> {
         .collect()
 }
 
-fn current_state(rendered: &str) -> String {
-    let series = state_series(rendered);
+fn state_series(rendered: &str) -> Vec<((String, String), f64)> {
+    state_series_for(rendered, "http://worker:8000")
+}
+
+fn state_for(rendered: &str, url: &str) -> String {
+    let series = state_series_for(rendered, url);
     let mut on = series
         .iter()
         .filter(|(_, value)| *value == 1.0)
@@ -1755,6 +1762,10 @@ fn current_state(rendered: &str) -> String {
         "{series:?}"
     );
     current
+}
+
+fn current_state(rendered: &str) -> String {
+    state_for(rendered, "http://worker:8000")
 }
 
 #[test]
