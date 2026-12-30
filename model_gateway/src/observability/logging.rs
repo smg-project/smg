@@ -445,6 +445,12 @@ fn build_filter_layer(directives: &str) -> Option<FilterLayer> {
     Some(Box::new(env_filter))
 }
 
+/// Whether the `smg::generation` lines are on. A span asks, because `tracing::enabled!` would leave
+/// its thread's next span out of the exported traces.
+pub(crate) fn logs_generations() -> bool {
+    !tracing::debug_span!(target: "smg::generation", "generation").is_disabled()
+}
+
 pub fn init_logging(config: LoggingConfig, otel_layer_config: Option<TraceConfig>) -> LogGuard {
     let level_filter = level_to_str(config.level);
 

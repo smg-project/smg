@@ -10,7 +10,7 @@ use smg_external_router::retry::{is_request_timeout, REQUEST_TIMEOUT_CODE};
 use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
-use super::{super::common::copies::LiveMirror, answer_times::AnswerTimes};
+use super::{super::common::copies::LiveMirror, answer_times::AnswerTimes, usage::ReportedUsage};
 use crate::{
     observability::metrics::{
         error_reason_from_status, metrics_labels, Metrics, StreamingMetricsParams,
@@ -123,6 +123,8 @@ pub(crate) struct RelaySource {
     backend: &'static str,
     pub(crate) times: Option<AnswerTimes>,
     pub(crate) mirror: Option<LiveMirror>,
+    /// The request's ID where its answer writes a log line, which then needs the answer's usage.
+    pub(crate) logged_id: Option<String>,
 }
 
 impl RelaySource {
@@ -161,6 +163,7 @@ impl RelaySource {
             backend,
             times: None,
             mirror: None,
+            logged_id: None,
         }
     }
 
@@ -215,8 +218,8 @@ impl RelaySource {
         );
     }
 
-    /// Call at the end of an answer that ended well, with its output tokens where its usage was read.
-    pub(crate) fn record_times(&mut self, output_tokens: Option<u64>) {
+    /// Call at the end of an answer that ended well, with its usage where that was read.
+    pub(crate) fn record_times(&mut self, usage: Option<ReportedUsage>) {
         let Some((first_token, whole)) = self.times.take().and_then(AnswerTimes::ended) else {
             return self.end_mirror("error");
         };
@@ -224,13 +227,17 @@ impl RelaySource {
             mirror.finish(("ok", Some((first_token, whole))));
         }
         Metrics::record_streaming_metrics(StreamingMetricsParams {
+            request_id: self.logged_id.as_deref(),
             router_type: metrics_labels::ROUTER_HTTP,
             backend_type: self.backend,
             model_id: &self.model,
             endpoint: route_to_endpoint(self.route),
             ttft: first_token,
             generation_duration: whole,
-            output_tokens: output_tokens
+            input_tokens: usage.map(|usage| usage.input_tokens),
+            cached_tokens: usage.and_then(|usage| usage.cached_tokens),
+            output_tokens: usage
+                .map(|usage| usage.output_tokens)
                 .filter(|&count| count <= u32::MAX.into())
                 .unwrap_or(0),
             ..Default::default()

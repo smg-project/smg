@@ -1354,8 +1354,8 @@ pub struct LocalStopAbort<'a> {
 /// What [`Metrics::record_streaming_metrics`] records for one answer.
 #[derive(Default)]
 pub struct StreamingMetricsParams<'a> {
-    /// The ID on the answer's log line, the one of its `grpc_execute` span. `None` writes no line,
-    /// as for a stream that ended without its token counts.
+    /// The ID on the answer's log line: over gRPC the one of its `grpc_execute` span, over HTTP the
+    /// request's own. `None` writes no line, as for a gRPC stream that ended without its token counts.
     pub request_id: Option<&'a str>,
     pub router_type: &'static str,
     pub backend_type: &'static str,
@@ -1366,6 +1366,8 @@ pub struct StreamingMetricsParams<'a> {
     /// Supply with `dispatch_wait`, subtracting only time spent waiting for the client upload.
     pub dispatch_wait_after_body: Option<Duration>,
     pub generation_duration: Duration,
+    /// `None` where no usage was read, so that `output_tokens` holds no count either, and 0 where
+    /// the usage did not state it.
     pub input_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
     pub output_tokens: u64,
@@ -1923,9 +1925,9 @@ impl Metrics {
                 endpoint,
                 ttft_us = ttft.map(|ttft| ttft.as_micros() as u64),
                 duration_us = generation_duration.as_micros() as u64,
-                input_tokens,
+                input_tokens = input_tokens.filter(|&count| count > 0),
                 cached_tokens,
-                output_tokens,
+                output_tokens = input_tokens.map(|_| output_tokens),
                 "generation finished"
             );
         }

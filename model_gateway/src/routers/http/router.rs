@@ -70,6 +70,7 @@ use crate::{
     },
     observability::{
         events::{self, Event},
+        logging::logs_generations,
         metrics::{bool_to_static_str, error_reason_from_status, metrics_labels, Metrics},
         otel_trace::{inject_trace_context_http, with_trace_context_http},
     },
@@ -116,6 +117,7 @@ use crate::{
         external::GatewayWorker,
         gateway::Gateway,
         grpc::{
+            common::stages::helpers::middleware_request_id,
             utils::{
                 error_reason_for_response, error_type_for_response, error_type_from_status,
                 route_to_endpoint,
@@ -1330,6 +1332,9 @@ impl Router {
             Ok(body) => {
                 let outbound = self.outbound_for(worker.as_ref(), upstream_route, attempt.scope);
                 let mut source = RelaySource::new(attempt.model_id, route, Arc::clone(worker));
+                if logs_generations() {
+                    source.logged_id = middleware_request_id(attempt.caller).map(str::to_owned);
+                }
                 if let (Some(copies), Ok(_)) = (self.policy_registry.copies.get(), &outbound) {
                     let (worker, slot) = (worker.as_ref(), &mut source.mirror);
                     self.copy_attempt(copies, attempt, served, worker, &body, slot);
@@ -2323,6 +2328,7 @@ impl Router {
             ..
         } = mode;
         let status = res.status();
+        let logs_usage = source.times.is_some() && source.logged_id.is_some();
 
         debug_assert!(!is_stream || load_guard.is_some(), "streaming needs guard");
         if is_stream {
@@ -2365,7 +2371,8 @@ impl Router {
                         keeps_frame,
                     )
                 })
-                .flatten();
+                .flatten()
+                .or_else(|| logs_usage.then(|| StreamUsageObserver::reading(None, route, None)));
             let mut response = relay_streaming_body(
                 res.bytes_stream(),
                 Relay {
@@ -2401,7 +2408,10 @@ impl Router {
                 Ok(body) => {
                     if status.is_success() {
                         source.times.take_if(|_| states_failure(&body));
-                        source.record_times(None);
+                        let logged = logs_usage
+                            .then(|| usage::usage_of_whole(source.route(), &body, samples))
+                            .flatten();
+                        source.record_times(logged);
                         // One reading for the tenant's metrics and for the
                         // request's end. Under a spec that limits tokens
                         // the end takes the answer's tokens, ahead of the

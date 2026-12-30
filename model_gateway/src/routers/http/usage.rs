@@ -193,17 +193,25 @@ fn read_for(
     stated: Option<CachedPart>,
     samples: Option<u32>,
 ) {
-    let reported = match target {
-        // A target reads by its own route.
-        Some(target) => extract_buffered_usage(target.route, body),
-        None if route == GENERATE_ROUTE => generate_usage(samples, body),
-        None => extract_buffered_usage(route, body),
-    };
+    // A target reads by its own route.
+    let reported = usage_of_whole(target.map_or(route, |target| target.route), body, samples);
     if let (Some(cached), Some(usage)) = (stated, reported) {
         usage.state(end, cached);
     }
     if let Some(target) = target {
         target.record(reported.map_or(UsageOutcome::Unreported, UsageOutcome::Reported));
+    }
+}
+
+pub(crate) fn usage_of_whole(
+    route: &str,
+    body: &[u8],
+    samples: Option<u32>,
+) -> Option<ReportedUsage> {
+    if route == GENERATE_ROUTE {
+        generate_usage(samples, body)
+    } else {
+        extract_buffered_usage(route, body)
     }
 }
 
@@ -1296,7 +1304,7 @@ impl StreamUsageObserver {
     }
 
     #[inline(never)]
-    fn reading(
+    pub(crate) fn reading(
         target: Option<TenantUsageTarget>,
         route: &'static str,
         states: Option<CachedPart>,
@@ -1409,8 +1417,8 @@ impl StreamUsageObserver {
         }
     }
 
-    pub(crate) fn output_tokens(&self) -> Option<u64> {
-        self.tracker.reported().map(|usage| usage.output_tokens)
+    pub(crate) fn reported(&self) -> Option<ReportedUsage> {
+        self.tracker.reported()
     }
 
     pub(crate) fn finish_clean(self) {
