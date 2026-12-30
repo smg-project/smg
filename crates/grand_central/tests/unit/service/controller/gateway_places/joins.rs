@@ -651,6 +651,7 @@ fn stalled_digest_caches_multi_rank_index_skips_exact_only_and_expires() {
         world.gateway_vetoes(ASKER),
         list.listed(),
         base,
+        None,
         || panic!("make_track must not run when reach projection empties candidates"),
     );
     assert!(matches!(proj, Taken::Emptied(_)));

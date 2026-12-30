@@ -374,8 +374,16 @@ fn decide_at(
         ..
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    let (leaving, generation, list_rev) =
-        leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
+    let has_native_exclusions =
+        frame.native_realtime() && (!frame.tried().is_empty() || !frame.tried_engines().is_empty());
+    let check_rank_totals = has_native_exclusions && !world.gateway_vetoes(gateway).is_none();
+    let (leaving, generation, list_rev, rank_mismatch) = leaving_then_generation(
+        (store, world),
+        objects,
+        model,
+        spec.engine().keeps_loads(),
+        check_rank_totals,
+    );
     #[cfg(test)]
     tests::after_pinned_generation();
     let (decision, said) = match generation.as_ref() {
@@ -388,8 +396,6 @@ fn decide_at(
             let vetoes = (world.gateway_vetoes(gateway), generation, now);
             let asking = Asking::of(gateway, frame);
             let list = (reach, records);
-            let has_native_exclusions = frame.native_realtime()
-                && (!frame.tried().is_empty() || !frame.tried_engines().is_empty());
             let named_honored = frame
                 .named_worker()
                 .filter(|_| held_alone(spec, frame, &read, phase));
@@ -419,8 +425,15 @@ fn decide_at(
                     )
                 })
             };
-            let (projected, stalled_digest) =
-                taken_of_digest(places, joins, leaving, list, asking, vetoes, || {
+            let (projected, stalled_digest) = taken_of_digest(
+                places,
+                joins,
+                leaving,
+                rank_mismatch,
+                list,
+                asking,
+                vetoes,
+                || {
                     let place_engines = records.place_engines();
                     let need_named_engines = named_honored.is_some()
                         && has_native_exclusions
@@ -442,7 +455,8 @@ fn decide_at(
                     } else {
                         Some(StalledTrack::TotalOnly { fixed })
                     }
-                });
+                },
+            );
             let decided = match projected {
                 Taken::Held(held) => {
                     let list = WorkerLists::Single(lent);
@@ -763,35 +777,67 @@ fn leaving_then_generation<'a>(
     objects: &Objects<Members>,
     model: &str,
     keeps_loads: bool,
-) -> (Option<Leaving<'a>>, Option<Arc<Members>>, Option<u64>) {
+    check_rank: bool,
+) -> (
+    Option<Leaving<'a>>,
+    Option<Arc<Members>>,
+    Option<u64>,
+    Option<WorkerId>,
+) {
+    let rank_mismatch_for = |r1: u64, r2: u64| -> Option<WorkerId> {
+        if r1 == r2 && r1 & 1 == 0 {
+            let epoch = r1 >> 1;
+            let world_epoch = world.rank_epoch();
+            if epoch == world_epoch {
+                return None;
+            }
+            if epoch == world_epoch.saturating_add(1) {
+                let wid = objects.last_resized_worker();
+                if wid != 0 && objects.rank_epoch() == r1 {
+                    return Some(WorkerId(wid));
+                }
+            }
+        }
+        Some(WorkerId(0))
+    };
+    if !keeps_loads && !check_rank {
+        let mut leaving = objects.leaving().then_some((store, world));
+        let Some(generation) = generation_of(objects, model) else {
+            return (leaving, None, None, None);
+        };
+        let generation = objects.ready_generation(generation, || {
+            leaving = objects.leaving().then_some((store, world));
+            generation_of(objects, model)
+        });
+        return (leaving, generation, None, None);
+    }
     let load = || {
-        let leaving_flag = objects.leaving();
-        let r1 = objects.rank_epoch();
+        let leaving = objects.leaving().then_some((store, world));
+        let r1 = check_rank.then(|| objects.rank_epoch());
         let rev1 = keeps_loads.then(|| objects.list_revision());
         let generation = generation_of(objects, model);
         if keeps_loads {
             fence(Ordering::SeqCst);
         }
-        let r2 = objects.rank_epoch();
-        let rank_aligned = r1 == r2 && r1 & 1 == 0 && (r1 >> 1) == world.rank_epoch();
-        let leaving = (leaving_flag || !rank_aligned).then_some((store, world));
+        let rank_mismatch = r1.and_then(|r1| rank_mismatch_for(r1, objects.rank_epoch()));
         let list_rev = rev1.and_then(|rev1| {
             let rev2 = objects.list_revision();
             (rev1 == rev2 && rev1 & 1 == 0).then_some(rev1)
         });
-        (leaving, generation, list_rev)
+        (leaving, generation, list_rev, rank_mismatch)
     };
-    let (mut leaving, generation, mut list_rev) = load();
+    let (mut leaving, generation, mut list_rev, mut rank_mismatch) = load();
     let Some(generation) = generation else {
-        return (leaving, None, list_rev);
+        return (leaving, None, list_rev, rank_mismatch);
     };
     let generation = objects.ready_generation(generation, || {
-        let (next_leaving, next_gen, next_rev) = load();
+        let (next_leaving, next_gen, next_rev, next_rank) = load();
         leaving = next_leaving;
         list_rev = next_rev;
+        rank_mismatch = next_rank;
         next_gen
     });
-    (leaving, generation, list_rev)
+    (leaving, generation, list_rev, rank_mismatch)
 }
 
 #[inline(always)]
@@ -817,6 +863,7 @@ fn taken_of<'a>(
         places,
         joins,
         leaving,
+        None,
         (reach, records),
         asking,
         (vetoes, of, now),
@@ -826,10 +873,15 @@ fn taken_of<'a>(
 }
 
 #[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "routes gateway veto projection with separate departure and rank-digest mismatch guards"
+)]
 fn taken_of_digest<'a, 'b>(
     places: &'a mut GatewayPlaces,
     joins: &mut Joins,
     leaving: Option<Leaving<'_>>,
+    rank_mismatch: Option<WorkerId>,
     (reach, records): (&'a ListReach, &PoolRecords),
     asking: Asking,
     (vetoes, of, now): (GatewayVetoes<'_>, &Arc<Members>, Instant),
@@ -845,6 +897,7 @@ fn taken_of_digest<'a, 'b>(
             vetoes,
             Listed { of, ids },
             now,
+            rank_mismatch,
             track_stalled,
         ),
         Some(leaving) => {
@@ -1004,6 +1057,11 @@ fn resolve_native_exclusions<'a>(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TAKEN_OF_MEMBERS_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
 /// The order holds: the holder counts the write, the store publishes, the object ends, the count is
 /// let go; a decider loads its world, then reads in [`leaving_then_generation`]'s order.
 #[cold]
@@ -1016,6 +1074,8 @@ fn taken_of_members<'a, 'b>(
     vetoes: impl Iterator<Item = StandingVeto>,
     track_stalled: impl FnOnce() -> Option<StalledTrack<'b>>,
 ) -> (Taken<'a>, Option<StalledDigest>) {
+    #[cfg(test)]
+    TAKEN_OF_MEMBERS_CALLS.with(|n| n.set(n.get() + 1));
     let member = |id| world.lists(id) || store.lists(id);
     let vetoes = vetoes.inspect(|veto| {
         let id = records.ids().get(veto.place as usize);
@@ -1289,8 +1349,13 @@ fn decide_sides(
         ..
     } = placement;
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None);
-    let (leaving, generation, list_rev) =
-        leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
+    let (leaving, generation, list_rev, _) = leaving_then_generation(
+        (store, world),
+        objects,
+        model,
+        spec.engine().keeps_loads(),
+        false,
+    );
     let mut said = [None; 2];
     let mut held_tokens = 0;
     let (decision, _) = match generation.as_ref() {
@@ -1813,8 +1878,13 @@ pub(crate) fn decide_decode(
         ..Target::default()
     };
     let over_none = || FrameRequest::new(frame, &read, left, WorkerLists::None).estimated(est);
-    let (leaving, generation, list_rev) =
-        leaving_then_generation((store, world), objects, model, spec.engine().keeps_loads());
+    let (leaving, generation, list_rev, _) = leaving_then_generation(
+        (store, world),
+        objects,
+        model,
+        spec.engine().keeps_loads(),
+        false,
+    );
     let listed = generation.as_ref().map(|generation| {
         let lent = objects.lent(generation, Role::Decode);
         index_models.note(frame, lent.workers.first(), None);

@@ -3781,7 +3781,7 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
         hard_excluded: Some(&hard0),
         ..Constraints::default()
     };
-    let unstalled = decide(
+    let clear_row = decide(
         implicit_spec.engine(),
         &pool,
         &workers,
@@ -3789,14 +3789,14 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
         &mut f,
         &cx_stalled,
     );
-    let unstalled_pick = unstalled.pick().expect("unstalled ready row 15");
+    let clear_pick = clear_row.pick().expect("clear ready row 15");
     assert_eq!(
-        unstalled_pick.targets.first().expect("t").position,
+        clear_pick.targets.first().expect("t").position,
         15,
         "sessions binding with filter: [] must skip stalled row 14 on hard retry"
     );
     assert!(matches!(
-        unstalled_pick.session_verdict,
+        clear_pick.session_verdict,
         SessionVerdict::Claimed(_)
     ));
     let cx_held = Constraints {
@@ -3925,29 +3925,173 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
         assert_eq!(follow_pick.session_verdict, SessionVerdict::Pinned);
         workers[first_pos as usize].set_status(WorkerStatus::Ready);
 
-        // Overloaded pin steers to a healthy non-excluded row; all-overloaded steers past veto.
+        // Soft-stalled or overloaded pin with healthy alternatives stays O(1) via bounded draw.
+        let stalled_pin = [second_pos];
+        let cx_stalled_pin = Constraints {
+            stalled: &stalled_pin,
+            hard_excluded: Some(&hard_pin),
+            ..Constraints::default()
+        };
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let off_stalled = decide(
+            spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut f,
+            &cx_stalled_pin,
+        );
+        let off_stalled_pick = off_stalled.pick().expect("bounded draw off stalled pin");
+        let stalled_alt = off_stalled_pick.targets.first().expect("t").position;
+        assert_ne!(stalled_alt, first_pos);
+        assert_ne!(stalled_alt, second_pos);
+        assert!(matches!(
+            off_stalled_pick.session_verdict,
+            SessionVerdict::Claimed(_)
+        ));
+        let stalled_reads = RECORDS_WRITTEN.with(Cell::get);
+        assert!(
+            stalled_reads <= 4,
+            "size={size}: soft-stalled pin replacement must not scan pool (reads={stalled_reads})"
+        );
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
+
+        workers[stalled_alt as usize].set_overloaded(true);
         workers[second_pos as usize].set_overloaded(true);
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
         let steered = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx_pin);
-        let steered_pick = steered.pick().expect("steered off overloaded pin");
+        let steered_pick = steered.pick().expect("bounded draw off overloaded pin");
         let third_pos = steered_pick.targets.first().expect("t").position;
         assert_ne!(third_pos, first_pos);
         assert_ne!(third_pos, second_pos);
+        assert_ne!(third_pos, stalled_alt);
         assert!(matches!(
             steered_pick.session_verdict,
             SessionVerdict::Claimed(_)
         ));
-        for worker in &workers {
+        let overloaded_reads = RECORDS_WRITTEN.with(Cell::get);
+        assert!(
+            overloaded_reads <= 6,
+            "size={size}: overloaded pin replacement must stay bounded (reads={overloaded_reads})"
+        );
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
+
+        // Fresh key with all non-excluded rows overloaded steers to least-in-flight without claiming.
+        let target_pos = (first_pos + 2) % size as u32;
+        for (idx, worker) in workers.iter().enumerate() {
             worker.set_overloaded(true);
+            if idx != target_pos as usize {
+                worker.increment_load();
+                worker.increment_load();
+            }
         }
-        let all_overloaded = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx_pin);
-        let ov_pos = all_overloaded
+        let mut f_fresh = single();
+        f_fresh.session_key = Identity::plain("sess-fresh-overloaded");
+        f_fresh.now_micros = live.now_micros();
+        let all_overloaded = decide(spec.engine(), &pool, &workers, &live, &mut f_fresh, &cx_pin);
+        let ov_pick = all_overloaded
             .pick()
-            .expect("AllVetoed::Steer picks non-excluded row when all overloaded")
-            .targets
-            .first()
-            .expect("t")
-            .position;
-        assert_ne!(ov_pos, first_pos);
+            .expect("AllVetoed::Steer picks least-in-flight non-excluded row");
+        assert_eq!(ov_pick.targets.first().expect("t").position, target_pos);
+        assert_eq!(
+            ov_pick.session_verdict,
+            SessionVerdict::None,
+            "lifted overload pick must not claim session ownership"
+        );
+        for worker in &workers {
+            worker.set_overloaded(false);
+        }
+        let after_lift = decide(
+            spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut f_fresh,
+            &Constraints::default(),
+        );
+        assert!(
+            matches!(
+                after_lift.pick().expect("post-lift").session_verdict,
+                SessionVerdict::Claimed(_)
+            ),
+            "fresh key must remain unpinned after lifted overload pick"
+        );
+    }
+
+    // Soft `not-tried` restoring `cx.excluded` resolves existing pin A before claiming B.
+    {
+        let latest_json = serde_json::json!({
+            "apiVersion": "smg.policy/v1",
+            "generation": 1,
+            "view": { "routing_key": { "sources": [{ "header": "x-session-id" }] } },
+            "profiles": {
+                "rr": { "filter": ["healthy", "not-tried"], "pick": "round-robin" }
+            },
+            "sessions": {
+                "sticky": { "ttl_s": 10, "sweep_s": 10, "recovery": "latest" }
+            },
+            "bindings": [{
+                "match": { "model": "*" },
+                "profile": "rr",
+                "sessions": "sticky"
+            }]
+        });
+        let latest_doc: PolicySpec = serde_json::from_value(latest_json).expect("latest policy");
+        let latest_spec = AppliedSpec::validate(&latest_doc).expect("valid latest");
+        let workers = fleet(16);
+        for worker in &workers[3..] {
+            worker.set_status(WorkerStatus::NotReady);
+        }
+        let pool = PoolRecords::new(&workers, &latest_spec, &clock);
+        let live = Live::at(latest_spec.engine(), &clock, Instant::now(), None, None);
+        let hard0 = HardExclusions {
+            places: &[0],
+            ..HardExclusions::default()
+        };
+        let mut f = single();
+        f.session_key = Identity::plain("sess-soft-restore");
+        f.now_micros = live.now_micros();
+        // Pin row 1 while row 2 is NotReady.
+        workers[2].set_status(WorkerStatus::NotReady);
+        let pin_a_dec = decide(
+            latest_spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut f,
+            &Constraints {
+                hard_excluded: Some(&hard0),
+                ..Constraints::default()
+            },
+        );
+        let pin_a = pin_a_dec.pick().expect("claim A");
+        assert_eq!(pin_a.targets.first().expect("t").position, 1);
+        workers[2].set_status(WorkerStatus::Ready);
+
+        // Both surviving rows 1 (pin A) and 2 (B) are in soft `cx.excluded`; restoring both must
+        // keep pin A (`Pinned`) rather than claiming B.
+        let soft_excl = [pool.fixed()[1].id, pool.fixed()[2].id];
+        let restored_dec = decide(
+            latest_spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut f,
+            &Constraints {
+                excluded: &soft_excl,
+                hard_excluded: Some(&hard0),
+                ..Constraints::default()
+            },
+        );
+        let restored = restored_dec.pick().expect("restored pick");
+        assert_eq!(restored.targets.first().expect("t").position, 1);
+        assert_eq!(
+            restored.session_verdict,
+            SessionVerdict::Pinned,
+            "soft not-tried restoration must preserve existing pin A without claiming B"
+        );
     }
 
     // Part C: canary session-keyed hard retries honor implicit Healthy and session pins.

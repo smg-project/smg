@@ -478,13 +478,13 @@ impl GatewayPlaces {
         now: Instant,
         track: Option<StalledTrack<'_>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
-        self.taken_under_digest_with(joins, reach, asking, vetoes, list, now, || track)
+        self.taken_under_digest_with(joins, reach, asking, vetoes, list, now, None, || track)
     }
 
     #[inline]
     #[expect(
         clippy::too_many_arguments,
-        reason = "adds lazy stalled digest tracking to the join lookup after reach projection"
+        reason = "adds lazy stalled digest tracking and projection-scoped rank alignment to the join lookup"
     )]
     pub(crate) fn taken_under_digest_with<'a, 'b>(
         &'a mut self,
@@ -494,6 +494,7 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
+        rank_mismatch: Option<WorkerId>,
         make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
         if vetoes.is_none() {
@@ -502,7 +503,16 @@ impl GatewayPlaces {
         if list.ids.is_empty() {
             return self.taken_with_no_ids(reach, asking);
         }
-        self.remembered(joins, reach, asking, vetoes, list, now, make_track)
+        self.remembered(
+            joins,
+            reach,
+            asking,
+            vetoes,
+            list,
+            now,
+            rank_mismatch,
+            make_track,
+        )
     }
 
     /// Empty ids all read one address, which names no join: two lists would share a name and each
@@ -530,6 +540,7 @@ impl GatewayPlaces {
         vetoes: GatewayVetoes<'_>,
         list: Listed<'_>,
         now: Instant,
+        rank_mismatch: Option<WorkerId>,
         make_track: impl FnOnce() -> Option<StalledTrack<'b>>,
     ) -> (Taken<'a>, Option<StalledDigest>) {
         self.stalled.clear();
@@ -580,9 +591,21 @@ impl GatewayPlaces {
         } else {
             None
         };
-        let use_cached_index = last_join.is_some() && track.is_some();
-        let use_kept_total =
-            !use_cached_index && matches!(track, Some(StalledTrack::TotalOnly { .. }));
+        let trust_totals = match rank_mismatch {
+            None => true,
+            Some(WorkerId(0)) => false,
+            Some(resized) => match list.ids.binary_search_by_key(&resized, |&(id, _)| id) {
+                Err(_) => true,
+                Ok(idx) => {
+                    let place = list.ids[idx].1;
+                    places.is_some_and(|p| p.binary_search(&place).is_err())
+                }
+            },
+        };
+        let use_cached_index = trust_totals && last_join.is_some() && track.is_some();
+        let use_kept_total = trust_totals
+            && !use_cached_index
+            && matches!(track, Some(StalledTrack::TotalOnly { .. }));
         if !use_cached_index && !use_kept_total {
             if let Some(StalledTrack::ByEngine {
                 by_engine,
@@ -609,7 +632,12 @@ impl GatewayPlaces {
             self.stalled.push(place);
             if !use_cached_index && !use_kept_total {
                 match &mut track {
-                    None | Some(StalledTrack::TotalOnly { .. }) => {}
+                    None => {}
+                    Some(StalledTrack::TotalOnly { fixed }) => {
+                        if let Some(row) = fixed.get(place as usize) {
+                            digest.add_row(row);
+                        }
+                    }
                     Some(StalledTrack::ByEngine {
                         fixed,
                         place_engines,

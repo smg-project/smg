@@ -96,6 +96,10 @@ impl<G: Generation> Objects<G> {
                 let landed = store.follow_landed(at, epoch, change, told, before.as_mut());
                 let resumed = landed && self.mark_followed_live();
                 if landed {
+                    #[cfg(feature = "controller")]
+                    if rank_changed {
+                        self.last_resized_worker.store(row.id.0, Release);
+                    }
                     self.put(&row, built, old);
                 }
                 #[cfg(feature = "controller")]
@@ -236,7 +240,10 @@ impl<G: Generation> Objects<G> {
         }
         self.reconcile(&rows, gone, old);
         #[cfg(feature = "controller")]
-        self.rank_epoch.store(store.rank_epoch() << 1, Release);
+        {
+            self.last_resized_worker.store(0, Release);
+            self.rank_epoch.store(store.rank_epoch() << 1, Release);
+        }
         self.leaving.fetch_sub(1, Release);
         for row in rows {
             self.copy_status_dated(store, row.id, Since::anew);

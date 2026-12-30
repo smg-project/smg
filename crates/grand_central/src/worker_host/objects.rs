@@ -485,6 +485,9 @@ pub struct Objects<G> {
     /// `epoch << 1` when settled with `store.rank_epoch()`, odd across a rank-changing resize.
     #[cfg(feature = "controller")]
     rank_epoch: AtomicU64,
+    /// Worker id whose `dp_rank` changed on the latest single-row resize (`0` after a whole cut).
+    #[cfg(feature = "controller")]
+    last_resized_worker: AtomicU64,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
     /// Held across the registry's write (`StagedGuard`): take it under `turn`, with no `held` lock
@@ -569,6 +572,8 @@ impl<G: Generation> Objects<G> {
             list_revision: AtomicU64::new(0),
             #[cfg(feature = "controller")]
             rank_epoch: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            last_resized_worker: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
@@ -1047,6 +1052,12 @@ impl<G: Generation> Objects<G> {
     #[inline]
     pub(crate) fn rank_epoch(&self) -> u64 {
         self.rank_epoch.load(Acquire)
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn last_resized_worker(&self) -> u64 {
+        self.last_resized_worker.load(Acquire)
     }
 
     #[cfg(feature = "in-process")]

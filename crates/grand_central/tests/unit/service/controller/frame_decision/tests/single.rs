@@ -2199,44 +2199,145 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
 
 #[test]
 fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
+    use std::cell::Cell;
+
+    use smg_worker::realtime::{
+        NativeRealtimeCapabilities, RealtimeAudioEncoding, RealtimeAudioFormat, RealtimeOperation,
+        RealtimeSessionLimits, RealtimeTurnDetection, REALTIME_NATIVE_CAPABILITIES_LABEL,
+        REALTIME_PROTOCOL_VERSION,
+    };
+
     use crate::{
-        service::controller::decision_slots::tests::written_ready,
+        engine::framework::HARD_CANDIDATE_READS,
+        service::controller::{
+            decision_slots::tests::written_ready, frame_decision::TAKEN_OF_MEMBERS_CALLS,
+        },
         store::{MembershipChange, Registrant, WorkerFacts},
     };
+
+    let pcm16k = RealtimeAudioFormat {
+        encoding: RealtimeAudioEncoding::PcmS16le,
+        sample_rate_hz: 16_000,
+        channels: 1,
+    };
+    let make_caps = |model: &str, dp_size: u32| {
+        NativeRealtimeCapabilities {
+            protocol_version: REALTIME_PROTOCOL_VERSION,
+            min_protocol_version: REALTIME_PROTOCOL_VERSION,
+            max_protocol_version: REALTIME_PROTOCOL_VERSION,
+            engine: "vllm".to_owned(),
+            model_id: model.to_owned(),
+            model_revision: String::new(),
+            operations: vec![RealtimeOperation::Transcription],
+            supported_input_formats: vec![pcm16k],
+            native_input_format: pcm16k,
+            supported_turn_detection: vec![RealtimeTurnDetection::Manual],
+            max_sessions: 4,
+            data_parallel_size: dp_size,
+            available_dp_ranks: (0..dp_size).collect(),
+            limits: RealtimeSessionLimits::default(),
+            emits_provisional_partials: false,
+            supports_language_hint: false,
+            supports_prompt_hint: false,
+            emits_pre_commit_partials: false,
+            segment_duration_ms: None,
+        }
+        .encode_label()
+        .expect("encode realtime caps")
+    };
+    let caps_dp2 = make_caps(BOOKED, 2);
+    let caps_dp1 = make_caps(BOOKED, 1);
+    let caps_other = make_caps("other-model", 1);
 
     let store = Arc::new(MemoryStore::new());
     let objects = holder(&store);
     store
         .apply(preset("round_robin", 1))
         .expect("apply round_robin");
-    let facts0 = WorkerFacts {
-        key: "http://resize-veto-0:8000".to_owned(),
-        engine: "http://resize-veto-0:8000".to_owned(),
-        incarnation: 1,
-        role: Role::Single,
-        wire_modes: WireModes::HTTP,
-        models: vec![BOOKED.to_owned()],
-        dp_size: 2,
-        dp_rank: 1,
-        ..WorkerFacts::default()
+    let make_native = |key: &str, model: &str, dp_size: u16, dp_rank: u16, caps: &str| {
+        let mut facts = WorkerFacts {
+            key: key.to_owned(),
+            engine: key.to_owned(),
+            incarnation: 1,
+            role: Role::Single,
+            wire_modes: WireModes::GRPC,
+            models: vec![model.to_owned()],
+            dp_size,
+            dp_rank,
+            ..WorkerFacts::default()
+        };
+        facts.labels.insert(
+            REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(),
+            caps.to_owned(),
+        );
+        facts
     };
+    let facts0 = make_native("grpc://resize-veto-0:50051", BOOKED, 2, 1, &caps_dp2);
     let worker0 = written_ready(&store, &objects, facts0.clone());
-    let worker1 = member(&store, &objects, 1);
-    let worker2 = member(&store, &objects, 2);
-    let worker3 = member(&store, &objects, 3);
+    let worker1 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://resize-veto-1:50051", BOOKED, 1, 0, &caps_dp1),
+    );
+    let worker2 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://resize-veto-2:50051", BOOKED, 1, 0, &caps_dp1),
+    );
+    let worker3 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://resize-veto-3:50051", BOOKED, 1, 0, &caps_dp1),
+    );
+    // Unrelated model pool to prove single-worker resize does not invalidate other models' totals.
+    let other0 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://other-0:50051", "other-model", 1, 0, &caps_other),
+    );
+    let other1 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://other-1:50051", "other-model", 1, 0, &caps_other),
+    );
+    let other2 = written_ready(
+        &store,
+        &objects,
+        make_native("grpc://other-2:50051", "other-model", 1, 0, &caps_other),
+    );
     MemoryStore::set_term(&store, 1);
 
     let now = Instant::now();
     store.gateway_veto(GATEWAY, worker0, Some(now + Duration::from_secs(60)));
+    store.gateway_veto(GATEWAY, other0, Some(now + Duration::from_secs(60)));
     let _hand = open(&store, GATEWAY);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
+
     let mut frame = frame_for(BOOKED, 1, 1);
     let facts = frame.facts.as_mut().expect("facts");
     facts.attempt = 1;
     facts.tried = vec![worker1.0];
-    let request = Checked::new(frame).expect("valid retry frame");
+    frame.demands = Some(proto::Demands {
+        native_realtime: true,
+        ..proto::Demands::default()
+    });
+    let request = Checked::new(frame).expect("valid native retry frame");
     let taken = taken_at(&request, GATEWAY, (now, now), None);
+
+    let ord_req = Checked::new(frame_for(BOOKED, 2, 2)).expect("ordinary frame");
+    let ord_taken = taken_at(&ord_req, GATEWAY, (now, now), None);
+
+    let mut other_frame = frame_for("other-model", 3, 3);
+    let other_facts = other_frame.facts.as_mut().expect("facts");
+    other_facts.attempt = 1;
+    other_facts.tried = vec![other1.0];
+    other_frame.demands = Some(proto::Demands {
+        native_realtime: true,
+        ..proto::Demands::default()
+    });
+    let other_req = Checked::new(other_frame).expect("other native retry frame");
+    let other_taken = taken_at(&other_req, GATEWAY, (now, now), None);
 
     // Warm the join cache before resizing worker0.
     let stale_world = store.snapshot();
@@ -2260,15 +2361,59 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
     assert!(warm_pick == worker2 || warm_pick == worker3);
 
     // Resize worker0 in place from rank 1 to rank 0.
-    let resized = WorkerFacts {
+    let mut resized = WorkerFacts {
         dp_size: 1,
         dp_rank: 0,
         ..facts0
     };
+    resized
+        .labels
+        .insert(REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(), caps_dp1);
     let change = objects.upsert(&store, resized, Registrant::Control);
     assert_eq!(change, Some(MembershipChange::Resized { id: worker0 }));
 
-    // A decider still holding the pre-resize world falls back via rank_epoch alignment.
+    // Ordinary requests and retries holding the stale world must never trigger taken_of_members.
+    TAKEN_OF_MEMBERS_CALLS.with(|n| n.set(0));
+    let _ = decide(
+        &store,
+        &stale_world,
+        &objects,
+        &ord_taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("ordinary stale world decides");
+    assert_eq!(
+        TAKEN_OF_MEMBERS_CALLS.with(Cell::get),
+        0,
+        "rank-only resize must not trigger membership scans for ordinary requests"
+    );
+
+    // Unrelated model keeps using cached ExpiryTotals even while holding stale_world.
+    HARD_CANDIDATE_READS.with(|r| r.set(0));
+    let other_pick = decide(
+        &store,
+        &stale_world,
+        &objects,
+        &other_taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("other model stale world decides")
+    .0
+    .pick()
+    .expect("other pick")
+    .targets
+    .first()
+    .expect("target")
+    .id;
+    assert_eq!(other_pick, other2);
+    assert_eq!(TAKEN_OF_MEMBERS_CALLS.with(Cell::get), 0);
+    assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10);
+
+    // Affected model holding stale_world computes inline digest without taken_of_members.
     let stale_pick = decide(
         &store,
         &stale_world,
@@ -2287,6 +2432,7 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
     .expect("target")
     .id;
     assert!(stale_pick == worker2 || stale_pick == worker3);
+    assert_eq!(TAKEN_OF_MEMBERS_CALLS.with(Cell::get), 0);
 
     // Fresh worlds carry the rekeyed ExpiryTotals and match a renewed veto without splitting rotation.
     let pick_fresh = |frames: &mut FrameBuffers| {

@@ -10887,37 +10887,11 @@ impl Engine {
         let row_kept = |row: &Candidate| {
             row_admitted(row) && tests.keeps(facts, row, cx) && !cx.masks(row.position)
         };
-        let lifted_cx = Constraints {
-            overload_lifted: true,
-            ..*cx
-        };
-        let row_kept_lifted = |row: &Candidate| {
-            row_admitted(row) && tests.keeps(facts, row, &lifted_cx) && !cx.masks(row.position)
-        };
-        let doubt_cx = Constraints {
-            overload_lifted: cx.overload_lifted || drawn.vetoed == AllVetoed::Steer,
-            stalled: cx.held,
-            ..*cx
-        };
-        let whole_facts = RequestFacts {
-            tried: &[],
-            ..*facts
-        };
-        let row_kept_doubt = |row: &Candidate| {
-            let mut undoubted = *row;
-            if !undoubted.health.breaker_open {
-                undoubted.health.stalled = false;
-            }
-            row_admitted(&undoubted)
-                && tests.keeps(&whole_facts, &undoubted, &doubt_cx)
-                && !doubt_cx.masks(undoubted.position)
-        };
 
         let peek_pins = self.sessions.pins_at(key, facts.now_micros);
         let mut cached_pins: [Option<(u32, Candidate)>; 2] = [None; 2];
         let mut cached_len = 0usize;
         let mut eligible_pin: Option<Candidate> = None;
-        let mut pin_maybe_lifted = false;
         for pin in peek_pins {
             if pin == WorkerId(0) {
                 continue;
@@ -10928,7 +10902,7 @@ impl Engine {
             let Some(head) = fixed.get(pos as usize) else {
                 continue;
             };
-            if !row_admitted(head) {
+            if !row_admitted(head) || cx.masks(pos) {
                 continue;
             }
             let row = rows.get_mut(pos as usize)?;
@@ -10945,19 +10919,15 @@ impl Engine {
                 eligible_pin = Some(saved);
                 break;
             }
-            if row_kept_doubt(&saved) {
-                pin_maybe_lifted = true;
-            }
-        }
-        if eligible_pin.is_none() && pin_maybe_lifted {
-            return None;
-        }
-
-        let pins = self.sessions.lookup(key, facts.now_micros, rule);
-        if pins != peek_pins {
-            return None;
         }
         if let Some(c) = eligible_pin {
+            let pins = self.sessions.lookup(key, facts.now_micros, rule);
+            if pins != peek_pins {
+                if rule.ttl_micros.is_none() && pins == [WorkerId(0); 2] {
+                    self.sessions.unplaced(key, pins, facts.now_micros);
+                }
+                return None;
+            }
             let mut targets = Targets::new();
             targets.push(Target {
                 position: c.position,
@@ -11004,15 +10974,22 @@ impl Engine {
             cx,
             scratch,
         );
+        // Only claim directly on a clean bounded draw; lifted vetoes, soft-filter restorations,
+        // and sheds hand off to `decide_with_session` before touching session state.
         let Decision::Pick(pick) = &mut decision else {
-            if matches!(decision, Decision::Shed(_)) && rule.ttl_micros.is_none() {
+            return None;
+        };
+        if !pick.trace.drew_first() || pick.trace.lifted != LiftedVeto::None {
+            return None;
+        }
+        let &first_target = pick.targets.first()?;
+        let pins = self.sessions.lookup(key, facts.now_micros, rule);
+        if pins != peek_pins {
+            if rule.ttl_micros.is_none() && pins == [WorkerId(0); 2] {
                 self.sessions.unplaced(key, pins, facts.now_micros);
             }
-            return Some(decision);
-        };
-        let Some(&first_target) = pick.targets.first() else {
-            return Some(decision);
-        };
+            return None;
+        }
         let first = first_target.id;
         pick.session_verdict = SessionVerdict::Pinned;
         match self
@@ -11030,12 +11007,7 @@ impl Engine {
                                 once(head, row);
                             }
                             let saved = *row;
-                            let kept = match pick.trace.lifted {
-                                LiftedVeto::None => row_kept(&saved),
-                                LiftedVeto::Overload => row_kept_lifted(&saved),
-                                LiftedVeto::Liveness => row_kept_doubt(&saved),
-                            };
-                            if kept {
+                            if row_kept(&saved) {
                                 if Self::at_cap(rule, &saved) {
                                     return None;
                                 }

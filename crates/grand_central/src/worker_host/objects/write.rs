@@ -226,6 +226,10 @@ impl<G: Generation> Objects<G> {
         }
         let told = store.follow_objects(change, Some(row.clone()), seen, before, term, &|| true);
         if told {
+            #[cfg(feature = "controller")]
+            if rank_changed {
+                self.last_resized_worker.store(row.id.0, Release);
+            }
             self.put(row, built, old);
         }
         #[cfg(feature = "controller")]

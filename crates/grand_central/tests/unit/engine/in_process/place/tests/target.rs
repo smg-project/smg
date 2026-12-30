@@ -659,23 +659,44 @@ fn named_target_admits_panic_propagates_with_and_without_hard_exclusions() {
 
     let engine = hosted(preset("consistent_hashing"));
     let list = pool(4);
-    let members = PublishedList::new(Arc::clone(&list));
+    let mut facts = vec![FixedFacts::default(); 4];
+    for f in &mut facts {
+        f.demands.support.native_realtime = true;
+    }
+    let members = PublishedList::stating(Arc::clone(&list), facts.into_boxed_slice());
     let headers = [(TARGET, "0")];
-    let admits = |_: &dyn Worker| panic!("route admits boom");
-    let tried = [worker_id(list[1].as_ref())];
+    let id0 = worker_id(list[0].as_ref());
+    let id1 = worker_id(list[1].as_ref());
+    let tried = [id0];
 
-    for (attempt, tried) in [(0u8, &[][..]), (1u8, &tried[..])] {
+    for (attempt, tried, native, expected_seen) in
+        [(0u8, &[][..], false, id0), (1u8, &tried[..], true, id1)]
+    {
+        let seen = Cell::new(None);
+        let admits = |worker: &dyn Worker| {
+            seen.set(Some(worker_id(worker)));
+            panic!("route admits boom")
+        };
         let request = PlaceRequest {
             headers: &headers,
             admits: Some(&admits),
             attempt,
             tried,
+            demands: Demands {
+                native_realtime: native,
+                ..Demands::default()
+            },
             ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
         };
         let res = catch_unwind(AssertUnwindSafe(|| engine.place(&request)));
         assert!(
             res.is_err(),
             "attempt={attempt}: route admits panic must propagate, not become Faulted"
+        );
+        assert_eq!(
+            seen.get(),
+            Some(expected_seen),
+            "attempt={attempt}: callback must see the first admitted worker before panicking"
         );
     }
     assert_eq!(engine.faults(), 0);
