@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    hint::black_box,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -18,7 +19,7 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+use crate::routers::grpc::{backend_client::BasicWorkerBuilder, testing::bytes_allocated_during};
 
 fn audio(file_name: &str, content_type: Option<&str>) -> AudioFile {
     AudioFile {
@@ -153,10 +154,11 @@ fn worker_with_cards(
 }
 
 #[test]
-fn resolve_family_reads_no_worker_on_request_path() {
+fn resolve_family_reads_no_worker_and_allocates_nothing_on_request_or_publish() {
     let registry = WorkerRegistry::new();
     let url_reads = Arc::new(AtomicUsize::new(0));
     let metadata_reads = Arc::new(AtomicUsize::new(0));
+    let mut members = Vec::new();
     for (url, model, labels) in [
         ("grpc://asr-qwen:9000", "asr-prod", QWEN_LABELS),
         (
@@ -164,7 +166,11 @@ fn resolve_family_reads_no_worker_on_request_path() {
             "nvidia/Nemotron-3.5-Transcribe",
             &[][..],
         ),
-        ("grpc://chat:9000", "chat-prod", &[][..]),
+        (
+            "grpc://chat:9000",
+            "chat-prod-αβγ",
+            &[("model_path", "/models/Llama-3.1-8B-Instruct")][..],
+        ),
     ] {
         let worker = worker_with_cards(
             url,
@@ -172,6 +178,7 @@ fn resolve_family_reads_no_worker_on_request_path() {
             vec![ModelCard::new(model)],
             labels,
         );
+        members.push(Arc::clone(&worker));
         let counted = counting_url_and_metadata_reads(
             worker,
             Arc::clone(&url_reads),
@@ -182,27 +189,40 @@ fn resolve_family_reads_no_worker_on_request_path() {
 
     url_reads.store(0, Ordering::Relaxed);
     metadata_reads.store(0, Ordering::Relaxed);
-    assert_eq!(family_name(&registry, "asr-prod"), Some("Qwen3-ASR"));
-    assert_eq!(
-        family_name(&registry, "nvidia/Nemotron-3.5-Transcribe"),
-        Some("Nemotron-3.5-Transcribe")
-    );
-    assert_eq!(family_name(&registry, "chat-prod"), None);
-    assert_eq!(
-        family_name(&registry, "Qwen/Qwen3-ASR-1.7B"),
-        Some("Qwen3-ASR")
-    );
+    let request_bytes = bytes_allocated_during(|| {
+        assert_eq!(
+            family_name(&registry, black_box("asr-prod")),
+            Some("Qwen3-ASR")
+        );
+        assert_eq!(
+            family_name(&registry, black_box("nvidia/Nemotron-3.5-Transcribe")),
+            Some("Nemotron-3.5-Transcribe")
+        );
+        assert_eq!(family_name(&registry, black_box("chat-prod-αβγ")), None);
+        assert_eq!(
+            family_name(&registry, black_box("Qwen/Qwen3-ASR-1.7B")),
+            Some("Qwen3-ASR")
+        );
+    });
     assert_eq!(metadata_reads.load(Ordering::Relaxed), 0);
     assert_eq!(url_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(request_bytes, 0);
+
+    let publish_bytes = bytes_allocated_during(|| {
+        assert_eq!(family_for_members(black_box(&members[2..])), None);
+        assert_eq!(family_for_members(black_box(&members[1..])), Some(1));
+        assert_eq!(family_for_members(black_box(&members)), Some(0));
+    });
+    assert_eq!(publish_bytes, 0);
 }
 
 #[test]
-fn resolve_family_matches_main_on_every_main_row() {
-    // R1-R3: first card with recognized Nemotron ID (unlabeled, Qwen-labeled, replicas, mesh peer).
+fn resolve_family_takes_the_lowest_family_across_id_and_workers() {
+    // An unlabeled worker with a recognized model ID resolves from the ID.
     let unlabeled = WorkerRegistry::new();
     unlabeled
         .register(worker_with_cards(
-            "grpc://r1-u:9000",
+            "grpc://asr-u:9000",
             ConnectionMode::Grpc,
             vec![ModelCard::new("nvidia/Nemotron-3.5-Transcribe")],
             &[],
@@ -213,122 +233,135 @@ fn resolve_family_matches_main_on_every_main_row() {
         Some("Nemotron-3.5-Transcribe")
     );
 
-    let r1 = WorkerRegistry::new();
-    let w_q = worker_with_cards(
-        "grpc://r1-q:9000",
+    // A Qwen3-ASR label on any replica outranks a Nemotron model ID; replicas and a mesh peer agree.
+    let labeled_id = WorkerRegistry::new();
+    let qwen_labeled = worker_with_cards(
+        "grpc://asr-q:9000",
         ConnectionMode::Grpc,
         vec![ModelCard::new("nvidia/Nemotron-3.5-Transcribe")],
         QWEN_LABELS,
     );
-    r1.register(Arc::clone(&w_q)).unwrap();
+    labeled_id.register(Arc::clone(&qwen_labeled)).unwrap();
     assert_eq!(
-        family_name(&r1, "nvidia/Nemotron-3.5-Transcribe"),
+        family_name(&labeled_id, "nvidia/Nemotron-3.5-Transcribe"),
         Some("Qwen3-ASR")
     );
-    r1.register(worker_with_cards(
-        "grpc://r2-u:9000",
-        ConnectionMode::Grpc,
-        vec![ModelCard::new("nvidia/Nemotron-3.5-Transcribe")],
-        &[],
-    ))
-    .unwrap();
+    labeled_id
+        .register(worker_with_cards(
+            "grpc://asr-u2:9000",
+            ConnectionMode::Grpc,
+            vec![ModelCard::new("nvidia/Nemotron-3.5-Transcribe")],
+            &[],
+        ))
+        .unwrap();
     assert_eq!(
-        family_name(&r1, "nvidia/Nemotron-3.5-Transcribe"),
+        family_name(&labeled_id, "nvidia/Nemotron-3.5-Transcribe"),
         Some("Qwen3-ASR")
     );
-    let r3_peer = WorkerRegistry::new();
-    r3_peer.register(mesh_import_worker(&w_q)).unwrap();
+    let peer_labeled = WorkerRegistry::new();
+    peer_labeled
+        .register(mesh_import_worker(&qwen_labeled))
+        .unwrap();
     assert_eq!(
-        family_name(&r3_peer, "nvidia/Nemotron-3.5-Transcribe"),
+        family_name(&peer_labeled, "nvidia/Nemotron-3.5-Transcribe"),
         Some("Qwen3-ASR")
     );
 
-    // R4-R6: first card neutral ID + declared card hf_model_type, no labels (and mesh peer).
-    let r4 = WorkerRegistry::new();
-    let w_typed = worker_with_cards(
-        "grpc://r4:9000",
+    // A card's hf_model_type is not consulted; only the primary model ID and identity labels speak.
+    let card_typed = WorkerRegistry::new();
+    let typed_worker = worker_with_cards(
+        "grpc://typed:9000",
         ConnectionMode::Grpc,
         vec![ModelCard::new("speech-typed").with_hf_model_type("nemotron3_5_transcribe")],
         &[],
     );
-    r4.register(Arc::clone(&w_typed)).unwrap();
-    assert_eq!(family_name(&r4, "speech-typed"), None);
-    let r6_peer = WorkerRegistry::new();
-    r6_peer.register(mesh_import_worker(&w_typed)).unwrap();
-    assert_eq!(family_name(&r6_peer, "speech-typed"), None);
-    r4.register(worker_with_cards(
-        "grpc://r5-q:9000",
-        ConnectionMode::Grpc,
-        vec![ModelCard::new("speech-typed")],
-        QWEN_LABELS,
-    ))
-    .unwrap();
-    assert_eq!(family_name(&r4, "speech-typed"), Some("Qwen3-ASR"));
+    card_typed.register(Arc::clone(&typed_worker)).unwrap();
+    assert_eq!(family_name(&card_typed, "speech-typed"), None);
+    let peer_typed = WorkerRegistry::new();
+    peer_typed
+        .register(mesh_import_worker(&typed_worker))
+        .unwrap();
+    assert_eq!(family_name(&peer_typed, "speech-typed"), None);
+    card_typed
+        .register(worker_with_cards(
+            "grpc://typed-q:9000",
+            ConnectionMode::Grpc,
+            vec![ModelCard::new("speech-typed")],
+            QWEN_LABELS,
+        ))
+        .unwrap();
+    assert_eq!(family_name(&card_typed, "speech-typed"), Some("Qwen3-ASR"));
 
-    // R7-R9: first card neutral ID + labels alone (and alias, replicas, mesh peer).
-    let r7 = WorkerRegistry::new();
-    let w_lbl = worker_with_cards(
-        "grpc://r7:9000",
+    // Identity labels resolve a neutral model ID and its alias, taking the lowest family index
+    // regardless of worker registration order.
+    let reversed = WorkerRegistry::new();
+    reversed
+        .register(worker_with_cards(
+            "grpc://order-nem:9000",
+            ConnectionMode::Grpc,
+            vec![ModelCard::new("speech-order")],
+            NEMOTRON_LABELS,
+        ))
+        .unwrap();
+    assert_eq!(
+        family_name(&reversed, "speech-order"),
+        Some("Nemotron-3.5-Transcribe")
+    );
+    let qwen_second = worker_with_cards(
+        "grpc://order-qwen:9000",
         ConnectionMode::Grpc,
-        vec![ModelCard::new("asr-prod").with_aliases(vec!["asr-alias".to_string()])],
+        vec![ModelCard::new("speech-order").with_aliases(vec!["speech-alias".to_string()])],
         QWEN_LABELS,
     );
-    r7.register(Arc::clone(&w_lbl)).unwrap();
-    assert_eq!(family_name(&r7, "asr-prod"), Some("Qwen3-ASR"));
-    assert_eq!(family_name(&r7, "asr-alias"), Some("Qwen3-ASR"));
-    r7.register(worker_with_cards(
-        "grpc://r8-n:9000",
-        ConnectionMode::Grpc,
-        vec![ModelCard::new("asr-prod")],
-        NEMOTRON_LABELS,
-    ))
-    .unwrap();
-    assert_eq!(family_name(&r7, "asr-prod"), Some("Qwen3-ASR"));
-    let r9_peer = WorkerRegistry::new();
-    r9_peer.register(mesh_import_worker(&w_lbl)).unwrap();
-    assert_eq!(family_name(&r9_peer, "asr-prod"), Some("Qwen3-ASR"));
+    reversed.register(Arc::clone(&qwen_second)).unwrap();
+    assert_eq!(family_name(&reversed, "speech-order"), Some("Qwen3-ASR"));
+    assert_eq!(family_name(&reversed, "speech-alias"), Some("Qwen3-ASR"));
+    let peer_qwen = WorkerRegistry::new();
+    peer_qwen
+        .register(mesh_import_worker(&qwen_second))
+        .unwrap();
+    assert_eq!(family_name(&peer_qwen, "speech-order"), Some("Qwen3-ASR"));
 
-    // R10-R18: WorkerModels::Multi (and mesh peer) retains main's exact answer.
-    let multi = WorkerRegistry::new();
-    let w_multi = worker_with_cards(
-        "grpc://r10:9000",
+    // An unlabeled worker with a recognized primary ID resolves both a neutral alias and a neutral
+    // secondary card via metadata.model_id().
+    let primary_id = WorkerRegistry::new();
+    let unlabeled_primary = worker_with_cards(
+        "grpc://primary-id:9000",
         ConnectionMode::Grpc,
         vec![
-            ModelCard::new("asr-primary"),
-            ModelCard::new("nvidia/Nemotron-3.5-Transcribe"),
-            ModelCard::new("speech-typed").with_hf_model_type("nemotron3_5_transcribe"),
-            ModelCard::new("speech-untyped"),
+            ModelCard::new("Qwen/Qwen3-ASR-1.7B")
+                .with_aliases(vec!["asr-primary-alias".to_string()]),
+            ModelCard::new("speech-secondary"),
         ],
-        QWEN_LABELS,
+        &[],
     );
-    multi.register(Arc::clone(&w_multi)).unwrap();
-    let multi_peer = WorkerRegistry::new();
-    multi_peer.register(mesh_import_worker(&w_multi)).unwrap();
-    for reg in [&multi, &multi_peer] {
-        assert_eq!(
-            family_name(reg, "nvidia/Nemotron-3.5-Transcribe"),
-            Some("Qwen3-ASR")
-        );
-        assert_eq!(family_name(reg, "speech-typed"), Some("Qwen3-ASR"));
-        assert_eq!(family_name(reg, "speech-untyped"), Some("Qwen3-ASR"));
+    primary_id.register(Arc::clone(&unlabeled_primary)).unwrap();
+    let peer_primary_id = WorkerRegistry::new();
+    peer_primary_id
+        .register(mesh_import_worker(&unlabeled_primary))
+        .unwrap();
+    for reg in [&primary_id, &peer_primary_id] {
+        assert_eq!(family_name(reg, "asr-primary-alias"), Some("Qwen3-ASR"));
+        assert_eq!(family_name(reg, "speech-secondary"), Some("Qwen3-ASR"));
     }
 
-    // M1: mixed HTTP + gRPC keeps main's exact answer in step 1; F0: empty registry resolves ID.
+    // All members of a model generation participate regardless of transport, and an empty registry
+    // still resolves recognized family IDs.
     let mixed = WorkerRegistry::new();
     mixed
         .register(worker_with_cards(
-            "http://m1-http:8000",
-            ConnectionMode::Http,
+            "grpc://mixed-grpc:9000",
+            ConnectionMode::Grpc,
             vec![ModelCard::new("speech-mixed")],
-            QWEN_LABELS,
+            NEMOTRON_LABELS,
         ))
         .unwrap();
     mixed
         .register(worker_with_cards(
-            "grpc://m1-grpc:9000",
-            ConnectionMode::Grpc,
+            "http://mixed-http:8000",
+            ConnectionMode::Http,
             vec![ModelCard::new("speech-mixed")],
-            NEMOTRON_LABELS,
+            QWEN_LABELS,
         ))
         .unwrap();
     assert_eq!(family_name(&mixed, "speech-mixed"), Some("Qwen3-ASR"));
@@ -343,31 +376,38 @@ fn resolve_family_stays_consistent_across_refresh_models_and_publish_again() {
     let registry = WorkerRegistry::new();
     let url_reads = Arc::new(AtomicUsize::new(0));
     let metadata_reads = Arc::new(AtomicUsize::new(0));
-    let worker = counting_url_and_metadata_reads(
+    let counted = counting_url_and_metadata_reads(
         worker_with_cards(
-            "grpc://asr-order:9000",
+            "grpc://asr-counted:9000",
             ConnectionMode::Grpc,
-            vec![ModelCard::new("asr-prod")],
+            vec![ModelCard::new("asr-counted")],
             QWEN_LABELS,
         ),
         Arc::clone(&url_reads),
         Arc::clone(&metadata_reads),
     );
-    registry.register(Arc::clone(&worker)).unwrap();
+    registry.register(counted).unwrap();
 
     metadata_reads.store(0, Ordering::Relaxed);
     registry.publish_again();
     assert_eq!(metadata_reads.load(Ordering::Relaxed), 0);
-    assert_eq!(family_name(&registry, "asr-prod"), Some("Qwen3-ASR"));
+    assert_eq!(family_name(&registry, "asr-counted"), Some("Qwen3-ASR"));
     assert_eq!(metadata_reads.load(Ordering::Relaxed), 0);
 
+    // Use a real BasicWorker so set_models installs the refreshed card instead of a wrapper no-op.
+    let real = worker_with_cards(
+        "grpc://asr-refresh:9000",
+        ConnectionMode::Grpc,
+        vec![ModelCard::new("asr-refresh")],
+        QWEN_LABELS,
+    );
+    registry.register(Arc::clone(&real)).unwrap();
     assert!(registry.refresh_models(
-        &worker,
-        vec![ModelCard::new("asr-prod").with_context_length(4096)],
+        &real,
+        vec![ModelCard::new("asr-refresh").with_context_length(4096)],
     ));
-    metadata_reads.store(0, Ordering::Relaxed);
-    assert_eq!(family_name(&registry, "asr-prod"), Some("Qwen3-ASR"));
-    assert_eq!(metadata_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(real.models()[0].context_length, Some(4096));
+    assert_eq!(family_name(&registry, "asr-refresh"), Some("Qwen3-ASR"));
 }
 
 #[test]
@@ -401,6 +441,30 @@ fn resolve_family_updates_on_worker_replacement_and_removal() {
         &[],
     ));
     assert_eq!(family_name(&registry, "speech-prod"), None);
+
+    // Removing one replica from a mixed pair recomputes the snapshot over the surviving replica.
+    registry
+        .register(worker_with_cards(
+            "grpc://shrink-nem:9000",
+            ConnectionMode::Grpc,
+            vec![ModelCard::new("speech-shrink")],
+            NEMOTRON_LABELS,
+        ))
+        .unwrap();
+    registry
+        .register(worker_with_cards(
+            "grpc://shrink-qwen:9000",
+            ConnectionMode::Grpc,
+            vec![ModelCard::new("speech-shrink")],
+            QWEN_LABELS,
+        ))
+        .unwrap();
+    assert_eq!(family_name(&registry, "speech-shrink"), Some("Qwen3-ASR"));
+    registry.remove_by_url("grpc://shrink-qwen:9000");
+    assert_eq!(
+        family_name(&registry, "speech-shrink"),
+        Some("Nemotron-3.5-Transcribe")
+    );
 
     registry
         .register(worker_with_cards(

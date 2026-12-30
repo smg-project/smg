@@ -33,59 +33,48 @@ const MODEL_IDENTITY_LABEL_KEYS: &[&str] = &[
     "tokenizer_path",
 ];
 
-fn family_for_value(value: &str, limit: usize) -> Option<usize> {
+fn family_of(value: &str, limit: usize) -> Option<usize> {
     FAMILIES[..limit]
         .iter()
-        .position(|family| family.is_identifier(value))
+        .position(|f| f.is_identifier(value))
 }
 
-/// Minimum matching [`FAMILIES`] index across `workers`' primary model IDs and identity labels;
-/// computed once at snapshot publication so request reads do not walk workers.
+/// Minimum matching [`FAMILIES`] index across `workers`, computed once at snapshot publication.
 pub(crate) fn family_for_members(workers: &[Arc<dyn Worker>]) -> Option<u8> {
     let mut best = FAMILIES.len();
     for worker in workers {
-        let metadata = worker.metadata();
-        if let Some(i) = family_for_value(metadata.model_id(), best) {
-            best = i;
-            if best == 0 {
-                return Some(0);
+        let meta = worker.metadata();
+        let labels = &meta.spec.labels;
+        best = family_of(meta.model_id(), best).unwrap_or(best);
+        for key in MODEL_IDENTITY_LABEL_KEYS {
+            if best == 0 || labels.is_empty() {
+                break;
+            }
+            if let Some(v) = labels.get(*key) {
+                best = family_of(v, best).unwrap_or(best);
             }
         }
-        if !metadata.spec.labels.is_empty() {
-            for &key in MODEL_IDENTITY_LABEL_KEYS {
-                if let Some(value) = metadata.spec.labels.get(key) {
-                    if let Some(i) = family_for_value(value, best) {
-                        best = i;
-                        if best == 0 {
-                            return Some(0);
-                        }
-                    }
-                }
-            }
+        if best == 0 {
+            return Some(0);
         }
     }
-    (best < FAMILIES.len())
-        .then(|| u8::try_from(best).ok())
-        .flatten()
+    (best < FAMILIES.len()).then(|| u8::try_from(best).ok())?
 }
 
 pub(crate) fn resolve_family(
     worker_registry: &WorkerRegistry,
     model_id: &str,
 ) -> Option<&'static dyn TranscriptionFamily> {
-    let by_id = family_for_value(model_id, FAMILIES.len());
+    let by_id = family_of(model_id, FAMILIES.len());
     if by_id == Some(0) {
         return Some(FAMILIES[0]);
     }
     let by_workers = worker_registry
         .model_generation(model_id)
-        .and_then(|snapshot| snapshot.transcription_family())
+        .and_then(|s| s.transcription_family())
         .map(usize::from);
-    let index = match (by_id, by_workers) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    };
-    index.map(|i| FAMILIES[i])
+    let idx = [by_id, by_workers].into_iter().flatten().min()?;
+    Some(FAMILIES[idx])
 }
 
 pub(crate) fn supported_families() -> String {
