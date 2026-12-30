@@ -40,6 +40,46 @@ def _model_config(**overrides):
 
 
 @pytest.mark.parametrize(
+    ("configured", "env", "legacy", "modern", "speculative", "expected"),
+    [
+        (None, None, False, True, True, True),  # V2-only vLLM
+        (None, None, False, True, False, True),
+        (None, None, False, False, True, False),
+        (None, None, False, False, False, False),
+        (None, None, True, False, False, True),  # V1 before the switch existed
+        (None, None, True, True, True, False),
+        (False, "1", True, True, True, False),
+        (True, "0", True, True, True, True),
+        (None, "0", True, True, True, False),
+        (None, "1", True, False, True, False),
+    ],
+)
+def test_budget_uses_the_active_runner(
+    monkeypatch, configured, env, legacy, modern, speculative, expected
+):
+    config = SimpleNamespace(
+        reasoning_config=SimpleNamespace(enabled=True),
+        speculative_config=object() if speculative else None,
+    )
+    if configured is not None:
+        config.use_v2_model_runner = configured
+    if env is None:
+        monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", env)
+
+    def find_spec(name):
+        if name == "vllm.v1.worker.gpu_model_runner":
+            return object() if legacy else None
+        if name == "vllm.v1.worker.gpu.sample.thinking_budget" and modern:
+            return object()
+        raise ModuleNotFoundError(name)
+
+    monkeypatch.setattr(model_info.importlib.util, "find_spec", find_spec)
+    assert model_info.supports_thinking_token_budget(config) is expected
+
+
+@pytest.mark.parametrize(
     ("v2", "speculative", "sampler"),
     [
         (False, None, None),

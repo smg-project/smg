@@ -23,22 +23,26 @@ workers:
 script:
   # One open send a request: each step ends once a worker counted it, so
   # each decision finds every request placed before it in flight.
-  - send: { as: r0, open: true }
-  - send: { as: r1, open: true }
-  - send: { as: r2, open: true }
-  - send: { as: r3, open: true }
-  - send: { as: r4, open: true }
-  - send: { as: r5, open: true }
-  - send: { as: r6, open: true }
-  - send: { as: r7, open: true }
-  - send: { as: r8, open: true }
-  - send: { as: r9, open: true }
-  - send: { as: r10, open: true }
-  - send: { as: r11, open: true }
-  - send: { as: r12, open: true }
-  - send: { as: r13, open: true }
-  - send: { as: r14, open: true }
-  - send: { as: r15, open: true }
+  - send:
+      as: r0
+      open: true
+      path: /v1/completions
+      body: &completion { model: mock-model, prompt: hello, max_tokens: 4 }
+  - send: { as: r1, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r2, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r3, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r4, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r5, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r6, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r7, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r8, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r9, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r10, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r11, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r12, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r13, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r14, open: true, path: /v1/completions, body: *completion }
+  - send: { as: r15, open: true, path: /v1/completions, body: *completion }
   # Every request has its answer before the script ends: none stays open.
   - wait: { ms: 6500 }
 

@@ -824,6 +824,7 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         # Rust launcher reports it: the Router spells an older xgrammar's
         # structural tags in the older vocabulary.
         structural_tag_vocabulary_entry(serializable_args, grammar_backend)
+        serializable_args.pop("supports_thinking_token_budget", None)
         if (
             "thinking_token_budget" in sglang_scheduler_pb2.SamplingParams.DESCRIPTOR.fields_by_name
             and self._supports_thinking_token_budget

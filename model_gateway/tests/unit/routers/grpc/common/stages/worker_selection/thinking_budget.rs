@@ -263,6 +263,101 @@ async fn thinking_token_budget_requires_both_capable_workers_to_form_a_pair() {
 }
 
 #[test]
+fn shared_decodes_are_checked_once_for_budget_and_context_misses() {
+    use std::cell::Cell;
+
+    let role = |role, start| -> Arc<[Arc<dyn Worker>]> {
+        (0..32)
+            .map(|i| {
+                let url = format!("grpc://127.0.0.1:{}", start + i);
+                let labels = if role == Decode && i == 0 {
+                    UNLABELED
+                } else {
+                    CAPABLE
+                };
+                discovered_grpc_worker(&url, MODEL, role, Vllm, labels)
+            })
+            .collect()
+    };
+    let pairs = PdPairIndex::build(
+        role(Prefill, 9000),
+        role(Decode, 9100),
+        PdWire::Grpc,
+        Default::default(),
+    );
+    assert!(Arc::ptr_eq(&pairs.partners[0], &pairs.partners[31]));
+    let checked = Cell::new(0);
+    let membership = PairMembership {
+        wire: None,
+        accepts: &|worker| {
+            if *worker.worker_type() == Decode {
+                checked.set(checked.get() + 1);
+                // Only the first decode accepts the request, but it lacks a budget.
+                return !supports_thinking_budget(worker);
+            }
+            true
+        },
+        fallback_paired: false,
+    };
+    let failure = PairFailure {
+        role: WorkerRole::Prefill,
+        verdict: PlacementFailure::NoCandidates,
+    };
+    assert!(membership.lacks_thinking_budget(&pairs, &failure));
+    assert_eq!(checked.replace(0), 32);
+    membership
+        .check_context(&pairs, ContextRequirements::of_counts(32, 8), MODEL, true)
+        .unwrap();
+    assert_eq!(checked.get(), 31);
+}
+
+#[test]
+fn a_shared_partner_list_does_not_hide_a_capable_prefill_or_a_wider_window() {
+    use openai_protocol::model_card::ModelCard;
+    let worker = |url, role, labels, window| {
+        let w = discovered_grpc_worker(url, MODEL, role, Vllm, labels);
+        w.set_models(vec![ModelCard::new(MODEL).with_context_length(window)]);
+        w
+    };
+    for reverse in [false, true] {
+        let mut prefill = [
+            worker("grpc://legacy:8000", Prefill, UNLABELED, 128),
+            worker("grpc://short:8000", Prefill, CAPABLE, 16),
+            worker("grpc://wide:8000", Prefill, CAPABLE, 128),
+        ];
+        if reverse {
+            prefill.reverse();
+        }
+        let pairs = PdPairIndex::build(
+            Arc::from(prefill),
+            Arc::from([worker("grpc://decode:8000", Decode, CAPABLE, 64)]),
+            PdWire::Grpc,
+            Default::default(),
+        );
+        let membership = PairMembership {
+            wire: None,
+            accepts: &|_| true,
+            fallback_paired: false,
+        };
+        let failure = PairFailure {
+            role: WorkerRole::Prefill,
+            verdict: PlacementFailure::Unavailable,
+        };
+        assert!(!membership.lacks_thinking_budget(&pairs, &failure));
+        membership
+            .check_context(&pairs, ContextRequirements::of_counts(32, 64), MODEL, true)
+            .unwrap();
+        assert_eq!(
+            membership
+                .check_context(&pairs, ContextRequirements::of_counts(32, 65), MODEL, true)
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[test]
 fn a_moved_grpc_decode_must_enforce_the_built_thinking_budget() {
     for runtime in [Sglang, Vllm] {
         let decode = |advertised| {

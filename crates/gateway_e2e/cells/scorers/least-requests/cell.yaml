@@ -24,36 +24,41 @@ script:
   # 6,000 passes each: both stay in flight on `a`, where the first binding
   # holds them, for the cell's whole length.
   - send:
+      path: /v1/completions
       as: held
       count: 2
       open: true
       headers: { x-pin: a }
-      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 6000, prompt: hello }
   # The session `talk-1` goes to `b`, which holds no request, and stays in
   # flight there. So `b` holds one request in flight and one session.
   - send:
+      path: /v1/completions
       as: keyed
       open: true
       headers: { x-smg-routing-key: talk-1 }
-      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 6000, prompt: hello }
   # One pass each, sent one after the other: each finds two requests in
   # flight on `a`, and one on `b`.
   - send:
+      path: /v1/completions
       as: short
       count: 6
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   # Two more stay in flight on `b`, where the second binding holds them.
   - send:
+      path: /v1/completions
       as: held-on-b
       count: 2
       open: true
       headers: { x-pin: b }
-      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 6000, prompt: hello }
   # As `short`, but each finds two requests in flight on `a`, and three on `b`.
   - send:
+      path: /v1/completions
       as: later
       count: 6
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
 
 expect:
   # Round robin would take the workers in turn. A scorer that counted

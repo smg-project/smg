@@ -8,8 +8,9 @@ workers:
 script:
   # Until the load limit counts the worker: see the README (#11676).
   - send:
+      path: /v1/completions
       as: prime
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers
@@ -23,20 +24,23 @@ script:
   # Unmarked, band 0, so never held. 31 decode passes of 250 ms after
   # prefill: it runs about 7.75 s, and fills the load limit while it runs.
   - send:
+      path: /v1/completions
       as: ahead
       open: true
-      body: { model: mock-model, max_tokens: 32, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 32, prompt: hello }
   - until:
       report_read: { worker: a, running: 1 }
   # Unmarked too: placed at once beside `ahead`, answered in its own pass.
   - send:
+      path: /v1/completions
       as: unmarked
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   # Bulk, band -100: the queue's band, so it waits for `ahead` to end.
   - send:
+      path: /v1/completions
       as: bulk
       headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 2, prompt: hello }
 
 expect:
   - answers:
