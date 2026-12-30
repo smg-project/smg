@@ -493,6 +493,9 @@ const TOOLS_WRAPPER_SEGMENTS: usize = 2;
 const EMPTY_CALL_SEGMENTS: usize = 6;
 /// Segments per structured object argument (`<argument>...</argument>`).
 const OBJECT_ARG_SEGMENTS: usize = 7;
+/// Segments for a short (`<= 256` B) comma-free JSON-string tool-call argument
+/// (`6 + 7`, exact for one key and covering 9-segment raw JSON blocks).
+const ONE_KEY_STR_CALL_SEGMENTS: usize = 13;
 /// Flat allowance for a non-empty JSON-string tool-call argument (`6 + 7 * 2`,
 /// covering calls of up to 2 keys; calls with 3+ keys grow via `Vec` doubling).
 const NONEMPTY_STR_CALL_SEGMENTS: usize = 20;
@@ -501,7 +504,7 @@ const NONEMPTY_STR_CALL_SEGMENTS: usize = 20;
 /// directive, 2 for generation opener, 1 for prefill, 3 per plain non-assistant turn, 5/8
 /// per plain assistant turn (chat/thinking), plus `tool_bonus` (`+4` per named turn,
 /// extra content-array parts, `+3` + content + `+2` past 16 per tool result, `2` per
-/// wrapper, `6 + 7*n` per object call or `20` per non-empty string call, `+2` at `17+`).
+/// wrapper, `6` / `6 + 7*n` / `13` / `20` per tool call, `+2` at `17+`).
 fn raw_segment_estimate(
     messages: &[Value],
     directives: usize,
@@ -1823,6 +1826,8 @@ fn tool_calls_bonus(calls: &[Value], limit: usize) -> usize {
                         .is_some_and(|inner| inner.trim_matches(is_ws).is_empty())
                 {
                     EMPTY_CALL_SEGMENTS
+                } else if s.len() <= 256 && memchr::memchr(b',', s.as_bytes()).is_none() {
+                    ONE_KEY_STR_CALL_SEGMENTS
                 } else {
                     NONEMPTY_STR_CALL_SEGMENTS
                 }
