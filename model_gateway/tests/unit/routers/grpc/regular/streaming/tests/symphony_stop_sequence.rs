@@ -1,12 +1,3 @@
-//! A stop sequence of the request's that matched inside a call reaches Symphony as another
-//! finish than the model's stop: it never completes the call. The model's own stop closes a call
-//! where the table says it does (a stop row, or the tagged syntax's close at the stop); the stop
-//! sequence leaves the call cut, its bytes as the model wrote them, on every driver. The client's
-//! finish reason is the same either way. Which word ends the call (`CallEnd`), which no client
-//! reads, is pinned by the reader's tests. A stop sequence inside the thought rests there where
-//! the response's span says (`StopRest`, which a streamed request alone takes): the client reads
-//! the whole thought and the answer cut at the stop.
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -53,15 +44,10 @@ use crate::routers::grpc::{
     proto_wrapper::ProtoGenerateComplete,
     regular::{
         processor::ResponseProcessor,
-        symphony::{reasoning_open_for, Assignment, Reading, StopRest},
+        symphony::{asked, reasoning_open_for, Assignment, Reading, StopRest},
     },
 };
 
-/// A `lookup` call as a table writes it, ended by a stop: what the model wrote up to there
-/// (`prefix`), the text the request names as a stop sequence (`stop`), and what the model went
-/// on to write (`rest`). `closed` is the arguments a client reads when the model's own stop ends
-/// the output after `prefix`, `cut` when the stop sequence does; `closed_input` and `cut_input`
-/// are the whole Messages answer's `input` for each.
 struct StoppedCall {
     name: &'static str,
     format: fn() -> Format,
@@ -75,8 +61,6 @@ struct StoppedCall {
     cut_input: Value,
 }
 
-/// The `lookup` tool with its parameters declared, so that a tagged syntax writes a value as it
-/// arrives: `city` a string, `days` an integer.
 fn declared_tools() -> Arc<[Tool]> {
     serde_json::from_value::<Vec<Tool>>(json!([{
         "type": "function", "function": {
@@ -90,15 +74,13 @@ fn declared_tools() -> Arc<[Tool]> {
     .into()
 }
 
-/// MiniMax M3's template writes its separator before every tag.
 fn separated(text: &str) -> String {
     text.replace('<', &format!("{SEPARATOR}<"))
 }
 
 impl StoppedCall {
-    /// Muse Spark, whose stop row closes the call the model's stop finds open, the stop sequence
-    /// the next parameter's tag. The call is given as data, which closes its object at the end
-    /// of its text whatever ended it: the client reads the same arguments at either stop.
+    /// The call is given as data, which closes its object at the end of its text whatever ended it,
+    /// so the model's stop and the stop sequence give the same arguments.
     fn muse_spark() -> Self {
         Self {
             name: "muse_spark",
@@ -118,8 +100,6 @@ impl StoppedCall {
         }
     }
 
-    /// MiniMax M3, the stop sequence the next parameter's tag: the model's stop between two
-    /// parameters closes the object.
     fn minimax_m3_between_parameters() -> Self {
         Self {
             name: "minimax_m3 between parameters",
@@ -138,8 +118,6 @@ impl StoppedCall {
         }
     }
 
-    /// MiniMax M3, the stop sequence inside a parameter's value: the model's stop there closes
-    /// the string and the object, where the cut leaves no member whole.
     fn minimax_m3_inside_a_value() -> Self {
         Self {
             name: "minimax_m3 inside a value",
@@ -155,7 +133,6 @@ impl StoppedCall {
         }
     }
 
-    /// Every call the tests read.
     fn all() -> [Self; 3] {
         [
             Self::muse_spark(),
@@ -164,7 +141,6 @@ impl StoppedCall {
         ]
     }
 
-    /// The whole output the model wrote, the stop sequence in it.
     fn output(&self) -> String {
         format!("{}{}{}", self.prefix, self.stop, self.rest)
     }
@@ -182,28 +158,21 @@ impl StoppedCall {
     }
 }
 
-/// How the output ended.
 #[derive(Clone, Copy, Debug)]
 enum End {
-    /// The model's own stop after the prefix: the engine's `stop`, no stop sequence matched.
     ModelStop,
-    /// The gateway's stop decoder matched the request's stop sequence.
     DecoderMatched,
-    /// The engine matched the request's stop sequence and reports the string.
     EngineMatched,
-    /// The token limit cut the output after the prefix: the call a cut finds open.
     TokenLimit,
 }
 
 const ENDS: [End; 3] = [End::ModelStop, End::DecoderMatched, End::EngineMatched];
 
 impl End {
-    /// Whether a stop sequence ended the output.
     fn stop_sequence(self) -> bool {
         matches!(self, End::DecoderMatched | End::EngineMatched)
     }
 
-    /// The arguments a client reads for `call` ended this way.
     fn arguments(self, call: &StoppedCall) -> &'static str {
         match self {
             End::ModelStop => call.closed,
@@ -211,8 +180,6 @@ impl End {
         }
     }
 
-    /// The text the engine sends: the whole output where the gateway's decoder stops it, the
-    /// prefix where the model or the engine ended it there.
     fn engine_output(self, call: &StoppedCall) -> String {
         match self {
             End::DecoderMatched => call.output(),
@@ -220,12 +187,10 @@ impl End {
         }
     }
 
-    /// The stop sequence the request gives the gateway's decoder.
     fn decoder_stop(self, call: &StoppedCall) -> Option<&'static str> {
         matches!(self, End::DecoderMatched).then_some(call.stop)
     }
 
-    /// The matched stop the client is told.
     fn matched_stop(self, call: &StoppedCall) -> Value {
         match self {
             End::ModelStop | End::TokenLimit => Value::Null,
@@ -233,7 +198,6 @@ impl End {
         }
     }
 
-    /// The engine's finish reason.
     fn reason(self) -> &'static str {
         match self {
             End::TokenLimit => "length",
@@ -241,7 +205,6 @@ impl End {
         }
     }
 
-    /// The engine's Complete frame for this end.
     fn complete(self, call: &StoppedCall) -> proto::GenerateResponse {
         let mut frame = complete(0, self.reason());
         if let (End::EngineMatched, Some(proto::generate_response::Response::Complete(done))) =
@@ -252,7 +215,6 @@ impl End {
         frame
     }
 
-    /// What a stop of this kind does to the call, for an assertion's message.
     fn expected(self) -> &'static str {
         match self {
             End::ModelStop => "the model's stop closes the call",
@@ -262,8 +224,6 @@ impl End {
     }
 }
 
-/// The engine's frames for `call` ended as `end`: the prefix as one chunk, the rest (where the
-/// engine sends it) as another, then the engine's Complete when `completed`.
 fn frames(call: &StoppedCall, end: End, completed: bool) -> Vec<proto::GenerateResponse> {
     let output = end.engine_output(call);
     let (head, tail) = output.split_at(call.prefix.len());
@@ -277,7 +237,6 @@ fn frames(call: &StoppedCall, end: End, completed: bool) -> Vec<proto::GenerateR
     responses
 }
 
-/// The whole chat choice for `call` ended as `end`, read by the non-streaming driver.
 async fn whole_choice(call: &StoppedCall, end: End) -> ChatChoice {
     let output_ids: Vec<u32> = end.engine_output(call).chars().map(u32::from).collect();
     let complete = ProtoGenerateComplete::TokenSpeed(tokenspeed_proto::GenerateComplete {
@@ -309,7 +268,6 @@ async fn whole_choice(call: &StoppedCall, end: End) -> ChatChoice {
     choice
 }
 
-/// The chat stream's events for `call` ended as `end`.
 async fn streamed_chat(call: &StoppedCall, end: End) -> Vec<Value> {
     let (stream, server) = scripted_stream(frames(call, end, true), "0").await;
     let (tx, rx) = sse_channel();
@@ -338,8 +296,6 @@ async fn streamed_chat(call: &StoppedCall, end: End) -> Vec<Value> {
     events
 }
 
-/// The tool-call arguments of choice 0 as streamed, joined, the name of each call that started,
-/// and the finish chunk's reason and matched stop.
 fn streamed_call(events: &[Value]) -> (Vec<String>, String, String, Value) {
     let mut names = Vec::new();
     let mut arguments = String::new();
@@ -412,9 +368,8 @@ async fn a_whole_call_a_stop_sequence_ended_stays_cut_where_the_models_stop_clos
 async fn a_streamed_call_a_stop_sequence_ended_stays_cut_where_the_models_stop_closes_it() {
     for call in StoppedCall::all() {
         let name = call.name;
-        // What the client reads beside a call the token limit cut at the same place: a table may
-        // release text it held when a cut finds the call open (MiniMax M3's newline before the
-        // next tag, as a malformed run's text, which is content).
+        // A table may release text it held when a cut finds the call open, such as MiniMax M3's
+        // newline before the next tag.
         let beside_a_cut = chat_text(&streamed_chat(&call, End::TokenLimit).await, 0, "content");
         for end in ENDS {
             let events = streamed_chat(&call, end).await;
@@ -454,8 +409,6 @@ async fn a_streamed_call_a_stop_sequence_ended_stays_cut_where_the_models_stop_c
     }
 }
 
-/// A Messages stream's `tool_use` input as streamed, joined, and its stop reason and stop
-/// sequence.
 fn streamed_input(events: &[Value]) -> (String, Value, Value) {
     let input = events
         .iter()
@@ -473,9 +426,6 @@ fn streamed_input(events: &[Value]) -> (String, Value, Value) {
     )
 }
 
-/// The Messages stream ends at the engine's Complete or, where the gateway's decoder matched
-/// the stop sequence, also at the transport's end with no Complete: both ends read the stop as
-/// the stop it was.
 #[tokio::test]
 async fn a_streamed_message_call_a_stop_sequence_ended_stays_cut() {
     for call in StoppedCall::all() {
@@ -516,9 +466,6 @@ async fn a_streamed_message_call_a_stop_sequence_ended_stays_cut() {
     }
 }
 
-/// The whole Messages answer's `input` is the value the arguments' complete members make: a stop
-/// sequence between two parameters gives the members the model's stop does, one inside a value
-/// leaves that member out, where the model's stop closes the value.
 #[tokio::test]
 async fn a_whole_message_call_a_stop_sequence_ended_keeps_its_complete_members_alone() {
     for call in StoppedCall::all() {
@@ -592,8 +539,6 @@ const OPEN: u32 = 0x11_0000;
 const CLOSE: u32 = 0x11_0001;
 const MARKERS: [(&str, u32); 2] = [("<think>", OPEN), ("</think>", CLOSE)];
 
-/// The character tokenizer with the thought's two markers as one token each, so the thought's
-/// span stands in the output's ids, as it does for a model whose markers are one token each.
 #[derive(Default)]
 struct Marked {
     characters: CharacterTokenizer,
@@ -674,8 +619,6 @@ impl Tokenizer for Marked {
     }
 }
 
-/// A Qwen3 prompt that opened the thought, and an output whose thought holds the request's stop
-/// sequence, as does its answer.
 const OPENED: &str = "<|im_start|>assistant\n<think>\n";
 const STOP: &str = "STOP";
 const THOUGHT: &str = "weigh the STOP sign";
@@ -1084,7 +1027,6 @@ async fn each_chunks_score_list_scores_its_own_tokens_alone() {
             ..Default::default()
         }
     };
-    // A row goes out only on a token of its own chunk, through any stop.
     for (stop, chunks, expected) in [
         ("z", &[("a", "ab"), ("c", "c"), ("d", "d")][..], "acd"),
         (
@@ -1362,9 +1304,8 @@ async fn events_with_stop(
 async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
     use crate::rate_limit::{test_support::RecordingBackend, UsageSettlement};
 
-    // Rows with no second chunk count the prompt on the Complete alone. A
-    // Complete of 4 counts an end token trimmed past the stop, one of 2 lags
-    // the IDs. In the last three rows the stop's chunk reports one for its three.
+    // Rows with no second chunk count the prompt on the Complete alone. A Complete of 4 counts an
+    // end token trimmed past the stop, one of 2 lags the IDs.
     let frame = |text, completion_tokens, reasoning_tokens, prompt| sglang::GenerateResponse {
         response: Some(SchedulerEvent::Chunk(sglang::GenerateStreamChunk {
             token_ids: marked_ids(text),
@@ -1427,7 +1368,6 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
                 "chat={chat} {next:?} {complete}"
             );
             if chat {
-                // The role chunk shows the count the worker reported with it.
                 for event in &events[usize::from(reported != 3)..] {
                     let usage = &event["usage"];
                     assert_eq!(usage["completion_tokens"], 3, "{event}");
@@ -1436,7 +1376,6 @@ async fn a_local_stop_settles_completion_and_reasoning_from_the_same_chunk() {
                         "{event}"
                     );
                 }
-                // A Complete that counts no output past the stop settles the predictions too.
                 let [accepted, rejected] = if count <= 3 { [2, 1] } else { [0, 0] };
                 let details = &events.last().expect("usage")["usage"]["completion_tokens_details"];
                 assert_eq!(details["accepted_prediction_tokens"], accepted, "{next:?}");
@@ -1581,20 +1520,16 @@ fn a_local_stop_limits_the_logprob_rows_of_its_chunk() {
                 assert_eq!(row["top_logprobs"][0]["token"], expected);
             }
         };
-    // TokenSpeed's gRPC list, cut from a running list, counts only as the
-    // chunk's own run after the first chunk; every other wire scores its own
-    // chunk alone.
+    // TokenSpeed's gRPC list, cut from a running list, counts only as the chunk's own run after the
+    // first chunk; every other wire scores its own chunk alone.
     for (chunk, scored, running, own) in [
         ("cdef", "cdef", &[0, 1][..], &[0, 1][..]),
         ("cdef", "cdefg", &[0, 1], &[0, 1]),
         ("cdef", "def", &[], &[0]),
-        // The chunk's own run wins over a later row repeating one of its IDs.
         ("cdef", "cdefc", &[0, 1], &[0, 1]),
         ("cdef", "cf", &[], &[0]),
         ("cdef", "cbd", &[], &[2]),
         ("cdef", "cbe", &[], &[]),
-        // A last stop ID, the decoder's or the engine's alone, that no token of
-        // the chunk takes scored a stop the worker trimmed.
         ("cd", "dg", &[], &[0]),
         ("cd", "bdg", &[], &[1]),
         ("cd", "dh", &[], &[0]),
@@ -1885,7 +1820,6 @@ fn a_token_held_until_after_the_close_counts_at_the_token_that_releases_it() {
     }
 }
 
-/// A streamed Qwen3 message after `OPENED` with the one stop sequence.
 async fn marked_message(
     stop: &str,
     span: bool,
@@ -1957,4 +1891,651 @@ async fn a_streamed_message_reads_a_stop_inside_the_thought_as_thought_where_its
         assert_eq!(stop_reason, "stop_sequence", "{span:?}: {events:#?}");
         assert_eq!(stop_sequence, stop, "{span:?}: the stop the message names");
     }
+}
+
+/// A stop token arrives while the beginning of a resting stop string is held: what was held is
+/// the reply's, and under `no_stop_trim` the token's own text follows it.
+#[tokio::test]
+async fn a_stop_token_ends_a_rested_stream_with_what_its_stop_string_held() {
+    let token = u32::from('|');
+    let output = marked_ids("plan STOP</think>Hello ST|more");
+    let at = output
+        .iter()
+        .position(|&id| id == token)
+        .expect("the stop token");
+    for (visible, answer) in [(false, "Hello ST"), (true, "Hello ST|")] {
+        let mut spec = streaming_spec(OPENED, STOP, 0, 1);
+        spec.stop_token_ids = Some(vec![token]);
+        spec.no_stop_trim = visible;
+        for split in [3, at - 1, at, at + 1] {
+            let events = marked_chat(spec.clone(), &output, split).await;
+            let said = format!("no_stop_trim {visible}, split at {split}: {events:#?}");
+            assert_eq!(
+                chat_text(&events, 0, "reasoning_content"),
+                "plan STOP",
+                "{said}"
+            );
+            assert_eq!(chat_text(&events, 0, "content"), answer, "{said}");
+            let (_, _, finish, matched) = streamed_call(&events);
+            assert_eq!((finish.as_str(), matched), ("stop", Value::Null), "{said}");
+            let usage = &events.last().expect("usage chunk")["usage"];
+            assert_eq!(
+                usage["completion_tokens_details"]["reasoning_tokens"], 9,
+                "{said}"
+            );
+        }
+
+        let (head, tail) = output.split_at(at);
+        let frames = vec![
+            chunk_of_ids(0, head.to_vec()),
+            chunk_of_ids(0, tail.to_vec()),
+            complete(0, "stop"),
+        ];
+        let (stream, server) = scripted_stream(frames, "0").await;
+        let (tx, rx) = sse_channel();
+        let mut message = assigned_message(qwen3(CallSyntax::Json), OPENED, true);
+        message.stop_rest = Some(span_for(&message.symphony, STOP));
+        let stops = (
+            Some(StringOrArray::String(STOP.to_string())),
+            Some(vec![token]),
+            false,
+            visible,
+            false,
+        );
+        let result = processor()
+            .process_messages_streaming_chunks(
+                stream,
+                dispatch(),
+                Arc::new(Marked::default()),
+                stops,
+                message,
+                &tx,
+                None,
+            )
+            .await;
+        drop(tx);
+        let events = collect_events(rx).await;
+        server.abort();
+        assert!(result.is_ok(), "no_stop_trim {visible}: {result:?}");
+        let blocks = message_blocks(&events);
+        let text_of = |kind: &str| -> String {
+            blocks
+                .iter()
+                .filter(|(block, _, _)| block == kind)
+                .filter_map(|(_, _, body)| body.as_str())
+                .collect()
+        };
+        assert_eq!(text_of("thinking"), "plan STOP", "no_stop_trim {visible}");
+        assert_eq!(text_of("text"), answer, "no_stop_trim {visible}");
+        let (_, stop_reason, stop_sequence) = streamed_input(&events);
+        assert_eq!(
+            (stop_reason, stop_sequence),
+            (json!("end_turn"), Value::Null),
+            "no_stop_trim {visible}: {events:#?}"
+        );
+    }
+}
+
+/// What a run of events says, however the engine cut its text into events.
+#[derive(Debug, Default, PartialEq)]
+struct Heard {
+    content: String,
+    reasoning: String,
+    /// Each call's index, name, arguments, source bytes and end.
+    calls: Vec<(u32, String, String, String, String)>,
+    marks: Vec<(String, String)>,
+    order: Vec<String>,
+    tokens: [u32; 4],
+    finish: String,
+}
+
+impl Heard {
+    /// What the output says whatever deltas brought it: an engine says some things once a read.
+    fn of_any_deltas(self) -> impl PartialEq + std::fmt::Debug {
+        let mut marks = std::collections::BTreeMap::<String, String>::new();
+        for (kind, text) in self.marks {
+            marks.entry(kind).or_default().push_str(&text);
+        }
+        (
+            self.content,
+            self.reasoning,
+            self.calls,
+            marks,
+            self.tokens,
+            self.finish,
+        )
+    }
+}
+
+fn heard(events: &[Event<'_>]) -> Heard {
+    let mut heard = Heard::default();
+    let count = |tokens: Option<u32>| tokens.expect("a counted text");
+    for event in events {
+        let kind = match event {
+            Event::Content(text) => {
+                heard.content.push_str(&text.text);
+                heard.tokens[0] += count(text.tokens);
+                "content".to_string()
+            }
+            Event::Reasoning(text) => {
+                heard.reasoning.push_str(&text.text);
+                heard.tokens[1] += count(text.tokens);
+                "reasoning".to_string()
+            }
+            Event::ReasoningStart => "thought opens".to_string(),
+            Event::ReasoningEnd => "thought closes".to_string(),
+            Event::ToolCallStart {
+                index,
+                name,
+                source,
+                ..
+            } => {
+                heard.calls.push((
+                    *index,
+                    name.clone(),
+                    String::new(),
+                    source.text.to_string(),
+                    String::new(),
+                ));
+                heard.tokens[2] += count(source.tokens);
+                "call".to_string()
+            }
+            Event::ToolCallArguments {
+                index,
+                json,
+                source,
+            } => {
+                let at = heard.calls.iter().rposition(|call| call.0 == *index);
+                let at = at.unwrap_or_else(|| {
+                    heard.calls.push((
+                        *index,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    ));
+                    heard.calls.len() - 1
+                });
+                heard.calls[at].2.push_str(json);
+                heard.calls[at].3.push_str(&source.text);
+                heard.tokens[2] += count(source.tokens);
+                "call".to_string()
+            }
+            Event::ToolCallEnd {
+                index,
+                source,
+                ended,
+            } => {
+                let at = heard.calls.iter().rposition(|call| call.0 == *index);
+                let at = at.unwrap_or_else(|| {
+                    heard.calls.push((
+                        *index,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                    ));
+                    heard.calls.len() - 1
+                });
+                heard.calls[at].3.push_str(&source.text);
+                heard.calls[at].4 = format!("{ended:?}");
+                heard.tokens[2] += count(source.tokens);
+                "call".to_string()
+            }
+            Event::Dropped { text, why } => {
+                heard.tokens[3] += count(text.tokens);
+                let kind = format!("dropped {why:?}");
+                match heard.marks.last_mut() {
+                    Some((last, held)) if *last == kind => held.push_str(&text.text),
+                    _ => heard.marks.push((kind.clone(), text.text.to_string())),
+                }
+                kind
+            }
+            Event::Malformed { text, why } => {
+                heard.tokens[3] += count(text.tokens);
+                let kind = format!("malformed {why:?}");
+                match heard.marks.last_mut() {
+                    Some((last, held)) if *last == kind => held.push_str(&text.text),
+                    _ => heard.marks.push((kind.clone(), text.text.to_string())),
+                }
+                kind
+            }
+            Event::Finish {
+                reason,
+                tool_calls,
+                reasoning_tokens,
+            } => {
+                heard.finish = format!("{reason:?} {tool_calls} {reasoning_tokens}");
+                "finish".to_string()
+            }
+        };
+        if heard.order.last() != Some(&kind) {
+            heard.order.push(kind);
+        }
+    }
+    heard
+}
+
+fn span_of(id: u32, text: &str, continued: bool) -> [symphony::TokenSpan; 1] {
+    [symphony::TokenSpan {
+        token_id: id,
+        start: 0,
+        end: text.len(),
+        continued,
+    }]
+}
+
+/// Over generated replies on every table that bounds its thoughts, an engine given the stop
+/// strings reads each token as the stop decoder with its own parser and an engine behind it do,
+/// and reads the same from deltas of several tokens.
+#[test]
+fn an_engine_given_the_stops_reads_as_the_decoder_and_its_own_parser_did() {
+    use symphony::{
+        formats::Table, Declared, Engine, EngineFinish, Event, Events, Input, Parser, StopStrings,
+    };
+
+    const CASES: usize = 3_000;
+
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut below = |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % bound as u64) as usize
+    };
+    let (mut tables, mut rested, mut stopped, mut late, mut shown) = (0, 0, 0, 0, 0);
+    let mut read_ahead = 0;
+    for (table, odd) in Table::ALL
+        .into_iter()
+        .flat_map(|table| [(table, false), (table, true)])
+    {
+        let shared = table.shared();
+        let Some((open, _)) = shared.thought_opener_and_close() else {
+            continue;
+        };
+        // With a marker that ends as the opener begins, where the engine stands cannot say what
+        // an opener is, and a copy of it reads ahead.
+        let base = if odd {
+            Arc::new(
+                (*shared)
+                    .clone()
+                    .ignores("odd", &format!("!{}", &open[..1])),
+            )
+        } else {
+            Arc::clone(&shared)
+        };
+        let (open, close) = base.thought_opener_and_close().expect("the pair");
+        tables += usize::from(!odd);
+        let markers: Vec<String> = base.terminal_texts().map(str::to_owned).collect();
+        let tokenizer: Arc<dyn Tokenizer> =
+            Arc::new(character_tokenizer::MarkerTokens::new(markers.clone()));
+        let read = Reading(Arc::clone(&base), false);
+        let last = |text: &str| text[text.len() - 1..].to_string();
+        let mut pieces: Vec<String> = markers.clone();
+        for _ in 0..2 {
+            pieces.extend([open.to_string(), close.to_string()]);
+        }
+        pieces.extend([
+            open[..1].to_string(),
+            open[..2].to_string(),
+            open[1..].to_string(),
+            open[..open.len() - 1].to_string(),
+            last(open),
+            close[..2].to_string(),
+            close[..close.len() - 1].to_string(),
+            last(close),
+        ]);
+        pieces.extend(
+            [
+                "plan ",
+                "answer ",
+                "STOP",
+                "ST",
+                "OP",
+                "END",
+                "\n",
+                " ",
+                "x",
+                "y",
+                "é",
+                r#"{"name":"lookup","arguments":{"city":""#,
+                r#""}}"#,
+                r#"{"name": "lookup", "arguments": {"days": 3}}"#,
+            ]
+            .map(str::to_string),
+        );
+        let stops: Vec<String> = [
+            "STOP".to_string(),
+            "END".to_string(),
+            "x".to_string(),
+            "an".to_string(),
+            "é".to_string(),
+            "OP\n".to_string(),
+            "\n\n".to_string(),
+            "xx".to_string(),
+            // Stops that share bytes with the opener or the close.
+            open[..1].to_string(),
+            open[..2].to_string(),
+            open[1..open.len() - 1].to_string(),
+            format!("{}x", last(open)),
+            format!("x{}", &open[..1]),
+            format!("y{}", &open[..2]),
+            format!(" {}", &open[..open.len() - 1]),
+            format!("{}END", last(open)),
+            close[..2].to_string(),
+            format!("{}x", last(close)),
+            // Stops that run from a marker's end, or over a whole marker, into the opener.
+            format!("{}{}", last(&markers[2]), &open[..1]),
+            format!("{}\n{}", last(open), &open[..2]),
+            format!("{}{}", markers[2], &open[..1]),
+            format!("l{}", &open[..1]),
+        ]
+        .to_vec();
+        let prompts = [
+            String::new(),
+            format!("{open}\n"),
+            "<|im_start|>assistant\n".to_string(),
+        ];
+        for case in 0..CASES {
+            let mut chosen = vec![stops[below(stops.len())].clone()];
+            if below(4) == 0 {
+                chosen.push(stops[below(stops.len())].clone());
+            }
+            let visible = below(5) == 0;
+            let prompt = &prompts[below(prompts.len())];
+            let tools = (below(2) == 0).then(declared_tools);
+            let no_reasoning = below(4) == 0;
+            let min_tokens = below(5) as u32;
+            let finish = if below(2) == 0 {
+                EngineFinish::Length
+            } else {
+                EngineFinish::Stop
+            };
+            let mut text = String::new();
+            let mut ids = Vec::new();
+            for _ in 0..=below(28) {
+                let piece = &pieces[below(pieces.len())];
+                text.push_str(piece);
+                if below(3) == 0 {
+                    ids.extend(piece.chars().map(u32::from));
+                } else {
+                    ids.extend(tokenizer.encode(piece, false).expect("ids").token_ids());
+                }
+            }
+            let request = StringOrArray::Array(chosen.clone());
+            let decoder = |stops: Option<&StringOrArray>| {
+                utils::create_stop_decoder(&tokenizer, stops, None, false, visible, false)
+            };
+            let Some(rest) = StopRest::prepare(
+                Some(&read),
+                Some(reasoning_open_for(&read, prompt, false)),
+                || false,
+                true,
+                prompt,
+                false,
+                &decoder(Some(&request)),
+            ) else {
+                continue;
+            };
+            rested += 1;
+            read_ahead += usize::from(odd);
+            shown += usize::from(no_reasoning);
+            let said = |step: &dyn std::fmt::Debug| {
+                format!(
+                    "{} case {case}, {step:?}: {text:?} as {ids:?}, stops {chosen:?} visible {visible}, prompt {prompt:?}, min_tokens {min_tokens}, tools {}, no_reasoning {no_reasoning}, {finish:?}",
+                    table.name(),
+                    tools.is_some(),
+                )
+            };
+            let variant = asked(Arc::clone(&base), tools.is_none(), no_reasoning);
+            let declared = Declared::shared(tools.clone().unwrap_or_default());
+            let replayed = base.replay(prompt);
+            let engine = || {
+                let mut engine = Engine::shared(Arc::clone(&variant), declared.clone());
+                let mut out = Events::new();
+                let prompt = Input::Prompt {
+                    token_ids: &[],
+                    text: replayed,
+                };
+                (
+                    engine.feed(prompt, &mut out).map(|()| engine),
+                    out.into_owned().drain(),
+                )
+            };
+            let strings = if visible {
+                StopStrings::new(&base, &[], &chosen)
+            } else {
+                StopStrings::new(&base, &chosen, &[])
+            }
+            .after(min_tokens);
+            assert!(strings.rest_in_thoughts());
+
+            let mut waiting = decoder(Some(&request));
+            rest.apply(&mut waiting, tools.clone(), min_tokens);
+            let (behind, _) = engine();
+            let mut behind = behind.expect("the prompt");
+            let mut plain = decoder(None);
+            let mut given = {
+                let mut engine =
+                    Engine::shared(Arc::clone(&variant), declared.clone()).stopping_at(&strings);
+                let mut out = Events::new();
+                let prompt = Input::Prompt {
+                    token_ids: &[],
+                    text: replayed,
+                };
+                engine.feed(prompt, &mut out).expect("the prompt");
+                engine
+            };
+            let (mut was, mut is): (Vec<Event<'static>>, Vec<Event<'static>>) =
+                (Vec::new(), Vec::new());
+            let mut ended = false;
+            for (at, &id) in ids.iter().enumerate() {
+                let mut released = String::new();
+                let a = waiting
+                    .process_token_into(id, &mut released)
+                    .expect("the decoder's step")
+                    .stopped();
+                let mut out = Events::new();
+                let delta = Input::Delta {
+                    token_ids: &[id],
+                    text: &released,
+                    spans: &span_of(id, &released, false),
+                };
+                behind.feed(delta, &mut out).expect("a delta");
+                let stepped_was = out.into_owned().drain();
+
+                let mut decoded = String::new();
+                let b = plain
+                    .process_token_into(id, &mut decoded)
+                    .expect("the plain decoder's step")
+                    .stopped();
+                assert!(!b, "{}", said(&at));
+                let mut out = Events::new();
+                let delta = Input::Delta {
+                    token_ids: &[id],
+                    text: &decoded,
+                    spans: &span_of(id, &decoded, false),
+                };
+                given.feed(delta, &mut out).expect("a delta");
+                let stepped_is = out.into_owned().drain();
+
+                assert_eq!(
+                    (
+                        heard(&stepped_was),
+                        a,
+                        waiting.matched_stop(),
+                        waiting.tokens_resolved()
+                    ),
+                    (
+                        heard(&stepped_is),
+                        given.stopped_at().is_some(),
+                        given.stopped_at(),
+                        given.tokens_resolved().expect("an engine with stops")
+                    ),
+                    "{}",
+                    said(&at)
+                );
+                late += usize::from(waiting.tokens_resolved() < at + 1);
+                was.extend(stepped_was);
+                is.extend(stepped_is);
+                if a {
+                    ended = true;
+                    break;
+                }
+            }
+            let last_id = ids.last().copied().unwrap_or(0);
+            let (mut tail_was, mut tail_is) = (String::new(), String::new());
+            if !ended {
+                waiting
+                    .finish_into(&mut tail_was)
+                    .expect("the decoder's end");
+                plain
+                    .finish_into(&mut tail_is)
+                    .expect("the plain decoder's end");
+            }
+            let (span_was, span_is) = (
+                span_of(last_id, &tail_was, true),
+                span_of(last_id, &tail_is, true),
+            );
+            let (mut end_was, mut end_is) = (Events::new(), Events::new());
+            if !ended {
+                if !tail_was.is_empty() {
+                    let delta = Input::Delta {
+                        token_ids: &[],
+                        text: &tail_was,
+                        spans: &span_was,
+                    };
+                    behind.feed(delta, &mut end_was).expect("the tail");
+                }
+                if !tail_is.is_empty() {
+                    let delta = Input::Delta {
+                        token_ids: &[],
+                        text: &tail_is,
+                        spans: &span_is,
+                    };
+                    given.feed(delta, &mut end_is).expect("the tail");
+                }
+                given.settle_stops(&mut end_is);
+            }
+            assert_eq!(
+                (waiting.matched_stop(), waiting.tokens_resolved()),
+                (
+                    given.stopped_at(),
+                    given.tokens_resolved().expect("an engine with stops")
+                ),
+                "{}",
+                said(&"the end")
+            );
+            let driver_finish = if waiting.matched_stop().is_some() {
+                EngineFinish::Other("stop".to_string())
+            } else {
+                finish.clone()
+            };
+            behind
+                .feed(
+                    Input::End {
+                        finish: driver_finish,
+                    },
+                    &mut end_was,
+                )
+                .expect("the end");
+            given
+                .feed(
+                    Input::End {
+                        finish: finish.clone(),
+                    },
+                    &mut end_is,
+                )
+                .expect("the end");
+            let (end_was, end_is) = (end_was.into_owned().drain(), end_is.into_owned().drain());
+            assert_eq!(
+                heard(&end_was),
+                heard(&end_is),
+                "{}",
+                said(&"the end's events")
+            );
+            was.extend(end_was);
+            is.extend(end_is);
+            assert_eq!(heard(&was), heard(&is), "{}", said(&"the whole output"));
+            stopped += usize::from(waiting.matched_stop().is_some());
+
+            // The same tokens in deltas of several: the same output, stop and settled tokens.
+            let mut plain = decoder(None);
+            let mut several =
+                Engine::shared(Arc::clone(&variant), declared.clone()).stopping_at(&strings);
+            let mut whole: Vec<Event<'static>> = Vec::new();
+            let mut out = Events::new();
+            let prompt = Input::Prompt {
+                token_ids: &[],
+                text: replayed,
+            };
+            several.feed(prompt, &mut out).expect("the prompt");
+            drop(out);
+            let mut rest_ids = ids.as_slice();
+            while !rest_ids.is_empty() && several.stopped_at().is_none() {
+                let (delta_ids, after) = rest_ids.split_at((1 + below(6)).min(rest_ids.len()));
+                rest_ids = after;
+                let mut delta = String::new();
+                let mut spans = Vec::new();
+                for &id in delta_ids {
+                    let start = delta.len();
+                    plain.process_token_into(id, &mut delta).expect("a token");
+                    spans.push(symphony::TokenSpan {
+                        token_id: id,
+                        start,
+                        end: delta.len(),
+                        continued: false,
+                    });
+                }
+                let mut out = Events::new();
+                let input = Input::Delta {
+                    token_ids: delta_ids,
+                    text: &delta,
+                    spans: &spans,
+                };
+                several.feed(input, &mut out).expect("a delta");
+                whole.extend(out.into_owned().drain());
+            }
+            let mut tail = String::new();
+            if several.stopped_at().is_none() {
+                plain.finish_into(&mut tail).expect("the end");
+            }
+            let span = span_of(last_id, &tail, true);
+            let mut out = Events::new();
+            if !tail.is_empty() {
+                let input = Input::Delta {
+                    token_ids: &[],
+                    text: &tail,
+                    spans: &span,
+                };
+                several.feed(input, &mut out).expect("the tail");
+            }
+            let end = Input::End {
+                finish: finish.clone(),
+            };
+            several.feed(end, &mut out).expect("the end");
+            whole.extend(out.into_owned().drain());
+            assert_eq!(
+                heard(&whole).of_any_deltas(),
+                heard(&is).of_any_deltas(),
+                "{}",
+                said(&"in deltas of several tokens")
+            );
+            assert_eq!(
+                (several.stopped_at(), several.tokens_resolved()),
+                (given.stopped_at(), given.tokens_resolved()),
+                "{}",
+                said(&"in deltas of several tokens")
+            );
+        }
+    }
+    assert_eq!(
+        tables, 20,
+        "the tables whose thoughts one opener and one close bound"
+    );
+    assert!(rested > 30_000, "{rested} cases rested their stops");
+    assert!(read_ahead > 30_000, "{read_ahead} of them by reading ahead");
+    assert!(stopped > 5_000, "{stopped} cases stopped");
+    assert!(late > 5_000, "{late} steps left a token unsettled");
+    assert!(shown > 5_000, "{shown} cases showed the thought as content");
 }

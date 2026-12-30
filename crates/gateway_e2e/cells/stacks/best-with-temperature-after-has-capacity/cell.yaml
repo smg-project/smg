@@ -1,4 +1,4 @@
-shows: Under has-capacity and best-with-temperature the worker at the overload threshold is never drawn though its queue holds no tokens, and the two kept are both drawn.
+shows: Under has-capacity and best-with-temperature the worker at the load limit is never drawn though its queue holds no tokens, and the two kept are both drawn.
 
 workers:
   - name: a
@@ -7,7 +7,7 @@ workers:
 
 script:
   # `b` states no queued tokens, `a` one million and `c` two million.
-  # `b`'s eight waiting reach the default overload threshold.
+  # `b`'s eight waiting reach the spec's load limit.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8, num_waiting_uncached_tokens: 0 } }
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }

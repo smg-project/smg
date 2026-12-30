@@ -1,5 +1,3 @@
-//! JSON for hosts that expose sampled decisions outside the control call.
-
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -52,18 +50,8 @@ fn stated(value: Value) -> Value {
 }
 
 impl DecisionRecord {
-    /// Uses the contract's `DecisionRecord` field and enum names at every level. Plan, profile
-    /// and stage names require a matching generation and binding ([`Self::names`]). Missing
-    /// options and unrecorded fields are omitted. Zero, `false` and empty lists remain.
-    ///
-    /// To preserve precision, 64-bit integers are decimal strings. Narrower integers and finite
-    /// scores are numbers. A nonfinite score leaves its row intact without `score`. Time is in
-    /// wall-clock microseconds since the Unix epoch.
-    ///
-    /// The trace writes `shadow_target` as `shadow_pick`. JSON omits the unsampled decode
-    /// shadow fields, `request_id` and `gateway_id`. Extra fields are the binding's `shadow`,
-    /// a shed's `side` when named (`prefill` or `decode`) and host addresses when available
-    /// (`url` for targets and top rows, `decode_url` for a pair's decode worker).
+    /// 64-bit integers are decimal strings to preserve precision. Time is in wall-clock
+    /// microseconds since the Unix epoch.
     #[must_use]
     pub fn json(&self, engine: &Engine, url: &dyn Fn(WorkerId) -> Option<String>) -> Value {
         let trace = self.decision.trace();

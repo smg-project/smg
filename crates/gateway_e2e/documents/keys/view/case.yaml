@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "view.max_report_age_ms"
+  - "unknown field `max_report_age_ms`"

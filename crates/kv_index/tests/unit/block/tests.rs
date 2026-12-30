@@ -6,7 +6,6 @@ fn streaming_content_hash(token_ids: &[u32]) -> ContentHash {
     ContentHash(streaming_hash(token_ids, XXH3_SEED))
 }
 
-/// The streaming hasher under `seed`, fed each id's little-endian bytes.
 fn streaming_hash(token_ids: &[u32], seed: u64) -> u64 {
     use std::hash::Hasher;
     let mut hasher = xxhash_rust::xxh3::Xxh3::with_seed(seed);
@@ -16,10 +15,6 @@ fn streaming_hash(token_ids: &[u32], seed: u64) -> u64 {
     hasher.finish()
 }
 
-/// A target of another byte order hashes a copy of the block. That copy
-/// gives the streaming hasher's digest, and so the digest of the block
-/// hashed in place, at every length across its three stack buffers and
-/// its heap copy.
 #[test]
 fn a_copied_blocks_hash_is_the_hash_of_the_block_in_place() {
     let tokens: Vec<u32> = (0..300).map(|i| i * 7919 + 3).collect();
@@ -50,9 +45,6 @@ fn content_hash_matches_streaming_hasher() {
         state ^= state << 17;
         state
     };
-    // Every length through each regime of the hash: up to 16 bytes, up
-    // to 128, up to 240 and beyond. On a target of another byte order
-    // they also cross every bound of its copy (32, 64 and 256 tokens).
     for len in 0..=300usize {
         let tokens: Vec<u32> = (0..len).map(|_| (next() % 160_000) as u32).collect();
         assert_eq!(

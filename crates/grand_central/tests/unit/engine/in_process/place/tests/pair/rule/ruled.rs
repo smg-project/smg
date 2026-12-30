@@ -1,12 +1,3 @@
-//! When none of the first decision's targets can be used, `hold_to_rule` restricts
-//! later decisions to workers the route accepts. After a miss, the call checks each
-//! list against the rule at most once. It releases both sides of a failed pick before
-//! checking the lists, so a panic there cannot strand a lease.
-//!
-//! The classic gateway filters before selection for both pairs and single requests.
-//! It counts available workers that pass the rule. See `rows` for which first
-//! saturation sheds survive filtering and `waits` for the order of capacity checks.
-
 use super::*;
 
 fn both_given_up(prefill: WorkerId, decode: WorkerId) -> [(String, WorkerId); 4] {
@@ -60,8 +51,6 @@ fn the_one_pair_a_rule_takes_in_two_long_lists_is_found_by_the_second_decision()
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Excluding the prefill below threshold leaves only an overloaded prefill.
-/// This binding and the classic gateway both allow fallback here.
 #[test]
 fn a_pair_is_placed_on_the_rules_prefill_though_it_is_overloaded() {
     let (engine, heard) = paired(false);
@@ -87,7 +76,6 @@ fn a_pair_is_placed_on_the_rules_prefill_though_it_is_overloaded() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// As in the classic gateway, skip tried prefills only while another accepted one is open.
 #[test]
 fn a_pair_is_placed_on_the_rules_prefill_though_an_earlier_attempt_tried_it() {
     let (engine, heard) = paired(false);
@@ -117,8 +105,6 @@ fn a_pair_is_placed_on_the_rules_prefill_though_an_earlier_attempt_tried_it() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// With no accepted decode, the extra decision gets just the accepted prefills.
-/// Its shed leaves the rule's answer intact here.
 #[test]
 fn a_pair_whose_rule_takes_no_worker_of_a_list_is_shed_under_its_name() {
     let (engine, heard) = paired(false);
@@ -157,7 +143,6 @@ fn a_pair_whose_rule_takes_no_worker_of_a_list_is_shed_under_its_name() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// One limit read per decision on a single prefill lets the test fault the second decision.
 #[derive(Debug)]
 struct FailsBehind(Cell<usize>);
 
@@ -174,7 +159,6 @@ impl PairAdmission for FailsBehind {
     }
 }
 
-/// A fault in the extra decision overrides the rule's shed.
 #[test]
 fn a_decision_more_that_panics_is_the_calls_refusal() {
     let (engine, _) = paired(false);
@@ -202,7 +186,6 @@ fn a_decision_more_that_panics_is_the_calls_refusal() {
     assert_eq!(engine.faults(), 1);
 }
 
-/// With an accepted worker on each side, the decision owns the partner check.
 #[test]
 fn a_rule_whose_workers_do_not_pair_is_answered_by_the_decision() {
     let (engine, _) = paired(false);
@@ -228,8 +211,6 @@ fn a_rule_whose_workers_do_not_pair_is_answered_by_the_decision() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Without a health filter, three unready prefills could exhaust the attempts.
-/// The first decision triggers list checks even though the rule refused no pick.
 #[test]
 fn a_pair_whose_first_picks_are_not_ready_is_held_to_the_rules_workers() {
     let (engine, heard) = paired(false);
@@ -282,8 +263,6 @@ fn a_held_pair_whose_prefills_are_at_their_limit_answers_the_word_its_caller_wai
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// With shedding enabled, the only accepted decode is overloaded. As in the gateway,
-/// this leaves no open partner to justify waiting for prefill capacity.
 #[test]
 fn a_held_pair_whose_decode_is_overloaded_is_shed_ahead_of_its_prefills_limit() {
     let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
@@ -316,8 +295,6 @@ fn a_held_pair_whose_decode_is_overloaded_is_shed_ahead_of_its_prefills_limit() 
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// When recording a prompt's destination, the decision checks targets itself.
-/// The walk reuses those answers, including refusals that constrain later decisions.
 #[test]
 fn a_pair_whose_decision_asks_the_rule_itself_is_held_to_the_rules_workers() {
     let mut document = PolicySpec::pair_presets("cache_aware", "cache_aware").expect("presets");
@@ -343,7 +320,6 @@ fn a_pair_whose_decision_asks_the_rule_itself_is_held_to_the_rules_workers() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Ask only about workers at the caller's places. An out-of-range place names no worker.
 #[test]
 fn the_rule_is_asked_among_the_places_a_pairs_caller_states() {
     let (engine, _) = paired(false);
@@ -409,7 +385,6 @@ fn three_lists_with_no_item_are_held_to_the_rules_workers_as_their_pair() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// With no rule, later decisions still use whole lists here, without enumerating places.
 #[test]
 fn a_pair_that_states_no_rule_keeps_no_places() {
     let lists = Lists::of(3, 2);
@@ -424,8 +399,6 @@ fn a_pair_that_states_no_rule_keeps_no_places() {
     assert_eq!((prefills, decodes), (None, None));
 }
 
-/// Without a health filter both later decisions pick the unready prefill.
-/// The rule sees that worker only in the list check.
 #[test]
 fn a_pairs_lists_are_asked_of_the_rule_once_a_call() {
     let (engine, _heard) = paired(false);
@@ -449,8 +422,6 @@ fn a_pairs_lists_are_asked_of_the_rule_once_a_call() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Refuse the last prefill only on its first pick. A third decision on whole lists
-/// would try a different, refused prefill.
 #[test]
 fn a_held_pairs_third_decision_is_held_to_the_rules_workers_too() {
     let (engine, _heard) = paired(false);
@@ -499,7 +470,6 @@ fn a_pairs_rule_that_panics_at_a_list_leaves_no_lease_behind() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// The idle decode has no partner but blocks overload fallback until the rule excludes it.
 #[test]
 fn a_pair_shed_by_its_first_decision_is_decided_again_among_the_rules_workers() {
     let (engine, heard) = paired(false);
@@ -540,8 +510,6 @@ fn a_pair_shed_under_no_rule_keeps_its_shed() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Keeping the idle decode blocks fallback. Neither prefill has an open partner,
-/// so the classic gateway also judges the decode side before checking prefill capacity.
 #[test]
 fn a_pair_shed_twice_does_not_wait_for_its_prefills_limit() {
     let (engine, heard) = paired(false);
@@ -572,8 +540,6 @@ fn a_pair_shed_twice_does_not_wait_for_its_prefills_limit() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Here the extra decision leaves the first `NoEndpoints` intact except for its side.
-/// With no accepted decode, the gateway checks all decodes and finds one below threshold.
 #[test]
 fn a_pair_shed_with_no_endpoint_whose_rule_takes_no_worker_of_a_list_keeps_its_shed() {
     let (engine, heard) = paired(false);
@@ -609,7 +575,6 @@ fn a_pair_shed_with_no_endpoint_whose_rule_takes_no_worker_of_a_list_keeps_its_s
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// With a worker accepted on each side, the held decision supersedes the first shed.
 #[test]
 fn a_pair_shed_whose_rules_workers_do_not_pair_is_answered_by_the_decision() {
     let (engine, _) = paired(false);
@@ -634,13 +599,10 @@ fn a_pair_shed_whose_rules_workers_do_not_pair_is_answered_by_the_decision() {
         panic!("a shed");
     };
     assert_eq!((reason, emptied_by), (ShedReason::NoEndpoints, "partnered"));
-    // Both sheds name the same reason and stage here. See `rows` for cases where they differ.
     assert_eq!(asked.get(), 3, "the two lists, once");
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Without a health filter two unready picks exhaust the remaining attempts,
-/// even though the rule also accepts a ready prefill.
 #[test]
 fn a_held_pairs_call_makes_three_decisions() {
     let (engine, heard) = paired(false);

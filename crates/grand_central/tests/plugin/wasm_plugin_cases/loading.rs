@@ -1,7 +1,3 @@
-//! What loads and what is refused: the guests' canonical layout, both worlds,
-//! the imports and exports a load turns away, the ABI's pin and range, and
-//! the sandbox's caps on memory and tables.
-
 use std::sync::Arc;
 
 use smg_grand_central::{
@@ -18,12 +14,8 @@ use crate::{
     the_close_rebuilt, tried, INIT_FRAME, TRIES,
 };
 
-/// Loads `spec` and returns what the load said. Its `init` ends at a
-/// deadline on the wall clock, so a runner that holds the loading thread for
-/// the init frame has the host end an `init` that did nothing. Such a load
-/// is made again, [`TRIES`] loads at most: its thread was off the CPU half
-/// the frame. A guest that spends the frame itself has the CPU, and its load
-/// ends here as it did.
+/// A load whose `init` was interrupted while its thread was off the CPU for half the init frame or
+/// more is made again, at most `TRIES` loads.
 fn load_unheld(runtime: &Arc<Runtime>, spec: PluginSpec) -> Result<Arc<Plugin>, LoadError> {
     let mut loads = 0;
     loop {
@@ -114,10 +106,8 @@ fn a_component_of_another_world_has_no_policy_world() {
 
 #[test]
 fn a_component_with_an_async_export_is_refused_at_its_compile() {
-    // The runtime's own engine keeps no state for concurrent calls, so a
-    // component that needs the async component support does not compile. An
-    // engine that kept it would compile this one, and the loader would
-    // refuse it later, for having no policy world.
+    // The runtime's engine keeps no state for concurrent calls, so a component needing async
+    // component support fails to compile.
     let needs_it = wat::parse_str(
         r#"(component
             (core module $m
@@ -136,8 +126,6 @@ fn a_component_with_an_async_export_is_refused_at_its_compile() {
 #[test]
 fn the_abi_pin_the_memory_floor_the_init_failure_and_bad_bytes_are_refused() {
     let runtime = runtime();
-    // A spec that pins the minor under the floor, over a module of today's:
-    // the refusal names the module's version beside the pin.
     let mut pinned = spec("pinned", guest::record_guest(), mode::LEAST_IN_FLIGHT);
     pinned.abi = Some(Abi::V1_2);
     let err = Plugin::load(&runtime, pinned).expect_err("refused");
@@ -224,9 +212,6 @@ fn the_memory_cap_is_the_specs_and_a_growth_past_it_traps() {
     );
 }
 
-/// The sandbox is one linear memory under the cap and tables of a bounded
-/// size: a second memory is refused at instantiation, a table grown past the
-/// cap traps.
 #[test]
 fn a_second_memory_and_a_table_past_the_cap_are_refused() {
     let runtime = runtime();
@@ -275,11 +260,6 @@ fn a_second_memory_and_a_table_past_the_cap_are_refused() {
     assert!(matches!(err, LoadError::Trap { .. }), "{err}");
 }
 
-/// A module built against an older minor of the world is refused by the
-/// host's range, both versions named, before anything of it is linked, in
-/// either world. Its shapes are today's here, so nothing but its version
-/// stops it. A spec that pins that minor reads the same refusal: the range
-/// is read ahead of the pin.
 #[test]
 fn a_module_of_an_older_minor_is_refused_by_the_range() {
     let runtime = runtime();

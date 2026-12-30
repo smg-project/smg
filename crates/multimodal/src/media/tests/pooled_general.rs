@@ -1,12 +1,8 @@
 use super::super::*;
 use crate::buffer_pool::BufferPool;
 
-/// 320 pixels a side: 307,200 bytes of RGB and 409,600 of RGBA, both in the
-/// pool's 512 KiB class, and 102,400 of grey, which the pool does not serve.
 const SIDE: u32 = 320;
 
-/// 256 blocks of 20 pixels a side, each of its own colour, the first one
-/// transparent: few enough colours for a palette to hold them all.
 fn blocks() -> image::DynamicImage {
     image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(SIDE, SIDE, |x, y| {
         let [index, ..] = (x / 20 + 16 * (y / 20)).to_le_bytes();
@@ -23,7 +19,6 @@ fn encoded(image: &image::DynamicImage, format: image::ImageFormat) -> Vec<u8> {
     file
 }
 
-/// Files no other road of the decode takes: each reaches the general branch.
 fn files() -> Vec<(&'static str, Vec<u8>)> {
     let rgba = blocks();
     let rgb = image::DynamicImage::ImageRgb8(rgba.to_rgb8());
@@ -37,8 +32,6 @@ fn files() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// What the general branch made of a file before the pool: the crate's
-/// decoder behind the same reservation, into the crate's own zeroed vector.
 fn general(file: &[u8]) -> image::DynamicImage {
     let mut decoder = image::ImageReader::new(std::io::Cursor::new(file))
         .with_guessed_format()
@@ -53,8 +46,6 @@ fn general(file: &[u8]) -> image::DynamicImage {
     image::DynamicImage::from_decoder(decoder).expect("the pixels")
 }
 
-/// Every file of the general branch decodes to the layout and the pixels the
-/// crate's own vector held.
 #[test]
 fn the_general_branch_writes_the_crates_pixels() {
     static MINE: BufferPool = BufferPool::new();
@@ -69,8 +60,6 @@ fn the_general_branch_writes_the_crates_pixels() {
     });
 }
 
-/// The decoded image is a pooled buffer: the second decode takes the buffer
-/// the first one returned and writes the same pixels into it.
 #[test]
 fn the_general_branch_decodes_into_the_returned_buffer() {
     static MINE: BufferPool = BufferPool::new();
@@ -78,7 +67,6 @@ fn the_general_branch_decodes_into_the_returned_buffer() {
         for (name, file) in files() {
             let expected = general(&file);
             if expected.as_bytes().len() < buffer_pool::SMALLEST {
-                // Below the pooled range: a zeroed allocation, as before.
                 continue;
             }
             let first =
@@ -102,7 +90,6 @@ fn the_general_branch_decodes_into_the_returned_buffer() {
     });
 }
 
-/// A decoder that reports an RGB image and writes no byte of it.
 struct Silent;
 
 impl image::ImageDecoder for Silent {
@@ -140,15 +127,9 @@ fn a_byte_the_decoder_leaves_alone_reads_zero() {
     });
 }
 
-/// A GIF whose every pixel names index 3 of a colour table of two entries,
-/// in one frame over the whole image: its decoder writes no byte for such a
-/// pixel. The codes are three bits each, the least significant bit first,
-/// and a clear code (4) before every two pixels keeps them at that width.
 fn a_gif_beyond_its_colour_table() -> Vec<u8> {
     let [low, high, ..] = SIDE.to_le_bytes();
     let mut file = b"GIF89a".to_vec();
-    // The screen with its table of two colours, then the frame: no table of
-    // its own, and the smallest code size of the format.
     file.extend([low, high, low, high, 0x80, 0, 0]);
     file.extend([0, 0, 0, 255, 255, 255]);
     file.extend([0x2C, 0, 0, 0, 0, low, high, low, high, 0, 2]);
@@ -176,9 +157,6 @@ fn a_gif_beyond_its_colour_table() -> Vec<u8> {
     file
 }
 
-/// A pixel beyond a GIF's colour table is a byte the decoder leaves alone:
-/// the decode of the file reads zero there, as in the crate's own vector,
-/// though the buffer it takes last held another image.
 #[test]
 fn a_gif_index_beyond_its_colour_table_reads_zero() {
     static MINE: BufferPool = BufferPool::new();

@@ -60,9 +60,6 @@ fn the_tls_stack_takes_the_unbracketed_name_only() {
     assert!(unbracketed.is_ok(), "{:?}", unbracketed.err());
 }
 
-/// The material is read once: a manager that served a configuration
-/// keeps serving it after its files are gone, so the dials of a member
-/// (a probe a second) never read the disk again.
 #[tokio::test]
 async fn the_material_is_read_once_and_serves_after_its_files_are_gone() {
     let dir = tempfile::tempdir().unwrap();
@@ -91,8 +88,6 @@ async fn the_material_is_read_once_and_serves_after_its_files_are_gone() {
     );
 }
 
-/// The listener's TLS gives a handshake [`TLS_HANDSHAKE_TIMEOUT`] to finish:
-/// a connection that sends nothing is closed once the bound has passed.
 #[tokio::test(start_paused = true)]
 async fn a_handshake_that_does_not_finish_is_closed_past_the_bound() {
     let _ = ring::default_provider().install_default();
@@ -104,8 +99,7 @@ async fn a_handshake_that_does_not_finish_is_closed_past_the_bound() {
         require_client_cert: true,
     });
     let tls = manager.server_tls_config().await.unwrap();
-    // The connection the listener takes, from a peer that writes nothing; the
-    // incoming stream stays open behind it, so the server keeps serving.
+    // The incoming stream stays open behind the connection, so the server keeps serving.
     let (mut peer, accepted) = tokio::io::duplex(1024);
     let incoming =
         tokio_stream::once(Ok::<_, std::io::Error>(accepted)).chain(tokio_stream::pending());

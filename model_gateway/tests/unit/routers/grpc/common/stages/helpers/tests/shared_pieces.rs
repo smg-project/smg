@@ -1,6 +1,3 @@
-//! The pieces every pipeline shares after dispatch: the media references attached once, the missing
-//! stage reported by name.
-
 use std::sync::Arc;
 
 use llm_multimodal::MediaContentPart;
@@ -24,9 +21,6 @@ use crate::routers::{
     },
 };
 
-/// A request context after worker selection and client acquisition: one
-/// selected worker, a builder client on the mock engine, and the media
-/// references of worker-side processing waiting to be attached.
 async fn context_with_media_refs() -> (RequestContext, JoinHandle<()>) {
     let (url, server) = mock_engine("test-model").await;
     let client = VllmEngineClient::connect(&url)
@@ -129,10 +123,6 @@ async fn stops_removed_before_backend_resolution_are_not_backend_obligations() {
     server.abort();
 }
 
-/// The media references are attached by the finishing every request
-/// builder shares, once: the request built first carries them and the
-/// context records the forwarding; the plan is taken, so a request
-/// finished after it carries none.
 #[tokio::test]
 async fn finishing_attaches_the_media_references_once() {
     let (mut ctx, server) = context_with_media_refs().await;
@@ -152,10 +142,6 @@ async fn finishing_attaches_the_media_references_once() {
     server.abort();
 }
 
-/// The finishing sets on the wire the media references worker selection
-/// kept for the request, in place of assembling its plan again, and takes
-/// them with the plan; with none kept, the wire carries the plan's
-/// assembly.
 #[tokio::test]
 async fn finishing_sets_the_media_references_selection_kept() {
     let (mut ctx, server) = context_with_media_refs().await;
@@ -187,11 +173,6 @@ async fn finishing_sets_the_media_references_selection_kept() {
     other.abort();
 }
 
-/// A request whose preparation left no multimodal intermediate assembles
-/// nothing: the helper answers before it needs the builder client or the
-/// budget behind it, so it answers the same with the clients taken away.
-/// (The media references the fixture carries are worker-side work for the
-/// finishing, not an intermediate.)
 #[tokio::test]
 async fn without_an_intermediate_nothing_is_assembled() {
     let (mut ctx, server) = context_with_media_refs().await;
@@ -203,8 +184,6 @@ async fn without_an_intermediate_nothing_is_assembled() {
     server.abort();
 }
 
-/// Before the clients are acquired, the finishing answers the one failure
-/// of a missing client selection, a 500 under its code.
 #[tokio::test]
 async fn without_acquired_clients_the_finishing_reports_the_missing_stage() {
     let (mut ctx, server) = context_with_media_refs().await;

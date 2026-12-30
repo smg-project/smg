@@ -1,5 +1,3 @@
-//! RL control plane access to the gateway registry (surface (a) in `crates/rl/COUPLING.md`).
-
 use std::{
     collections::HashMap,
     fmt,
@@ -34,13 +32,11 @@ pub const CONTROL_URL_LABEL: &str = "rl.control_url";
 /// Retry a cached build failure on the next lookup after the TLS generation advances.
 type ControlClientEntry = Result<Arc<LazyHttpClient>, (u64, String)>;
 
-/// Read-only RL view. gRPC and ZMQ workers hold no HTTP control client of their own. The cache
-/// holds weak references, so retain `LazyHttpClient` slots to keep pools warm even without an
-/// HTTP worker on the same config. Slots refresh lazily after `WorkerHttpClientCache::reload_tls`.
+/// The client cache holds weak references, so retain `LazyHttpClient` slots to keep pools warm even
+/// without an HTTP worker on the same config.
 pub struct RegistryRlView {
     registry: Arc<WorkerRegistry>,
     client_cache: Arc<WorkerHttpClientCache>,
-    /// `RlWorkerView::list` prunes slots for pools no registered gRPC or ZMQ worker needs.
     control_clients: Mutex<HashMap<HttpPoolConfig, ControlClientEntry>>,
 }
 
@@ -53,8 +49,7 @@ impl RegistryRlView {
         }
     }
 
-    /// The shared control client for `pool`: same TLS identity and roots as
-    /// every upstream client, HTTP/1.1 because the control apps are uvicorn.
+    /// HTTP/1.1 because the control apps are uvicorn.
     fn control_client(&self, pool: &HttpPoolConfig) -> Result<Arc<reqwest::Client>, String> {
         let mut clients = self
             .control_clients
@@ -98,10 +93,6 @@ impl RegistryRlView {
         });
     }
 
-    /// For HTTP, keep `base_url()` as the discovery `control_url` and use the negotiated client.
-    /// When SNI rewrites the origin, pass the differing `http_base_url()` as `control_dial_url`
-    /// for the pinned proxy client. Other transports need an engine or operator `rl.control_url`
-    /// for HTTP control via the shared pool. Try to resolve wildcard hosts against the worker.
     fn control_endpoint(
         &self,
         worker: &Arc<dyn Worker>,
@@ -143,9 +134,8 @@ impl RegistryRlView {
         let id = self.registry.get_id_by_url(worker.url())?;
         let spec = &worker.metadata().spec;
         let (control_url, control_dial_url, control_client) = self.control_endpoint(worker);
-        // Assume direct TokenSpeed ZMQ control until the handshake completes. Without a declared
-        // control reply the wire carries only generate and abort. Discovery then omits engine
-        // calls, so a worker without a control URL has no control endpoint.
+        // Assume direct TokenSpeed ZMQ control until the handshake completes; without a declared
+        // control reply the wire carries only generate and abort.
         let control_calls = (*worker.connection_mode() == ConnectionMode::Zmq
             && spec.runtime_type == RuntimeType::TokenSpeed
             && connected_backend_client(worker.as_ref()).is_none_or(|client| {
@@ -240,7 +230,7 @@ impl RlWorkerView for RegistryRlView {
     }
 }
 
-/// Returns `None` without constructing RL state when `config.rl.enabled` is false.
+/// The RL state over the workers of `registry`, or `None` when `config.rl.enabled` is false.
 pub fn build_rl_state(
     registry: &Arc<WorkerRegistry>,
     client_cache: &Arc<WorkerHttpClientCache>,

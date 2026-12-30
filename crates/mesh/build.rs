@@ -1,11 +1,8 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Rebuild triggers
     println!("cargo:rerun-if-changed=src/proto/gossip.proto");
 
-    // Compile gossip protobuf files. Emit StreamEntry.data as
-    // bytes::Bytes instead of Vec<u8> so the sender can split a value
-    // into zero-copy chunks (Bytes::slice is refcount-shared) and the
-    // receiver keeps decoded chunks as Bytes without an extra copy.
+    // Emit StreamEntry.data as bytes::Bytes so the sender can split values into zero-copy chunks
+    // and the receiver keeps them without an extra copy.
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)

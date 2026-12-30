@@ -1,7 +1,5 @@
-//! Process-lifetime cache activity across all tokenizer instances.
-//!
-//! Fixed-size snapshots require no cache locks or entry scans. Individual fields
-//! can straddle concurrent operations; clearing/dropping a cache never resets them.
+//! Process-lifetime cache activity across all tokenizer instances; fields can straddle concurrent
+//! operations, and clearing or dropping a cache never resets them.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -46,17 +44,14 @@ pub struct CacheActivityStats {
     pub layer: &'static str,
     /// Successful lookups, counted once per lookup, not once per prefix probe.
     pub hits: u64,
-    /// Unsuccessful lookups, including L1 inputs without usable boundaries.
     pub misses: u64,
     /// Entries actually removed for capacity; excludes clear, drop and replacement.
     pub evictions: u64,
-    /// UTF-8 input bytes served by hits (whole input for L0, matched prefix for L1).
-    /// This is reuse volume, not memory usage or a measurement of CPU time saved.
     pub reused_bytes: u64,
 }
 
-/// Read process-lifetime totals, including activity before a metrics recorder exists.
-/// Disabled layers produce no activity; L0 hits do not perform an L1 lookup.
+/// Process-lifetime totals of the `l0` and `l1` cache layers, counting activity from before a
+/// metrics recorder exists.
 pub fn cache_activity_stats() -> [CacheActivityStats; 2] {
     [("l0", &L0), ("l1", &L1)].map(|(layer, counters)| CacheActivityStats {
         layer,

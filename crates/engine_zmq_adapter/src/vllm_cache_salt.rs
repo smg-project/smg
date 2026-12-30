@@ -5,9 +5,7 @@ use std::fmt::Write;
 
 use sha2::{Digest, Sha256};
 
-/// The reserved prefix.
 const RESERVED_PREFIX: &str = "mm:";
-/// The domain tag of the digest that follows the prefix.
 const IDENTITY_DOMAIN: &[u8] = b"smg.vllm.mm-identity.v1\0";
 
 /// The limits of vLLM's HTTP front end (`validate_cache_salt` of vLLM 0.31),
@@ -15,11 +13,6 @@ const IDENTITY_DOMAIN: &[u8] = b"smg.vllm.mm-identity.v1\0";
 const MAX_CHARS: usize = 128;
 const FORBIDDEN_CHARS: [char; 4] = ['@', '/', '\\', '\0'];
 
-/// The engine's salt for a request salt and the media hashes of a tensor-less
-/// side. Without hashes it is the request salt. With hashes it is a digest of
-/// both. Requests with different salts then share no blocks, and the length is
-/// the same for any number of images. A request salt outside vLLM's limits, or
-/// with the reserved prefix, is an error.
 pub(crate) fn engine_cache_salt(
     request_salt: Option<String>,
     identity_hashes: &[String],
@@ -49,8 +42,7 @@ pub(crate) fn engine_cache_salt(
     Ok(Some(engine_salt))
 }
 
-/// Refuse a request salt outside vLLM's limits or with the reserved prefix.
-/// The error texts do not contain the salt. A salt can be a secret.
+/// The error texts do not contain the salt: a salt can be a secret.
 pub fn validate_cache_salt(salt: &str) -> Result<(), String> {
     if salt.is_empty() {
         return Err("cache_salt must not be empty".to_string());
@@ -110,7 +102,6 @@ mod tests {
         }
     }
 
-    /// The limit counts characters, as vLLM does.
     #[test]
     fn the_longest_salt_stays_inside_the_limits_for_any_number_of_images() {
         let (longest, image) = ("é".repeat(128), "a".repeat(64));

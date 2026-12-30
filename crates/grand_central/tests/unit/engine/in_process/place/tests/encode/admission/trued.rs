@@ -1,7 +1,3 @@
-//! In process, the pair lease keeps the request's charge record. A successful decode
-//! settles each limit that charged it against actual prompt and output tokens. The prefill
-//! end leaves the record intact even when it reports tokens, with or without items.
-
 use serde_json::{json, Value};
 
 use super::{
@@ -42,7 +38,6 @@ fn good(tokens_in: u32, tokens_cached: u32, tokens_out: u32) -> Outcome {
     }
 }
 
-/// `body_tokens` is the host's estimate.
 fn sized<'a>(
     three: &'a Three,
     body_tokens: u32,
@@ -56,7 +51,6 @@ fn sized<'a>(
     }
 }
 
-/// Tokens spent in the first limit, requests with charge records and requests with bookings.
 fn stands(engine: &InProcess) -> (f64, usize, usize) {
     let document = engine.in_force();
     let admitted = document.spec.engine().admitted();
@@ -101,9 +95,8 @@ fn an_encode_request_is_trued_up_at_its_decodes_end() {
     }
 }
 
-/// A failed decode and a release before send both clear the record without refunding the charge.
 #[test]
-fn an_encode_requests_end_that_is_not_good_keeps_its_charge() {
+fn an_encode_requests_unclean_end_keeps_charge_without_counts_and_trues_up_with_counts() {
     let after = |ends: fn(Placement<'_>)| {
         let engine = admitting(by_turns(), sixty());
         let three = Three::of([2, 2, 1], |_, _| false);
@@ -114,6 +107,14 @@ fn an_encode_requests_end_that_is_not_good_keeps_its_charge() {
     let (spent, kept, _) = after(|mut placed| {
         placed.sent(Side::Prefill);
         placed.sent(Side::Decode);
+        let failed = Outcome::reported(500, TransportClass::ServerError);
+        placed.ended(Side::Decode, failed);
+    });
+    about(spent, 40.0);
+    assert_eq!(kept, 0, "an uncounted failed end takes the word untrued");
+    let (spent, kept, _) = after(|mut placed| {
+        placed.sent(Side::Prefill);
+        placed.sent(Side::Decode);
         let failed = Outcome {
             tokens_in: 10,
             tokens_out: 5,
@@ -121,15 +122,16 @@ fn an_encode_requests_end_that_is_not_good_keeps_its_charge() {
         };
         placed.ended(Side::Decode, failed);
     });
-    about(spent, 40.0);
-    assert_eq!(kept, 0, "a failed end takes the word untrued");
+    about(spent, 45.0);
+    assert_eq!(
+        kept, 0,
+        "a counted failed end charges gathered output without refunding input"
+    );
     let (spent, kept, _) = after(|_given_up| {});
     about(spent, 40.0);
     assert_eq!(kept, 0, "a release takes the word untrued");
 }
 
-/// Giving up the first decision on the lighter encoder's open breaker releases its lease
-/// and record. The next decision recreates the record for the same charge.
 #[test]
 fn an_encode_requests_call_that_decides_again_is_trued_up_once() {
     let engine = admitting(keeping(), sixty());
@@ -153,11 +155,8 @@ fn an_encode_requests_call_that_decides_again_is_trued_up_once() {
     assert_eq!(kept, 0);
 }
 
-/// With a share below one, even `count-only` can book room. The prefill send ends the
-/// booking while the charge record stays with the lease.
 #[test]
 fn a_booked_encode_request_keeps_its_word_with_its_booking() {
-    // This host's half covers two prefill sends.
     let load_limits =
         json!({ "prefill": [{ "limit": 2, "metrics": [{ "name": "sent.requests" }] }] });
     let mut written = load_limited(load_limits);
@@ -181,8 +180,6 @@ fn a_booked_encode_request_keeps_its_word_with_its_booking() {
     assert_eq!((kept, booked), (0, 0));
 }
 
-/// The full body starts in the uncached budget. Decode usage moves cached tokens to their
-/// own budget and can put output into debt, blocking even a one-token request.
 #[test]
 fn a_kinds_budget_is_corrected_at_an_encode_requests_end() {
     let limits = json!([{

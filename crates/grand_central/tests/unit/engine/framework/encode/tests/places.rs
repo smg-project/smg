@@ -8,7 +8,6 @@ fn holding(at: &[u32]) -> Constraints<'_> {
     }
 }
 
-/// The workers of a pick's first target: the prefill's and the decode's.
 fn workers_of(decision: &Decision) -> (WorkerId, WorkerId) {
     let Decision::Pick(Pick { targets, .. }) = decision else {
         panic!("a pick, not {decision:?}");
@@ -17,7 +16,6 @@ fn workers_of(decision: &Decision) -> (WorkerId, WorkerId) {
     (target.id, target.pair.expect("a pair").decode_id)
 }
 
-/// When a host supplies places, each pair side can use only admitted rows at those pool positions.
 #[test]
 fn a_sides_places_are_read_by_where_each_row_stood() {
     let engine = engine();
@@ -53,7 +51,6 @@ fn a_sides_places_are_read_by_where_each_row_stood() {
     };
     assert_eq!(pair([&masked, &masked, &open]), (2, 2));
 
-    // Renumbering the admitted rows and places together must preserve worker IDs.
     let moved = |row: &Candidate, position: u32| Candidate { position, ..*row };
     let mut handed = Bed::new();
     handed.prefills = vec![
@@ -136,7 +133,6 @@ fn the_places_a_side_is_held_to_are_forgotten_by_the_next_decision() {
     assert_eq!(prefill(&holding(&[1, 2])), 1);
 }
 
-/// An encoder outside the allowed places opens no class, even if it alone feeds a prefill.
 #[test]
 fn an_item_is_placed_on_an_encoder_at_one_of_its_requests_places() {
     let engine = engine();
@@ -158,7 +154,6 @@ fn an_item_is_placed_on_an_encoder_at_one_of_its_requests_places() {
     assert_eq!(encoder(&holding(&[1, 2])), Some(1));
     assert_eq!(encoder(&holding(&[0, 1, 2])), Some(0));
     assert_eq!(encoder(&holding(&[1, 7])), Some(1));
-    // The key sees the mask over offered encoders, without the host's places.
     let masked = Constraints {
         stalled: &[0],
         ..holding(&[1, 2])
@@ -196,15 +191,12 @@ fn an_item_is_placed_on_an_encoder_at_one_of_its_requests_places() {
     assert_eq!((pair_of(&decision), encoders), ((0, 0), vec![0]));
 }
 
-/// `places` applies when the list has a capable row and the places name rows but none are capable.
 #[test]
 fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name() {
     let stock = engine();
     let open = Constraints::default();
     let held_off = (ShedReason::NoEndpoints, "places");
     let first = holding(&[0]);
-    // If no place names a row, a pair side defers to the pair decision.
-    // For encoders this counts as having no open encoder.
     let nobody = [holding(&[]), holding(&[2]), holding(&[7])];
     let first_and_nobody = holding(&[0, 7]);
     let shed = |bed: &Bed, sides: [&Constraints<'_>; 3]| {
@@ -263,7 +255,6 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
     bed.facts = vec![pushing(0), pushing(1)];
     assert_eq!(shed(&bed, [&open, &open, &first]), held_off);
 
-    // With no prefill admitted, the places exclude none. The pair supplies the answer.
     let mut bed = Bed::new();
     bed.encoders = vec![
         unready(row(0, Role::Encode, 0, 0)),
@@ -274,8 +265,6 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
     assert_ne!(unheld.1, "places");
     assert_eq!(shed(&bed, [&first, &open, &open]), unheld);
 
-    // An unready but compatible encoder here fails by state. If overloaded instead,
-    // it alone counts for saturation under shedding or for lifting the veto under steering.
     let mut bed = Bed::new();
     bed.encoders = vec![
         unready(row(0, Role::Encode, 0, 0)),
@@ -294,8 +283,6 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
     shedding.shed_when_all_vetoed(0);
     let held = decide_under(&bed, &shedding, &facts, bed.pools(), [&open, &open, &first]);
     assert_eq!(shed_of(&held.0), saturated);
-    // The hard filter after the veto rejects the outside encoder. Only the unrestricted
-    // request counts that rejection when deciding whether the pool is saturated.
     let mut behind = engine();
     behind.shed_when_all_vetoed(0);
     for profile in behind.profiles.iter_mut().map(own) {
@@ -303,6 +290,7 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
             .filters
             .push(Box::new(RefusesOne(bed.encoders[1].id)));
     }
+    refold(&mut behind);
     let under = |sides: [&Constraints<'_>; 3]| {
         shed_of(&decide_under(&bed, &behind, &facts, bed.pools(), sides).0)
     };
@@ -310,7 +298,6 @@ fn a_request_held_off_every_worker_that_takes_it_is_shed_under_the_places_name()
     assert_eq!(under([&open, &open, &first]), saturated);
 }
 
-/// The pass reports fleet-wide pair membership gaps ahead of a `places` shed.
 #[test]
 fn a_gap_of_the_pairs_membership_stands_ahead_of_the_encoders_places() {
     let stock = engine();
@@ -339,12 +326,10 @@ fn a_gap_of_the_pairs_membership_stands_ahead_of_the_encoders_places() {
     for sides in [[&open; 3], [&first, &open, &open], [&open, &open, &first]] {
         assert_eq!(shed(&bed, sides).1, "ec-compatible");
     }
-    // Places can exclude the only capable encoder even when it is unready.
     let mut bed = held_off();
     bed.encoders[1] = unready(bed.encoders[1]);
     assert_eq!(shed(&bed, [&open; 3]).1, "encoders");
     assert_eq!(shed(&bed, [&open, &open, &first]).1, "places");
-    // `partnered` comes from the pair decision, after the pass checks places.
     let mut bed = held_off();
     bed.decodes = vec![row(0, Role::Decode, 2, 0)];
     assert_eq!(shed(&bed, [&open; 3]).1, "partnered");
@@ -395,7 +380,6 @@ fn the_encoders_places_are_forgotten_by_the_next_decision() {
     assert_eq!(encoder(&holding(&[1])), Some(1));
 }
 
-/// A narrowed side reads places only up to the first position outside the pool.
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "the places are ascending, each once")]

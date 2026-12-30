@@ -1,22 +1,10 @@
 //! Gemma 4: reasoning between `<|channel>thought\n` and `<channel|>`, each call between
-//! `<|tool_call>` and `<tool_call|>` in Gemma's own spelling (`call:NAME{key:value,…}`, a string
-//! between `<|"|>` tokens, a null `null`: [`gemma`](crate::gemma)), everything else content.
-//! Recorded as `gemma-4-e4b-it` (google/gemma-4-E4B-it), 54,416 parse cases, 15,669 of them with
-//! calls:
-//!
-//! ```text
-//! <|channel>thought
-//! The user wants two songs.
-//! <channel|><|tool_call>call:play{artist:<|"|>Taylor Swift<|"|>,n:20}<tool_call|>
-//! ```
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! `<|tool_call>` and `<tool_call|>` in Gemma's own spelling, everything else content.
 use crate::{
     format::{CallSyntax, Emits, Format},
     gemma::Spelling,
 };
 
-/// The Gemma 4 table.
 pub fn gemma4() -> Format {
     Format::new("gemma4")
         .terminal("think_open", "<|channel>thought\n")
@@ -70,11 +58,8 @@ mod tests {
         }])
     }
 
-    /// The generation prompt's tail: the turn opened and nothing more.
     const PROMPT: &str = "<|turn>model\n";
 
-    /// An output as the template renders a turn: the thought, two calls with nothing between
-    /// them, then the content.
     const OUTPUT: &str = concat!(
         "<|channel>thought\nThe user wants two songs.\n<channel|>",
         "<|tool_call>call:play{artist:<|\"|>Taylor Swift<|\"|>,n:20}<tool_call|>",
@@ -95,9 +80,6 @@ mod tests {
             .collect()
     }
 
-    /// Prose after the call's object, before its closing marker: the chat message's content and
-    /// the stream's deltas are the model's words with the spaces between them, whole, at every
-    /// cut and one character at a time alike; the call keeps its arguments.
     #[test]
     fn text_after_the_object_reaches_the_client_as_the_model_wrote_it() {
         let output = "<|tool_call>call:play{artist:<|\"|>Maroon 5<|\"|>} please note this and that <tool_call|>";
@@ -245,13 +227,6 @@ mod tests {
         ));
     }
 
-    /// A call the token limit cut, the shape of a tool request whose `max_tokens` is below the
-    /// call's length: inside a bare member, inside a nested object, inside a string and right
-    /// after a member's comma. The call's arguments are the prefix as the model wrote it, the cut
-    /// member's key and bytes included and no brace the model never wrote; nothing of the call
-    /// reaches a chat client as content; the one word before the call's end says that the
-    /// arguments are no whole value; and the finish is the engine's `length`, whole, a character
-    /// at a time and at every two-way cut.
     #[test]
     fn a_call_the_token_limit_cut_keeps_its_bytes_as_its_arguments_and_nothing_as_content() {
         for (output, arguments) in [
@@ -312,10 +287,8 @@ mod tests {
         }
     }
 
-    /// The model's own end of output inside a call, before its closing marker: the table has no
-    /// stop row, so the engine ends the call as a cut ends it (the braces and tokens are the
-    /// model's own), and the call stays open, where it used to be closed with a brace the model
-    /// never wrote; whole, a character at a time and at every two-way cut.
+    /// The table has no stop row, so the engine ends the call as a cut ends it, and the call stays
+    /// open.
     #[test]
     fn a_call_the_model_leaves_open_at_its_own_end_stays_open_too() {
         let output = "<|tool_call>call:play{artist:<|\"|>Taylor<|\"|>,n:1";

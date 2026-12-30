@@ -1,0 +1,13 @@
+# Round-robin across all three EPD roles so a newly joined encode worker immediately takes turns.
+apiVersion: smg.policy/v1
+profiles:
+  encode_rr:
+    pick: round-robin
+  prefill_rr:
+    pick: round-robin
+  decode_rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    plan: epd
+    profile: { encode: encode_rr, prefill: prefill_rr, decode: decode_rr }

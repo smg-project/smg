@@ -14,10 +14,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{
-    http,
-    paths::{DEFAULT_GW_ARGS, DEFAULT_PATHS},
-};
+use crate::http;
 
 /// Whether a loopback port can be bound right now.
 pub fn port_free(port: u16) -> bool {
@@ -54,25 +51,6 @@ impl Fleet {
         match self {
             Self::Grpc | Self::PrefillDecode => "grpc",
             Self::Http => "http",
-        }
-    }
-
-    /// Whether the fleet's mock engines answer a path in the shape it measures: the
-    /// HTTP wire answers `/generate` in the chat shape, so the generate paths read a
-    /// gRPC fleet only.
-    pub fn serves(self, path: &str) -> bool {
-        match self {
-            Self::Grpc | Self::PrefillDecode => true,
-            Self::Http => !path.starts_with("generate"),
-        }
-    }
-
-    /// The paths a cell run drives when none are named: the same five on
-    /// every fleet, the HTTP fleet included since the mock's HTTP wire serves
-    /// the Messages route.
-    pub fn default_paths(self) -> &'static str {
-        match self {
-            Self::Grpc | Self::PrefillDecode | Self::Http => DEFAULT_PATHS,
         }
     }
 }
@@ -156,6 +134,8 @@ pub fn pick_ports(base: u16, workers: u16, prefill: u16, first: u16, last: u16) 
     }
     bail!("no free port block of {span} ports in {first}-{last}; pass --port-base")
 }
+
+pub const DEFAULT_GW_ARGS: &str = "--tool-call-parser json";
 
 /// What `bed.sh` needs to know, from the flags.
 #[derive(Clone, Debug)]
@@ -293,7 +273,7 @@ pub struct BedInfo {
 
 /// One bed under `run_dir`.
 pub struct Bed {
-    pub cfg: BedConfig,
+    cfg: BedConfig,
     pub gateway_bin: PathBuf,
     pub run_dir: PathBuf,
     pub jemalloc_stats: bool,
@@ -409,8 +389,6 @@ impl Bed {
         let info = match info {
             Ok(info) => info,
             Err(err) => {
-                // The script said up, but the bed cannot be read: a start that is not usable
-                // is a failed start, and it is taken down like one.
                 self.down();
                 return Err(err);
             }
@@ -450,6 +428,21 @@ impl Bed {
     pub fn gateway_log(&self) -> String {
         fs::read_to_string(self.run_dir.join("bed").join("gateway.log")).unwrap_or_default()
     }
+
+    pub(crate) fn script_counts(&self) -> ScriptRead {
+        match self.admin_url() {
+            Ok(admin) => script_counts_at(
+                admin,
+                self.cfg.workers,
+                self.cfg.ports().mock_base,
+                self.cfg.fleet.wire(),
+            ),
+            Err(_) => ScriptRead {
+                workers: vec![None; usize::from(self.cfg.workers)],
+                queue: QueueRead::Unreadable,
+            },
+        }
+    }
 }
 
 /// One enqueue body carries at most this many answers and about `ENQUEUE_BYTES` of
@@ -458,40 +451,35 @@ impl Bed {
 pub const ENQUEUE_CHUNK: usize = 500;
 pub const ENQUEUE_BYTES: usize = 1 << 20;
 
-/// The answers cut into the bodies `enqueue` posts: each under both bounds, one
+/// How many copies of `item` each body `enqueue` posts holds: under both bounds, one
 /// answer at least however long it is.
-pub fn enqueue_chunks(items: &[Value]) -> Vec<&[Value]> {
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut bytes = 0;
-    for (i, item) in items.iter().enumerate() {
-        let size = item.to_string().len() + 1;
-        if i > start && (i - start >= ENQUEUE_CHUNK || bytes + size > ENQUEUE_BYTES) {
-            chunks.push(&items[start..i]);
-            start = i;
-            bytes = 0;
-        }
-        bytes += size;
+pub fn enqueue_plan(item: &Value, count: usize) -> Vec<usize> {
+    if count == 0 {
+        return Vec::new();
     }
-    if start < items.len() {
-        chunks.push(&items[start..]);
+    let size = item.to_string().len() + 1;
+    let per_body = (ENQUEUE_BYTES / size).clamp(1, ENQUEUE_CHUNK);
+    let mut plan = vec![per_body; count / per_body];
+    let rem = count % per_body;
+    if rem > 0 {
+        plan.push(rem);
     }
-    chunks
+    plan
 }
 
-/// Hands the mock engines the cell's answers: the shared queue every worker reads,
+/// Hands the mock engines `count` copies of `item`: the shared queue every worker reads,
 /// emptied first (an earlier window's leftovers would answer the next requests), filled
-/// in bounded bodies (see [`enqueue_chunks`]).
-pub fn enqueue(bed: &Bed, items: &[Value]) -> Result<()> {
-    let admin = bed.admin_url()?;
+/// in bounded bodies (see [`enqueue_plan`]).
+pub fn enqueue(bed: &Bed, item: &Value, count: usize) -> Result<()> {
+    enqueue_at(bed.admin_url()?, item, count)
+}
+
+fn enqueue_at(admin: &str, item: &Value, count: usize) -> Result<()> {
     let url = format!("{admin}/admin/script/all");
     http::delete(&url, Duration::from_secs(30))?;
-    for chunk in enqueue_chunks(items) {
-        http::post(
-            &url,
-            &Value::Array(chunk.to_vec()),
-            Duration::from_secs(120),
-        )?;
+    for n in enqueue_plan(item, count) {
+        let body = Value::Array(vec![item.clone(); n]);
+        http::post(&url, &body, Duration::from_secs(120))?;
     }
     Ok(())
 }
@@ -507,51 +495,104 @@ pub struct ScriptCounts {
     pub queued_left: Option<u64>,
 }
 
-pub fn script_counts(bed: &Bed) -> ScriptCounts {
-    match bed.admin_url() {
-        Ok(admin) => script_counts_at(
-            admin,
-            bed.cfg.workers,
-            bed.cfg.ports().mock_base,
-            bed.cfg.fleet.wire(),
-        ),
-        Err(_) => ScriptCounts {
-            unreadable: u64::from(bed.cfg.workers) + 1,
-            ..ScriptCounts::default()
-        },
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerScriptCounts {
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QueueRead {
+    Readable(Option<u64>),
+    Unreadable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScriptRead {
+    pub(crate) workers: Vec<Option<WorkerScriptCounts>>,
+    pub(crate) queue: QueueRead,
 }
 
 /// The counts over the `workers` engines from `mock_base` on the `wire` (the script
-/// API keys an engine `<wire>:<port>`), and the shared queue.
-pub fn script_counts_at(admin_url: &str, workers: u16, mock_base: u16, wire: &str) -> ScriptCounts {
+/// API keys an engine `<wire>:<port>`), and the shared queue, kept per worker.
+pub(crate) fn script_counts_at(
+    admin_url: &str,
+    workers: u16,
+    mock_base: u16,
+    wire: &str,
+) -> ScriptRead {
     let timeout = Duration::from_secs(30);
     let read = |url: String| -> Option<Value> {
         http::get(&url, timeout)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
     };
-    let count = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
-    let mut counts = ScriptCounts::default();
-    for i in 0..workers {
-        match read(format!("{admin_url}/admin/script/{wire}:{}", mock_base + i)) {
-            Some(state) => {
-                counts.hits += count(&state, "hits");
-                counts.misses += count(&state, "misses");
-            }
-            None => counts.unreadable += 1,
-        }
-    }
-    match read(format!("{admin_url}/admin/script/all")) {
-        Some(shared) => {
-            counts.queued_left = shared
+    let count = |v: &Value, key: &str| v.get(key).and_then(Value::as_u64);
+    let workers = (0..workers)
+        .map(|i| {
+            read(format!("{admin_url}/admin/script/{wire}:{}", mock_base + i)).and_then(|state| {
+                Some(WorkerScriptCounts {
+                    hits: count(&state, "hits")?,
+                    misses: count(&state, "misses")?,
+                })
+            })
+        })
+        .collect();
+    let queue = match read(format!("{admin_url}/admin/script/all")) {
+        Some(shared) => QueueRead::Readable(
+            shared
                 .get("queued")
                 .or_else(|| shared.get("queue"))
-                .and_then(Value::as_u64);
+                .and_then(Value::as_u64),
+        ),
+        None => QueueRead::Unreadable,
+    };
+    ScriptRead { workers, queue }
+}
+
+/// Judges the change between two reads of the bed's fixed worker set, one worker at a time.
+pub(crate) fn script_delta(before: &ScriptRead, after: &ScriptRead) -> ScriptCounts {
+    let mut hits: u64 = 0;
+    let mut misses: u64 = 0;
+    let mut unreadable: u64 = 0;
+    let worker_count = before.workers.len().max(after.workers.len());
+    for i in 0..worker_count {
+        match (
+            before.workers.get(i).copied().flatten(),
+            after.workers.get(i).copied().flatten(),
+        ) {
+            (Some(b), Some(a)) => {
+                if a.hits < b.hits || a.misses < b.misses {
+                    unreadable = unreadable.saturating_add(1);
+                } else {
+                    hits = hits.saturating_add(a.hits - b.hits);
+                    misses = misses.saturating_add(a.misses - b.misses);
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                unreadable = unreadable.saturating_add(1);
+            }
+            (None, None) => {
+                unreadable = unreadable.saturating_add(2);
+            }
         }
-        None => counts.unreadable += 1,
     }
-    counts
+    if matches!(before.queue, QueueRead::Unreadable) {
+        unreadable = unreadable.saturating_add(1);
+    }
+    let queued_left = match after.queue {
+        QueueRead::Readable(q) => q,
+        QueueRead::Unreadable => {
+            unreadable = unreadable.saturating_add(1);
+            None
+        }
+    };
+    ScriptCounts {
+        hits,
+        misses,
+        unreadable,
+        queued_left,
+    }
 }
 
 #[cfg(test)]

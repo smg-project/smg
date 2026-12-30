@@ -1,6 +1,3 @@
-//! Policies learn that a request ended through the worker's load guard, on
-//! the HTTP router's streaming path too: a client that drops the response
-//! mid-stream must release the policy's booking for that worker.
 use std::{
     convert::Infallible,
     sync::{Arc, Mutex},
@@ -27,7 +24,6 @@ use tokio::{net::TcpListener, time::timeout};
 use super::streaming_chat_request;
 use crate::common::test_app::create_test_app_context;
 
-/// Records the worker URLs that reported a completion.
 #[derive(Debug, Default)]
 struct CompletionSpy(Mutex<Vec<String>>);
 
@@ -40,7 +36,6 @@ impl RequestCompletionSink for CompletionSpy {
     }
 }
 
-/// Upstream that answers with SSE headers, one chunk, then stalls forever.
 #[expect(
     clippy::disallowed_methods,
     clippy::unwrap_used,
@@ -82,8 +77,6 @@ async fn router_with_spy(upstream_url: &str) -> (HttpRouter, Arc<CompletionSpy>)
     (HttpRouter::new(&ctx).await.unwrap(), spy)
 }
 
-/// A stream the client abandons after the first chunk still reports exactly
-/// one completion for the worker that served it, once the relay lets go.
 #[tokio::test]
 async fn http_stream_cancelled_mid_way_reports_one_completion() {
     let upstream_url = spawn_stalling_upstream().await;

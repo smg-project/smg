@@ -7,8 +7,7 @@ workers:
     args: [--model, code-model]
 
 script:
-  # Eight waiting requests reach the gateway's default threshold of
-  # --worker-overload-waiting-requests: both workers of mock-model state
+  # Eight waiting requests reach the spec's load limit: both workers of mock-model state
   # they are overloaded.
   - state_load: { worker: plain-1, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }
   - state_load: { worker: plain-2, load: { num_running_reqs: 1, num_waiting_reqs: 8 } }

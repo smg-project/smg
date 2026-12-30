@@ -12,36 +12,22 @@ use tokio::{
 
 use super::{test_support::select_worker, *};
 use crate::{
-    config::types::PolicyConfig,
     policies::PolicyRegistry,
     routers::{
         common::{
             pair_index::PdPairIndex,
             placement::{
                 select_pair,
-                tests::{
-                    hearing_pair_sides_on, hearing_pairs_on, keyed_pairs_on, one_pair, pairs_of,
-                    MODEL,
-                },
+                tests::{engine_registry, hearing_pairs_on, one_pair, pairs_of, MODEL},
                 PairFailure, PlacedPair, PlacementInputs, Stated,
             },
+            prefill_load::tests::{handed_on, worker},
             snapshot::WorkerRegistry,
         },
         grpc::backend_client::BasicWorkerBuilder,
     },
 };
 
-fn worker(url: &str) -> Arc<dyn Worker> {
-    Arc::new(
-        BasicWorkerBuilder::new(url)
-            .worker_type(WorkerType::Prefill)
-            .build(),
-    )
-}
-
-/// A task that attempts `worker` through `admission` with the plain
-/// select-this-worker attempt; the test joins it, and aborts it first where
-/// it must never be admitted.
 #[expect(
     clippy::disallowed_methods,
     reason = "the test joins (and where it must, aborts) the task before it ends"
@@ -304,7 +290,7 @@ async fn admitted_head_wakes_next_head_while_capacity_remains() {
     assert_eq!(worker.load(), 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn queue_head_rechecks_circuit_breaker_recovery_without_event() {
     let admission = PrefillAdmission::new(1, 1, Duration::from_secs(5));
     let full = worker("http://prefill-full");
@@ -314,7 +300,7 @@ async fn queue_head_rechecks_circuit_breaker_recovery_without_event() {
             .worker_type(WorkerType::Prefill)
             .circuit_breaker_config(CircuitBreakerConfig {
                 failure_threshold: 1,
-                timeout_duration: Duration::from_millis(250),
+                timeout_duration: Duration::from_secs(3600),
                 ..Default::default()
             })
             .build(),
@@ -323,23 +309,24 @@ async fn queue_head_rechecks_circuit_breaker_recovery_without_event() {
     recovering.record_circuit_breaker_outcome(false);
     assert!(!recovering.is_available());
 
-    let admitted = tokio::time::timeout(
-        Duration::from_secs(3),
-        admission.admit(None, {
-            let full = Arc::clone(&full);
-            let recovering = Arc::clone(&recovering);
-            move |capacity| {
-                if recovering.is_available() {
-                    capacity.select(Arc::clone(&recovering), ())
-                } else {
-                    capacity.select(Arc::clone(&full), ())
-                }
+    let queued = admission.admit(None, {
+        let full = Arc::clone(&full);
+        let recovering = Arc::clone(&recovering);
+        move |capacity| {
+            if recovering.is_available() {
+                capacity.select(Arc::clone(&recovering), ())
+            } else {
+                capacity.select(Arc::clone(&full), ())
             }
-        }),
-    )
-    .await
-    .expect("queue head should recheck a silently recovered worker")
-    .unwrap();
+        }
+    });
+    let recovery = async {
+        wait_for_queued(&admission, 1).await;
+        let on_trial = recovering.readmit_circuit_breaker();
+        assert!(on_trial, "the open circuit goes on trial");
+    };
+    let (admitted, ()) = tokio::join!(queued, recovery);
+    let admitted = admitted.expect("queue head should recheck a silently recovered worker");
 
     assert_eq!(full.load(), 1);
     assert_eq!(recovering.load(), 1);
@@ -563,8 +550,6 @@ async fn an_admitted_prefill_reports_completion_when_its_reservation_drops() {
     );
 }
 
-/// A pair's selection as a pair route hands it to [`acquire_prefill`]:
-/// the pair placement over the fleet's pair index, under `capacity`.
 fn pair_selection<'a>(
     registry: &'a WorkerRegistry,
     policies: &'a PolicyRegistry,
@@ -588,256 +573,10 @@ fn pair_selection<'a>(
     }
 }
 
-/// A pair's prefill handed on behind its load, as a pair route hands it
-/// to [`acquire_prefill`]: the prefill's worker and the decode's answer
-/// as the route keeps them, and what the prefill's answer owes its
-/// send.
-fn handed_on(pair: PlacedPair) -> ((Arc<dyn Worker>, Placed), Option<Unsent>, CountAtSend) {
-    let (prefill, unsent, count) = pair.prefill.unsent();
-    ((prefill, pair.decode), unsent, count)
-}
-
-/// A pair acquired as a pair route acquires it, under the route's key
-/// `"key"`, with admission on where `admission` is one.
-async fn acquired(
-    registry: &WorkerRegistry,
-    policies: &PolicyRegistry,
-    admission: Option<&PrefillAdmission>,
-    inputs: PlacementInputs<'_>,
-) -> ((Arc<dyn Worker>, Placed), PrefillAhead) {
-    let pairs = pairs_of(registry, policies);
-    let select = |capacity: Option<&PrefillSelectionContext<'_>>| {
-        select_pair(
-            registry,
-            policies,
-            MODEL,
-            &pairs,
-            None,
-            capacity,
-            inputs,
-            Stated::nothing,
-            None,
-        )
-    };
-    let acquired = acquire_prefill(
-        admission,
-        Some("key"),
-        |pair: &PlacedPair| &pair.prefill,
-        select,
-        handed_on,
-    )
-    .await;
-    let Ok(acquired) = acquired else {
-        panic!("the pair is placed");
-    };
-    acquired
-}
-
-/// A served pair of Grand Central through [`acquire_prefill`], with
-/// admission off and on. The acquisition counts the prefill worker,
-/// under the route's key, and tells the engine nothing. The engine
-/// hears the prefill's dispatch where the route says its send, and the
-/// load's release is the prefill side's end: two dispatches and two
-/// ends in all, and no release. With admission on the reservation's own
-/// load guard is the prefill's, so the prefill is counted once.
-#[tokio::test]
-async fn a_served_pair_of_the_engine_is_heard_at_its_prefills_send() {
-    for admitted in [false, true] {
-        let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        let heard = hearing_pairs_on(&policies, false);
-        let said = || heard.lock().expect("the stage heard").clone();
-        let admission = admitted.then(|| PrefillAdmission::new(1, 0, Duration::from_secs(1)));
-        let inputs = PlacementInputs::default();
-        let ((prefill, decode), ahead) =
-            acquired(&registry, &policies, admission.as_ref(), inputs).await;
-        assert_eq!(
-            (prefill.load(), prefill.routing_key_inflight("key")),
-            (1, 1),
-            "counted from the selection on: admission {admitted}"
-        );
-        assert_eq!(
-            said(),
-            ["issued", "issued"],
-            "nothing is said ahead of the send: admission {admitted}"
-        );
-
-        let (load, _count) = ahead.sent();
-        assert_eq!(said()[2..], ["dispatched Prefill"], "admission {admitted}");
-        assert_eq!(prefill.load(), 1, "counted once: admission {admitted}");
-        let decode_guard = decode.sent(decode.ahead(Some("key")));
-        drop(decode);
-        drop(load);
-        assert_eq!(prefill.load(), 0, "admission {admitted}");
-        assert_eq!(said()[3..], ["dispatched Decode", "completed Cancelled"]);
-        drop(decode_guard);
-        assert_eq!(
-            said()[3..],
-            [
-                "dispatched Decode",
-                "completed Cancelled",
-                "completed Cancelled"
-            ],
-            "two dispatches, two ends, no release: admission {admitted}"
-        );
-    }
-}
-
-/// A pair of Grand Central whose prefill is never sent, with
-/// admission off and on: its load is dropped as it was acquired. The
-/// worker is counted no more, the admission's slot takes the next
-/// request, and the engine hears the prefill's side released: one
-/// issue, one release, no dispatch and no end.
-#[tokio::test]
-async fn a_prefill_never_sent_is_heard_as_a_release() {
-    for admitted in [false, true] {
-        let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        let heard = hearing_pairs_on(&policies, false);
-        let said = || heard.lock().expect("the stage heard").clone();
-        let admission = admitted.then(|| PrefillAdmission::new(1, 0, Duration::from_secs(1)));
-        let inputs = PlacementInputs::default();
-        let ((prefill, decode), ahead) =
-            acquired(&registry, &policies, admission.as_ref(), inputs).await;
-        assert_eq!(prefill.load(), 1, "admission {admitted}");
-        assert_eq!(said(), ["issued", "issued"], "admission {admitted}");
-
-        drop(ahead);
-        assert_eq!(
-            (prefill.load(), prefill.routing_key_load()),
-            (0, 0),
-            "admission {admitted}"
-        );
-        assert_eq!(
-            said()[2..],
-            ["released Abandoned"],
-            "the prefill's side, with no dispatch: admission {admitted}"
-        );
-        drop(decode);
-        assert_eq!(
-            said()[2..],
-            ["released Abandoned", "released Abandoned"],
-            "admission {admitted}"
-        );
-
-        // The slot is free: the next request's pair is admitted.
-        let (_, next) = acquired(&registry, &policies, admission.as_ref(), inputs).await;
-        assert_eq!(prefill.load(), 1, "admission {admitted}");
-        drop(next);
-    }
-}
-
-/// What a load asks ahead of its send is asked for an answer of Grand
-/// Central alone, with admission off and on. Refused, the load is
-/// dropped as it was acquired and the engine hears the prefill's side
-/// released; not refused, the engine hears the dispatch at the send. A
-/// classic answer's send says nothing, and nothing is asked ahead of
-/// it.
-#[tokio::test]
-async fn a_load_asks_ahead_of_its_send_for_the_engines_answer_alone() {
-    for admitted in [false, true] {
-        let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        let heard = hearing_pairs_on(&policies, false);
-        let said = || heard.lock().expect("the stage heard").clone();
-        let admission = admitted.then(|| PrefillAdmission::new(1, 0, Duration::from_secs(1)));
-        let inputs = PlacementInputs::default();
-
-        let ((prefill, decode), ahead) =
-            acquired(&registry, &policies, admission.as_ref(), inputs).await;
-        assert_eq!(
-            ahead.ahead_of_its_send(|| Err("refused")),
-            Err("refused"),
-            "admission {admitted}"
-        );
-        drop(ahead);
-        assert_eq!(prefill.load(), 0, "admission {admitted}");
-        assert_eq!(
-            said()[2..],
-            ["released Abandoned"],
-            "refused, with no dispatch and no end: admission {admitted}"
-        );
-        drop(decode);
-
-        let heard_so_far = said().len();
-        let ((_, decode), ahead) = acquired(&registry, &policies, admission.as_ref(), inputs).await;
-        assert_eq!(
-            ahead.ahead_of_its_send(|| Ok::<(), &str>(())),
-            Ok(()),
-            "admission {admitted}"
-        );
-        let (load, _count) = ahead.sent();
-        assert_eq!(
-            said()[heard_so_far..],
-            ["issued", "issued", "dispatched Prefill"],
-            "admission {admitted}"
-        );
-        drop((load, decode));
-    }
-
-    let classic = PrefillAhead::classic(PrefillLoadGuard::Unbounded {
-        _guard: WorkerLoadGuard::with_key(worker("grpc://classic:1"), None),
-    });
-    let asked = classic.ahead_of_its_send(|| -> Result<(), &str> {
-        panic!("a classic answer's send asks nothing")
-    });
-    assert_eq!(asked, Ok(()));
-}
-
-/// Where Grand Central names a routing value for a pair, the
-/// prefill worker counts the request under the route's own key from
-/// the selection to the send, and under the engine's value from the
-/// send on, with admission off and on. Its load stands at one from the
-/// selection to the load's release. The document here reads the value
-/// from the body's own id, which the engine keeps in the clear.
-#[tokio::test]
-async fn a_prefill_counts_under_the_engines_routing_value_from_its_send_on() {
-    for admitted in [false, true] {
-        let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        keyed_pairs_on(&policies);
-        let admission = admitted.then(|| PrefillAdmission::new(1, 0, Duration::from_secs(1)));
-        let inputs = PlacementInputs {
-            rid: Some("conversation-1"),
-            ..Default::default()
-        };
-        let ((prefill, _decode), ahead) =
-            acquired(&registry, &policies, admission.as_ref(), inputs).await;
-        let counts = || {
-            (
-                prefill.load(),
-                prefill.routing_key_inflight("key"),
-                prefill.routing_key_inflight("conversation-1"),
-            )
-        };
-        assert_eq!(
-            counts(),
-            (1, 1, 0),
-            "ahead of the send: admission {admitted}"
-        );
-
-        let (load, _count) = ahead.sent();
-        assert_eq!(
-            counts(),
-            (1, 0, 1),
-            "from the send on: admission {admitted}"
-        );
-        let replica = load.replicate();
-        drop(load);
-        drop(replica);
-        assert_eq!(counts(), (0, 0, 0), "admission {admitted}");
-        assert_eq!(prefill.routing_key_load(), 0, "admission {admitted}");
-    }
-}
-
-/// Under Grand Central a pair whose prefills are all at the
-/// admission limit is answered as the wait, as a classic placement
-/// answers it: the request is not refused, and with no queue it is
-/// told the queue is full.
 #[tokio::test]
 async fn the_engines_pair_answers_prefills_at_their_limit_as_the_wait() {
     let registry = one_pair();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let _heard = hearing_pairs_on(&policies, false);
     let pairs = pairs_of(&registry, &policies);
     let admission = PrefillAdmission::new(1, 0, Duration::from_secs(1));
@@ -876,97 +615,4 @@ async fn the_engines_pair_answers_prefills_at_their_limit_as_the_wait() {
 
     drop(held);
     assert!(acquire().await.is_ok(), "a released prefill takes the next");
-}
-
-/// Each child of a fan-out or a batch holds a replica of its request's
-/// one prefill load, and every replica asks the one prefill side. It
-/// may share the admission's reservation or be a guard of its own, and
-/// it may be made of a replica. A child's failure stands against a
-/// sibling's good answer, told ahead of it or behind it, and a sibling
-/// that never answered tells nothing. The side ends once, behind the
-/// last child's load.
-#[tokio::test]
-async fn every_replica_of_a_prefills_load_tells_the_one_side() {
-    const NEVER_SENT: &str = "released Decode Abandoned";
-    // Where the sibling's good answer is told: ahead of the failure,
-    // behind it, or never.
-    let told = [Some(true), Some(false), None];
-    let orders = [false, true].map(|admitted| told.map(|good_first| (admitted, good_first)));
-    for (admitted, good_first) in orders.into_iter().flatten() {
-        let order = format!("admission {admitted}, a good answer first {good_first:?}");
-        let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-        let heard = hearing_pair_sides_on(&policies);
-        let ends = || {
-            let heard = heard.lock().expect("the stage heard");
-            let ends = heard
-                .iter()
-                .filter(|word| word.starts_with("completed") || word.starts_with("released"));
-            let mut ends: Vec<String> = ends.cloned().collect();
-            ends.sort();
-            ends
-        };
-        let admission = admitted.then(|| PrefillAdmission::new(1, 0, Duration::from_secs(1)));
-        let inputs = PlacementInputs::default();
-        let ((prefill, decode), ahead) =
-            acquired(&registry, &policies, admission.as_ref(), inputs).await;
-        drop(decode);
-
-        // The loads are made as a fan-out makes its children's.
-        let mut loads = ahead.sent().0.replicate_to(2);
-        let load = loads.pop().expect("the load itself");
-        let mut replicas = loads.pop().expect("its replica").replicate_to(2);
-        let replica = replicas.pop().expect("the replica itself");
-        let of_a_replica = replicas.pop().expect("a replica of the replica");
-        // A reservation is counted once, a guard of its own each time.
-        let counted = if admitted { 1 } else { 3 };
-        assert_eq!(prefill.load(), counted, "{order}");
-        if good_first == Some(true) {
-            load.end().report(200, || true);
-        }
-        of_a_replica.end().report(503, || true);
-        if good_first == Some(false) {
-            load.end().report(200, || true);
-        }
-        drop(load);
-        drop(of_a_replica);
-        assert_eq!(
-            ends(),
-            [NEVER_SENT],
-            "no end while a replica stands: {order}"
-        );
-
-        drop(replica);
-        assert_eq!(
-            ends(),
-            ["completed Prefill ServerError 503", NEVER_SENT],
-            "{order}"
-        );
-        assert_eq!(prefill.load(), 0, "{order}");
-    }
-}
-
-/// A replica of a load the classic policies placed keeps nothing, as the
-/// load it is made of. Nothing is allocated for it, and the handle asked of
-/// either is empty. A replica's handle lies in the slot a worker guard
-/// keeps its maker's value in, so the load's type is no wider for it.
-#[test]
-#[cfg(target_pointer_width = "64")]
-fn a_classic_replica_keeps_nothing_and_the_load_is_no_wider() {
-    let prefill = worker("grpc://p:1");
-    let load = PrefillLoadGuard::Unbounded {
-        _guard: WorkerLoadGuard::with_key(Arc::clone(&prefill), None),
-    };
-    let mut loads = load.replicate_to(2);
-    let load = loads.pop().expect("the load itself");
-    let replica = loads.pop().expect("its replica");
-    assert!(load.end().is_empty() && replica.end().is_empty());
-    let PrefillLoadGuard::Unbounded { _guard: guard } = &replica else {
-        panic!("a guard of its own");
-    };
-    assert!(guard.kept().is_none());
-    assert_eq!(prefill.load(), 2);
-
-    assert_eq!(size_of::<WorkerLoadGuard>(), 56);
-    assert_eq!(size_of::<PrefillLoadGuard>(), 56);
 }

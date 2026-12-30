@@ -1,0 +1,42 @@
+shows: Under a controller a key's requests follow its pin until its worker holds the cap of three in flight, and the fourth is placed again by round-robin on the other worker.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself when the controller's answer
+  # takes longer than this wait (5 ms unwritten): the cell waits the most
+  # the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # Slow engines: a request stays open for the cell's whole length.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "10000"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "10000"]
+
+script:
+  # Each request leaves once the workers count the one before it.
+  - send: { as: first, open: true, headers: { x-session-id: talk-1 } }
+  - send: { as: second, open: true, headers: { x-session-id: talk-1 } }
+  - send: { as: third, open: true, headers: { x-session-id: talk-1 } }
+  # Each worker counts the keys it has in flight. The three follow the pin,
+  # so one worker holds the key: with no pin, round-robin would have sent
+  # them to both, and under the default cap of two the third would spill.
+  - until:
+      metric: { name: smg_worker_routing_keys_active, is: 1 }
+      within_ms: 1000
+  # The fourth finds the pin at its cap and takes round-robin's next turn:
+  # the key is now on both workers. With no cap it would follow the pin.
+  - send: { as: fourth, open: true, headers: { x-session-id: talk-1 } }
+  - until:
+      metric: { name: smg_worker_routing_keys_active, is: 2 }
+      within_ms: 1000
+
+expect:
+  - received: { a: { min: 1, max: 3 }, b: { min: 1, max: 3 } }
+  # Every placement is the controller's answer.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 4

@@ -1,8 +1,3 @@
-//! The worker rows under the controller: the membership door, the watch of the
-//! rows and of each pool's overload word, their wire form, the replica's worker
-//! objects and discovery; a test build adds the cases of the cache-event
-//! follow.
-
 #[cfg(feature = "discovery")]
 pub(super) mod discovery;
 #[cfg(test)]

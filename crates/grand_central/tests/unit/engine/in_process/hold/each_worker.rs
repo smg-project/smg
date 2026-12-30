@@ -1,8 +1,9 @@
-//! Role limits steer placement. Those that count sends can also hold requests.
-
 use std::{collections::HashMap, time::Duration};
 
-use smg_worker::{load::state::one_rank_load_reqs_only, worker::WorkerLoadResponse};
+use smg_worker::{
+    load::state::one_rank_load_reqs_only,
+    worker::{NamedValue, WorkerLoadResponse},
+};
 
 use super::*;
 use crate::engine::in_process::task::tests::{asks, monitor, publish_reports, settle, spawned};
@@ -10,35 +11,19 @@ use crate::engine::in_process::task::tests::{asks, monitor, publish_reports, set
 /// One report a worker, under the worker's address.
 type Reports = HashMap<String, WorkerLoadResponse>;
 
-/// The load limits of the role of a request that one worker answers. This
-/// function and [`limit`] write a load limit as the spec reads it: no case
-/// writes one itself.
 fn single(limits: &[Value]) -> Value {
     json!({ "single": limits })
 }
 
-/// One load limit: `limit` for each worker, on the sum of `metrics`. It
-/// reopens at the limit itself: a worker has room again as soon as its
-/// load stands under it.
 fn limit(limit: u64, metrics: &[&str]) -> Value {
     let metrics: Vec<Value> = metrics.iter().map(|name| json!({ "name": name })).collect();
     json!({ "limit": limit, "metrics": metrics, "reopen_at_percent": 100 })
 }
 
-/// `document` whose reports stay fresh for a minute.
-fn fresh(mut document: PolicySpec) -> PolicySpec {
-    document.view.max_report_age_ms = Some(60_000);
-    document
-}
-
-/// The engine of the preset `round_robin` under an admission that holds
-/// every priority under zero, with `load_limits` and room for 8 tickets.
 fn engine_of(load_limits: Value) -> &'static InProcess {
-    hosted(&fresh(holding(stock("round_robin"), 1, load_limits, 8)))
+    hosted(&holding(stock("round_robin"), 1, load_limits, 8))
 }
 
-/// One report a worker of the list, sampled now: `report` makes the one of
-/// the worker at each place from that place's entry of `loads`.
 fn stating<T>(loads: &[T], report: impl Fn(&T) -> WorkerLoadResponse) -> Reports {
     let sampled_at = Some(tokio::time::Instant::now().into_std());
     let stated = loads.iter().map(report).enumerate();
@@ -58,14 +43,11 @@ fn stating_queued_and_running(loads: &[(i32, i32)]) -> Reports {
     })
 }
 
-/// [`stating_queued_and_running`] where no worker runs a request.
 fn stating_queued(queued: &[i32]) -> Reports {
     let loads: Vec<_> = queued.iter().map(|&queued| (queued, 0)).collect();
     stating_queued_and_running(&loads)
 }
 
-/// One report a worker of the list, sampled now: the worker at each place
-/// states that many resident tokens, and no request.
 fn stating_tokens(tokens: &[i64]) -> Reports {
     stating(tokens, |&tokens| {
         let mut report = one_rank_load_reqs_only(0, 0.0, 0.0);
@@ -74,10 +56,6 @@ fn stating_tokens(tokens: &[i64]) -> Reports {
     })
 }
 
-/// Has `count` requests of the band -100 arrive at once at `engine`: each
-/// takes its admission's step, and none has picked a worker when `read`
-/// reads the engine. Whether each one passed with a part to put on its
-/// worker, and what `read` answers.
 fn arrived_at_once<R>(
     engine: &InProcess,
     count: usize,
@@ -102,10 +80,9 @@ fn arrived_at_once<R>(
     (steps.iter().map(passed).collect(), read())
 }
 
-/// Prime the list, then give up the first placement before any arrivals.
 fn roomy(workers: usize, capacity: u64) -> (&'static InProcess, PublishedList) {
     let load_limits = single(&[limit(capacity, &["sent.requests"])]);
-    let engine = hosted(&fresh(holding(stock("round_robin"), 1, load_limits, 1)));
+    let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));
     let members = PublishedList::new(pool(workers));
     let request = request(-100, 0, None, WorkerLists::Single(members.lent()));
     drop(engine.place(&request).expect("a worker has room"));
@@ -113,7 +90,7 @@ fn roomy(workers: usize, capacity: u64) -> (&'static InProcess, PublishedList) {
 }
 
 fn picks(name: &str, limits: &[Value], loads: &Reports, priority: i32, count: u32) -> Vec<u32> {
-    let mut document = fresh(holding(stock(name), 1, single(limits), 8));
+    let mut document = holding(stock(name), 1, single(limits), 8);
     let admission = document.admissions.get_mut("batch").expect("admission");
     let scheduled = admission
         .load_limits_listed()
@@ -163,29 +140,6 @@ fn capacity_is_read_above_the_last_queue_band() {
     let limits = [limit(3, &["load.queued", "sent.requests"])];
     let loads = stating_queued(&[3, 2]);
     assert_eq!(picks("round_robin", &limits, &loads, 1, 2), [0, 2]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_decision_expires_only_the_older_sample_between_sweeps() {
-    let engine = engine_of(single(&[limit(3, &["load.queued", "sent.requests"])]));
-    let members = PublishedList::new(pool(2));
-    let mut loads = stating_queued(&[1, 2]);
-    let start = tokio::time::Instant::now().into_std();
-    loads.get_mut(&url(1)).expect("second worker").sampled_at =
-        Some(start + Duration::from_secs(1));
-    let (_feed, channel) = monitor(&loads);
-    let request = asks(1, &members, Some(Arc::clone(&channel.borrow())));
-    let end = start + Duration::from_secs(60);
-    let decide = |at| {
-        let answer = engine.decide_at(&request, || at).expect("a decision");
-        let (outcome, _) = answer.whole().expect("a decision over the pool");
-        let pick = outcome.decision.pick().expect("a pick");
-        pick.targets.first().expect("a target").position
-    };
-    decide(end);
-    assert_eq!(held(engine).0, [3.0]);
-    assert_eq!(decide(end + Duration::from_micros(1)), 1);
-    assert_eq!(held(engine).0, [2.0]);
 }
 
 #[test]
@@ -263,7 +217,7 @@ async fn one_request_goes_where_one_worker_has_room() {
     let turned = |ticket: Ticket| engine.tickets.turned_for(ticket.id, MODEL, 1);
     let tickets = [(); 4].map(|()| waits(place(None)));
 
-    // The total stays at 32. Only the third worker has room.
+    // The total stays at 32: only the third worker has room.
     feed.publish(&stating_queued(&[8, 8, 7, 9]));
     settle().await;
     assert_eq!(
@@ -484,14 +438,13 @@ fn a_queue_of_one_ticket_refuses_no_arrival_while_a_worker_has_room() {
 
 #[tokio::test(start_paused = true)]
 async fn an_arrival_waits_while_a_turn_is_out_for_the_one_worker_with_room() {
-    // A queue for each of the two priorities: one queue goes by arrival.
     let queues = json!([
         { "priority": -100, "size": 8, "timeout_ms": 1000 },
         { "priority": -1, "size": 8, "timeout_ms": 1000 },
     ]);
     let load_limits = single(&[limit(8, &["load.queued", "sent.requests"])]);
     let document = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
-    let engine = hosted(&fresh(document));
+    let engine = hosted(&document);
     let list = pool(2);
     let members = PublishedList::new(Arc::clone(&list));
     let (feed, channel) = monitor(&stating_queued(&[8, 8]));
@@ -569,4 +522,42 @@ async fn an_own_count_still_holds_beside_a_report_limit() {
     let next = place(Some(ticket)).expect("no new report is needed");
     assert_eq!(held(engine), (vec![1.0, 3.0], 1));
     drop(next);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_decision_expires_only_the_older_signal_between_sweeps() {
+    let load_limits = single(&[limit(3, &["load.queued", "signal.held", "sent.requests"])]);
+    let mut document = holding(stock("round_robin"), 1, load_limits, 8);
+    let signal = serde_json::from_value(json!({ "unit": "tokens", "max_age_ms": 2_000 }))
+        .expect("a well-formed signal");
+    document.signals.insert("held".to_owned(), signal);
+    let engine = hosted(&document);
+    let members = PublishedList::new(pool(2));
+    let mut loads = stating_queued(&[1, 2]);
+    let start = tokio::time::Instant::now().into_std();
+    let held_value = || NamedValue {
+        name: "held".into(),
+        unit: "tokens".into(),
+        value: 0.0,
+        age_ms: None,
+    };
+    for report in loads.values_mut() {
+        report.loads[0].values = vec![held_value()];
+    }
+    loads.get_mut(&url(1)).expect("second worker").sampled_at =
+        Some(start + Duration::from_secs(1));
+    let (_feed, channel) = monitor(&loads);
+    let request = asks(1, &members, Some(Arc::clone(&channel.borrow())));
+    let end = start + Duration::from_secs(2);
+    let decide = |at| {
+        let answer = engine.decide_at(&request, || at).expect("a decision");
+        let (outcome, _) = answer.whole().expect("a decision over the pool");
+        let pick = outcome.decision.pick().expect("a pick");
+        pick.targets.first().expect("a target").position
+    };
+    assert_eq!([decide(end), decide(end)], [1, 0]);
+    assert_eq!(held(engine).0, [3.0]);
+    let past = end + Duration::from_micros(1);
+    assert_eq!([decide(past), decide(past)], [1, 1]);
+    assert_eq!(held(engine).0, [2.0]);
 }

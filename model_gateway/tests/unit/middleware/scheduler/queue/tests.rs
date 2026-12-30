@@ -29,7 +29,6 @@ fn test_try_enqueue_fills_to_capacity_then_rejects() {
 
 #[test]
 fn test_pop_eligible_is_fifo() {
-    // Distinguish waiters by class to verify insertion order is preserved.
     let q = FifoClassQueue::new(4);
     q.try_enqueue(waiter(Class::Bulk)).unwrap();
     q.try_enqueue(waiter(Class::Default)).unwrap();
@@ -103,10 +102,6 @@ fn test_drop_cancelled_head_noop_on_empty_queue() {
 
 #[test]
 fn test_drop_cancelled_head_drains_run_in_single_call() {
-    // When several clients in a row have walked away, a single call
-    // should clear the whole run rather than requiring the caller to
-    // loop. This keeps the dispatcher's GC pass to one lock cycle
-    // instead of N.
     let q = FifoClassQueue::new(8);
     for _ in 0..3 {
         let cancelled = CancellationToken::new();
@@ -138,7 +133,6 @@ fn test_leave_takes_a_waiter_out_of_the_count_wherever_it_stands() {
         .collect();
     assert!(q.try_enqueue(waiter(Class::Default)).is_err());
 
-    // Three leave behind a head that still waits.
     for at in [2, 5, 7] {
         q.leave(tickets[at]);
     }
@@ -146,7 +140,6 @@ fn test_leave_takes_a_waiter_out_of_the_count_wherever_it_stands() {
     q.leave(tickets[2]);
     assert_eq!(q.depth(), 5, "a waiter leaves once");
 
-    // Their three places are free again, and no more than three.
     for _ in 0..3 {
         assert!(q.try_enqueue(waiter(Class::Default)).is_ok());
     }
@@ -170,8 +163,6 @@ fn test_pop_eligible_passes_over_the_waiters_that_left() {
     assert_eq!(q.depth(), 2);
     assert!(q.head_age().is_some(), "the second arrival is the head now");
 
-    // The two that stay come out in their order of arrival; firing the
-    // token of a popped waiter tells which one it was.
     q.pop_eligible().expect("the second").cancel.cancel();
     assert!(tokens[1].is_cancelled() && !tokens[3].is_cancelled());
     q.pop_eligible().expect("the fourth").cancel.cancel();
@@ -194,9 +185,6 @@ fn test_leave_ignores_a_waiter_that_was_popped() {
 
 #[test]
 fn test_places_stay_within_twice_the_waiters_while_others_come_and_leave() {
-    // The head waits throughout; behind it a thousand waiters come and
-    // leave. Empty places are dropped as they outnumber the waiting
-    // ones, so the queue never grows with the waiters that left.
     let q = FifoClassQueue::new(4);
     q.try_enqueue(waiter(Class::Default)).expect("room");
     for _ in 0..1000 {

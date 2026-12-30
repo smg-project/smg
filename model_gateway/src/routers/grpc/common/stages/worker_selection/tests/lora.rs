@@ -51,7 +51,7 @@ async fn lora_initial_pd_and_epd_selection_cannot_choose_a_base_model_pair() {
             let registry = disaggregated_registry(has_sglang);
             let stage = WorkerSelectionStage::new(
                 Arc::clone(&registry),
-                Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+                Arc::new(in_turns(mode)),
                 mode,
                 None,
             );
@@ -109,7 +109,7 @@ async fn lora_initial_pd_and_epd_selection_cannot_choose_a_base_model_pair() {
 async fn lora_epd_media_refuses_an_unsupported_handoff_instead_of_running_vllm() {
     let stage = WorkerSelectionStage::new(
         disaggregated_registry(true),
-        Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+        Arc::new(epd_policies(None, true, false)),
         WorkerSelectionMode::EncodePrefillDecode,
         None,
     );
@@ -168,7 +168,6 @@ async fn lora_initial_selection_and_retry_stay_on_sglang_in_a_mixed_pool() {
             .unwrap();
     }
     let stage = regular_stage(Arc::clone(&registry));
-    // A salted request keys its namespace by the salt and the adapter.
     for (request, selector, salt) in [
         (RequestType::Generate(Arc::new(serde_json::from_value(serde_json::json!({
             "model": "test-model", "text": "hi", "lora_path": "adapter", "cache_salt": "tenant-salt"

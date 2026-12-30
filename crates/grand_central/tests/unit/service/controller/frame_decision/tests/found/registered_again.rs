@@ -1,7 +1,3 @@
-//! Changing just the card's context window preserves the worker ID and all state keyed by it.
-//! The first frame after the write must see the new window without a new store snapshot.
-//! The gateway reads the card per request and also preserves load and breaker state at the address.
-
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -105,7 +101,6 @@ fn the_work_that_runs_on_a_worker_is_counted_behind_its_registration() {
     assert_eq!(asked(2), Some(b), "A holds two requests still, and B one");
 }
 
-/// The controller excludes a tried worker by ID. The gateway uses its address.
 #[test]
 fn a_retry_does_not_revisit_the_worker_it_tried_behind_its_registration() {
     let bed = Bed::under("least_load");
@@ -148,7 +143,6 @@ fn an_open_breaker_stays_open_behind_a_registration() {
     );
 }
 
-/// A veto reflects one gateway's breaker and remains local to that gateway across replacement.
 #[test]
 fn a_gateways_veto_stands_behind_a_registration() {
     let bed = Bed::under("random");

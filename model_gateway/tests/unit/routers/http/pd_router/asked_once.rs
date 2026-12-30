@@ -1,14 +1,7 @@
-//! For a local pair shed for lack of workers, `pair_came_free` allows one more ask if
-//! each side has an eligible worker available. A controller refusal is final. Even a
-//! discarded pick was charged by the controller. A fresh local ask could charge the
-//! gateway's token limits again at completion.
-
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
-/// Only the gateway knows the pair. An unproven list would yield `Busy`. A late answer
-/// does not count as a refusal.
 #[tokio::test]
 async fn a_pair_its_controller_shed_is_not_asked_of_the_gateways_own_engine() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -17,9 +10,7 @@ async fn a_pair_its_controller_shed_is_not_asked_of_the_gateways_own_engine() {
     proven_from_its_first_lead(&controller);
     let mut readiness = controller.readiness();
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -61,7 +52,6 @@ async fn a_pair_its_controller_shed_is_not_asked_of_the_gateways_own_engine() {
     served.expect("the controller stops clean");
 }
 
-/// Discarding the pick leaves the local engine to decide with the controller's charge intact.
 #[tokio::test]
 async fn a_pair_whose_pick_the_gateway_gave_up_is_asked_once() {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -70,9 +60,7 @@ async fn a_pair_whose_pick_the_gateway_gave_up_is_asked_once() {
     let mut readiness = controller.readiness();
     let (store, holder) = (controller.store(), controller.workers());
     let (stop, stopped) = oneshot::channel::<()>();
-    let served = controller.serve(async {
-        let _ = stopped.await;
-    });
+    let served = controller.serve(controller_shutdown(stopped));
 
     let gateway = async {
         assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));

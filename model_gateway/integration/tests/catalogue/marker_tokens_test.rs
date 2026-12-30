@@ -1,24 +1,5 @@
-//! Check marker spellings shared by tokenizer renderers, Symphony tables and assemblers,
-//! and the multimodal registry. A revision of one copy fails here, naming the file, instead of parting the
-//! renderer from the reader. The copies stay where they are until the
-//! families' markers have a single source.
-
 use std::{fs, path::Path};
 
-/// One family's markers and the source files whose production code spells
-/// each of them, in a code line (not a comment), as the string itself or
-/// regex-escaped. A file's `#[cfg(test)]` tail and its comment lines are
-/// not read, so neither a fixture nor a doc comment can stand in for the
-/// copy the code runs, and a file that spells a marker only there is not
-/// listed. A family with one such file pins nothing between crates and is
-/// not listed either.
-///
-/// The pin asks whether a file spells a marker at all, not how many times:
-/// it parts a file that stops spelling the marker from the rest, which is
-/// the drift between crates it exists for. A file that spells one marker in
-/// several places (a renderer's instruction text and the history it writes)
-/// keeps those equal by its own tests, the renderer's parity fixtures among
-/// them; this test does not read them apart.
 struct Family {
     name: &'static str,
     markers: &'static [&'static str],
@@ -134,9 +115,6 @@ fn production_code(source: &str) -> String {
         .join("\n")
 }
 
-/// Every copy of every marker of every family is spelled as the family's
-/// table says, in a code line of the file that defines it: the string
-/// itself or its regex-escaped form.
 #[test]
 fn every_copy_of_a_family_marker_spells_the_same_string() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -161,8 +139,6 @@ fn every_copy_of_a_family_marker_spells_the_same_string() {
     );
 }
 
-/// No family, file or marker is listed twice, so the table's counts mean
-/// what they say.
 #[test]
 fn the_marker_table_has_no_repeated_entry() {
     for (i, family) in FAMILIES.iter().enumerate() {

@@ -27,8 +27,6 @@ fn the_constructor_builds_the_same_error_as_the_literal() {
     );
 }
 
-/// A discovery provider's refusal reaches the caller as the config error
-/// of the same kind, in the same words.
 #[test]
 fn a_discovery_refusal_keeps_its_kind_and_its_words() {
     use smg_service_discovery::DiscoveryConfigError;

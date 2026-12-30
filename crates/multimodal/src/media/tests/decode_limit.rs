@@ -23,10 +23,6 @@ fn png_chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32(&body).to_be_bytes());
 }
 
-/// A PNG whose header declares a `side` x `side` RGB8 image, with the
-/// smallest IDAT a decoder accepts as a start (the stored zlib block of a
-/// single filter byte): a few dozen bytes on the wire, `side * side * 3`
-/// bytes once decoded.
 fn png_declaring(side: u32) -> Vec<u8> {
     let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
     let mut ihdr = Vec::new();
@@ -53,8 +49,6 @@ fn a_decoded_size_over_the_allocation_limit_is_refused_before_the_allocation() {
         Err(MediaConnectorError::Image(image::ImageError::Limits(_))) => {}
         other => panic!("expected the crate's limit error, got {other:?}"),
     }
-    // The header is still readable on its own: the size probe does not
-    // allocate the pixels.
     let (size, _) = encoded_image_size(&bomb, None).expect("header read");
     assert_eq!((size.width, size.height), (30_000, 30_000));
 }

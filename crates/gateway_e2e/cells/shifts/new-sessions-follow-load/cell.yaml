@@ -1,0 +1,62 @@
+shows: Under min_load new keys take the worker with fewer requests in flight before and after the load moves, while the old keys stay pinned.
+
+workers:
+  # One decode pass every 100 ms: a request of N output tokens runs N passes.
+  # Each serves its own context length: the label a binding pins `x-pin` requests by.
+  - name: a
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--context-length, "32768", --engine, realistic, --timing, linear, --decode-base-ms, "100", --decode-per-req-ms, "0"]
+
+script:
+  # 30 passes each: two requests stay in flight on `a` for 3 seconds.
+  - send:
+      as: load-a
+      count: 2
+      open: true
+      headers: { x-pin: a }
+      body: { model: mock-model, max_tokens: 30, messages: [{ role: user, content: hello }] }
+  # A read of the load first: a wait for none running alone could be met by
+  # a report read before the load began.
+  - until:
+      report_read: { worker: a, running: 2 }
+  - send:
+      as: new
+      count: 4
+      headers: { x-session-id: "k-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+      within_ms: 15000
+  # The load moves: two in flight on `b`, none on `a`.
+  - send:
+      as: load-b
+      count: 2
+      open: true
+      headers: { x-pin: b }
+      body: { model: mock-model, max_tokens: 30, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: b, running: 2 }
+  - send:
+      as: again
+      count: 4
+      headers: { x-session-id: "k-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: fresh
+      count: 4
+      headers: { x-session-id: "fresh-${n}" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+      within_ms: 15000
+
+expect:
+  - answers: { of: new, status: 200, worker: { b: 4 } }
+  # Pinned to `b`, though `b` now holds the load.
+  - answers: { of: again, status: 200, worker: { b: 4 } }
+  - answers: { of: fresh, status: 200, worker: { a: 4 } }
+  - received: { a: 6, b: 10 }
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 8

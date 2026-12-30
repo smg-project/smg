@@ -1,6 +1,5 @@
 use super::{super::request::ProtoRequest, *};
 
-/// Both counters of the embed pair come from the wire's own fields, on each wire.
 #[test]
 fn embed_counters_read_each_wires_own_fields() {
     let one = ProtoEmbedComplete::Sglang(sglang::EmbedResponse {
@@ -17,7 +16,6 @@ fn embed_counters_read_each_wires_own_fields() {
     assert_eq!((other.prompt_tokens(), other.embedding_dim()), (5, 11));
 }
 
-/// The embedding comes from the wire's own vector, on each wire.
 #[test]
 fn the_embedding_reads_each_wires_own_vector() {
     let one = ProtoEmbedComplete::Sglang(sglang::EmbedResponse {
@@ -32,7 +30,6 @@ fn the_embedding_reads_each_wires_own_vector() {
     assert_eq!(other.embedding(), &[0.125][..]);
 }
 
-/// The bytes prost writes for the request, whichever its wire.
 fn encoded(request: &ProtoEmbedRequest) -> Vec<u8> {
     use prost::Message;
     match request {
@@ -41,8 +38,6 @@ fn encoded(request: &ProtoEmbedRequest) -> Vec<u8> {
     }
 }
 
-/// One embedding request a wire, its input the ids `ids` beside the text
-/// `text`.
 fn tokenized_wires(text: &str, ids: &[u32]) -> [ProtoEmbedRequest; 2] {
     [
         ProtoEmbedRequest::Sglang(Box::new(sglang::EmbedRequest {
@@ -63,9 +58,6 @@ fn tokenized_wires(text: &str, ids: &[u32]) -> [ProtoEmbedRequest; 2] {
     ]
 }
 
-/// Holds the count against prost's read of `request`: the length `wire_len`
-/// returns, the length of the bytes written, and a request that reads
-/// behind the count as it read before it.
 fn assert_counted(mut request: ProtoEmbedRequest, case: &str) {
     let before = encoded(&request);
     let counted = request.counted_wire_len();
@@ -83,11 +75,6 @@ fn assert_counted(mut request: ProtoEmbedRequest, case: &str) {
     );
 }
 
-/// The release metric's count of an embedding request's wire size is
-/// prost's read of it to the byte on both wires: at every input length
-/// around the lengths where a length prefix grows by a byte, for ids of
-/// every width, for a list longer than one run of the count with and
-/// without a wider id, and for a request with no tokenized input.
 #[test]
 fn the_counted_wire_size_of_an_embedding_request_is_prosts() {
     let mut lists: Vec<Vec<u32>> = (0..=140)

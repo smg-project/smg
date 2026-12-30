@@ -4,9 +4,6 @@ use smg_worker::metrics::writers::interner_size;
 use super::*;
 use crate::observability::metrics::test_support::render_with_recorder;
 
-/// Forty distinct tenant keys at a cap of 32 render 32 tenant series of
-/// their own and one `other` series carrying the rest; the process-wide
-/// interner, which never frees, does not grow with them.
 #[test]
 fn tenants_past_the_cap_count_under_other_and_grow_no_interner() {
     let labels = BoundedLabels::new(32);

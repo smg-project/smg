@@ -1,12 +1,3 @@
-// This test suite validates the complete MCP implementation against the
-// functionality required for SGLang responses API integration.
-//
-// - Core MCP server functionality
-// - Tool session management (individual and multi-tool)
-// - Tool execution and error handling
-// - Schema adaptation and validation
-// - Mock server integration for reliable testing
-
 use std::{collections::HashMap, sync::Arc};
 
 use common::mock_mcp_server::{MockMCPServer, MockSearchResponseMCPServer, MockSearchResponseMode};
@@ -23,7 +14,6 @@ use smg_mcp::{
 
 use crate::common;
 
-/// Create a new mock server for testing (each test gets its own)
 #[expect(clippy::expect_used)]
 async fn create_mock_server() -> MockMCPServer {
     MockMCPServer::start()
@@ -40,8 +30,6 @@ async fn create_mock_search_response_server(
         .expect("Failed to start mock search response MCP server")
 }
 
-// Core MCP Server Tests
-
 #[tokio::test]
 async fn test_mcp_server_initialization() {
     let config = McpConfig {
@@ -53,7 +41,6 @@ async fn test_mcp_server_initialization() {
         policy: Default::default(),
     };
 
-    // Should succeed but with no connected servers (empty config is allowed)
     let result = McpOrchestrator::new(config).await;
     assert!(result.is_ok(), "Should succeed with empty config");
 
@@ -202,8 +189,6 @@ async fn test_multi_server_connection() {
         policy: Default::default(),
     };
 
-    // Note: This will fail to connect to both servers in the current implementation
-    // since they return the same tools. The manager will connect to the first one.
     let result = McpOrchestrator::new(config).await;
 
     if let Ok(manager) = result {
@@ -532,8 +517,7 @@ async fn two_connects_at_once_for_one_server_share_one_pooled_connection() {
         Tool::new("marker", "a marker", Arc::new(serde_json::Map::new())),
     ));
 
-    // Neither connect finds the server pooled: each looks before the other
-    // has connected.
+    // Neither connect finds the server pooled: each looks before the other has connected.
     let (first, second) = tokio::join!(
         manager.connect_dynamic_server(server.clone()),
         manager.connect_dynamic_server(server),
@@ -551,8 +535,6 @@ async fn two_connects_at_once_for_one_server_share_one_pooled_connection() {
     );
     manager.shutdown().await;
 }
-
-// Error Handling Tests
 
 #[tokio::test]
 async fn test_tool_execution_errors() {
@@ -635,7 +617,6 @@ async fn test_connection_without_server() {
     };
 
     let result = McpOrchestrator::new(config).await;
-    // Manager succeeds but no servers are connected (errors are logged)
     assert!(
         result.is_ok(),
         "Manager should succeed even if servers fail to connect"
@@ -646,7 +627,6 @@ async fn test_connection_without_server() {
     assert_eq!(servers.len(), 0, "Should have no connected servers");
 }
 
-/// A configuration with no configured server and room for `connections` pooled ones.
 fn pool_config(connections: usize) -> McpConfig {
     let mut config = McpConfig {
         servers: vec![],
@@ -660,7 +640,6 @@ fn pool_config(connections: usize) -> McpConfig {
     config
 }
 
-/// A request's own server at `server`; `header` tells its connection apart.
 fn dynamic_connection(server: &MockMCPServer, header: &str) -> McpServerConfig {
     McpServerConfig {
         name: "dynamic".to_string(),
@@ -682,10 +661,8 @@ fn dynamic_connection(server: &MockMCPServer, header: &str) -> McpServerConfig {
 async fn an_eviction_keeps_the_tools_of_a_server_that_is_still_pooled() {
     let shared = create_mock_server().await;
     let other = create_mock_server().await;
-    // Room for two connections.
     let manager = McpOrchestrator::new(pool_config(2)).await.unwrap();
 
-    // Two pooled connections to one server.
     let first = manager
         .connect_dynamic_server(dynamic_connection(&shared, "one"))
         .await
@@ -701,14 +678,11 @@ async fn an_eviction_keeps_the_tools_of_a_server_that_is_still_pooled() {
         .len();
     assert!(listed > 0, "the server's tools are listed");
 
-    // A third connection, to another server: the pool is full, and the least
-    // recently used connection leaves.
     manager
         .connect_dynamic_server(dynamic_connection(&other, "one"))
         .await
         .unwrap();
 
-    // The connection that stays is still pooled with its tools listed.
     let again = manager
         .connect_dynamic_server(dynamic_connection(&shared, "two"))
         .await
@@ -730,7 +704,6 @@ async fn an_eviction_keeps_the_tools_of_a_server_that_is_still_pooled() {
 #[tokio::test]
 async fn a_connection_that_takes_a_servers_last_place_does_not_keep_its_tools() {
     let shared = create_mock_server().await;
-    // Room for one connection.
     let manager = McpOrchestrator::new(pool_config(1)).await.unwrap();
 
     let first = manager
@@ -738,17 +711,12 @@ async fn a_connection_that_takes_a_servers_last_place_does_not_keep_its_tools() 
         .await
         .unwrap();
     let key = first.server_key;
-    // An entry under the server's key that no listing brings back: it stays
-    // unless the key is cleared.
     manager.tool_inventory().insert_entry(ToolEntry::new(
         QualifiedToolName::new(&key, "marker"),
         Tool::new("marker", "a marker", Arc::new(serde_json::Map::new())),
     ));
     assert!(manager.has_tool(&key, "marker"));
 
-    // Another connection to the same server takes the pool's one place. The
-    // first leaves, and what stood under the server's key leaves with it: the
-    // connection just added has listed nothing yet.
     let second = manager
         .connect_dynamic_server(dynamic_connection(&shared, "two"))
         .await
@@ -767,8 +735,6 @@ async fn a_connection_that_takes_a_servers_last_place_does_not_keep_its_tools() 
     );
     manager.shutdown().await;
 }
-
-// Schema Validation Tests
 
 #[tokio::test]
 async fn test_tool_info_structure() {
@@ -811,16 +777,11 @@ async fn test_tool_info_structure() {
         .as_ref()
         .map(|d| d.contains("Mock web search"))
         .unwrap_or(false));
-    // Note: server information is now maintained separately in the inventory,
-    // not in the Tool type itself
     assert!(!brave_search.tool.input_schema.is_empty());
 }
 
-// SSE Parsing Tests (simplified since we don't expose parse_sse_event)
-
 #[tokio::test]
 async fn test_sse_connection() {
-    // This tests that SSE configuration is properly handled even when connection fails
     let config = McpConfig {
         servers: vec![McpServerConfig {
             name: "sse_test".to_string(),
@@ -843,7 +804,6 @@ async fn test_sse_connection() {
         policy: Default::default(),
     };
 
-    // Manager succeeds but no servers are connected (errors are logged)
     let result = McpOrchestrator::new(config).await;
     assert!(
         result.is_ok(),
@@ -855,11 +815,8 @@ async fn test_sse_connection() {
     assert_eq!(servers.len(), 0, "Should have no connected servers");
 }
 
-// Connection Type Tests
-
 #[tokio::test]
 async fn test_transport_types() {
-    // HTTP/Streamable transport
     let http_config = McpServerConfig {
         name: "http_server".to_string(),
         transport: McpTransport::Streamable {
@@ -876,7 +833,6 @@ async fn test_transport_types() {
     };
     assert_eq!(http_config.name, "http_server");
 
-    // SSE transport
     let sse_config = McpServerConfig {
         name: "sse_server".to_string(),
         transport: McpTransport::Sse {
@@ -893,7 +849,6 @@ async fn test_transport_types() {
     };
     assert_eq!(sse_config.name, "sse_server");
 
-    // STDIO transport
     let stdio_config = McpServerConfig {
         name: "stdio_server".to_string(),
         transport: McpTransport::Stdio {
@@ -911,13 +866,10 @@ async fn test_transport_types() {
     assert_eq!(stdio_config.name, "stdio_server");
 }
 
-// Integration Pattern Tests
-
 #[tokio::test]
 async fn test_complete_workflow() {
     let mock_server = create_mock_server().await;
 
-    // 1. Initialize configuration
     let config = McpConfig {
         servers: vec![McpServerConfig {
             name: "integration_test".to_string(),
@@ -940,26 +892,21 @@ async fn test_complete_workflow() {
         policy: Default::default(),
     };
 
-    // 2. Connect to server
     let manager = McpOrchestrator::new(config)
         .await
         .expect("Should connect to mock server");
 
-    // 3. Verify server connection
     let servers = manager.list_servers();
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0], "integration_test");
 
-    // 4. Check available tools
     let tools = manager.list_tools(None);
     assert_eq!(tools.len(), 2);
 
-    // 5. Verify specific tools exist
     assert!(manager.has_tool("integration_test", "brave_web_search"));
     assert!(manager.has_tool("integration_test", "brave_local_search"));
     assert!(!manager.has_tool("integration_test", "nonexistent_tool"));
 
-    // 6. Execute a tool
     let session = McpToolSession::new(
         &manager,
         vec![McpServerBinding {
@@ -989,7 +936,6 @@ async fn test_complete_workflow() {
         "Should return output content"
     );
 
-    // 7. Clean shutdown
     manager.shutdown().await;
 
     let capabilities = [

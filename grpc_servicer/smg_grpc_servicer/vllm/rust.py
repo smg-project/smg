@@ -43,6 +43,7 @@ import ast
 import asyncio
 import dataclasses
 import glob
+import importlib
 import importlib.util
 import inspect
 import ipaddress
@@ -54,7 +55,6 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from smg_grpc_servicer.config_view import positive_int
-from smg_grpc_servicer.constrained_decoding import structural_tag_vocabulary
 from smg_grpc_servicer.hostport import (
     host_flags as _host_flags,
 )
@@ -103,6 +103,7 @@ from smg_grpc_servicer.vllm.model_info import (
     model_facts,
     server_facts,
     supports_thinking_token_budget,
+    tag_vocabulary,
 )
 from smg_grpc_servicer.vllm.warmup import WARMUP_ENV, warmup_inputs_from_config, warmup_wire
 
@@ -142,11 +143,9 @@ def model_info_from_config(
     """`VllmGrpcServer` keyword arguments from vLLM's own config: the facts
     both servicers advertise (`model_facts`, `server_facts`), plus the inputs
     only the Rust servicer needs up front because no Python runs on its
-    request path. ``log_stats`` is whether the engine cores are started with
-    their scheduler statistics on (``--disable-log-stats`` not given): such
-    an engine's wire reports every scheduler step, which the servicer's
-    pushed load records say from the first record; ``None`` leaves the
-    servicer to classify the wire by what it shows. ``encoder_budget`` is the
+    request path. The binding's ``log_stats`` tells the load tracker whether
+    the engine reports every scheduler step, including for tracing alone.
+    ``None`` lets it infer that from the wire. ``encoder_budget`` is the
     engine's encoder budget when the caller derived it already
     (:func:`~smg_grpc_servicer.vllm.model_info.mm_encoder_budget`); ``None``
     derives it here."""
@@ -157,6 +156,14 @@ def model_info_from_config(
     # servicer's GetServerInfo; the Rust servicer derives it from `model_dtype`
     # itself, by the same rule, and its binding takes no such keyword.
     facts.pop("multimodal_encoder_dtype", None)
+    if view.otlp_traces_endpoint is not None:
+        if _binding_takes(VllmLauncher.server_class, "otlp_traces_endpoint"):
+            facts["otlp_traces_endpoint"] = view.otlp_traces_endpoint
+        else:
+            logger.warning(
+                "The installed smg binding does not support otlp_traces_endpoint. "
+                "Upgrade smg to enable vLLM request tracing."
+            )
     # KV-event publishing, as the Python servicer resolves it: only vLLM's ZMQ
     # publisher can be relayed; anything else leaves SubscribeKvEvents off.
     events = view.kv_events
@@ -189,10 +196,7 @@ def model_info_from_config(
         "supports_thinking_token_budget": supports_thinking_token_budget(vllm_config),
         "engine_reasoning_parser": engine_reasoning_parser(vllm_config),
         "constrained_decoding_start": constrained_decoding_start(vllm_config),
-        # The vocabulary of structural-tag nodes that backend takes, when the
-        # xgrammar installed beside the engine predates the current one: the
-        # Router spells such a worker's structural tags in the older vocabulary.
-        "structural_tag_vocabulary": structural_tag_vocabulary(structured_outputs_backend),
+        "structural_tag_vocabulary": tag_vocabulary(vllm_config, pins_xgrammar=True),
         # Whether a Mooncake connector runs in the engine at all, off the raw
         # `kv_transfer_config` (the top-level connector or any child a wrapper
         # lists): the servicer withholds a PD decode side's KV-transfer rejection
@@ -206,7 +210,7 @@ def model_info_from_config(
         # servicer reads it; the Rust servicer refuses a request that names a
         # connector when none runs.
         **ec_transfer_facts(vllm_config),
-        "log_stats": log_stats,
+        "log_stats": view.collect_stats(log_stats),
     }
 
 
@@ -293,6 +297,7 @@ def default_kv_events_config(
         ranks=int(getattr(args, "data_parallel_size", None) or 1),
         unless=unless,
         exclude=exclude,
+        replay=True,
     )
 
 
@@ -314,16 +319,23 @@ def engine_handshake_ports(args: argparse.Namespace) -> tuple[int, ...]:
     return (int(port) if port else DEFAULT_DATA_PARALLEL_RPC_PORT,)
 
 
-def _zmq_publisher_config(endpoint: str) -> Any:
-    """vLLM's configuration of its ZMQ KV event publisher at ``endpoint``: the
-    typed form once ``vllm.config`` is importable, else as the launcher's
-    parser takes it."""
+def _zmq_publisher_config(endpoint: str, replay_endpoint: str | None = None) -> Any:
+    """vLLM's configuration of its ZMQ KV event publisher at ``endpoint`` and
+    optional replay ROUTER at ``replay_endpoint``: the typed form once
+    ``vllm.config`` is importable, else as the launcher's parser takes it."""
+    kwargs: dict[str, Any] = {
+        "enable_kv_cache_events": True,
+        "publisher": "zmq",
+        "endpoint": endpoint,
+    }
+    if replay_endpoint:
+        kwargs["replay_endpoint"] = replay_endpoint
     try:
         from vllm.config import KVEventsConfig
 
-        return KVEventsConfig(enable_kv_cache_events=True, publisher="zmq", endpoint=endpoint)
+        return KVEventsConfig(**kwargs)
     except ImportError:  # the launcher's parser hands the config over as JSON too
-        return {"enable_kv_cache_events": True, "publisher": "zmq", "endpoint": endpoint}
+        return kwargs
 
 
 def smg_media_options(
@@ -1116,6 +1128,17 @@ _DP_RENDEZVOUS_OPTIONAL = (
 )
 
 
+def _binding_takes(server_class: str, keyword: str) -> bool:
+    """Whether the installed ``smg.servicer`` binding's ``server_class``
+    constructor takes ``keyword``: a binding older than this package may not."""
+    constructor = getattr(importlib.import_module("smg.servicer"), server_class)
+    try:
+        inspect.signature(constructor).bind_partial(**{keyword: None})
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def _needs_dp_rendezvous(vllm_config: Any) -> bool:
     """Whether multi-node DP ranks coordinate via a shared process group.
 
@@ -1206,8 +1229,6 @@ def launch_engine_cores(
     launch = view.launch
     # vLLM 0.35 renamed the manager's `log_stats` to `collect_stats`
     # (vllm-project/vllm#68674); the value goes under the name this vLLM takes.
-    # Unlike 0.35's `run_headless`, an OTLP traces endpoint does not turn the
-    # stats on: the Rust servicer exports no traces that would read them.
     stats_keyword = (
         "collect_stats"
         if "collect_stats" in inspect.signature(CoreEngineProcManager).parameters
@@ -1221,7 +1242,7 @@ def launch_engine_cores(
         local_client=False,
         handshake_address=get_tcp_uri(launch.master_ip, launch.rpc_port),
         executor_class=Executor.get_class(vllm_config),
-        **{stats_keyword: not engine_args.disable_log_stats},
+        **{stats_keyword: view.collect_stats(not engine_args.disable_log_stats)},
     )
     # The engine's own request-drain budget bounds the shutdown when one is
     # configured; otherwise the manager's best-effort grace applies.
@@ -1331,8 +1352,6 @@ class VllmLauncher(RustLauncher):
         self.vllm_config = engine_args.create_engine_config(
             usage_context=UsageContext.OPENAI_API_SERVER
         )
-        # The engine cores collect their statistics unless `disable_log_stats`
-        # (`launch_engine_cores`); the servicer is told the same.
         disable_log_stats = getattr(engine_args, "disable_log_stats", None)
         # The engine's encoder budget, derived once here (vLLM's helper builds
         # the largest item the model's processor can produce): the servicer
@@ -1344,11 +1363,14 @@ class VllmLauncher(RustLauncher):
             if self.encoder_budget
             else "none (item sizes are left to the engine)",
         )
-        return model_info_from_config(
+        facts = model_info_from_config(
             self.vllm_config,
             log_stats=None if disable_log_stats is None else not disable_log_stats,
             encoder_budget=self.encoder_budget,
         )
+        if not _binding_takes(self.server_class, "supports_thinking_token_budget"):
+            facts.pop("supports_thinking_token_budget", None)
+        return facts
 
     def tokenizer_dir(self, args: argparse.Namespace) -> str | None:
         model = EngineConfigView(self.vllm_config).model
@@ -1383,7 +1405,11 @@ class VllmLauncher(RustLauncher):
         )
         extras: dict[str, Any] = {"media_processor": self.media, "smg_media_processor": smg_media}
         if self.multinode_launch is not None:
-            _, config = self.multinode_launch
+            ns, config = self.multinode_launch
+            # Only these ranks inherit this process's environment. A binding
+            # that does not take the count predates the cap it bounds.
+            if _binding_takes(self.server_class, "data_parallel_size_local"):
+                extras["data_parallel_size_local"] = ns.data_parallel_size_local
             if _needs_dp_rendezvous(config):
                 extras["parallel_config"] = _dp_rendezvous_config(config)
         return extras

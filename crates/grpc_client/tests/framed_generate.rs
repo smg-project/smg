@@ -1,12 +1,3 @@
-//! The framed generate call: the request's large inline tensors ride as
-//! body frames of their own and the engine receives the request it was,
-//! driven through the real `VllmEngineClient` against the in-process mock
-//! engine, whose decoder's message limit is raised above tonic's 4 MiB
-//! default as the engine servicers raise theirs. A failing engine reads
-//! back as the status it named: a trailers-only answer is the error, not a
-//! stream. The SGLang wire's framed call is driven the same way against the
-//! mock on that wire.
-
 use std::collections::HashMap;
 
 use bytes::Bytes;
@@ -20,9 +11,7 @@ use common::{
     generate_request, spawn_mock, spawn_mock_decoding_up_to, spawn_sglang_mock_decoding_up_to,
 };
 
-/// The 1080p float32 class: 25 MB, above tonic's default message limit.
 const CLASS_1080P: usize = 1920 * 1080 * 3 * 4;
-/// The limit the engine servicers and the mock worker decode up to.
 const DECODE_LIMIT: usize = 64 << 20;
 
 fn inline_tensor(fill: u8, len: usize) -> proto::TensorData {
@@ -36,8 +25,6 @@ fn inline_tensor(fill: u8, len: usize) -> proto::TensorData {
     }
 }
 
-/// A request with a 1080p-class tensor in `pixel_values`, a small one in
-/// the map and a frame-sized one in an extra media input.
 fn framed_request() -> proto::GenerateRequest {
     proto::GenerateRequest {
         request_id: "framed-1".to_string(),
@@ -95,7 +82,6 @@ async fn a_framed_request_reaches_the_engine_as_the_request_it_was() {
         .generate_framed(request.clone())
         .await
         .expect("the framed call is accepted");
-    // The engine's side of the stream, let go: the stream ends clean.
     drop(state.lock_tx().take());
     assert!(stream.next().await.is_none(), "no message, a clean end");
     assert_eq!(
@@ -118,9 +104,6 @@ async fn a_failing_engine_reads_back_as_its_status() {
     assert_eq!(error.code(), tonic::Code::Unavailable);
 }
 
-/// The SGLang request of the same shape: a 1080p-class tensor in
-/// `pixel_values`, a small one in the map and a frame-sized one in an extra
-/// media input.
 fn framed_sglang_request() -> sglang::GenerateRequest {
     let tensor = |fill: u8, len: usize| sglang::TensorData {
         data: Bytes::from(vec![fill; len]),

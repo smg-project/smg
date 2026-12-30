@@ -1,16 +1,13 @@
-//! Frames carry a gateway count, zero during the leader's grace period and on `NotLeader`.
-//! The next sweep coalesces changes for sessions with `Hello.reads_counts`. A count-only frame
-//! requires a change since the session's last frame and a fence still open in its term.
-
-use super::*;
+use super::{block_sizes::sizes_told, *};
+use crate::{
+    service::controller::gateways::SessionPlace, worker_host::tests::block_size_of_record,
+};
 
 const BRIEF: Duration = Duration::from_millis(1);
 
-/// Start past the leader's grace period so frames carry the gateway count.
 async fn counting() -> Bed {
     let mut bed = bed_with(PATIENT, Some((BRIEF, PRESENT_MAX)), None).await;
     bed.leads(1);
-    // The table first observes the take on this pass.
     pass(&bed);
     tokio::time::sleep(5 * BRIEF).await;
     bed
@@ -20,8 +17,6 @@ fn pass(bed: &Bed) -> usize {
     bed.shared.gateways.sweep(Instant::now())
 }
 
-/// A gateway counts until swept. Its grace period starts when the table learns the stream
-/// ended, which can lag behind the drop.
 async fn let_go(bed: &Bed, gone: usize) {
     let passes = async {
         let mut let_go = 0;
@@ -37,7 +32,7 @@ async fn let_go(bed: &Bed, gone: usize) {
 }
 
 /// Model a link that reads counts but has taken no document, so it states no generation.
-fn reading(name: &str) -> proto::GatewayFrame {
+pub(super) fn reading(name: &str) -> proto::GatewayFrame {
     let mut said = hello(name);
     if let Some(Frame::Hello(hello)) = said.frame.as_mut() {
         hello.reads_counts = true;
@@ -70,7 +65,6 @@ fn count_alone(seq: u64, gateways: u32) -> proto::ControllerFrame {
     }
 }
 
-/// A gateway counts itself in `Welcome` once the leader's grace period has elapsed.
 #[tokio::test]
 async fn a_count_of_gateways_that_moved_is_told_once_a_session_at_the_sweeps_pass() {
     let mut bed = counting().await;
@@ -95,7 +89,6 @@ async fn a_count_of_gateways_that_moved_is_told_once_a_session_at_the_sweeps_pas
     assert_eq!(second.frame().await, count_alone(4, 3));
     assert_eq!(third.frame().await, count_alone(3, 3));
 
-    // Consecutive sequence numbers rule out a frame for the unchanged count.
     assert_eq!(pass(&bed), 0);
     let _fifth = counted_in(&bed, "gateway-e", 4).await;
     assert_eq!(pass(&bed), 0);
@@ -107,7 +100,6 @@ async fn a_count_of_gateways_that_moved_is_told_once_a_session_at_the_sweeps_pas
     assert_eq!(first.status().await, (Code::Aborted, ENDED.to_owned()));
 }
 
-/// A spec push samples the count when built, even between sweeps.
 #[tokio::test]
 async fn a_frame_with_a_member_states_the_count_and_the_pass_behind_it_tells_nothing() {
     let bed = counting().await;
@@ -135,7 +127,78 @@ async fn a_frame_with_a_member_states_the_count_and_the_pass_behind_it_tells_not
     assert_eq!(first.frame().await, count_alone(4, 3));
 }
 
-/// Clients predating the count field skip it and read only the term on a frame without a member.
+fn seated(bed: &Bed, count: u32) -> SessionPlace {
+    let name = format!("gateway-{count}");
+    let gateways = &bed.shared.gateways;
+    let seat = gateways.welcome(told(&name).gateway(), &name, 1, Instant::now());
+    let seat = seat.expect("the table takes the Hello");
+    assert_eq!(gateways.stated(), count);
+    seat
+}
+
+fn size_told(seq: u64, gateways: u32, size: u32) -> proto::ControllerFrame {
+    proto::ControllerFrame {
+        gateways: Some(gateways),
+        ..sizes_told(seq, &[("model-a", size)])
+    }
+}
+
+#[tokio::test]
+async fn sizes_told_ahead_of_a_moved_count_state_it_and_it_is_told_no_more() {
+    let mut bed = counting().await;
+    let tables = bed.shared.objects.kv_tables().expect("KV tables");
+    let mut first = counted_in(&bed, GATEWAY, 1).await;
+
+    // This pass also spends the wake that the first Hello left for the count, so the next one wakes
+    // the session for a size alone. With no await behind it, the count moves ahead of the session.
+    block_size_of_record(&tables, "model-a", Some(64));
+    assert_eq!(pass(&bed), 0);
+    assert_eq!(first.frame().await, size_told(2, 1, 64));
+    block_size_of_record(&tables, "model-a", Some(128));
+    assert_eq!(pass(&bed), 0);
+    let _second = seated(&bed, 2);
+    assert_eq!(first.frame().await, size_told(3, 2, 128));
+
+    // The count's own pass finds it told; the third Hello gives the session time to run.
+    assert_eq!(pass(&bed), 0);
+    let _third = counted_in(&bed, "gateway-c", 3).await;
+    assert!(bed.elector.release().expect("the release"));
+    bed.step("", 1);
+    assert_eq!(first.frame().await, not_leader(4, 1, ""));
+}
+
+/// One pass wakes a session for both, and which goes first is chance: the rounds end once each did.
+/// The contract has no count alone where the sizes are due too: here it is let pass, not asked for.
+#[tokio::test]
+async fn a_count_and_a_block_size_that_move_in_one_pass_are_both_told_once() {
+    let mut bed = counting().await;
+    let tables = bed.shared.objects.kv_tables().expect("KV tables");
+    let mut first = counted_in(&bed, GATEWAY, 1).await;
+    let (mut seq, mut seats, mut orders) = (1, Vec::new(), [false; 2]);
+    for count in 2..=200 {
+        seats.push(seated(&bed, count));
+        block_size_of_record(&tables, "model-a", Some(count));
+        assert_eq!(pass(&bed), 0);
+
+        seq += 1;
+        let mut told = first.frame().await;
+        let alone = told == count_alone(seq, count);
+        if alone {
+            seq += 1;
+            told = first.frame().await;
+        }
+        assert_eq!(told, size_told(seq, count, count));
+        orders[usize::from(alone)] = true;
+        if orders == [true; 2] {
+            break;
+        }
+    }
+
+    assert!(bed.elector.release().expect("the release"));
+    bed.step("", 1);
+    assert_eq!(first.frame().await, not_leader(seq + 1, 1, ""));
+}
+
 #[tokio::test]
 async fn a_session_of_the_older_version_is_stated_the_count_too() {
     let bed = counting().await;
@@ -178,7 +241,6 @@ async fn a_leader_states_no_count_for_one_grace_period_behind_its_take() {
     assert_eq!(session.frame().await, count_alone(2, 1));
 }
 
-/// A session woken by a count change checks the fence before sending the count.
 #[tokio::test]
 async fn a_pass_under_a_later_term_ends_the_session_and_tells_it_no_count() {
     let mut bed = counting().await;
@@ -199,7 +261,6 @@ async fn a_pass_under_a_later_term_ends_the_session_and_tells_it_no_count() {
     );
 }
 
-/// The reference client opts out because unread count frames after `Welcome` could fill its window.
 #[tokio::test]
 async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     let bed = counting().await;
@@ -209,7 +270,6 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     let issued = lease(gateway, 1, Instant::now());
     store.issue(issued).expect("a lease");
 
-    // Older links may state a generation without opting in to count updates.
     let mut silent = open_as(bed.addr, GATEWAY).await;
     let mut older = hello(GATEWAY);
     if let Some(Frame::Hello(hello)) = older.frame.as_mut() {
@@ -225,7 +285,6 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     assert_eq!(pass(&bed), 0);
     assert_eq!(second.frame().await, count_alone(2, 3));
 
-    // The silent session still gets the count on frames with a member.
     applied(&bed, &spec(false));
     let push = silent.frame().await;
     let Some(controller_frame::Frame::Spec(pushed)) = &push.frame else {
@@ -240,7 +299,6 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     );
     assert_eq!((told_push.seq, told_push.gateways), (3, Some(3)));
 
-    // Acknowledging a spec does not opt a session into count updates.
     let ack = proto::SpecAck {
         generation: pushed.generation,
         accepted: true,
@@ -258,7 +316,6 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     );
     assert_eq!((next.seq, next.gateways), (3, Some(4)));
 
-    // The refusal of the second `Hello` shows the session survived the preceding report.
     let report = frame(1, Some(Frame::Dispatched(a_dispatched(1))));
     silent.send(report).await;
     silent.send(hello(GATEWAY)).await;
@@ -270,7 +327,6 @@ async fn a_session_that_says_no_word_is_told_no_count_and_its_reports_run() {
     );
 }
 
-/// Two gateways distinguish a pushed count from the one host a link assumes without a controller.
 #[cfg(feature = "follower")]
 #[tokio::test]
 async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_document() {
@@ -278,7 +334,7 @@ async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_documen
 
     use crate::service::client::Link;
 
-    let mut bed = bed(PATIENT).await;
+    let mut bed = bed_with(PATIENT, Some((LONG_GRACE, PRESENT_MAX)), None).await;
     bed.leads(1);
     let endpoint = Endpoint::from_shared(format!("http://{}", bed.addr)).expect("a URI");
     let link = Box::pin(Link::connect(endpoint, GATEWAY))
@@ -297,7 +353,7 @@ async fn a_fresh_link_is_told_the_first_count_under_a_controller_with_no_documen
     let welcome = second.frame().await;
     assert_eq!((welcome.seq, welcome.gateways), (1, Some(0)), "{welcome:?}");
 
-    assert_eq!(bed.shared.gateways.sweep(Instant::now() + GRACE_PERIOD), 0);
+    assert_eq!(bed.shared.gateways.sweep(Instant::now() + LONG_GRACE), 0);
     assert_eq!(second.frame().await, count_alone(2, 2));
     let told = timeout(Duration::from_secs(20), counts.wait_for(|held| *held == 2));
     let held = told.await.expect("a count within 20 s").map(|held| *held);

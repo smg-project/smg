@@ -1,7 +1,3 @@
-//! On `ScoreFront::Whole`, retry a stage behind the rank on every row. The leading rank
-//! already saw every row, so retry its plain scorer. Both cases here must agree with the
-//! weighted sum.
-
 use super::*;
 
 #[test]
@@ -28,7 +24,6 @@ fn a_stage_that_must_be_asked_whole_is_asked_of_every_row() {
     assert_eq!(whole, vec![7, 6, 5, 4]);
 }
 
-/// Leaves the front buffer untouched, unlike [`Begun`].
 #[derive(Debug)]
 struct Shy(Vec<f32>);
 
@@ -93,8 +88,6 @@ fn a_leading_rank_that_must_be_asked_whole_is_asked_plainly() {
     assert_eq!(led, vec![5, 8, 6, 2]);
 }
 
-/// Fills the front buffer from a nonempty pattern before requesting a plain retry.
-/// The plain scorer leaves zero levels unwritten to expose stale scores.
 #[derive(Debug)]
 struct Begun {
     levels: Vec<f32>,
@@ -145,7 +138,6 @@ impl Scorer for Begun {
 }
 
 /// The retry needs a zeroed buffer or an unwritten row can beat the half-level row.
-/// Trace scores must also match the whole pass.
 #[test]
 fn a_row_a_leading_rank_leaves_unwritten_reads_nothing_of_its_front_ask() {
     let engines = |levels: &[f32], values: &[f32], front: &[f32]| {

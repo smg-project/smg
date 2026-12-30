@@ -6,11 +6,13 @@ workers:
 
 script:
   - send: { as: placed, count: 4 }
-  # Eight waiting requests reach the gateway's default overload threshold.
+  # Eight waiting requests reach the spec's load limit.
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 2 }
+      report_read: { worker: a, waiting: 8 }
+  - until:
+      report_read: { worker: b, waiting: 8 }
   - send: { as: shed, count: 3 }
 
 expect:

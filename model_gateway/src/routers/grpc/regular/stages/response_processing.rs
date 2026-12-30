@@ -1,10 +1,3 @@
-//! Response processing stage for the chat + generate pipeline
-//!
-//! Dispatches to ChatResponseProcessingStage or GenerateResponseProcessingStage
-//! based on the response spec, through their inherent futures: the stage call
-//! boxes once (this stage's `async_trait` future), not once more for the inner
-//! stage.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -22,7 +15,6 @@ use crate::routers::{
     },
 };
 
-/// Response processing stage for chat + generate pipelines
 pub(crate) struct ChatGenerateResponseProcessingStage {
     chat_stage: ChatResponseProcessingStage,
     generate_stage: GenerateResponseProcessingStage,
@@ -50,7 +42,6 @@ impl ProcessStage for ChatGenerateResponseProcessingStage {
         ctx: &mut DispatchContext,
         spec: ResponseSpec,
     ) -> Result<Option<Response>, Response> {
-        // Dispatch on the spec: the only request-derived signal post-build.
         match spec {
             ResponseSpec::Chat(_) => self.chat_stage.process_result(ctx, spec).await,
             ResponseSpec::Generate(_) => self.generate_stage.process_result(ctx, spec).await,

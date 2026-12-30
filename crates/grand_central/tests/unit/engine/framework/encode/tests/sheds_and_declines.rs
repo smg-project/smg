@@ -8,8 +8,6 @@ fn encode_profile(engine: &Engine) -> Option<u16> {
     u16::try_from(names.position(|name| name == "encode")?).ok()
 }
 
-/// Each decision clears `shed_over` on entry. Saturation names the pool emptied by the
-/// overload veto. For a pair, only admitted places count.
 #[test]
 fn an_encode_decision_says_the_list_it_sheds_over() {
     let mut shedding = engine();
@@ -28,7 +26,6 @@ fn an_encode_decision_says_the_list_it_sheds_over() {
     bed.prefills[0] = overloaded(bed.prefills[0]);
     assert_eq!(shed_of(&bed.decide_in(&shedding, &mut scratch)), saturated);
     assert_eq!(scratch.shed_over(), Some(ShedOver::Prefills));
-    // The pair gets the full lists, but the unserved prefill cannot prevent saturation.
     bed.prefills.push(row(1, Role::Prefill, 1, 0));
     bed.prefill_classes.push(2);
     assert_eq!(shed_of(&bed.decide_in(&shedding, &mut scratch)), saturated);
@@ -41,12 +38,10 @@ fn an_encode_decision_says_the_list_it_sheds_over() {
     bed.decodes[0] = overloaded(bed.decodes[0]);
     assert_eq!(shed_of(&bed.decide_in(&shedding, &mut scratch)), saturated);
     assert_eq!(scratch.shed_over(), Some(ShedOver::Decodes));
-    // Restricting prefill places alone leaves the full decode list in play.
     bed.prefills.push(row(1, Role::Prefill, 1, 0));
     bed.prefill_classes.push(2);
     assert_eq!(shed_of(&bed.decide_in(&shedding, &mut scratch)), saturated);
     assert_eq!(scratch.shed_over(), Some(ShedOver::Decodes));
-    // The decode below its thresholds cannot take the requested image and has no place.
     let mut bed = Bed::new();
     bed.decode_images = true;
     bed.decodes[0] = overloaded(bed.decodes[0]);
@@ -78,8 +73,6 @@ fn an_encode_decision_says_the_list_it_sheds_over() {
         places: Some(&[0, 1]),
         ..Constraints::default()
     };
-    // Both sets of places exclude the only encoder that takes images. Seed `shed_over`
-    // before each side's refusal to detect a stale list.
     let mut off_encoders = Bed::new();
     off_encoders.encoders = (0..3).map(|at| row(at, Role::Encode, 0, 0)).collect();
     off_encoders.encoders[0].vision = false;
@@ -87,13 +80,11 @@ fn an_encode_decision_says_the_list_it_sheds_over() {
     off_encoders.facts = vec![pushing(1), pushing(1), pushing(1)];
     let by_encoders = (held_off, Some(ShedOver::Encoders));
     assert_eq!(held(&off_encoders, [&open, &open, &first]), by_encoders);
-    // For `places` refusals, only the encoder and decode sides name their lists.
     let mut bed = Bed::new();
     bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
     bed.prefill_classes = vec![2, 1];
     assert_eq!(held(&bed, [&first, &open, &open]), (held_off, None));
     assert_eq!(held(&off_encoders, [&open, &open, &first_two]), by_encoders);
-    // A caller counting decodes by number needs to distinguish this refusal from the prefill's.
     let mut bed = Bed::new();
     bed.decodes = vec![row(0, Role::Decode, 1, 0), row(1, Role::Decode, 1, 0)];
     bed.decodes[0].vision = false;
@@ -106,8 +97,6 @@ fn an_encode_decision_says_the_list_it_sheds_over() {
     assert_eq!(held(&bed, [&first, &open, &open]), (held_off, None));
 }
 
-/// Losing all eligible encoders before the veto or the last survivor to a later hard
-/// filter leaves a missing endpoint.
 #[test]
 fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds() {
     let mut shedding = engine();
@@ -137,9 +126,9 @@ fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds(
     let (decision, placed) = decide_under(&bed, &shedding, &facts, bed.pools(), sides);
     assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
     assert_eq!(decision.trace().lifted, LiftedVeto::None);
+    assert!(!placed.overload_lifted());
     assert_eq!(placed.encoders().len(), 1);
 
-    // Readiness excludes the second encoder before the veto.
     bed.encoders[1] = unready(row(1, Role::Encode, 0, 0));
     assert_eq!(shed_of(&bed.decide_with(&shedding).0), saturated);
     bed.encoders[0] = unready(row(0, Role::Encode, 0, 0));
@@ -156,9 +145,9 @@ fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds(
             .filters
             .push(Box::new(RefusesOne(bed.encoders[1].id)));
     }
+    refold(&mut behind);
     assert_eq!(shed_of(&bed.decide_with(&behind).0), missing);
 
-    // The overloaded encoder must meet the media, handoff, wire and runtime requirements to count.
     bed.encoders = vec![
         unready(row(0, Role::Encode, 0, 0)),
         Candidate {
@@ -170,7 +159,6 @@ fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds(
     (bed.images, bed.video) = (0, 1);
     assert_eq!(shed_of(&bed.decide_with(&shedding).0), missing);
     (bed.images, bed.video) = (1, 0);
-    // Class zero gives the encoder no handoff destination.
     bed.encoders[1] = overloaded(row(1, Role::Encode, 0, 0));
     bed.facts[1] = pushing(0);
     assert_eq!(shed_of(&bed.decide_with(&shedding).0), missing);
@@ -197,7 +185,6 @@ fn encoders_the_veto_left_none_of_shed_as_saturation_under_a_binding_that_sheds(
     assert_eq!(shed_of(&bed.decide_with(&shedding).0), saturated);
 }
 
-/// The decision records the encoder fallback once for all the items it places.
 #[test]
 fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
     let stock = engine();
@@ -209,7 +196,6 @@ fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
         let rows = placed.encoders().iter().map(|target| target.position);
         rows.collect::<Vec<_>>()
     };
-    // All eligible encoders are overloaded. The lift lets the profile choose per key.
     let mut bed = Bed::new();
     bed.encoders = vec![
         overloaded(row(0, Role::Encode, 0, 3)),
@@ -231,13 +217,11 @@ fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
     assert_eq!(shed_of(&shed), missing);
     assert_eq!(shed.trace().made_under(), encode_profile(&stock));
     assert!(shed.trace().made_under().is_some());
-    // One eligible encoder below its thresholds keeps a lighter overloaded one out.
     bed.encoders = vec![
         row(0, Role::Encode, 0, 3),
         overloaded(row(1, Role::Encode, 0, 0)),
     ];
     assert_eq!(taken(&bed, LiftedVeto::None), [0]);
-    // Lifting the veto still leaves the later hard filter in force.
     bed.encoders = vec![overloaded(row(0, Role::Encode, 0, 0))];
     bed.facts = vec![pushing(1)];
     let mut behind = engine();
@@ -246,6 +230,7 @@ fn encoders_the_veto_left_none_of_take_the_items_under_a_binding_that_steers() {
             .filters
             .push(Box::new(RefusesOne(bed.encoders[0].id)));
     }
+    refold(&mut behind);
     assert_eq!(shed_of(&bed.decide_with(&behind).0), missing);
     assert_eq!(taken(&bed, LiftedVeto::Overload), [0]);
 }
@@ -258,7 +243,27 @@ fn a_pair_placed_by_its_liveness_lift_keeps_its_mark_over_overloaded_encoders() 
     let (decision, placed) = bed.decide();
     assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
     assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
+    assert!(placed.overload_lifted());
     assert_eq!(placed.encoders().len(), 1);
+
+    bed.encoders = vec![row(0, Role::Encode, 0, 0)];
+    let (decision, placed) = bed.decide();
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(decision.trace().lifted, LiftedVeto::Liveness);
+    assert!(!placed.overload_lifted());
+
+    bed.decodes[0].health.stalled = false;
+    bed.encoders = vec![overloaded(row(0, Role::Encode, 0, 0))];
+    let (decision, placed) = bed.decide();
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+    assert!(placed.overload_lifted());
+
+    bed.decodes[0].health.overloaded = true;
+    let (decision, placed) = bed.decide();
+    assert!(matches!(decision, Decision::Pick(_)), "{decision:?}");
+    assert_eq!(decision.trace().lifted, LiftedVeto::Overload);
+    assert!(placed.overload_lifted());
 }
 
 #[test]
@@ -266,7 +271,6 @@ fn a_shed_of_the_pair_is_returned_as_the_pair_gave_it() {
     let mut bed = Bed::new();
     bed.prefills = vec![unready(row(0, Role::Prefill, 1, 0))];
     assert_eq!(bed.stage(), "healthy");
-    // The only open encoder serves another class, leaving this prefill with no place.
     let mut bed = Bed::new();
     bed.encoders = vec![
         unready(row(0, Role::Encode, 0, 0)),
@@ -278,7 +282,6 @@ fn a_shed_of_the_pair_is_returned_as_the_pair_gave_it() {
 
 #[test]
 fn a_column_of_another_length_and_a_binding_of_another_plan_decline() {
-    // An encode column error names the resolved profile. A binding error here has none.
     let declined = |bed: &Bed, engine: &Engine| match bed.decide_with(engine).0 {
         Decision::Shed(shed) => (shed.reason, shed.emptied_by, shed.trace.made_under()),
         other => panic!("a shed, not {other:?}"),
@@ -306,8 +309,6 @@ fn a_column_of_another_length_and_a_binding_of_another_plan_decline() {
     );
 }
 
-/// Without host places, decline `target_worker` before vision filtering creates places
-/// that the pair entry would count. The same numbering rule applies with or without items.
 #[test]
 fn a_number_on_the_decode_side_is_counted_beside_places_and_declined_beside_none() {
     let (bed, engine) = (Bed::new(), engine());
@@ -377,7 +378,6 @@ fn a_number_on_the_decode_side_is_counted_beside_places_and_declined_beside_none
     assert_eq!(picked, None, "held to images: a pick with no number");
 }
 
-/// When all rows are admitted, both entries must agree with or without items.
 /// The built-in stages here issue no queue tickets, so this comparison covers none.
 #[test]
 fn the_pairs_own_answers_read_the_same_through_both_entries() {
@@ -415,7 +415,6 @@ fn the_pairs_own_answers_read_the_same_through_both_entries() {
     }
 }
 
-/// Count both opening a plugin scope and filtering a row.
 #[derive(Debug)]
 struct ShowsItsRows(Arc<AtomicU32>);
 
@@ -444,7 +443,6 @@ impl framework::Filter for ShowsItsRows {
     }
 }
 
-/// Decline before calling any encode stage. Without items the pair bypasses the encode profile.
 #[test]
 fn an_encode_profile_that_shows_its_rows_declines_a_request_with_items() {
     let asked = Arc::new(AtomicU32::new(0));
@@ -476,8 +474,6 @@ fn an_encode_profile_that_shows_its_rows_declines_a_request_with_items() {
     assert_eq!(asked.load(Ordering::Relaxed), 0, "no stage is asked");
 }
 
-/// The pair entry reads masks in host order. If a side shows rows to a plugin, even a
-/// mask on an excluded row causes a decline.
 #[test]
 fn a_mask_beside_the_rows_a_side_shows_declines_whichever_row_it_names() {
     let mut engine = engine();
@@ -489,7 +485,6 @@ fn a_mask_beside_the_rows_a_side_shows_declines_whichever_row_it_names() {
         .push(Box::new(shows));
     engine.marks[prefill] = framework::Marks::of(&engine.profiles[prefill], engine.orders[prefill]);
     refold(&mut engine);
-    // Only the second prefill has an encoder.
     let mut bed = Bed::new();
     bed.prefills = vec![row(0, Role::Prefill, 1, 0), row(1, Role::Prefill, 1, 0)];
     bed.prefill_classes = vec![2, 1];
@@ -509,8 +504,6 @@ fn a_mask_beside_the_rows_a_side_shows_declines_whichever_row_it_names() {
     }
 }
 
-/// Here the unready encoder prevents the pair decision. A bad pair column must still
-/// decline at entry, before any encode stage runs.
 #[test]
 fn a_pair_column_of_another_length_declines_ahead_of_the_encode_sides_answers() {
     let engine = engine();
@@ -603,8 +596,6 @@ fn a_request_with_a_column_or_named_rows_declines_before_a_stage_is_asked() {
     assert_ne!(asked.load(Ordering::Relaxed), 0);
 }
 
-/// With `has-capacity` and a shedding binding, role limits alone mean saturation.
-/// An encoder with no free slot still leaves a missing endpoint here.
 #[test]
 fn encoders_over_their_limits_under_has_capacity_are_saturated() {
     let mut spec = document();
