@@ -151,21 +151,52 @@ fn a_hit_goes_no_further_than_somebody_holds() {
     }
 }
 
-fn arm_churn(n_ab: NodeRef, n_cd: NodeRef, t0: TenantKey, t1: TenantKey, retries: Rc<Cell<usize>>) {
+fn arm_churn_root_miss(
+    n_ab: NodeRef,
+    n_cd: NodeRef,
+    t0: TenantKey,
+    t1: TenantKey,
+    retries: Rc<Cell<usize>>,
+) {
     HIT_GAPS.with(|cell| {
         *cell.borrow_mut() = (
             1,
             Some(Box::new(move || {
                 let n = retries.get();
                 retries.set(n + 1);
-                if n.is_multiple_of(2) {
+                if n >= MAX_HIT_RETRIES {
+                    n_ab.tenant_last_access_time.clear();
+                    n_cd.tenant_last_access_time.clear();
+                } else if n.is_multiple_of(2) {
                     n_cd.tenant_last_access_time.clear();
                     n_ab.tenant_last_access_time.insert(t0.clone(), 1);
                 } else {
                     n_ab.tenant_last_access_time.clear();
                     n_cd.tenant_last_access_time.insert(t1.clone(), 1);
                 }
-                arm_churn(n_ab, n_cd, t0, t1, retries);
+                arm_churn_root_miss(n_ab, n_cd, t0, t1, retries);
+            })),
+        );
+    });
+}
+
+fn arm_churn_leaf(n_cd: NodeRef, t1: TenantKey, retries: Rc<Cell<usize>>) {
+    HIT_GAPS.with(|cell| {
+        *cell.borrow_mut() = (
+            1,
+            Some(Box::new(move || {
+                retries.set(retries.get() + 1);
+                n_cd.tenant_last_access_time.clear();
+                let (cd_fill, fill_key) = (Arc::clone(&n_cd), t1.clone());
+                FALLBACK_STEPS.with(|step| {
+                    *step.borrow_mut() = (
+                        0,
+                        Some(Box::new(move || {
+                            cd_fill.tenant_last_access_time.insert(fill_key, 1);
+                        })),
+                    );
+                });
+                arm_churn_leaf(n_cd, t1, retries);
             })),
         );
     });
@@ -208,10 +239,8 @@ fn a_fallback_that_loses_its_target_loops_and_stops_under_churn() {
                 tree.insert_text("abcd", "t1");
                 let nodes = path_nodes(&tree, "abcd");
                 let retries = Rc::new(Cell::new(0));
-                arm_churn(
-                    Arc::clone(&nodes[0]),
+                arm_churn_leaf(
                     Arc::clone(&nodes[1]),
-                    intern_tenant("t0"),
                     intern_tenant("t1"),
                     Rc::clone(&retries),
                 );
@@ -221,16 +250,147 @@ fn a_fallback_that_loses_its_target_loops_and_stops_under_churn() {
                     tree.match_prefix_with_counts("abcd")
                 };
                 HIT_GAPS.with(|cell| *cell.borrow_mut() = (0, None));
-                assert_eq!(retries.get(), 1 + MAX_HIT_RETRIES, "fused={fused}");
-                assert_eq!((hit.matched_char_count, hit.input_char_count), (0, 4));
-                assert!(hit.matched_tenants.is_empty());
+                FALLBACK_STEPS.with(|cell| *cell.borrow_mut() = (0, None));
+                assert_eq!(retries.get(), 2 + MAX_HIT_RETRIES, "fused={fused}");
+                assert_eq!((hit.matched_char_count, hit.input_char_count), (2, 4));
+                assert!(hit.tenant == tenant("t0") || hit.tenant == tenant("t1"));
+                let mut listed: Vec<&str> = hit.matched_tenants.iter().map(AsRef::as_ref).collect();
+                listed.sort_unstable();
+                assert_eq!(listed, ["t0", "t1"]);
                 if fused {
                     assert_eq!(tree.prefix_match_tenant("abcd", "t2"), "abcd");
                 }
             }
+
+            let tree = Tree::new();
+            tree.insert_text("ab", "t0");
+            tree.insert_text("abcd", "t1");
+            let nodes = path_nodes(&tree, "abcd");
+            let retries = Rc::new(Cell::new(0));
+            arm_churn_root_miss(
+                Arc::clone(&nodes[0]),
+                Arc::clone(&nodes[1]),
+                intern_tenant("t0"),
+                intern_tenant("t1"),
+                Rc::clone(&retries),
+            );
+            let hit = tree.match_prefix_with_counts("abcd");
+            HIT_GAPS.with(|cell| *cell.borrow_mut() = (0, None));
+            assert_eq!(retries.get(), 2 + MAX_HIT_RETRIES);
+            assert_eq!((hit.matched_char_count, hit.input_char_count), (0, 4));
+            assert!(hit.matched_tenants.is_empty());
+            assert!(
+                hit.tenant == tenant("t0") || hit.tenant == tenant("t1"),
+                "root tenant expected, got {}",
+                hit.tenant
+            );
         })
         .expect("spawn");
     handle.join().expect("churn thread");
+}
+
+#[test]
+fn a_partial_match_on_an_unowned_edge_does_not_turn_into_a_shorter_hit() {
+    for fused in [false, true] {
+        for gap in [0, 1] {
+            let tree = Arc::new(Tree::new());
+            tree.insert_text("abx", "t0");
+            tree.evict_by_tenant(&tenant("t0"), 0);
+            let states = Rc::new(RefCell::new(vec![state(&tree, "aby")]));
+            let (inside, seen) = (Arc::clone(&tree), Rc::clone(&states));
+            HIT_GAPS.with(|cell| {
+                *cell.borrow_mut() = (
+                    gap,
+                    Some(Box::new(move || {
+                        inside.insert_text("aby", "t1");
+                        seen.borrow_mut().push(state(&inside, "aby"));
+                        inside.insert_text("abx", "t2");
+                        seen.borrow_mut().push(state(&inside, "aby"));
+                    })),
+                );
+            });
+            let hit = if fused {
+                tree.match_and_insert_with("aby", |_| None)
+            } else {
+                tree.match_prefix_with_counts("aby")
+            };
+            HIT_GAPS.with(|cell| *cell.borrow_mut() = (0, None));
+            assert!(
+                is_answer(&hit, &states.borrow()),
+                "fused={fused}, gap={gap}, hit={hit:?}"
+            );
+            assert_ne!(hit.matched_char_count, 2, "fused={fused}, gap={gap}");
+        }
+    }
+}
+
+#[test]
+fn a_fallback_revalidates_every_skipped_empty_node_and_keeps_deeper_partial_hits() {
+    for fused in [false, true] {
+        let tree = Arc::new(Tree::new());
+        tree.insert_text("a", "t0");
+        for text in ["ab", "abc", "abcd", "abcde", "abcd"] {
+            tree.insert_text(text, "t1");
+        }
+        tree.evict_by_tenant(&tenant("t1"), NODE_WEIGHT + 1);
+        let nodes = path_nodes(&tree, "abcde");
+        assert_eq!(nodes.len(), 5);
+        assert!(nodes[1].tenant_last_access_time.is_empty());
+        assert!(nodes[2].tenant_last_access_time.is_empty());
+        assert!(nodes[3].tenant_last_access_time.contains_key("t1"));
+        assert!(nodes[4].tenant_last_access_time.is_empty());
+
+        let inside = Arc::clone(&tree);
+        FALLBACK_STEPS.with(|step| {
+            *step.borrow_mut() = (
+                2,
+                Some(Box::new(move || {
+                    inside.insert_text("abc", "t1");
+                    inside.evict_by_tenant(&tenant("t1"), NODE_WEIGHT + 1);
+                })),
+            );
+        });
+        let hit = if fused {
+            tree.match_and_insert_with("abcde", |_| None)
+        } else {
+            tree.match_prefix_with_counts("abcde")
+        };
+        assert!(FALLBACK_STEPS.with(|cell| cell.take().1).is_none());
+        assert_eq!((hit.matched_char_count, hit.input_char_count), (3, 5));
+        assert_eq!(
+            (hit.tenant, hit.matched_tenants),
+            (tenant("t1"), vec![tenant("t1")])
+        );
+    }
+
+    for fused in [false, true] {
+        let tree = Arc::new(Tree::new());
+        tree.insert_text("ab", "t0");
+        tree.insert_text("abcd", "t1");
+        tree.insert_text("abcdefgh", "t1");
+        tree.evict_by_tenant(&tenant("t1"), 0);
+        let nodes = path_nodes(&tree, "abcdefgh");
+        let leaf = Arc::clone(&nodes[2]);
+        FALLBACK_STEPS.with(|step| {
+            *step.borrow_mut() = (
+                1,
+                Some(Box::new(move || {
+                    leaf.tenant_last_access_time.insert(intern_tenant("t2"), 1);
+                })),
+            );
+        });
+        let hit = if fused {
+            tree.match_and_insert_with("abcdefzz", |_| None)
+        } else {
+            tree.match_prefix_with_counts("abcdefzz")
+        };
+        assert!(FALLBACK_STEPS.with(|cell| cell.take().1).is_none());
+        assert_eq!((hit.matched_char_count, hit.input_char_count), (6, 8));
+        assert_eq!(
+            (hit.tenant, hit.matched_tenants),
+            (tenant("t2"), vec![tenant("t2")])
+        );
+    }
 }
 
 #[test]

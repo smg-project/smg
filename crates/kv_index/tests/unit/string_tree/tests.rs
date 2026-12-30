@@ -6264,7 +6264,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         assert!(!r_b.tenant_last_access_time.contains_key("T"));
 
         for _ in 0..256 {
-            let _ = remote.finish_match("ab", &r_b, (resolved.clone(), slow), 2, 2, false);
+            let _ = remote.finish_matched(&r_b, (resolved.clone(), Vec::new(), slow), 2, 2, false);
         }
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(

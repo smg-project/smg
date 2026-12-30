@@ -375,6 +375,14 @@ impl Node {
 
 type ParentFilter<'a> = Option<(&'a NodeRef, &'a TenantHashMap<u64>)>;
 
+struct WalkEnd {
+    node: NodeRef,
+    matched_chars: usize,
+    input_char_count: usize,
+    ends_inside: bool,
+    captured: Option<(TenantKey, Vec<TenantId>)>,
+}
+
 fn lost_on_parent(pf: ParentFilter<'_>, t: &TenantKey) -> bool {
     pf.is_some_and(|(p, pt)| pt.contains_key(t) && !p.tenant_last_access_time.contains_key(t))
 }
@@ -1037,19 +1045,17 @@ impl Tree {
     /// Matches `text` against the tree and returns the tenant to route to with the matched and
     /// input character counts.
     pub fn match_prefix_with_counts(&self, text: &str) -> PrefixMatchResult {
-        let Some((curr, matched_chars, input_char_count, ends_inside)) =
-            self.walk_prefix::<false>(text)
-        else {
+        let Some(end) = self.walk_prefix::<false, false>(text) else {
             return self.match_prefix_held(text);
         };
-        let resolved = self.resolve_tenant_readonly(&curr, matched_chars);
+        let resolved = self.resolve_tenant_readonly(&end.node, end.matched_chars);
         self.finish_match(
             text,
-            &curr,
+            &end.node,
             resolved,
-            matched_chars,
-            input_char_count,
-            ends_inside,
+            end.matched_chars,
+            end.input_char_count,
+            end.ends_inside,
         )
     }
 
@@ -1057,36 +1063,53 @@ impl Tree {
     #[inline(never)]
     fn match_prefix_held(&self, text: &str) -> PrefixMatchResult {
         for _ in 0..MAX_HIT_RETRIES {
-            let Some((curr, matched_chars, input_char_count, ends_inside)) =
-                self.walk_prefix::<true>(text)
-            else {
+            let Some(end) = self.walk_prefix::<true, false>(text) else {
                 std::hint::spin_loop();
                 continue;
             };
-            let resolved = self.resolve_tenant_readonly(&curr, matched_chars);
-            if let Some(holders) = Self::holders_of(&curr, resolved, matched_chars) {
+            let resolved = self.resolve_tenant_readonly(&end.node, end.matched_chars);
+            if let Some(holders) = Self::holders_of(&end.node, resolved, end.matched_chars) {
                 return self.finish_matched(
-                    &curr,
+                    &end.node,
                     holders,
-                    matched_chars,
-                    input_char_count,
-                    ends_inside,
+                    end.matched_chars,
+                    end.input_char_count,
+                    end.ends_inside,
                 );
             }
             std::hint::spin_loop();
         }
-        PrefixMatchResult {
-            tenant: intern_tenant("empty").into(),
-            matched_char_count: 0,
-            input_char_count: text.chars().count(),
-            matched_tenants: Vec::new(),
-        }
+        let Some(end) = self.walk_prefix::<false, true>(text) else {
+            let (tenant, slow) = self.resolve_tenant_readonly(&self.root, 0);
+            return self.finish_matched(
+                &self.root,
+                (tenant, Vec::new(), slow),
+                0,
+                text.chars().count(),
+                false,
+            );
+        };
+        let holders = match end.captured {
+            Some((tenant, listed)) => (tenant, listed, true),
+            None => {
+                let (tenant, slow) = self.resolve_tenant_readonly(&self.root, 0);
+                (tenant, Vec::new(), slow)
+            }
+        };
+        self.finish_matched(
+            &end.node,
+            holders,
+            end.matched_chars,
+            end.input_char_count,
+            end.ends_inside,
+        )
     }
 
-    /// With `HELD` as far as the last node on the way that a tenant holds: the answer where nobody
-    /// holds the last node of all.
+    /// Walks `text`: fast (`!HELD && !CAPTURE`) returns `None` on an unowned partial edge; `HELD`
+    /// rewinds to the last held node or returns `None` if a skipped empty node changed; `CAPTURE`
+    /// records holders under each `text` guard and returns the deepest held prefix or the root.
     #[inline(always)]
-    fn walk_prefix<const HELD: bool>(&self, text: &str) -> Option<(NodeRef, usize, usize, bool)> {
+    fn walk_prefix<const HELD: bool, const CAPTURE: bool>(&self, text: &str) -> Option<WalkEnd> {
         let mut remaining = text;
         let mut matched_chars = 0;
         let mut consumed_chars = 0usize;
@@ -1094,7 +1117,8 @@ impl Tree {
         let mut ends_inside = false;
         let mut held = HELD.then(|| (Arc::clone(&self.root), 0usize));
         let mut prev_held = true;
-        let mut skipped: Option<(NodeRef, NodeRef)> = None;
+        let mut skipped: Vec<(NodeRef, NodeRef)> = Vec::new();
+        let mut best: Option<(NodeRef, usize, TenantKey, Vec<TenantId>, bool)> = None;
 
         while let Some(first_char) = remaining.chars().next() {
             let child_node = prev.children.get(&first_char).map(|e| e.value().clone());
@@ -1112,27 +1136,60 @@ impl Tree {
 
                 let (shared_count, shared_bytes) =
                     shared_prefix_len(remaining, matched_text_guard.as_str());
+                let is_full = shared_count == matched_node_text_count;
                 let is_held = HELD && !matched_node.tenant_last_access_time.is_empty();
+                let unowned_partial = !HELD
+                    && !CAPTURE
+                    && !is_full
+                    && matched_node.tenant_last_access_time.is_empty();
+                let captured_here = if CAPTURE {
+                    let mut named = intern_tenant("empty");
+                    let holders = matched_node.matched_tenants(&mut named);
+                    (!holders.is_empty()).then_some((named, holders))
+                } else {
+                    None
+                };
                 drop(matched_text_guard);
+                if unowned_partial {
+                    return None;
+                }
                 if HELD {
                     hook!(on_fallback_step);
                     prev_held = is_held;
-                    if !is_held && skipped.is_none() {
-                        skipped = Some((Arc::clone(&prev), Arc::clone(&matched_node)));
+                    if !is_held {
+                        skipped.push((Arc::clone(&prev), Arc::clone(&matched_node)));
                     }
                 }
 
-                if shared_count == matched_node_text_count {
+                if is_full {
                     matched_chars += shared_count;
                     consumed_chars += shared_count;
                     remaining = &remaining[shared_bytes..];
                     if HELD && is_held {
                         held = Some((Arc::clone(&matched_node), matched_chars));
-                        skipped = None;
+                        skipped.clear();
+                    }
+                    if let Some((named, holders)) = captured_here {
+                        best = Some((
+                            Arc::clone(&matched_node),
+                            matched_chars,
+                            named,
+                            holders,
+                            false,
+                        ));
                     }
                     prev = matched_node;
                 } else {
                     matched_chars += shared_count;
+                    if let Some((named, holders)) = captured_here {
+                        best = Some((
+                            Arc::clone(&matched_node),
+                            matched_chars,
+                            named,
+                            holders,
+                            true,
+                        ));
+                    }
                     prev = matched_node;
                     ends_inside = true;
                     break;
@@ -1141,20 +1198,42 @@ impl Tree {
                 break;
             }
         }
+        let input_char_count = consumed_chars + remaining.chars().count();
+        if CAPTURE {
+            return Some(match best {
+                Some((node, matched_chars, tenant, listed, ends_inside)) => WalkEnd {
+                    node,
+                    matched_chars,
+                    input_char_count,
+                    ends_inside,
+                    captured: Some((tenant, listed)),
+                },
+                None => WalkEnd {
+                    node: Arc::clone(&self.root),
+                    matched_chars: 0,
+                    input_char_count,
+                    ends_inside: false,
+                    captured: None,
+                },
+            });
+        }
         if let Some(last_held) = held.filter(|_| !prev_held) {
-            if let Some((parent, empty)) = skipped {
-                if !empty.tenant_last_access_time.is_empty() || !node_parent_is(&empty, &parent) {
-                    return None;
-                }
+            if skipped.iter().any(|(parent, empty)| {
+                !empty.tenant_last_access_time.is_empty() || !node_parent_is(empty, parent)
+            }) {
+                return None;
             }
             (prev, matched_chars) = last_held;
             ends_inside = false;
         }
 
-        let curr = prev;
-
-        let input_char_count = consumed_chars + remaining.chars().count();
-        Some((curr, matched_chars, input_char_count, ends_inside))
+        Some(WalkEnd {
+            node: prev,
+            matched_chars,
+            input_char_count,
+            ends_inside,
+            captured: None,
+        })
     }
 
     /// The fused walk resolves through this before its insert adds the inserting tenant, so the
@@ -1232,6 +1311,7 @@ impl Tree {
         let mut keys: Vec<char> = Vec::with_capacity(16);
         let mut current: Option<usize> = None;
         let mut partial: Option<NodeRef> = None;
+        let mut partial_empty = false;
 
         while let Some(first_char) = remaining.chars().next() {
             let current_node = match current {
@@ -1268,6 +1348,7 @@ impl Tree {
                     current = Some(path.len() - 1);
                 }
                 Some(shared) => {
+                    partial_empty = matched_node.tenant_last_access_time.is_empty();
                     drop(matched_text_guard);
                     matched_chars += counted_prefix(remaining, shared).0;
                     partial = Some(matched_node);
@@ -1285,14 +1366,18 @@ impl Tree {
         };
         let resolved = self.resolve_tenant_readonly(match_curr, matched_chars);
         let matched_key = TenantKey::clone(&resolved.0);
-        let result = self.finish_match(
-            text,
-            match_curr,
-            resolved,
-            matched_chars,
-            input_char_count,
-            partial.is_some(),
-        );
+        let result = if partial_empty {
+            self.match_prefix_held(text)
+        } else {
+            self.finish_match(
+                text,
+                match_curr,
+                resolved,
+                matched_chars,
+                input_char_count,
+                partial.is_some(),
+            )
+        };
 
         let Some(tenant) = select(&result) else {
             return result;

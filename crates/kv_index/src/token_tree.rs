@@ -745,7 +745,8 @@ pub struct PrefixMatchResult {
     pub tenant: TenantId,
     pub matched_token_count: usize,
     pub input_token_count: usize,
-    /// At most `MATCHED_TENANTS_CAP` that hold the matched prefix. Empty when nothing matched.
+    /// At most `MATCHED_TENANTS_CAP` tenants holding the matched prefix; if more hold it,
+    /// `tenant` may lie outside this list. Empty when nothing matched.
     pub matched_tenants: Vec<TenantId>,
 }
 
@@ -1634,8 +1635,26 @@ impl TokenTree {
         }
         let tokens = &tokens[..aligned_len];
         let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
-        self.match_prefix_once(tokens, input_token_count, track_lfu)
-            .unwrap_or_else(|| self.match_prefix_retry(tokens, input_token_count))
+        match self.match_prefix_once::<false>(tokens, input_token_count, track_lfu, None) {
+            Ok(result) => result,
+            Err(emptied) => self.match_prefix_retry(tokens, input_token_count, track_lfu, &emptied),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn credited_ancestors(&self, leaf: &NodeRef) -> Vec<NodeRef> {
+        let mut credited = Vec::new();
+        let mut curr = Arc::clone(leaf);
+        while !Arc::ptr_eq(&curr, &self.root) {
+            let parent = curr.parent.read().upgrade();
+            credited.push(curr);
+            match parent {
+                Some(p) => curr = p,
+                None => break,
+            }
+        }
+        credited
     }
 
     #[cold]
@@ -1644,32 +1663,54 @@ impl TokenTree {
         &self,
         tokens: &[TokenId],
         input_token_count: usize,
+        track_lfu: bool,
+        emptied: &NodeRef,
     ) -> PrefixMatchResult {
+        let mut credited = if track_lfu {
+            self.credited_ancestors(emptied)
+        } else {
+            Vec::new()
+        };
         for _ in 0..MAX_HIT_RETRIES {
-            if let Some(result) = self.match_prefix_once(tokens, input_token_count, false) {
+            if let Ok(result) = self.match_prefix_once::<false>(
+                tokens,
+                input_token_count,
+                track_lfu,
+                Some(&mut credited),
+            ) {
                 return result;
             }
             std::hint::spin_loop();
         }
-        PrefixMatchResult {
-            tenant: intern_tenant("empty").into(),
-            matched_token_count: 0,
+        match self.match_prefix_once::<true>(
+            tokens,
             input_token_count,
-            matched_tenants: Vec::new(),
+            track_lfu,
+            Some(&mut credited),
+        ) {
+            Ok(result) => result,
+            Err(_) => PrefixMatchResult {
+                tenant: intern_tenant("empty").into(),
+                matched_token_count: 0,
+                input_token_count,
+                matched_tenants: Vec::new(),
+            },
         }
     }
 
-    fn match_prefix_once(
+    fn match_prefix_once<const CAPTURE: bool>(
         &self,
         tokens: &[TokenId],
         input_token_count: usize,
         track_lfu: bool,
-    ) -> Option<PrefixMatchResult> {
+        mut credited: Option<&mut Vec<NodeRef>>,
+    ) -> Result<PrefixMatchResult, NodeRef> {
         let page_size = self.page_size;
         let mut matched_tokens = 0;
         let mut last_tenant: Option<TenantKey> = None;
         let mut last_match_node: Option<NodeRef> = None;
         let mut last_partial = false;
+        let mut captured: Option<(usize, TenantKey, Vec<TenantId>)> = None;
         let mut remaining = tokens;
         let mut current = Arc::clone(&self.root);
 
@@ -1713,15 +1754,35 @@ impl TokenTree {
                         MatchStep::Done
                     } else {
                         let partial = match_len < child_tokens.len();
-                        let tenant = if partial {
-                            child.tenant_of_part(track_lfu)
+                        let should_lfu = track_lfu
+                            && !credited
+                                .as_deref()
+                                .is_some_and(|seen| seen.iter().any(|n| Arc::ptr_eq(n, &child)));
+                        let mut tenant = if partial {
+                            child.tenant_of_part(should_lfu)
                         } else {
-                            child.touch_any_tenant(next_timestamp(), track_lfu)
+                            child.touch_any_tenant(next_timestamp(), should_lfu)
                         };
 
                         if tenant.is_none() {
                             MatchStep::Done
                         } else {
+                            if should_lfu {
+                                if let Some(seen) = credited.as_deref_mut() {
+                                    seen.push(Arc::clone(&child));
+                                }
+                            }
+                            if CAPTURE {
+                                if let Some(mut named) = tenant.take() {
+                                    let holders = child.matched_tenants(&mut named);
+                                    if holders.is_empty() {
+                                        break 'probe MatchStep::Done;
+                                    }
+                                    captured =
+                                        Some((matched_tokens + match_len, named.clone(), holders));
+                                    tenant = Some(named);
+                                }
+                            }
                             drop(child_tokens);
                             if partial {
                                 MatchStep::PartialMatch {
@@ -1773,18 +1834,35 @@ impl TokenTree {
             }
         }
 
+        if CAPTURE {
+            return Ok(match captured {
+                Some((matched, named, holders)) => PrefixMatchResult {
+                    tenant: named.into(),
+                    matched_token_count: matched,
+                    input_token_count,
+                    matched_tenants: holders,
+                },
+                None => PrefixMatchResult {
+                    tenant: intern_tenant("empty").into(),
+                    matched_token_count: 0,
+                    input_token_count,
+                    matched_tenants: Vec::new(),
+                },
+            });
+        }
+
         let mut matched_tenants = Vec::new();
         if let (Some(node), Some(named)) = (last_match_node, &mut last_tenant) {
             let walked = named.clone();
             matched_tenants = node.matched_tenants(named);
             if matched_tenants.is_empty() {
-                return None;
+                return Err(node);
             }
             if !last_partial && *named != walked {
                 node.touch_existing_tenant(named, next_timestamp(), false);
             }
         }
-        Some(PrefixMatchResult {
+        Ok(PrefixMatchResult {
             tenant: last_tenant.unwrap_or_else(|| intern_tenant("empty")).into(),
             matched_token_count: matched_tokens,
             input_token_count,
@@ -1998,6 +2076,8 @@ impl TokenTree {
                     path_hash,
                     select,
                     before_record,
+                    track_lfu,
+                    node,
                 );
             }
             if partial.is_none() && named != *t {
@@ -2123,6 +2203,10 @@ impl TokenTree {
 
     #[cold]
     #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "cold retry path kept out of line from match_and_insert_inner"
+    )]
     fn retry_match_and_insert<'t>(
         &self,
         tokens: &[TokenId],
@@ -2130,8 +2214,10 @@ impl TokenTree {
         path_hash: Option<u64>,
         select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
         before_record: impl FnOnce(),
+        track_lfu: bool,
+        emptied: &NodeRef,
     ) -> PrefixMatchResult {
-        let result = self.match_prefix_retry(tokens, input_token_count);
+        let result = self.match_prefix_retry(tokens, input_token_count, track_lfu, emptied);
         if let Some(tenant) = select(&result) {
             let naming = path_hash.map_or(Naming::None, Naming::Newest);
             self.insert_tokens_stamped(tokens, tenant, naming, None, before_record);
