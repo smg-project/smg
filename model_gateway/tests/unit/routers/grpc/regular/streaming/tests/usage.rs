@@ -1690,6 +1690,19 @@ fn each_answer_writes_one_generation_line_with_its_request_id_and_counts() {
         streamed_completion_events(answer().await, &completion_request, None).await;
         streamed_generate(answer().await, false, 1, None).await;
         streamed_messages(answer().await, messages_spec(false), None).await;
+
+        // A stream that ends without its last frame has no counts to show, and writes no line.
+        let cut = || {
+            let mut frames = frames(&["ab", "c"], 1, counters);
+            frames.pop().expect("the Complete frame");
+            engine_stream(frames)
+        };
+        streamed_chat_events(cut().await, &chat_request, None).await;
+        streamed_completion_events(cut().await, &completion_request, None).await;
+        for logprobs in [false, true] {
+            streamed_generate(cut().await, logprobs, 1, None).await;
+        }
+        streamed_messages(cut().await, messages_spec(false), None).await;
     });
 
     let text = capture.text();

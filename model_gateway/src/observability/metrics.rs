@@ -1342,7 +1342,8 @@ pub struct LocalStopAbort<'a> {
 /// What [`Metrics::record_streaming_metrics`] records for one answer.
 #[derive(Default)]
 pub struct StreamingMetricsParams<'a> {
-    /// Names the answer on its log line; an answer without one writes no line.
+    /// The ID on the answer's log line, the one of its `grpc_execute` span. `None` writes no line,
+    /// as for a stream that ended without its token counts.
     pub request_id: Option<&'a str>,
     pub router_type: &'static str,
     pub backend_type: &'static str,
