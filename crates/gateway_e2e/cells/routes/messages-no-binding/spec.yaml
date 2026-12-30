@@ -1,0 +1,8 @@
+# The one binding takes chat-* models alone; mock-model has no binding.
+apiVersion: smg.policy/v1
+profiles:
+  chat:
+    pick: round-robin
+bindings:
+  - match: { model: "chat-*" }
+    profile: chat

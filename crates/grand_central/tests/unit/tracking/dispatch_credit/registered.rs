@@ -1,11 +1,5 @@
-//! Cases of a registered stage that reads the dispatch credit: a filter
-//! and a picker read the sends of their profile.
-
 use super::*;
 
-/// Holds `sent` to a report delay of nine milliseconds, over the two
-/// sends [`send`] made `row` at [`START`]: the count a stage's factory was
-/// handed is under its profile's delay, whichever kind of stage asked.
 fn held_to_a_delay_of_nine(sent: &DispatchCredit, row: &Candidate) {
     let sent_at = START + u64::from(DELAY);
     let reported = |behind: u64| Candidate {
@@ -18,7 +12,6 @@ fn held_to_a_delay_of_nine(sent: &DispatchCredit, row: &Candidate) {
     assert_eq!(sent.read(&facts, &reported(9_000)).requests, 0);
 }
 
-/// Keeps the rows its profile sent fewer than `most` requests.
 #[derive(Debug)]
 struct SentUnder {
     sent: Arc<DispatchCredit>,
@@ -35,9 +28,6 @@ impl Filter for SentUnder {
     }
 }
 
-/// A registered filter holds its profile's count of sends, as a registered
-/// scorer does. The count is made where the filter's factory asks for it,
-/// ahead of any scorer, so the profile's limit has its reader.
 #[test]
 fn a_registered_filter_reads_the_sends_of_its_profile() {
     #[derive(serde::Deserialize)]
@@ -88,7 +78,6 @@ fn a_registered_filter_reads_the_sends_of_its_profile() {
     send(&engine, &a, START, TOKENS);
     assert!(!keeps(&a), "two sends are not under two");
     assert!(keeps(&b), "another row's sends are its own");
-    // The count the factory was handed is the one the engine feeds.
     assert_eq!(
         readers.lock()[0].read(&facts, &a),
         CreditedDispatches {
@@ -100,8 +89,6 @@ fn a_registered_filter_reads_the_sends_of_its_profile() {
     held_to_a_delay_of_nine(&readers.lock()[0], &a);
 }
 
-/// Picks the kept row its profile sent the fewest requests, the first of
-/// them at a tie.
 #[derive(Debug)]
 struct LeastSent {
     sent: Arc<DispatchCredit>,
@@ -130,10 +117,6 @@ impl framework::Picker for LeastSent {
     }
 }
 
-/// A registered picker holds its profile's count of sends, as a registered
-/// filter does. A profile whose only reader of sends is its picker keeps
-/// its limit: the picker is built ahead of the limit's check. The count its
-/// factory was handed is the profile's own, the one the engine feeds.
 #[test]
 fn a_registered_picker_reads_the_sends_of_its_profile() {
     let readers = Readers::default();

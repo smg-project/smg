@@ -5,8 +5,6 @@ use super::*;
 
 const TEMPLATE: &str = "{% for message in messages %}<{{ message.role }}>{{ message.content }}</{{ message.role }}>{% endfor %}{% if add_generation_prompt %}<assistant>{% if enable_thinking|default(true) %}<think>{% endif %}{% endif %}";
 
-// A real HuggingFace WordLevel tokenizer and Jinja template, entirely local.
-// Distinct labels plus added role markers exercise boundary tokenization.
 fn tokenizer(template: &str) -> Arc<dyn Tokenizer> {
     let dir = tempfile::tempdir().unwrap();
     let mut vocab = Map::new();
@@ -122,8 +120,6 @@ async fn rejects_reasoning_that_cannot_be_disabled() {
     }
 }
 
-/// A template may strip completed reasoning and leave a marker-free generation prompt.
-/// R1 and V3 use the same output format but only R1 requires a closed thought here.
 #[tokio::test]
 async fn decisions_preparation_scores_an_answer_only_at_its_first_token() {
     use crate::routers::grpc::{
@@ -186,10 +182,6 @@ async fn decisions_preparation_scores_an_answer_only_at_its_first_token() {
     }
 }
 
-/// The label probes of one call charge one in-place budget: over a prompt
-/// of a few kibibytes they encode on the calling thread up to the bound
-/// and on the pool past it, as every one of them did below the earlier
-/// bound.
 #[tokio::test]
 async fn label_probes_encode_in_place_up_to_the_bound_and_the_rest_on_the_pool() {
     use crate::routers::grpc::testing::thread_recording_tokenizer;
@@ -216,8 +208,6 @@ async fn label_probes_encode_in_place_up_to_the_bound_and_the_rest_on_the_pool()
     );
 }
 
-/// A probe of a few bytes behind a verified boundary never takes the
-/// pool, spent share or not: it yields the worker and goes on in place.
 #[tokio::test]
 async fn short_probes_after_a_spent_share_stay_in_place() {
     use crate::routers::grpc::testing::thread_recording_tokenizer;

@@ -27,9 +27,6 @@ fn content_type_of(response: &Response) -> Option<String> {
         .map(str::to_string)
 }
 
-/// A DeepSeek V4.1 `medium` effort goes to the upstream as the vendor's
-/// `high`, in both top-level spellings; a chat-template kwarg and another
-/// vendor's request go out as sent.
 #[test]
 fn a_v41_medium_effort_reaches_the_upstream_as_the_vendors_high() {
     let request = |model: &str| {
@@ -75,8 +72,6 @@ async fn a_buffered_body_keeps_the_upstreams_status_content_type_and_bytes() {
     assert_eq!(bytes_of(response).await, b"{\"ok\":true}");
 }
 
-/// A stub whose answer's head and first chunk leave at once and whose
-/// body then never ends, as a provider that stalls mid-answer does.
 #[expect(
     clippy::disallowed_methods,
     reason = "test stub server lives for the duration of the test process"
@@ -100,8 +95,6 @@ async fn stalled_upstream() -> String {
     format!("http://{addr}")
 }
 
-/// A client whose budget for a call is `timeout`, the process TLS
-/// crypto provider installed first.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test binary's client factory; the process TLS crypto provider is installed first"
@@ -112,8 +105,6 @@ fn client_with_timeout(timeout: std::time::Duration) -> reqwest::Client {
     reqwest::Client::builder().timeout(timeout).build().unwrap()
 }
 
-/// The request's own timeout running out while the body is read is the
-/// request's end: the final 504, not the replayable 500 of a read failure.
 #[tokio::test]
 async fn a_buffered_body_the_request_timeout_cuts_is_the_final_504() {
     let url = stalled_upstream().await;
@@ -130,9 +121,7 @@ async fn a_buffered_body_the_request_timeout_cuts_is_the_final_504() {
     assert!(!is_retryable_response(&response));
 }
 
-/// A body lost mid-answer is the 500 of a read failure, and it says why
-/// without the worker's address. The HTTP client's text of a failed body
-/// read ends with the request URL.
+/// The HTTP client's text of a failed body read ends with the request URL.
 #[tokio::test]
 async fn a_buffered_body_cut_short_is_answered_without_the_workers_address() {
     let addr = answering(200, "short", true).await;
@@ -160,8 +149,6 @@ async fn a_relayed_body_forwards_the_bytes_and_is_an_event_stream_on_a_success_w
     assert_eq!(bytes_of(response).await, b"data: x\n\n");
 }
 
-/// A worker source that selects its one worker (the crate's stub source
-/// selects none).
 #[derive(Debug)]
 struct OneWorker(Arc<dyn ExternalWorker>);
 
@@ -187,7 +174,6 @@ impl WorkerSource for OneWorker {
     }
 }
 
-/// A chat request whose one message carries `content_bytes` of text.
 fn chat_request(content_bytes: usize) -> ChatCompletionRequest {
     serde_json::from_value(serde_json::json!({
         "model": "m",
@@ -196,10 +182,6 @@ fn chat_request(content_bytes: usize) -> ChatCompletionRequest {
     .expect("a chat request")
 }
 
-/// The bytes this thread allocates while the route takes a request of
-/// `content_bytes` of message text to its one attempt, against a worker
-/// that refuses the connection: the serialized body is built before the
-/// connect, and no socket's timing enters the count.
 async fn bytes_allocated_by_the_route(
     deps: &ChatRouterContext<'_>,
     tenant: &TenantRequestMeta,
@@ -218,15 +200,8 @@ async fn bytes_allocated_by_the_route(
     allocated
 }
 
-/// The serialized request is built once and moves into the share the
-/// attempts send: the route does not copy it a second time. Read as the
-/// bytes the route allocates per byte of message text between two sizes
-/// in the same growth band of the serializers' buffers (the fixed costs
-/// cancel), up to the one attempt's connect: the exact serialization's
-/// text and value and the attempt's own serialization remain, five bytes
-/// per byte at these sizes; the route before this change copied the value
-/// once more and read six. The window's floor catches a route that answers
-/// before it serializes; the error code ties the answer to the attempt.
+/// Expected five bytes per byte of text: the exact serialization's text and value plus the
+/// attempt's own serialization.
 #[expect(
     clippy::print_stderr,
     reason = "the numbers a pin reads are printed for the Numbers table"
@@ -294,4 +269,67 @@ async fn a_failed_chat_send_answers_without_the_workers_address() {
     let body = text_of(response).await;
     assert!(body.contains("Failed to contact upstream"), "{body}");
     assert!(!body.contains(&refused.addr().to_string()), "{body}");
+}
+
+const HOSTED_BUDGET_REFUSAL: &str = r#"{"error":{"code":"1210","message":"The max_tokens parameter is illegal.：限制数值范围[1,131072]"}}"#;
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "test stub server lives for the duration of the test process"
+)]
+async fn hosted_zai() -> String {
+    let app = axum::Router::new().fallback(axum::routing::post(
+        |axum::Json(body): axum::Json<serde_json::Value>| async move {
+            let refused = body["max_tokens"]
+                .as_u64()
+                .is_some_and(|budget| budget > 131_072);
+            let (status, answer) = if refused {
+                (StatusCode::BAD_REQUEST, HOSTED_BUDGET_REFUSAL)
+            } else {
+                (StatusCode::OK, r#"{"object":"chat.completion"}"#)
+            };
+            (status, [(CONTENT_TYPE, "application/json")], answer)
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_flash_budget_past_the_hosted_maximum_is_refused_by_the_hosted_api() {
+    let url = hosted_zai().await;
+    let workers: Arc<dyn WorkerSource> = Arc::new(OneWorker(StubWorker::at(&url)));
+    let provider_registry = ProviderRegistry::new();
+    let retry_config = RetryConfig {
+        max_retries: 0,
+        initial_backoff_ms: 0,
+        max_backoff_ms: 0,
+        backoff_multiplier: 1.0,
+        jitter_factor: 0.0,
+    };
+    let deps = ChatRouterContext {
+        workers: &workers,
+        provider_registry: &provider_registry,
+        retry_config: &retry_config,
+    };
+    let tenant = TenantRequestMeta::new(TenantKey::new("t"));
+    let flash = |budget: u32| {
+        serde_json::from_value::<ChatCompletionRequest>(serde_json::json!({
+            "model": "glm-5.3-flash",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": budget,
+        }))
+        .unwrap()
+    };
+
+    let served = route_chat(&deps, None, &tenant, flash(131_072), "glm-5.3-flash").await;
+    assert_eq!(served.status(), StatusCode::OK);
+
+    let refused = route_chat(&deps, None, &tenant, flash(262_144), "glm-5.3-flash").await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(text_of(refused).await, HOSTED_BUDGET_REFUSAL);
 }

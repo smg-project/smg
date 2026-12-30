@@ -24,9 +24,18 @@ WORKFLOW = ROOT / ".github" / "workflows" / "pr-test-rust.yml"
 CANCEL_WORKFLOW = ROOT / ".github" / "workflows" / "cancel-pr-workflows.yml"
 NIGHTLY_BENCHMARK = ROOT / ".github" / "workflows" / "nightly-benchmark-amd.yml"
 NIGHTLY_PD = ROOT / ".github" / "workflows" / "nightly-pd.yml"
-RUST_CACHE_WARMER = ROOT / ".github" / "workflows" / "rust-cache-warmer.yml"
 SETUP_RUST_ACTION = ROOT / ".github" / "actions" / "setup-rust" / "action.yml"
 TOOLING_WORKFLOW = ROOT / ".github" / "workflows" / "ci-tooling-tests.yml"
+# The jobs that take seconds and that a pull request waits for, by workflow.
+SHORT_CHECKS = {
+    "api-review-approval.yml": ("resolve", "review"),
+    "api-review-events.yml": ("event",),
+    "fork-pr-policy.yml": ("enforce", "refresh-api-review"),
+    "labeler.yml": ("labeler",),
+    "pr-naming-check.yml": ("branch-naming", "pr-validation"),
+    "pr-test-rust.yml": ("detect-changes", "finish", "summarize-benchmarks"),
+    "shared-amd-scheduling-check.yml": ("effective-configuration",),
+}
 
 
 @pytest.fixture(scope="module")
@@ -221,10 +230,35 @@ def test_a_change_of_any_guarded_workflow_or_action_runs_this_suite() -> None:
         WORKFLOW,
         NIGHTLY_BENCHMARK,
         NIGHTLY_PD,
-        RUST_CACHE_WARMER,
         SETUP_RUST_ACTION,
+        *(WORKFLOW.parent / name for name in SHORT_CHECKS),
     ):
         assert guarded.relative_to(ROOT).as_posix() in paths, guarded.name
+
+
+@pytest.mark.parametrize("name", SHORT_CHECKS)
+def test_no_short_check_queues_behind_a_benchmark_workflow(name: str) -> None:
+    """Jobs queue per label, and the `benchmark-*` workflows hold theirs for up to two hours."""
+    jobs = yaml.safe_load((WORKFLOW.parent / name).read_text())["jobs"]
+    for job_name in SHORT_CHECKS[name]:
+        assert jobs[job_name]["runs-on"] == "ubuntu-24.04", job_name
+    for job_name, job in jobs.items():
+        assert "ubuntu-latest" not in str(job.get("runs-on")), job_name
+
+
+def test_the_rust_lint_and_test_jobs_build_without_the_rust_cache(workflow: dict) -> None:
+    """`rust-lint` and `rust-tests` leave the Rust cache step out, and nothing warms an entry.
+
+    Their shared entry took each job longer to restore than it saved in compile
+    time, and on main the first shard to finish saved a fragment under the exact
+    key that no later job replaced.
+    """
+    for job_name in ("rust-lint", "rust-tests"):
+        setup_rust = next(
+            step for step in workflow["jobs"][job_name]["steps"] if step.get("name") == "Setup Rust"
+        )
+        assert setup_rust["with"] == {"cache": "false"}, job_name
+    assert not (ROOT / ".github" / "workflows" / "rust-cache-warmer.yml").exists()
 
 
 def test_pull_request_trigger_omits_labeled_to_avoid_cancellation_storms(workflow: dict) -> None:
@@ -303,15 +337,12 @@ def test_main_runs_on_schedule_and_only_release_branches_trigger_on_push(
     assert minute not in {"0", "30"}
     assert hour == "5,11,17,23"
 
-    # Staggered at least 15 minutes from every rust-cache-warmer and nightly-pd fire time.
+    # Staggered at least 15 minutes from every nightly-pd fire time.
     main_slots = _cron_fire_minutes(cron)
-    warmer_cron = _triggers(yaml.safe_load(RUST_CACHE_WARMER.read_text()))["schedule"][0]["cron"]
     nightly_pd_crons = [
         entry["cron"] for entry in _triggers(yaml.safe_load(NIGHTLY_PD.read_text()))["schedule"]
     ]
-    other_slots = [
-        slot for other in (warmer_cron, *nightly_pd_crons) for slot in _cron_fire_minutes(other)
-    ]
+    other_slots = [slot for other in nightly_pd_crons for slot in _cron_fire_minutes(other)]
     for main_slot in main_slots:
         for other_slot in other_slots:
             gap = abs(main_slot - other_slot)

@@ -1,0 +1,40 @@
+shows: In a quiet fleet under a load limit, the first request after a leave and after a join is answered, and the limit then counts the workers that stand at no use.
+
+gateway:
+  # The gateway keeps a removed worker for a settle time, five seconds unwritten.
+  args: [--drain-settle-secs, "0"]
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+    joins: later
+
+script:
+  - send: { as: warm, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 2 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - leave: b
+  # The engine lets go of the old worker list within a second, and no request has brought the next.
+  - wait: { ms: 1500 }
+  - send: { as: after-leave }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - join: c
+  - wait: { ms: 1500 }
+  - send: { as: after-join, count: 2 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+
+expect:
+  - answers: { of: warm, status: 200 }
+  - answers: { of: after-leave, status: 200, worker: { a: 1 } }
+  - answers: { of: after-join, status: 200, worker: { a: 1, c: 1 }, in_turn: true }
+  - metric:
+      name: smg_policy_admission_load_limit_workers
+      labels: { admission: gate }
+      is: 2

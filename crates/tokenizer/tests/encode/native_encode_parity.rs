@@ -1,16 +1,3 @@
-//! The native encode path against `tokenizers` on real vocabularies.
-//!
-//! Opt-in: `SMG_NATIVE_ENCODE_TOKENIZER_DIRS` lists tokenizer directories
-//! (comma-separated, each with a `tokenizer.json`). For each, the crate's
-//! tokenizer must take the native path and give the same ids as the
-//! `tokenizers` pipeline the crate configures from the same files (the file
-//! with the special-token rule of `tokenizer_config.json`, see
-//! [`HuggingFaceTokenizer::tokenizers_pipeline`]; the file read alone would
-//! show a configured BOS as a difference with special tokens on), over
-//! mixed-script random text, texts with the tokenizer's own special tokens,
-//! and long prompts. Without the variable the test prints a notice and
-//! passes; the in-repo unit tests cover the same comparison on synthetic
-//! vocabularies, and the bellwether fixture test covers recorded prompts.
 #![expect(clippy::print_stdout, reason = "the test reports what it compared")]
 
 use llm_tokenizer::{create_tokenizer, traits::Encoding, HuggingFaceTokenizer};
@@ -174,8 +161,6 @@ fn native_encode_matches_tokenizers_on_real_vocabularies() {
     for dir in dirs.split(',').map(str::trim).filter(|d| !d.is_empty()) {
         let ours = create_tokenizer(dir).expect("the crate loads the tokenizer");
         if !std::path::Path::new(&format!("{dir}/tokenizer.json")).exists() {
-            // A tiktoken vocabulary: the crate has no `tokenizers` pipeline
-            // for it, so there is nothing to compare and no native path.
             for text in TEXTS {
                 let encoding = ours.encode(text, false).expect("encode");
                 assert!(
@@ -189,11 +174,8 @@ fn native_encode_matches_tokenizers_on_real_vocabularies() {
             );
             continue;
         }
-        // On a BPE file the reference runs the model `tokenizers` reads from
-        // the file itself (a model the accessor builds of the crate's own
-        // tables would vouch for the encode it is compared with), once the
-        // accessor's model holds that vocabulary. Unigram scores are the
-        // loader's read, which `from_file` does not follow in this build.
+        // On a BPE file the reference runs the model `tokenizers` reads from the file itself, since
+        // a model built from the crate's own tables would vouch for the encode it is compared with.
         let file = tokenizers::Tokenizer::from_file(format!("{dir}/tokenizer.json"))
             .expect("the file by `tokenizers`");
         let mut configured = ours
@@ -226,9 +208,6 @@ fn native_encode_matches_tokenizers_on_real_vocabularies() {
             compared += 1;
             if matches!(encoding, Encoding::Plain(_)) {
                 native += 1;
-                // A tokenizer on the native path has no post-processor that
-                // adds tokens, so the path serves a request for special
-                // tokens too, with the ids `tokenizers` gives for it.
                 let with = ours.encode(text, true).expect("encode with special tokens");
                 let expected = reference
                     .encode(text, true)
@@ -251,8 +230,6 @@ fn native_encode_matches_tokenizers_on_real_vocabularies() {
             let text = random_text(&mut state, 1 + round % 60, &specials);
             check(&text);
         }
-        // Long prompts: the random text repeated, with special tokens between
-        // turns, well past any per-piece cache.
         let turn = random_text(&mut state, 2000, &[]);
         let long: String = (0..40)
             .map(|i| {
@@ -265,9 +242,6 @@ fn native_encode_matches_tokenizers_on_real_vocabularies() {
             })
             .collect();
         check(&long);
-        // A long document without special tokens: the direct encoder cuts it
-        // at stable piece boundaries for the thread pool; the ids must be the
-        // ids of the one piece.
         let document: String = (0..60)
             .map(|_| random_text(&mut state, 2000, &[]))
             .collect::<Vec<_>>()

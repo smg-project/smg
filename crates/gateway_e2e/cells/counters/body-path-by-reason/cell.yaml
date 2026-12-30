@@ -1,0 +1,34 @@
+shows: With retries off, each request is counted once on the body path, a placed one streamed as a pure forward and one with no worker buffered as such.
+
+# One attempt a request: the gateway streams each body unread.
+gateway:
+  args: [--retry-max-retries, "1"]
+
+workers:
+  - name: a
+    args: [--context-length, "32768"]
+  - name: b
+    args: [--context-length, "32768"]
+
+script:
+  - send: { as: placed, count: 5 }
+  - send: { as: nowhere, count: 2, headers: { x-pin: long } }
+
+expect:
+  - answers: { of: placed, status: 200, in_turn: true }
+  - answers: { of: nowhere, status: 503, code: no_available_workers }
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed, reason: pure_forward }
+      is: 5
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered, reason: no_available_worker }
+      is: 2
+  # Seven requests, seven counts: none counted on both paths.
+  - metric:
+      name: smg_router_request_body_path_total
+      is: 7
+  - metric:
+      name: smg_worker_selection_total
+      is: 5

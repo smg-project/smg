@@ -1,13 +1,3 @@
-//! Opt-in: the L1 prefix cache against the plain encode on recorded render
-//! prompts. `SMG_L1_PARITY_DIRS` lists `<name>=<tokenizer directory>` pairs
-//! (comma-separated), `SMG_L1_PARITY_ROOT` the fixtures root holding
-//! `<name>/render/*.jsonl` with a `reference.text` field per line, and
-//! `SMG_L1_PARITY_CASES` the prompts per vocabulary (default 300, spread over
-//! the files). Every prompt is encoded cold (a miss that seeds the cache),
-//! again (a hit), as the next turn of its conversation (a hit plus a suffix)
-//! and as a sibling conversation (its first half plus other text), under both
-//! `add_special_tokens` values, and compared with the inner tokenizer's plain
-//! encode. Without the environment the test passes without running.
 #![expect(
     clippy::print_stdout,
     reason = "an opt-in parity run reports per vocabulary"

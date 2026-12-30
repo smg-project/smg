@@ -29,7 +29,6 @@ fn rgb_video(width: u32, height: u32, frames: usize) -> DecodedVideoFrames {
 
 #[test]
 fn sampling_metadata_survives_the_cap_unchanged() {
-    // Rescaled, left alone, and uncapped: the cap only touches pixels.
     for (decoded, cap) in [
         (rgb_video(1920, 1080, 3), Some(504)),
         (rgb_video(320, 240, 3), Some(1008)),
@@ -48,17 +47,13 @@ fn sampling_metadata_survives_the_cap_unchanged() {
     }
 }
 
-/// A descriptor that disagrees with its buffer must not size the
-/// allocation: the capacity is clamped to the source buffer, and the
-/// per-frame bounds check then hands the clip back untouched.
 #[test]
 fn inconsistent_frame_descriptors_do_not_drive_the_allocation() {
     let small = (100 * 100 * 3) as usize;
     let big = (1920 * 1080 * 3) as usize;
     let data = vec![0u8; small + big];
     let frames = vec![
-        // Inside the cap, so its `len` feeds the capacity sum directly,
-        // and that `len` is nonsense.
+        // Inside the cap, so its `len` feeds the capacity sum directly, and that `len` is nonsense.
         DecodedRgbFrame {
             width: 100,
             height: 100,
@@ -82,7 +77,6 @@ fn inconsistent_frame_descriptors_do_not_drive_the_allocation() {
     let DecodedVideoFrames::Rgb { video, .. } = cap_decoded_frames(decoded, Some(504)) else {
         panic!("expected RGB");
     };
-    // Left to downstream validation rather than reshaped or reallocated.
     assert_eq!(video.frames[0].len, isize::MAX as usize);
     assert_eq!(
         (video.frames[1].width, video.frames[1].height),
@@ -92,9 +86,7 @@ fn inconsistent_frame_descriptors_do_not_drive_the_allocation() {
 
 #[test]
 fn capped_dimensions_fits_the_box_and_keeps_aspect() {
-    // 16:9 source, long side capped to 504.
     assert_eq!(capped_dimensions(1920, 1080, 504), Some((504, 284)));
-    // Portrait caps on height.
     assert_eq!(capped_dimensions(1080, 1920, 504), Some((284, 504)));
 }
 
@@ -144,8 +136,6 @@ fn rgb_resize_reserves_the_overlapping_destination_buffers() {
         sampling: None,
     };
 
-    // Repeated picks share a source frame. The packed destination still
-    // appends each capped pick and can grow beyond the source-sized buffer.
     let mut destination = Vec::with_capacity(source_bytes);
     let capped = [0u8; 28 * 28 * 3];
     let mut peak = destination.capacity();
@@ -188,7 +178,6 @@ fn absent_cap_leaves_frames_alone() {
 
 #[test]
 fn image_frames_are_rescaled_too() {
-    // The PPM/DynamicImage backend must honour the same cap.
     let decoded = DecodedVideoFrames::Images {
         frames: vec![image::DynamicImage::new_rgb8(1920, 1080)],
         sample_fps: 2.0,

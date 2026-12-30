@@ -1,18 +1,5 @@
-//! The keeper's waits between two dials of its link: how long each is
-//! behind a session's end and behind the keeper's start, the part of a
-//! second a gateway takes from its name, and the leader a replica names.
-//!
-//! Each case of a keeper runs on a paused clock against a replica played by
-//! hand. The clock moves by the keeper's own waits alone, so the time
-//! between two dials is the wait the keeper took between them.
-//!
-//! The replica listens on a real socket, and a paused clock runs on to the
-//! next timer wherever its runtime finds no task to run. A dial is in the
-//! kernel's hands for a moment. Where the kernel hands a connection over
-//! late, the runtime finds nothing to run, and the clock would run on to
-//! the dial's own bound: the dial would fail with no replica reached. So a
-//! keeper of these cases holds the clock wherever it waits for its replica
-//! ([`ClockHeld`]), and the clock runs through the waits it says alone.
+//! When the runtime goes idle waiting for the kernel, Tokio can advance paused time straight to the
+//! dial timeout. `ClockHeld` lets time advance automatically only through logged waits.
 
 use std::{
     collections::VecDeque,
@@ -39,47 +26,57 @@ use tokio::{
     time::{self, Instant},
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tonic::{service::Routes, transport::Server};
+use tonic::{
+    service::Routes,
+    transport::{server::TcpIncoming, Identity, Server, ServerTlsConfig},
+};
 
 use super::{
     ending, framed, grpc, held, leads, not_leader, owner, quiet, settings, snapshot, welcome,
-    Frames, Served,
+    Authority, Frames, Served,
 };
 use crate::{
     service::{
-        client::Link,
+        client::{Link, ANSWER_WAIT},
+        controller::tls::install_crypto_provider,
         proto,
         protocol::{PRINCIPAL_ENTRY, WATCH_LEAD_LOST},
         worker_follower::{
-            part_of, run, spawned, Cells, LinkKeeper, Waits, WorkerFollowerSettings, FIRST_RETRY,
-            MAX_RETRY, QUICK_FOR, QUICK_RETRY,
+            part_of, run, spawned, Cells, LinkKeeper, PemFile, Tls, Waits, WorkerFollowerSettings,
+            FAILED_COOLDOWN, FIRST_RETRY, MAX_RETRY, MULTI_DIAL_WAIT, QUICK_FOR, QUICK_RETRY,
         },
     },
     store::MemoryStore,
+    tests::logs::{subscribe, ThreadSubscriber},
 };
 
-/// The longest a case waits for a dial, on the paused clock: far past
-/// every wait of a keeper, so a dial that never comes fails its case with
-/// a sentence.
 const LONG: Duration = Duration::from_secs(600);
 
-/// The longest one hold of the clock stands, by the process's own clock:
-/// far past the moment a dial is in its replica's hands. A keeper that
-/// waits for ever lets the clock go behind it, so its case still fails by
-/// its own wait ([`LONG`]), with its sentence.
 const LET_GO: Duration = Duration::from_secs(60);
 
-/// The wait a keeper said that it takes. Each line a keeper says ahead of
-/// a wait states that wait as its `delay`, in the turn of its task that
-/// begins the wait.
+#[derive(Debug)]
+struct RetryEvent {
+    at: Instant,
+    address: String,
+    error: String,
+    skipped: Option<String>,
+}
+
 #[derive(Clone, Default)]
-struct Said(Arc<AtomicU64>);
+struct Said {
+    delay: Arc<AtomicU64>,
+    skipped: Arc<Mutex<Vec<String>>>,
+    retries: Option<mpsc::UnboundedSender<RetryEvent>>,
+}
 
 impl Said {
-    /// The wait said since the last call, where one was.
     fn take(&self) -> Option<Duration> {
-        let nanos = self.0.swap(0, Relaxed).checked_sub(1)?;
+        let nanos = self.delay.swap(0, Relaxed).checked_sub(1)?;
         Some(Duration::from_nanos(nanos))
+    }
+
+    fn skipped(&self) -> Vec<String> {
+        self.skipped.lock().clone()
     }
 }
 
@@ -93,26 +90,53 @@ impl tracing::Subscriber for Said {
     fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
     fn event(&self, event: &tracing::Event<'_>) {
-        /// The line's `delay`, kept as a count of nanoseconds and one.
-        struct Delay<'a>(&'a AtomicU64);
+        #[derive(Default)]
+        struct Fields {
+            address: String,
+            error: String,
+            delay: Option<String>,
+            skipped: Option<String>,
+        }
 
-        impl tracing::field::Visit for Delay<'_> {
+        impl tracing::field::Visit for Fields {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                match field.name() {
+                    "address" => self.address = value.to_owned(),
+                    "skipped" => self.skipped = Some(value.to_owned()),
+                    _ => {}
+                }
+            }
+
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
-                if field.name() == "delay" {
-                    self.0.store(spoken(&format!("{value:?}")) + 1, Relaxed);
+                match field.name() {
+                    "error" => self.error = format!("{value:?}"),
+                    "delay" => self.delay = Some(format!("{value:?}")),
+                    _ => {}
                 }
             }
         }
 
-        event.record(&mut Delay(&self.0));
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        if let Some(skipped) = &fields.skipped {
+            self.skipped.lock().push(skipped.clone());
+        }
+        if let Some(delay) = fields.delay {
+            self.delay.store(spoken(&delay) + 1, Relaxed);
+            if let Some(retries) = &self.retries {
+                let _ = retries.send(RetryEvent {
+                    at: Instant::now(),
+                    address: fields.address,
+                    error: fields.error,
+                    skipped: fields.skipped,
+                });
+            }
+        }
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-/// The nanoseconds of a wait as a line prints it: a whole number or one
-/// with a fraction, in seconds or in a smaller unit, as `250ms` and
-/// `1.398s` are.
 fn spoken(wait: &str) -> u64 {
     let unit = wait.trim_start_matches(|digit: char| digit.is_ascii_digit() || digit == '.');
     let nanos: u64 = match unit {
@@ -133,10 +157,6 @@ fn spoken(wait: &str) -> u64 {
     read
 }
 
-/// A hold on the paused clock: while one stands, the clock runs on to no
-/// timer. A blocking task that runs does that to its runtime's clock. This
-/// one runs until its hold is dropped, and lets go by itself behind
-/// [`LET_GO`].
 struct Hold {
     _held: blocking::Sender<()>,
 }
@@ -151,15 +171,9 @@ impl Hold {
     }
 }
 
-/// A keeper's loop that holds the paused clock wherever it waits for its
-/// replica: through a dial, and while a session stands. A turn of the loop
-/// that ends in a wait says that wait ([`Said`]). The clock runs through
-/// it, and is held again at the first turn behind its end. A turn inside a
-/// said wait leaves the clock to run.
 struct ClockHeld<F> {
     run: Pin<Box<F>>,
     said: Said,
-    /// The end of the wait the loop said last.
     waits_until: Option<Instant>,
     hold: Option<Hold>,
 }
@@ -185,36 +199,39 @@ impl<F: Future<Output = ()>> Future for ClockHeld<F> {
     }
 }
 
-/// A case's ear on its keepers. Each keeper of the case starts through it,
-/// and it hears the waits they say on the case's thread.
 struct Hearing {
     said: Said,
-    /// A second subscriber stays registered beside the case's: with one
-    /// alone a line is on or off by the thread that reaches it first.
-    _beside: tracing::Dispatch,
-    _heard: tracing::subscriber::DefaultGuard,
+    _heard: ThreadSubscriber,
 }
 
 impl Hearing {
     fn start() -> Self {
-        let said = Said::default();
-        let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let heard = tracing::subscriber::set_default(said.clone());
+        Self::with_said(Said::default())
+    }
+
+    fn recording_retries() -> (Self, mpsc::UnboundedReceiver<RetryEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let said = Said {
+            retries: Some(tx),
+            ..Said::default()
+        };
+        (Self::with_said(said), rx)
+    }
+
+    fn with_said(said: Said) -> Self {
+        let heard = subscribe(said.clone());
         Self {
             said,
-            _beside: beside,
             _heard: heard,
         }
     }
 
-    /// A keeper of `settings` as [`LinkKeeper::start`] makes it, over a
-    /// store and a holder of its own, whose loop holds the clock
-    /// ([`ClockHeld`]).
     fn keeping(&self, settings: WorkerFollowerSettings) -> LinkKeeper {
         let store = Arc::new(MemoryStore::new());
         let (objects, call, _) = owner(&store);
         let link = Link::idle();
         let (progress, first_snapshot) = watch::channel(false);
+        let kept_store = Arc::clone(&store);
         let run = run(settings, link.clone(), store, objects, call, progress);
         let (task, stop) = spawned(ClockHeld {
             run: Box::pin(run),
@@ -224,6 +241,7 @@ impl Hearing {
         });
         LinkKeeper {
             link,
+            store: kept_store,
             task,
             stop,
             first_snapshot,
@@ -231,10 +249,12 @@ impl Hearing {
             cells: Cells::default(),
         }
     }
+
+    fn skipped(&self) -> Vec<String> {
+        self.said.skipped()
+    }
 }
 
-/// Waits until `keeper` holds its first snapshot: its session stands, its
-/// watch holds a place, and no call of the keeper is on its way.
 async fn settled(keeper: &LinkKeeper) {
     let mut taken = keeper.first_snapshot.clone();
     let stands = time::timeout(LONG, taken.wait_for(|taken| *taken)).await;
@@ -242,20 +262,16 @@ async fn settled(keeper: &LinkKeeper) {
     assert!(stands.is_ok(), "the keeper's task lives");
 }
 
-/// What a replica played by hand does with one dial of a keeper.
 #[derive(Clone, Copy)]
 enum Dial {
-    /// It welcomes the session and tells its first watch a snapshot.
     Welcomes,
-    /// It answers the hello that it does not lead, and names nobody.
     Refuses,
-    /// Each connection of the dial ends at its accept: a dial that reaches
-    /// no replica. The address stays the replica's own, where a listener
-    /// that stopped and bound again could lose its port to another process.
+    Names(SocketAddr),
+    /// Drop each accepted connection to simulate an unreachable replica without risking
+    /// another process taking the port on rebind.
     Dead,
 }
 
-/// The session's word that its replica does not lead, naming nobody.
 fn names_nobody() -> proto::ControllerFrame {
     proto::ControllerFrame {
         term: 1,
@@ -266,12 +282,8 @@ fn names_nobody() -> proto::ControllerFrame {
     }
 }
 
-/// What a replica played by hand answers a watch, by the watch's turn.
 type Watch = fn(usize) -> axum::response::Response;
 
-/// A replica's watches where a case says nothing of them. The first brings
-/// the watcher to a place: the wait starts again at its first length
-/// there. Each later one tells nothing and stays open.
 fn first_places(watch: usize) -> axum::response::Response {
     match watch {
         0 => grpc([snapshot(7, true)], ""),
@@ -279,10 +291,8 @@ fn first_places(watch: usize) -> axum::response::Response {
     }
 }
 
-/// A watch that its replica takes and ends by its word that it no longer
-/// leads under the watch's term: no event, then the controller's `ABORTED`
-/// in the controller's own words. A leader whose fence closed ends each
-/// watch so, and its sessions stand.
+/// When the leadership fence closes, the controller ends watches with `ABORTED` and
+/// `WATCH_LEAD_LOST` but leaves sessions open.
 fn leads_no_longer() -> axum::response::Response {
     use std::convert::Infallible;
 
@@ -303,48 +313,30 @@ fn leads_no_longer() -> axum::response::Response {
         .unwrap()
 }
 
-/// A replica played by hand that stamps each dial: it accepts every
-/// connection itself and does with it what its script says of that turn.
-///
-/// A dial is the connections of one instant. A channel whose connection
-/// ended connects once more for the call it carries, so a dial that
-/// reaches no replica makes more connections than one, all at its own
-/// instant on the paused clock: they are one turn and one stamp. A keeper
-/// dials its address at no instant twice.
+/// Group accepts at one paused instant into one dial, timed by the first accept, because a channel
+/// reconnects for its pending call if the connection ends; no keeper here dials one address twice
+/// at one instant.
 struct Replica {
     address: SocketAddr,
-    /// The instant of each dial, in order: its first connection's accept.
     dials: mpsc::UnboundedReceiver<Instant>,
-    /// The name each dial stated at its `Leader` ask, with that instant.
     names: mpsc::UnboundedReceiver<(String, Instant)>,
-    /// Each session's frames, as it opens.
     sessions: mpsc::UnboundedReceiver<Frames>,
-    /// The instant of each watch the replica was asked, in order.
     watches: mpsc::UnboundedReceiver<Instant>,
     _served: Served,
 }
 
 impl Replica {
-    /// Serves until it is dropped. `dial` says what each dial meets, by
-    /// its turn.
-    async fn start(dial: fn(usize) -> Dial) -> Self {
+    async fn start(dial: impl FnMut(usize) -> Dial + Send + 'static) -> Self {
         Self::taking(dial, first_places, None).await
     }
 
-    /// As [`Self::start`], and `watch` says what each watch is answered.
-    async fn watched(dial: fn(usize) -> Dial, watch: Watch) -> Self {
+    async fn watched(dial: impl FnMut(usize) -> Dial + Send + 'static, watch: Watch) -> Self {
         Self::taking(dial, watch, None).await
     }
 
-    /// As [`Self::start`], but handed its connections late: it takes one
-    /// connection at a thread's word, once in a millisecond of the
-    /// process's clock. A connection waits for that word as one waits for
-    /// a kernel under load, and the case's runtime finds nothing to run
-    /// meanwhile.
-    async fn late(dial: fn(usize) -> Dial) -> Self {
+    async fn late(dial: impl FnMut(usize) -> Dial + Send + 'static) -> Self {
         let (say, word) = mpsc::channel(1);
         std::thread::spawn(move || {
-            // The thread ends where the replica that hears it is dropped.
             while !matches!(say.try_send(()), Err(TrySendError::Closed(()))) {
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -352,10 +344,8 @@ impl Replica {
         Self::taking(dial, first_places, Some(word)).await
     }
 
-    /// A replica that takes each connection as it comes, or one at each
-    /// `word` where it has one. `watch` answers each watch, by its turn.
     async fn taking(
-        dial: fn(usize) -> Dial,
+        mut dial: impl FnMut(usize) -> Dial + Send + 'static,
         watch: Watch,
         mut word: Option<mpsc::Receiver<()>>,
     ) -> Self {
@@ -366,19 +356,15 @@ impl Replica {
         let (opened, sessions) = mpsc::unbounded_channel();
         let (asked, asks) = mpsc::unbounded_channel();
         let (accepted, incoming) = mpsc::unbounded_channel();
-        // What the hello of each connection the server holds is answered,
-        // in the order of the accepts: a keeper dials one at a time.
+        // Queue hello responses in accept order because a keeper dials one at a time.
         let answers = Arc::new(Mutex::new(VecDeque::new()));
         let mut served = Served::new();
         let queued = Arc::clone(&answers);
         served.spawn(async move {
-            // The dials so far, and the instant of the last one.
             let (mut turns, mut last) = (0, None);
             loop {
                 let taken = match &mut word {
                     None => socket.accept().await,
-                    // The connection that stands at the word, with no
-                    // wait for one.
                     Some(word) => {
                         if word.recv().await.is_none() {
                             break;
@@ -430,8 +416,7 @@ impl Replica {
                             opened.send(frames).unwrap();
                             response
                         }
-                        // The frame, then the status a replica that does
-                        // not lead ends the stream with.
+                        Dial::Names(leader) => grpc([not_leader(leader)], "9"),
                         Dial::Refuses | Dial::Dead => grpc([names_nobody()], "9"),
                     };
                 }
@@ -458,7 +443,6 @@ impl Replica {
         }
     }
 
-    /// The instant of the replica's next dial.
     async fn dial(&mut self) -> Instant {
         time::timeout(LONG, self.dials.recv())
             .await
@@ -466,7 +450,6 @@ impl Replica {
             .expect("the replica serves")
     }
 
-    /// The name the next dial stated, and its instant.
     async fn name(&mut self) -> (String, Instant) {
         time::timeout(LONG, self.names.recv())
             .await
@@ -474,7 +457,6 @@ impl Replica {
             .expect("the replica serves")
     }
 
-    /// The frames of the next session the replica welcomed.
     async fn session(&mut self) -> Frames {
         time::timeout(LONG, self.sessions.recv())
             .await
@@ -482,7 +464,6 @@ impl Replica {
             .expect("the replica serves")
     }
 
-    /// The instant of the next watch the replica was asked.
     async fn watch(&mut self) -> Instant {
         time::timeout(LONG, self.watches.recv())
             .await
@@ -491,17 +472,8 @@ impl Replica {
     }
 }
 
-/// The instant of the dial that the doubling alone makes fourth behind a
-/// session's end: a quarter second, a half, one and two.
 const DOUBLED_FOURTH: Duration = Duration::from_millis(3_750);
 
-/// A keeper of the cases' gateway at `replica`, whose first session stood a
-/// minute when its replica said that it does not lead, naming nobody: the
-/// keeper, and the instant of that word. The minute is far past the quick
-/// time that the keeper's own start began.
-///
-/// The keeper holds the clock while its session stands, so the minute
-/// passes by the case's hand, once the session's calls have landed.
 async fn told_after_a_minute(hearing: &Hearing, replica: &mut Replica) -> (LinkKeeper, Instant) {
     let keeper = hearing.keeping(settings(replica.address));
     replica.dial().await;
@@ -514,15 +486,6 @@ async fn told_after_a_minute(hearing: &Hearing, replica: &mut Replica) -> (LinkK
     (keeper, word)
 }
 
-/// A controller that stops and starts again in place: the session stands a
-/// minute, and its replica says that it does not lead. Four dials are
-/// answered so, the fifth reaches no replica, and the sixth is welcomed.
-/// The first three come where the doubling alone puts them, to the
-/// millisecond: a quarter second behind the word, a half second behind
-/// that, and a second behind that. The fourth comes a second and the
-/// gateway's part behind the third, where the doubling waited two, and
-/// each later one a second behind the one before: the welcome comes 4.75
-/// seconds and the part behind the word.
 #[tokio::test(start_paused = true)]
 async fn a_controller_that_starts_again_in_place_is_dialed_a_second_apart() {
     let hearing = Hearing::start();
@@ -550,12 +513,6 @@ async fn a_controller_that_starts_again_in_place_is_dialed_a_second_apart() {
     keeper.stop().await;
 }
 
-/// The price of the part, as it is: a welcome can come the gateway's part
-/// of a second later than the doubling alone would have met it. The
-/// replica answers nothing until the keeper's fourth dial has passed. The
-/// doubling's fourth dial came 3.75 seconds behind the word and would have
-/// been welcomed. The keeper's fourth came ahead of it and its fifth is
-/// the one welcomed, the part behind those 3.75 seconds.
 #[tokio::test(start_paused = true)]
 async fn a_welcome_can_come_the_gateways_part_later_than_the_doubling_met_it() {
     let hearing = Hearing::start();
@@ -577,13 +534,6 @@ async fn a_welcome_can_come_the_gateways_part_later_than_the_doubling_met_it() {
     keeper.stop().await;
 }
 
-/// A controller that stays away: for 30 seconds from the keeper's start
-/// the dials come a second apart, and behind them the wait doubles on to
-/// five seconds. No dial reaches a replica. The first three waits are the
-/// doubling's: a quarter second, a half and one. The fourth is a second
-/// and the gateway's part, and each later wait that begins inside the 30
-/// seconds is a second. The waits that begin behind them are two, four,
-/// five and five.
 #[tokio::test(start_paused = true)]
 async fn a_controller_that_stays_away_is_dialed_less_often_behind_thirty_seconds() {
     let hearing = Hearing::start();
@@ -591,8 +541,6 @@ async fn a_controller_that_stays_away_is_dialed_less_often_behind_thirty_seconds
     let keeper = hearing.keeping(settings(replica.address));
     let started = replica.dial().await;
     let mut dials = vec![Duration::ZERO];
-    // Every dial inside the 30 seconds, the first one behind them, and
-    // the four behind that one.
     let mut later = 0;
     while later < 5 {
         let dial = replica.dial().await.duration_since(started);
@@ -615,14 +563,6 @@ async fn a_controller_that_stays_away_is_dialed_less_often_behind_thirty_seconds
     keeper.stop().await;
 }
 
-/// A dial that its replica is handed late is stamped at its own instant.
-/// The replica takes its connections at a thread's word, once in a
-/// millisecond of the process's clock, as a kernel under load hands them
-/// over, and no dial reaches a replica. The keeper holds the clock through
-/// each dial, so its first five waits read as they do against a replica
-/// that takes each connection at once. With no hold the runtime finds
-/// nothing to run while a connection waits, and the clock runs on to the
-/// dial's bound.
 #[tokio::test(start_paused = true)]
 async fn a_dial_handed_over_late_is_stamped_at_its_own_instant() {
     let hearing = Hearing::start();
@@ -640,11 +580,6 @@ async fn a_dial_handed_over_late_is_stamped_at_its_own_instant() {
     keeper.stop().await;
 }
 
-/// Two gateways of two names that lose their controller at one instant
-/// dial it at one instant three times more, as the doubling alone has
-/// them, and at two instants from their fourth dial on: each waits its own
-/// part of a second longer there, once. A part is under a second. Both
-/// keepers start at one instant against a replica that does not lead.
 #[tokio::test(start_paused = true)]
 async fn two_gateways_of_two_names_dial_at_two_instants_from_their_fourth_dial() {
     let hearing = Hearing::start();
@@ -662,7 +597,6 @@ async fn two_gateways_of_two_names_dial_at_two_instants_from_their_fourth_dial()
         };
         hearing.keeping(named)
     });
-    // Six dials of each gateway, as they come.
     let mut dials: [Vec<Duration>; 2] = Default::default();
     for _ in 0..12 {
         let (name, at) = replica.name().await;
@@ -680,11 +614,80 @@ async fn two_gateways_of_two_names_dial_at_two_instants_from_their_fourth_dial()
     }
 }
 
-/// A leader that a replica names is dialed at once, behind a session that
-/// stood too: no wait and no part of a second stand ahead of that dial.
-/// The leader's session ends with no word at once: the keeper then waits a
-/// quarter second, as the doubling alone has it, and dials the replica its
-/// settings name.
+#[tokio::test(start_paused = true)]
+async fn a_gateway_tries_controller_addresses_in_order_and_wraps_when_the_session_ends() {
+    let hearing = Hearing::start();
+    let mut first = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let mut second = Replica::start(|_| Dial::Refuses).await;
+    let mut third = Replica::start(|_| Dial::Welcomes).await;
+    let addresses = format!("{},{},{}", first.address, second.address, third.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+    settled(&keeper).await;
+
+    let down = first.dial().await;
+    let refused = second.dial().await;
+    let welcomed = third.watch().await;
+    assert_eq!(refused - down, FIRST_RETRY);
+    assert_eq!(welcomed - refused, FIRST_RETRY * 2);
+
+    let session = third.session().await;
+    session.send(Ok(ending("0"))).expect("end the session");
+    assert_eq!(first.watch().await - welcomed, FIRST_RETRY);
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_redirect_does_not_restart_the_list_of_controller_addresses() {
+    let hearing = Hearing::start();
+    let mut first = Replica::start(|_| Dial::Welcomes).await;
+    let mut next = Replica::start(|_| Dial::Welcomes).await;
+    let mut leader = Replica::start(|_| Dial::Dead).await;
+    let addresses = format!("{},{}", first.address, next.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+    settled(&keeper).await;
+
+    let start = first.watch().await;
+    let frame = http_body::Frame::data(framed([not_leader(leader.address)]));
+    first.session().await.send(Ok(frame)).expect("redirect");
+    assert_eq!(leader.dial().await, start);
+    assert_eq!(next.watch().await - start, FIRST_RETRY);
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn after_two_redirects_the_gateway_resumes_the_list_of_controller_addresses() {
+    let hearing = Hearing::start();
+    let mut initial = Replica::start(|_| Dial::Welcomes).await;
+    let mut next = Replica::start(|_| Dial::Welcomes).await;
+    let mut last = Replica::start(|_| Dial::Dead).await;
+    let mut first_redirect = Replica::watched(|_| Dial::Welcomes, |_| quiet()).await;
+    let mut second_redirect = Replica::watched(|_| Dial::Welcomes, |_| quiet()).await;
+    let addresses = format!("{},{},{}", initial.address, next.address, last.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+    settled(&keeper).await;
+
+    let start = initial.dial().await;
+    for (replica, leader) in [
+        (&mut initial, first_redirect.address),
+        (&mut first_redirect, second_redirect.address),
+        (&mut second_redirect, last.address),
+    ] {
+        assert_eq!(replica.watch().await, start, "no wait for a named leader");
+        let frame = http_body::Frame::data(framed([not_leader(leader)]));
+        replica.session().await.send(Ok(frame)).expect("redirect");
+    }
+    assert_eq!(next.watch().await - start, FIRST_RETRY);
+    assert!(last.dials.try_recv().is_err(), "no third redirect");
+    keeper.stop().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_named_leader_is_dialed_at_once_behind_a_session_that_stood() {
     let hearing = Hearing::start();
@@ -693,15 +696,12 @@ async fn a_named_leader_is_dialed_at_once_behind_a_session_that_stood() {
     let keeper = hearing.keeping(settings(seed.address));
     seed.dial().await;
     let session = seed.session().await;
-    // The keeper holds the clock while its session stands: the minute
-    // passes by the case's hand, once the session's calls have landed.
     settled(&keeper).await;
     time::advance(Duration::from_secs(60)).await;
     let word = Instant::now();
     let frame = http_body::Frame::data(framed([not_leader(leader.address)]));
     session.send(Ok(frame)).unwrap();
     assert_eq!(leader.dial().await, word, "at once");
-    // A clean end names nobody.
     let led = leader.session().await;
     led.send(Ok(ending("0"))).unwrap();
     let again = seed.dial().await.duration_since(word);
@@ -709,21 +709,12 @@ async fn a_named_leader_is_dialed_at_once_behind_a_session_that_stood() {
     keeper.stop().await;
 }
 
-/// A session that ends inside five seconds of its welcome starts no quick
-/// time. The wait behind it is the doubling's own, as it was before a
-/// quick time stood: a controller that welcomes each session and ends it at
-/// once is dialed as one that refuses each, up to five seconds apart. A
-/// session that stood five seconds starts the quick time again. The wait
-/// behind it is cut at a second, whatever it had grown to, and takes the
-/// part: the first wait that the time cuts. Behind the time the wait
-/// doubles on from the cut.
 #[test]
 fn a_session_that_ends_at_once_starts_no_quick_time() {
     let start = Instant::now();
     let at = |seconds| start + Duration::from_secs(seconds);
     let part = part_of("test-gateway");
     let mut waits = Waits::of("test-gateway", start);
-    // Behind the quick time of the keeper's start: the doubling alone.
     let taken = [40, 41, 42, 43, 46, 51].map(|seconds| waits.next(at(seconds)));
     let millis = [250, 500, 1000, 2000, 4000, 5000].map(Duration::from_millis);
     assert_eq!(taken, millis, "no wait is cut, and none takes the part");
@@ -737,14 +728,8 @@ fn a_session_that_ends_at_once_starts_no_quick_time() {
     assert_eq!(doubling, [2, 4, 5].map(Duration::from_secs));
 }
 
-/// The dials that reach no replica ahead of the welcome, in the cases of a
-/// watch that its controller ends: by then the quick time of the keeper's
-/// start is long over, and its wait stands at five seconds.
 const AWAY: usize = 40;
 
-/// A keeper of the cases' gateway at `replica`, which stays away for
-/// [`AWAY`] dials and then welcomes it: the keeper, as its session opens.
-/// The wait ahead of the welcome is the doubling's longest.
 async fn welcomed_behind_an_absence(hearing: &Hearing, replica: &mut Replica) -> LinkKeeper {
     let keeper = hearing.keeping(settings(replica.address));
     let mut dials = Vec::new();
@@ -756,12 +741,6 @@ async fn welcomed_behind_an_absence(hearing: &Hearing, replica: &mut Replica) ->
     keeper
 }
 
-/// A controller that starts again and then leads nobody for a moment. It
-/// welcomes the keeper behind a long absence, takes its watch, and ends
-/// that watch by its word that it no longer leads. The session stands, and
-/// the keeper's wait stood at five seconds. The keeper asks again a second
-/// and the gateway's part behind that word all the same, on the same
-/// session, and reads the list there.
 #[tokio::test(start_paused = true)]
 async fn a_watch_ended_by_a_controller_that_no_longer_leads_is_asked_again_a_second_behind() {
     let hearing = Hearing::start();
@@ -794,13 +773,6 @@ async fn a_watch_ended_by_a_controller_that_no_longer_leads_is_asked_again_a_sec
     keeper.stop().await;
 }
 
-/// How often a keeper asks while nobody leads. Its controller ends the
-/// watch by its word that it no longer leads, and refuses each watch
-/// behind it. The first ask comes a second and the gateway's part behind
-/// the word. For 30 seconds from the word each later ask comes a second
-/// behind the one before, and the waits that begin behind them are two,
-/// four, five and five seconds: no ask comes sooner than a second behind
-/// the one before it, and the session stands throughout.
 #[tokio::test(start_paused = true)]
 async fn a_keeper_asks_a_second_apart_for_thirty_seconds_while_nobody_leads() {
     let hearing = Hearing::start();
@@ -814,7 +786,6 @@ async fn a_keeper_asks_a_second_apart_for_thirty_seconds_while_nobody_leads() {
         },
         |watch| match watch {
             0 => leads_no_longer(),
-            // A watch refused while nobody leads.
             _ => grpc::<proto::WorkerEvent>([], "14"),
         },
     )
@@ -822,8 +793,6 @@ async fn a_keeper_asks_a_second_apart_for_thirty_seconds_while_nobody_leads() {
     let keeper = welcomed_behind_an_absence(&hearing, &mut replica).await;
     let word = replica.watch().await;
     let mut asks = vec![Duration::ZERO];
-    // Every ask inside the 30 seconds, the first one behind them, and the
-    // four behind that one.
     let mut later = 0;
     while later < 5 {
         let ask = replica.watch().await.duration_since(word);
@@ -843,4 +812,375 @@ async fn a_keeper_asks_a_second_apart_for_thirty_seconds_while_nobody_leads() {
     let _welcomed = replica.session().await;
     assert!(replica.sessions.try_recv().is_err(), "one session alone");
     keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_redirect_skips_the_dead_address_when_rotating_to_peers() {
+    let hearing = Hearing::start();
+    let mut dead = Replica::start(|_| Dial::Dead).await;
+    let dead_addr = dead.address;
+    let mut standby = Replica::start(move |turn| match turn {
+        0 => Dial::Names(dead_addr),
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let addresses = format!("{},{}", standby.address, dead.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    let start = standby.dial().await;
+    assert_eq!(
+        dead.dial().await,
+        start,
+        "initial redirect dials named leader"
+    );
+    assert_eq!(
+        standby.watch().await - start,
+        FIRST_RETRY,
+        "next dial skips dead and goes straight to standby"
+    );
+    settled(&keeper).await;
+    assert!(
+        dead.dials.try_recv().is_err(),
+        "dead address is not redialed after redirect failure"
+    );
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stale_redirect_to_a_recently_failed_leader_is_skipped_until_standby_leads() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|turn| match turn {
+        0 => Dial::Welcomes,
+        _ => Dial::Dead,
+    })
+    .await;
+    let leader_addr = leader.address;
+    let mut standby = Replica::start(move |turn| {
+        if turn < 3 {
+            Dial::Names(leader_addr)
+        } else {
+            Dial::Welcomes
+        }
+    })
+    .await;
+    let addresses = format!("{},{}", leader.address, standby.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    leader.dial().await;
+    let session = leader.session().await;
+    settled(&keeper).await;
+    time::advance(Duration::from_secs(60)).await;
+    let lost = Instant::now();
+    session.send(Ok(ending("14"))).unwrap();
+
+    let welcomed = standby.watch().await;
+    let expected = Duration::from_millis(1_750) + QUICK_RETRY + part_of("test-gateway");
+    assert_eq!(
+        welcomed.duration_since(lost),
+        expected,
+        "retries stay on standby without burning dials on the failed leader"
+    );
+    assert_eq!(
+        leader.dial().await.duration_since(lost),
+        FIRST_RETRY,
+        "at most one redirect probe dial to the dead leader starts the cooldown"
+    );
+    assert!(
+        leader.dials.try_recv().is_err(),
+        "failed leader is not redialed while in cooldown"
+    );
+    assert!(
+        hearing
+            .skipped()
+            .iter()
+            .any(|addr| addr == &leader_addr.to_string()),
+        "cooldown-filtered redirect logs skipped target: {:?}",
+        hearing.skipped()
+    );
+    let _standby_session = standby.session().await;
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_leader_reconnects_through_redirect_after_a_session_drop() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|_| Dial::Welcomes).await;
+    let leader_addr = leader.address;
+    let standby = Replica::start(move |_| Dial::Names(leader_addr)).await;
+    let addresses = format!("{},{}", leader.address, standby.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    leader.dial().await;
+    let session = leader.session().await;
+    leader.watch().await;
+    settled(&keeper).await;
+    time::advance(Duration::from_secs(60)).await;
+    let lost = Instant::now();
+    session.send(Ok(ending("14"))).unwrap();
+
+    let resumed = leader.watch().await;
+    assert_eq!(
+        resumed.duration_since(lost),
+        FIRST_RETRY,
+        "healthy leader reconnects via standby redirect instead of waiting out cooldown"
+    );
+    let _next = leader.session().await;
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_ending_before_watch_progress_keeps_unrelated_failed_peers_in_cooldown() {
+    let hearing = Hearing::start();
+    let mut dead = Replica::start(|_| Dial::Dead).await;
+    let mut leader = Replica::watched(
+        |_| Dial::Welcomes,
+        |turn| {
+            if turn == 0 {
+                quiet()
+            } else {
+                grpc([snapshot(7, true)], "")
+            }
+        },
+    )
+    .await;
+    let addresses = format!("{},{}", dead.address, leader.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    let t0 = dead.dial().await;
+    let first = leader.session().await;
+    leader.watch().await;
+    first.send(Ok(ending("14"))).unwrap();
+
+    assert_eq!(
+        leader.watch().await - t0,
+        FIRST_RETRY * 3,
+        "retry stays on leader and skips dead peer until watch makes progress"
+    );
+    settled(&keeper).await;
+    assert!(
+        dead.dials.try_recv().is_err(),
+        "dead peer is not redialed after a session ends before watch progress"
+    );
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_welcomed_session_not_leader_follows_a_recently_failed_peer_that_took_over() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let mut handed_over = Replica::watched(|_| Dial::Welcomes, |_| quiet()).await;
+    let addresses = format!("{},{}", leader.address, handed_over.address);
+    let settings = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(settings);
+
+    leader.dial().await;
+    let session = handed_over.session().await;
+    let opened = handed_over.watch().await;
+    let frame = http_body::Frame::data(framed([not_leader(leader.address)]));
+    session.send(Ok(frame)).unwrap();
+
+    assert_eq!(
+        leader.watch().await,
+        opened,
+        "a welcomed session's NotLeader names a newer-term leader and is followed at once"
+    );
+    settled(&keeper).await;
+    keeper.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn all_failed_and_single_endpoint_lists_recover_with_backoff() {
+    let hearing = Hearing::start();
+    let mut first = Replica::start(|turn| if turn < 2 { Dial::Dead } else { Dial::Welcomes }).await;
+    let mut second = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let addresses = format!("{},{}", first.address, second.address);
+    let multi = WorkerFollowerSettings::of(addresses, None, "test-gateway".to_owned());
+    let keeper = hearing.keeping(multi);
+
+    let t0 = first.dial().await;
+    assert_eq!(second.dial().await - t0, FIRST_RETRY);
+    assert_eq!(first.dial().await - t0, FIRST_RETRY * 3);
+    assert_eq!(second.watch().await - t0, FIRST_RETRY * 7);
+    settled(&keeper).await;
+    keeper.stop().await;
+
+    let mut only = Replica::start(|turn| if turn < 2 { Dial::Dead } else { Dial::Welcomes }).await;
+    let single = hearing.keeping(settings(only.address));
+    let s0 = only.dial().await;
+    assert_eq!(only.dial().await - s0, FIRST_RETRY);
+    assert_eq!(only.watch().await - s0, FIRST_RETRY * 3);
+    settled(&single).await;
+    single.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_redirect_is_followed_again_after_the_cooldown_expires() {
+    let hearing = Hearing::start();
+    let mut leader = Replica::start(|turn| match turn {
+        0 => Dial::Dead,
+        _ => Dial::Welcomes,
+    })
+    .await;
+    let leader_addr = leader.address;
+    let standby = Replica::start(move |_| Dial::Names(leader_addr)).await;
+    let keeper = hearing.keeping(settings(standby.address));
+
+    let first_dead = leader.dial().await;
+    let recovered = leader.watch().await.duration_since(first_dead);
+    assert!(
+        (FAILED_COOLDOWN..FAILED_COOLDOWN + QUICK_RETRY).contains(&recovered),
+        "the redirect is followed again within one quick retry of the cooldown's end: {recovered:?}"
+    );
+    settled(&keeper).await;
+    keeper.stop().await;
+}
+
+async fn advance_to_retry(retries: &mut mpsc::UnboundedReceiver<RetryEvent>) -> RetryEvent {
+    for _ in 0..20 {
+        if let Ok(event) = retries.try_recv() {
+            return event;
+        }
+        time::advance(Duration::from_millis(500)).await;
+        for _ in 0..5 {
+            tokio::task::yield_now().await;
+        }
+    }
+    panic!("dial did not time out within 10s of virtual time");
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_entry_slow_leader_recovery_after_short_dial_timeout_uses_answer_wait() {
+    install_crypto_provider();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let authority = Authority::mint("controller-ca");
+    std::fs::write(&ca_path, &authority.pem).unwrap();
+    let (server, server_key) = authority.issue("controller");
+    let server_tls = ServerTlsConfig::new().identity(Identity::from_pem(server, server_key));
+
+    let hung = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let hung_addr = hung.local_addr().unwrap();
+    let standby_socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let standby_addr = standby_socket.local_addr().unwrap();
+    let standby_hits = Arc::new(AtomicUsize::new(0));
+    let routes = Router::new().fallback({
+        let standby_hits = Arc::clone(&standby_hits);
+        move |request: HttpRequest| {
+            let standby_hits = Arc::clone(&standby_hits);
+            async move {
+                if request.uri().path().ends_with("/Leader") {
+                    return grpc([leads()], "0");
+                }
+                assert!(request.uri().path().ends_with("/Session"));
+                standby_hits.fetch_add(1, Relaxed);
+                grpc([not_leader(hung_addr)], "9")
+            }
+        }
+    });
+    let mut served = Served::new();
+    served.spawn(
+        Server::builder()
+            .tls_config(server_tls)
+            .unwrap()
+            .add_routes(Routes::from(routes))
+            .serve_with_incoming(TcpIncoming::from(standby_socket).with_nodelay(Some(true))),
+    );
+
+    let tls = Tls::of(
+        PemFile::of("--tls-ca-cert", ca_path.display().to_string()),
+        None,
+    );
+    let (hearing, mut retries) = Hearing::recording_retries();
+    let dial = WorkerFollowerSettings::of(
+        format!("{hung_addr},{standby_addr}"),
+        Some(tls),
+        "gw".to_owned(),
+    );
+    let started = Instant::now();
+    let keeper = hearing.keeping(dial);
+
+    let _first = time::timeout(LONG, hung.accept()).await.unwrap().unwrap();
+    let first_retry = advance_to_retry(&mut retries).await;
+    assert_eq!(first_retry.address, hung_addr.to_string());
+    assert!(
+        first_retry
+            .error
+            .contains(&format!("no answer within {MULTI_DIAL_WAIT:?}: the dial")),
+        "first rotation pick with healthy standby uses MULTI_DIAL_WAIT: {first_retry:?}"
+    );
+    assert_eq!(
+        first_retry.at.duration_since(started),
+        MULTI_DIAL_WAIT,
+        "first dial times out at MULTI_DIAL_WAIT without real-time drift"
+    );
+
+    let deadline = first_retry.at + FAILED_COOLDOWN + QUICK_RETRY * 2;
+    let mut skips = 0usize;
+    let (second_at, _second) = loop {
+        tokio::select! {
+            biased;
+            event = retries.recv() => {
+                let event = event.expect("subscriber lives");
+                assert_eq!(event.address, standby_addr.to_string());
+                assert_eq!(
+                    event.skipped.as_deref(),
+                    Some(hung_addr.to_string().as_str()),
+                    "standby redirect to cooling hung leader must be skipped: {event:?}"
+                );
+                skips += 1;
+                assert!(
+                    skips <= 5,
+                    "the keeper never dials the hung leader again: {skips} skipped redirects"
+                );
+            }
+            accepted = hung.accept() => {
+                let (stream, _) = accepted.unwrap();
+                break (Instant::now(), stream);
+            }
+            () = time::sleep_until(deadline) => {
+                panic!(
+                    "rotation did not dial hung leader within {:?} of first retry ({skips} skipped redirects)",
+                    deadline.duration_since(first_retry.at)
+                );
+            }
+        }
+    };
+    assert_eq!(
+        skips, 5,
+        "standby skips every redirect throughout the 5s cooldown with deterministic virtual time"
+    );
+    assert_eq!(standby_hits.load(Relaxed), 5);
+    assert_eq!(
+        second_at.duration_since(first_retry.at),
+        FIRST_RETRY * 3 + QUICK_RETRY * 4 + part_of("gw"),
+        "rotation returns to hung leader on the first wake after cooldown expires"
+    );
+
+    let second_retry = advance_to_retry(&mut retries).await;
+    keeper.stop().await;
+
+    assert_eq!(second_retry.address, hung_addr.to_string());
+    assert!(
+        second_retry
+            .error
+            .contains(&format!("no answer within {ANSWER_WAIT:?}: the dial")),
+        "next rotation pick after short-dial timeout uses ANSWER_WAIT even with healthy standby: {second_retry:?}"
+    );
+    assert_eq!(
+        second_retry.at.duration_since(second_at),
+        ANSWER_WAIT,
+        "upgraded rotation dial waits full ANSWER_WAIT"
+    );
 }

@@ -1,0 +1,35 @@
+shows: Under the controller, round-robin takes three gRPC workers in turn, ten requests each of thirty.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself, with its own turn, when the
+  # controller's answer takes longer than this wait (5 ms unwritten). A busy
+  # machine can outlast 5 ms, so the cell waits the most the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+  - name: c
+    wire: grpc
+
+script:
+  # One after the other, so each pick is the next in turn.
+  - send: { as: turns, count: 30 }
+
+expect:
+  - answers:
+      of: turns
+      status: 200
+      worker: { a: 10, b: 10, c: 10 }
+      in_turn: true
+  - received: { a: 10, b: 10, c: 10 }
+  # A gRPC placement the controller answered counts under `controller`; one
+  # the gateway made by itself would count under its profile.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller, connection_mode: grpc }
+      is: 30

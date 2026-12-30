@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "profiles.main.score[0].prefix-affinity.proportional"
+  - "left off when `temperature` is above zero"

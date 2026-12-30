@@ -1,12 +1,3 @@
-//! `trtllm.TrtllmService` over the shared state: each RPC delegates to its
-//! handler module. `Embed`, which the engine's Python servicer does not serve
-//! either, answers UNIMPLEMENTED here with the reason. `SubscribeKvEvents`
-//! streams the servicer's own load records for a `loads_only` request; any
-//! other is served by the KV-event relay when the launcher configured the
-//! engine's publisher endpoint, and answers UNIMPLEMENTED with the reason
-//! otherwise (the TensorRT-LLM launcher configures none: the wire has no
-//! publisher yet).
-
 use std::sync::Arc;
 
 use smg_grpc_client::{
@@ -18,8 +9,6 @@ use tonic::{Request, Response, Status};
 use super::{generate, info, State};
 use crate::{kv_events, rpc, trace_context, BoxStream};
 
-/// What neither servicer serves: the engine's Python servicer does not
-/// implement `Embed`, and the wire carries no embedding request.
 const NO_EMBED: &str = "Embed is not implemented by the Rust TensorRT-LLM servicer: the engine's \
                         wire carries generate and abort only (the Python servicer does not serve \
                         it either)";
@@ -63,9 +52,8 @@ impl TrtllmService for TrtllmServicer {
         request: Request<trt::AbortRequest>,
     ) -> Result<Response<trt::AbortResponse>, Status> {
         let request = request.into_inner();
-        // The choices of an `n > 1` request live under the one registration,
-        // so aborting the parent id ends every choice. An unknown or finished
-        // id is reported as the Python servicer reports it.
+        // The choices of an `n > 1` request live under one registration, so aborting the parent id
+        // ends every choice.
         let found = self
             .state
             .shared

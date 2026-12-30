@@ -1,0 +1,9 @@
+# One binding takes every model to one profile, which takes the workers in
+# turn: the request's model alone decides which workers are its candidates.
+apiVersion: smg.policy/v1
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: rr

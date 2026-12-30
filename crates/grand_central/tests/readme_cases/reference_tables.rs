@@ -1,21 +1,11 @@
-//! The page of reference tables, held against what it lists. Its flag
-//! table names each flag the standalone binary's own command line declares,
-//! the two the parser adds among them, and no other: the discovery build's
-//! flags stand on the service's page. Its refusal names, the ones a row of
-//! its table explains and the ones a sentence behind the table lists, are
-//! the names the engine keeps, each once. The page's three stage tables are
-//! held in the root, with the stages' page's.
-
 use std::{fs, path::Path};
 
 use crate::{
     declared, flag_rows, kept_names, reference_tables, spans, table, COMMAND_LINE, PARSERS_OWN,
 };
 
-/// The heading row of the page's table of refusal names: two cells.
 const NAMES: &str = "| Name | When |";
 
-/// The words that open the sentence of the names the table leaves out.
 const OTHERS: &str = "The other names of the set are ";
 
 #[test]
@@ -50,8 +40,6 @@ fn the_reference_tables_list_each_refusal_name_the_engine_keeps() {
     let source =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/decision.rs"))
             .expect("the engine's source is readable");
-    // A row of the table explains a name; one sentence behind the table
-    // lists the rest.
     let names: Vec<&str> = table(&page, NAMES, 1)
         .into_iter()
         .chain(

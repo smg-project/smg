@@ -2,9 +2,13 @@ use std::time::{Duration, Instant};
 
 use smg_worker::{
     connection::engine::{EngineConnector, HealthAnswer},
-    health::port::{HealthSink, ProbeAnswer},
+    health::{
+        liveness,
+        port::{HealthSink, ProbeAnswer},
+    },
     identity::basic::Worker,
     registry::WorkerId as ObjectId,
+    runtime::StallReason,
     test_support::{ScriptedAnswers, ScriptedConnector},
     worker::{RuntimeType, WorkerStatus as ObjectStatus},
 };
@@ -12,13 +16,28 @@ use tokio::{
     task::{yield_now, JoinSet},
     time,
 };
+use tonic::codegen::tokio_stream::StreamExt;
 
 use super::{super::lead::tests::lasting, *};
 use crate::{
     engine::view::{Role, WireModes, WorkerId},
     service::{
-        controller::{replication::standby::LagWriter, workers::worker_objects::FoundDial, Config},
+        controller::{
+            principal::tests::told,
+            replication::{
+                election::{ElectionObservation, Leadership, LeasePlace},
+                journaled,
+                standby::LagWriter,
+            },
+            service::Follows,
+            workers::{
+                watch_workers::{self, Readers, Source, Start},
+                worker_objects::FoundDial,
+            },
+            Config,
+        },
         elector::{ElectError, Elector},
+        proto::{self, worker_event::Event},
     },
     store::{
         GatewayId, HealthPolicy, MemoryStore, Reachability, Registrant, WorkerFacts, WorkerStatus,
@@ -29,14 +48,10 @@ const A: &str = "grpc://a:9000";
 const B: &str = "grpc://b:9000";
 const C: &str = "grpc://c:9000";
 
-/// The check interval of every row here, the shortest an object counts.
 const INTERVAL: Duration = Duration::from_secs(1);
 
-/// The check interval of a row whose grid a case reads.
 const MINUTE: Duration = Duration::from_secs(60);
 
-/// A row of a gRPC worker under `key`: probed once an interval, readied
-/// by one passed probe and taken out by `failures` failed ones.
 fn facts(key: &str, failures: u32) -> WorkerFacts {
     WorkerFacts {
         key: key.to_owned(),
@@ -56,15 +71,12 @@ fn facts(key: &str, failures: u32) -> WorkerFacts {
     }
 }
 
-/// [`facts`] of a row probed once in `interval` and taken out by one failed
-/// probe.
 fn probed_each(key: &str, interval: Duration) -> WorkerFacts {
     let mut facts = facts(key, 1);
     facts.health.check_interval_ms = u32::try_from(interval.as_millis()).expect("a short interval");
     facts
 }
 
-/// What the engine answers a health call.
 fn says(healthy: bool) -> HealthAnswer {
     HealthAnswer {
         healthy,
@@ -72,9 +84,6 @@ fn says(healthy: bool) -> HealthAnswer {
     }
 }
 
-/// A replica: its store, its worker objects over one engine the case
-/// scripts, its election of one, the role's word and its prober's task.
-/// No socket and no clock of the host: the engine answers in process.
 struct Replica {
     store: Arc<MemoryStore>,
     workers: Arc<WorkerObjects>,
@@ -82,8 +91,6 @@ struct Replica {
     connector: Arc<ScriptedConnector>,
     elector: Elector,
     prober: Arc<Prober>,
-    /// The one writer of the lag the prober reads, as the replica's standby
-    /// holds it.
     heard: LagWriter,
     role: watch::Sender<Option<u64>>,
     stop: watch::Sender<bool>,
@@ -91,16 +98,15 @@ struct Replica {
 }
 
 impl Replica {
-    /// A replica that does not lead yet, its engine healthy and its
-    /// prober's task started.
     fn new() -> Result<Self, ElectError> {
         Self::over(ScriptedAnswers::answering_health(Ok(says(true))))
     }
 
-    /// A replica that does not lead yet over `engine`, its prober's task
-    /// started.
     fn over(engine: ScriptedAnswers) -> Result<Self, ElectError> {
-        let store = Arc::new(MemoryStore::new());
+        Self::over_store(Arc::new(MemoryStore::new()), engine)
+    }
+
+    fn over_store(store: Arc<MemoryStore>, engine: ScriptedAnswers) -> Result<Self, ElectError> {
         let engine = Arc::new(engine);
         let connector = Arc::new(
             ScriptedConnector::default().with_engine(RuntimeType::default(), Arc::clone(&engine)),
@@ -136,9 +142,6 @@ impl Replica {
         })
     }
 
-    /// Lays the rows of `told`, another replica, as a standby holds them
-    /// behind its leader's snapshot: each ready, and admitted at the
-    /// instant `admitted` says of its key.
     fn restored_from(&self, told: &Self, admitted: impl Fn(&str) -> Instant) -> bool {
         let mut cut = told.workers.holder().checkpoint(&told.store);
         for row in &mut cut.rows {
@@ -148,22 +151,17 @@ impl Replica {
         self.workers.holder().restore_from(&self.store, cut)
     }
 
-    /// Writes the row of `facts` through the holder, as a registration
-    /// call does.
     fn register(&self, facts: WorkerFacts) -> WorkerId {
         let holder = self.workers.holder();
         let written = holder.upsert(&self.store, facts, Registrant::Control);
         written.expect("the store takes the write").id()
     }
 
-    /// Takes the lease: the term the fence opens under.
     fn take(&mut self) -> Result<u64, ElectError> {
         self.elector.tick(Instant::now())?;
         Ok(self.elector.fence().term())
     }
 
-    /// Takes the lease and tells its term, as the serve's teller does
-    /// at the step behind a take.
     fn lead(&mut self) -> Result<u64, ElectError> {
         let term = self.take()?;
         self.role.send_replace(Some(term));
@@ -177,7 +175,6 @@ impl Replica {
             .map(|row| row.status)
     }
 
-    /// The object of `row` with its id in the registry.
     fn object(&self, row: WorkerId) -> Option<(ObjectId, Arc<dyn Worker>)> {
         let holder = self.workers.holder();
         let id = holder.object(row)?;
@@ -189,8 +186,6 @@ impl Replica {
         self.object(row).map(|(_, worker)| worker.status())
     }
 
-    /// One outcome through `adapter`, as a loop says it of the object of
-    /// `row` as it stands.
     fn judged(
         &self,
         adapter: &HealthAdapter<Members>,
@@ -201,21 +196,17 @@ impl Replica {
         Some(adapter.probe_outcome(&id, passed, worker.revision(), worker.status()))
     }
 
-    /// The probes counted under `worker_type`, as the prober's reader
-    /// gives them: failed, then passed.
+    /// Probe totals by worker type, failures then successes.
     fn counted(&self, worker_type: WorkerType) -> [u64; 2] {
         (self.prober.counts())().counts[ProbeTotals::slot(worker_type)]
     }
 
-    /// Tells the stop: whether the prober's task ended clean.
     async fn stopped(mut self) -> bool {
         self.stop.send_replace(true);
         matches!(self.task.join_next().await, Some(Ok(())))
     }
 }
 
-/// Lets the replica's tasks run, the clock standing still, until
-/// `holds`: whether it came to hold.
 async fn comes(mut holds: impl FnMut() -> bool) -> bool {
     for _ in 0..64 {
         if holds() {
@@ -242,8 +233,6 @@ async fn a_leaders_probe_readies_a_pending_row() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A ready row leaves by its policy's count of failed probes, one an
-/// interval, and not before.
 #[tokio::test(start_paused = true)]
 async fn a_failed_probe_moves_the_row_by_its_policys_threshold() {
     let mut replica = Replica::new().expect("a replica");
@@ -264,8 +253,6 @@ async fn a_failed_probe_moves_the_row_by_its_policys_threshold() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A probe removes no row and gives up on none: a row that failed keeps
-/// its probes and returns by the first one its engine passes.
 #[tokio::test(start_paused = true)]
 async fn a_failed_row_is_probed_in_place_and_returns_when_its_engine_answers() {
     let mut replica = Replica::new().expect("a replica");
@@ -289,7 +276,6 @@ async fn a_failed_row_is_probed_in_place_and_returns_when_its_engine_answers() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A replica that does not lead dials no engine for its health.
 #[tokio::test(start_paused = true)]
 async fn a_standby_probes_nothing() {
     let replica = Replica::new().expect("a replica");
@@ -306,8 +292,6 @@ async fn a_standby_probes_nothing() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// Each completed probe counts once, under the worker type of the object
-/// probed and by its result, as the worker crate's own series counts it.
 #[tokio::test(start_paused = true)]
 async fn a_probe_counts_under_its_objects_type_and_its_result() {
     let mut replica = Replica::new().expect("a replica");
@@ -335,15 +319,12 @@ async fn a_probe_counts_under_its_objects_type_and_its_result() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// An outcome that comes back behind its term's end is counted and not
-/// written: the worker crate counts a probe whatever its sink answers.
 #[tokio::test(start_paused = true)]
 async fn an_outcome_behind_its_terms_end_is_counted() {
     let mut replica = Replica::new().expect("a replica");
     let row = replica.register(facts(A, 1));
     let term = replica.take().expect("a term");
-    // The term's sink with a word of the case's own: the replica's word
-    // names no term, so no loop probes beside the outcome below.
+    // Use a separate role channel so the replica's loop stays idle during manual outcomes.
     let (word, led) = watch::channel(Some(term));
     let lead: Arc<dyn Lead> = Arc::new(ElectedLead::new(replica.elector.fence(), led));
     let sink = replica.prober.counted(lead, term);
@@ -363,9 +344,6 @@ async fn an_outcome_behind_its_terms_end_is_counted() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A row that arrives while nobody leads here waits for the next term,
-/// whose loop probes it at once and writes under that term. A word that
-/// goes from one term to the next is another lead.
 #[tokio::test(start_paused = true)]
 async fn a_terms_end_stops_the_probes_and_the_next_term_starts_them() {
     let mut replica = Replica::new().expect("a replica");
@@ -392,9 +370,7 @@ async fn a_terms_end_stops_the_probes_and_the_next_term_starts_them() {
         "the next term's loop probes the row and writes under its term"
     );
 
-    // A release and the take behind it, told as one: the word goes
-    // from the last term to the next, and none between them says that
-    // nobody leads here.
+    // A direct term change must start a new loop even without an intervening `None`.
     assert!(replica.elector.release().expect("a release"));
     assert!(replica.lead().expect("the third term") > second);
     let c = replica.register(facts(C, 1));
@@ -405,16 +381,11 @@ async fn a_terms_end_stops_the_probes_and_the_next_term_starts_them() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// The term ends by the role's word, and by the fence where the word
-/// still stands: an outcome behind either leaves the row's status and
-/// revision as they were.
 #[tokio::test(start_paused = true)]
 async fn an_outcome_behind_its_terms_end_is_not_written() {
     let mut replica = Replica::new().expect("a replica");
     let row = replica.register(facts(A, 1));
     let term = replica.take().expect("a term");
-    // The term's adapter with a word of the case's own: the replica's
-    // word names no term, so no loop probes beside the outcomes below.
     let (word, led) = watch::channel(Some(term));
     let lead: Arc<dyn Lead> = Arc::new(ElectedLead::new(replica.elector.fence(), led));
     let adapter = replica.prober.adapter(lead, term);
@@ -474,9 +445,6 @@ async fn a_row_whose_policy_turns_probes_off_is_not_probed() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A row one gateway alone reaches is not the replica's to dial: its
-/// object stands unchecked, so the loop sends it no probe and no
-/// verdict moves its row, whatever its policy says.
 #[tokio::test(start_paused = true)]
 async fn a_row_one_gateway_alone_reaches_is_not_probed() {
     let mut replica = Replica::new().expect("a replica");
@@ -498,9 +466,6 @@ async fn a_row_one_gateway_alone_reaches_is_not_probed() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A row whose facts move has its object replaced in its place. The
-/// loop probes the new object at once, with no interval passed, and
-/// its outcome is judged under the row's new revision.
 #[tokio::test(start_paused = true)]
 async fn a_replaced_object_is_probed_in_the_place_of_the_old_one() {
     let mut replica = Replica::new().expect("a replica");
@@ -523,9 +488,6 @@ async fn a_replaced_object_is_probed_in_the_place_of_the_old_one() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// With the word's teller gone nothing leads here: a loop that runs
-/// ends, and the task stays until the stop, as the serve expects of
-/// each of its tasks.
 #[tokio::test(start_paused = true)]
 async fn a_closed_word_ends_the_probes_and_the_task_stays_until_the_stop() {
     for leads in [true, false] {
@@ -552,17 +514,10 @@ async fn a_closed_word_ends_the_probes_and_the_task_stays_until_the_stop() {
     }
 }
 
-/// Whether `row` stands ready at `replica`.
 fn ready(replica: &Replica, row: WorkerId) -> bool {
     replica.status(row) == Some(WorkerStatus::Ready)
 }
 
-/// A standby's take keeps each row's probe times. The standby heard its
-/// leader's last frame 3 s ahead of its take, and that take's forget ran
-/// ahead of the seed. A row whose point fell in those 3 s was probed by no
-/// loop, and is probed at the take. A row whose last point its leader
-/// served is probed at its next point, 30 s behind the take and not a
-/// minute.
 #[tokio::test(start_paused = true)]
 async fn a_take_probes_at_once_a_row_whose_point_found_no_loop_and_each_other_at_its_next() {
     let start = clock();
@@ -578,6 +533,7 @@ async fn a_take_probes_at_once_a_row_whose_point_found_no_loop_and_each_other_at
 
     time::sleep(Duration::from_secs(100)).await;
     assert_eq!(replica.connector.connects(), 0, "a standby dialed");
+    replica.heard.of_one_take();
     replica.heard.applied(at(97));
     replica.heard.forget();
     replica.lead().expect("a term");
@@ -601,12 +557,6 @@ async fn a_take_probes_at_once_a_row_whose_point_found_no_loop_and_each_other_at
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A replica that leads again under a new term reads the grid as a new
-/// leader does, from its own last loop's end: it heard no leader between
-/// its two terms. Its rows were admitted at its first term's start. The
-/// row probed once a minute has a point between the two terms, and is
-/// probed at the take. The row probed once in 110 s has none, and is
-/// probed at its next point.
 #[tokio::test(start_paused = true)]
 async fn a_replica_that_leads_again_reads_the_grid_from_its_last_loops_end() {
     let mut replica = Replica::new().expect("a replica");
@@ -645,10 +595,6 @@ async fn a_replica_that_leads_again_reads_the_grid_from_its_last_loops_end() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// A replica that takes having heard no leader and led no term knows of
-/// no loop before its own. It arms a row that carries a verdict one
-/// interval behind the take, as before: the row's own next point, two
-/// seconds sooner, is not read.
 #[tokio::test(start_paused = true)]
 async fn a_first_take_that_heard_no_leader_probes_a_ready_row_one_interval_out() {
     let start = clock();
@@ -671,12 +617,8 @@ async fn a_first_take_that_heard_no_leader_probes_a_ready_row_one_interval_out()
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// The label a row states its engine's KV transfer id under.
 const ENGINE_ID: &str = "kv_engine_id";
 
-/// [`facts`] of a KV worker: a prefill worker on gRPC that names a KV
-/// connector, the kind whose engine id a health loop reads. Its row states
-/// `engine_id`, as a probe's read wrote it.
 fn kv_worker(key: &str, engine_id: &str) -> WorkerFacts {
     let mut facts = facts(key, 1);
     facts.role = Role::Prefill;
@@ -686,17 +628,6 @@ fn kv_worker(key: &str, engine_id: &str) -> WorkerFacts {
     facts
 }
 
-/// A replica that takes the lead reads again the engine id a KV worker's
-/// row states. The worker's engine came back as another process, and its
-/// last leader had not read the new id yet: the mark of that read is on no
-/// wire. As a standby this replica laid the object from its row and read
-/// no engine, so it holds the earlier id. Its first probe that passes
-/// under its own term reads the engine, and the row is written again with
-/// the id the engine reports: the object that write laid is built with it.
-///
-/// A row that misses one of a KV worker's three tests is owed no read by
-/// the take: a single worker, one off gRPC, and one that names no KV
-/// connector. No loop reads the engine id of any of the three.
 #[tokio::test(start_paused = true)]
 async fn a_take_reads_again_the_engine_id_a_kv_workers_row_states() {
     let leader = Replica::new().expect("a leader");
@@ -706,7 +637,6 @@ async fn a_take_reads_again_the_engine_id_a_kv_workers_row_states() {
     let row = leader.register(kv_worker(A, "engine-1"));
     let mut single = kv_worker(B, "engine-1");
     single.role = Role::Single;
-    // A row off gRPC states no probes: no case here dials over HTTP.
     let mut off_grpc = kv_worker("http://d:9000", "engine-1");
     off_grpc.wire_modes = WireModes::HTTP;
     off_grpc.health.probes = false;
@@ -715,7 +645,6 @@ async fn a_take_reads_again_the_engine_id_a_kv_workers_row_states() {
     let owed_none = [single, off_grpc, names_none].map(|facts| leader.register(facts));
     let start = clock();
     assert!(replica.restored_from(&leader, |_| start));
-    // The id the row's object was built with: what the row states.
     let built_with = |replica: &Replica| {
         let (_, worker) = replica.object(row)?;
         worker.metadata().spec.kv_engine_id.clone()
@@ -743,16 +672,11 @@ async fn a_take_reads_again_the_engine_id_a_kv_workers_row_states() {
     assert!(replica.stopped().await, "the task ends at the stop");
 }
 
-/// The grid's arithmetic, a row probed once a minute. A row waits for its
-/// next point. It is due at once where its last point fell at or behind
-/// the last instant a loop served, and so is a row admitted behind that
-/// instant. An interval of nothing has no grid.
 #[test]
 fn a_rows_first_probe_waits_for_its_next_point_or_is_due_where_its_last_found_no_loop() {
     let start = Instant::now();
     let at = |millis| start + Duration::from_millis(millis);
     let wait = |millis| Some(Duration::from_millis(millis));
-    // Admitted at 50 s: the row's points stand at 110 s and 170 s.
     let due = |now, served| first_due(at(now), at(served), at(50_000), MINUTE);
     assert_eq!(due(150_000, 120_000), wait(20_000), "a point a loop served");
     assert_eq!(due(150_000, 110_001), wait(20_000));
@@ -775,9 +699,6 @@ fn a_rows_first_probe_waits_for_its_next_point_or_is_due_where_its_last_found_no
     );
 }
 
-/// How many rows a change of leader probes at once: the rows whose point
-/// fell while no loop served. Sixty rows probed once a minute, admitted a
-/// second apart, and 3 s behind the last served instant: three of them.
 #[test]
 fn three_seconds_with_no_loop_make_up_one_row_in_twenty_of_a_minutes_grid() {
     let start = Instant::now();
@@ -788,4 +709,258 @@ fn three_seconds_with_no_loop_make_up_one_row_in_twenty_of_a_minutes_grid() {
         first_due(now, served, admitted, MINUTE) == Some(Duration::ZERO)
     };
     assert_eq!((0..60).filter(at_once).count(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_default_policy_pending_row_readies_on_its_first_pass_while_recovery_keeps_its_threshold()
+{
+    let mut replica = Replica::new().expect("a replica");
+    replica.lead().expect("a term");
+    let stated = WorkerFacts {
+        key: A.to_owned(),
+        engine: A.to_owned(),
+        incarnation: 1,
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        wire_modes: WireModes::GRPC,
+        health: HealthPolicy::default(),
+        ..WorkerFacts::default()
+    };
+    let row = replica.register(stated);
+    assert_eq!(replica.status(row), Some(WorkerStatus::Pending));
+
+    assert!(
+        comes(|| replica.status(row) == Some(WorkerStatus::Ready)).await,
+        "a default-policy pending row readies on its first passing probe without waiting 60 s"
+    );
+    assert_eq!(replica.counted(WorkerType::Regular), [0, 1]);
+
+    replica.engine.set_health(Ok(says(false)));
+    time::sleep(MINUTE * 3 + Duration::from_secs(1)).await;
+    assert_eq!(replica.status(row), Some(WorkerStatus::NotReady));
+
+    replica.engine.set_health(Ok(says(true)));
+    time::sleep(MINUTE).await;
+    assert_eq!(
+        replica.status(row),
+        Some(WorkerStatus::NotReady),
+        "first passing probe of a demoted worker is short of success_threshold"
+    );
+    time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(replica.status(row), Some(WorkerStatus::Ready));
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_liveness_unreachable_veto_wakes_the_prober_marks_not_ready_and_publishes_on_watch_workers(
+) {
+    let (store, log, feed) = journaled(&LeasePlace::Process, 0);
+    let mut replica = Replica::over_store(
+        Arc::clone(&store),
+        ScriptedAnswers::answering_health(Ok(says(true))),
+    )
+    .expect("a replica");
+    let term = replica.lead().expect("a term");
+    replica.store.set_term(term);
+
+    let mut row_facts = probed_each(A, MINUTE);
+    row_facts.health.timeout_ms = 5_000;
+    let row = replica.register(row_facts);
+    assert!(
+        comes(|| replica.status(row) == Some(WorkerStatus::Ready)).await,
+        "initial probe must ready the row"
+    );
+
+    let (_standing, stood) = watch::channel(ElectionObservation::default());
+    let lead = Leadership::new(
+        "replica".to_owned(),
+        "127.0.0.1:1".to_owned(),
+        &replica.elector,
+        stood,
+        Arc::clone(&log),
+    );
+    let (lag_writer, lag_reader) = Lag::new(Duration::ZERO);
+    lag_writer.of_one_take();
+    let follows = Follows::of(lead, lag_reader);
+    let readers = Arc::new(Readers::of(feed.clone(), 2, 0));
+    let mut stream = watch_workers::open(
+        Source {
+            store: Arc::clone(&replica.store),
+            objects: replica.workers.holder(),
+            feed: feed.clone(),
+            fence: replica.elector.fence(),
+            role: replica.role.subscribe(),
+            term: Some(term),
+            follows,
+        },
+        &readers,
+        &told("gateway-a"),
+        Start::Snapshot,
+        Vec::new(),
+    )
+    .expect("watch opens");
+
+    // Drain initial snapshot frames before triggering the liveness veto.
+    loop {
+        let frame = time::timeout(Duration::from_secs(1), stream.next())
+            .await
+            .expect("snapshot frame arrives")
+            .expect("stream stays open")
+            .expect("snapshot frame is Ok");
+        if matches!(
+            frame.event,
+            Some(Event::Snapshot(proto::WorkerSnapshot { last: true, .. }))
+        ) {
+            break;
+        }
+    }
+
+    replica.engine.set_health(Ok(says(false)));
+    let (_, worker) = replica.object(row).expect("the row's worker object");
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+
+    // Without waiting 60 s, Prober wakes at once, marks the row NotReady, and publishes
+    // StatusChanged onto WatchWorkers.
+    assert!(
+        comes(|| replica.status(row) == Some(WorkerStatus::NotReady)).await,
+        "unreachable veto on a dead worker must wake Prober and mark the row NotReady at once"
+    );
+    assert_eq!(replica.object_status(row), Some(ObjectStatus::NotReady));
+    let demoted = time::timeout(Duration::from_millis(100), stream.next())
+        .await
+        .expect("StatusChanged arrives within milliseconds, not 60 s")
+        .expect("stream stays open")
+        .expect("StatusChanged frame is Ok");
+    assert!(
+        matches!(
+            demoted.event,
+            Some(Event::Status(proto::StatusChanged {
+                worker_id,
+                old,
+                new,
+                ..
+            })) if worker_id == row.0
+                && old == proto::WorkerStatus::Ready as i32
+                && new == proto::WorkerStatus::NotReady as i32
+        ),
+        "expected Ready -> NotReady StatusChanged on WatchWorkers, got {:?}",
+        demoted.event
+    );
+
+    // When the engine comes back and contact clears Unreachable, Prober recovers the row to Ready
+    // and publishes StatusChanged(NotReady -> Ready) on WatchWorkers.
+    replica.engine.set_health(Ok(says(true)));
+    liveness::on_contact(&worker);
+    assert!(
+        comes(|| replica.status(row) == Some(WorkerStatus::Ready)).await,
+        "contact after recovery must wake Prober and restore Ready"
+    );
+    let recovered = time::timeout(Duration::from_millis(100), stream.next())
+        .await
+        .expect("recovery StatusChanged arrives promptly")
+        .expect("stream stays open")
+        .expect("recovery StatusChanged frame is Ok");
+    assert!(
+        matches!(
+            recovered.event,
+            Some(Event::Status(proto::StatusChanged {
+                worker_id,
+                old,
+                new,
+                ..
+            })) if worker_id == row.0
+                && old == proto::WorkerStatus::NotReady as i32
+                && new == proto::WorkerStatus::Ready as i32
+        ),
+        "expected NotReady -> Ready StatusChanged on WatchWorkers, got {:?}",
+        recovered.event
+    );
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_default_policy_row_vetoed_unreachable_demotes_across_timeouts_and_recovers() {
+    let mut replica = Replica::new().expect("a replica");
+    replica.lead().expect("a term");
+    let stated = WorkerFacts {
+        key: A.to_owned(),
+        engine: A.to_owned(),
+        incarnation: 1,
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        wire_modes: WireModes::GRPC,
+        health: HealthPolicy::default(),
+        ..WorkerFacts::default()
+    };
+    let row = replica.register(stated);
+    assert!(comes(|| replica.status(row) == Some(WorkerStatus::Ready)).await);
+    assert_eq!(replica.counted(WorkerType::Regular), [0, 1]);
+
+    replica.engine.set_health(Ok(says(false)));
+    let (_, worker) = replica.object(row).expect("the row's object");
+    assert!(worker.set_stall(Some(StallReason::Unreachable)));
+
+    // Immediate first failed probe (1 of 3).
+    assert!(
+        comes(|| replica.counted(WorkerType::Regular) == [1, 1]).await,
+        "first failure probe must run immediately on liveness veto"
+    );
+    assert_eq!(replica.status(row), Some(WorkerStatus::Ready));
+
+    // Remaining two failures run one probe timeout (5 s) apart instead of 60 s intervals.
+    time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        comes(|| replica.counted(WorkerType::Regular) == [2, 1]).await,
+        "second failure probe must run one timeout behind the first"
+    );
+    assert_eq!(replica.status(row), Some(WorkerStatus::Ready));
+
+    time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        comes(|| replica.status(row) == Some(WorkerStatus::NotReady)).await,
+        "default failure_threshold=3 must demote in 10 s rather than 180 s"
+    );
+    assert_eq!(replica.counted(WorkerType::Regular), [3, 1]);
+
+    // Recovery: contact wakes immediate first pass, then second pass 5 s later restores Ready.
+    replica.engine.set_health(Ok(says(true)));
+    liveness::on_contact(&worker);
+    assert!(comes(|| replica.counted(WorkerType::Regular) == [3, 2]).await);
+    assert_eq!(replica.status(row), Some(WorkerStatus::NotReady));
+
+    time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        comes(|| replica.status(row) == Some(WorkerStatus::Ready)).await,
+        "second recovery pass one timeout later must restore Ready"
+    );
+    assert!(replica.stopped().await, "the task ends at the stop");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_leader_probes_an_already_unreachable_ready_row_at_once() {
+    let start = clock();
+    let at = |secs| start + Duration::from_secs(secs);
+    let leader = Replica::new().expect("a leader");
+    let mut replica = Replica::new().expect("a replica");
+    let row = leader.register(probed_each(A, MINUTE));
+    // Grid points are at 10 s and 70 s; at 40 s the last point was served, so first_due is 30 s.
+    assert!(replica.restored_from(&leader, |_| at(10)));
+    replica.engine.set_health(Ok(says(false)));
+
+    time::sleep(Duration::from_secs(40)).await;
+    replica.heard.of_one_take();
+    replica.heard.applied(at(39));
+    replica.heard.forget();
+    let (_, worker) = replica.object(row).expect("the restored worker object");
+    assert!(worker
+        .runtime_state()
+        .expect("restored worker runtime")
+        .set_stall(Some(StallReason::Unreachable)));
+
+    replica.lead().expect("a term");
+    assert!(
+        comes(|| replica.status(row) == Some(WorkerStatus::NotReady)).await,
+        "a newly elected leader must immediately probe a Ready row already vetoed Unreachable"
+    );
+    assert!(replica.stopped().await, "the task ends at the stop");
 }

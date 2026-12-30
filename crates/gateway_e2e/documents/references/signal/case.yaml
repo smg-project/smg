@@ -1,0 +1,8 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.batch.load_limits.single[0].metrics[0].name"
+  - "signal.queued"
+  - "is not a signal the document declares"

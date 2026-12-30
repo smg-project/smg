@@ -2,8 +2,6 @@ use rustls::crypto::ring;
 
 use super::*;
 
-/// The beta is found in a repeated header and in a comma-separated list,
-/// by its undated name; another beta or no header is not it.
 #[test]
 fn anthropic_beta_named_reads_repeated_and_listed_values() {
     let mut headers = HeaderMap::new();
@@ -28,9 +26,6 @@ fn anthropic_beta_named_reads_repeated_and_listed_values() {
     assert!(!anthropic_beta_named(&headers, "threads"));
 }
 
-/// The dated form alone is the beta: a longer beta name sharing the
-/// prefix, the undated name, a malformed date and a date of the right
-/// shape but the wrong length are not it.
 #[test]
 fn anthropic_beta_named_requires_the_dated_suffix() {
     let mut headers = HeaderMap::new();
@@ -76,8 +71,6 @@ fn preserve_response_headers_keeps_every_value_of_a_repeated_header() {
     assert_eq!(values(&forwarded, "content-type"), ["application/json"]);
 }
 
-/// An upstream answer that carries both framing fields is framed by its
-/// transfer coding: the length it also carries does not cross the relay.
 #[test]
 fn preserve_response_headers_drops_the_length_of_a_chunked_answer() {
     let mut upstream = HeaderMap::new();
@@ -139,13 +132,10 @@ fn the_response_filter_refuses_the_access_control_family() {
     assert!(!should_forward_header_no_alloc(
         "access-control-allow-origin"
     ));
-    // Only a leading `access-control-` names the family.
     assert!(should_forward_header_no_alloc("x-access-control-note"));
     assert!(should_forward_header_no_alloc("access-control"));
 }
 
-/// The tests' HTTP client, the process-level TLS crypto provider
-/// installed first; the request builders under test come from it.
 #[expect(
     clippy::disallowed_methods,
     reason = "a test binary's client factory; the process TLS crypto provider is installed first"
@@ -289,7 +279,6 @@ fn test_should_forward_request_header_blocked() {
     assert!(!should_forward_request_header("cookie"));
     assert!(!should_forward_request_header("x-custom-header"));
     assert!(!should_forward_request_header("x-api-key"));
-    // Of the engine's x-override-* headers only the priority is forwarded.
     assert!(!should_forward_request_header("x-override-rid"));
     assert!(!should_forward_request_header("x-override-bootstrap-host"));
     assert!(!should_forward_request_header("x-override-bootstrap-port"));
@@ -301,10 +290,6 @@ fn test_should_forward_request_header_blocked() {
     assert!(!should_forward_request_header("x-override-conversation-id"));
 }
 
-/// The gateway's own request-id header is on neither allow-list of
-/// request headers: not this one, whose prefix rule passes a name that
-/// begins `x-request-id-`, and not the Messages provider's, where that
-/// provider is built in.
 #[test]
 fn the_gateways_own_request_id_header_is_on_no_allow_list() {
     #[cfg(feature = "anthropic")]
@@ -410,7 +395,6 @@ fn test_parse_routing_tokens_hint_rejects_over_id_cap() {
 
 #[test]
 fn test_parse_routing_tokens_hint_rejects_over_byte_cap() {
-    // 512 ids of 9 digits each stay under the id cap but exceed 4096 bytes.
     let value = vec!["123456789"; ROUTING_TOKENS_HINT_MAX_IDS].join(",");
     assert!(value.len() > ROUTING_TOKENS_HINT_MAX_BYTES);
     let headers = tokens_hint_headers(&value);
@@ -499,7 +483,6 @@ fn test_extract_routing_key_hint_named_reads_configured_header() {
         extract_routing_key_hint_named(Some(&headers), &name),
         Some("session-abc")
     );
-    // The default extractor stays bound to x-smg-routing-key.
     assert_eq!(extract_routing_key_hint(Some(&headers)), None);
 }
 

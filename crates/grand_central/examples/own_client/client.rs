@@ -1,27 +1,14 @@
-//! A client of a made-up protocol, and the connector that hands it to a
-//! controller.
-//!
-//! The protocol is as small as one can be. A caller opens a TCP connection,
-//! writes one word and a line end, and reads one line back:
-//!
-//! | The caller writes | The worker answers |
-//! |---|---|
-//! | `health` | `ok`, or why it cannot serve |
-//! | `model` | the name of the model it serves |
-//! | `load` | its requests running and waiting, as two numbers |
-//!
-//! [`Lines`] is the connector: a controller asks it for a connection to a
-//! worker ([`EngineConnector`]). [`Line`] is that connection: the
-//! controller asks it the worker's health, its labels and its load
-//! ([`EngineConnection`]). Each answer goes back in the worker crate's own
-//! types, so the controller reads it as it reads an engine's own.
+//! A client of a made-up protocol: a caller opens a TCP connection, writes one word and a line end,
+//! and reads one line back.
 
 use std::{collections::HashMap, io, sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use smg_worker::{
     common_proto::KvEventBatch,
-    connection::engine::{AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, ZmqLink},
+    connection::engine::{
+        AdminAnswer, EngineConnection, EngineConnector, HealthAnswer, LoadRecordStream, ZmqLink,
+    },
     worker::{ProfileOptions, RuntimeType, SchedulerLoadSnapshot, WorkerLoadResponse},
 };
 use tokio::{
@@ -31,17 +18,12 @@ use tokio::{
 };
 use tonic::{Status, Streaming};
 
-/// The connector of the made-up protocol: what a controller is handed in
-/// the place of the engine clients' own.
+/// The connector of the made-up protocol, in place of the engine clients' own.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Lines;
 
 #[async_trait]
 impl EngineConnector for Lines {
-    /// A connection to the worker a row names on the gRPC wire. The
-    /// protocol has one dialect: whatever `runtime` the caller names, the
-    /// connection is the same. Nothing is dialed here: each call of the
-    /// connection dials.
     async fn connect_grpc(
         &self,
         base_url: &str,
@@ -56,7 +38,6 @@ impl EngineConnector for Lines {
         Err("the made-up protocol runs over TCP alone".to_owned())
     }
 
-    /// One dial that asks nothing: whether anything listens at the address.
     async fn dial_grpc(&self, base_url: &str, bound: Duration) -> Result<(), String> {
         match timeout(bound, TcpStream::connect(address_of(base_url))).await {
             Ok(Ok(_)) => Ok(()),
@@ -66,8 +47,6 @@ impl EngineConnector for Lines {
     }
 }
 
-/// The `host:port` of a worker's address. A row names a worker by a URL,
-/// and the protocol dials a socket address.
 fn address_of(base_url: &str) -> &str {
     let address = base_url
         .split_once("://")
@@ -75,18 +54,13 @@ fn address_of(base_url: &str) -> &str {
     address.trim_end_matches('/')
 }
 
-/// A connection to one worker of the made-up protocol. It keeps no socket:
-/// each call dials anew, so the connection serves for as long as its worker
-/// answers.
+/// A connection to one worker of the made-up protocol.
 #[derive(Debug)]
 pub struct Line {
     address: String,
 }
 
 impl Line {
-    /// One call of the protocol: `word` asked of the worker, and its one
-    /// line back. A worker that cannot be reached, or that ends the
-    /// connection with no line, is unavailable.
     async fn ask(&self, word: &str) -> Result<String, Status> {
         let call = async {
             let mut stream = BufReader::new(TcpStream::connect(&self.address).await?);
@@ -107,8 +81,7 @@ impl Line {
     }
 }
 
-/// The answer to a call the made-up protocol has no word for. A controller
-/// takes it as it takes it of an engine that offers no such call.
+/// A controller takes this as it takes it of an engine that offers no such call.
 fn no_word_for(call: &str) -> Status {
     Status::unimplemented(format!("the made-up protocol has no word for {call}"))
 }
@@ -123,8 +96,6 @@ impl EngineConnection for Line {
         true
     }
 
-    /// The worker's health: it can serve where it answers `ok`, and any
-    /// other line is its reason.
     async fn health_answer(&self) -> Result<HealthAnswer, Status> {
         let said = self.ask("health").await?;
         Ok(HealthAnswer {
@@ -133,7 +104,6 @@ impl EngineConnection for Line {
         })
     }
 
-    /// The worker's load, as the report of an engine with one rank.
     async fn get_loads(&self) -> Result<WorkerLoadResponse, Status> {
         let said = self.ask("load").await?;
         let mut numbers = said.split(' ').map(str::parse::<i32>);
@@ -153,8 +123,7 @@ impl EngineConnection for Line {
         })
     }
 
-    /// The model the worker serves, under the label a registration reads a
-    /// worker's model from.
+    /// The model the worker serves, under the label a registration reads a worker's model from.
     async fn model_labels(&self) -> Result<HashMap<String, String>, Status> {
         let model = self.ask("model").await?;
         Ok(HashMap::from([("served_model_name".to_owned(), model)]))
@@ -183,7 +152,7 @@ impl EngineConnection for Line {
         Err(no_word_for("KV cache events"))
     }
 
-    async fn subscribe_load_records(&self) -> Result<Streaming<KvEventBatch>, Status> {
+    async fn subscribe_load_records(&self) -> Result<LoadRecordStream, Status> {
         Err(no_word_for("load records"))
     }
 }

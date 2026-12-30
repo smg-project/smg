@@ -1,15 +1,10 @@
-//! WASM Error Types
-//!
-//! Defines comprehensive error types for the WASM subsystem,
-//! including module, manager, and runtime errors.
-
 use std::fmt;
 
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, WasmError>;
 
-/// SHA256 hash wrapper for display purposes
+/// A SHA-256 hash that displays as lowercase hex.
 #[derive(Debug, Clone, Copy)]
 pub struct Sha256Hash(pub [u8; 32]);
 

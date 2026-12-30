@@ -1,10 +1,4 @@
-//! Integration tests for WasmStorageHook using a compiled WASM guest component.
-//!
-//! These tests load the pre-built `wasm-guest-storage-hook` example and verify
-//! the full host↔guest round-trip: Rust types → WIT types → WASM execution →
-//! WIT types → Rust types.
-//!
-//! Run with: `cargo test -p smg-wasm --features storage-hooks`
+//! Run: `cargo test -p smg-wasm --features storage-hooks`.
 
 #![cfg(feature = "storage-hooks")]
 
@@ -24,25 +18,17 @@ const FIXTURE_PATH: &str = concat!(
     "/tests/fixtures/storage_hook_guest.wasm"
 );
 
-/// Load the pre-built WASM guest fixture.
-///
-/// Returns `None` when the fixture has not been compiled (e.g. in CI where the
-/// WASM guest targets are not built). Tests should early-return with `Ok(())`
-/// so that `cargo test` passes without the fixture present.
-///
-/// Build the fixture locally with: `./wasm/tests/fixtures/build_fixtures.sh`
+/// Returns `None` when the fixture is not built; tests then return early with `Ok(())` so `cargo
+/// test` passes without it.
 fn load_hook() -> Result<Option<WasmStorageHook>, Box<dyn std::error::Error>> {
     let path = Path::new(FIXTURE_PATH);
     if !path.exists() {
-        // Fixture not built — skip silently. Build with:
-        // ./wasm/tests/fixtures/build_fixtures.sh
         return Ok(None);
     }
     let wasm_bytes = std::fs::read(path)?;
     Ok(Some(WasmStorageHook::new(&wasm_bytes)?))
 }
 
-/// Early-return from a test when the WASM fixture is not available.
 macro_rules! require_hook {
     () => {
         match load_hook()? {
@@ -51,8 +37,6 @@ macro_rules! require_hook {
         }
     };
 }
-
-// ── StoreResponse tests ─────────────────────────────────────────────────
 
 #[tokio::test]
 async fn store_response_with_tenant_id_continues_with_extra_columns() -> TestResult {
@@ -111,8 +95,6 @@ async fn store_response_without_tenant_id_is_rejected() -> TestResult {
     Ok(())
 }
 
-// ── CreateConversation tests ────────────────────────────────────────────
-
 #[tokio::test]
 async fn create_conversation_adds_created_by_from_context() -> TestResult {
     let hook = require_hook!();
@@ -145,8 +127,6 @@ async fn create_conversation_adds_created_by_from_context() -> TestResult {
     Ok(())
 }
 
-// ── Passthrough operations ──────────────────────────────────────────────
-
 #[tokio::test]
 async fn get_response_passes_through_without_extra_columns() -> TestResult {
     let hook = require_hook!();
@@ -166,8 +146,6 @@ async fn get_response_passes_through_without_extra_columns() -> TestResult {
     }
     Ok(())
 }
-
-// ── After hook ──────────────────────────────────────────────────────────
 
 #[tokio::test]
 async fn after_hook_passes_through_extra_columns() -> TestResult {
@@ -197,8 +175,6 @@ async fn after_hook_passes_through_extra_columns() -> TestResult {
     Ok(())
 }
 
-// ── Schema config alignment tests ─────────────────────────────────────
-
 #[tokio::test]
 async fn wasm_hook_extra_columns_match_schema_config_declarations() -> TestResult {
     let hook = require_hook!();
@@ -215,9 +191,6 @@ async fn wasm_hook_extra_columns_match_schema_config_declarations() -> TestResul
 
     match result {
         BeforeHookResult::Continue(extra) => {
-            // A typical SchemaConfig would declare these extra columns for
-            // multi-tenant response storage.  Verify the hook output keys
-            // align with what the schema config expects.
             let extra_keys: std::collections::HashSet<&String> = extra.keys().collect();
             let expected_keys: std::collections::HashSet<String> = ["TENANT_ID", "STORED_BY"]
                 .iter()
@@ -237,13 +210,10 @@ async fn wasm_hook_extra_columns_match_schema_config_declarations() -> TestResul
     Ok(())
 }
 
-// ── Multi-operation tests ─────────────────────────────────────────────
-
 #[tokio::test]
 async fn wasm_hook_works_across_multiple_operation_types() -> TestResult {
     let hook = require_hook!();
 
-    // 1. StoreResponse with tenant_id → Continue with TENANT_ID + STORED_BY
     let mut store_ctx_data = HashMap::new();
     store_ctx_data.insert("tenant_id".into(), "acme-corp".into());
     store_ctx_data.insert("user_id".into(), "user_42".into());
@@ -274,7 +244,6 @@ async fn wasm_hook_works_across_multiple_operation_types() -> TestResult {
         }
     }
 
-    // 2. CreateConversation with user_id → Continue with CREATED_BY
     let mut conv_ctx_data = HashMap::new();
     conv_ctx_data.insert("tenant_id".into(), "acme-corp".into());
     conv_ctx_data.insert("user_id".into(), "admin".into());
@@ -301,7 +270,6 @@ async fn wasm_hook_works_across_multiple_operation_types() -> TestResult {
         }
     }
 
-    // 3. GetResponse with no special context → Continue with empty extra columns
     let get_payload = json!({"id": "resp_001"});
     let get_result = hook
         .before(StorageOperation::GetResponse, None, &get_payload)
@@ -322,13 +290,10 @@ async fn wasm_hook_works_across_multiple_operation_types() -> TestResult {
     Ok(())
 }
 
-// ── Before→after round-trip tests ─────────────────────────────────────
-
 #[tokio::test]
 async fn wasm_hook_after_receives_before_extra_columns() -> TestResult {
     let hook = require_hook!();
 
-    // Run before() to get extra columns
     let mut ctx_data = HashMap::new();
     ctx_data.insert("tenant_id".into(), "acme-corp".into());
     ctx_data.insert("user_id".into(), "user_42".into());
@@ -346,7 +311,6 @@ async fn wasm_hook_after_receives_before_extra_columns() -> TestResult {
         }
     };
 
-    // Pass before() extra columns into after()
     let result_json = json!({"stored": true});
     let after_extra = hook
         .after(
@@ -358,7 +322,6 @@ async fn wasm_hook_after_receives_before_extra_columns() -> TestResult {
         )
         .await?;
 
-    // Verify after() returns the extra columns unchanged
     assert_eq!(
         after_extra.get("TENANT_ID").and_then(|v| v.as_str()),
         Some("acme-corp"),
@@ -378,13 +341,10 @@ async fn wasm_hook_after_receives_before_extra_columns() -> TestResult {
     Ok(())
 }
 
-// ── Rejection tests ───────────────────────────────────────────────────
-
 #[tokio::test]
 async fn wasm_hook_rejection_includes_reason() -> TestResult {
     let hook = require_hook!();
 
-    // Call StoreResponse WITHOUT tenant_id in context
     let payload = json!({"id": "resp_no_tenant"});
     let result = hook
         .before(StorageOperation::StoreResponse, None, &payload)

@@ -7,6 +7,7 @@ on:
       - '.github/workflows/benchmark-stream-state-machines.yml'
       - '.github/bench-gates/stream-state-machines.toml'
       - 'scripts/bench_gate.py'
+      - 'model_gateway/benches/Cargo.toml'
       - 'model_gateway/benches/stream_state_machines.rs'
       - 'model_gateway/src/routers/grpc/**'
       - 'model_gateway/src/routers/common/**'
@@ -33,6 +34,7 @@ on:
       - '.github/workflows/benchmark-stream-state-machines.yml'
       - '.github/bench-gates/stream-state-machines.toml'
       - 'scripts/bench_gate.py'
+      - 'model_gateway/benches/Cargo.toml'
       - 'model_gateway/benches/stream_state_machines.rs'
       - 'model_gateway/src/routers/grpc/**'
       - 'model_gateway/src/routers/common/**'
@@ -65,9 +67,15 @@ permissions:
   contents: read
 
 jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+
   benchmark:
     name: Stream State Machines
-    if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
     runs-on: ubuntu-latest
     env:
       # Every bench binary of this job, the gate's pair and the summary run's,
@@ -98,14 +106,14 @@ jobs:
       # file's `sources`), so the two differ in the measured code alone.
       - name: Build the pull request's benchmark
         if: github.event_name == 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           mkdir -p "$RUNNER_TEMP/bench-gate"
           cp scripts/bench_gate.py .github/bench-gates/stream-state-machines.toml "$RUNNER_TEMP/bench-gate/"
           python3 scripts/bench_gate.py build --gates .github/bench-gates/stream-state-machines.toml \
             --out "$RUNNER_TEMP/bench-gate/pr" -- \
-            cargo bench -p smg --bench stream_state_machines --no-run
+            cargo bench -p smg-gateway-benches --features test-util --bench stream_state_machines --no-run
 
       # A base without the bench source (the first pull request that adds it, a
       # release branch it was not backported to) has nothing to gate against:
@@ -114,15 +122,22 @@ jobs:
       - name: Build the base branch's benchmark
         id: base
         if: github.event_name == 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           head=$(git rev-parse HEAD)
           git -c advice.detachedHead=false checkout --quiet "$(git rev-parse HEAD^1)"
           if [ -f model_gateway/benches/stream_state_machines.rs ]; then
-            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/stream-state-machines.toml" \
-              --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
-              cargo bench -p smg --bench stream_state_machines --no-run
+            if [ -f model_gateway/benches/Cargo.toml ]; then
+              python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/stream-state-machines.toml" \
+                --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
+                cargo bench -p smg-gateway-benches --features test-util --bench stream_state_machines --no-run
+            else
+              echo "::notice::Base checkout lacks model_gateway/benches/Cargo.toml; building legacy smg package (dev-dependencies differ from smg-gateway-benches)."
+              python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/stream-state-machines.toml" \
+                --out "$RUNNER_TEMP/bench-gate/base" -- \
+                cargo bench -p smg --features test-util --bench stream_state_machines --no-run
+            fi
             echo "present=true" >> "$GITHUB_OUTPUT"
           else
             echo "The base has no stream_state_machines bench; nothing to gate against."
@@ -149,11 +164,11 @@ jobs:
 
       - name: Run benchmark
         if: github.event_name != 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           set -o pipefail
-          cargo bench -p smg --bench stream_state_machines 2>&1 | tee benchmark_output.txt
+          cargo bench -p smg-gateway-benches --features test-util --bench stream_state_machines 2>&1 | tee benchmark_output.txt
 
       - name: Upload benchmark results
         if: always()

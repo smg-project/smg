@@ -1,0 +1,25 @@
+shows: A binding that writes the single plan takes turns over its workers and reads every body whole, as one that writes no plan does.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: chats, count: 6 }
+
+expect:
+  - answers:
+      of: chats
+      status: 200
+      worker: { a: 3, b: 3 }
+      in_turn: true
+  - received: { a: 3, b: 3 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 6
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 6

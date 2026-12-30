@@ -1,10 +1,3 @@
-//! Connection mode detection step.
-//!
-//! Determines whether a worker communicates via HTTP or gRPC, and for HTTP
-//! which version the host speaks to it.
-//! This step only answers "HTTP or gRPC?"; which runtime the worker runs is
-//! the runtime detection's question.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -17,28 +10,33 @@ use super::{
         check_plaintext_inference_pool, is_https_url, is_pool_tls_superseded, registration_client,
         require_host, WorkflowHost,
     },
-    reach::{http_reachable_with, try_grpc_reachable_guarded},
+    reach::{
+        http_reachable_where_answered, http_reachable_with, probe_grpc, require_healthy,
+        try_grpc_reachable_with,
+    },
     registration::DETECT_CONNECTION_MODE_STEP,
 };
 use crate::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::LazyHttpClient},
-    identity::{basic::ConnectionMode, endpoint::Endpoint},
+    identity::{
+        basic::ConnectionMode,
+        endpoint::Endpoint,
+        metadata::{
+            KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL, KEYED_GRPC_NEEDS_EXPLICIT_URL,
+            KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS, KEYED_GRPC_NEEDS_TLS, KEYED_GRPC_TLS_DOWNGRADE,
+            UNSENT_KEY,
+        },
+    },
+    jobs::WorkerJobAsker,
+    worker::{EngineDial, WorkerSpec},
 };
 
-/// Detects the connection mode (HTTP or gRPC).
-///
-/// Explicit URL schemes are honored. For bare host:port URLs, probes both
-/// protocols in parallel and HTTP takes priority if both succeed. An HTTP
-/// worker also gets its HTTP version resolved here (see `HttpVersionPolicy`).
-/// It does not detect the worker's runtime.
+/// For a bare address with a key, probe gRPC first without the key, and send the key over HTTP only
+/// after a keyless probe succeeds on that version.
 pub struct DetectConnectionModeStep;
 
-/// How the HTTP probe picks the version the host speaks to a worker.
 enum HttpVersionPolicy {
-    /// `http_pool.http2` was declared, or negotiation does not apply.
     Fixed(bool),
-    /// `upstream_http2` on a cleartext URL: probe HTTP/2 prior knowledge and
-    /// HTTP/1.1 in parallel and prefer HTTP/2.
     Negotiate,
 }
 
@@ -53,9 +51,6 @@ impl HttpVersionPolicy {
     }
 }
 
-/// A reachable HTTP worker: the version it answered, the hot-reloadable cache
-/// slot to keep, any SNI-origin dial base URL paired with an IP-pinned TLS
-/// client, and any live `InferencePool` TLS policy guard.
 struct HttpProbe {
     http2: bool,
     slot: Arc<LazyHttpClient>,
@@ -63,10 +58,36 @@ struct HttpProbe {
     policy_guard: Option<PoolTlsPolicyGuard>,
 }
 
+const KEYED_ADDRESS_NEEDS_TRANSPORT: &str = "an address with an API key and a query \
+     or fragment must name its transport (http://, https://, or grpc://).";
+
+#[derive(Clone, Copy)]
+enum KeyTo {
+    Any,
+    /// Only a worker an HTTP server answered for without the key, on the same HTTP version.
+    HttpAnswerer,
+}
+
+async fn reach_http(
+    url: &str,
+    timeout: u64,
+    client: &reqwest::Client,
+    key: Option<&str>,
+    key_to: KeyTo,
+) -> Result<(), String> {
+    match (key, key_to) {
+        (Some(key), KeyTo::HttpAnswerer) => {
+            http_reachable_where_answered(url, timeout, client, key).await
+        }
+        _ => http_reachable_with(url, timeout, client, key).await,
+    }
+}
+
 async fn probe_http<H: WorkflowHost>(
     host: &H,
     data: &WorkerRegistrationWorkflowData<H>,
     timeout: u64,
+    key_to: KeyTo,
 ) -> Result<HttpProbe, String> {
     let config = &data.config;
     let policy = HttpVersionPolicy::resolve(
@@ -74,15 +95,13 @@ async fn probe_http<H: WorkflowHost>(
         config.http_pool.http2,
         host.registration_settings().upstream_http2,
     );
-    // The worker's key rides on the probe, as on every later request to the
-    // worker: an engine whose health route asks for it answers.
     let key = config.api_key.as_deref();
     let expected_digest = data.expected_pool_tls_digest;
     match policy {
         HttpVersionPolicy::Fixed(http2) => {
             let target = registration_client(host, config, http2, expected_digest)?;
             let probe_url = target.request_base_url.as_deref().unwrap_or(&config.url);
-            http_reachable_with(probe_url, timeout, &target.client, key).await?;
+            reach_http(probe_url, timeout, &target.client, key, key_to).await?;
             Ok(HttpProbe {
                 http2,
                 slot: target.slot,
@@ -96,10 +115,13 @@ async fn probe_http<H: WorkflowHost>(
             let h2_url = h2.request_base_url.as_deref().unwrap_or(&config.url);
             let h1_url = h1.request_base_url.as_deref().unwrap_or(&config.url);
             let (h2_result, h1_result) = tokio::join!(
-                http_reachable_with(h2_url, timeout, &h2.client, key),
-                http_reachable_with(h1_url, timeout, &h1.client, key)
+                reach_http(h2_url, timeout, &h2.client, key, key_to),
+                reach_http(h1_url, timeout, &h1.client, key, key_to)
             );
             match (h2_result, h1_result) {
+                (Ok(()), Err(h1_err)) if host.requires_http1_on_clear_text() => Err(format!(
+                    "HTTP/2 succeeded, but HTTP/1.1 is required: {h1_err}"
+                )),
                 (Ok(()), _) => Ok(HttpProbe {
                     http2: true,
                     slot: h2.slot,
@@ -136,6 +158,27 @@ fn record_http<H: WorkflowHost>(
     context.data.pool_tls_policy_guard = probe.policy_guard;
 }
 
+async fn reach_grpc<H: WorkflowHost>(
+    host: &H,
+    config: &WorkerSpec,
+    timeout: u64,
+) -> Result<Option<PoolTlsPolicyGuard>, String> {
+    let guard = check_plaintext_inference_pool(host, config)?;
+    let key = match ConnectionMode::from_url(&config.url) {
+        Some(ConnectionMode::Grpc) => config.api_key.as_deref(),
+        _ => None,
+    };
+    let dial = EngineDial::for_key(key).with_policy_guard(guard.clone());
+    try_grpc_reachable_with(
+        host.engine_connector().as_ref(),
+        &config.url,
+        timeout,
+        &dial,
+    )
+    .await?;
+    Ok(guard)
+}
+
 #[async_trait]
 impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for DetectConnectionModeStep {
     async fn execute(
@@ -147,12 +190,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
         }
 
         let host = require_host(context.data.host.as_ref())?.clone();
-        let connector = host.engine_connector();
         let config = &context.data.config;
 
         let url = config.url.clone();
-        // The address as the step's lines and messages write it: a secret in
-        // its userinfo masked.
         let shown = Endpoint::redacted_str(&url);
         debug!(
             "Detecting connection mode for {shown} (timeout: {:?}s, max_attempts: {})",
@@ -164,10 +204,17 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             .timeout_secs
             .unwrap_or_else(|| host.registration_settings().health_check_timeout_secs);
 
+        let failed = |message: String| WorkflowError::StepFailed {
+            step_id: StepId::new(DETECT_CONNECTION_MODE_STEP),
+            message,
+        };
+        config
+            .check_key_with_tls(host.engine_connector().supports_tls())
+            .map_err(|reason| failed(reason.to_owned()))?;
         let connection_mode = if let Some(connection_mode) = ConnectionMode::from_url(&url) {
             let result = match connection_mode {
                 ConnectionMode::Http => {
-                    match probe_http(host.as_ref(), &context.data, timeout).await {
+                    match probe_http(host.as_ref(), &context.data, timeout, KeyTo::Any).await {
                         Ok(probe) => {
                             record_http(context, probe);
                             Ok(())
@@ -175,27 +222,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                         Err(err) => Err(err),
                     }
                 }
-                ConnectionMode::Grpc => {
-                    match check_plaintext_inference_pool(host.as_ref(), &context.data.config) {
-                        Ok(guard) => {
-                            let res = try_grpc_reachable_guarded(
-                                connector.as_ref(),
-                                &url,
-                                timeout,
-                                guard.as_ref(),
-                            )
-                            .await;
-                            if res.is_ok() {
-                                context.data.pool_tls_policy_guard = guard;
-                            }
-                            res
-                        }
-                        Err(err) => Err(err),
-                    }
-                }
-                // The host binds the ZMQ sockets and the engine dials in, so there is
-                // no endpoint to probe before binding; an explicit ipc:// URL is
-                // taken as reachable.
+                ConnectionMode::Grpc => reach_grpc(host.as_ref(), config, timeout)
+                    .await
+                    .map(|guard| context.data.pool_tls_policy_guard = guard),
+                // The host binds the ZMQ sockets and the engine dials in, so there is no endpoint
+                // to probe; an explicit ipc:// URL is taken as reachable.
                 ConnectionMode::Zmq => Ok(()),
             };
 
@@ -209,23 +240,60 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
             }
             debug!("{shown} explicitly configured as {connection_mode}");
             connection_mode
+        } else if config.api_key.is_some() {
+            // The keyless request that learns the transport cannot carry the query or fragment
+            // (either may hold a credential), so it could not show where the keyed request goes.
+            if url.contains(['?', '#']) {
+                return Err(failed(format!("{shown}: {KEYED_ADDRESS_NEEDS_TRANSPORT}")));
+            }
+            let connector = host.engine_connector();
+            let grpc = match check_plaintext_inference_pool(host.as_ref(), config) {
+                Ok(guard) => {
+                    let dial = EngineDial::default().with_policy_guard(guard.clone());
+                    probe_grpc(connector.as_ref(), &url, timeout, &dial, Ok)
+                        .await
+                        .map(|answer| (answer, guard))
+                }
+                Err(err) => Err(err),
+            };
+            match grpc {
+                Ok((answer, guard))
+                    if host.withholds_its_key_from_grpc()
+                        && matches!(
+                            context.data.asker,
+                            WorkerJobAsker::Startup | WorkerJobAsker::Discovery
+                        ) =>
+                {
+                    require_healthy(&answer).map_err(|err| failed(format!("{shown}: {err}")))?;
+                    debug!("{shown} detected as gRPC; registered without the host's key");
+                    context.data.config.api_key = None;
+                    context.data.pool_tls_policy_guard = guard;
+                    ConnectionMode::Grpc
+                }
+                Ok(_) => {
+                    return Err(failed(format!(
+                        "{shown} answers gRPC: {KEYED_GRPC_NEEDS_EXPLICIT_URL}"
+                    )));
+                }
+                Err(grpc_err) => {
+                    let probe = probe_http(host.as_ref(), &context.data, timeout, KeyTo::HttpAnswerer)
+                        .await
+                        .map_err(|http_err| {
+                            failed(format!(
+                                "Both HTTP and gRPC health checks failed for {shown}: HTTP: {http_err}, gRPC: {grpc_err}. \
+                                 The gRPC probe sent no key. For keyed gRPC, register at an explicit grpc:// URL (clear text)."
+                            ))
+                        })?;
+                    debug!("{shown} detected as HTTP");
+                    record_http(context, probe);
+                    ConnectionMode::Http
+                }
+            }
         } else {
-            let grpc_guard = check_plaintext_inference_pool(host.as_ref(), &context.data.config);
-            let (http_result, grpc_result) =
-                tokio::join!(probe_http(host.as_ref(), &context.data, timeout), async {
-                    match &grpc_guard {
-                        Ok(guard) => {
-                            try_grpc_reachable_guarded(
-                                connector.as_ref(),
-                                &url,
-                                timeout,
-                                guard.as_ref(),
-                            )
-                            .await
-                        }
-                        Err(err) => Err(err.clone()),
-                    }
-                });
+            let (http_result, grpc_result) = tokio::join!(
+                probe_http(host.as_ref(), &context.data, timeout, KeyTo::Any),
+                reach_grpc(host.as_ref(), config, timeout)
+            );
 
             match (http_result, grpc_result) {
                 (Ok(probe), _) => {
@@ -233,11 +301,9 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
                     record_http(context, probe);
                     ConnectionMode::Http
                 }
-                (_, Ok(())) => {
+                (_, Ok(guard)) => {
                     debug!("{shown} detected as gRPC");
-                    if let Ok(guard) = grpc_guard {
-                        context.data.pool_tls_policy_guard = guard;
-                    }
+                    context.data.pool_tls_policy_guard = guard;
                     ConnectionMode::Grpc
                 }
                 (Err(http_err), Err(grpc_err)) => {
@@ -263,7 +329,18 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Detect
     }
 
     fn is_retryable(&self, error: &WorkflowError) -> bool {
-        !is_pool_tls_superseded(error)
+        let keyed_grpc = matches!(
+            error,
+            WorkflowError::StepFailed { message, .. }
+                if message.contains(KEYED_GRPC_NEEDS_EXPLICIT_URL)
+                    || message.contains(KEYED_GRPC_NEEDS_EXPLICIT_URL_WITH_TLS)
+                    || message.contains(KEYED_GRPC_NEEDS_EXPLICIT_TLS_URL)
+                    || message.contains(KEYED_GRPC_TLS_DOWNGRADE)
+                    || message.contains(KEYED_GRPC_NEEDS_TLS)
+                    || message.contains(KEYED_ADDRESS_NEEDS_TRANSPORT)
+                    || message.contains(UNSENT_KEY)
+        );
+        !keyed_grpc && !is_pool_tls_superseded(error)
     }
 }
 

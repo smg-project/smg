@@ -58,7 +58,7 @@ Every word here is one the crate's own pages use.
 | release | The report that a picked request was given up; it ends the request's lease too. | |
 | draining | The state of a worker that a drain has marked as leaving: it gets no new request. A removal drains the worker, waits its drain window, then removes it. | A worker's drain rate, a number of its load report that `least-load` reads; a gateway's own drain at its shutdown. |
 | KV cache | A worker's cache, kept in token blocks. The cache stages favor a worker whose cache holds a request's prefix, and each worker reports how full its cache is. | |
-| overload | A worker's state once its queue reaches 8 requests or its KV-cache use reaches 0.8; a worker's registration can set other thresholds. | |
+| overload | A worker's state once it reaches a load limit of its role, by default 8 queued requests or 0.8 KV-cache use. A standalone controller reads the registration's thresholds. | *Overloaded* under a load limit, an admission's own word. |
 | liveness doubt | The liveness check's doubt that a worker still answers. The pages also call it a liveness veto. | |
 | fallback | Running the filters again when they left no worker: first without the overload check, then without the liveness check too. | A plugin's fallback stage, which answers when the plugin declines or fails. |
 | load report | The numbers a worker reports of its load, such as its running and queued requests and its KV use; they are polled from the worker, or pushed by it. | |
@@ -76,7 +76,7 @@ Every word here is one the crate's own pages use.
 |---|---|---|
 | in process | Grand Central running inside the gateway's own program. The pages also say a gateway's own process, and a host's own process for any program that embeds the engine. | A gateway that runs alone, which has no controller. A gateway that decides by itself, which it does under a controller too, for the requests left to it. |
 | `--print-policy-spec` | The gateway flag that prints the spec that the routing flags amount to, then exits. | |
-| `--check-policy-spec` | The gateway flag that checks the file of `--policy-spec` as a start would, says the result in one line, then exits. | `--print-policy-spec`, which reads no file. |
+| `--check-policy-spec` | The gateway flag that checks the file of `--policy-spec` as startup would, lists each profile's stages on success, then exits. | `--print-policy-spec`, which reads no spec file. |
 
 ## As a service
 
@@ -95,10 +95,9 @@ Every word here is one the crate's own pages use.
 | wires | The protocols a worker serves: HTTP, gRPC or the host-local ZMQ; a worker registers at the service with HTTP or gRPC. The pages also say wire and wire modes. | On the wire, or over the wire: in the messages between a gateway and the service. |
 | row | The service's record of one worker. | In the cache stages, one worker's entry in the data given to a decision: what that worker holds of the request's prefix. |
 | discovery | A program looking for its workers by itself, through Kubernetes, a file, Slurm or Consul: the gateway does it, and so does a service built with the `discovery` feature. | |
-| `--spec-file` | The service flag that names the policy spec as a file that the service watches: it applies a changed file. A service runs with this flag or `--spec-store`, never both. | The gateway's `--policy-spec`, which names the spec file of a gateway that runs Grand Central itself. |
-| spec store | A directory in which the service keeps its policy spec, usually the newest eight files; the service's spec calls change it. | |
+| `--spec-file` | The service flag that names the policy spec as a file that the service watches: it applies a changed file. | The gateway's `--policy-spec`, which names the spec file of a gateway that runs Grand Central itself. |
 | push | The service sending its policy spec to a gateway that follows it; the gateway then runs that spec. | |
-| `DRY_RUN`, `ENFORCE`, `AUDIT` | The three modes of the call `ApplyPolicySpec`: check the spec only, make it the running spec, or run it as shadows of the running one. | |
+| `DRY_RUN`, `ENFORCE`, `AUDIT` | The wire modes of `ApplyPolicySpec`: the controller serves `DRY_RUN` only and returns `UNIMPLEMENTED` for `ENFORCE` and `AUDIT`. | |
 | `--identity-as-told` | The service flag that lists the listeners which accept one `x-smg-principal` value as the caller's identity. | |
 
 ## Writing a spec
@@ -111,8 +110,8 @@ Every word here is one the crate's own pages use.
 | view | The spec's block that limits what a decision may read of a request and of a worker: the headers, labels, zones and runtime families a stage may read, among others. | |
 | match | A binding's block of fields. Each matches a request by a fact such as its model, prompt size, header, tenant or priority. | In the cache stages, the part of a prompt's prefix that a worker holds. |
 | tenant | The caller a request belongs to, under the gateway's own key for that caller. | |
-| priority band | A request's class as a number: 200, 100, 0 or -100, and 0 when it names none; a tenant's `max_priority` can cut it lower. The `x-smg-priority` header names it. | |
-| priority scheduler | The gateway's own queue by priority class, turned on with `--priority-scheduler-enabled`; its settings also cap each tenant's class. | |
+| priority band | The number that bindings, queues, counts and plugins read after the [tenant's cap](policy-spec.md#tenants). | |
+| priority scheduler | The gateway's own queue by priority class, turned on with `--priority-scheduler-enabled`. The [spec built from the gateway's flags](run-in-the-gateway.md#what-your-flags-already-mean) carries its caps. | |
 | label | A `key` or `key=value` that a worker registers with; a binding can limit its requests to the workers that carry its labels. | A metric's label: a name on its series, such as `policy`. |
 | override | A binding's `override: allowed`, which lets a request name its profile in the header `x-smg-policy-profile`. | The gateway's `--routing-key-override` flag, which turns on sticky sessions. |
 
@@ -139,7 +138,7 @@ Every word here is one the crate's own pages use.
 | index | A model's prefix index, set under `index` by a model pattern: its `kind` is `tree`, the default, or `hash`. The design says tree index and hash index. | Under `source: index`, the index of cache events alone. |
 | column | In the cache stages, an entry for every worker a decision may choose: what that worker holds of the request's prefix. Rows cover only the holders, or a sample. | |
 | spill rule | The limits `spill.abs` and `spill.rel` of `prefix-affinity`: the stage favors the deepest holders that are within them. The pages also say spill gate. | |
-| KV pressure gate | A profile's limits on the spread and the peak of reported active KV occupancy, set by `kv-pressure`; `prefix-affinity` and `warmup-slice` read the gate. | |
+| KV pressure gate | A profile's limits on a worker's reported active KV occupancy, its own and above the coldest worker's, set by `kv-pressure`; `prefix-affinity` and `warmup-slice` read the gate. | |
 | warming worker | A young worker, or one with a thin cache, to which `warmup-slice` gives a share of the misses. | |
 | hash ring | A ring on which each key has an owner, then the ring's next members; `consistent-hash` favors the owner, then its successors. | |
 | `bounded_load` | The block of `consistent-hash` that sets a load bound, by `factor` and `abs_margin`; a key's owner over the bound can be passed over. | |
@@ -163,13 +162,13 @@ Every word here is one the crate's own pages use.
 
 ## Trying a change safely
 
-[A shadow profile](policy-spec.md#a-shadow-profile), [A canary profile](policy-spec.md#a-canary-profile) and [An audit](guarantees.md#an-audit) have the rules.
+[A compare profile](policy-spec.md#a-compare-profile), [A canary profile](policy-spec.md#a-canary-profile) and [An audit](guarantees.md#an-audit) have the rules.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| shadow | A second profile that decides next to the live one; its decision is only counted. | |
+| compare profile | A second profile that decides next to the live one; its decision is only counted. The design pages and the engine call it a shadow. | |
 | canary | A second profile that decides a share of a binding's requests; its decision serves the request. | |
-| audit | An apply in the mode `AUDIT`: the new spec serves no request, and its profiles run as shadows next to the running spec's bindings. | |
+| audit | An apply in the mode `AUDIT`: the new spec serves no request, and its profiles run as compare profiles next to the running spec's bindings. | |
 | digest | A `sha256:` digest of a spec's parsed content; an apply can name the current digest as a guard, in `expected_digest`. | |
 
 ## Holding requests
@@ -181,17 +180,17 @@ Every word here is one the crate's own pages use.
 | admission | A hold, a list of rate limits, or both, under a name that bindings point to. | The gateway's own prefill admission: a slot on a prefill worker. |
 | hold | An admission's `scheduler`: the queues in which low-priority requests wait while workers are busy. | The gateway's priority scheduler, which is the gateway's own queue by class. |
 | held band | A priority band that a queue of the scheduler takes. The page on holding requests calls it a band that may wait. | `held`, the first answer of a request that got a ticket. |
-| `queues` | The list of an admission's `scheduler`. A queue gives a range of bands its longest wait and its cap, and may reserve a share of every load limit. | The gateway's request queue, `--queue-size`, which stays ahead of the hold. |
-| load limit | One check of an admission's `load_limits`: it compares the summed load of one pool of workers with its ceiling. | |
+| `queues` | The list of an admission's `scheduler`. A request's priority picks its queue. Each queue sets its wait, cap, and optional `limit_percent` of each worker's ceiling. | The gateway's request queue, `--queue-size`, which stays ahead of the hold. |
+| load limit | One check of an admission's `load_limits`: it compares the load of each worker of one pool with that worker's ceiling. | |
 | pool | The workers of one side of a plan, for one model. | |
-| crossed | A load limit's state from the moment its use reaches its ceiling; no ticket gets a turn under a crossed load limit. | |
-| `reopen` | The share of a load limit's ceiling at which a crossed load limit clears; 0.9 by default. | |
+| ceiling | A worker's `limit` under a load limit, less the `headroom_percent` kept free. | |
+| overloaded | A worker's state under a load limit once its load reaches its ceiling; a held band's request waits while a pool has no worker with capacity. | Overload, a worker's state by its own thresholds, which the filter `not-overloaded` reads. |
+| `reopen_at_percent` | The percent of a worker's ceiling at which an overloaded worker has capacity again; 90 by default. | |
 | ticket | A held request's place in the queue. | |
 | turn | The moment a held request may go on to its profile. | A step of a `round-robin` rotation, and a suffix that `strip_lineage` takes off a key. |
-| `count-only` | The mode of a scheduler or of a rate limit that judges and counts, and holds or refuses nothing; no log line comes at a request. | |
-| `enforce` | The mode in which a scheduler also holds, and a rate limit also refuses. | The apply mode `ENFORCE`. |
-| `would-hold` | A count under `count-only`: a request of a held band that the load limits would hold. | |
-| `share` | The part of a load limit's room and of a rate limit's budget that one host may use. | The `share` of `warmup-slice`, its part of the cache misses, and a canary's share of a binding's requests. |
+| `count-only` | The mode of a rate limit that judges and counts, and refuses nothing; no log line comes at a request. | |
+| `enforce` | The mode in which a rate limit also refuses. | The apply mode `ENFORCE`. |
+| `share` | The part of each worker's ceiling and of a rate limit's budget that one host may use. | The `share` of `warmup-slice`, its part of the cache misses, and a canary's share of a binding's requests. |
 
 ## Rate limits
 
@@ -199,10 +198,11 @@ Every word here is one the crate's own pages use.
 
 | Term | What it means | Not to be confused with |
 |---|---|---|
-| rate limit | A budget of requests or tokens a minute, for each tenant or for the admission as a whole. | A load limit's ceiling: the use at which the load limit is crossed. |
+| rate limit | A budget of requests or tokens a minute, for each tenant or for the admission as a whole. | A worker's ceiling under a load limit: the load at which the worker is overloaded. |
 | budget | The amount a rate limit allows; it refills evenly, the whole amount in a minute. | At the service, a request's budget: the time the service is given to decide it. |
-| kind of token | One of the three parts of a request's tokens that a rate limit can budget by itself: uncached input, cached input or output. | An index's `kind`: `tree` or `hash`. |
-| `by: admission` | A limit's setting for one budget that every request of the admission draws on; `by: tenant`, the default, keeps a budget for each tenant. | |
+| kind of token | A kind a rate limit can budget by itself: uncached input, cached input, input or output. Input is the whole prompt, both parts. | An index's `kind`: `tree` or `hash`. |
+| part of the input | Uncached or cached input: a kind that a rate limit charges by an estimate of the cached part. | Input: the whole prompt, charged with no estimate. |
+| `shared: true` | Every request of the admission draws on one budget. The default, `shared: false`, gives each tenant its own budget. | `share`, the part of a budget one host may use. |
 | true up | To correct a request's charge when the request succeeds: the prompt's true count, plus the answer's tokens. The page on rate limit tenants says that the charge is corrected. | |
 | fingerprint | An eight-byte stand-in for a text, such as a tenant's key: Grand Central gets the fingerprint and no text of the key. | |
 
@@ -228,7 +228,7 @@ Every word here is one the crate's own pages use.
 | Term | What it means | Not to be confused with |
 |---|---|---|
 | fault | A panic that Grand Central caught and counted, in `smg_policy_faults_total`: a decision's, an event's or an upkeep step's. | |
-| circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. The service's breaker opens for 30 seconds after five failures in a row. | Each gateway's own breaker, with its own settings. |
+| circuit breaker | A switch that repeated failures open on a worker; `healthy` then keeps that worker out. The service's breaker opens for 60 seconds after ten failures in a row. | Each gateway's own breaker, with its own settings. |
 | veto | Something that keeps a worker out of a decision: the overload veto, a liveness veto, or the veto a gateway sends the service while its own breaker is open. | |
 | unproven worker list | A leader's worker list that began empty. Until workers register and it stops changing, at most 120 seconds, gateways that kept an older list get `Busy` and decide requests themselves. | |
 | `again` | The mark on a request that a gateway sends again because its stream ended before the answer came. It ends the earlier lease where that still waits for dispatch. | |

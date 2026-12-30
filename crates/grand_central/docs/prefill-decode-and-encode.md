@@ -20,7 +20,7 @@ Read [How a decision works](how-a-decision-works.md) first, and [the policy spec
 
 Each role is one *side* of the plan, with a profile of its own.
 A single request passes over a binding of `pd-pair` or `epd`, so a spec writes those bindings first.
-Behind one that asks a fact of the request, it writes one for the same models that asks none, ahead of the `single` binding.
+Behind one that asks a fact of the request, it writes one of the same plan, `overload` block and models that asks none, ahead of the `single` binding.
 A pair's request passes over no binding: it is declined where a `single` binding matches it first.
 
 A single request needs `single`, a pair needs `pd-pair` or `epd`, and a request with media items needs `epd`.
@@ -53,6 +53,7 @@ bindings:
 | `has-room` | Decode | Whether the worker can run one more request now, by the window it reports, or already has a place reserved for this request. |
 
 Each of the two filters reads a yes-or-no value that the gateway sets for the worker.
+Beside `--policy-spec` the gateway refuses `--prefill-max-inflight-requests-per-worker`, so that value is yes for every prefill worker there.
 The crate's [pair presets](presets.md) add the two filters the same way, each after `not-overloaded`.
 
 ## How a pair is picked
@@ -121,7 +122,7 @@ For workers whose labels report no transport, use `lenient` or `off`.
 
 The gateway honours `after-prefill` on its HTTP pair router and on its gRPC pair route, with or without a controller.
 Each route asks for that second pick when the prefill has answered.
-Under a controller it asks the controller, and waits 5 ms for the answer.
+Under a controller the gateway waits up to `--grand-central-answer-wait-ms` for each pick, 5 ms by default.
 With no controller, or where the gateway's own engine made the first decision, the gateway makes the second pick itself.
 If the second answer picks no decode, or no answer comes within the wait, the route uses the decode from the first answer.
 
@@ -169,6 +170,18 @@ A request with no media items needs no encoder, and is placed as its pair alone.
 - Every choice is made before anything is sent.
 - An [admission](admission.md) holds an encode request as it holds a pair's, with an item or with none: a held request takes no encoder until its turn.
   [What works where](what-works-where.md) lists the programs.
+
+### Overloaded encoders
+
+When overload shedding is off (`overload.shed_when_all_vetoed: false`, the default), Grand Central lifts the overload veto on encoders only where no healthy encoder under its thresholds can take the request's items.
+A model can have two encode classes, such as two runtimes, two connectors, or two revisions during a rolling upgrade.
+One open encoder, in either class, keeps the veto on every overloaded encoder of the model.
+
+When all encoders of one class are over their load limit and no open encoder serves a usable pair, Grand Central answers a media request with 503 `no_available_workers`.
+The classic policies take an overloaded encoder there instead.
+If an open encoder serves a prefill under a [liveness doubt](glossary.md#how-a-decision-works), Grand Central uses that prefill, while the classic policies take a healthy pair behind an overloaded encoder.
+
+To avoid 503s when moving from the classic policies, add encoders to the overloaded class or raise the encoders' load limit ([Overload](policy-spec.md#overload) says where each host reads it).
 
 ### What the controller reads from a registration
 

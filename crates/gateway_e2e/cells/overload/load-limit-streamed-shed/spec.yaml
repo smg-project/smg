@@ -1,0 +1,18 @@
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter: [healthy, not-overloaded, not-tried]
+    score: [{ least-cost: { terms: { sent.requests: 1 } } }]
+    pick: best
+    sent_report_delay_ms: 192000
+admissions:
+  batch:
+    load_limits:
+      single:
+        - limit: 1
+          metrics: [{ name: sent.requests }]
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: batch
+    overload: { shed_when_all_vetoed: true }

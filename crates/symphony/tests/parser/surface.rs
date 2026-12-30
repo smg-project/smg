@@ -1,10 +1,6 @@
-//! The crate's public surface, pinned: the modules the root declares public and the names it
-//! re-exports are what the gateway, the bindings and these tests build on. A change to them is a
-//! change of the contract, made here on purpose.
-
 use symphony::{
     declared::Declared,
-    engine::Engine,
+    engine::{Engine, StopStrings},
     event::{CallEnd, DropReason, Event, Events, FinishReason, MalformedReason, Text},
     format::{CallId, CallSyntax, Emits, Format, Whitespace},
     grammar::{
@@ -18,16 +14,14 @@ use symphony::{
 
 const ROOT: &str = include_str!("../../src/lib.rs");
 
-/// The modules the root declares public, in the root's order.
 const MODULES: [&str; 13] = [
     "adapt", "declared", "engine", "event", "format", "formats", "gemma", "grammar", "input",
     "json", "parser", "shape", "tagged",
 ];
 
-/// The names the root re-exports, by the module they come from, in the root's order.
 const RE_EXPORTS: [(&str, &[&str]); 9] = [
     ("declared", &["Declared"]),
-    ("engine", &["Engine"]),
+    ("engine", &["Engine", "StopStrings"]),
     (
         "event",
         &[
@@ -78,7 +72,6 @@ const RE_EXPORTS: [(&str, &[&str]); 9] = [
     ("shape", &["Inferred", "ValueRead"]),
 ];
 
-/// The `pub mod` lines of the root, in order.
 fn public_modules() -> Vec<&'static str> {
     ROOT.lines()
         .filter_map(|line| line.strip_prefix("pub mod "))
@@ -86,8 +79,6 @@ fn public_modules() -> Vec<&'static str> {
         .collect()
 }
 
-/// The `pub use` items of the root, in order: the module and the names, braces and line breaks
-/// read through.
 fn re_exports() -> Vec<(&'static str, Vec<&'static str>)> {
     let mut out = Vec::new();
     let mut rest = ROOT;
@@ -123,8 +114,6 @@ fn the_root_re_exports_exactly_the_names_this_test_lists() {
     assert_eq!(re_exports(), pinned);
 }
 
-/// Every pinned name resolves under its module (the imports above), and the engine is the
-/// parser the contract names.
 #[test]
 fn every_pinned_name_resolves_under_its_module() {
     fn named<T: ?Sized>() {}
@@ -156,9 +145,9 @@ fn every_pinned_name_resolves_under_its_module() {
     named::<Inferred>();
     reads::<Inferred>();
     parses::<Engine>();
+    named::<StopStrings>();
 }
 
-/// The re-exported names resolve at the root as well, where nothing is imported.
 mod at_the_root {
     fn named<T: ?Sized>() {}
 
@@ -198,6 +187,7 @@ mod at_the_root {
         named::<(symphony::ParseError, symphony::Inferred)>();
         fn parses<P: symphony::Parser>() {}
         parses::<symphony::Engine>();
+        named::<symphony::StopStrings>();
         fn reads<R: symphony::ValueRead>() {}
         reads::<symphony::Inferred>();
         named::<symphony::CallIds>();

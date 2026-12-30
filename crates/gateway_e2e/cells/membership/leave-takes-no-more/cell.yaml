@@ -1,0 +1,19 @@
+shows: Once a worker leaves the gateway's list, every later request goes to the remaining worker and nothing more reaches the removed one.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: before, count: 4 }
+  - leave: b
+  - send: { as: after, count: 6 }
+
+expect:
+  - answers: { of: before, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - answers: { of: after, status: 200, worker: { a: 6 } }
+  - received: { a: 8, b: 2 }
+  - metric:
+      name: smg_worker_requests_total
+      labels: { worker: "${a}" }
+      is: 8

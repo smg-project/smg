@@ -1,25 +1,7 @@
-//! The recorder of the classic manual policy's outcomes: each row is a pool
-//! of workers, what the router holds of them (the requests in flight, the
-//! routing keys with a request in flight), the policy's assignment mode, a
-//! list of steps and what the classic policy picked at each request. The
-//! Grand Central crate replays the rows through its own decision
-//! (`crates/grand_central/tests/classic/manual.rs`).
-//!
-//! This file is an ignored test of the gateway crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the sheet
-//! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
-//! recorded from. The sheets the Grand Central crate replays are in
-//! `crates/grand_central/tests/classic/sheets`; to record this one again:
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib policies::classic_manual_rows -- --ignored --nocapture
-//! ```
-//!
-//! A sequence row is recorded twenty times from a fresh policy and must
-//! come out the same each time; a drawn row records how often each worker
-//! took the row's last request over its draws, each draw from a fresh
-//! policy.
+//! Records the classic manual policy's picks for Grand Central replay
+//! (`crates/grand_central/tests/classic/manual.rs`). Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib policies::classic_manual_rows -- --ignored
+//! --nocapture`.
 
 use std::{fs, path::PathBuf, sync::Arc};
 
@@ -30,16 +12,12 @@ use smg_worker::identity::basic::Worker;
 use super::{LoadBalancingPolicy, ManualConfig, ManualPolicy, SelectWorkerInfo, WorkerRole};
 use crate::{config::ManualAssignmentMode, policies::test_support::make_worker};
 
-/// One worker of a row: the requests the router holds on it and the routing
-/// keys that have a request in flight on it.
 #[derive(Clone, Copy, Serialize)]
 struct WorkerState {
     in_flight: u32,
     keys: u32,
 }
 
-/// The role a request is placed under: the single-worker path, or one side
-/// of a prefill and decode pair.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Role {
@@ -51,36 +29,27 @@ enum Role {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One request: its routing key, if it carries one, and its role.
     Pick {
         key: Option<&'static str>,
         role: Role,
     },
-    /// A worker stops being routable.
     Down(usize),
-    /// The worker is routable again.
     Up(usize),
-    /// The requests the router holds on each worker, from here on.
     Loads(Vec<u32>),
-    /// The routing keys with a request in flight on each worker, from here
-    /// on; a count only grows within a row.
+    /// Routing keys in flight on each worker, from here on; a count only grows within a row.
     Keys(Vec<u32>),
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
-    /// The worker each `Pick` step chose, in order.
     Sequence(Vec<usize>),
-    /// How often each worker took the row's last request over `draws` runs
-    /// of the row.
     Counts { draws: u32, counts: Vec<u32> },
 }
 
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
-    /// The assignment mode in its configuration spelling.
     assignment: &'static str,
     workers: Vec<WorkerState>,
     steps: Vec<Step>,
@@ -98,7 +67,6 @@ fn url(i: usize) -> String {
     format!("http://w{i}:8000")
 }
 
-/// A fresh policy over a fresh pool in the row's starting state.
 struct Bed {
     policy: ManualPolicy,
     workers: Vec<Arc<dyn Worker>>,
@@ -114,7 +82,6 @@ impl Bed {
             "delegate" => ManualAssignmentMode::Delegate,
             other => panic!("no assignment mode {other}"),
         };
-        // No eviction task: a row runs far inside any idle time.
         let policy = ManualPolicy::with_config(ManualConfig {
             eviction_interval_secs: 0,
             max_idle_secs: 0,
@@ -138,7 +105,6 @@ impl Bed {
         }
     }
 
-    /// One step; a request answers the worker it was placed on.
     fn step(&mut self, step: &Step) -> Option<usize> {
         match step {
             Step::Pick { key, role } => {
@@ -243,7 +209,6 @@ fn drawn_row(
     }
 }
 
-/// Workers by their requests in flight, holding no routing key.
 fn loaded(in_flight: &[u32]) -> Vec<WorkerState> {
     in_flight
         .iter()
@@ -274,7 +239,6 @@ fn under(key: &'static str, role: Role) -> Step {
 
 fn rows() -> Vec<Row> {
     vec![
-        // The assignment of a key seen first, by mode, and the pin after it.
         sequence_row(
             "manual-min-load-a-key-takes-the-fewest-in-flight-and-stays-past-the-load",
             "min_load",
@@ -357,7 +321,6 @@ fn rows() -> Vec<Row> {
             ],
             vec![keyed("k1")],
         ),
-        // A request with no key is placed by the mode and pins nothing.
         sequence_row(
             "manual-min-load-a-request-with-no-key-follows-the-load-and-pins-nothing",
             "min_load",
@@ -370,7 +333,6 @@ fn rows() -> Vec<Row> {
                 keyless(),
             ],
         ),
-        // A request with no key never goes to a worker that is down.
         sequence_row(
             "manual-min-load-a-request-with-no-key-passes-over-a-worker-that-is-down",
             "min_load",
@@ -383,7 +345,6 @@ fn rows() -> Vec<Row> {
             loaded(&[9, 0, 3]),
             vec![Step::Down(1), keyless()],
         ),
-        // The pin's two workers: failover, recovery, the oldest dropped.
         sequence_row(
             "manual-a-key-moves-off-a-worker-that-is-down-and-the-first-owner-leads-again",
             "min_load",
@@ -427,7 +388,6 @@ fn rows() -> Vec<Row> {
                 keyed("kb"),
             ],
         ),
-        // One key under the two roles of a pair, and under none: three pins.
         sequence_row(
             "manual-one-key-pins-apart-under-the-prefill-and-the-decode-role",
             "min_load",

@@ -1,0 +1,40 @@
+shows: Under a hash index each repeat of a prefix returns to the worker that took it first, though another is less loaded, and a new prefix follows load.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # `b` is busy: the first prompt goes to `a` by load.
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - until:
+      report_read: { worker: b, waiting: 4 }
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+  - send:
+      as: first
+      count: 1
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+  # Now `a` is busy: its prompt comes back all the same.
+  - state_load: { worker: a, load: { num_running_reqs: 1, num_waiting_reqs: 4, num_waiting_uncached_tokens: 64000 } }
+  - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 0, num_waiting_uncached_tokens: 0 } }
+  - until:
+      report_read: { worker: a, waiting: 4 }
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+  - send:
+      as: repeat
+      count: 3
+      headers: { x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+  # New heads, which no worker holds, go to the idle `b`.
+  - send:
+      as: fresh
+      count: 2
+      headers: { x-smg-routing-tokens: "50${n},2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20" }
+
+expect:
+  - answers: { of: first, status: 200, worker: { a: 1 } }
+  # Least load alone would send them to `b`.
+  - answers: { of: repeat, status: 200, worker: { a: 3 } }
+  - answers: { of: fresh, status: 200, worker: { b: 2 } }
+  - received: { a: 4, b: 2 }

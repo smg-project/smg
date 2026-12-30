@@ -2,35 +2,11 @@ use axum::{extract::WebSocketUpgrade, routing::any, Router};
 use tokio::net::TcpListener;
 
 use super::*;
+use crate::test_support::realtime_frames::{
+    DELTA_FRAME, ERROR_FRAME, PLAIN_ERROR_FRAME, RELAYED_ERROR_FRAME,
+    RELAYED_TRANSCRIPTION_FAILED_FRAME, TRANSCRIPTION_FAILED_FRAME,
+};
 
-/// A provider's `error` event as its realtime WebSocket sends it: the
-/// message names the operator's organization and project.
-const ERROR_FRAME: &str = r#"{"type":"error","event_id":"event_1","error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"Rate limit reached for realtime-model in organization org-abc123 project proj_xyz789 on tokens per min (TPM): Limit 40000, Used 39500, Requested 1000.","param":null,"event_id":null}}"#;
-
-/// The same event as the client gets it: the message without the two
-/// identifiers (the sanitizer's replacement word for word: the
-/// preposition before the organization stays, as on the REST paths),
-/// everything else in place.
-const RELAYED_ERROR_FRAME: &str = r#"{"type":"error","event_id":"event_1","error":{"type":"invalid_request_error","code":"rate_limit_exceeded","message":"Rate limit reached for realtime-model in on tokens per min (TPM): Limit 40000, Used 39500, Requested 1000.","param":null,"event_id":null}}"#;
-
-/// An `error` event whose message names nothing of the operator's.
-const PLAIN_ERROR_FRAME: &str = r#"{"type":"error","event_id":"event_3","error":{"type":"invalid_request_error","code":"invalid_event","message":"The 'type' field is missing.","param":null,"event_id":"event_567"}}"#;
-
-/// A transcription failure as the upstream sends it: the same `error`
-/// object under another event type, its message naming the operator's
-/// organization and project.
-const TRANSCRIPTION_FAILED_FRAME: &str = r#"{"type":"conversation.item.input_audio_transcription.failed","event_id":"event_4","item_id":"item_2","content_index":0,"error":{"type":"transcription_error","code":"rate_limit_exceeded","message":"Rate limit reached for transcription-model in organization org-abc123 project proj_xyz789 on requests per min (RPM): Limit 50, Used 50, Requested 1.","param":null}}"#;
-
-/// The same failure as the client gets it.
-const RELAYED_TRANSCRIPTION_FAILED_FRAME: &str = r#"{"type":"conversation.item.input_audio_transcription.failed","event_id":"event_4","item_id":"item_2","content_index":0,"error":{"type":"transcription_error","code":"rate_limit_exceeded","message":"Rate limit reached for transcription-model in on requests per min (RPM): Limit 50, Used 50, Requested 1.","param":null}}"#;
-
-/// A text delta as the upstream sends it; the text spells the very
-/// patterns an error's message loses.
-const DELTA_FRAME: &str = r#"{"type":"response.output_text.delta","event_id":"event_2","response_id":"resp_1","item_id":"item_1","output_index":0,"content_index":0,"delta":"in organization org-abc123 project proj_xyz789"}"#;
-
-/// An `error` event reaches the client without the operator's
-/// organization and project; its type, its id and the error's code and
-/// words stay.
 #[test]
 fn an_error_event_loses_the_operators_identifiers_and_keeps_the_rest() {
     let relayed = relayed_text("s", ERROR_FRAME);
@@ -39,15 +15,11 @@ fn an_error_event_loses_the_operators_identifiers_and_keeps_the_rest() {
     assert_eq!(relayed, RELAYED_ERROR_FRAME);
 }
 
-/// An `error` event with nothing to remove reaches the client byte for
-/// byte.
 #[test]
 fn an_error_event_without_identifiers_goes_as_it_came() {
     assert_eq!(relayed_text("s", PLAIN_ERROR_FRAME), PLAIN_ERROR_FRAME);
 }
 
-/// A transcription failure carries the same `error` object and loses
-/// the operator's identifiers the same way.
 #[test]
 fn a_transcription_failure_loses_the_operators_identifiers_too() {
     let relayed = relayed_text("s", TRANSCRIPTION_FAILED_FRAME);
@@ -56,9 +28,6 @@ fn a_transcription_failure_loses_the_operators_identifiers_too() {
     assert_eq!(relayed, RELAYED_TRANSCRIPTION_FAILED_FRAME);
 }
 
-/// A frame that is not an `error` event is the upstream's text, borrowed
-/// (read for its type alone, never re-serialized), whatever it spells;
-/// so is a frame without a readable type.
 #[test]
 fn every_other_frame_goes_as_it_came() {
     for frame in [
@@ -73,11 +42,6 @@ fn every_other_frame_goes_as_it_came() {
     }
 }
 
-/// A recorded upstream session through the proxy itself: the upstream
-/// WebSocket sends an `error` event, a binary frame, a transcription
-/// failure and a text delta, then closes; the client behind the proxy
-/// gets the two error-carrying events sanitized and the other two
-/// frames as they came, in the upstream's order, then the close.
 #[tokio::test]
 async fn the_proxy_relays_an_error_event_sanitized_and_every_other_frame_as_it_came() {
     const AUDIO: &[u8] = &[0x00, 0x7f, 0x80, 0xff];

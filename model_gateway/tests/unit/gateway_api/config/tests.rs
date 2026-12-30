@@ -93,9 +93,8 @@ fn valid_gateway_ref_parses_and_derives_default_lease_name() {
         Some("smg-gateway-ml-serving.inference-gw")
     );
 
-    // Dotted Kubernetes CR Gateway names and single segments > 63 chars
-    // (Kubernetes `IsDNS1123Subdomain` allows up to 253 total with no 63-char
-    // per-segment limit) are valid.
+    // Kubernetes `IsDNS1123Subdomain` allows up to 253 total with no 63-char per-segment limit, so
+    // dotted names and segments over 63 chars are valid.
     let dotted_cfg = GatewayApiConfig {
         enabled: true,
         gateway_name: Some("ml-serving/inference.gw".to_string()),
@@ -130,7 +129,6 @@ fn valid_gateway_ref_parses_and_derives_default_lease_name() {
         Some(format!("smg-gateway-ns.{seg64}").as_str())
     );
 
-    // Distinct namespaces (including hyphen-boundary pairs) never collide on default lease name.
     let lease_of = |gw: &str| {
         GatewayApiConfig {
             enabled: true,
@@ -144,8 +142,6 @@ fn valid_gateway_ref_parses_and_derives_default_lease_name() {
     assert_ne!(lease_of("team-a/gw"), lease_of("team-b/gw"));
     assert_ne!(lease_of("team/a-gw"), lease_of("team-a/gw"));
 
-    // Long subdomain Gateway names whose derived `smg-gateway-<ns>.<name>`
-    // exceeds 253 chars fall back to valid, collision-resistant hashed names.
     let long_ns = "n".repeat(63);
     let long_prefix = format!("{}.{}.{}", "a".repeat(60), "b".repeat(60), "c".repeat(60));
     let long_gw_1 = format!("{long_ns}/{long_prefix}.one");
@@ -242,7 +238,6 @@ fn empty_or_invalid_class_and_controller_names_are_rejected() {
 fn probe_and_admin_isolation_is_enforced_when_enabled() {
     let cfg = valid_enabled_config();
 
-    // Neither admin nor probe listener isolated -> rejected.
     let err = cfg.validate(30000, None, None).unwrap_err();
     assert!(
         matches!(err, ConfigError::IncompatibleConfig { .. }),
@@ -250,22 +245,18 @@ fn probe_and_admin_isolation_is_enforced_when_enabled() {
     );
     assert!(err.to_string().contains("--admin-port"), "{err}");
 
-    // Dedicated probe port alone leaves admin/control-plane routes on `--port`
-    // -> still rejected.
     let err = cfg.validate(30000, None, Some(8081)).unwrap_err();
     assert!(
         matches!(err, ConfigError::IncompatibleConfig { .. }),
         "{err}"
     );
 
-    // Zero or colliding ports -> rejected even on direct `validate()` calls.
     assert!(cfg.validate(30000, Some(0), None).is_err());
     assert!(cfg.validate(30000, Some(30000), None).is_err());
     assert!(cfg.validate(30000, Some(9001), Some(0)).is_err());
     assert!(cfg.validate(30000, Some(9001), Some(30000)).is_err());
     assert!(cfg.validate(30000, Some(9001), Some(9001)).is_err());
 
-    // Isolated admin port (and optional distinct probe port) -> accepted.
     cfg.validate(30000, Some(9001), None).unwrap();
     cfg.validate(30000, Some(9001), Some(8081)).unwrap();
 }
@@ -309,7 +300,6 @@ fn gateway_addresses_parse_deduplicate_and_reject_invalid_values() {
     assert_eq!(parsed[0].to_string(), "IPAddress:10.0.0.1");
     assert_eq!(parsed[2].to_string(), "Hostname:gw.example.com");
 
-    // Up to MAX_GATEWAY_STATUS_ADDRESSES (16) distinct addresses succeed; 17 fails.
     cfg.gateway_addresses = (1..=MAX_GATEWAY_STATUS_ADDRESSES)
         .map(|i| format!("10.0.0.{i}"))
         .collect();
@@ -405,7 +395,6 @@ fn endpoint_picker_parses_and_rejects_invalid_values() {
         assert_eq!(cfg.parsed_endpoint_picker().unwrap(), Some(expected));
     }
 
-    // Disabled config skips validation even if endpoint_picker is malformed.
     let disabled = GatewayApiConfig {
         enabled: false,
         endpoint_picker: Some("http://bad".to_string()),

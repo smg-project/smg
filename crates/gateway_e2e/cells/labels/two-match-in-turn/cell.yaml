@@ -1,0 +1,25 @@
+shows: Round robin under a label takes the two workers that carry it in turn, and the third worker receives no request.
+
+workers:
+  - name: a
+    args: [--context-length, "65536"]
+  - name: b
+    args: [--context-length, "65536"]
+  - name: c
+
+script:
+  - send: { as: turns, count: 8 }
+
+expect:
+  # Round robin over all three would give c a third of the requests.
+  - answers:
+      of: turns
+      status: 200
+      worker: { a: 4, b: 4 }
+      in_turn: true
+  - received: { a: 4, b: 4, c: 0 }
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 8

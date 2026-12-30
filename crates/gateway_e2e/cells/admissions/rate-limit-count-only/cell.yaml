@@ -1,0 +1,27 @@
+shows: A rate limit with no mode written serves every request and counts the ones over its budget as would-refuse.
+
+workers:
+  - name: a
+
+script:
+  - send: { as: all, count: 5 }
+
+expect:
+  - answers:
+      of: all
+      status: 200
+      worker: { a: 5 }
+  - received: { a: 5 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: would-refuse, amount: requests }
+      is: 3
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 5
