@@ -7753,9 +7753,9 @@ pub fn without_calls_answered_by(
 /// sent (a user, developer or system message), or, when no client message is
 /// among them (one long turn of the model's calls), the first tool call with
 /// its output (one an output among them answers, one that carries its
-/// output, a hosted call with its output or its failure), plus waiting calls,
-/// reasoning and text right ahead of it. The newest items of a long conversation can begin
-/// inside a turn, with the tail of a turn whose request is not among them:
+/// output, a hosted call with its output or its failure), with the reasoning right before
+/// it, or any waiting calls right ahead of it with their reasoning and text. The newest
+/// items of a long conversation can begin inside a turn, whose request is not among them:
 /// the answer to a question the model does not see, the output of a call it
 /// did not make. What is before the first boundary is left out, a call with
 /// its output before the client's first message included (it is the tail of

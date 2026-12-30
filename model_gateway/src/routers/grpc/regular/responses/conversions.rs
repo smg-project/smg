@@ -113,6 +113,7 @@ pub(super) struct FoldedInput {
     input_indices: Vec<Option<usize>>,
     items: usize,
     started: bool,
+    turn_closed: bool,
     /// The fold met no image: each turn hands its messages to the request and keeps nothing; a turn
     /// folds from the start unless the request came back (`take_back`).
     lent: bool,
@@ -159,6 +160,7 @@ pub(super) fn responses_to_chat_in_tool_loop_mapped(
         folded.input_indices.clear();
         folded.items = 0;
         folded.started = true;
+        folded.turn_closed = false;
         push_instructions(&mut folded.messages, req);
         folded.input_indices.resize(folded.messages.len(), None);
     }
@@ -168,6 +170,7 @@ pub(super) fn responses_to_chat_in_tool_loop_mapped(
         &items[folded.items..],
         folded.items,
         input_item_indices,
+        &mut folded.turn_closed,
     ) {
         folded.started = false;
         return Err(err);
@@ -233,6 +236,7 @@ fn responses_to_chat_with_tools_mapped(
                 items,
                 0,
                 input_item_indices,
+                &mut false,
             )?;
         }
     }
@@ -301,17 +305,19 @@ fn chat_request_over(
 }
 
 /// Defer `McpCall` results while an unanswered client call is open in the
-/// current assistant turn; flush behind client outputs when all are answered, else ahead.
+/// current assistant turn; align client results to call order and join or split hosted calls.
 fn fold_items(
     messages: &mut Vec<ChatMessage>,
     input_indices: &mut Vec<Option<usize>>,
     items: &[ResponseInputOutputItem],
     start_index: usize,
     input_item_indices: &[Option<usize>],
+    turn_closed: &mut bool,
 ) -> Result<(), ConversionError> {
     let mut pending_results = Vec::new();
     let mut pending_indices = Vec::new();
     let mut client_call_open = false;
+    let mut client_call_index = None;
     for (offset, item) in items.iter().enumerate() {
         let input_index = input_item_indices
             .get(start_index + offset)
@@ -319,17 +325,35 @@ fn fold_items(
             .flatten();
         let answered = matches!(messages.last(), Some(ChatMessage::Tool { .. }));
         if !keeps_pending_results(item, answered) {
-            let flushed = !pending_results.is_empty();
-            let (p, pi) = (&mut pending_results, &mut pending_indices);
-            separate(messages, input_indices, p, pi);
-            messages.append(&mut pending_results);
-            input_indices.append(&mut pending_indices);
+            let flushed = finish_turn(
+                messages,
+                input_indices,
+                &mut pending_results,
+                &mut pending_indices,
+                client_call_index.take().flatten(),
+            );
+            if flushed && matches!(messages.last(), Some(ChatMessage::Assistant { .. })) {
+                *turn_closed = true;
+            }
             if flushed || answered || !continues_assistant_turn(item) {
                 client_call_open = false;
             }
         }
+        let closed_tail = if *turn_closed { messages.pop() } else { None };
+        let base_len = messages.len();
         let inserted_front =
             push_item(messages, &mut pending_results, &mut client_call_open, item)?;
+        if let Some(tail) = closed_tail {
+            if !inserted_front && messages.len() > base_len {
+                messages.insert(base_len, tail);
+                *turn_closed = false;
+            } else {
+                messages.push(tail);
+            }
+        }
+        if client_call_open && client_call_index.is_none() {
+            client_call_index = Some(input_index);
+        }
         if inserted_front {
             input_indices.insert(0, input_index);
         } else {
@@ -337,57 +361,150 @@ fn fold_items(
         }
         pending_indices.resize(pending_results.len(), input_index);
     }
-    let (p, pi) = (&mut pending_results, &mut pending_indices);
-    separate(messages, input_indices, p, pi);
-    messages.append(&mut pending_results);
-    input_indices.append(&mut pending_indices);
+    if finish_turn(
+        messages,
+        input_indices,
+        &mut pending_results,
+        &mut pending_indices,
+        client_call_index.take().flatten(),
+    ) && matches!(messages.last(), Some(ChatMessage::Assistant { .. }))
+    {
+        *turn_closed = true;
+    }
     debug_assert_eq!(messages.len(), input_indices.len());
     Ok(())
 }
 
-fn separate(
-    msgs: &mut Vec<ChatMessage>,
-    idxs: &mut Vec<Option<usize>>,
-    pending: &mut Vec<ChatMessage>,
-    p_idxs: &mut Vec<Option<usize>>,
-) {
-    use ChatMessage as M;
-    fn tid(m: &ChatMessage) -> Option<&str> {
-        match m {
+/// Aligns a completed assistant turn's client results to call order, then appends deferred hosted
+/// results when every client call is answered (or a hosted ID collides with another call so
+/// duplicate-ID validation stays intact) and otherwise splices hosted calls and results ahead with
+/// the turn's reasoning/text preface (and source index) on the first split assistant.
+fn finish_turn(
+    messages: &mut Vec<ChatMessage>,
+    input_indices: &mut Vec<Option<usize>>,
+    pending_results: &mut Vec<ChatMessage>,
+    pending_indices: &mut Vec<Option<usize>>,
+    client_call_index: Option<usize>,
+) -> bool {
+    use std::collections::HashMap;
+    fn tool_id(message: &ChatMessage) -> Option<&str> {
+        match message {
             ChatMessage::Tool { tool_call_id, .. } => Some(tool_call_id.as_str()),
             _ => None,
         }
     }
-    let Some(&idx) = p_idxs.first() else { return };
-    let at = msgs.iter().rposition(|m| matches!(m, M::Assistant { .. }));
-    let Some(at) = at else { return };
-    let (head, tail) = msgs.split_at_mut(at + 1);
-    let done: HashSet<_> = tail.iter().filter_map(tid).collect();
-    let mut ids: HashSet<_> = pending.iter().filter_map(tid).map(str::to_owned).collect();
-    let cs = match &mut head[at] {
-        M::Assistant {
-            tool_calls: Some(cs),
-            ..
-        } => cs,
-        _ => return,
+    let trailing_tools = messages
+        .iter()
+        .rev()
+        .take_while(|message| matches!(message, ChatMessage::Tool { .. }))
+        .count();
+    let Some(mut turn_at) = messages.len().checked_sub(trailing_tools + 1) else {
+        return false;
     };
-    let ok = |c: &ToolCall| ids.contains(&c.id) || done.contains(c.id.as_str());
-    if done.is_empty() || cs.iter().all(ok) {
-        return;
+    let flushed = !pending_indices.is_empty();
+    if let Some(&hosted_first_index) = pending_indices.first() {
+        let hosted_ids: HashSet<String> = pending_results
+            .iter()
+            .filter_map(tool_id)
+            .map(str::to_owned)
+            .collect();
+        let (head, tail) = messages.split_at_mut(turn_at + 1);
+        let answered: HashSet<&str> = tail.iter().filter_map(tool_id).collect();
+        let should_split = match &head[turn_at] {
+            ChatMessage::Assistant {
+                tool_calls: Some(calls),
+                ..
+            } => {
+                let mut counts: HashMap<&str, usize> = HashMap::new();
+                for call in calls {
+                    *counts.entry(call.id.as_str()).or_default() += 1;
+                }
+                let collision = hosted_ids
+                    .iter()
+                    .any(|id| counts.get(id.as_str()).copied() != Some(1));
+                let all_answered = calls.iter().all(|call| {
+                    hosted_ids.contains(&call.id) || answered.contains(call.id.as_str())
+                });
+                !collision && !all_answered
+            }
+            _ => false,
+        };
+        if should_split {
+            let mut hosted_turn = Vec::with_capacity(1 + pending_results.len());
+            let mut first_index = hosted_first_index;
+            if let ChatMessage::Assistant {
+                content,
+                reasoning,
+                tool_calls: Some(calls),
+                ..
+            } = &mut messages[turn_at]
+            {
+                let (hosted, kept): (Vec<_>, Vec<_>) = calls
+                    .drain(..)
+                    .partition(|call| hosted_ids.contains(&call.id));
+                *calls = kept;
+                for call in hosted {
+                    let args = call.function.arguments.unwrap_or_default();
+                    let msg = assistant_tool_call(&call.id, &call.function.name, None, args);
+                    push_chat_message(&mut hosted_turn, msg);
+                }
+                if let Some(ChatMessage::Assistant {
+                    content: hosted_content,
+                    reasoning: hosted_reasoning,
+                    ..
+                }) = hosted_turn.first_mut()
+                {
+                    if content.is_some() || reasoning.text.is_some() {
+                        *hosted_content = content.take();
+                        *hosted_reasoning = std::mem::take(reasoning);
+                        first_index = input_indices[turn_at];
+                        if let Some(call_index) = client_call_index {
+                            input_indices[turn_at] = Some(call_index);
+                        }
+                    }
+                }
+            }
+            hosted_turn.append(pending_results);
+            turn_at += hosted_turn.len();
+            let splice_at = turn_at - hosted_turn.len();
+            messages.splice(splice_at..splice_at, hosted_turn);
+            input_indices.splice(
+                splice_at..splice_at,
+                std::iter::once(first_index).chain(pending_indices.drain(..)),
+            );
+        } else {
+            messages.append(pending_results);
+            input_indices.append(pending_indices);
+        }
     }
-    let (hosted, kept): (Vec<_>, Vec<_>) = cs.drain(..).partition(|c| ids.remove(&c.id));
-    *cs = kept;
-    let mut turn = Vec::with_capacity(1 + pending.len());
-    for c in hosted {
-        let a = c.function.arguments.unwrap_or_default();
-        let m = assistant_tool_call(&c.id, &c.function.name, None, a);
-        push_chat_message(&mut turn, m);
+    match &messages[turn_at] {
+        ChatMessage::Assistant {
+            tool_calls: Some(calls),
+            ..
+        } if messages.len() > turn_at + 2 && calls.len() > 1 => {
+            let rank: HashMap<String, usize> = calls
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(slot, call)| (call.id.clone(), slot))
+                .collect();
+            let mut pairs: Vec<_> = messages
+                .drain(turn_at + 1..)
+                .zip(input_indices.drain(turn_at + 1..))
+                .collect();
+            pairs.sort_by_key(|(message, _)| {
+                tool_id(message)
+                    .and_then(|id| rank.get(id).copied())
+                    .unwrap_or(usize::MAX)
+            });
+            for (message, index) in pairs {
+                messages.push(message);
+                input_indices.push(index);
+            }
+        }
+        _ => {}
     }
-    if !turn.is_empty() {
-        turn.append(pending);
-        msgs.splice(at..at, turn);
-        idxs.splice(at..at, std::iter::once(idx).chain(p_idxs.drain(..)));
-    }
+    flushed
 }
 
 fn named_call(call_id: Option<&str>) -> Option<&str> {

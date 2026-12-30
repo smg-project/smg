@@ -614,23 +614,24 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
                 .expect("assistant message after deferred MCP flushes and closes turn");
         assert_eq!(
             after_deferred.messages.len(),
-            7,
+            8,
             "{model}: {:?}",
             after_deferred.messages
         );
-        assert_eq!(issued_call_ids(&after_deferred, 1), ["call_c", "mcp_a"]);
+        assert_eq!(issued_call_ids(&after_deferred, 1), ["mcp_a"]);
         assert_eq!(answered_call_id(&after_deferred, 2), "mcp_a");
+        assert_eq!(issued_call_ids(&after_deferred, 3), ["call_c"]);
         assert!(matches!(
-            &after_deferred.messages[3],
+            &after_deferred.messages[4],
             ChatMessage::Assistant {
                 content: Some(MessageContent::Text(text)),
                 ..
             } if text == "Later."
         ));
-        assert_eq!(issued_call_ids(&after_deferred, 3), ["mcp_b"]);
-        assert_eq!(answered_call_id(&after_deferred, 4), "mcp_b");
-        assert_eq!(issued_call_ids(&after_deferred, 5), ["mcp_d"]);
-        assert_eq!(answered_call_id(&after_deferred, 6), "mcp_d");
+        assert_eq!(issued_call_ids(&after_deferred, 4), ["mcp_b"]);
+        assert_eq!(answered_call_id(&after_deferred, 5), "mcp_b");
+        assert_eq!(issued_call_ids(&after_deferred, 6), ["mcp_d"]);
+        assert_eq!(answered_call_id(&after_deferred, 7), "mcp_d");
     }
 }
 
@@ -882,7 +883,7 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
         ),
         (
             vec![output("c1"), output("c2"), call("c3"), mcp("b")],
-            vec!["calls c3,b", "b"],
+            vec!["calls b", "b", "calls c3"],
         ),
         (
             vec![output("c1"), output("c2"), without_call_id],
@@ -905,23 +906,6 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
             .collect();
         assert_eq!(read, [answered.to_vec(), later].concat());
     }
-
-    // Partial client reply: missing c2 keeps hosted call/result separate so a does not take c2's slot.
-    let partial: Vec<_> = mixed.iter().cloned().chain([output("c1")]).collect();
-    let chat = responses_to_chat(&items_request("deepseek-v3.2", serde_json::json!(partial)))
-        .expect("partial reply converts");
-    let read: Vec<String> = chat.messages[1..]
-        .iter()
-        .map(|message| match message {
-            ChatMessage::Assistant { tool_calls, .. } => {
-                let ids: Vec<_> = tool_calls.iter().flatten().map(|call| &*call.id).collect();
-                format!("calls {}", ids.join(","))
-            }
-            ChatMessage::Tool { tool_call_id, .. } => tool_call_id.clone(),
-            _ => "user".to_string(),
-        })
-        .collect();
-    assert_eq!(read, ["calls a", "a", "calls c1,c2", "c1"]);
 
     // One-call template (#14932): text/user-image replay splits, client output image stays 400.
     let one_call = "{% for m in messages %}{% if m.tool_calls %}\
@@ -965,6 +949,163 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
     .unwrap_err()
     .to_string();
     assert!(refusal.contains("single tool-calls at once"), "{refusal}");
+}
+
+fn describe_turn_messages(messages: &[ChatMessage]) -> Vec<String> {
+    messages[1..]
+        .iter()
+        .map(|message| match message {
+            ChatMessage::Assistant { tool_calls, .. } => {
+                let ids: Vec<_> = tool_calls.iter().flatten().map(|call| &*call.id).collect();
+                format!("calls {}", ids.join(","))
+            }
+            ChatMessage::Tool { tool_call_id, .. } => tool_call_id.clone(),
+            _ => "user".to_string(),
+        })
+        .collect()
+}
+
+#[test]
+fn interrupting_user_after_mixed_turn_separates_hosted_calls_ahead_of_client_calls() {
+    let chat = responses_to_chat(&items_request(
+        "deepseek-v3.2",
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "c1", "name": "user_tool", "arguments": "{}"},
+            {"type": "mcp_call", "id": "a", "name": "search", "server_label": "wiki",
+             "arguments": "{}", "output": "a", "status": "completed"},
+            {"type": "message", "role": "user", "content": "interrupt"}
+        ]),
+    ))
+    .expect("interrupting user converts");
+    assert_eq!(
+        describe_turn_messages(&chat.messages),
+        ["calls a", "a", "calls c1", "user"]
+    );
+}
+
+#[test]
+fn partial_reply_with_preface_keeps_reasoning_and_text_on_the_first_split_assistant() {
+    let req = items_request(
+        "deepseek-v3.2",
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "think"}]},
+            {"type": "message", "id": "msg_1", "role": "assistant",
+             "content": [{"type": "output_text", "text": "I'll search", "annotations": []}]},
+            {"type": "function_call", "call_id": "c1", "name": "user_tool", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c2", "name": "user_tool", "arguments": "{}"},
+            {"type": "mcp_call", "id": "a", "name": "search", "server_label": "wiki",
+             "arguments": "{}", "output": "a", "status": "completed"},
+            {"type": "function_call_output", "call_id": "c1", "output": "c1"}
+        ]),
+    );
+    let indices: Vec<_> = (0..7).map(Some).collect();
+    let (chat, map) = responses_to_chat_mapped(&req, &indices, profile_of(&req)).expect("converts");
+    assert_eq!(
+        describe_turn_messages(&chat.messages),
+        ["calls a", "a", "calls c1,c2", "c1"]
+    );
+    assert_eq!(map, vec![Some(0), Some(1), Some(5), Some(3), Some(6)]);
+    assert!(matches!(
+        &chat.messages[1],
+        ChatMessage::Assistant {
+            content: Some(MessageContent::Text(text)),
+            reasoning,
+            ..
+        } if text == "I'll search" && reasoning.text.as_deref() == Some("think")
+    ));
+    assert!(matches!(
+        &chat.messages[3],
+        ChatMessage::Assistant {
+            content: None,
+            reasoning,
+            ..
+        } if reasoning.text.is_none()
+    ));
+}
+
+#[test]
+fn colliding_client_and_hosted_call_ids_stay_in_one_turn_and_are_refused() {
+    let input = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Hi"},
+        {"type": "function_call", "call_id": "dup", "name": "price", "arguments": "{}"},
+        {"type": "mcp_call", "id": "dup", "name": "mcp_search", "server_label": "wiki",
+         "arguments": "{}", "output": "from_mcp", "status": "completed"},
+        {"type": "function_call", "call_id": "c2", "name": "weather", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "dup", "output": "from_client"}
+    ]);
+    for model in ["gpt-4o", "deepseek-flash"] {
+        let err = responses_to_chat(&items_request(model, input.clone()))
+            .expect_err("colliding client/hosted call id must be refused")
+            .to_string();
+        assert_eq!(
+            err, "No tool call found for function call output with call_id 'dup'",
+            "{model}"
+        );
+    }
+    let generic = responses_to_chat(&items_request("deepseek-v3.2", input))
+        .expect("generic profile converts colliding turn unsplit");
+    assert_eq!(
+        describe_turn_messages(&generic.messages),
+        ["calls dup,dup,c2", "dup", "dup"]
+    );
+}
+
+#[test]
+fn out_of_order_client_outputs_align_to_call_order_for_idless_templates() {
+    let req = items_request(
+        "gpt-4o",
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "c1", "name": "first_fn", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c2", "name": "second_fn", "arguments": "{}"},
+            {"type": "mcp_call", "id": "a", "name": "search", "server_label": "wiki",
+             "arguments": "{}", "output": "from_a", "status": "completed"},
+            {"type": "function_call_output", "call_id": "c2", "output": "from_c2"},
+            {"type": "function_call_output", "call_id": "c1", "output": "from_c1"}
+        ]),
+    );
+    let indices: Vec<_> = (0..6).map(Some).collect();
+    let (chat, map) = responses_to_chat_mapped(&req, &indices, profile_of(&req)).expect("converts");
+    assert_eq!(
+        describe_turn_messages(&chat.messages),
+        ["calls c1,c2,a", "c1", "c2", "a"]
+    );
+    assert_eq!(map, vec![Some(0), Some(1), Some(5), Some(4), Some(3)]);
+    let idless = "{% for m in messages %}{% if m.tool_calls %}\
+        {% for c in m.tool_calls %}<call>{{ c.function.name }}</call>{% endfor %}\
+        {% elif m.role == 'tool' %}<tool_output>{{ m.content }}</tool_output>\
+        {% else %}<{{ m.role }}>{{ m.content }}{% endif %}{% endfor %}";
+    let mut tok = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
+    tok.set_chat_template(idless.to_string()).unwrap();
+    let rendered = process_chat_messages(&chat, &tok, None).unwrap().text;
+    assert_eq!(
+        rendered,
+        "<user>Hi<call>first_fn</call><call>second_fn</call><call>search</call>\
+         <tool_output>from_c1</tool_output><tool_output>from_c2</tool_output>\
+         <tool_output>from_a</tool_output>"
+    );
+
+    // Interleaved [c1, mcp(a), c2] with out-of-order outputs also aligns all results to call order.
+    let interleaved = responses_to_chat(&items_request(
+        "gpt-4o",
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "c1", "name": "first_fn", "arguments": "{}"},
+            {"type": "mcp_call", "id": "a", "name": "search", "server_label": "wiki",
+             "arguments": "{}", "output": "from_a", "status": "completed"},
+            {"type": "function_call", "call_id": "c2", "name": "second_fn", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c2", "output": "from_c2"},
+            {"type": "function_call_output", "call_id": "c1", "output": "from_c1"}
+        ]),
+    ))
+    .expect("interleaved continuation converts");
+    assert_eq!(
+        describe_turn_messages(&interleaved.messages),
+        ["calls c1,a,c2", "c1", "a", "c2"]
+    );
 }
 
 #[test]
@@ -1023,16 +1164,14 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
             ]),
         ))
         .expect("reasoning flushes pending MCP result and closes client call");
-        assert_eq!(with_reasoning_boundary.messages.len(), 7, "{model}");
-        assert_eq!(
-            issued_call_ids(&with_reasoning_boundary, 1),
-            ["call_c", "mcp_a"]
-        );
+        assert_eq!(with_reasoning_boundary.messages.len(), 8, "{model}");
+        assert_eq!(issued_call_ids(&with_reasoning_boundary, 1), ["mcp_a"]);
         assert_eq!(answered_call_id(&with_reasoning_boundary, 2), "mcp_a");
-        assert_eq!(issued_call_ids(&with_reasoning_boundary, 3), ["mcp_b"]);
-        assert_eq!(answered_call_id(&with_reasoning_boundary, 4), "mcp_b");
-        assert_eq!(issued_call_ids(&with_reasoning_boundary, 5), ["mcp_d"]);
-        assert_eq!(answered_call_id(&with_reasoning_boundary, 6), "mcp_d");
+        assert_eq!(issued_call_ids(&with_reasoning_boundary, 3), ["call_c"]);
+        assert_eq!(issued_call_ids(&with_reasoning_boundary, 4), ["mcp_b"]);
+        assert_eq!(answered_call_id(&with_reasoning_boundary, 5), "mcp_b");
+        assert_eq!(issued_call_ids(&with_reasoning_boundary, 6), ["mcp_d"]);
+        assert_eq!(answered_call_id(&with_reasoning_boundary, 7), "mcp_d");
     }
 
     let turn_0 = items_request(
@@ -1067,7 +1206,7 @@ fn pending_mcp_results_flush_at_turn_boundaries_and_single_calls_stay_unchanged(
         profile_of(&turn_0),
     )
     .expect("turn 0 converts");
-    assert_eq!(indices_0, vec![Some(0), Some(1), Some(2)]);
+    assert_eq!(indices_0, vec![Some(0), Some(2), Some(2), Some(1)]);
     folded.take_back(Arc::new(sent_0), Arc::new(indices_0));
     let incremental =
         responses_to_chat_in_tool_loop(&turn_1, &[], &mut folded).expect("turn 1 converts");

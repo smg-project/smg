@@ -479,7 +479,7 @@ fn responses_to_chat_mapped_tracks_deferred_mcp_results_and_folded_turns() {
     )
     .expect("converts");
     assert_eq!(chat_tail.messages.len(), idx_tail.len());
-    assert_eq!(idx_tail, vec![Some(0), Some(1), Some(3)]);
+    assert_eq!(idx_tail, vec![Some(0), Some(3), Some(3), Some(1)]);
 
     let turn_0: ResponsesRequest = serde_json::from_value(json!({
         "model": "custom-v32",
@@ -973,10 +973,10 @@ async fn responses_end_of_input_deferred_mcp_flush_and_mcp_loops_translate_indic
             "input": [
                 {"type": "message", "role": "user", "content": "hi"},
                 fn_call("client_1"),
-                fn_call("client_2"),
+                fn_call("dup"),
                 {
                     "type": "mcp_call",
-                    "id": "mcp_1",
+                    "id": "dup",
                     "server_label": "srv",
                     "name": "search",
                     "arguments": "{}",
