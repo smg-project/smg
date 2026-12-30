@@ -622,9 +622,9 @@ async fn a_held_http_pair_token_count_keeps_its_retry_beside_full_regular_worker
     assert!(ask(&registry, &policies, RoutingPool::HttpPrefill, Some(&hold)).is_some());
 }
 
-/// Real `Gateway::from_config` in multi-router mode (`enable_igw: true`, set by `--enable-igw`,
-/// `--service-discovery`, or `--discovery-provider`) always mounts `HTTP_PD`, so `pools_of` hands
-/// no list for any model and waiting requests keep the once-a-second unlisted fallback.
+/// Real `Gateway::from_config` in multi-router mode (`enable_igw: true`, set by `--enable-igw`
+/// or at start for discovery or `--grand-central-address` outside providers and SGLang EPD)
+/// always mounts `HTTP_PD`, so `pools_of` hands no list and waiters keep the 1 s fallback.
 #[tokio::test]
 async fn from_config_in_multi_router_mode_hands_no_list_because_http_pd_is_mounted() {
     let mut router_config = RouterConfig {
