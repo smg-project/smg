@@ -112,6 +112,8 @@ fn answer_message(answer: &Value) -> Result<InputMessage, Refusal> {
         Refusal::NotFound(format!("a stored answer's content is no input: {error}"))
     })?;
     Ok(InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::Assistant,
         content: InputContent::Blocks(blocks),
     })

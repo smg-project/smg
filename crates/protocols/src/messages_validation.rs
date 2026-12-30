@@ -85,7 +85,11 @@ fn validate_thinking_budget(
     req: &CreateMessageRequest,
     betas: MessagesBetas,
 ) -> Result<(), ValidationError> {
-    let Some(ThinkingConfig::Enabled { budget_tokens, .. }) = &req.thinking else {
+    let Some(ThinkingConfig::Enabled {
+        budget_tokens: Some(budget_tokens),
+        ..
+    }) = &req.thinking
+    else {
         return Ok(());
     };
     if betas.interleaved_thinking() || *budget_tokens < req.max_tokens {
@@ -375,6 +379,14 @@ fn validate_message_contents<const CHECK_PAIRING: bool>(
                         InputContentBlock::ToolResult(result)
                             if CHECK_PAIRING
                                 && !is_assistant
+                                && result.status
+                                    == Some(crate::messages::ToolResultStatus::Running) =>
+                        {
+                            slow_start = 0;
+                        }
+                        InputContentBlock::ToolResult(result)
+                            if CHECK_PAIRING
+                                && !is_assistant
                                 && phase != PairPhase::UserMany
                                 && slow_start == usize::MAX =>
                         {
@@ -614,6 +626,7 @@ fn validate_tool_pairing(
 ) -> Result<(), ValidationError> {
     let slice = messages.get(..end_pos).unwrap_or(messages);
     let mut pending_turn: Option<(usize, &[InputMessage])> = None;
+    let mut running: HashSet<&str> = HashSet::new();
     let mut pos = start_pos;
     while let Some((role, start, turn)) = next_turn(slice, pos) {
         pos = start + turn.len();
@@ -639,6 +652,15 @@ fn validate_tool_pairing(
                             continue;
                         };
                         let id = result.tool_use_id.as_str();
+                        // Only an earlier running result may reopen a previously
+                        // answered id. The first report still needs a matching call.
+                        let continuing = running.remove(id);
+                        if result.status == Some(crate::messages::ToolResultStatus::Running) {
+                            running.insert(id);
+                        }
+                        if continuing {
+                            continue;
+                        }
                         #[cfg(test)]
                         count_pending_ids_read(1);
                         match pending.mark_answered(id) {
@@ -718,7 +740,7 @@ fn tool_name(tool: &Tool) -> Option<&str> {
         Tool::Bash(tool) => Some(&tool.name),
         Tool::TextEditor(tool) => Some(&tool.name),
         Tool::WebSearch(tool) => Some(&tool.name),
-        Tool::McpToolset(_) => None,
+        Tool::McpToolset(_) | Tool::BuiltinToolset(_) => None,
     }
 }
 
@@ -829,13 +851,14 @@ fn validate_output_format(req: &CreateMessageRequest) -> Result<(), ValidationEr
 #[inline(never)]
 fn validate_thinking(req: &CreateMessageRequest) -> Result<(), ValidationError> {
     match &req.thinking {
-        Some(ThinkingConfig::Enabled { budget_tokens, .. }) if *budget_tokens < 1024 => {
-            Err(invalid(
-                "thinking_budget_too_small",
-                "thinking.enabled.budget_tokens: Input should be greater than or equal to 1024"
-                    .to_owned(),
-            ))
-        }
+        Some(ThinkingConfig::Enabled {
+            budget_tokens: Some(budget_tokens),
+            ..
+        }) if *budget_tokens < 1024 => Err(invalid(
+            "thinking_budget_too_small",
+            "thinking.enabled.budget_tokens: Input should be greater than or equal to 1024"
+                .to_owned(),
+        )),
         Some(ThinkingConfig::BetweenTools { other }) if !other.is_empty() => {
             let mut fields: Vec<&str> = other.keys().map(String::as_str).collect();
             fields.sort_unstable();

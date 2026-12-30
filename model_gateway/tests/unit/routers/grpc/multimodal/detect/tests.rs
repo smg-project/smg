@@ -259,8 +259,11 @@ fn the_plan_shares_the_request_image_text() {
 fn the_plan_shares_a_messages_base64_image_text() {
     let payload = "A".repeat(4096);
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::Blocks(vec![InputContentBlock::Image(ImageBlock {
+            transformations: None,
             source: ImageSource::Base64 {
                 media_type: "image/png".to_string(),
                 data: payload.into(),
@@ -309,15 +312,19 @@ fn test_parse_detail() {
 #[test]
 fn media_plan_messages_leaves_a_file_image_out() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::Blocks(vec![
             InputContentBlock::Image(ImageBlock {
+                transformations: None,
                 source: ImageSource::File {
                     file_id: "file_1".to_string(),
                 },
                 cache_control: None,
             }),
             InputContentBlock::Image(ImageBlock {
+                transformations: None,
                 source: ImageSource::Url {
                     url: "https://example.com/chart.png".to_string().into(),
                 },
@@ -337,6 +344,7 @@ fn media_plan_messages_counts_images_inside_tool_results() {
     };
 
     let image = |data: &str| ImageBlock {
+        transformations: None,
         source: ImageSource::Base64 {
             media_type: "image/png".to_string(),
             data: data.to_string().into(),
@@ -344,9 +352,13 @@ fn media_plan_messages_counts_images_inside_tool_results() {
         cache_control: None,
     };
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::Blocks(vec![
             InputContentBlock::ToolResult(ToolResultBlock {
+                status: None,
+                toolset_name: None,
                 tool_use_id: "tu_1".to_string(),
                 content: Some(ToolResultContent::Blocks(vec![
                     ToolResultContentBlock::Text(TextBlock {
@@ -382,8 +394,12 @@ fn media_plan_messages_ignores_text_only_tool_results() {
     use openai_protocol::messages::{ToolResultBlock, ToolResultContent};
 
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::Blocks(vec![InputContentBlock::ToolResult(ToolResultBlock {
+            status: None,
+            toolset_name: None,
             tool_use_id: "tu_1".to_string(),
             content: Some(ToolResultContent::String("4".to_string())),
             is_error: None,
@@ -397,8 +413,11 @@ fn media_plan_messages_ignores_text_only_tool_results() {
 #[test]
 fn a_media_type_with_a_comma_keeps_the_data_url_form() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::Blocks(vec![InputContentBlock::Image(ImageBlock {
+            transformations: None,
             source: ImageSource::Base64 {
                 media_type: "image/png,x".to_string(),
                 data: "AAAA".to_string().into(),

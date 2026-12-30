@@ -617,12 +617,15 @@ pub(crate) mod fast_json {
 
         fn opt_cc(&mut self, s: &mut u8, b: u8, d: usize) -> Option<Option<CacheControl>> {
             mark(s, b)?;
-            self.lit(r#"{"type":"ephemeral"}"#, Some(CacheControl::Ephemeral))
-                .or_else(|| self.lit("null", None))
-                .or_else(|| {
-                    self.2 = NO_DEFER;
-                    self.resume(d, stream_one::<StrictCc>).map(|v| v.0)
-                })
+            self.lit(
+                r#"{"type":"ephemeral"}"#,
+                Some(CacheControl::Ephemeral { ttl: None }),
+            )
+            .or_else(|| self.lit("null", None))
+            .or_else(|| {
+                self.2 = NO_DEFER;
+                self.resume(d, stream_one::<StrictCc>).map(|v| v.0)
+            })
         }
 
         fn read_text(&mut self, mut text: Option<String>, d: usize) -> Option<TextBlock> {
@@ -697,6 +700,8 @@ pub(crate) mod fast_json {
                         name: name?,
                         input: input?,
                         cache_control: cc,
+                        caller: None,
+                        toolset_name: None,
                     }))
                 }
                 "tool_result" => {
@@ -731,6 +736,8 @@ pub(crate) mod fast_json {
                         content: body,
                         is_error: e,
                         cache_control: cc,
+                        status: None,
+                        toolset_name: None,
                     }))
                 }
                 "thinking" => {
@@ -783,7 +790,15 @@ pub(crate) mod fast_json {
                 write_fresh_field(m, Vec::with_capacity(cap));
             }
             let content = InputContent::Blocks(blocks);
-            push_input_message(m, InputMessage { role, content });
+            push_input_message(
+                m,
+                InputMessage {
+                    role,
+                    content,
+                    output_config: None,
+                    clear_at: None,
+                },
+            );
             Some(())
         }
 
@@ -813,7 +828,15 @@ pub(crate) mod fast_json {
             self.skip_ws();
             self.0 = self.0.strip_prefix('}')?;
             let content = InputContent::String(s);
-            push_input_message(messages, InputMessage { role, content });
+            push_input_message(
+                messages,
+                InputMessage {
+                    role,
+                    content,
+                    output_config: None,
+                    clear_at: None,
+                },
+            );
             Some(())
         }
 
@@ -1607,7 +1630,8 @@ fn joined_text(
                                         }
                                         ToolResultContentBlock::Text(_)
                                         | ToolResultContentBlock::SearchResult(_)
-                                        | ToolResultContentBlock::ToolReference(_) => {}
+                                        | ToolResultContentBlock::ToolReference(_)
+                                        | ToolResultContentBlock::BrowserState(_) => {}
                                     }
                                 }
                             }
@@ -1688,7 +1712,7 @@ fn fold_document_block(state: u64, doc: &DocumentBlock, budget: &mut usize) -> u
             let state = fold_capped(state, media_type, budget, cap);
             fold_sampled(state, data, budget)
         }
-        DocumentSource::Text { data } => fold_sampled(fnv1a(state, b"doc_text"), data, budget),
+        DocumentSource::Text { data, .. } => fold_sampled(fnv1a(state, b"doc_text"), data, budget),
         DocumentSource::Url { url } => fold_sampled(fnv1a(state, b"doc_url"), url, budget),
         DocumentSource::File { file_id } => {
             fold_sampled(fnv1a(state, b"doc_file"), file_id, budget)
@@ -1754,6 +1778,8 @@ impl Tool {
             Self::Bash(tool) => tool.name == name,
             Self::TextEditor(tool) => tool.name == name,
             Self::WebSearch(tool) => tool.name == name,
+            // The provider resolves toolset member names from its own catalog.
+            Self::BuiltinToolset(_) => true,
             Self::McpToolset(toolset) => {
                 let default_enabled = toolset
                     .default_config
@@ -1793,9 +1819,32 @@ fn validate_message_request(req: &CreateMessageRequest) -> Result<(), validator:
     }
 
     let has_tools = req.tools.as_ref().is_some_and(|tools| !tools.is_empty());
+    // An inline tool definition can supply a tool without a top-level list.
+    // Scan history only if the normal lookup would reject the choice.
+    let inline_tool = |name: Option<&str>| {
+        req.messages.iter().any(|message| {
+            let InputContent::Blocks(blocks) = &message.content else {
+                return false;
+            };
+            blocks.iter().any(|block| {
+                let InputContentBlock::ToolAddition(addition) = block else {
+                    return false;
+                };
+                let Some(tool) = addition.get("tool") else {
+                    return false;
+                };
+                let definition = tool.get("definition").unwrap_or(tool);
+                name.is_none_or(|name| {
+                    definition.get("name").and_then(Value::as_str) == Some(name)
+                        || definition.get("mcp_server_name").is_some()
+                        || definition.get("server_name").is_some()
+                })
+            })
+        })
+    };
     let requires_tools = !matches!(tool_choice, ToolChoice::None);
 
-    if requires_tools && !has_tools {
+    if requires_tools && !has_tools && !inline_tool(None) {
         return Err(invalid(
             "tool_choice_requires_tools",
             "Invalid value for 'tool_choice': 'tool_choice' is only allowed when 'tools' are specified.",
@@ -1808,7 +1857,7 @@ fn validate_message_request(req: &CreateMessageRequest) -> Result<(), validator:
             .as_ref()
             .is_some_and(|tools| tools.iter().any(|tool| tool.matches_tool_choice_name(name)));
 
-        if !tool_exists {
+        if !tool_exists && !inline_tool(Some(name)) {
             return Err(invalid(
                 "tool_choice_tool_not_found",
                 format!("Invalid value for 'tool_choice': tool '{name}' not found in 'tools'."),
@@ -1909,16 +1958,82 @@ pub enum SystemContentBlock {
     Text(TextBlock),
 }
 
-/// A single input message in a conversation: a role and content, nothing
-/// else (the public API refuses any other field).
+/// How long an inline system message remains active.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClearAt {
+    Never,
+    NextUserMessage,
+}
+
+/// A system turn can change effort independently of the request's output format.
+#[serde_with::skip_serializing_none]
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct MessageOutputConfig {
+    pub effort: Option<String>,
+}
+
+/// A single input message in a conversation.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InputMessage {
-    /// The role of the message sender (user or assistant)
+    /// The role of the message sender
     pub role: Role,
 
     /// The content of the message
     pub content: InputContent,
+
+    pub output_config: Option<Box<MessageOutputConfig>>,
+    pub clear_at: Option<ClearAt>,
+}
+
+impl<'de> Deserialize<'de> for InputMessage {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Omitted content is allowed for an effort-only turn. Explicit null
+        // still goes through the normal content type check.
+        fn present_content<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<InputContent>, D::Error> {
+            InputContent::deserialize(d).map(Some)
+        }
+
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields, rename = "InputMessage")]
+        struct WireMessage {
+            role: Role,
+            #[serde(default, deserialize_with = "present_content")]
+            content: Option<InputContent>,
+            output_config: Option<Box<MessageOutputConfig>>,
+            clear_at: Option<ClearAt>,
+        }
+
+        let WireMessage {
+            role,
+            content,
+            output_config,
+            clear_at,
+        } = WireMessage::deserialize(deserializer)?;
+        if role != Role::System && (output_config.is_some() || clear_at.is_some()) {
+            return Err(de::Error::custom(
+                "output_config and clear_at require a system message",
+            ));
+        }
+        // An effort-only system turn is equivalent to an empty block list.
+        let content = match content {
+            Some(content) => content,
+            None if output_config.as_ref().is_some_and(|c| c.effort.is_some()) => {
+                InputContent::Blocks(Vec::new())
+            }
+            None => return Err(de::Error::missing_field("content")),
+        };
+        Ok(Self {
+            role,
+            content,
+            output_config,
+            clear_at,
+        })
+    }
 }
 
 /// Role of a message sender
@@ -2416,7 +2531,8 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
             }
             HotBlockTag::ToolUse => {
                 use ToolUseField as Tu;
-                let (mut id, mut name, mut input, mut cc) = (None, None, None, None);
+                let (mut id, mut name, mut input, mut cc, mut caller, mut toolset_name) =
+                    (None, None, None, None, None, None);
                 while let Some(f) = m.next_key_seed(TaggedKey(ToolUseKeySeed))? {
                     match f {
                         Tu::Id => read_field(&mut id, &mut m, "id")?,
@@ -2430,6 +2546,10 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
                         Tu::CacheControl => {
                             read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
                         }
+                        Tu::Caller => read_field(&mut caller, &mut m, "caller")?,
+                        Tu::ToolsetName => {
+                            read_field(&mut toolset_name, &mut m, "toolset_name")?;
+                        }
                         Tu::Ignore => read_checked_ignored(&mut m)?,
                     }
                 }
@@ -2440,12 +2560,15 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
                         name: name.ok_or_else(|| block_missing("name"))?,
                         input: input.ok_or_else(|| block_missing("input"))?,
                         cache_control: cc.flatten(),
+                        caller: caller.flatten(),
+                        toolset_name: toolset_name.flatten(),
                     },
                 );
             }
             HotBlockTag::ToolResult => {
                 use ToolResultField as Tr;
-                let (mut uid, mut c, mut err, mut cc) = (None, None, None, None);
+                let (mut uid, mut c, mut err, mut cc, mut status, mut toolset_name) =
+                    (None, None, None, None, None, None);
                 while let Some(f) = m.next_key_seed(TaggedKey(ToolResultKeySeed))? {
                     match f {
                         Tr::ToolUseId => read_field(&mut uid, &mut m, "tool_use_id")?,
@@ -2459,6 +2582,10 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
                         Tr::CacheControl => {
                             read_strict_seed(&mut cc, &mut m, PhantomData, "cache_control")?;
                         }
+                        Tr::Status => read_field(&mut status, &mut m, "status")?,
+                        Tr::ToolsetName => {
+                            read_field(&mut toolset_name, &mut m, "toolset_name")?;
+                        }
                         Tr::Ignore => read_checked_ignored(&mut m)?,
                     }
                 }
@@ -2469,6 +2596,8 @@ impl<'de> Visitor<'de> for PushInputBlock<'_, 'de> {
                         content: c.flatten(),
                         is_error: err.flatten(),
                         cache_control: cc.flatten(),
+                        status: status.flatten(),
+                        toolset_name: toolset_name.flatten(),
                     },
                 );
             }
@@ -2576,6 +2705,13 @@ pub enum InputContentBlock {
     /// Container upload block: a file the request hands the code execution
     /// container
     ContainerUpload(ContainerUploadParam),
+    /// Provider-owned replay blocks preserved verbatim
+    Compaction(Map<String, Value>),
+    Fallback(Map<String, Value>),
+    AdvisorToolResult(ServerToolResultBlock),
+    McpToolListing(Map<String, Value>),
+    ToolAddition(Map<String, Value>),
+    ToolRemoval(Map<String, Value>),
 }
 }
 
@@ -2791,6 +2927,9 @@ pub struct ImageBlock {
     /// Cache control for this block
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transformations: Option<Box<Value>>,
 }
 
 /// Image source (base64, URL, or a file uploaded through the public API's
@@ -2851,27 +2990,40 @@ macro_rules! none_seed {
 #[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DocumentSource {
-    Base64 { media_type: String, data: String },
-    Text { data: String },
-    Url { url: String },
-    Content { content: DocumentContent },
-    File { file_id: String },
+    Base64 {
+        media_type: String,
+        data: String,
+    },
+    Text {
+        data: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        media_type: Option<String>,
+    },
+    Url {
+        url: String,
+    },
+    Content {
+        content: DocumentContent,
+    },
+    File {
+        file_id: String,
+    },
 }
 
 direct_de!(
     "type", DocumentSource, "DocumentSource", "internally tagged enum DocumentSource",
-    #[serde(tag = "type", rename_all = "snake_case")] enum { Base64 { media_type: String, data: String }, Text { data: String }, Url { url: String }, Content { content: DocumentContent }, File { file_id: String }, },
+    #[serde(tag = "type", rename_all = "snake_case")] enum { Base64 { media_type: String, data: String }, Text { data: String, #[serde(default)] media_type: Option<String> }, Url { url: String }, Content { content: DocumentContent }, File { file_id: String }, },
     {
         fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> {
             use DocumentSource as S; #[derive(Deserialize)] #[serde(variant_identifier, rename_all = "snake_case")] enum K { Base64, Text, Url, Content, File }
-            let out = match s.next_element::<K>()?.ok_or_else(|| de::Error::missing_field("type"))? { K::Base64 => S::Base64 { media_type: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?, data: s.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))? }, K::Text => S::Text { data: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? }, K::Url => S::Url { url: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? }, K::Content => S::Content { content: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? }, K::File => S::File { file_id: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? } };
+            let out = match s.next_element::<K>()?.ok_or_else(|| de::Error::missing_field("type"))? { K::Base64 => S::Base64 { media_type: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?, data: s.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))? }, K::Text => S::Text { data: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?, media_type: s.next_element()?.unwrap_or(None) }, K::Url => S::Url { url: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? }, K::Content => S::Content { content: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? }, K::File => S::File { file_id: s.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))? } };
             if s.next_element_seed(crate::kind_read::Checked)?.is_some() { return Err(de::Error::custom("unexpected extra")); } Ok(out)
         }
         fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
             use crate::kind_read::Held; use DocumentSource as S; #[derive(Clone, Copy, PartialEq, Eq, Deserialize)] #[serde(variant_identifier, rename_all = "snake_case")] enum K { Base64, Text, Url, Content, File }
             let (mut k, mut mt, mut d, mut u, mut c, mut ch, mut f) = (None, None, None, None, None, None, None);
-            while let Some(key) = m.next_key_seed(crate::kind_read::KEY)? { match key.as_ref() { "type" if k.is_none() => k = Some(m.next_value::<K>()?), "type" => return Err(de::Error::duplicate_field("type")), "media_type" if matches!(k, None | Some(K::Base64)) => direct_de!(@hold m, mt), "data" if matches!(k, None | Some(K::Base64 | K::Text)) => direct_de!(@hold m, d), "url" if matches!(k, None | Some(K::Url)) => direct_de!(@hold m, u), "file_id" if matches!(k, None | Some(K::File)) => direct_de!(@hold m, f), "content" if k == Some(K::Content) => { if c.is_some() || ch.is_some() { return Err(de::Error::duplicate_field("content")); } c = Some(m.next_value::<DocumentContent>()?); } "content" if k.is_none() => direct_de!(@hold m, ch), _ => { m.next_value::<de::IgnoredAny>()?; } } }
-            Ok(match k.ok_or_else(|| de::Error::missing_field("type"))? { K::Base64 => S::Base64 { media_type: direct_de!(@req_str mt, "media_type")?, data: direct_de!(@req_str d, "data")? }, K::Text => S::Text { data: direct_de!(@req_str d, "data")? }, K::Url => S::Url { url: direct_de!(@req_str u, "url")? }, K::File => S::File { file_id: direct_de!(@req_str f, "file_id")? }, K::Content => S::Content { content: match (c, ch) { (Some(v), None) => v, (None, Some(Some(Held::Str(s)))) => DocumentContent::String(s.into_owned()), (None, Some(Some(Held::Seq(v)))) => DocumentContent::Blocks(crate::kind_read::list_nested(de::IntoDeserializer::into_deserializer(Held::Seq(v)))?), (None, Some(None)) => return Err(de::Error::duplicate_field("content")), (None, Some(Some(_))) => return Err(de::Error::custom("expected string or block list")), _ => return Err(de::Error::missing_field("content")) } } })
+            while let Some(key) = m.next_key_seed(crate::kind_read::KEY)? { match key.as_ref() { "type" if k.is_none() => k = Some(m.next_value::<K>()?), "type" => return Err(de::Error::duplicate_field("type")), "media_type" if matches!(k, None | Some(K::Base64 | K::Text)) => direct_de!(@hold m, mt), "data" if matches!(k, None | Some(K::Base64 | K::Text)) => direct_de!(@hold m, d), "url" if matches!(k, None | Some(K::Url)) => direct_de!(@hold m, u), "file_id" if matches!(k, None | Some(K::File)) => direct_de!(@hold m, f), "content" if k == Some(K::Content) => { if c.is_some() || ch.is_some() { return Err(de::Error::duplicate_field("content")); } c = Some(m.next_value::<DocumentContent>()?); } "content" if k.is_none() => direct_de!(@hold m, ch), _ => { m.next_value::<de::IgnoredAny>()?; } } }
+            Ok(match k.ok_or_else(|| de::Error::missing_field("type"))? { K::Base64 => S::Base64 { media_type: direct_de!(@req_str mt, "media_type")?, data: direct_de!(@req_str d, "data")? }, K::Text => S::Text { data: direct_de!(@req_str d, "data")?, media_type: match mt { None | Some(Some(Held::Null)) => None, Some(Some(Held::Str(v))) => Some(v.into_owned()), Some(None) => return Err(de::Error::duplicate_field("media_type")), Some(Some(_)) => return Err(de::Error::custom("expected string for media_type")) } }, K::Url => S::Url { url: direct_de!(@req_str u, "url")? }, K::File => S::File { file_id: direct_de!(@req_str f, "file_id")? }, K::Content => S::Content { content: match (c, ch) { (Some(v), None) => v, (None, Some(Some(Held::Str(s)))) => DocumentContent::String(s.into_owned()), (None, Some(Some(Held::Seq(v)))) => DocumentContent::Blocks(crate::kind_read::list_nested(de::IntoDeserializer::into_deserializer(Held::Seq(v)))?), (None, Some(None)) => return Err(de::Error::duplicate_field("content")), (None, Some(Some(_))) => return Err(de::Error::custom("expected string or block list")), _ => return Err(de::Error::missing_field("content")) } } })
         }
     }
 );
@@ -2911,6 +3063,12 @@ pub struct ToolUseBlock {
     /// Cache control for this block
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<Box<ToolUseCaller>>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toolset_name: Option<String>,
 }
 
 const _: fn(&ToolUseBlock) = |b| {
@@ -2919,6 +3077,8 @@ const _: fn(&ToolUseBlock) = |b| {
         name,
         input,
         cache_control: _,
+        caller: _,
+        toolset_name: _,
     } = b;
     let _: (&String, &String, &Value) = (id, name, input);
 };
@@ -2928,11 +3088,20 @@ block_key_seed!(ToolUseKeySeed -> ToolUseField {
     1: "name" => Name,
     2: "input" => Input,
     3: "cache_control" => CacheControl,
+    4: "caller" => Caller,
+    5: "toolset_name" => ToolsetName,
 });
 
 impl<'de> Deserialize<'de> for ToolUseBlock {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        const FIELDS: &[&str] = &["id", "name", "input", "cache_control"];
+        const FIELDS: &[&str] = &[
+            "id",
+            "name",
+            "input",
+            "cache_control",
+            "caller",
+            "toolset_name",
+        ];
         struct ToolUseBlockVisitor;
 
         impl<'de> Visitor<'de> for ToolUseBlockVisitor {
@@ -2945,22 +3114,30 @@ impl<'de> Deserialize<'de> for ToolUseBlock {
             #[inline(never)]
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ToolUseBlock, A::Error> {
                 let id = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(0, &"struct ToolUseBlock with 4 elements")
+                    de::Error::invalid_length(0, &"struct ToolUseBlock with 6 elements")
                 })?;
                 let name = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(1, &"struct ToolUseBlock with 4 elements")
+                    de::Error::invalid_length(1, &"struct ToolUseBlock with 6 elements")
                 })?;
                 let input = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(2, &"struct ToolUseBlock with 4 elements")
+                    de::Error::invalid_length(2, &"struct ToolUseBlock with 6 elements")
                 })?;
                 let cache_control = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(3, &"struct ToolUseBlock with 4 elements")
+                    de::Error::invalid_length(3, &"struct ToolUseBlock with 6 elements")
+                })?;
+                let caller = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(4, &"struct ToolUseBlock with 6 elements")
+                })?;
+                let toolset_name = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(5, &"struct ToolUseBlock with 6 elements")
                 })?;
                 Ok(ToolUseBlock {
                     id,
                     name,
                     input,
                     cache_control,
+                    caller,
+                    toolset_name,
                 })
             }
 
@@ -2968,11 +3145,13 @@ impl<'de> Deserialize<'de> for ToolUseBlock {
                 self,
                 mut map: A,
             ) -> Result<ToolUseBlock, A::Error> {
-                let mut seen_cc = false;
+                let mut seen = 0u8;
                 let mut id = None;
                 let mut name = None;
                 let mut input = None;
                 let mut cache_control = None;
+                let mut caller = None;
+                let mut toolset_name = None;
 
                 while let Some(field) = map.next_key_seed(ToolUseKeySeed)? {
                     match field {
@@ -2995,11 +3174,25 @@ impl<'de> Deserialize<'de> for ToolUseBlock {
                             input = Some(map.next_value()?);
                         }
                         ToolUseField::CacheControl => {
-                            if seen_cc {
+                            if seen & 1 != 0 {
                                 return Err(block_dup("cache_control"));
                             }
-                            seen_cc = true;
+                            seen |= 1;
                             cache_control = map.next_value()?;
+                        }
+                        ToolUseField::Caller => {
+                            if seen & 2 != 0 {
+                                return Err(block_dup("caller"));
+                            }
+                            seen |= 2;
+                            caller = map.next_value()?;
+                        }
+                        ToolUseField::ToolsetName => {
+                            if seen & 4 != 0 {
+                                return Err(block_dup("toolset_name"));
+                            }
+                            seen |= 4;
+                            toolset_name = map.next_value()?;
                         }
                         ToolUseField::Ignore => {
                             map.next_value::<de::IgnoredAny>()?;
@@ -3012,12 +3205,23 @@ impl<'de> Deserialize<'de> for ToolUseBlock {
                     name: name.ok_or_else(|| block_missing("name"))?,
                     input: input.ok_or_else(|| block_missing("input"))?,
                     cache_control,
+                    caller,
+                    toolset_name,
                 })
             }
         }
 
         deserializer.deserialize_struct("ToolUseBlock", FIELDS, ToolUseBlockVisitor)
     }
+}
+
+/// A running call can produce further results in later user turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolResultStatus {
+    Running,
+    Completed,
+    Failed,
 }
 
 /// Tool result block (in user messages)
@@ -3035,6 +3239,10 @@ pub struct ToolResultBlock {
 
     /// Cache control for this block
     pub cache_control: Option<CacheControl>,
+
+    pub status: Option<ToolResultStatus>,
+
+    pub toolset_name: Option<String>,
 }
 
 const _: fn(&ToolResultBlock) = |b| {
@@ -3043,6 +3251,8 @@ const _: fn(&ToolResultBlock) = |b| {
         content: _,
         is_error,
         cache_control: _,
+        status: _,
+        toolset_name: _,
     } = b;
     let _: (&String, &Option<bool>) = (tool_use_id, is_error);
 };
@@ -3052,11 +3262,20 @@ block_key_seed!(ToolResultKeySeed -> ToolResultField {
     1: "content" => Content,
     2: "is_error" => IsError,
     3: "cache_control" => CacheControl,
+    4: "status" => Status,
+    5: "toolset_name" => ToolsetName,
 });
 
 impl<'de> Deserialize<'de> for ToolResultBlock {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        const FIELDS: &[&str] = &["tool_use_id", "content", "is_error", "cache_control"];
+        const FIELDS: &[&str] = &[
+            "tool_use_id",
+            "content",
+            "is_error",
+            "cache_control",
+            "status",
+            "toolset_name",
+        ];
         struct ToolResultBlockVisitor;
 
         impl<'de> Visitor<'de> for ToolResultBlockVisitor {
@@ -3069,22 +3288,30 @@ impl<'de> Deserialize<'de> for ToolResultBlock {
             #[inline(never)]
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ToolResultBlock, A::Error> {
                 let tool_use_id = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(0, &"struct ToolResultBlock with 4 elements")
+                    de::Error::invalid_length(0, &"struct ToolResultBlock with 6 elements")
                 })?;
                 let content = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(1, &"struct ToolResultBlock with 4 elements")
+                    de::Error::invalid_length(1, &"struct ToolResultBlock with 6 elements")
                 })?;
                 let is_error = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(2, &"struct ToolResultBlock with 4 elements")
+                    de::Error::invalid_length(2, &"struct ToolResultBlock with 6 elements")
                 })?;
                 let cache_control = seq.next_element()?.ok_or_else(|| {
-                    de::Error::invalid_length(3, &"struct ToolResultBlock with 4 elements")
+                    de::Error::invalid_length(3, &"struct ToolResultBlock with 6 elements")
+                })?;
+                let status = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(4, &"struct ToolResultBlock with 6 elements")
+                })?;
+                let toolset_name = seq.next_element()?.ok_or_else(|| {
+                    de::Error::invalid_length(5, &"struct ToolResultBlock with 6 elements")
                 })?;
                 Ok(ToolResultBlock {
                     tool_use_id,
                     content,
                     is_error,
                     cache_control,
+                    status,
+                    toolset_name,
                 })
             }
 
@@ -3097,6 +3324,8 @@ impl<'de> Deserialize<'de> for ToolResultBlock {
                 let mut content = None;
                 let mut is_error = None;
                 let mut cache_control = None;
+                let mut status = None;
+                let mut toolset_name = None;
 
                 while let Some(field) = map.next_key_seed(ToolResultKeySeed)? {
                     match field {
@@ -3127,6 +3356,20 @@ impl<'de> Deserialize<'de> for ToolResultBlock {
                             seen |= 4;
                             cache_control = map.next_value()?;
                         }
+                        ToolResultField::Status => {
+                            if seen & 8 != 0 {
+                                return Err(block_dup("status"));
+                            }
+                            seen |= 8;
+                            status = map.next_value()?;
+                        }
+                        ToolResultField::ToolsetName => {
+                            if seen & 16 != 0 {
+                                return Err(block_dup("toolset_name"));
+                            }
+                            seen |= 16;
+                            toolset_name = map.next_value()?;
+                        }
                         ToolResultField::Ignore => {
                             map.next_value::<de::IgnoredAny>()?;
                         }
@@ -3138,6 +3381,8 @@ impl<'de> Deserialize<'de> for ToolResultBlock {
                     content,
                     is_error,
                     cache_control,
+                    status,
+                    toolset_name,
                 })
             }
         }
@@ -3179,6 +3424,7 @@ pub enum ToolResultContentBlock {
     SearchResult(SearchResultBlock),
     /// A tool loaded by tool search (Claude Code's ToolSearch over deferred tools)
     ToolReference(ToolResultReferenceBlock),
+    BrowserState(Map<String, Value>),
 }
 }
 
@@ -3228,6 +3474,9 @@ pub struct ServerToolUseBlock {
     /// Cache control for this block
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<Box<ToolUseCaller>>,
 }
 
 /// A text item of a search result's content. The public API requires its
@@ -3287,6 +3536,9 @@ pub struct WebSearchToolResultBlock {
     /// Cache control for this block
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_control: Option<CacheControl>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caller: Option<Box<ToolUseCaller>>,
 }
 
 /// Web search tool result content
@@ -3365,7 +3617,19 @@ pub enum WebSearchToolResultErrorCode {
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CacheControl {
-    Ephemeral,
+    Ephemeral {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ttl: Option<CacheTtl>,
+    },
+}
+
+/// Lifetimes supported by ephemeral prompt caching.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, schemars::JsonSchema)]
+pub enum CacheTtl {
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
 }
 
 /// Citations configuration
@@ -3463,12 +3727,23 @@ pub enum Tool {
     /// `type` and a `name` and no `input_schema` that reads as one reads here,
     /// its configuration kept in [`ToolSearchTool::extra`].
     ToolSearch(ToolSearchTool),
+    /// Anthropic toolsets have a type and optional configuration, with no name.
+    BuiltinToolset(BuiltinToolset),
     /// Bash tool (computer use)
     Bash(BashTool),
     /// Text editor tool (computer use)
     TextEditor(TextEditorTool),
     /// Web search tool
     WebSearch(WebSearchTool),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "type")]
+pub enum BuiltinToolset {
+    #[serde(rename = "browser_toolset_20260801")]
+    Browser(Map<String, Value>),
+    #[serde(rename = "computer_toolset_20260801")]
+    Computer(Map<String, Value>),
 }
 
 /// Custom tool definition
@@ -3730,10 +4005,11 @@ impl From<&ToolChoice> for common::ToolChoice {
 pub enum ThinkingConfig {
     /// Enable extended thinking
     Enabled {
-        /// Budget in tokens for thinking (minimum 1024)
-        budget_tokens: u32,
+        /// Optional budget in tokens for thinking (minimum 1024 when provided)
+        budget_tokens: Option<u32>,
         /// How thinking content is returned in the response.
         display: Option<ThinkingDisplay>,
+        block_binding: Option<Box<Value>>,
     },
     /// Disable extended thinking
     Disabled,
@@ -3742,6 +4018,7 @@ pub enum ThinkingConfig {
         /// How thinking content is returned in the response.
         /// Defaults vary by model (Opus 4.7 / Mythos default to `Omitted`; others to `Summarized`).
         display: Option<ThinkingDisplay>,
+        block_binding: Option<Box<Value>>,
     },
     /// No thinking up front; the model may think between its tool calls.
     /// The public API takes `type` alone here: the `/v1/messages` request
@@ -3770,7 +4047,7 @@ impl ThinkingConfig {
     /// `disabled` and `between_tools` state none.
     pub fn display(&self) -> Option<ThinkingDisplay> {
         match self {
-            Self::Enabled { display, .. } | Self::Adaptive { display } => *display,
+            Self::Enabled { display, .. } | Self::Adaptive { display, .. } => *display,
             Self::Disabled | Self::BetweenTools { .. } => None,
         }
     }
@@ -3793,18 +4070,21 @@ pub enum ThinkingDisplay {
     /// short thinking blocks (beta `thinking-display-updates-2026-08-18`);
     /// the reasoning as it arrives here
     Updates,
+    /// Backends without title generation must withhold the reasoning text.
+    Titles,
 }
 
 impl ThinkingDisplay {
     /// The documented values by wire name, in the order a refusal lists them.
-    const VALUES: [(&'static str, Self); 3] = [
+    const VALUES: [(&'static str, Self); 4] = [
         ("summarized", Self::Summarized),
         ("omitted", Self::Omitted),
         ("updates", Self::Updates),
+        ("titles", Self::Titles),
     ];
 
     /// The set as a refusal lists it.
-    const EXPECTED: &'static str = "one of `summarized`, `omitted`, `updates`";
+    const EXPECTED: &'static str = "one of `summarized`, `omitted`, `updates`, `titles`";
 
     /// Whether the thinking blocks of the response carry their text.
     ///
@@ -3817,7 +4097,7 @@ impl ThinkingDisplay {
     /// the other does; returned, the client can send it back, and a template
     /// that reads the reasoning of the turn's earlier calls then has it.
     pub fn returns_text(self) -> bool {
-        !matches!(self, Self::Omitted)
+        !matches!(self, Self::Omitted | Self::Titles)
     }
 }
 
@@ -5363,7 +5643,7 @@ impl ListModelsResponse {
 #[serde(untagged)]
 pub enum MessagesContainer {
     Id(String),
-    Config(ContainerConfig),
+    Config(Box<ContainerConfig>),
 }
 
 impl<'de> Deserialize<'de> for MessagesContainer {
@@ -5387,6 +5667,7 @@ impl<'de> Deserialize<'de> for MessagesContainer {
 
             fn visit_map<A: de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
                 ContainerConfig::deserialize(de::value::MapAccessDeserializer::new(map))
+                    .map(Box::new)
                     .map(MessagesContainer::Config)
             }
         }
@@ -5401,6 +5682,8 @@ impl<'de> Deserialize<'de> for MessagesContainer {
 pub struct ContainerConfig {
     /// Container ID for reuse across requests
     pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<Value>>,
 }
 
 /// MCP server configuration (beta)
@@ -5497,6 +5780,8 @@ pub struct McpToolset {
 
     /// Cache control for this toolset
     pub cache_control: Option<CacheControl>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Value>>,
 }
 
 /// Default configuration for MCP tools
@@ -5897,7 +6182,7 @@ direct_de!(
         fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> { Derive::deserialize(SeqAccessDeserializer::new(seq)) }
         fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
             use crate::kind_read::{Checked, Held, Hold, KEY as Key}; use ToolSearchToolResultContent as C;
-            none_seed!(OptCc -> Option<CacheControl>, Some(None), { fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let ok = match s.next_element_seed(Hold)? { Some(Held::U64(0)) => true, Some(Held::Str(st)) => st == "ephemeral", _ => false }; let extra = s.next_element_seed(Checked)?.is_some(); if extra { while s.next_element_seed(Checked)?.is_some() {} } Ok((ok && !extra).then_some(Some(CacheControl::Ephemeral))) } fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { let (mut ok, mut seen) = (false, false); while let Some(k) = m.next_key_seed(Key)? { if k == "type" { if seen { m.next_value::<de::IgnoredAny>()?; ok = false; } else { seen = true; let v = m.next_value_seed(Hold)?; ok = matches!(&v, Held::U64(0)) || matches!(&v, Held::Str(st) if st == "ephemeral"); } } else { m.next_value::<de::IgnoredAny>()?; } } Ok(ok.then_some(Some(CacheControl::Ephemeral))) } });
+            none_seed!(OptCc -> Option<CacheControl>, Some(None), { fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let ok = match s.next_element_seed(Hold)? { Some(Held::U64(0)) => true, Some(Held::Str(st)) => st == "ephemeral", _ => false }; let extra = s.next_element_seed(Checked)?.is_some(); if extra { while s.next_element_seed(Checked)?.is_some() {} } Ok((ok && !extra).then_some(Some(CacheControl::Ephemeral { ttl: None }))) } fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { let (mut ok, mut seen, mut seen_ttl, mut ttl) = (false, false, false, None); while let Some(k) = m.next_key_seed(Key)? { if k == "type" { if seen { m.next_value::<de::IgnoredAny>()?; ok = false; } else { seen = true; let v = m.next_value_seed(Hold)?; ok = matches!(&v, Held::U64(0)) || matches!(&v, Held::Str(st) if st == "ephemeral"); } } else if k == "ttl" { if seen_ttl { m.next_value::<de::IgnoredAny>()?; ok = false; } else { seen_ttl = true; match m.next_value_seed(Hold)? { Held::Null => ttl = None, Held::Str(st) if st == "5m" => ttl = Some(CacheTtl::FiveMinutes), Held::Str(st) if st == "1h" => ttl = Some(CacheTtl::OneHour), _ => ok = false } } } else { m.next_value::<de::IgnoredAny>()?; } } Ok(ok.then_some(Some(CacheControl::Ephemeral { ttl }))) } });
             none_seed!(OptRef -> ToolReferenceBlock, None, { fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let drain = |s: &mut A| -> Result<Option<ToolReferenceBlock>, A::Error> { while s.next_element_seed(Checked)?.is_some() {} Ok(None) }; let (Some(Held::Str(bt)), Some(Held::Str(tn))) = (s.next_element_seed(Hold)?, s.next_element_seed(Hold)?) else { return drain(&mut s); }; let description = match s.next_element_seed(Hold)? { Some(Held::Null) => None, Some(Held::Str(v)) => Some(v.into_owned()), _ => return drain(&mut s) }; let Some(Some(cache_control)) = s.next_element_seed(OptCc)? else { return drain(&mut s); }; if s.next_element_seed(Checked)?.is_some() { return drain(&mut s); } Ok(Some(ToolReferenceBlock { block_type: bt.into_owned(), tool_name: tn.into_owned(), description, cache_control })) } fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> { let (mut bt, mut tn, mut desc, mut cc) = (None, None, None, None); while let Some(k) = m.next_key_seed(Key)? { match k.as_ref() { "type" => direct_de!(@hold m, bt), "tool_name" => direct_de!(@hold m, tn), "description" => direct_de!(@hold m, desc), "cache_control" => if cc.is_some() { m.next_value::<de::IgnoredAny>()?; cc = Some(None); } else { cc = Some(m.next_value_seed(OptCc)?); }, _ => { m.next_value::<de::IgnoredAny>()?; } } } let (Some(Some(Held::Str(bt))), Some(Some(Held::Str(tn)))) = (bt, tn) else { return Ok(None); }; let description = match desc { None | Some(Some(Held::Null)) => None, Some(Some(Held::Str(v))) => Some(v.into_owned()), _ => return Ok(None) }; let cache_control = match cc { None => None, Some(Some(v)) => v, Some(None) => return Ok(None) }; Ok(Some(ToolReferenceBlock { block_type: bt.into_owned(), tool_name: tn.into_owned(), description, cache_control })) } });
             none_seed!(MaybeRefs -> Vec<ToolReferenceBlock>, None, { fn visit_map<A: de::MapAccess<'de>>(self, m: A) -> Result<Self::Value, A::Error> { Checked.visit_map(m).map(|()| None) } fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> { let mut items = Vec::with_capacity(s.size_hint().unwrap_or(0).min(1024 * 1024 / size_of::<ToolReferenceBlock>().max(1))); while let Some(item) = s.next_element_seed(OptRef)? { let Some(b) = item else { while s.next_element_seed(Checked)?.is_some() {} return Ok(None); }; if items.is_empty() { items.reserve_exact(1); } items.push(b); } items.shrink_to_fit(); Ok(Some(items)) } });
             let (mut kind, mut refs, mut code, mut msg) = (None, None::<Option<Vec<ToolReferenceBlock>>>, None, None); while let Some(k) = m.next_key_seed(Key)? { match k.as_ref() { "type" if kind.is_none() => kind = Some(m.next_value()?), "type" => return Err(de::Error::duplicate_field("type")), "tool_references" => if refs.is_some() { m.next_value::<de::IgnoredAny>()?; refs = Some(None); } else { refs = Some(m.next_value_seed(MaybeRefs)?); }, "error_code" => direct_de!(@hold m, code), "error_message" => direct_de!(@hold m, msg), _ => { m.next_value::<de::IgnoredAny>()?; } } }
@@ -6770,6 +7055,8 @@ mod tests {
             output_format: None,
             model: "claude-test".to_string(),
             messages: vec![InputMessage {
+                output_config: None,
+                clear_at: None,
                 role: Role::User,
                 content: InputContent::String("hello".to_string()),
             }],
@@ -6812,6 +7099,7 @@ mod tests {
 
     fn mcp_toolset(configs: Option<HashMap<String, McpToolConfig>>) -> Tool {
         Tool::McpToolset(McpToolset {
+            tools: None,
             toolset_type: "mcp_toolset".to_string(),
             mcp_server_name: "brave".to_string(),
             default_config: None,
@@ -7416,7 +7704,7 @@ mod tests {
     fn test_thinking_config_adaptive_minimal() {
         let cfg: ThinkingConfig = serde_json::from_str(r#"{"type":"adaptive"}"#).unwrap();
         match cfg {
-            ThinkingConfig::Adaptive { display } => assert_eq!(display, None),
+            ThinkingConfig::Adaptive { display, .. } => assert_eq!(display, None),
             other => panic!("expected Adaptive, got {other:?}"),
         }
     }
@@ -7426,7 +7714,7 @@ mod tests {
         let cfg: ThinkingConfig =
             serde_json::from_str(r#"{"type":"adaptive","display":"omitted"}"#).unwrap();
         match cfg {
-            ThinkingConfig::Adaptive { display } => {
+            ThinkingConfig::Adaptive { display, .. } => {
                 assert_eq!(display, Some(ThinkingDisplay::Omitted));
             }
             other => panic!("expected Adaptive, got {other:?}"),
@@ -7435,7 +7723,7 @@ mod tests {
         let cfg: ThinkingConfig =
             serde_json::from_str(r#"{"type":"adaptive","display":"summarized"}"#).unwrap();
         match cfg {
-            ThinkingConfig::Adaptive { display } => {
+            ThinkingConfig::Adaptive { display, .. } => {
                 assert_eq!(display, Some(ThinkingDisplay::Summarized));
             }
             other => panic!("expected Adaptive, got {other:?}"),
@@ -7444,7 +7732,10 @@ mod tests {
 
     #[test]
     fn test_thinking_config_adaptive_round_trip_omits_null_display() {
-        let cfg = ThinkingConfig::Adaptive { display: None };
+        let cfg = ThinkingConfig::Adaptive {
+            display: None,
+            block_binding: None,
+        };
         let json = serde_json::to_string(&cfg).unwrap();
         assert_eq!(json, r#"{"type":"adaptive"}"#);
     }
@@ -7456,8 +7747,9 @@ mod tests {
         assert!(matches!(
             cfg,
             ThinkingConfig::Enabled {
-                budget_tokens: 1024,
-                display: None
+                budget_tokens: Some(1024),
+                display: None,
+                ..
             }
         ));
 
@@ -7475,8 +7767,9 @@ mod tests {
             ThinkingConfig::Enabled {
                 budget_tokens,
                 display,
+                ..
             } => {
-                assert_eq!(budget_tokens, 2048);
+                assert_eq!(budget_tokens, Some(2048));
                 assert_eq!(display, Some(ThinkingDisplay::Summarized));
             }
             other => panic!("expected Enabled, got {other:?}"),
@@ -7486,8 +7779,9 @@ mod tests {
     #[test]
     fn test_thinking_config_enabled_round_trip_omits_null_display() {
         let cfg = ThinkingConfig::Enabled {
-            budget_tokens: 1024,
+            budget_tokens: Some(1024),
             display: None,
+            block_binding: None,
         };
         let json = serde_json::to_string(&cfg).unwrap();
         assert_eq!(json, r#"{"type":"enabled","budget_tokens":1024}"#);
@@ -7504,7 +7798,7 @@ mod tests {
             ] {
                 let cfg: ThinkingConfig = serde_json::from_value(input.clone()).expect(name);
                 let parsed = match &cfg {
-                    ThinkingConfig::Adaptive { display }
+                    ThinkingConfig::Adaptive { display, .. }
                     | ThinkingConfig::Enabled { display, .. } => *display,
                     ThinkingConfig::Disabled | ThinkingConfig::BetweenTools { .. } => None,
                 };
@@ -7537,19 +7831,22 @@ mod tests {
         };
         assert_eq!(
             refusal(json!({"type": "adaptive", "display": "full"})),
-            "unknown variant `full` for `thinking.display`, expected one of `summarized`, `omitted`, `updates`"
+            "unknown variant `full` for `thinking.display`, expected one of `summarized`, `omitted`, `updates`, `titles`"
         );
         assert_eq!(
             refusal(json!({"type": "enabled", "budget_tokens": 1024, "display": "Updates"})),
-            "unknown variant `Updates` for `thinking.display`, expected one of `summarized`, `omitted`, `updates`"
+            "unknown variant `Updates` for `thinking.display`, expected one of `summarized`, `omitted`, `updates`, `titles`"
         );
         assert_eq!(
             refusal(json!({"type": "adaptive", "display": 1})),
-            "invalid type: integer `1`, expected one of `summarized`, `omitted`, `updates`"
+            "invalid type: integer `1`, expected one of `summarized`, `omitted`, `updates`, `titles`"
         );
         let cfg: ThinkingConfig =
             serde_json::from_value(json!({"type": "adaptive", "display": null})).unwrap();
-        assert!(matches!(cfg, ThinkingConfig::Adaptive { display: None }));
+        assert!(matches!(
+            cfg,
+            ThinkingConfig::Adaptive { display: None, .. }
+        ));
     }
 
     /// `omitted` is the one value that returns the thinking blocks without
@@ -7560,6 +7857,7 @@ mod tests {
         assert!(ThinkingDisplay::Summarized.returns_text());
         assert!(ThinkingDisplay::Updates.returns_text());
         assert!(!ThinkingDisplay::Omitted.returns_text());
+        assert!(!ThinkingDisplay::Titles.returns_text());
         let display = |thinking: Value| -> Option<ThinkingDisplay> {
             let request: CreateMessageRequest = serde_json::from_value(json!({
                 "model": "m", "max_tokens": 16, "messages": [], "thinking": thinking
@@ -7650,7 +7948,8 @@ mod tests {
         assert!(matches!(
             request.thinking,
             Some(ThinkingConfig::Adaptive {
-                display: Some(ThinkingDisplay::Updates)
+                display: Some(ThinkingDisplay::Updates),
+                ..
             })
         ));
         assert_eq!(request.reasoning_effort(), Some("high"));
@@ -8564,6 +8863,7 @@ mod tests {
 
         let mut nested = DocumentBlock {
             source: DocumentSource::Text {
+                media_type: None,
                 data: "leaf".to_string(),
             },
             cache_control: None,
@@ -8584,6 +8884,8 @@ mod tests {
         }
         let mut deep_req = make(json!([text]));
         deep_req.messages = vec![InputMessage {
+            output_config: None,
+            clear_at: None,
             role: Role::User,
             content: InputContent::Blocks(vec![InputContentBlock::Document(nested)]),
         }];
@@ -8684,7 +8986,8 @@ mod tests {
         assert_eq!(tu.name, "fn");
         assert_eq!(tu.input, json!({"k": 1}));
         assert!(tu.cache_control.is_some());
-        let tu_seq: ToolUseBlock = serde_json::from_str(r#"["tu_2","fn",null,null]"#).unwrap();
+        let tu_seq: ToolUseBlock =
+            serde_json::from_str(r#"["tu_2","fn",null,null,null,null]"#).unwrap();
         assert_eq!(tu_seq.id, "tu_2");
         assert_eq!(tu_seq.input, Value::Null);
         for (bad, needle) in [
@@ -8697,7 +9000,7 @@ mod tests {
                 r#"{"id":"a","name":"n","input":{},"cache_control":null,"cache_control":null}"#,
                 "duplicate field `cache_control`",
             ),
-            (r#"["a","b",{}]"#, "struct ToolUseBlock with 4 elements"),
+            (r#"["a","b",{}]"#, "struct ToolUseBlock with 6 elements"),
         ] {
             let err = serde_json::from_str::<ToolUseBlock>(bad).unwrap_err();
             assert!(err.to_string().contains(needle), "{bad}: {err}");
@@ -8710,7 +9013,8 @@ mod tests {
         assert_eq!(tr.tool_use_id, "tu_1");
         assert_eq!(tr.is_error, Some(true));
         assert!(matches!(tr.content, Some(ToolResultContent::Blocks(ref b)) if b.len() == 1));
-        let tr_seq: ToolResultBlock = serde_json::from_str(r#"["tu_2","ok",false,null]"#).unwrap();
+        let tr_seq: ToolResultBlock =
+            serde_json::from_str(r#"["tu_2","ok",false,null,null,null]"#).unwrap();
         assert_eq!(tr_seq.tool_use_id, "tu_2");
         assert!(matches!(tr_seq.content, Some(ToolResultContent::String(ref s)) if s == "ok"));
         for (bad, needle) in [
@@ -8729,7 +9033,7 @@ mod tests {
             ),
             (
                 r#"["a","ok",false]"#,
-                "struct ToolResultBlock with 4 elements",
+                "struct ToolResultBlock with 6 elements",
             ),
         ] {
             let err = serde_json::from_str::<ToolResultBlock>(bad).unwrap_err();

@@ -33,6 +33,8 @@ fn omit_thinking_text_keeps_the_blocks_and_drops_their_text() {
 #[test]
 fn test_simple_user_message() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::String("Hello".to_string()),
     }];
@@ -52,6 +54,8 @@ fn test_simple_user_message() {
 #[test]
 fn test_assistant_with_text() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::Assistant,
         content: InputContent::Blocks(vec![InputContentBlock::Text(TextBlock {
             text: "Hi there".to_string(),
@@ -180,6 +184,8 @@ fn a_document_in_an_assistant_turn_is_refused_naming_the_block() {
 #[test]
 fn test_assistant_with_tool_use() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::Assistant,
         content: InputContent::Blocks(vec![
             InputContentBlock::Text(TextBlock {
@@ -188,6 +194,8 @@ fn test_assistant_with_tool_use() {
                 citations: None,
             }),
             InputContentBlock::ToolUse(messages::ToolUseBlock {
+                caller: None,
+                toolset_name: None,
                 id: "tu_1".to_string(),
                 name: "calculator".to_string(),
                 input: json!({"expr": "2+2"}),
@@ -215,6 +223,8 @@ fn test_assistant_with_tool_use() {
 fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
     let tool_use = |id: &str, input: Value| {
         InputContentBlock::ToolUse(messages::ToolUseBlock {
+            caller: None,
+            toolset_name: None,
             id: id.to_string(),
             name: "lookup".to_string(),
             input,
@@ -222,6 +232,8 @@ fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
         })
     };
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::Assistant,
         content: InputContent::Blocks(vec![
             tool_use(
@@ -260,8 +272,12 @@ fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
 #[test]
 fn an_assistant_turn_without_text_is_the_engines_empty_content_in_the_templates_format() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::Assistant,
         content: InputContent::Blocks(vec![InputContentBlock::ToolUse(messages::ToolUseBlock {
+            caller: None,
+            toolset_name: None,
             id: "tu_1".to_string(),
             name: "calc".to_string(),
             input: json!({"x": 1}),
@@ -340,6 +356,8 @@ fn a_tool_use_only_assistant_turn_renders_through_a_content_testing_template() {
 #[test]
 fn test_user_media_order_follows_contract() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::Blocks(vec![
             InputContentBlock::Text(TextBlock {
@@ -348,6 +366,7 @@ fn test_user_media_order_follows_contract() {
                 citations: None,
             }),
             InputContentBlock::Image(messages::ImageBlock {
+                transformations: None,
                 source: messages::ImageSource::Base64 {
                     media_type: "image/png".to_string(),
                     data: "AAAA".to_string().into(),
@@ -445,6 +464,8 @@ fn a_string_template_takes_the_gateways_image_anchor_as_a_control_and_a_typed_on
 #[test]
 fn blocks_without_media_render_the_same_under_either_order() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::Blocks(vec![
             InputContentBlock::Text(TextBlock {
@@ -454,6 +475,7 @@ fn blocks_without_media_render_the_same_under_either_order() {
             }),
             InputContentBlock::Document(messages::DocumentBlock {
                 source: messages::DocumentSource::Text {
+                    media_type: None,
                     data: "the notes".to_string(),
                 },
                 cache_control: None,
@@ -547,9 +569,13 @@ fn a_parts_template_renders_the_blocks_where_the_request_put_them() {
 #[test]
 fn test_user_with_tool_result_splits() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::Blocks(vec![InputContentBlock::ToolResult(
             messages::ToolResultBlock {
+                status: None,
+                toolset_name: None,
                 tool_use_id: "tu_1".to_string(),
                 content: Some(ToolResultContent::String("4".to_string())),
                 is_error: None,
@@ -574,6 +600,8 @@ fn test_user_with_tool_result_splits() {
 #[test]
 fn test_assistant_with_thinking() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::Assistant,
         content: InputContent::Blocks(vec![
             InputContentBlock::Thinking(messages::ThinkingBlock {
@@ -601,6 +629,8 @@ fn test_assistant_with_thinking() {
     assert_eq!(result[0]["reasoning_content"], "Let me reason...");
 
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::Assistant,
         content: InputContent::Blocks(vec![
             InputContentBlock::Thinking(messages::ThinkingBlock {
@@ -692,9 +722,13 @@ fn tool_schemas_render_in_the_clients_order() {
 #[test]
 fn test_tool_result_images_join_user_content_in_block_order() {
     let messages = vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::Blocks(vec![
             InputContentBlock::ToolResult(messages::ToolResultBlock {
+                status: None,
+                toolset_name: None,
                 tool_use_id: "tu_1".to_string(),
                 content: Some(ToolResultContent::Blocks(vec![
                     messages::ToolResultContentBlock::Text(TextBlock {
@@ -703,6 +737,7 @@ fn test_tool_result_images_join_user_content_in_block_order() {
                         citations: None,
                     }),
                     messages::ToolResultContentBlock::Image(messages::ImageBlock {
+                        transformations: None,
                         source: messages::ImageSource::Base64 {
                             media_type: "image/png".to_string(),
                             data: "AAAA".to_string().into(),
@@ -798,6 +833,8 @@ fn text_ahead_of_tool_results_stays_ahead_of_them() {
 #[test]
 fn test_tool_result_image_blocks_skips_text_only_results() {
     let text_only = messages::ToolResultBlock {
+        status: None,
+        toolset_name: None,
         tool_use_id: "tu_1".to_string(),
         content: Some(ToolResultContent::String("4".to_string())),
         is_error: None,
@@ -806,6 +843,8 @@ fn test_tool_result_image_blocks_skips_text_only_results() {
     assert_eq!(tool_result_image_blocks(&text_only).count(), 0);
 
     let empty = messages::ToolResultBlock {
+        status: None,
+        toolset_name: None,
         tool_use_id: "tu_2".to_string(),
         content: None,
         is_error: None,
@@ -820,6 +859,8 @@ fn document(
     context: Option<&str>,
 ) -> Vec<InputMessage> {
     vec![InputMessage {
+        output_config: None,
+        clear_at: None,
         role: Role::User,
         content: InputContent::Blocks(vec![
             InputContentBlock::Document(messages::DocumentBlock {
@@ -844,6 +885,7 @@ fn document(
 fn text_document_renders_as_prompt_text_in_authored_order() {
     let messages = document(
         messages::DocumentSource::Text {
+            media_type: None,
             data: "The mitochondria is the powerhouse of the cell.".to_string(),
         },
         Some("Biology notes"),
@@ -932,6 +974,7 @@ fn content_document_joins_its_text_blocks() {
         messages::DocumentSource::Content {
             content: messages::DocumentContent::Blocks(vec![InputContentBlock::Image(
                 messages::ImageBlock {
+                    transformations: None,
                     source: messages::ImageSource::Base64 {
                         media_type: "image/png".to_string(),
                         data: "AAAA".to_string().into(),
@@ -992,6 +1035,7 @@ fn pdf_and_url_documents_are_refused_naming_the_block() {
 #[test]
 fn a_file_image_or_document_is_refused_naming_the_block() {
     let file_image = || messages::ImageBlock {
+        transformations: None,
         source: messages::ImageSource::File {
             file_id: "file_1".to_string(),
         },
@@ -999,6 +1043,8 @@ fn a_file_image_or_document_is_refused_naming_the_block() {
     };
     let user = |blocks: Vec<InputContentBlock>| {
         vec![InputMessage {
+            output_config: None,
+            clear_at: None,
             role: Role::User,
             content: InputContent::Blocks(blocks),
         }]
@@ -1016,6 +1062,8 @@ fn a_file_image_or_document_is_refused_naming_the_block() {
         (
             user(vec![InputContentBlock::ToolResult(
                 messages::ToolResultBlock {
+                    status: None,
+                    toolset_name: None,
                     tool_use_id: "toolu_1".to_string(),
                     content: Some(ToolResultContent::Blocks(vec![
                         messages::ToolResultContentBlock::Image(file_image()),

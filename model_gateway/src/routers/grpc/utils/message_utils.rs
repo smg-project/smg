@@ -619,7 +619,7 @@ fn convert_user_message(
 
 fn render_document(document: &messages::DocumentBlock, at: &str) -> Result<String, PromptError> {
     let text = match &document.source {
-        messages::DocumentSource::Text { data }
+        messages::DocumentSource::Text { data, .. }
         | messages::DocumentSource::Content {
             content: messages::DocumentContent::String(data),
         } => data.as_str(),
