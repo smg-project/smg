@@ -145,7 +145,10 @@ async fn a_gateway_credential_never_fans_out_upstream() {
 }
 
 #[expect(clippy::disallowed_methods, reason = "test infrastructure")]
-async fn recording_provider(label: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+async fn recording_provider(
+    label: &'static str,
+    expected_credential: Option<&'static str>,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let seen_by_app = seen.clone();
     let app = axum::Router::new().route(
@@ -153,7 +156,7 @@ async fn recording_provider(label: &'static str) -> (String, Arc<Mutex<Vec<Strin
         axum::routing::get(move |headers: HeaderMap| {
             let seen = seen_by_app.clone();
             async move {
-                let credentials: Vec<String> = ["authorization", "x-api-key"]
+                let credentials: Vec<String> = ["authorization", "x-api-key", "x-goog-api-key"]
                     .iter()
                     .filter_map(|name| {
                         headers
@@ -162,11 +165,16 @@ async fn recording_provider(label: &'static str) -> (String, Arc<Mutex<Vec<Strin
                             .map(|value| format!("{name}={value}"))
                     })
                     .collect();
-                seen.lock().unwrap().push(credentials.join(" "));
-                Json(serde_json::json!({
+                let recorded = credentials.join(" ");
+                let accepted = expected_credential.is_none_or(|want| recorded == want);
+                seen.lock().unwrap().push(recorded);
+                if !accepted {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+                Ok(Json(serde_json::json!({
                     "object": "list",
                     "data": [{"id": format!("{label}-model"), "object": "model"}]
-                }))
+                })))
             }
         }),
     );
@@ -188,8 +196,10 @@ fn external_worker(spec: Value) -> Arc<dyn Worker> {
 }
 
 async fn assert_api_family_isolation(anthropic_spec: Value) {
-    let (unnamed_url, seen_by_unnamed) = recording_provider("open").await;
-    let (anthropic_url, seen_by_anthropic) = recording_provider("claude").await;
+    let (unnamed_url, seen_by_unnamed) =
+        recording_provider("open", Some("authorization=Bearer openai-caller-key")).await;
+    let (anthropic_url, seen_by_anthropic) =
+        recording_provider("claude", Some("authorization=Bearer anthropic-caller-key")).await;
     let mut anthropic_spec = anthropic_spec;
     anthropic_spec["url"] = anthropic_url.into();
     let registry = WorkerRegistry::new();
@@ -208,13 +218,13 @@ async fn assert_api_family_isolation(anthropic_spec: Value) {
     let mut openai_style = HeaderMap::new();
     openai_style.insert(
         header::AUTHORIZATION,
-        HeaderValue::from_static("Bearer key-for-one-provider"),
+        HeaderValue::from_static("Bearer openai-caller-key"),
     );
     let mut messages_style = HeaderMap::new();
     messages_style.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
     messages_style.insert(
         "x-api-key",
-        HeaderValue::from_static("key-for-one-provider"),
+        HeaderValue::from_static("anthropic-caller-key"),
     );
 
     // Only the Anthropic upstream is healthy: an OpenAI-style key must get 503 with zero calls.
@@ -278,7 +288,7 @@ async fn assert_api_family_isolation(anthropic_spec: Value) {
     assert_eq!(listed_ids(&listed), ["open-model"], "{listed}");
     assert_eq!(
         *seen_by_unnamed.lock().unwrap(),
-        ["authorization=Bearer key-for-one-provider"]
+        ["authorization=Bearer openai-caller-key"]
     );
 
     let response = list_models_with(
@@ -295,7 +305,7 @@ async fn assert_api_family_isolation(anthropic_spec: Value) {
     assert_eq!(listed_ids(&listed), ["claude-model"], "{listed}");
     assert_eq!(
         *seen_by_anthropic.lock().unwrap(),
-        ["authorization=Bearer key-for-one-provider"]
+        ["authorization=Bearer anthropic-caller-key"]
     );
 }
 
@@ -1439,7 +1449,7 @@ async fn an_unparsed_upstream_list_goes_without_the_clients_url_in_its_line() {
 
 #[tokio::test]
 async fn external_inventory_opt_in_uses_registration_cards_without_provider_requests() {
-    let (url, seen) = recording_provider("live-provider").await;
+    let (url, seen) = recording_provider("live-provider", None).await;
     let registry = WorkerRegistry::new();
     register_worker(
         &registry,
@@ -1652,7 +1662,7 @@ async fn external_inventory_opt_in_lists_a_card_under_its_workers_provider() {
 
 #[tokio::test]
 async fn external_inventory_opt_in_requires_a_gateway_key_and_valid_boolean() {
-    let (url, seen) = recording_provider("provider").await;
+    let (url, seen) = recording_provider("provider", None).await;
     let registry = WorkerRegistry::new();
     registry.register(external_worker(serde_json::json!({
         "url": url, "runtime_type": "external", "models": [{"id":"operator-model"}]
