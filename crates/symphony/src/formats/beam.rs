@@ -35,7 +35,6 @@ pub fn beam() -> Format {
         .transition("call", "start", "message")
         .calls(CallSyntax::Shaped(shape::intern(call_shape())))
         .framing("message")
-        .addressed_messages()
         .closes_at_stop("call")
         .turn_anchor("<|start|>assistant")
         .stop_tokens(["<|return|>", "<|call|>"])

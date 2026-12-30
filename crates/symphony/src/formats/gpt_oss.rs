@@ -65,7 +65,6 @@ pub fn gpt_oss() -> Format {
         .framing("message")
         .framing("thought_header")
         .framing("aside")
-        .addressed_messages()
         .closes_at_stop("call")
         .turn_anchor("<|start|>assistant")
         .stop_tokens(["<|return|>", "<|endoftext|>", "<|call|>"])

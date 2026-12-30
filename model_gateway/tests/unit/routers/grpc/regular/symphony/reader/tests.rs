@@ -80,6 +80,7 @@ fn read_pieces(
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -186,6 +187,7 @@ fn a_thought_ahead_of_a_json_answer_is_content_on_a_prompt_that_closed_the_thoug
                 opener: None,
                 forced_ids: None,
                 json_answer,
+                fold_reasoning: false,
                 span: Span::none(),
                 marked: Some(Arc::default()),
             };
@@ -2239,6 +2241,7 @@ fn a_json_answers_quoted_marker_spelling_is_the_answers_text_under_the_assignmen
             opener: None,
             forced_ids: None,
             json_answer,
+            fold_reasoning: false,
             span: Span::none(),
             marked: Some(Arc::default()),
         };
@@ -2276,6 +2279,7 @@ fn a_reader_gives_a_json_answer_bare_when_the_model_said_its_kind_again() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2349,6 +2353,7 @@ fn a_string_value_a_calls_closing_marker_finds_open_is_delivered_whole_under_too
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2412,6 +2417,7 @@ fn a_reader_ends_once() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2549,6 +2555,7 @@ fn a_token_the_decoder_refuses_fails_the_output_and_counts_it_once() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2648,6 +2655,7 @@ fn a_reader_limited_to_one_call_drops_the_calls_after_the_first() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2681,6 +2689,7 @@ fn the_tally_counts_the_bytes_a_later_step_merged_into_an_earlier_event() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2733,6 +2742,7 @@ fn a_bare_answer_the_json_table_reads_as_a_call_comes_back_as_its_text() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2769,6 +2779,7 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2824,6 +2835,7 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
         ..assignment
@@ -2898,6 +2910,7 @@ fn read_scraped(format: Format, prompt: &str, output: &str) -> (Vec<Event<'stati
             opener: None,
             forced_ids: None,
             json_answer: false,
+            fold_reasoning: false,
             span: Span::none(),
             marked: Some(Arc::default()),
         };
@@ -3091,6 +3104,7 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        fold_reasoning: false,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -3181,4 +3195,367 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         turns.load(Ordering::Relaxed) > 0,
         "the read of a long output held the thread to its end"
     );
+}
+
+#[test]
+fn harmony_chat_with_kept_reasoning_returns_bodies_alone_streamed_and_whole() {
+    use symphony::{adapt::chat::message, formats};
+
+    const PROMPT: &str = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+    let declared = serde_json::to_value(tools()).expect("tools");
+    let run = |table: Format,
+               req_body: Value,
+               constraint: Option<&(String, String)>,
+               output: &str,
+               streamed: bool| {
+        let req = request(req_body);
+        let provider = ProviderProfile::for_model(&req.model);
+        let assignment = assign_for(
+            Reading(Arc::new(table), false),
+            Asks::Chat(&req),
+            constraint,
+            PROMPT,
+            provider,
+            || GrammarStart::Unknown,
+        );
+        let req_tools: Arc<[Tool]> = req.tools.clone().unwrap_or_default();
+        let mut all = Vec::new();
+        let mut events = Events::new();
+        let mut reader = Reader::new(&assignment, req_tools, &mut events).expect("reader");
+        all.extend(events.into_owned().drain());
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+        let mut decoder = StopSequenceDecoder::new(
+            tokenizer,
+            llm_tokenizer::StopSequenceConfig::default(),
+            false,
+        );
+        let ids: Vec<u32> = output.chars().map(u32::from).collect();
+        if streamed {
+            for id in ids {
+                let mut delta = Delta::default();
+                let mut step = Events::new();
+                reader
+                    .read(&mut decoder, &[id], &mut delta, &mut step)
+                    .expect("read");
+                all.extend(step.into_owned().drain());
+            }
+        } else {
+            let mut delta = Delta::default();
+            let mut step = Events::new();
+            reader
+                .read(&mut decoder, &ids, &mut delta, &mut step)
+                .expect("read");
+            all.extend(step.into_owned().drain());
+        }
+        let mut end = Events::new();
+        reader
+            .end(EngineFinish::Stop, who(), &mut end)
+            .expect("end");
+        all.extend(end.into_owned().drain());
+        all
+    };
+    let summary = |events: &[Event<'_>]| {
+        let msg = message(0, events).message;
+        let calls: Vec<(String, String)> = msg
+            .tool_calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.function.name, c.function.arguments.unwrap_or_default()))
+            .collect();
+        let rt = finished(events).map_or(0, |f| f.reasoning_tokens);
+        (
+            msg.content.unwrap_or_default(),
+            msg.reasoning_content.unwrap_or_default(),
+            calls,
+            rt,
+        )
+    };
+
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        for streamed in [false, true] {
+            for (output, want_content) in [
+                ("<|channel|>final<|message|>Hello", "Hello"),
+                (
+                    "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+                     <|channel|>final<|message|>Hello",
+                    "Plan.Hello",
+                ),
+            ] {
+                let evs = run(
+                    table.clone(),
+                    json!({"separate_reasoning": false}),
+                    None,
+                    output,
+                    streamed,
+                );
+                assert!(
+                    !evs.iter().any(|e| matches!(
+                        e,
+                        Event::Reasoning(_) | Event::ReasoningStart | Event::ReasoningEnd
+                    )),
+                    "{name} streamed={streamed} leaked reasoning events"
+                );
+                assert_eq!(
+                    summary(&evs),
+                    (want_content.to_string(), String::new(), vec![], 0),
+                    "{name} streamed={streamed} {output:?}"
+                );
+            }
+            // Control: separate_reasoning: true stays split and counts reasoning tokens.
+            let split = run(
+                table.clone(),
+                json!({"separate_reasoning": true}),
+                None,
+                "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+                 <|channel|>final<|message|>Hello",
+                streamed,
+            );
+            let (ct, rs, calls, rt) = summary(&split);
+            assert_eq!(
+                (ct.as_str(), rs.as_str(), calls.len()),
+                ("Hello", "Plan.", 0)
+            );
+            assert!(rt > 0, "{name} expected reasoning_tokens > 0");
+        }
+    }
+
+    // gpt_oss: commentary preamble, built-in tool aside, tool call, and forced call.
+    for (output, req_body, want_ct, want_calls) in [
+        (
+            "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+             <|channel|>commentary<|message|>One moment.<|end|><|start|>assistant\
+             <|channel|>final<|message|>Hello",
+            json!({"separate_reasoning": false}),
+            "Plan.One moment.Hello",
+            vec![],
+        ),
+        (
+            " to=python<|channel|>analysis<|message|>print(1)<|end|><|start|>assistant\
+             <|channel|>final<|message|>Done.",
+            json!({"separate_reasoning": false}),
+            "print(1)Done.",
+            vec![],
+        ),
+        (
+            "<|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
+             {\"q\": \"Paris\"}<|call|>",
+            json!({"separate_reasoning": false, "tools": declared}),
+            "",
+            vec![("lookup".to_string(), "{\"q\": \"Paris\"}".to_string())],
+        ),
+        (
+            "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+             <|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
+             {\"q\": \"Paris\"}<|call|>",
+            json!({"separate_reasoning": false, "tools": declared}),
+            "Plan.",
+            vec![("lookup".to_string(), "{\"q\": \"Paris\"}".to_string())],
+        ),
+    ] {
+        for streamed in [false, true] {
+            let evs = run(formats::gpt_oss(), req_body.clone(), None, output, streamed);
+            assert_eq!(
+                summary(&evs),
+                (want_ct.to_string(), String::new(), want_calls.clone(), 0),
+                "gpt_oss streamed={streamed} {output:?}"
+            );
+        }
+    }
+
+    // gpt_oss forced JSON-schema call with kept reasoning.
+    let schema = (
+        "json_schema".to_string(),
+        r#"{"type":"object","properties":{"q":{"type":"string"}}}"#.to_string(),
+    );
+    let forced_evs = run(
+        formats::gpt_oss(),
+        json!({
+            "separate_reasoning": false,
+            "tools": declared,
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}}
+        }),
+        Some(&schema),
+        "<|channel|>analysis<|message|>Plan.<|end|>{\"q\": \"Paris\"}",
+        false,
+    );
+    assert_eq!(
+        summary(&forced_evs),
+        (
+            "Plan.".to_string(),
+            String::new(),
+            vec![("lookup".to_string(), "{\"q\": \"Paris\"}".to_string())],
+            0,
+        )
+    );
+
+    // Beam without tools: thought header dropped, unwritten call stays in content.
+    let beam_no_tools = run(
+        formats::beam(),
+        json!({"separate_reasoning": false}),
+        None,
+        "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant \
+         to=lookup<|channel|>analysis <|constrain|>xml<|message|>\
+         <rfl:parameter name=\"q\">\nParis\n</rfl:parameter><|call|>",
+        false,
+    );
+    assert_eq!(
+        summary(&beam_no_tools),
+        (
+            "Plan. to=lookup<|channel|>analysis <|constrain|>xml<|message|>\
+             <rfl:parameter name=\"q\">\nParis\n</rfl:parameter>"
+                .to_string(),
+            String::new(),
+            vec![],
+            0,
+        )
+    );
+}
+
+#[test]
+fn harmony_parse_routes_and_variant_order_stay_unchanged() {
+    use symphony::{adapt::chat::message, formats};
+
+    let read_whole = |format: Arc<Format>, text: &str| {
+        let prompt = format.unprompted(text);
+        let mut engine = Engine::shared(format, Declared::default());
+        let mut out = Events::new();
+        if !prompt.is_empty() {
+            engine
+                .feed(
+                    Input::Prompt {
+                        token_ids: &[],
+                        text: &prompt,
+                    },
+                    &mut out,
+                )
+                .expect("prompt");
+        }
+        engine
+            .feed(
+                Input::Delta {
+                    token_ids: &[],
+                    text,
+                    spans: &[],
+                },
+                &mut out,
+            )
+            .expect("delta");
+        engine
+            .feed(
+                Input::End {
+                    finish: EngineFinish::Stop,
+                },
+                &mut out,
+            )
+            .expect("end");
+        let events = out.into_owned().drain();
+        let plain = !events
+            .iter()
+            .any(|e| matches!(e, Event::ToolCallStart { .. } | Event::Malformed { .. }));
+        let msg = message(0, &events).message;
+        let calls: Vec<(String, String)> = msg
+            .tool_calls
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.function.name, c.function.arguments.unwrap_or_default()))
+            .collect();
+        (
+            msg.content.unwrap_or_default(),
+            msg.reasoning_content.unwrap_or_default(),
+            calls,
+            plain,
+        )
+    };
+    let parse_reasoning = |table: Arc<Format>, text: &str| {
+        let (ct, rs, _, plain) = read_whole(Arc::clone(&table), text);
+        if plain {
+            (ct, rs)
+        } else {
+            let (ct, rs, _, _) = read_whole(handing_on(table), text);
+            (ct, rs)
+        }
+    };
+    let parse_function_call = |table: Arc<Format>, text: &str| {
+        let (ct, _, calls, _) = read_whole(asked(table, false, true), text);
+        (ct, calls)
+    };
+
+    let gpt_oss = Arc::new(formats::gpt_oss());
+    let beam = Arc::new(formats::beam());
+
+    // Ground 1: /parse/reasoning -> /parse/function_call with built-in tool aside before a call.
+    for aside in [
+        " to=python<|channel|>analysis<|message|>print(1)<|end|><|start|>assistant \
+         to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>\
+         {\"city\":\"Paris\"}<|call|>",
+        "<|channel|>commentary to=browser<|message|>open(1)<|end|><|start|>assistant \
+         to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>\
+         {\"city\":\"Paris\"}<|call|>",
+    ] {
+        let (normal, _) = parse_reasoning(Arc::clone(&gpt_oss), aside);
+        let (remaining, calls) = parse_function_call(Arc::clone(&gpt_oss), &normal);
+        assert_eq!(remaining, "", "{aside:?}");
+        assert_eq!(
+            calls,
+            vec![(
+                "get_weather".to_string(),
+                "{\"city\":\"Paris\"}".to_string()
+            )],
+            "{aside:?}"
+        );
+    }
+
+    // Ground 2: /parse/reasoning -> /parse/function_call keeps a final answer after a call.
+    let call_then_final = "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+        <|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>\
+        {\"city\":\"Paris\"}<|call|><|start|>assistant<|channel|>final<|message|>Done.";
+    let (normal, reasoning) = parse_reasoning(Arc::clone(&gpt_oss), call_then_final);
+    let (remaining, calls) = parse_function_call(Arc::clone(&gpt_oss), &normal);
+    assert_eq!(reasoning, "Plan.");
+    assert_eq!(remaining, "Done.");
+    assert_eq!(
+        calls,
+        vec![(
+            "get_weather".to_string(),
+            "{\"city\":\"Paris\"}".to_string()
+        )]
+    );
+
+    // Ground 3: /parse/function_call -> /parse/reasoning keeps plain and thought+answer texts.
+    for (name, table) in [
+        ("gpt_oss", Arc::clone(&gpt_oss)),
+        ("beam", Arc::clone(&beam)),
+    ] {
+        for (input, want_normal, want_reasoning) in [
+            ("<|channel|>final<|message|>Hello", "Hello", ""),
+            (
+                "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+                 <|channel|>final<|message|>Hello",
+                "Hello",
+                "Plan.",
+            ),
+        ] {
+            let (remaining, calls) = parse_function_call(Arc::clone(&table), input);
+            assert!(calls.is_empty(), "{name}");
+            let (normal, reasoning) = parse_reasoning(Arc::clone(&table), &remaining);
+            assert_eq!(
+                (normal.as_str(), reasoning.as_str()),
+                (want_normal, want_reasoning),
+                "{name} {input:?}"
+            );
+        }
+
+        // Ground 4: without_calls_as_written and without_reasoning commute on both tables.
+        assert_eq!(
+            (*table)
+                .clone()
+                .without_calls_as_written()
+                .without_reasoning(),
+            (*table)
+                .clone()
+                .without_reasoning()
+                .without_calls_as_written(),
+            "{name}"
+        );
+    }
 }

@@ -38,6 +38,7 @@ pub(crate) struct Assignment {
     pub opener: Option<u8>,
     pub forced_ids: Option<(CallIdFamily, usize)>,
     pub json_answer: bool,
+    pub(crate) fold_reasoning: bool,
     pub span: Span,
     pub marked: Option<Arc<AtomicBool>>,
 }
@@ -53,6 +54,7 @@ impl Assignment {
             opener: None,
             forced_ids: None,
             json_answer: false,
+            fold_reasoning: false,
             span: Span::none(),
             marked: None,
         }
@@ -85,6 +87,7 @@ pub(super) fn assignment(
         opener: None,
         forced_ids,
         json_answer: false,
+        fold_reasoning: false,
         span,
         marked,
     }
@@ -217,6 +220,11 @@ pub(crate) fn assign(
     ))
 }
 
+fn folds_reasoning(format: &Format) -> bool {
+    format.name() == symphony::formats::Table::GptOss.name()
+        || format.name() == symphony::formats::Table::Beam.name()
+}
+
 pub(crate) fn assign_for(
     read: Reading,
     asks: Asks<'_>,
@@ -229,27 +237,29 @@ pub(crate) fn assign_for(
     // Read once for its two uses below (`Asks::no_calls_for`, `Asks::forbids_for`); request
     // building reads it for the table as assigned (its variant without calls answers `false`).
     let table_reads = format.reads_calls_without_tools();
+    // Harmony turns frame every message with a header; folding reasoning events into content
+    // keeps those headers out of chat without changing the parse routes' variants.
+    let fold_reasoning = asks.no_reasoning() && folds_reasoning(&format);
+    let no_reasoning = asks.no_reasoning() && !fold_reasoning;
     let schema_alone = constraint.is_some_and(|(kind, _)| kind == "json_schema");
     let (format, forcing, is_forced) = if schema_alone {
         match asks.choice().as_deref() {
             Some(ToolChoice::Function { function, .. }) => (
-                forced(format, ForcedCall::Arguments, asks.no_reasoning()),
+                forced(format, ForcedCall::Arguments, no_reasoning),
                 Some(function.name.clone()),
                 true,
             ),
-            Some(choice) if choice.forces_call() => (
-                forced(format, ForcedCall::List, asks.no_reasoning()),
-                None,
-                true,
-            ),
-            _ => (asked(format, true, asks.no_reasoning()), None, false),
+            Some(choice) if choice.forces_call() => {
+                (forced(format, ForcedCall::List, no_reasoning), None, true)
+            }
+            _ => (asked(format, true, no_reasoning), None, false),
         }
     } else {
         (
             asked(
                 format,
                 asks.no_calls_for(provider, table_reads),
-                asks.no_reasoning(),
+                no_reasoning,
             ),
             None,
             false,
@@ -280,6 +290,7 @@ pub(crate) fn assign_for(
     Assignment {
         opener,
         json_answer: asks.json_answer(),
+        fold_reasoning,
         ..assignment(
             format,
             asks.model(),
@@ -422,6 +433,7 @@ pub(crate) struct Reader {
     last_token: Option<u32>,
     read: usize,
     ended: bool,
+    fold_reasoning: bool,
     first_call_only: bool,
     forbidden: ForbiddenCalls,
     forced_ids: Option<(CallIdFamily, usize)>,
@@ -462,6 +474,7 @@ impl Reader {
             last_token: None,
             read: 0,
             ended: false,
+            fold_reasoning: assignment.fold_reasoning,
             first_call_only: false,
             forbidden: ForbiddenCalls {
                 any: forbids != Forbids::Nothing,
@@ -738,6 +751,23 @@ impl Reader {
         }
         if fresh.is_empty() {
             return Ok(());
+        }
+        if self.fold_reasoning {
+            for event in fresh.iter_mut() {
+                match event {
+                    Event::Reasoning(text) => *event = Event::Content(std::mem::take(text)),
+                    Event::ReasoningStart | Event::ReasoningEnd => {
+                        *event = Event::Dropped {
+                            text: Text::default(),
+                            why: DropReason::Wrapper,
+                        };
+                    }
+                    Event::Finish {
+                        reasoning_tokens, ..
+                    } => *reasoning_tokens = 0,
+                    _ => {}
+                }
+            }
         }
         let start = self.tally.at();
         // Under a choice that forbids calls the step is tallied where they are dropped
