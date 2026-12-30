@@ -211,6 +211,9 @@ impl Answers {
 /// Returns the generation pushed last; the door shows the number and the bytes together, so no push
 /// names one generation over another's bytes.
 async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) -> u64 {
+    if shared.generations.generation() == pushed {
+        return pushed;
+    }
     match shared.generations.document(0) {
         Ok(document) if document.generation != pushed => {
             let generation = document.generation;
@@ -675,9 +678,7 @@ async fn session(
                     // it, and may have waited past the lead: what else is due has its own wake.
                     let sizes_due = newer(resized.borrow().epoch, sizes_told);
                     if answers.seq == last && !sizes_due {
-                        if shared.generations.generation() != pushed {
-                            pushed = push(shared, term, pushed, answers).await;
-                        }
+                        pushed = push(shared, term, pushed, answers).await;
                         if answers.seq == last {
                             answers.alone(term, gateways).await;
                         }

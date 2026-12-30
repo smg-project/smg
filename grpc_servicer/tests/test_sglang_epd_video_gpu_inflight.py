@@ -1,9 +1,10 @@
-"""Unit tests for TP=1 ephemeral GPU video embedding reuse and intra-request dedup."""
+"""Unit tests for TP=1 and TP>1 ephemeral GPU video embedding reuse and intra-request dedup."""
 
 import asyncio
 import logging
 import struct
 import sys
+import threading
 import weakref
 from collections import namedtuple
 from contextlib import nullcontext
@@ -60,10 +61,13 @@ class _T:
 
     def clone(self):
         if (err := self._meta.get("err")) is not None:
-            raise err
+            raise type(err)(*err.args)
         if (cb := self._meta.get("on_clone")) is not None:
             cb(self)
         return _T(self.tolist(), self.dtype, self.device, self.shape, nb=self._meta.get("nb"))
+
+    def cpu(self):
+        return _T(self.tolist(), self.dtype, _CPU, self.shape, nb=self._meta.get("nb"))
 
     def reshape(self, *s):
         d = s[0] if len(s) == 1 and isinstance(s[0], (list, tuple)) else s
@@ -74,8 +78,17 @@ class _T:
             return self
         return _T(list(struct.pack(f"<{len(self._d)}f", *self._d)), "uint8", self.device)
 
+    def item(self):
+        return self._d[0]
+
+    def __setitem__(self, idx, val):
+        self._d[idx] = val
+
     def __getitem__(self, idx):
-        sub, nb = self._d[idx], self._meta.get("nb")
+        if isinstance(idx, int):
+            return _T([self._d[idx]], self.dtype, self.device)
+        sub = [self._d[i] for i in idx] if isinstance(idx, list) else self._d[idx]
+        nb = self._meta.get("nb")
         snb = (nb * len(sub) // len(self._d)) if (nb is not None and self._d) else None
         meta = {**self._meta, "nb": snb, "snb": self._meta.get("snb") or nb}
         return _T(sub, self.dtype, self.device, (len(sub), *self.shape[1:]), **meta)
@@ -85,14 +98,17 @@ def _gt(rows, **kw):
     return _T(rows, dev=_CUDA0, **kw)
 
 
-def _fake_torch(mp, *, mem=(120 * _G, 141 * _G)):
+def _fake_torch(mp, *, mem=(120 * _G, 141 * _G), dist=None):
     st = {"info": mem, "reserved": 0, "allocated": 0, "sync_err": None, "on_cat": None}
     m = ModuleType("torch")
     m.Tensor, m.device = _T, lambda d, i=None: d if isinstance(d, _Dev) else _Dev(d, i)
     for dt in ("float32", "float16", "bfloat16", "int64", "uint8"):
         setattr(m, dt, dt)
     m.no_grad = m.inference_mode = nullcontext
-    m.tensor = lambda d, dtype="float32", device=None: _T(d, dtype, device or _CPU)
+    m.tensor = lambda d, dtype="float32", device=None: _T(list(d), dtype, device or _CPU)
+    m.zeros = lambda n, dtype="float32", device=None: _T([0] * n, dtype, device or _CPU)
+    if dist is not None:
+        m.distributed = dist
 
     def _cat(seq, dim=0):
         out = _T([r for t in seq for r in t._d], seq[0].dtype, seq[0].device)
@@ -137,8 +153,8 @@ def _fake_torch(mp, *, mem=(120 * _G, 141 * _G)):
     return st
 
 
-def _enc(tp=1, dev=_CUDA0, store=None, backend="mooncake", prefix=False, cache=None):
-    e = NS(rank=0, gpu_id=0, device=dev, _smg_tp_size=tp, transfer_backend=backend)
+def _enc(tp=1, dev=_CUDA0, store=None, backend="mooncake", prefix=False, cache=None, rank=0):
+    e = NS(rank=rank, gpu_id=rank, device=dev, _smg_tp_size=tp, transfer_backend=backend)
     e._smg_ephemeral_video_store, e._smg_item_cache = store, cache
     e.server_args = NS(enable_prefix_mm_cache=prefix)
     e._build_model_mm_items = lambda f, pp, idx, m: [
@@ -612,3 +628,550 @@ def test_intra_request_video_dedup_timing_and_fallbacks(monkeypatch, caplog, tmp
     m3 = {"req_id": "rc", "mm_items": [{enc_mod.ARTIFACT_V2_KEY: {**a3, "inline_pixels": r3}}]}
     assert ka == br._materialize_batch([m1], _VID)[0]._smg_item_keys
     assert kc == br._materialize_batch([m3], _VID)[0]._smg_item_keys and ka != kb and ka != kc
+
+
+class _TpDist:
+    """Lockstep Gloo collective simulator verifying group, src, and payload length."""
+
+    def __init__(self, tp_size: int, *, group=None, src: int = 0, gloo_avail: bool = True):
+        self.group, self.src = (group if group is not None else object()), src
+        self._rank, self._lock = threading.local(), threading.Lock()
+        self._bar = threading.Barrier(tp_size, timeout=5.0)
+        self._bcast, self._buf, self._startup_groups = None, [], set()
+        self.is_initialized, self.get_world_size = (lambda: True), (lambda: tp_size)
+        self.get_backend, self.is_gloo_available = (lambda: "nccl"), (lambda: gloo_avail)
+        self.destroy_process_group = lambda g: None
+
+    def new_group(self, *, backend):
+        assert backend == "gloo"
+        g = object()
+        with self._lock:
+            self._startup_groups.add(g)
+        return g
+
+    def _collect(self, item):
+        with self._lock:
+            self._buf.append(item)
+        idx = self._bar.wait()
+        snap = list(self._buf)
+        self._bar.wait()
+        if idx == 0:
+            self._buf.clear()
+        self._bar.wait()
+        return snap
+
+    def broadcast(self, tensor, *, src=0, group=None):
+        assert group is self.group and src == self.src
+        if self._rank.value == src:
+            self._bcast = list(tensor._d)
+        self._bar.wait()
+        assert len(tensor._d) == len(self._bcast)
+        tensor._d[:] = list(self._bcast)
+        self._bar.wait()
+
+    def all_reduce(self, tensor, group=None):
+        assert group is self.group
+        rows = self._collect(list(tensor._d))
+        assert all(len(r) == len(tensor._d) for r in rows)
+        tensor._d[:] = [sum(col) for col in zip(*rows)]
+
+    def all_gather_object(self, out_list, obj, group=None):
+        assert group in self._startup_groups
+        out_list[:] = self._collect(obj)
+
+
+def _run_tp_ranks(dist: _TpDist, fns):
+    res, errs = [None] * len(fns), [None] * len(fns)
+
+    def _worker(r, fn):
+        dist._rank.value = r
+        try:
+            res[r] = fn()
+        except BaseException as exc:
+            errs[r] = exc
+
+    threads = [threading.Thread(target=_worker, args=(r, fn)) for r, fn in enumerate(fns)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive(), "TP rank hung on collective"
+    return res, errs
+
+
+def _tp_go(dist: _TpDist, encs, ctx_fn, *, orig=_forbid, gpu=True, scoped=False):
+    return _run_tp_ranks(
+        dist,
+        [
+            lambda r=r: _go(
+                encs[r],
+                ctx_fn(r),
+                orig=orig,
+                gpu=(gpu(r) if callable(gpu) else gpu),
+                scoped=scoped,
+            )
+            for r in range(len(encs))
+        ],
+    )
+
+
+def _tp_vctx(r, counts, keys, fn, **kw):
+    return _vctx(counts, keys if r == 0 else [], fn, **kw)
+
+
+def _tp_encoders(tp_size: int, sync, *, store=None, dev=_CUDA0):
+    encs = [
+        _enc(tp=tp_size, dev=dev, store=(store if r == 0 else None), rank=r) for r in range(tp_size)
+    ]
+    for e in encs:
+        e._smg_tp_cpu_sync, e._smg_tp_video_cpu_sync = None, sync
+    return encs
+
+
+def test_tp_video_startup_negotiation_and_gloo_fallback(monkeypatch, caplog):
+    """TP=2/TP=4 install_bridge retains video Gloo sync at ITEM_CACHE_MB=0 and disables
+    symmetrically when Gloo or peer TP groups are unavailable."""
+    cpu_g = object()
+
+    def _mk_enc(r, tp, grp):
+        pre = NS(
+            supports_modality=lambda m: True,
+            process_batch_mm_items=lambda *a, **kw: None,
+            get_num_patches=lambda g, m: int(g[0]) * int(g[1]) * int(g[2]),
+            preproc_executor=NS(submit=lambda fn, *a: fn(*a)),
+        )
+        return NS(
+            rank=r,
+            gpu_id=r,
+            tp_size=tp,
+            device=_CUDA0,
+            transfer_backend="mooncake",
+            preprocessor=pre,
+            batch_encode=lambda reqs, *a, **kw: asyncio.sleep(0),
+            encode_request=lambda req, *a, **kw: asyncio.sleep(0),
+            _smg_tp_group=grp,
+            _item_embedding_cache=object(),
+        )
+
+    for tp_size, budget in ((2, "0"), (4, "0"), (4, "32")):
+        monkeypatch.setenv(enc_mod.ITEM_CACHE_MB_ENV, budget)
+        dist = _TpDist(tp_size, group=cpu_g)
+        _fake_torch(monkeypatch, dist=dist)
+        tp_g = NS(cpu_group=cpu_g, world_size=tp_size, ranks=list(range(tp_size)))
+        encs = [_mk_enc(r, tp_size, tp_g) for r in range(tp_size)]
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=enc_mod.__name__):
+            _, errs = _run_tp_ranks(
+                dist,
+                [lambda e=e: enc_mod.install_bridge(e, "smg-video-tp-v1", 1 << 20) for e in encs],
+            )
+        assert errs == [None] * tp_size
+        assert any(
+            f"Enabled ephemeral GPU video embedding reuse for tp_size={tp_size}" in r.message
+            for r in caplog.records
+        )
+        for r, e in enumerate(encs):
+            assert e._smg_tp_video_cpu_sync == (cpu_g, 0)
+            assert e._smg_tp_cpu_sync == (None if budget == "0" else (cpu_g, 0))
+            assert (video_mod._get_ephemeral_video_store(e) is not None) is (r == 0)
+
+    monkeypatch.setenv(enc_mod.ITEM_CACHE_MB_ENV, "0")
+    tp_g2 = NS(cpu_group=cpu_g, world_size=2, ranks=[0, 1])
+    for g0, g1, gloo_avail in ((tp_g2, None, True), (tp_g2, tp_g2, False)):
+        dist = _TpDist(2, group=cpu_g, gloo_avail=gloo_avail)
+        _fake_torch(monkeypatch, dist=dist)
+        e0, e1 = _mk_enc(0, 2, g0), _mk_enc(1, 2, g1)
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger=enc_mod.__name__):
+            _, errs = _run_tp_ranks(
+                dist,
+                [
+                    lambda e=e: enc_mod.install_bridge(e, "smg-video-tp-v1", 1 << 20)
+                    for e in (e0, e1)
+                ],
+            )
+        assert errs == [None, None]
+        assert e0._smg_tp_video_cpu_sync is None and e1._smg_tp_video_cpu_sync is None
+        assert any("ephemeral GPU video reuse" in r.message for r in caplog.records)
+        # Prove latched _smg_tp_video_cpu_sync=None wins even if _smg_tp_cpu_sync is populated.
+        e0._smg_tp_cpu_sync = (cpu_g, 0)
+        assert enc_mod._resolve_tp_video_cpu_sync(e0, 2) is None
+        assert video_mod._get_ephemeral_video_store(e0, create=True) is None
+        art, _ = _art("a" * 64)
+        assert video_mod._register_ephemeral_video_interest(e0, "VIDEO", art, 1, "r0") == (
+            None,
+            None,
+        )
+        orig_seen = []
+
+        async def _orig(e, c, *, keep_on_gpu=False):
+            orig_seen.append(e.rank)
+            return f"orig-{e.rank}"
+
+        res, errs = _tp_go(
+            dist, (e0, e1), lambda r: _vctx([2], [b"k" * 32], None, rid="fb"), orig=_orig
+        )
+        assert errs == [None, None] and res == ["orig-0", "orig-1"] and sorted(orig_seen) == [0, 1]
+
+    class _UnpublishedParallel:
+        @property
+        def tp_group(self):
+            raise RuntimeError("parallel name 'tp_group' has not been written in this process")
+
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.runtime_context", NS(get_parallel=lambda: _UnpublishedParallel())
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.distributed.parallel_state", NS(get_tp_group=lambda: tp_g2)
+    )
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=enc_mod.__name__):
+        assert enc_mod._resolve_tp_cpu_sync(_enc(tp=2), 2) == (cpu_g, 0)
+    assert any(
+        "TP group lookup via sglang.srt.runtime_context.get_parallel" in r.message
+        for r in caplog.records
+    )
+    for err in (
+        AssertionError("tensor model parallel group is not initialized"),
+        RuntimeError("parallel name 'tp_group' has not been written"),
+    ):
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.distributed.parallel_state",
+            NS(get_tp_group=lambda err=err: (_ for _ in ()).throw(err)),
+        )
+        assert enc_mod._resolve_tp_cpu_sync(_enc(tp=2), 2) is None
+    for err in (
+        RuntimeError("CUDA driver not initialized"),
+        AssertionError("CUDA context not initialized"),
+    ):
+        monkeypatch.setitem(
+            sys.modules,
+            "sglang.srt.distributed.parallel_state",
+            NS(get_tp_group=lambda err=err: (_ for _ in ()).throw(err)),
+        )
+        with pytest.raises(type(err), match="CUDA"):
+            enc_mod._resolve_tp_cpu_sync(_enc(tp=2), 2)
+
+    class _BrokenParallel:
+        @property
+        def tp_group(self):
+            raise RuntimeError("CUDA driver not initialized")
+
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.runtime_context", NS(get_parallel=lambda: _BrokenParallel())
+    )
+    with pytest.raises(RuntimeError, match="CUDA driver not initialized"):
+        enc_mod._resolve_tp_cpu_sync(_enc(tp=2), 2)
+
+
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_tp_video_burst_dedup_and_lockstep_tp2_and_tp4(monkeypatch, tp_size):
+    """TP=2 and TP=4 execute c=3 bursts via install_bridge + _register_ephemeral_video_interest
+    at ITEM_CACHE_MB=0 (with follower keep_on_gpu=False), packed [V1, V1, V2] GPU/CPU dedup,
+    multi-item full hits, and partial hits."""
+    monkeypatch.setenv(enc_mod.ITEM_CACHE_MB_ENV, "0")
+    dist = _TpDist(tp_size)
+    _fake_torch(monkeypatch, dist=dist)
+    tp_g = NS(cpu_group=dist.group, world_size=tp_size, ranks=list(range(tp_size)))
+    encs = []
+    for r in range(tp_size):
+        e = _enc(tp=tp_size, rank=r)
+        e.preprocessor = NS(
+            supports_modality=lambda m: True,
+            process_batch_mm_items=lambda *a, **kw: None,
+            get_num_patches=lambda g, m: int(g[0]) * int(g[1]) * int(g[2]),
+            preproc_executor=NS(submit=lambda fn, *a: fn(*a)),
+        )
+        e.batch_encode = lambda reqs, *a, **kw: asyncio.sleep(0)
+        e.encode_request = lambda req, *a, **kw: asyncio.sleep(0)
+        e._smg_tp_group = tp_g
+        encs.append(e)
+    _, inst_errs = _run_tp_ranks(
+        dist, [lambda e=e: enc_mod.install_bridge(e, "smg-video-tp-v1", 1 << 20) for e in encs]
+    )
+    assert inst_errs == [None] * tp_size
+    store = video_mod._get_ephemeral_video_store(encs[0])
+    assert store is not None and all(
+        video_mod._get_ephemeral_video_store(e) is None for e in encs[1:]
+    )
+    art, _ = _art("a" * 64)
+    (ka,), kb = video_mod._derive_compact_video_item_keys(encs[0], "VIDEO", art), b"b" * 32
+    for rid in ("b0", "b1", "b2"):
+        assert video_mod._register_ephemeral_video_interest(encs[0], "VIDEO", art, 1, rid) == (
+            store,
+            rid,
+        )
+    vit = [[] for _ in range(tp_size)]
+    res0, err0 = _tp_go(
+        dist,
+        encs,
+        lambda r: _tp_vctx(
+            r,
+            [2],
+            [ka],
+            lambda mm, r=r: vit[r].append(mm[0].indices) or _gt([[1.0], [2.0]], nb=64 << 20),
+            rid="b0",
+        ),
+        gpu=lambda r: r == 0,
+        scoped=True,
+    )
+    assert err0 == [None] * tp_size and res0[0]._d == [[1.0], [2.0]]
+    assert res0[1:] == [None] * (tp_size - 1) and vit == [[[0]]] * tp_size and len(store) == 1
+
+    hit_ids = {id(res0[0])}
+    for rid in ("b1", "b2"):
+        res_h, err_h = _tp_go(
+            dist,
+            encs,
+            lambda r, rid=rid: _tp_vctx(r, [2], [ka], lambda mm: pytest.fail("ViT"), rid=rid),
+            gpu=lambda r: r == 0,
+        )
+        assert err_h == [None] * tp_size and res_h[0]._d == [[1.0], [2.0]]
+        assert res_h[1:] == [None] * (tp_size - 1)
+        hit_ids.add(id(res_h[0]))
+    assert len(hit_ids) == 3 and vit == [[[0]]] * tp_size and not store
+
+    vts = [[0.25, 1.25], [0.25, 1.25], [0.5, 1.5, 2.5]]
+    seen_vts = [[] for _ in range(tp_size)]
+    mms = [
+        {
+            "pixel_values_videos": _T([[0.0, 0.0]] * 7),
+            "video_grid_thw": _T([[2, 1, 1], [2, 1, 1], [3, 1, 1]], "int64"),
+            "video_timestamps": list(vts),
+        }
+        for _ in range(tp_size)
+    ]
+    res_p, err_p = _tp_go(
+        dist,
+        encs,
+        lambda r: _tp_vctx(
+            r,
+            [2, 2, 3],
+            [ka, ka, kb],
+            lambda it, r=r: (
+                seen_vts[r].append((it[0].indices, it[0].video_timestamps))
+                or _gt([[1.0], [1.1], [2.0], [2.1], [2.2]])
+            ),
+            mm=mms[r],
+            rid="pack",
+        ),
+    )
+    assert err_p == [None] * tp_size and res_p[1:] == [None] * (tp_size - 1)
+    assert res_p[0]._d == [[1.0], [1.1], [1.0], [1.1], [2.0], [2.1], [2.2]]
+    assert seen_vts == [[([0, 2], [[0.25, 1.25], [0.5, 1.5, 2.5]])]] * tp_size
+    assert all(mm["video_timestamps"] == vts for mm in mms)
+
+    for rid, ks in (("p0", [ka]), ("p1", [ka, kb]), ("p2", [kb])):
+        store.register(ks, rid=rid)
+    assert _put(store, ka, _gt([[5.0]], nb=64 << 20), rids=("p0",))
+    store.release("p0")
+    ph = [[] for _ in range(tp_size)]
+    res_ph, err_ph = _tp_go(
+        dist,
+        encs,
+        lambda r: _tp_vctx(
+            r,
+            [1, 1],
+            [ka, kb],
+            lambda it, r=r: ph[r].append(it[0].indices) or _gt([[6.0]], nb=64 << 20),
+            rid="p1",
+        ),
+    )
+    assert err_ph == [None] * tp_size and res_ph[0]._d == [[5.0], [6.0]]
+    assert res_ph[1:] == [None] * (tp_size - 1) and ph == [[[1]]] * tp_size
+    assert list(store._entries) == [kb]
+
+    # Multi-item full hit [kb, ka] concatenates in requested order with 0 ViT calls across ranks.
+    for rid in ("mh0", "mh1"):
+        store.register([ka, kb], rid=rid)
+    assert _put(store, ka, _gt([[5.0]], nb=64 << 20), rids=("mh0",))
+    store.release("mh0", "p2")
+    res_mh, err_mh = _tp_go(
+        dist,
+        encs,
+        lambda r: _tp_vctx(r, [1, 1], [kb, ka], lambda it: pytest.fail("ViT"), rid="mh1"),
+    )
+    assert err_mh == [None] * tp_size and res_mh[0]._d == [[6.0], [5.0]]
+    assert res_mh[1:] == [None] * (tp_size - 1) and not store
+
+    # CPU-transport (keep_on_gpu=False) packed [V1, V1, V2] dedup returns CPU tensor on rank 0 only.
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.runtime_context",
+        NS(get_mm=lambda: NS(enable_prefix_mm_cache=False)),
+    )
+    cpu_calls = [[] for _ in range(tp_size)]
+    res_cpu, err_cpu = _tp_go(
+        dist,
+        encs,
+        lambda r: _tp_vctx(
+            r,
+            [2, 2, 3],
+            [ka, ka, kb],
+            lambda it, r=r: (
+                cpu_calls[r].append(it[0].indices) or _gt([[1.0], [1.1], [2.0], [2.1], [2.2]])
+            ),
+            mm=mms[r],
+            rid="cpupack",
+        ),
+        gpu=False,
+    )
+    assert err_cpu == [None] * tp_size and res_cpu[1:] == [None] * (tp_size - 1)
+    assert res_cpu[0].device == _CPU and cpu_calls == [[[0, 2]]] * tp_size
+    assert res_cpu[0]._d == [[1.0], [1.1], [1.0], [1.1], [2.0], [2.1], [2.2]]
+
+
+def test_tp_video_oom_prep_barrier_and_error_symmetry(monkeypatch):
+    """Verify synchronized full-hit OOM recompute, _TP_CACHE_ERROR broadcast, pre-forward Gloo
+    prep barrier (follower/rank0 errors, follower slice failure, empty mm_items), post-forward
+    non-retry, and rank-0 prefix-cache fallback."""
+    dist4 = _TpDist(4)
+    _fake_torch(monkeypatch, dist=dist4)
+    store, sync4 = video_mod._EphemeralVideoEmbeddingStore(), (dist4.group, 0)
+    encs4, ka, kb = _tp_encoders(4, sync4, store=store), b"a" * 32, b"b" * 32
+
+    for rid in ("o0", "o1"):
+        store.register([ka], rid=rid)
+    assert _put(
+        store, ka, _gt([[7.0]], nb=64 << 20, err=RuntimeError("CUDA out of memory")), rids=("o0",)
+    )
+    store.release("o0")
+    hit_ref, recomp = weakref.ref(store._entries[ka][0]), [[] for _ in range(4)]
+    res_o, err_o = _tp_go(
+        dist4,
+        encs4,
+        lambda r: _tp_vctx(
+            r,
+            [1],
+            [ka],
+            lambda it, r=r: recomp[r].append((it[0].indices, hit_ref() is None)) or _gt([[8.0]]),
+            rid="o1",
+        ),
+    )
+    assert err_o == [None] * 4 and res_o[1:] == [None, None, None] and res_o[0]._d == [[8.0]]
+    assert recomp == [[([0], True)]] * 4 and not store
+
+    for rid in ("e0", "e1"):
+        store.register([ka], rid=rid)
+    assert _put(
+        store,
+        ka,
+        _gt([[7.0]], nb=64 << 20, err=RuntimeError("CUDA error: illegal address")),
+        rids=("e0",),
+    )
+    store.release("e0")
+    _, err_ne = _tp_go(dist4, encs4, lambda r: _tp_vctx(r, [1], [ka], None, rid="e1"))
+    assert isinstance(err_ne[0], RuntimeError) and "illegal address" in str(err_ne[0])
+    assert all(isinstance(e, ValueError) and "rank 0 video dedup" in str(e) for e in err_ne[1:])
+    assert not store._rids and not store
+
+    for fail_rank in (2, 0):
+        store.register([ka], rid=f"pf{fail_rank}")
+        encs_pf = _tp_encoders(4, sync4, store=store)
+        encs_pf[fail_rank]._build_model_mm_items = lambda *a, fr=fail_rank: (_ for _ in ()).throw(
+            RuntimeError(f"rank{fr} prep boom")
+        )
+        vit_hit = []
+        _, err_pf = _tp_go(
+            dist4,
+            encs_pf,
+            lambda r, fr=fail_rank: _tp_vctx(
+                r, [1], [ka], lambda mm: vit_hit.append(r), rid=f"pf{fr}"
+            ),
+        )
+        assert not vit_hit and f"pf{fail_rank}" not in store._rids
+        assert isinstance(err_pf[fail_rank], RuntimeError) and f"rank{fail_rank} prep boom" in str(
+            err_pf[fail_rank]
+        )
+        assert all(
+            isinstance(err_pf[r], RuntimeError) and "peer rank" in str(err_pf[r])
+            for r in range(4)
+            if r != fail_rank
+        )
+
+    store.register([ka], rid="emp")
+    encs_em = _tp_encoders(4, sync4, store=store)
+    encs_em[1]._build_model_mm_items = lambda *a: []
+    em_orig, em_rank0_held = [], []
+
+    async def _em_orig(e, c, *, keep_on_gpu=False):
+        em_orig.append(e.rank)
+        if e.rank == 0:
+            em_rank0_held.append("emp" in store._rids)
+        return f"em-{e.rank}"
+
+    res_em, err_em = _tp_go(
+        dist4, encs_em, lambda r: _tp_vctx(r, [1], [ka], None, rid="emp"), orig=_em_orig
+    )
+    assert err_em == [None] * 4 and res_em == [f"em-{r}" for r in range(4)]
+    assert sorted(em_orig) == [0, 1, 2, 3] and em_rank0_held == [False] and "emp" not in store._rids
+
+    dist2 = _TpDist(2)
+    mem = _fake_torch(monkeypatch, dist=dist2)
+    store2, sync2 = video_mod._EphemeralVideoEmbeddingStore(), (dist2.group, 0)
+    encs2 = _tp_encoders(2, sync2, store=store2)
+    # Follower-only unknown mm_inputs key fails _slice_video_preproc_for_forward and aborts both.
+    bad_f_mm = {
+        "pixel_values_videos": _T([[0.0, 0.0]] * 4),
+        "video_grid_thw": _T([[2, 1, 1], [2, 1, 1]], "int64"),
+        "video_audio": _T([[0.0]]),
+    }
+    sl_vit = []
+    _, err_sl = _tp_go(
+        dist2,
+        encs2,
+        lambda r: _tp_vctx(
+            r,
+            [2, 2],
+            [ka, ka],
+            lambda mm: sl_vit.append(r),
+            mm=(bad_f_mm if r == 1 else None),
+            rid="sl",
+        ),
+    )
+    assert not sl_vit and isinstance(err_sl[1], ValueError) and "failed to slice" in str(err_sl[1])
+    assert isinstance(err_sl[0], RuntimeError) and "peer rank" in str(err_sl[0])
+
+    for rid, ks in (("co0", [ka]), ("co1", [ka, kb]), ("co2", [ka])):
+        store2.register(ks, rid=rid)
+    assert _put(store2, ka, _gt([[5.0]], nb=64 << 20), rids=("co0",))
+    store2.release("co0")
+    mem["on_cat"] = lambda seq, out: (_ for _ in ()).throw(RuntimeError("CUDA out of memory"))
+    res_co, err_co = _tp_go(
+        dist2, encs2, lambda r: _tp_vctx(r, [1, 1], [ka, kb], lambda mm: _gt([[6.0]]), rid="co1")
+    )
+    mem["on_cat"] = None
+    assert isinstance(err_co[0], RuntimeError) and "out of memory" in str(err_co[0])
+    assert err_co[1] is None and res_co[1] is None and not store2 and "co1" not in store2._rids
+    store2.release("co2")
+
+    _, err_sh = _tp_go(
+        dist2, encs2, lambda r: _tp_vctx(r, [2, 2], [ka, ka], lambda mm: _gt([[1.0]]), rid="sh")
+    )
+    assert all(isinstance(e, ValueError) and "1 rows for 2 tokens" in str(e) for e in err_sh)
+
+    rt_ctx = ModuleType("sglang.srt.runtime_context")
+    rt_ctx.get_mm = lambda: (
+        (_ for _ in ()).throw(RuntimeError("rank0 mm broken"))
+        if dist2._rank.value == 0
+        else NS(enable_prefix_mm_cache=False)
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", rt_ctx)
+    encs_cpu = _tp_encoders(2, sync2, dev=_CPU)
+    for e in encs_cpu:
+        e.server_args = None
+    pref_orig = []
+
+    async def _pref_orig(e, c, *, keep_on_gpu=False):
+        pref_orig.append(e.rank)
+        return f"pref-{e.rank}"
+
+    res_pr, err_pr = _tp_go(
+        dist2,
+        encs_cpu,
+        lambda r: _tp_vctx(r, [2, 2], [ka, ka], None, rid="pr"),
+        orig=_pref_orig,
+        gpu=False,
+    )
+    assert err_pr == [None, None] and res_pr == ["pref-0", "pref-1"] and sorted(pref_orig) == [0, 1]
