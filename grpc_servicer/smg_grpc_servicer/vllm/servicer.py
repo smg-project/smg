@@ -9,6 +9,7 @@ import asyncio
 import inspect
 import itertools
 import json
+import logging
 import os
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
@@ -39,6 +40,7 @@ from smg_grpc_servicer.constrained_decoding import (
     answer_schema_the_engine_judges,
     warn_not_a_refusal,
 )
+from smg_grpc_servicer.failure_log import log_failure
 from smg_grpc_servicer.kv_relay import Engine, relay
 from smg_grpc_servicer.load_record import (
     LoadSource,
@@ -429,10 +431,12 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             if error is not None and shielded.cancelled():
                 # A cancelled caller has no RPC left to fail, so the log is the
                 # only place this failure can still be seen.
-                logger.error(
+                log_failure(
+                    logger,
+                    logging.ERROR,
                     "Multimodal work %s failed after its caller went away",
                     getattr(work, "__name__", work),
-                    exc_info=error,
+                    exc=error,
                 )
 
         running.add_done_callback(finished)
@@ -533,11 +537,13 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
                         try:
                             media_identity = build_media_identity(prompt)
                         except Exception as e:  # noqa: BLE001 - any failure falls back
-                            logger.warning(
-                                "Request %s: media identity not built (%s); the decode side "
-                                "will reprocess the media",
+                            log_failure(
+                                logger,
+                                logging.WARNING,
+                                "Request %s: media identity not built; the decode side will "
+                                "reprocess the media",
                                 request_id,
-                                e,
+                                exc=e,
                             )
                             media_identity = None
                     else:
@@ -820,7 +826,14 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             raise
         except MmProcessorUnavailable as e:
             # Retryable: the router re-selects a worker on UNAVAILABLE.
-            logger.warning("Media processing unavailable for request %s: %s", request_id, e)
+            log_failure(
+                logger,
+                logging.WARNING,
+                "Media processing unavailable for request %s (%s)",
+                request_id,
+                e.reason,
+                exc=e,
+            )
             await self._notify_kv_transfer_rejected(
                 request_id, kv_transfer_params, handed_to_engine
             )
@@ -828,9 +841,18 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         except Exception as e:
             code = grpc_code_for(e)
             if code is grpc.StatusCode.INTERNAL:
-                logger.exception("Error in Generate for request %s", request_id)
+                log_failure(
+                    logger, logging.ERROR, "Error in Generate for request %s", request_id, exc=e
+                )
             else:
-                logger.warning("Generate request %s rejected (%s): %s", request_id, code.name, e)
+                log_failure(
+                    logger,
+                    logging.WARNING,
+                    "Generate request %s rejected (%s)",
+                    request_id,
+                    code.name,
+                    exc=e,
+                )
             # A refusal before the first output is generate()'s rejection of
             # the request's inputs (the prompt plus max_tokens over the model
             # length, bad sampling params: a VLLMClientError, the ValueError
@@ -926,12 +948,9 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
             return
         try:
             await notify(request_id, kv_transfer_params)
-        except Exception:
-            logger.warning(
-                "Failed to notify KV connector about rejected request %s",
-                request_id,
-                exc_info=True,
-            )
+        except Exception as e:
+            line = "Failed to notify KV connector about rejected request %s"
+            log_failure(logger, logging.WARNING, line, request_id, exc=e)
 
     async def Embed(
         self,
@@ -991,9 +1010,16 @@ class VllmEngineServicer(vllm_engine_pb2_grpc.VllmEngineServicer):
         except Exception as e:
             code = grpc_code_for(e)
             if code is grpc.StatusCode.INTERNAL:
-                logger.exception("Embed failed for request %s", request_id)
+                log_failure(logger, logging.ERROR, "Embed failed for request %s", request_id, exc=e)
             else:
-                logger.warning("Embed request %s rejected (%s): %s", request_id, code.name, e)
+                log_failure(
+                    logger,
+                    logging.WARNING,
+                    "Embed request %s rejected (%s)",
+                    request_id,
+                    code.name,
+                    exc=e,
+                )
             await context.abort(code, str(e))
 
     async def HealthCheck(

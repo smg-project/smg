@@ -20,6 +20,7 @@ import os
 import time
 from urllib.parse import urlsplit, urlunsplit
 
+from smg_grpc_servicer.failure_log import log_failure
 from smg_grpc_servicer.mm_sidecar_protocol import (
     CODE_RESULT_PUSH_FAILED,
     CODE_RESULT_TOO_LARGE,
@@ -263,7 +264,8 @@ class Sidecar:
             try:
                 result = await self.handle(job)
             except Exception as e:  # noqa: BLE001 - one bad job must not kill the worker
-                logger.exception("worker %d: job %s failed", index, job.job_id)
+                line = "worker %d: job %s failed"
+                log_failure(logger, logging.ERROR, line, index, job.job_id, exc=e)
                 result = failure(job.job_id, "processor_error", repr(e))
             raw = encode_result(result)
             if len(raw) >= self._max_result_bytes:
@@ -294,7 +296,8 @@ class Sidecar:
         try:
             await self._push(key, raw, self._push_budget(job))
         except Exception as first:  # noqa: BLE001 - the requester is told, not left to time out
-            logger.warning("worker %d: result push failed for %s: %s", index, job.job_id, first)
+            line = "worker %d: result push failed for %s"
+            log_failure(logger, logging.WARNING, line, index, job.job_id, exc=first)
             notice = failure(
                 job.job_id, CODE_RESULT_PUSH_FAILED, f"{type(first).__name__}: {first}"
             )
@@ -303,13 +306,8 @@ class Sidecar:
                     key, encode_result(notice), min(self._push_budget(job), FAILURE_PUSH_S)
                 )
             except Exception as second:  # noqa: BLE001 - the servicer times out and retries
-                logger.error(
-                    "worker %d: result push failed twice for %s: %s; then %s",
-                    index,
-                    job.job_id,
-                    first,
-                    second,
-                )
+                line = "worker %d: result push failed twice for %s"
+                log_failure(logger, logging.ERROR, line, index, job.job_id, exc=second)
 
     async def _push(self, key: str, raw: bytes, budget: float) -> None:
         pipe = self._client.pipeline(transaction=True)
@@ -368,7 +366,8 @@ class Sidecar:
         except Exception as e:  # noqa: BLE001 - classified into a result code
             code = classify_process_error(e)
             if code == "processor_error":
-                logger.exception("processing failed for job %s", job.job_id)
+                line = "processing failed for job %s"
+                log_failure(logger, logging.ERROR, line, job.job_id, exc=e)
             return failure(job.job_id, code, str(e))
         processed = time.time()
 

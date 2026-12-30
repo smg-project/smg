@@ -41,6 +41,7 @@ from tokenspeed.runtime.multimodal.shm_transport import ShmTensorHandle
 
 from smg_grpc_servicer import mm_shm
 from smg_grpc_servicer.engine_status import grpc_code_for_http_status
+from smg_grpc_servicer.failure_log import log_failure
 from smg_grpc_servicer.health_probe import await_probe
 from smg_grpc_servicer.load_record import (
     LoadSource,
@@ -261,7 +262,8 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
             return
         except Exception as e:  # noqa: BLE001
-            logger.exception("Failed to build generate request for %s", rid)
+            line = "Failed to build generate request for %s"
+            log_failure(logger, logging.ERROR, line, rid, exc=e)
             await context.abort(grpc.StatusCode.INTERNAL, str(e))
             return
 
@@ -370,7 +372,7 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
                         return
 
         except ValueError as e:
-            logger.warning("Generate invalid request %s: %s", rid, e)
+            log_failure(logger, logging.WARNING, "Generate invalid request %s", rid, exc=e)
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         except asyncio.CancelledError:
             # Client disconnected — sweep every scheduler-side rid we minted
@@ -386,7 +388,7 @@ class TokenSpeedSchedulerServicer(tokenspeed_scheduler_pb2_grpc.TokenSpeedSchedu
         except grpc.aio.AbortError:
             raise
         except Exception as e:
-            logger.exception("Generate failed for request %s", rid)
+            log_failure(logger, logging.ERROR, "Generate failed for request %s", rid, exc=e)
             await context.abort(grpc.StatusCode.INTERNAL, str(e))
         finally:
             # The engine's iterator first: closing it runs the engine's own

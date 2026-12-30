@@ -17,6 +17,7 @@ from mlx_lm.generate import BatchGenerator, SequenceStateMachine
 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 from smg_grpc_proto import mlx_engine_pb2, mlx_engine_pb2_grpc
 
+from smg_grpc_servicer.failure_log import log_failure
 from smg_grpc_servicer.tokenizer_bundle import tokenizer_bundle, tokenizer_chunks
 
 logger = logging.getLogger(__name__)
@@ -606,7 +607,8 @@ class MlxEngineServicer(mlx_engine_pb2_grpc.MlxEngineServicer):
                         # Wake every waiter with a real error so
                         # Generate exits with INTERNAL instead of
                         # hanging on uid_future forever.
-                        logger.exception("BatchGenerator.insert failed for batch of %d", len(batch))
+                        line = "BatchGenerator.insert failed for batch of %d"
+                        log_failure(logger, logging.ERROR, line, len(batch), exc=e)
                         with self._pending_lock:
                             for p in batch:
                                 self._pending_by_request_id.pop(p.request_id, None)
@@ -920,10 +922,10 @@ class MlxEngineServicer(mlx_engine_pb2_grpc.MlxEngineServicer):
                     self._aborted_request_ids.add(request_id)
 
         except ValueError as e:
-            logger.warning("Generate invalid request %s: %s", request_id, e)
+            log_failure(logger, logging.WARNING, "Generate invalid request %s", request_id, exc=e)
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         except Exception as e:
-            logger.exception("Generate failed for request %s", request_id)
+            log_failure(logger, logging.ERROR, "Generate failed for request %s", request_id, exc=e)
             await context.abort(grpc.StatusCode.INTERNAL, str(e))
 
     async def Abort(self, request, context):

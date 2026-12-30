@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMappi
 from typing import Any
 from urllib.parse import urlsplit
 
+from smg_grpc_servicer.failure_log import log_failure, raised_from
 from smg_grpc_servicer.mm_sidecar_protocol import (
     CLIENT_ERROR_CODES,
     CODE_RESULT_PUSH_FAILED,
@@ -103,6 +104,11 @@ MIN_VLLM_VERSION = "0.20.0"
 class MmProcessorUnavailable(Exception):
     """Retryable backend failure (sidecar down, overloaded, timed out)."""
 
+    @property
+    def reason(self) -> str:
+        """What failed, in this package's own words: the text up to its first colon."""
+        return str(self).partition(":")[0]
+
 
 # The public codes a failure of the request's own media answers under, as the
 # router names them: media refused as the request sent it, a fetch or read
@@ -123,17 +129,6 @@ def client_media_code(exc: BaseException) -> str | None:
     """The public code `mark_client_media` put on `exc`, if any."""
     code = getattr(exc, _CLIENT_MEDIA_CODE_ATTR, None)
     return code if isinstance(code, str) else None
-
-
-def _raised_from(exc: BaseException | None):
-    """`exc` and the exceptions it was raised from, newest first."""
-    seen: set[int] = set()
-    while exc is not None and id(exc) not in seen:
-        seen.add(id(exc))
-        yield exc
-        # As the traceback reads it: the explicit cause (`from`), else the
-        # exception being handled when this one was raised.
-        exc = exc.__cause__ if exc.__suppress_context__ else exc.__context__
 
 
 # The gateway's media-fault kinds, as the media-fault trailer names them.
@@ -582,7 +577,9 @@ class InProcessMediaProcessor:
                 raise mark_client_media(
                     ValueError(f"media_refs[{index}]: {e}"), INVALID_MULTIMODAL_REQUEST
                 ) from e
-            logger.warning("media_refs[%d]: fetch failed for %s: %s", index, item.modality, e)
+            line = "media_refs[%d]: fetch failed for %s (HTTP status %s)"
+            status = getattr(e, "status", None)
+            log_failure(logger, logging.WARNING, line, index, item.modality, status, exc=e)
             fault = self._fetch_fault(e, item.url)
             if fault is not None:
                 # A timeout carries no words of its own.
@@ -601,7 +598,7 @@ class InProcessMediaProcessor:
         sent, a named URL aiohttp will not send) or while decoding the bytes it delivered (an image that does
         not decode, bad base64), is `invalid_multimodal_request`. vLLM wraps
         a download's error before it gets here, so the whole chain is read."""
-        chain = list(_raised_from(exc))
+        chain = list(raised_from(exc))
         if any(isinstance(e, MediaRedirectRefused) for e in chain):
             return MEDIA_FETCH_FAILED
         if any(isinstance(e, MediaHostRefused) for e in chain):

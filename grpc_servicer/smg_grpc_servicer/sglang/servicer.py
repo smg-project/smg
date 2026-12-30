@@ -40,6 +40,7 @@ from smg_grpc_proto import sglang_scheduler_pb2, sglang_scheduler_pb2_grpc
 from smg_grpc_proto.generated import common_pb2
 
 from smg_grpc_servicer.engine_status import abort_for_constraint_failure
+from smg_grpc_servicer.failure_log import log_failure
 from smg_grpc_servicer.health_probe import await_probe
 from smg_grpc_servicer.load_record import (
     LoadSource,
@@ -486,13 +487,12 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
             logger.warning(f"Generate refused request {request.request_id}: {e}")
             await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(e))
         except ValueError as e:
-            logger.warning(f"Generate invalid request {request.request_id}: {e}")
+            line = "Generate invalid request %s"
+            log_failure(logger, logging.WARNING, line, request.request_id, exc=e)
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         except Exception as e:
-            logger.error(
-                f"Generate failed for request {request.request_id}: {e}\n"
-                f"{get_exception_traceback()}"
-            )
+            line = "Generate failed for request %s"
+            log_failure(logger, logging.ERROR, line, request.request_id, exc=e)
             await context.abort(grpc.StatusCode.INTERNAL, str(e))
         finally:
             if response_generator is not None:
@@ -532,12 +532,12 @@ class SGLangSchedulerServicer(sglang_scheduler_pb2_grpc.SglangSchedulerServicer)
         except grpc.aio.AbortError:
             raise
         except ValueError as e:
-            logger.warning(f"Embed invalid request {request.request_id}: {e}")
+            line = "Embed invalid request %s"
+            log_failure(logger, logging.WARNING, line, request.request_id, exc=e)
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(e))
         except Exception as e:
-            logger.error(
-                f"Embed failed for request {request.request_id}: {e}\n{get_exception_traceback()}"
-            )
+            line = "Embed failed for request %s"
+            log_failure(logger, logging.ERROR, line, request.request_id, exc=e)
             await context.abort(grpc.StatusCode.INTERNAL, str(e))
 
     async def HealthCheck(

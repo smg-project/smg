@@ -723,7 +723,9 @@ class TestResultDelivery:
     def test_two_failed_pushes_log_one_error_and_keep_the_loop_alive(self, monkeypatch, caplog):
         client = FakeRedis(jobs=[job("j1"), job("j2")])
         s = sidecar(client)
-        fail_transactions_on(client, s._keys.result("j1"), ConnectionResetError("reset"))
+        # redis-py's text of a refused pipeline quotes the command, the result with it.
+        refused = ConnectionResetError("Command # 1 (LPUSH private) of pipeline caused error")
+        fail_transactions_on(client, s._keys.result("j1"), refused)
         results = {
             "j1": proto.JobResult(v=1, job_id="j1", ok=True),
             "j2": proto.JobResult(v=1, job_id="j2", ok=True),
@@ -733,6 +735,7 @@ class TestResultDelivery:
         errors = [r for r in caplog.records if r.levelname == "ERROR"]
         assert len(errors) == 1
         assert "j1" in errors[0].getMessage()
+        assert "private" not in caplog.text
         assert proto.decode_result(pushed_values(client)[-1]).job_id == "j2"
         assert proto.decode_result(pushed_values(client)[-1]).ok
 

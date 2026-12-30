@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 import zmq
 
+from smg_grpc_servicer.failure_log import log_failure
 from smg_grpc_servicer.hostport import host_flags, host_port, parse_tcp_port, split_tcp_host_port
 from smg_grpc_servicer.sglang.compat import (
     SchedulerOutputAdapter,
@@ -850,15 +851,19 @@ class MsgpackSendSocket:
             key = (kind, type(exc).__name__)
             if key not in self._relay_failures_logged:
                 self._relay_failures_logged.add(key)
-                logger.exception(
+                log_failure(
+                    logger,
+                    logging.ERROR,
                     "zmq msgpack: could not relay a %s for %s (later %s failures of this "
                     "type log one line)",
                     kind,
                     rids,
                     key[1],
+                    exc=exc,
                 )
             else:
-                logger.warning("zmq msgpack: could not relay a %s for %s: %s", kind, rids, exc)
+                line = "zmq msgpack: could not relay a %s for %s"
+                log_failure(logger, logging.WARNING, line, kind, rids, exc=exc)
             reasons = getattr(output, "finished_reasons", None) or []
             for index, rid in enumerate(rids):
                 if self.managed_native_receipts and not (
@@ -1094,14 +1099,17 @@ class MsgpackRecvSocket:
                 # ends, when its id can be read, rather than dropping it.
                 rid = _malformed_request_id(frames)
                 if rid is not None:
-                    logger.warning("zmq msgpack: rejecting undecodable request %s: %s", rid, exc)
+                    line = "zmq msgpack: rejecting undecodable request %s"
+                    log_failure(logger, logging.WARNING, line, rid, exc=exc)
                     self._answer(rid, f"the scheduler could not decode the request: {exc}")
                 else:
-                    logger.warning(
-                        "zmq msgpack: dropping a malformed message (%d frames, sizes=%s): %s",
+                    log_failure(
+                        logger,
+                        logging.WARNING,
+                        "zmq msgpack: dropping a malformed message (%d frames, sizes=%s)",
                         len(frames),
                         [len(frame) for frame in frames],
-                        exc,
+                        exc=exc,
                     )
                 continue
             for obj in decoded:
@@ -1112,7 +1120,13 @@ class MsgpackRecvSocket:
                 else:
                     reason = None
                 if reason is not None:
-                    logger.warning("zmq msgpack: rejecting request %s: %s", obj.rid, reason)
+                    # SGLang's own words can quote the request, its stop strings for one.
+                    logger.warning(
+                        "zmq msgpack: rejecting request %s, reason of %d characters",
+                        obj.rid,
+                        len(reason),
+                    )
+                    logger.debug("zmq msgpack: rejecting request %s: %s", obj.rid, reason)
                     self._answer(obj.rid or "", reason)
                     continue
                 received.append(obj)

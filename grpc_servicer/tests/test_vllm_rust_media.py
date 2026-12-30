@@ -4,6 +4,7 @@ processors, with the processor, vLLM's input processor and its encoder faked."""
 from __future__ import annotations
 
 import asyncio
+import logging
 import queue
 import threading
 from types import SimpleNamespace
@@ -183,6 +184,26 @@ def test_failures_are_classified_like_the_python_servicers_statuses(loop):
     kind, message = submit(bridge(loop, processor), items=(("image", "ftp://x/y.png"),))
     assert kind == "invalid" and "ftp" in message
     assert processor.calls == []
+
+
+@pytest.mark.parametrize(
+    "failure,shown",
+    [
+        (MmProcessorUnavailable, "unavailable for request r1 (media_refs[0])"),
+        (lambda text: MmMediaFetchFault("client", text), "could not be fetched (client)"),
+        (lambda text: mark_client_media(ValueError(text)), "failed (media_fetch_failed)"),
+        (ValueError, "rejected (INVALID_ARGUMENT)"),
+        (RuntimeError, "Media processing failed for request r1"),
+    ],
+)
+def test_a_failures_text_is_logged_at_debug_alone(loop, caplog, failure, shown):
+    caplog.set_level(logging.DEBUG)
+    text = "media_refs[0]: fetch failed: https://x/y.png?signature=private"
+    submit(bridge(loop, FakeProcessor(failure(text))))
+    whole = [(r.levelno, logging.Formatter().format(r)) for r in caplog.records]
+    quoting = {level for level, line in whole if "private" in line}
+    assert quoting == {logging.DEBUG}
+    assert any(shown in line for level, line in whole if level > logging.DEBUG), whole
 
 
 def test_a_media_fault_leaves_under_its_own_kind_only_where_the_callback_lists_it(loop):

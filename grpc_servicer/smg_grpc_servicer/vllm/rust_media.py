@@ -19,6 +19,7 @@ is the binding's (``smg.servicer.VllmGrpcServer(media_processor=...)``).
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
@@ -26,6 +27,7 @@ from typing import Any
 
 import grpc
 
+from smg_grpc_servicer.failure_log import log_failure
 from smg_grpc_servicer.vllm.media_refs import MediaRefItem, validate_schemes
 from smg_grpc_servicer.vllm.mm_processor import (
     MEDIA_FAULT_CLIENT,
@@ -40,6 +42,7 @@ from smg_grpc_servicer.vllm.mm_processor import (
 )
 
 logger = logging.getLogger(__name__)
+warn = functools.partial(log_failure, logger, logging.WARNING)
 
 # What `done` is told when the request failed; Rust maps these to statuses.
 KIND_OK = "ok"
@@ -311,11 +314,10 @@ class RustMediaBridge:
         try:
             identity = build_media_identity(engine_input)
         except Exception as e:  # noqa: BLE001 - any failure falls back
-            logger.warning(
-                "Request %s: media identity not built (%s); the decode side will reprocess "
-                "the media",
+            warn(
+                "Request %s: media identity not built; the decode side will reprocess the media",
                 request_id,
-                e,
+                exc=e,
             )
             return None
         return identity.SerializeToString() if identity is not None else None
@@ -330,31 +332,30 @@ class RustMediaBridge:
         try:
             result = future.result()
         except MmMediaFetchFault as e:
-            logger.warning(
-                "Media of request %s could not be fetched (%s): %s", request_id, e.fault, e
-            )
+            warn("Media of request %s could not be fetched (%s)", request_id, e.fault, exc=e)
             # A binding that predates a kind would read it as internal: the
             # kind is sent only where the callback lists it.
             kind = _MEDIA_FAULT_KINDS.get(e.fault)
             listed = kind in getattr(done, "media_fault_kinds", ())
             done(kind if listed else KIND_UNAVAILABLE, str(e))
         except MmProcessorUnavailable as e:
-            logger.warning("Media processing unavailable for request %s: %s", request_id, e)
+            warn("Media processing unavailable for request %s (%s)", request_id, e.reason, exc=e)
             done(KIND_UNAVAILABLE, str(e))
         except Exception as e:  # noqa: BLE001 - every failure must reach the caller
             media_code = client_media_code(e)
             if media_code is not None:
-                logger.warning("Media of request %s failed (%s): %s", request_id, media_code, e)
+                warn("Media of request %s failed (%s)", request_id, media_code, exc=e)
                 done(KIND_MEDIA, (media_code, str(e)))
                 return
             code = _grpc_code_for(e)
             kind = kind_for_code(code)
             if kind == KIND_INTERNAL:
-                logger.exception("Media processing failed for request %s", request_id)
+                line = "Media processing failed for request %s"
+                log_failure(logger, logging.ERROR, line, request_id, exc=e)
             elif kind == KIND_UNAVAILABLE:
-                logger.warning("Media processing unavailable for request %s: %s", request_id, e)
+                warn("Media processing unavailable for request %s", request_id, exc=e)
             else:
-                logger.warning("Media of request %s rejected (%s): %s", request_id, code.name, e)
+                warn("Media of request %s rejected (%s)", request_id, code.name, exc=e)
             done(kind, str(e))
         else:
             done(KIND_OK, result)

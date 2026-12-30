@@ -14,6 +14,7 @@ import grpc
 import pytest
 from smg_grpc_proto import vllm_engine_pb2 as pb
 from smg_grpc_servicer import constrained_decoding
+from smg_grpc_servicer.failure_log import log_failure
 from smg_grpc_servicer.vllm.config_view import EngineConfigView
 from smg_grpc_servicer.vllm.mm_keys import batches_missing_pixels, mm_batches
 from smg_grpc_servicer.vllm.mm_salt import has_preprocessed_mm_payload, request_cache_salt
@@ -51,6 +52,8 @@ def _generate(**overrides):
         "EngineConfigView": EngineConfigView,
         "time": time,
         "logger": logging.getLogger(__name__),
+        "logging": logging,
+        "log_failure": log_failure,
         "grpc": grpc,
         "mm_batches": mm_batches,
         "has_preprocessed_mm_payload": has_preprocessed_mm_payload,

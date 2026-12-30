@@ -10,6 +10,8 @@ import struct
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -994,6 +996,22 @@ class _Idle:
         raise zmq.Again()
 
 
+def test_the_words_of_a_refusal_reach_the_client_and_no_line_above_debug(caplog):
+    refused = _positional_request()
+    params = SamplingParams(max_new_tokens=8, stop=["private"])
+    refused[8] = msgspec.msgpack.decode(msgspec.msgpack.encode(params))
+    frames = [zmq.Frame(wire.REQ_TYPE_ADD), zmq.Frame(msgspec.msgpack.encode(refused))]
+    socket = SimpleNamespace(recv_multipart=Mock(side_effect=[frames, zmq.Again()]))
+    answers = []
+    # Without a tokenizer SGLang refuses a stop string, and quotes it.
+    recv = wire.MsgpackRecvSocket(socket, VOCAB, lambda rid, reason: answers.append((rid, reason)))
+    with caplog.at_level(logging.INFO, logger=wire.logger.name):
+        assert recv.drain(4) == []
+    ((rid, reason),) = answers
+    assert rid == "r1" and "private" in reason
+    assert "rejecting request r1" in caplog.text and "private" not in caplog.text
+
+
 def test_relay_failures_abort_in_the_scheduler_too(caplog, monkeypatch):
     """An output this side cannot relay ends its requests for SMG; the
     scheduler must stop them as well, or they keep decoding (and keep failing
@@ -1024,7 +1042,7 @@ def test_relay_failures_abort_in_the_scheduler_too(caplog, monkeypatch):
     assert not recv.drain(16) and not sender.pending_aborts
     # One traceback per (output type, exception type); the repeat is a single line.
     failures = [r for r in caplog.records if "could not relay" in r.getMessage()]
-    assert len(failures) == 2 and [bool(r.exc_info) for r in failures] == [True, False]
+    assert ["Traceback" in r.getMessage() for r in failures] == [True, False]
 
     # A different cause for the same output type gets its own traceback.
     def missing_field(*args, **kwargs):
@@ -1034,7 +1052,7 @@ def test_relay_failures_abort_in_the_scheduler_too(caplog, monkeypatch):
     with caplog.at_level(logging.WARNING, logger=wire.logger.name):
         sender.send_output(broken(["b4"]))
     failures = [r for r in caplog.records if "could not relay" in r.getMessage()]
-    assert len(failures) == 3 and bool(failures[-1].exc_info)
+    assert len(failures) == 3 and "Traceback" in failures[-1].getMessage()
     assert [a.rid for a in recv.drain(16)] == ["b4"]
     monkeypatch.undo()
     # A load probe that breaks costs the output its load tail, not the output.
