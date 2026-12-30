@@ -93,9 +93,8 @@ pub(super) fn check_shadows(
 #[cfg(feature = "in-process")]
 impl PolicySpec {
     /// The document of the engine that places the copies, or `None` where no binding has a
-    /// `shadow`. It holds no live binding, so that engine can pick no live worker, and no
-    /// admission, so a copy waits nowhere and is charged to nobody. Validate it as it is: written
-    /// out and read again, it no longer says whose it is.
+    /// `shadow`. It holds no live binding, and no admission, so a copy waits nowhere and is charged
+    /// to nobody. Validate it as it is: written out and read again, it no longer says whose it is.
     #[must_use]
     pub fn for_copies(&self) -> Option<Self> {
         let copied = |binding: &BindingSpec| {

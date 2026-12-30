@@ -110,15 +110,15 @@ fn a_shadow_worker_is_in_its_set_alone() {
         assert_eq!(urls(&registry.get_by_model("m")), live);
         assert_eq!(registry.global_generation().members().len(), live.len());
         assert_eq!(registry.get_by_type(WorkerType::Regular).len(), live.len());
-        let shown = registry.shadow_sets("m");
+        let shown = registry.shadow_sets("m").unwrap_or_default();
         let shown = shown.iter();
-        let shown: Vec<_> = shown
+        let shown: BTreeMap<_, _> = shown
             .map(|(name, set)| (Arc::clone(name), urls(set.members())))
             .collect();
         let sets = sets
             .iter()
             .map(|&(name, url)| (name.into(), vec![url.to_owned()]));
-        assert_eq!(shown, sets.collect::<Vec<_>>());
+        assert_eq!(shown, sets.collect());
     };
     let (a, b, c) = ("http://a:8000", "http://b:8000", "http://c:8000");
     let joined = registry.register(labelled(b, "new")).expect("register");
@@ -136,7 +136,7 @@ fn a_shadow_worker_is_in_its_set_alone() {
     let moved = registry.get(&other).expect("registered");
     assert!(registry.refresh_models(&moved, vec![ModelCard::new("n")]));
     shows(&[a], &[]);
-    assert_eq!(registry.shadow_sets("n").len(), 1);
+    assert_eq!(registry.shadow_sets("n").expect("sets").len(), 1);
 }
 
 #[test]

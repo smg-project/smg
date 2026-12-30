@@ -131,7 +131,6 @@ fn check_batch(
             Ok(())
         }
         WorkerRegistrationMode::Upsert => {
-            // One job runs for an address at a time, so none can register it behind this check.
             let mut live = workers.iter().filter(|w| shadow_set(w.as_ref()).is_none());
             match live.find(|worker| registry.has_shadow_at(worker.base_url())) {
                 None => Ok(()),
@@ -193,6 +192,20 @@ fn models_left(registry: &WorkerRegistry, workers: &[Arc<dyn Worker>]) -> HashSe
         .collect()
 }
 
+/// Two jobs can hold one address, each under its own spelling. So no batch writes between
+/// another's check and its writes, nor between the two halves of [`let_go_unserved`].
+static WRITES: Mutex<()> = Mutex::new(());
+
+/// Lets go of the policy of each of `models` that no worker of this node serves.
+pub(crate) fn let_go_unserved(app_context: &AppContext, models: impl IntoIterator<Item = String>) {
+    let _writes = WRITES.lock();
+    for model_id in models {
+        if !app_context.worker_registry.serves_model_locally(&model_id) {
+            app_context.policy_registry.on_model_unserved(&model_id);
+        }
+    }
+}
+
 fn write_batch(
     app_context: &AppContext,
     workers: &[Arc<dyn Worker>],
@@ -201,6 +214,7 @@ fn write_batch(
     symphony_table: Option<&'static str>,
     registered_ids: Option<&Arc<Mutex<Vec<WorkerId>>>>,
 ) -> WorkflowResult<()> {
+    let _writes = WRITES.lock();
     let registry = &app_context.worker_registry;
     check_batch(
         registry,
@@ -289,11 +303,7 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
             record_ids.then(|| context.data.registered_ids()).flatten(),
         )?;
 
-        for model_id in &left_models {
-            if !app_context.worker_registry.serves_model_locally(model_id) {
-                app_context.policy_registry.on_model_unserved(model_id);
-            }
-        }
+        let_go_unserved(&app_context, left_models);
 
         Ok(StepResult::Success)
     }

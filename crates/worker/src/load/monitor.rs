@@ -4142,7 +4142,8 @@ async fn poll_group<G: Generation>(
         let live = registry.get_workers_filtered(Some(model), Some(kind), Some(wire), None, false);
         // The model's shadow workers are in no list of it, and their copies are placed by load too.
         let sets = registry.shadow_sets(model);
-        let shadows = sets.iter().flat_map(|(_, set)| set.members().to_vec());
+        let sets = sets.iter().flat_map(|sets| sets.values());
+        let shadows = sets.flat_map(|set| set.members().to_vec());
         let shadows = shadows.filter(|w| *w.worker_type() == kind && *w.connection_mode() == wire);
         live.into_iter()
             .chain(shadows)

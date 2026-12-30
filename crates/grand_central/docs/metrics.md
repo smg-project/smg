@@ -651,7 +651,7 @@ A copy that was sent counts in `smg_worker_requests_total` of the worker that go
 |---|---|
 | `too_many` | 1,024 copies to the set were in flight. |
 | `too_many_bytes` | The bodies, prompts, headers and request ids that the copies to the set hold would pass 64 MiB. |
-| `too_many_sets` | The gateway has copied to 64 other sets since it started. |
+| `too_many_sets` | The gateway has copied to 64 sets since it started, and this is another one. |
 | `no_worker` | No worker of the `shadow` can take a request. |
 | `refused` | The profile refused the copy, or the request names a live worker. |
 | `stale_tls` | The worker's client was built under an `InferencePool`'s `BackendTLSPolicy` that has since been rotated or removed. |

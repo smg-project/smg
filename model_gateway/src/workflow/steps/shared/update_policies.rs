@@ -117,6 +117,20 @@ impl Drop for RetireUnstartedStalls<'_> {
 pub struct UpdatePoliciesStep;
 
 impl UpdatePoliciesStep {
+    pub(crate) fn warn_on_shadow_without_copies(
+        app_context: &AppContext,
+        worker: &Arc<dyn Worker>,
+    ) {
+        let copies = app_context.policy_registry.copies.get();
+        if copies.is_none_or(|copies| !copies.to_named_sets) {
+            warn!(
+                "Worker {} has the label {SHADOW_LABEL}, so it gets copies alone, and the \
+                 policy spec has no `shadow` without `labels` to send any",
+                worker.redacted_url()
+            );
+        }
+    }
+
     fn warn_on_zmq_without_kv_events(
         model_id: &str,
         worker: &Arc<dyn Worker>,
@@ -262,13 +276,8 @@ impl UpdatePoliciesStep {
             unstarted.1 = unstarted.1.split_first().map_or(&[], |(_, r)| r);
 
             Self::warn_on_zmq_without_kv_events(&model_id, worker, needs_kv_events);
-            let copies = app_context.policy_registry.copies.get();
-            if shadow && copies.is_none_or(|copies| !copies.to_named_sets) {
-                warn!(
-                    "Worker {} has the label {SHADOW_LABEL}, so it gets copies alone, and the \
-                     policy spec has no `shadow` without `labels` to send any",
-                    worker.redacted_url()
-                );
+            if shadow {
+                Self::warn_on_shadow_without_copies(app_context, worker);
             }
 
             if !updated_models.contains(&model_id) {

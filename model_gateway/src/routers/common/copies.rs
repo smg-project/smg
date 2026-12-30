@@ -9,7 +9,8 @@ use axum::http::{
     HeaderMap, HeaderValue,
 };
 use bytes::Bytes;
-use dashmap::DashMap;
+use parking_lot::RwLock;
+use rustc_hash::FxHashMap;
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{
@@ -117,7 +118,7 @@ pub(crate) struct Copies {
     engine: Box<dyn Fn() -> Option<&'static InProcess> + Send + Sync>,
     workers: Arc<WorkerRegistry>,
     /// A set stands as long as the process, as its engine does: its workers can come back.
-    sets: DashMap<Arc<str>, &'static CopySet>,
+    sets: RwLock<FxHashMap<Arc<str>, &'static CopySet>>,
     /// Whether a `shadow` copies to the sets that workers name by their label.
     pub(crate) to_named_sets: bool,
 }
@@ -127,7 +128,7 @@ pub(crate) struct RequestCopy {
     pub(crate) route: &'static str,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
-    pub(crate) routing: RoutingDerivatives,
+    pub(crate) routing: Arc<RoutingDerivatives>,
     pub(crate) rid: Option<String>,
     pub(crate) stated: Stated,
     pub(crate) is_stream: bool,
@@ -163,38 +164,42 @@ impl Copies {
         let copies = Self {
             engine: Box::new(engine),
             workers,
-            sets: DashMap::new(),
+            sets: RwLock::default(),
             to_named_sets,
         };
         if by_labels {
-            let _ = copies.set(Arc::default()).engine.set((copies.engine)());
+            if let Some(set) = copies.set(&Arc::default()) {
+                let _ = set.engine.set((copies.engine)());
+            }
         }
         copies
     }
 
-    fn set(&self, name: Arc<str>) -> &'static CopySet {
-        // An entry takes a write lock, and each copied request comes here.
-        if let Some(set) = self.sets.get(&name) {
-            return *set;
+    /// `None` for a name past the first `MAX_SETS`.
+    fn set(&self, name: &Arc<str>) -> Option<&'static CopySet> {
+        if let Some(set) = self.sets.read().get(name) {
+            return Some(*set);
         }
-        *self.sets.entry(Arc::clone(&name)).or_insert_with(|| {
+        let mut sets = self.sets.write();
+        if sets.len() - usize::from(sets.contains_key("")) >= MAX_SETS {
+            return sets.get(name).copied();
+        }
+        let set = sets.entry(Arc::clone(name)).or_insert_with(|| {
             Box::leak(Box::new(CopySet {
-                name,
+                name: Arc::clone(name),
                 engine: OnceCell::new(),
                 places: Semaphore::new(MAX_COPIES),
                 bytes: Semaphore::new(MAX_COPY_BYTES),
             }))
-        })
+        });
+        Some(*set)
     }
 
     fn list(&self, set: &CopySet, model: &str) -> Option<Arc<ModelWorkerSnapshot>> {
         if set.name.is_empty() {
             return Some(self.workers.get_routing_snapshot(model));
         }
-        let sets = self.workers.shadow_sets(model);
-        let at = sets.binary_search_by(|(name, _)| name.cmp(&set.name));
-        let (_, list) = sets.get(at.ok()?)?;
-        Some(Arc::clone(list))
+        self.workers.shadow_sets(model)?.get(&set.name).cloned()
     }
 
     /// The sets that get a copy: the one that the `shadow` names by `labels`, or each set of
@@ -205,17 +210,18 @@ impl Copies {
         model: &str,
     ) -> Vec<&'static CopySet> {
         if by_labels {
-            return vec![self.set(Arc::default())];
+            return self.set(&Arc::default()).into_iter().collect();
         }
         let sets = self.workers.shadow_sets(model);
-        let kept = sets.iter().filter(|(name, _)| {
-            let kept = self.sets.contains_key(name) || self.sets.len() < MAX_SETS;
-            if !kept {
+        let names = sets.iter().flat_map(|sets| sets.keys());
+        let kept = names.filter_map(|name| {
+            let set = self.set(name);
+            if set.is_none() {
                 Metrics::record_copy_dropped((binding, name), "too_many_sets");
             }
-            kept
+            set
         });
-        kept.map(|(name, _)| self.set(Arc::clone(name))).collect()
+        kept.collect()
     }
 
     /// `held` is what one copy keeps, in bytes. Behind a set's bounds `copy` judges the request.

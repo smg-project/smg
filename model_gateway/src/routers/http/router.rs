@@ -1390,18 +1390,21 @@ impl Router {
                     let held = body.len() + head.sum::<usize>() + text;
                     let held = held + inputs.tokens.map_or(0, size_of_val);
                     let harmless = LazyCell::new(|| request.second_send() == SecondSend::Harmless);
+                    let routing = LazyCell::new(|| {
+                        Arc::new(RoutingDerivatives {
+                            tokens: inputs.tokens.map(<[u32]>::to_vec),
+                            text: inputs.text.map(str::to_owned),
+                            rid_key: inputs.rid_key.map(str::to_owned),
+                            cache_namespace: inputs.cache_namespace,
+                        })
+                    });
                     return copies.send(sets, binding, held, policies, slot, || {
                         harmless.then(|| RequestCopy {
                             model: served.to_owned(),
                             route: attempt.route,
                             headers: inputs.headers.cloned().unwrap_or_default(),
                             body: body.clone(),
-                            routing: RoutingDerivatives {
-                                tokens: inputs.tokens.map(<[u32]>::to_vec),
-                                text: inputs.text.map(str::to_owned),
-                                rid_key: inputs.rid_key.map(str::to_owned),
-                                cache_namespace: inputs.cache_namespace,
-                            },
+                            routing: Arc::clone(&routing),
                             rid: inputs.rid.map(str::to_owned),
                             stated,
                             is_stream: attempt.is_stream,

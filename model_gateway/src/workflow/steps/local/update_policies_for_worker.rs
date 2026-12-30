@@ -11,7 +11,9 @@ use crate::{
     routers::common::{pd_admission, snapshot::WorkerRegistry},
     workflow::{
         data::{require_app_context, WorkerUpdateWorkflowData},
-        steps::shared::{start_kv_stream, RetireUnstartedStalls, UpdatePoliciesStep},
+        steps::shared::{
+            let_go_unserved, start_kv_stream, RetireUnstartedStalls, UpdatePoliciesStep,
+        },
     },
 };
 
@@ -91,11 +93,9 @@ impl StepExecutor<WorkerUpdateWorkflowData> for UpdatePoliciesForWorkerStep {
 
         // The update may have made a model's last live worker a shadow worker.
         let shadows = updated_workers.iter();
-        let shadows = shadows.filter(|w| shadow_set(w.as_ref()).is_some());
-        for model_id in shadows.flat_map(WorkerRegistry::policy_model_ids) {
-            if !app_context.worker_registry.serves_model_locally(&model_id) {
-                app_context.policy_registry.on_model_unserved(&model_id);
-            }
+        for shadow in shadows.filter(|w| shadow_set(w.as_ref()).is_some()) {
+            UpdatePoliciesStep::warn_on_shadow_without_copies(app_context, shadow);
+            let_go_unserved(app_context, WorkerRegistry::policy_model_ids(shadow));
         }
 
         let prefill_workers = app_context.worker_registry.get_prefill_workers();

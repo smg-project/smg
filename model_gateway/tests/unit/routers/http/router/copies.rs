@@ -516,6 +516,8 @@ fn a_gateway_copies_to_so_many_sets_and_drops_the_copies_to_one_more() {
         let (live, new) = (stub(Does::Answers).await, stub(Does::Answers).await);
         let router = named_sets(&live, &[("one-more", &new)]);
         let copies = copies_of(&router);
+        // The set that a `shadow` names by `labels` takes no name's place.
+        assert_eq!(free(copies).0, 1024);
         for set in 0..MAX_SETS {
             assert_eq!(free_of(copies, &format!("set-{set}")).0, 1024);
         }
@@ -1243,7 +1245,7 @@ fn copy_for(model: &str) -> RequestCopy {
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"{}"),
-        routing: RoutingDerivatives::default(),
+        routing: Arc::default(),
         rid: None,
         stated: placement::Stated::nothing(),
         is_stream: true,
