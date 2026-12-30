@@ -93,19 +93,21 @@ impl Engine {
         self.dispatched_held(lease, target, side, since_decision_micros, present, || 0);
     }
 
+    /// `None` for a send that is counted at its issue, ahead of its dispatch.
     #[inline]
     pub(crate) fn dispatched_held(
         &self,
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: impl Fn() -> bool,
         stated: impl Stated,
     ) {
         if self.sent_credits.is_empty() && !self.tells_load_limits() {
             return;
         }
+        let since_decision_micros = since_decision_micros.into();
         if self.one_whole_count {
             let first = &self.sent_credits[0];
             // The flag may be stale to no and never to yes: a yes over another list would tell one
@@ -128,7 +130,7 @@ impl Engine {
         target: &Target,
         present: impl Fn() -> bool,
     ) {
-        self.dispatched_held(decode, target, Side::Decode, 0, present, || 0);
+        self.dispatched_held(decode, target, Side::Decode, None, present, || 0);
     }
 
     #[cfg(feature = "in-process")]
@@ -139,7 +141,7 @@ impl Engine {
         present: impl Fn() -> bool,
         booked: BookingKey,
     ) {
-        self.dispatched_held(decode, target, Side::Decode, 0, present, booked);
+        self.dispatched_held(decode, target, Side::Decode, None, present, booked);
     }
 
     /// Under any load limit, even a report-only one, a single counts at its dispatch: released
@@ -159,7 +161,7 @@ impl Engine {
         present: impl Fn() -> bool,
         stated: impl Stated,
     ) {
-        self.dispatched_held(lease, first, Side::Single, 0, present, stated);
+        self.dispatched_held(lease, first, Side::Single, None, present, stated);
     }
 
     #[inline(never)]
@@ -168,7 +170,7 @@ impl Engine {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: Option<u32>,
         present: impl Fn() -> bool,
         stated: impl Stated,
     ) {
@@ -203,7 +205,7 @@ impl Engine {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: Option<u32>,
         present: &impl Fn() -> bool,
         stated: &impl Stated,
     ) {

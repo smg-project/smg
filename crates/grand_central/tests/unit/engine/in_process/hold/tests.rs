@@ -66,6 +66,7 @@ mod put_out;
 mod put_out_frees;
 mod recheck;
 mod refusal_block;
+mod relisted;
 mod signals;
 mod sized;
 mod smallest_first;

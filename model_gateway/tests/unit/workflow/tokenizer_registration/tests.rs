@@ -50,16 +50,21 @@ fn tokenizer_sources_prefer_ready_and_skip_unhealthy_workers() {
 /// A bundle as a worker serves it: a zip archive of `files` and its
 /// SHA-256.
 fn bundle_of<const N: usize>(files: [(&str, String); N]) -> StreamBundle {
+    bundle_packed_in(2026, files)
+}
+
+/// [`bundle_of`], its files stamped with `year` as a servicer stamps them with each call's time.
+fn bundle_packed_in<const N: usize>(year: u16, files: [(&str, String); N]) -> StreamBundle {
     use std::io::{Cursor, Write};
 
     use sha2::{Digest, Sha256};
-    use zip::{write::SimpleFileOptions, ZipWriter};
+    use zip::{write::SimpleFileOptions, DateTime, ZipWriter};
 
+    let packed_at = DateTime::from_date_and_time(year, 1, 1, 0, 0, 0).unwrap();
+    let options = SimpleFileOptions::default().last_modified_time(packed_at);
     let mut archive = ZipWriter::new(Cursor::new(Vec::new()));
     for (name, data) in files {
-        archive
-            .start_file(name, SimpleFileOptions::default())
-            .unwrap();
+        archive.start_file(name, options).unwrap();
         archive.write_all(data.as_bytes()).unwrap();
     }
     let compressed_data = archive.finish().unwrap().into_inner();
@@ -762,6 +767,57 @@ async fn two_names_loading_one_directory_at_once_hold_one_tokenizer() {
     }
 }
 
+/// Two names that fetch the same files hold one tokenizer, though each fetch packs them anew.
+/// Other bytes, another chat template or the remote-code policy make another tokenizer.
+#[tokio::test]
+async fn two_names_over_one_workers_files_hold_one_tokenizer() {
+    let dir = test_support::tokenizer_dir();
+    let template = dir.path().join("named.jinja");
+    std::fs::write(&template, "named").unwrap();
+    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
+    let mut year = 2000;
+    let mut packed = |model_type: &str| {
+        year += 1;
+        let config = format!(r#"{{"model_type": "{model_type}"}}"#);
+        let files = [
+            ("tokenizer.json", tokenizer.clone()),
+            ("config.json", config),
+        ];
+        bundle_packed_in(year, files)
+    };
+    assert_ne!(packed("one").sha256, packed("one").sha256);
+    let app_context = app_context(WorkerRegistry::new());
+    let trusting = app_context_for_tests(
+        RouterConfig {
+            trust_remote_code: true,
+            ..RouterConfig::default()
+        },
+        Arc::new(WorkerRegistry::new()),
+    );
+    let install = async |context: &AppContext, id: &str, bundle, template| {
+        install_bundle(context, id, id, bundle, template)
+            .await
+            .unwrap()
+    };
+
+    let first = install(&app_context, "first", packed("one"), None).await;
+    let second = install(&app_context, "second", packed("one"), None).await;
+    assert!(Arc::ptr_eq(&first, &second));
+    for id in ["first", "second"] {
+        let config = app_context.multimodal_config_registry.get(id);
+        assert!(config.is_some(), "{id} has the bundle's config");
+    }
+
+    let template = template.to_str();
+    for apart in [
+        install(&app_context, "bytes", packed("other"), None).await,
+        install(&app_context, "template", packed("one"), template).await,
+        install(&trusting, "policy", packed("one"), None).await,
+    ] {
+        assert!(!Arc::ptr_eq(&first, &apart));
+    }
+}
+
 /// A tokenizer file rewritten between two loads is read anew: the later
 /// name gets the new vocabulary, the earlier one keeps what it loaded.
 #[tokio::test]
@@ -928,9 +984,11 @@ async fn a_template_that_cannot_be_loaded_falls_through_to_the_workers() {
     let dir = test_support::tokenizer_dir();
     std::fs::write(dir.path().join("chat_template.jinja"), [0xff_u8, 0xfe]).unwrap();
     let app_context = app_context(WorkerRegistry::new());
+    let mut unreadable = request("unreadable", dir.path());
+    unreadable.for_worker = true;
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
-        create_tokenizer_workflow_data(request("unreadable", dir.path()), Arc::clone(&app_context)),
+        create_tokenizer_workflow_data(unreadable, Arc::clone(&app_context)),
     );
 
     let error = LoadTokenizerStep
@@ -940,6 +998,48 @@ async fn a_template_that_cannot_be_loaded_falls_through_to_the_workers() {
         .to_string();
 
     assert!(error.contains("and remotely from worker"), "{error}");
+}
+
+/// A source that does not load fails a startup or operator load with the source's own error: no
+/// worker is asked for its bundle, though one serves the name. A worker's own load takes it.
+#[tokio::test]
+async fn only_a_workers_load_falls_back_to_a_workers_bundle() {
+    let missing = std::path::Path::new("/no/such/tokenizer");
+    let dir = test_support::tokenizer_dir();
+    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bundle = Some(Arc::new(bundle_of([("tokenizer.json", tokenizer)])));
+    let (addr, server) = spawn_tokenizer_engine(Arc::clone(&calls), bundle, None).await;
+    let workers = WorkerRegistry::new();
+    let worker = BasicWorkerBuilder::new(format!("grpc://{addr}"))
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::TokenSpeed)
+        .model(ModelCard::new("m"))
+        .health_config(no_health_check())
+        .status(WorkerStatus::Ready)
+        .build();
+    workers.register(Arc::new(worker)).unwrap();
+    let app_context = app_context(workers);
+
+    let mut operators = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(request("m", missing), Arc::clone(&app_context)),
+    );
+    let ended = LoadTokenizerStep.execute(&mut operators).await;
+    let error = ended.expect_err("the source is not there").to_string();
+    assert!(
+        error.ends_with("File not found: /no/such/tokenizer"),
+        "{error}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!app_context.tokenizer_registry.contains("m"));
+
+    let mut workers_own = request("m", missing);
+    workers_own.for_worker = true;
+    registered(&app_context, workers_own).await;
+    server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 /// A model with no chat template answers the error it answered before the
@@ -1516,7 +1616,8 @@ async fn run_retry_rotation_scenario(
         );
     engine.register_workflow(workflow).unwrap();
 
-    let req = request("m", std::path::Path::new("/no/such/tokenizer"));
+    let mut req = request("m", std::path::Path::new("/no/such/tokenizer"));
+    req.for_worker = true;
     let instance_id = engine
         .start_workflow(
             wfaas::WorkflowId::new("tokenizer_retry_test"),
@@ -3580,7 +3681,8 @@ async fn a_tekken_snapshot_with_malformed_image_block_fails_registration_into_wo
     .unwrap();
 
     let app_context = app_context(WorkerRegistry::new());
-    let req = request("bad-tekken-image", dir.path());
+    let mut req = request("bad-tekken-image", dir.path());
+    req.for_worker = true;
     let id = req.id.clone();
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),

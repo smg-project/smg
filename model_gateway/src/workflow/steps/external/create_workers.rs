@@ -12,6 +12,8 @@ use smg_worker::{
         basic::{BasicWorker, ConnectionMode, RuntimeType, Worker, WorkerType},
         endpoint::Endpoint,
     },
+    jobs::WorkerRegistrationMode,
+    labels::DECLARED_PROVIDER_LABEL,
     workflow::{WorkerKind, WorkerList, WorkflowHost},
 };
 use tracing::{debug, info};
@@ -38,6 +40,8 @@ struct ExternalWorkerParts<'a> {
     /// model and forwards the user's auth.
     model_cards: &'a [ModelCard],
     discovered_models: bool,
+    declared_models: &'a openai_protocol::worker::WorkerModels,
+    kept_mark: Option<&'a str>,
     provider: Option<openai_protocol::worker::ProviderType>,
     api_key: Option<&'a str>,
     labels: &'a HashMap<String, String>,
@@ -55,9 +59,12 @@ fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
     // No cards is the wildcard worker: the builder reads an empty list so.
     let mut spec = openai_protocol::worker::WorkerSpec::new(parts.url);
     spec.provider = parts.provider;
+    spec.models = parts.model_cards.to_vec().into();
+    if let Some(m) = parts.kept_mark {
+        spec.labels.insert(DECLARED_PROVIDER_LABEL.into(), m.into());
+    }
     let mut builder = BasicWorkerBuilder::from_spec(spec)
         .engine_connector(parts.engine_connector)
-        .models(parts.model_cards.to_vec())
         .discovered_models(parts.discovered_models)
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Http)
@@ -71,6 +78,9 @@ fn build_external_worker(parts: ExternalWorkerParts<'_>) -> BasicWorker {
         .priority(parts.priority)
         .cost(parts.cost);
 
+    if parts.kept_mark.is_none() {
+        builder = builder.declared_models(parts.declared_models);
+    }
     if let Some(api_key) = parts.api_key {
         builder = builder.api_key(api_key);
     }
@@ -151,6 +161,16 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
         let labels: HashMap<String, String> = config.labels.clone();
 
         let normalized_url = normalize_external_url(&config.url);
+        let reg = &app_context.worker_registry;
+        let standing = match context.data.registration_mode {
+            WorkerRegistrationMode::ReplaceById { .. } => reg.get_by_url(&normalized_url),
+            _ => None,
+        };
+        let kept_mark = standing
+            .as_deref()
+            .filter(|w| config.models.all() == w.metadata().spec.models.all())
+            .and_then(|w| w.metadata().spec.labels.get(DECLARED_PROVIDER_LABEL))
+            .filter(|&mark| config.labels.get(DECLARED_PROVIDER_LABEL) == Some(mark));
         let provider = provider_support::provider_of(config)
             .or_else(|| openai_protocol::worker::ProviderType::from_url(&normalized_url));
 
@@ -172,6 +192,8 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
             engine_connector: app_context.engine_connector(),
             model_cards,
             discovered_models,
+            declared_models: &config.models,
+            kept_mark: kept_mark.map(String::as_str),
             provider,
             api_key: config.api_key.as_deref(),
             labels: &labels,

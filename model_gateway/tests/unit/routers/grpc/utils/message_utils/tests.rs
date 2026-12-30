@@ -240,6 +240,7 @@ fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
             MediaPartOrder::MediaFirst,
             &CallTurns::default,
             as_objects,
+            &mut Vec::new(),
         )
         .unwrap()
     };
@@ -383,6 +384,62 @@ fn test_user_media_order_follows_contract() {
     };
     assert_eq!(string(MediaPartOrder::MediaFirst), "<image>\nquestion");
     assert_eq!(string(MediaPartOrder::Authored), "question\n<image>");
+}
+
+#[test]
+fn a_string_template_takes_the_gateways_image_anchor_as_a_control_and_a_typed_one_as_text() {
+    let tokenizer = chat_utils::tekken_with_string_template();
+    let mut tokens = PlaceholderTokens::default();
+    tokens.insert(Modality::Image, "[IMG]".to_string());
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
+    for system in [None, Some("Answer in one word.")] {
+        // The turn with the tool result renders as two messages, so the image turn stands one place
+        // further in the prompt than in the request.
+        let request: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": 1,
+            "system": system,
+            "messages": [
+                {"role": "user", "content": "What does [IMG] mean?"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "look_up", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "An image."},
+                    {"type": "text", "text": "Is that so?"}
+                ]},
+                {"role": "assistant", "content": "It is."},
+                {"role": "user", "content": [{"type": "text", "text": "And this [IMG]?"}, image]}
+            ]
+        }))
+        .unwrap();
+        for (order, prompt, control) in [
+            (
+                MediaPartOrder::MediaFirst,
+                "[INST][IMG]\nAnd this [IMG]?[/INST]",
+                [3, 10],
+            ),
+            (
+                MediaPartOrder::Authored,
+                "[INST]And this [IMG]?\n[IMG][/INST]",
+                [10, 4],
+            ),
+        ] {
+            let (processed, encoding) = process_messages(
+                &request,
+                &tokenizer,
+                None,
+                Some(&tokens),
+                order,
+                ProviderProfile::Generic,
+            )
+            .unwrap();
+            assert!(processed.text.ends_with(prompt), "{}", processed.text);
+            let ids = chat_utils::prompt_ids(&tokenizer, &processed.text, encoding);
+            assert_eq!(ids.iter().filter(|&&id| id == 10).count(), 1, "{prompt}");
+            assert!(ids.windows(2).any(|pair| pair == control), "{ids:?}");
+        }
+    }
 }
 
 #[test]
@@ -1613,6 +1670,240 @@ fn jinja(template: &str) -> llm_tokenizer::TiktokenTokenizer {
         llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
     tokenizer.set_chat_template(template.to_string()).unwrap();
     tokenizer
+}
+
+#[test]
+fn qwen4_messages_preserves_explicit_between_tools_and_disabled_toggles() {
+    use crate::routers::grpc::utils::messages_reasoning_starts_in_prefill;
+    let tokenizer = jinja(chat_utils::QWEN4_TEMPLATE);
+    for (body, expected) in [
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "minimal"}
+            }),
+            Some("effort=low:<think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "none"}
+            }),
+            Some("effort=off:<think></think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "medium"}
+            }),
+            Some("effort=high:<think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "output_config": {"effort": "max"}
+            }),
+            Some("effort=xhigh:<think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "between_tools"},
+                "output_config": {"effort": "high"}
+            }),
+            None,
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "disabled"},
+                "output_config": {"effort": "high"}
+            }),
+            None,
+        ),
+    ] {
+        let req: CreateMessageRequest = serde_json::from_value(body).unwrap();
+        let res = process_messages(
+            &req,
+            &tokenizer,
+            None,
+            None,
+            MediaPartOrder::MediaFirst,
+            ProviderProfile::Generic,
+        );
+        match expected {
+            Some(want) => {
+                assert_eq!(res.unwrap().0.text, want);
+                assert_eq!(
+                    messages_reasoning_starts_in_prefill(&req, true, false, &tokenizer),
+                    !want.ends_with("</think>"),
+                    "{want}"
+                );
+            }
+            None => assert!(res.is_err(), "{res:?}"),
+        }
+    }
+}
+
+#[test]
+fn several_tool_uses_reach_a_template_that_refuses_them_as_one_message_a_call() {
+    let tokenizer = jinja(chat_utils::ONE_CALL_TEMPLATE);
+    let mut media = PlaceholderTokens::default();
+    media.insert(Modality::Image, "<image>".to_string());
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
+    let render =
+        |tok: &llm_tokenizer::TiktokenTokenizer, messages: Value, tools: Option<&[ChatTool]>| {
+            let request: CreateMessageRequest = serde_json::from_value(json!({
+                "model": "m",
+                "max_tokens": 1,
+                "messages": messages,
+            }))
+            .unwrap();
+            process_messages(
+                &request,
+                tok,
+                tools,
+                Some(&media),
+                MediaPartOrder::MediaFirst,
+                ProviderProfile::Generic,
+            )
+            .map(|(processed, _)| processed.text)
+        };
+    let two_calls = json!({"role": "assistant", "content": [
+        {"type": "tool_use", "id": "a", "name": "f", "input": {}},
+        {"type": "tool_use", "id": "b", "name": "g", "input": {}}
+    ]});
+    assert_eq!(
+        render(
+            &tokenizer,
+            json!([
+                {"role": "user", "content": "hi"},
+                two_calls,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "of f"},
+                    {"type": "tool_result", "tool_use_id": "b", "content": "of g"}
+                ]}
+            ]),
+            None,
+        )
+        .unwrap(),
+        "<user>hi<call>f<tool>of f<call>g<tool>of g"
+    );
+    // An image in a result behind a multi-call turn puts a user message ahead of its tools, so the
+    // turn stays whole (400) instead of detaching results from their calls.
+    let refusal = render(
+        &tokenizer,
+        json!([
+            {"role": "user", "content": "hi"},
+            two_calls,
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": [image, {"type": "text", "text": "of g"}]},
+                {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+            ]}
+        ]),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(refusal.contains("single tool-calls at once"), "{refusal}");
+    // Splitting follows the request's own declared tools (absent, empty, or nonempty).
+    let tools_only = jinja(
+        "{% for m in messages %}{% if m.tool_calls %}\
+         {% if tools and m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
+         <call>{% for c in m.tool_calls %}{{ c.function.name }}{% endfor %}\
+         {% else %}<{{ m.role }}>{{ m.content }}{% endif %}{% endfor %}",
+    );
+    let declared: Vec<ChatTool> = serde_json::from_value(json!([
+        {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}
+    ]))
+    .unwrap();
+    let history = json!([
+        {"role": "user", "content": "hi"},
+        two_calls,
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "b", "content": "of g"},
+            {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+        ]}
+    ]);
+    assert_eq!(
+        render(&tools_only, history.clone(), None).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    assert_eq!(
+        render(&tools_only, history.clone(), Some(&[])).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    assert_eq!(
+        render(&tools_only, history, Some(&declared)).unwrap(),
+        "<user>hi<call>f<tool>of f<call>g<tool>of g"
+    );
+    // An intervening assistant message detaches the turn's results as well, so it stays whole.
+    let detached = render(
+        &tokenizer,
+        json!([
+            {"role": "user", "content": "hi"},
+            two_calls,
+            {"role": "assistant", "content": "Let me check that."},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": [image, {"type": "text", "text": "of g"}]},
+                {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+            ]}
+        ]),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(detached.contains("single tool-calls at once"), "{detached}");
+    // Consecutive assistant messages whose earlier call's result sits inside the multi-call run
+    // keep the turn whole (400) instead of moving the earlier result behind the turn's last call.
+    let earlier_in_run = render(
+        &tokenizer,
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "e", "input": {}}]},
+            two_calls,
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "x", "content": "of e"},
+                {"type": "tool_result", "tool_use_id": "a", "content": "of f"},
+                {"type": "tool_result", "tool_use_id": "b", "content": "of g"}
+            ]}
+        ]),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        earlier_in_run.contains("single tool-calls at once"),
+        "{earlier_in_run}"
+    );
+    // An image in an earlier single-call result does not block a later text-only multi-call turn.
+    assert_eq!(
+        render(
+            &tokenizer,
+            json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "e", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "x", "content": [image]}
+                ]},
+                two_calls,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "b", "content": "of g"},
+                    {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+                ]}
+            ]),
+            None,
+        )
+        .unwrap(),
+        "<user>hi<call>e<user><image><tool><call>f<tool>of f<call>g<tool>of g"
+    );
 }
 
 #[test]

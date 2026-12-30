@@ -93,12 +93,12 @@ Each call takes the catalog by value, and a catalog can say more than one, as in
 
 The SMG gateway says `lending_rings`, `asking_by_placing_calls`, `holding_labels`, `naming_profiles`, `issuing_session_ids` and `stating_tenants`, and `holding_requests` where its priority scheduler is off.
 It also declares `answering_refusal_blocks` and applies the block to rate limits, full queues and queue timeouts.
-When deciding in its own process, it says `counting_worker_load` and `naming_peers`; under a controller address it says `asking_controller` instead.
+When deciding in its own process, it says `counting_worker_load` and `naming_peers`, and `sending_copies` where its HTTP router serves single workers; under a controller address it says `asking_controller` instead.
 
 The standalone service declares `stating_tenants`, `holding_labels`, `keying_by_binding`, `naming_profiles`, `issuing_session_ids`, `holding_requests` and `answering_refusal_blocks` over every catalog.
 Its clients' frames state the tenant, requested priority and key, and it decides every frame through that engine.
 For a custom `refusal` block on a rate limit, scheduler or `has-capacity` filter, the controller sends the block on `Decision.refusal`.
-Neither the gateway nor the service sends copies yet: each clears `sending_copies` from any catalog it is handed.
+A gateway that sends no copies clears `sending_copies` from a catalog it is handed, and so does the service.
 The service holds no worker load guards and clears `counting_worker_load` and `asking_controller`, so it refuses `candidate.in_flight` on a named admission.
 
 `stating_tenants` is said of every request the host places, under any plan.
@@ -644,7 +644,7 @@ It reads its parameters there, and it can ask two things more.
 
 - The stage reads a row's `CreditedDispatches { requests, tokens, unsized_requests, estimated_tokens }` with `read`.
 
-- `tokens` holds the prompt tokens the sends stated, each send's count held under 2^31.
+- `tokens` holds the prompt tokens the sends stated, each send's count held under 2^30.
   `unsized_requests` counts the sends that stated none, and the stage chooses their price.
 
 - `estimated_tokens` is one price: the text bytes the host stated for each such send, over four, summed.

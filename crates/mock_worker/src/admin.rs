@@ -1242,6 +1242,25 @@ mod tests {
             .unwrap()
             .expect("armed");
         assert!(matches!(timed.scope, FaultScope::Until(at) if at > Instant::now()));
+        let finish_default = fail_query(&query(&[("finish", "error")]))
+            .unwrap()
+            .expect("armed");
+        assert_eq!(
+            (
+                finish_default.status,
+                finish_default.after_tokens,
+                finish_default.finish_error,
+                finish_default.scope,
+            ),
+            (0, Some(0), true, FaultScope::Open)
+        );
+        let finish_after = fail_query(&query(&[("finish", "error"), ("after_tokens", "2")]))
+            .unwrap()
+            .expect("armed");
+        assert_eq!(
+            (finish_after.after_tokens, finish_after.finish_error),
+            (Some(2), true)
+        );
     }
 
     #[test]

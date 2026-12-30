@@ -48,7 +48,6 @@ pub(crate) struct ModelLabels {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BodyFacts {
-    pub(crate) aliased: bool,
     pub(crate) mutates: bool,
 }
 
@@ -157,6 +156,12 @@ impl ModelWorkerSnapshot {
         *self
             .body_facts
             .get_or_init(|| read(self.pool(RoutingPool::HttpRegular)))
+    }
+
+    /// Whether the registry published this fleet with an active model alias; `false` on per-model
+    /// generations.
+    pub(crate) fn aliased(&self) -> bool {
+        !self.aliases.is_empty()
     }
 
     /// Filled once a generation for each `(hinted, detailed)` by its first caller, so `offer`

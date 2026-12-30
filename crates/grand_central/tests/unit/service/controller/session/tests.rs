@@ -95,7 +95,7 @@ const ADDRESS: &str = "10.0.0.7:30100";
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 const GATEWAY: &str = "gateway-a";
 
-/// A first grace period that outlasts a stalled test and ends inside a [`PATIENT`] lease.
+/// A grace period that outlasts a stalled test and ends inside a [`PATIENT`] lease.
 const LONG_GRACE: Duration = Duration::from_secs(600);
 
 struct Bed {
@@ -668,8 +668,8 @@ async fn a_second_session_ends_the_first_and_the_last_streams_end_starts_the_gra
     );
     assert!(bed.present(Instant::now() + 100 * GRACE_PERIOD));
 
-    drop(second);
     let started = Instant::now();
+    drop(second);
     while bed.present(Instant::now() + GRACE_PERIOD) {
         assert!(
             started.elapsed() < Duration::from_secs(20),
@@ -677,7 +677,8 @@ async fn a_second_session_ends_the_first_and_the_last_streams_end_starts_the_gra
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert!(bed.present(Instant::now()));
+    // The stream ended behind `started`, so its period covers this instant however late the look.
+    assert!(bed.present(started + GRACE_PERIOD - Duration::from_nanos(1)));
 }
 
 #[tokio::test]
