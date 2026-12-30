@@ -1253,12 +1253,11 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     /// Lists the published fleet's external workers anew and indexes them by URL for readiness
-    /// updates.
-    fn list_external_urls(&self, fleet: &[Arc<dyn Worker>]) {
-        let mut published = self.external_urls_update.lock();
+    /// updates, under the lock that the publication took before the swap.
+    fn list_external_urls(&self, mut published: MutexGuard<'_, PublishedExternalUrls>) {
         published.clear();
         let mut urls = ExternalUrls::default();
-        for worker in fleet {
+        for worker in self.global_generation().members().iter() {
             let spec = &worker.metadata().spec;
             if spec.runtime_type == RuntimeType::External {
                 let slot = prov_slot(spec.reached_provider().as_ref());
@@ -3917,20 +3916,22 @@ impl<G: Generation> WorkerRegistry<G> {
             Some(generation) => generation,
             None => G::of(members),
         };
+        // Held from before the swap through the listing, so that no readiness update lists a URL
+        // by the outgoing fleet's entry after the swap.
+        let published = update.changed.then(|| self.external_urls_update.lock());
         let previous = self.global_routing_snapshot.swap(Arc::new(next));
+        if let Some(published) = published {
+            self.list_external_urls(published);
+        }
         self.fleet_models.store(models, Ordering::Relaxed);
         self.flush_held_aliases(update);
         self.unpublished_body_edit.store(false, Ordering::SeqCst);
-        let members_changed = std::mem::take(&mut update.changed);
+        update.changed = false;
         update.cards_changed = false;
         self.sync_pending_promotions_flag(update);
         #[cfg(any(test, feature = "test-util"))]
         {
             update.builds += 1;
-        }
-        if members_changed {
-            let fleet = self.global_generation();
-            self.list_external_urls(fleet.members());
         }
         previous
     }

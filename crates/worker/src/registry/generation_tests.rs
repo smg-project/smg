@@ -2211,7 +2211,7 @@ fn external_readiness_generation_returns_none_while_multiple_writers_are_in_flig
 
 #[test]
 fn healthy_external_urls_follow_the_fleet_and_readiness_and_read_no_worker() {
-    use std::sync::atomic::AtomicU8;
+    use std::{sync::atomic::AtomicU8, thread, time::Duration};
 
     use crate::{
         test_support::{
@@ -2287,12 +2287,36 @@ fn healthy_external_urls_follow_the_fleet_and_readiness_and_read_no_worker() {
         [NAMED, BY_URL, "https://eu.anthropic.com"]
     );
 
+    // A batch replaces a worker that is not ready by one of another provider at its URL: the
+    // fleet is swapped only under the lock that a readiness update takes.
+    turn(WorkerStatus::NotReady);
     let mut spec = WorkerSpec::new(NAMED);
     spec.runtime_type = RuntimeType::External;
     let unnamed = BasicWorkerBuilder::from_spec(spec)
         .health_config(no_health_check())
+        .status(WorkerStatus::NotReady)
         .build();
-    registry.register_or_replace(panicking_reads(Arc::new(unnamed), Arc::clone(&barred)));
+    let unnamed = panicking_reads(Arc::new(unnamed), Arc::clone(&free));
+    let published = || {
+        let fleet = registry.global_generation();
+        fleet.members().iter().any(|w| Arc::ptr_eq(w, &unnamed))
+    };
+    let replace = || registry.register_or_replace(Arc::clone(&unnamed));
+    let swapped = thread::scope(|threads| {
+        let held = registry.external_urls_update.lock();
+        let replacing = threads.spawn(|| registry.batch_membership_atomic(2, replace));
+        let swapped = (0..100).any(|_| {
+            thread::sleep(Duration::from_millis(2));
+            published()
+        });
+        drop(held);
+        replacing.join().expect("replaced");
+        swapped
+    });
+    assert!(!swapped, "the fleet was swapped under the lists' lock");
+    assert!(published());
+    assert_eq!(urls(None), ["http://proxy:8000"]);
+    turn(WorkerStatus::Ready);
     assert_eq!(urls(anthropic), [BY_URL, "https://eu.anthropic.com"]);
     assert_eq!(urls(None), [NAMED, "http://proxy:8000"]);
 }
