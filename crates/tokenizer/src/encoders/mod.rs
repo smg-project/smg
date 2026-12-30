@@ -266,7 +266,6 @@ impl RendererProfile {
         thinking_mode_words: false,
         native_assistant_continuation: false,
         raw_tool_call_arguments: false,
-        one_call_a_message: false,
         tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
             ToolCallArgumentsPolicy::StrictJson,
         ),
@@ -306,6 +305,12 @@ impl TemplateAnswers<'_> {
         self.profile
             .and_then(|profile| profile.content_format)
             .unwrap_or_else(|| self.template.content_format_for_tools(has_tools))
+    }
+
+    pub(crate) fn one_call_a_message(&self, has_tools: bool) -> bool {
+        self.profile.is_none()
+            && self.template.python_chat_renderer().is_none()
+            && self.template.one_call_a_message(has_tools)
     }
 
     pub(crate) fn thinking_toggle(&self) -> ThinkingToggle {
@@ -379,7 +384,6 @@ impl TemplateAnswers<'_> {
             || RendererCapabilities {
                 media_handling,
                 raw_tool_call_arguments: self.template.raw_tool_call_arguments(),
-                one_call_a_message: self.template.one_call_a_message(),
                 tool_call_arguments_policies,
                 enable_thinking_alias: self.template.takes_enable_thinking_alias(),
                 thinking_mode_words: self.template.takes_thinking_mode_words(),

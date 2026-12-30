@@ -367,7 +367,6 @@ fn v41_like() -> llm_tokenizer::MockTokenizer {
             thinking_mode_words: false,
             native_assistant_continuation: true,
             raw_tool_call_arguments: true,
-            one_call_a_message: false,
             tool_call_arguments_policies: llm_tokenizer::traits::ToolCallArgumentsPolicies::default(
             ),
             leading_system_only: false,

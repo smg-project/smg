@@ -1675,32 +1675,112 @@ fn jinja(template: &str) -> llm_tokenizer::TiktokenTokenizer {
 #[test]
 fn several_tool_uses_reach_a_template_that_refuses_them_as_one_message_a_call() {
     let tokenizer = jinja(chat_utils::ONE_CALL_TEMPLATE);
-    let request: CreateMessageRequest = serde_json::from_value(json!({
-        "model": "m",
-        "max_tokens": 1,
-        "messages": [
-            {"role": "user", "content": "hi"},
-            {"role": "assistant", "content": [
-                {"type": "tool_use", "id": "a", "name": "f", "input": {}},
-                {"type": "tool_use", "id": "b", "name": "g", "input": {}}
-            ]},
-            {"role": "user", "content": [
-                {"type": "tool_result", "tool_use_id": "a", "content": "of f"},
-                {"type": "tool_result", "tool_use_id": "b", "content": "of g"}
-            ]}
-        ]
-    }))
-    .unwrap();
-    let (processed, _) = process_messages(
-        &request,
+    let mut media = PlaceholderTokens::default();
+    media.insert(Modality::Image, "<image>".to_string());
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
+    let render =
+        |tok: &llm_tokenizer::TiktokenTokenizer, messages: Value, tools: Option<&[ChatTool]>| {
+            let request: CreateMessageRequest = serde_json::from_value(json!({
+                "model": "m",
+                "max_tokens": 1,
+                "messages": messages,
+            }))
+            .unwrap();
+            process_messages(
+                &request,
+                tok,
+                tools,
+                Some(&media),
+                MediaPartOrder::MediaFirst,
+                ProviderProfile::Generic,
+            )
+            .map(|(processed, _)| processed.text)
+        };
+    let two_calls = json!({"role": "assistant", "content": [
+        {"type": "tool_use", "id": "a", "name": "f", "input": {}},
+        {"type": "tool_use", "id": "b", "name": "g", "input": {}}
+    ]});
+    assert_eq!(
+        render(
+            &tokenizer,
+            json!([
+                {"role": "user", "content": "hi"},
+                two_calls,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "of f"},
+                    {"type": "tool_result", "tool_use_id": "b", "content": "of g"}
+                ]}
+            ]),
+            None,
+        )
+        .unwrap(),
+        "<user>hi<call>f<tool>of f<call>g<tool>of g"
+    );
+    // An image in a result behind a multi-call turn puts a user message ahead of its tools, so the
+    // turn stays whole (400) instead of detaching results from their calls.
+    let refusal = render(
         &tokenizer,
+        json!([
+            {"role": "user", "content": "hi"},
+            two_calls,
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "b", "content": [image, {"type": "text", "text": "of g"}]},
+                {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+            ]}
+        ]),
         None,
-        None,
-        MediaPartOrder::MediaFirst,
-        ProviderProfile::Generic,
     )
+    .unwrap_err()
+    .to_string();
+    assert!(refusal.contains("single tool-calls at once"), "{refusal}");
+    // An image in an earlier single-call result does not block a later text-only multi-call turn.
+    assert_eq!(
+        render(
+            &tokenizer,
+            json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "e", "input": {}}]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "x", "content": [image]}
+                ]},
+                two_calls,
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "b", "content": "of g"},
+                    {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+                ]}
+            ]),
+            None,
+        )
+        .unwrap(),
+        "<user>hi<call>e<user><image><tool><call>f<tool>of f<call>g<tool>of g"
+    );
+    // Splitting follows the request's own declared tools.
+    let tools_only = jinja(
+        "{% for m in messages %}{% if m.tool_calls %}\
+         {% if tools and m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
+         <call>{% for c in m.tool_calls %}{{ c.function.name }}{% endfor %}\
+         {% else %}<{{ m.role }}>{{ m.content }}{% endif %}{% endfor %}",
+    );
+    let declared: Vec<ChatTool> = serde_json::from_value(json!([
+        {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}
+    ]))
     .unwrap();
-    assert_eq!(processed.text, "<user>hi<call>f<tool>of f<call>g<tool>of g");
+    let history = json!([
+        {"role": "user", "content": "hi"},
+        two_calls,
+        {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "b", "content": "of g"},
+            {"type": "tool_result", "tool_use_id": "a", "content": "of f"}
+        ]}
+    ]);
+    assert_eq!(
+        render(&tools_only, history.clone(), None).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    assert_eq!(
+        render(&tools_only, history, Some(&declared)).unwrap(),
+        "<user>hi<call>f<tool>of f<call>g<tool>of g"
+    );
 }
 
 #[test]

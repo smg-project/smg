@@ -6611,7 +6611,8 @@ pub struct ChatTemplateState {
     /// Whether the template writes a history tool call's `arguments` as the
     /// text the request sent (see [`Self::raw_tool_call_arguments`]).
     raw_tool_call_arguments: bool,
-    one_call_a_message: bool,
+    /// Refuses several calls in one message (`[without, with]` tools; [`Self::refuses_several_calls`]).
+    one_call_a_message: [bool; 2],
     /// The `tool_use` template of a configuration that names its templates
     /// (see [`ConfigChatTemplates`]), rendered in place of the default one
     /// when the request declares tools, as the engine's chat utils render.
@@ -6697,7 +6698,7 @@ impl ChatTemplateState {
             developer_role_supported,
             root_role_supported,
             raw_tool_call_arguments: false,
-            one_call_a_message: false,
+            one_call_a_message: [false; 2],
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -6917,7 +6918,7 @@ impl ChatTemplateState {
             developer_role_supported: true,
             root_role_supported: true,
             raw_tool_call_arguments: false,
-            one_call_a_message: false,
+            one_call_a_message: [false; 2],
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -8068,42 +8069,46 @@ impl ChatTemplateState {
         renders(serde_json::json!("{\"probe\": 1}")) && !renders(serde_json::json!({"probe": 1}))
     }
 
-    /// See `RendererCapabilities::one_call_a_message`.
-    pub(crate) fn one_call_a_message(&self) -> bool {
-        self.tool_use.as_deref().unwrap_or(self).one_call_a_message
+    /// Whether the template selected for `has_tools` takes one call a message.
+    pub(crate) fn one_call_a_message(&self, has_tools: bool) -> bool {
+        self.template_for_tools(has_tools).one_call_a_message[usize::from(has_tools)]
     }
 
-    /// Whether two calls render as two messages and not as one.
-    fn refuses_several_calls(&self) -> bool {
-        let arguments = serde_json::json!({"probe": 1});
-        let arguments = if self.raw_tool_call_arguments {
-            arguments.to_string().into()
+    /// Whether two calls render as two messages and fail as one with a refusal, without/with tools.
+    fn refuses_several_calls(&self) -> [bool; 2] {
+        if self.env.is_none() {
+            return [false; 2];
+        }
+        let args = if self.raw_tool_call_arguments {
+            serde_json::json!("{\"probe\": 1}")
         } else {
-            arguments
+            serde_json::json!({"probe": 1})
         };
-        let renders = |turns: &[&[&str]]| {
-            let mut messages = vec![serde_json::json!({"role": "user", "content": "probe"})];
-            for ids in turns {
-                let calls: Vec<_> = ids
-                    .iter()
-                    .map(|id| {
-                        serde_json::json!({"id": id, "type": "function",
-                            "function": {"name": id, "arguments": arguments}})
-                    })
-                    .collect();
-                messages.push(
-                    serde_json::json!({"role": "assistant", "content": "", "tool_calls": calls}),
-                );
-                messages.extend(ids.iter().map(
-                    |id| serde_json::json!({"role": "tool", "tool_call_id": id, "content": "probe"}),
-                ));
-            }
-            self.apply(&messages, ChatTemplateParams::default()).is_ok()
+        let (a, b) = ("callprob1", "callprob2"); // Mistral takes 9-char ids.
+        let tools = [a, b].map(|n| {
+            serde_json::json!({"type": "function", "function": {"name": n, "description": "probe",
+                "parameters": {"type": "object", "properties": {"probe": {"type": "integer"}}}}})
+        });
+        let user = serde_json::json!({"role": "user", "content": "probe"});
+        let call = |id| serde_json::json!({"id": id, "type": "function", "function": {"name": id, "arguments": args}});
+        let tool = |id| serde_json::json!({"role": "tool", "tool_call_id": id, "content": "probe"});
+        let turn = |calls: &[serde_json::Value]| serde_json::json!({"role": "assistant", "content": "", "tool_calls": calls});
+        let one = |id| turn(&[call(id)]);
+        let split = [user.clone(), one(a), tool(a), one(b), tool(b)];
+        // Probing `&grouped[..3]` (one result) rules out templates that only forbid adjacent tools.
+        let grouped = [user, turn(&[call(a), call(b)]), tool(a), tool(b)];
+        let run = |m, tools| {
+            let params = ChatTemplateParams {
+                tools,
+                ..Default::default()
+            };
+            self.apply(m, params)
         };
-        // Mistral's templates take ids of nine letters and digits alone.
-        self.env.is_some()
-            && renders(&[&["callprob1"], &["callprob2"]])
-            && !renders(&[&["callprob1", "callprob2"]])
+        [None, Some(tools.as_slice())].map(|t| {
+            run(&split, t).is_ok()
+                && run(&grouped, t).is_err_and(|e| TemplateRefusal::is(&e))
+                && run(&grouped[..3], t).is_err_and(|e| TemplateRefusal::is(&e))
+        })
     }
 
     /// Decide the thinking switch's default by the template's behaviour, not
@@ -8244,8 +8249,8 @@ impl ChatTemplateState {
     }
 
     /// The answers read from the template's behaviour once its environment
-    /// is in place: how it writes a history tool call's arguments, the
-    /// thinking switch's key and its default where its renders say them
+    /// is in place: tool-call arguments, one call a message ([`Self::refuses_several_calls`]),
+    /// the thinking switch's key and its default where its renders say them
     /// (`boolean_toggle`: the default of the boolean switch the text names,
     /// see [`Self::rendered_thinking_key`]), and whether the prefill opens a
     /// `<think>` block the source walk missed (see

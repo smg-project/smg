@@ -1386,31 +1386,39 @@ pub(crate) struct CallTurns {
     /// every template is handed.
     pub(crate) thought_key: Option<&'static str>,
     /// Whether the template writes the first call of a message and no other
-    /// (`Format::one_call_a_message`), or refuses the others.
+    /// (`Format::one_call_a_message`).
     pub(crate) one_call_a_message: bool,
 }
 
-impl CallTurns {
-    /// The table's answers with the loaded template's own.
-    pub(crate) fn with_template(mut self, tokenizer: &dyn Tokenizer) -> Self {
-        self.one_call_a_message |= tokenizer.renderer_capabilities().one_call_a_message;
-        self
-    }
-}
-
-/// Whether one message a call would misplace something: the text of a turn the request continues,
-/// which must come last, or the media of a tool result, listed in the order of the request.
-fn split_misplaces(request: &ChatCompletionRequest) -> bool {
-    let several = |message: &ChatMessage| matches!(message, ChatMessage::Assistant { tool_calls: Some(calls), .. } if calls.len() > 1);
-    let holds_media = |message: &ChatMessage| {
-        matches!(
-            message,
-            ChatMessage::Tool { content: MessageContent::Parts(parts), .. }
-                if parts.iter().any(|part| media_part_type(part).is_some())
-        )
+/// Whether `msgs` has a multi-call turn safe to split (no continued multi-call turn, tool media,
+/// or non-tool message ahead of a turn's tool results).
+pub(crate) fn can_split_by_template(msgs: &[Value], anchors: &[ControlSpan], cont: bool) -> bool {
+    let is_media = |p: &Value| {
+        p["type"]
+            .as_str()
+            .is_some_and(|t| modality_for_chat_part(t).is_some())
     };
-    request.continues_final_assistant() && request.messages.last().is_some_and(several)
-        || request.messages.iter().any(holds_media)
+    let (mut several, mut behind, mut non_tool) = (false, false, false);
+    for (i, v) in msgs.iter().enumerate() {
+        match v["role"].as_str() {
+            Some("assistant") => {
+                behind = v["tool_calls"].as_array().is_some_and(|c| c.len() > 1);
+                several |= behind;
+                non_tool = false;
+            }
+            Some("tool") if behind => {
+                let media = v["content"]
+                    .as_array()
+                    .is_some_and(|ps| ps.iter().any(is_media));
+                if non_tool || media || anchors.iter().any(|s| s.message == i) {
+                    return false;
+                }
+            }
+            _ if behind => non_tool = true,
+            _ => {}
+        }
+    }
+    several && !(cont && behind && msgs.last().is_some_and(|v| v["role"] == "assistant"))
 }
 
 type SplitIndexMap = Option<Vec<Option<usize>>>;
@@ -2618,13 +2626,16 @@ fn prepare_chat_template(
         content_format,
         placeholder_tokens,
         media_order,
-        &|| match call_turns() {
-            turns if split_misplaces(request) => turns,
-            turns => turns.with_template(tokenizer),
-        },
+        call_turns,
         message_index_map,
         anchors,
     )?;
+    if tokenizer.one_call_a_message(has_tools)
+        && can_split_by_template(&messages, anchors, request.continues_final_assistant())
+    {
+        (messages, split_index_map) =
+            one_call_a_message_mapped(messages, content_format, message_index_map, anchors);
+    }
     let capabilities = tokenizer.renderer_capabilities();
     if let Some(policy) = capabilities
         .tool_call_arguments_policies

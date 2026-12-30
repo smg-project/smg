@@ -2352,7 +2352,6 @@ const NATIVE_CONTINUATION: RendererCapabilities = RendererCapabilities {
     thinking_mode_words: false,
     native_assistant_continuation: true,
     raw_tool_call_arguments: false,
-    one_call_a_message: false,
     tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
         ToolCallArgumentsPolicy::StrictJson,
     ),
@@ -2366,7 +2365,6 @@ const RAW_ARGUMENTS: RendererCapabilities = RendererCapabilities {
     thinking_mode_words: false,
     native_assistant_continuation: false,
     raw_tool_call_arguments: true,
-    one_call_a_message: false,
     tool_call_arguments_policies: ToolCallArgumentsPolicies::uniform(
         ToolCallArgumentsPolicy::StrictJson,
     ),
@@ -2726,13 +2724,57 @@ fn a_turn_of_several_calls_reaches_a_template_that_refuses_it_as_one_message_a_c
     // The text of a turn of several calls that is itself continued stays last.
     let continued = render(json!([user, turn(Some("The answer is"))]), true).unwrap();
     assert!(continued.ends_with("The answer is"), "{continued}");
-    // An image in a result would change its place among the images, so the turn stays whole.
+    // An image in a result of the multi-call turn stays whole; an image in an earlier single-call
+    // result does not block splitting a later text-only multi-call turn.
     let refused = render(
         json!([user, turn(None), result("a", json!([image])), of_g]),
         false,
     );
     let refusal = refused.unwrap_err();
     assert!(refusal.contains("single tool-calls at once"), "{refusal}");
+    let one_call = json!({"role": "assistant", "content": null, "tool_calls": [call("x", "e")]});
+    assert_eq!(
+        render(
+            json!([
+                user,
+                one_call,
+                result("x", json!([image])),
+                turn(None),
+                of_g,
+                of_f
+            ]),
+            false,
+        )
+        .unwrap(),
+        "<user><image>\nhi<call>e<tool><image><call>f<tool>of f<call>g<tool>of g"
+    );
+
+    // Splitting follows the request's own declared tools.
+    let tools_only = "{% for m in messages %}{% if m.tool_calls %}\
+         {% if tools and m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
+         <call>{% for c in m.tool_calls %}{{ c.function.name }}{% endfor %}\
+         {% else %}<{{ m.role }}>{{ m.content }}{% endif %}{% endfor %}";
+    tokenizer.set_chat_template(tools_only.to_string()).unwrap();
+    let plain_user = json!({"role": "user", "content": "hi"});
+    let with_tools = |tools: Option<Value>| {
+        let mut body = json!({"model": "m", "messages": [plain_user, turn(None), of_g, of_f]});
+        if let Some(tools) = tools {
+            body["tools"] = tools;
+        }
+        let request: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        process_with_derived_profile(&request, &tokenizer, None, MediaPartOrder::MediaFirst)
+            .map(|(processed, _)| processed.text)
+    };
+    assert_eq!(
+        with_tools(None).unwrap(),
+        "<user>hi<call>fg<tool>of g<tool>of f"
+    );
+    let declared =
+        json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]);
+    assert_eq!(
+        with_tools(Some(declared)).unwrap(),
+        "<user>hi<call>f<tool>of f<call>g<tool>of g"
+    );
 }
 
 /// An assistant turn that opens with a header the generation prompt

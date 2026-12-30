@@ -168,10 +168,16 @@ fn process_messages_prompt(
         content_format,
         placeholder_tokens,
         media_order,
-        &|| call_turns().with_template(tokenizer),
+        call_turns,
         needs_object,
         &mut anchors,
     )?;
+    if tokenizer.one_call_a_message(has_tools)
+        && chat_utils::can_split_by_template(&transformed_messages, &anchors, false)
+    {
+        transformed_messages =
+            chat_utils::one_call_a_message(transformed_messages, content_format, &mut anchors);
+    }
 
     if let Some(system) = request.system {
         let system_text = match system {
