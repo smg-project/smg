@@ -72,9 +72,9 @@ impl Publisher {
         *replay = bound.to_string();
     }
 
-    /// New sockets on the same ports. Sends the last batch again until the relay counts a duplicate,
-    /// so it has joined them, then makes `made_while_down` batches that it is not sent.
-    async fn rebind(&mut self, made_while_down: u64, relay: &KvEventRelay) {
+    /// New sockets on the same ports. Sends the last batch again until a duplicate shows that the
+    /// relay reads the new live socket, then makes `missed` batches that only a replay can bring.
+    async fn rebind(&mut self, missed: u64, relay: &KvEventRelay) {
         let live = mem::replace(&mut self.live, PubSocket::new());
         let replay = mem::replace(&mut self.replay, RouterSocket::new());
         live.close().await;
@@ -89,7 +89,7 @@ impl Publisher {
         };
         let rejoined = timeout(DEADLINE, rejoin).await;
         assert!(rejoined.is_ok(), "{:?}", relay.counts());
-        self.make(made_while_down);
+        self.make(missed);
     }
 
     /// Adds batches to what a replay can bring, and sends none live.

@@ -2941,9 +2941,9 @@ async fn republishing_same_array_and_id_after_sweep_preserves_pending_booking() 
         drop(p1);
         engine.sweep(Instant::now());
         assert_eq!(
-            held(engine).0[0],
-            0.0,
-            "unasked replacement must not count retired capacity (with_labels={with_labels})"
+            held(engine).0,
+            [1.0, 0.0],
+            "the decode and encode rows alone: the prefills' next list is unasked (with_labels={with_labels})"
         );
 
         let (dec2, _, _) = ask(&p2, &mut placed);

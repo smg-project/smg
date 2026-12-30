@@ -112,11 +112,13 @@ An SMG gateway asks a gRPC worker for them where the running spec reads cache ev
 A standalone service follows the same rule for a worker that it discovered itself, and asks a registered worker where its [`RegisterWorker`](service.md#the-calls) call sets `WorkerSpec.signals.events`.
 [`prefix-affinity`](stages.md#prefix-affinity) has the stage's full rules.
 
+For SGLang workers that keep prefixes in host memory too, see [Start settings for SGLang](../../../grpc_servicer/README.md#start-settings-for-sglang).
+
 ### `prefix-affinity`'s settings
 
 | Setting | Default | What it does |
 |---|---|---|
-| `threshold` | 0.3 | A match from the record of sent prefixes must cover more than this share of the request; a match from cache events counts at any length. |
+| `threshold` | 0.3 | A match from the record of sent prefixes must cover more than this share of the request, or all its hashed blocks; one from cache events counts at any length. |
 | `decay` | 0: off | The tokens waiting in a holder's queue lower its match, so a busy holder is preferred less. |
 | `temperature` | 0: off | The stage picks at random which match comes first, favoring the longest. |
 | `source` | `merged` | As in the table above. |
@@ -146,10 +148,13 @@ Each request sent starts the `accounting_ttl_ms` time again.
 
 | Setting | Default | What it bounds |
 |---|---|---|
-| `spread` | 1 | The gap in KV usage between the fullest worker and the emptiest. |
-| `ceiling` | 1 | The KV usage of the fullest worker. |
+| `spread` | 1 | A worker's KV usage above the emptiest worker's. |
+| `ceiling` | 1 | A worker's own KV usage. |
 
-Past either limit, `prefix-affinity` and `warmup-slice` stop preferring any worker, and load decides.
+- Where a worker that `prefix-affinity` would prefer for a request is past either limit, it prefers none for that request, and load decides.
+  Every other request keeps the worker that holds its prefix.
+- `warmup-slice` passes over a worker past either limit: it gives that worker no share of the misses, and counts it neither as a holder nor as the least loaded.
+
 A limit at 1 or above is off, so the stage written with no settings leaves both off.
 A profile has one pair of limits: two `kv-pressure` entries in one profile must write the same limits, or the spec is refused.
 
@@ -287,7 +292,7 @@ profiles:
 | `kind` | `tree` or `hash`. | `tree` |
 | `max_size` | The size bound of a tree, summed over its workers: tokens, or for text the characters plus 1024 a node. | 67108864 |
 | `sweep_s` | The seconds between two sweeps, which trim the index. | 120 |
-| `ttl_s` | Under `hash`, the seconds a holder lives after its last send in an SMG gateway's own map of where prompts were sent; Grand Central's own record expires no entry. | 180 |
+| `ttl_s` | Seconds without use after which an SMG gateway drops a holder (`hash`) or a prefix (`tree`). Grand Central's own record, of hashes, expires no entry. | 86400 under `tree`, 180 under `hash` |
 
 A pattern is an exact id, `prefix*`, `*suffix` or `*`, and the most specific one wins.
 A spec with a `prefix*` and a `*suffix` pattern of the same length is refused.
@@ -319,6 +324,7 @@ Two workers can read from each other when their engines state the same cache ide
 TokenSpeed engines do when they run the same model, weights and KV layout.
 A pair's prefill can read from a decode worker, the only worker that caches the replies it wrote.
 The workers of an `InferencePool` read from each other alone.
+So do the workers of each side of a [`shadow`](policy-spec.md#a-shadow).
 
 The gateway finds a holder by the workers' cache events.
 So a worker that takes part streams its events even under a profile that reads none.

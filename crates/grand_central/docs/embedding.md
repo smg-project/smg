@@ -1121,6 +1121,37 @@ These calls belong to a host's own code, not to a spec.
 
 - [The policy spec](policy-spec.md#a-canary-profile) has the rules.
 
+**Copies of a request.**
+
+- A host says that it sends the copies of a [`shadow`](policy-spec.md#a-shadow) where it validates a spec: its catalog adds `StageRegistry::sending_copies()`.
+  Over any other catalog the validator refuses the field.
+
+- The host runs a second engine under `PolicySpec::for_copies`, over the same worker data.
+  That document holds only the bindings with a `shadow`, so it can pick no live worker.
+  Validate it as the call returns it: read back from text, it no longer says that it is for copies.
+
+- The document holds only the profiles and sessions rules that its bindings name, and the plugins of those profiles.
+  Where a new spec gives an equal one (`PolicySpec::digest`), the second engine needs no change.
+
+- At a request's first send it asks the live engine: `InProcess::copied_under`, with the `PlaceRequest` that placed the request.
+  The answer is the place of the binding whose `shadow` gets a copy, or `None`.
+  A request over a pair's lists and a retry get none.
+
+- The second engine places the copy with `InProcess::place`, and the host sends it.
+  The host keeps the live request from waiting for the copy, bounds the copies in flight, and counts the ones it drops.
+
+- The engine reads no body, so the host judges what must not be sent twice.
+  A body can hold a credential for another service, or have a second server call one again.
+
+- A new spec can move a worker from one side to the other, so the host changes both engines with no copy on its way:
+
+  1. Start no more copies, and let those in flight end.
+  2. Hand each engine its own document of the new spec, and join the workers to their peer groups again.
+  3. Start copies again once the live requests placed under the old spec have ended.
+
+- Where `for_copies` answers `None`, the new spec has no `shadow`.
+  The host then stops after the first step, updates the live engine and asks the second one nothing.
+
 **A peer to read a prefix from.**
 
 - A host says that it names peers where it validates a spec: its catalog is `StageRegistry::builtin().naming_peers()`.
@@ -1142,6 +1173,9 @@ These calls belong to a host's own code, not to a spec.
 - It joins the worker to those groups as it numbers it (`PeerGroups::join`).
   It joins it again when the worker's status or its labels change, and after an edit of the spec.
   It takes the worker out as it takes its number back (`PeerGroups::leave`).
+
+- Under a spec with a [`shadow`](policy-spec.md#a-shadow), a join also keeps which side the worker is on.
+  After an edit of the `shadow`s, and where another `Worker` takes the address, it reads from nobody and nobody reads from it until it joins again.
 
 **A session id the engine issues.**
 

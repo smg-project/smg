@@ -106,6 +106,14 @@ profiles:
 - `has-room` counts that token once, at the larger coefficient, if the worker says that it has exactly one rank and both coefficients are above zero.
   For any other worker it counts twice.
 
+- It also counts twice where the profile sets no `sent_report_delay_ms` and the token was counted ahead of its send.
+  The report can come before the worker has the request.
+
+- That is a pair's decode, from the decision that issues it.
+  Under a controller without load limits it is also a `single` request, from its issue.
+
+- Such a token counts twice until a report sampled after it was counted, even if the worker has the request already.
+
 - The names are the ones `least-cost` reads, and two of the request's own.
 
 - `request.prompt_tokens` is the request's size: its token count, and for a request of text alone its bytes over four.
@@ -212,6 +220,11 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 
 - A send that states no size counts at `mean_prefill_tokens`.
 
+- A worker with exactly one rank can [estimate its waiting tokens](#has-room-with-a-rule) before its engine's first snapshot.
+  A token that both the estimate and a send hold counts once, by the rule of `has-room`.
+
+- It counts twice while the tally holds a send of no stated size to the worker.
+
 | Parameter | Default | Bound |
 |---|---|---|
 | `kv_pressure_weight` | 0.15 | Finite, zero or above. |
@@ -233,6 +246,8 @@ Excess active KV already allocated for pre-enqueue transfers is absorbed before 
 - A hit the index names counts at any depth.
 
 - A predicted hit must exceed `threshold`.
+  One that the engine's record cuts at `view.max_block_hashes` blocks counts as the whole of a longer prompt, since nothing says where it ends.
+  Under a small setting, long prompts that share only their instructions then follow each other.
 
 - For a request decided inside a tree the host lends, the stage reads the match's own share: the match's tokens or UTF-8 bytes over the request's.
 
@@ -278,7 +293,8 @@ Under a `temperature` above zero the stage draws which match leads, among the wo
   Every holder of that match leads, within the spill rule, and the profile's load scorer orders them.
 
 - Holders of one match are one group, so nothing is drawn.
-  Nothing is drawn either where nobody holds the prefix, or under the KV pressure gate.
+  Nothing is drawn either where nobody holds the prefix.
+  The KV limits apply after the draw.
 
 - The draw reads the request's seed and the holder's id, so a decision replays.
 
@@ -375,7 +391,16 @@ The classic policy draws from a generator of its thread, so its picks do not rep
 
 ### `kv-pressure`
 
-- The affinity stages that use the gate read the spread and the peak of reported active KV occupancy.
+- The affinity stages judge each worker by the active KV occupancy it reports.
+  It is past `ceiling` when its own is above that, and past `spread` when it is more than `spread` above the coldest worker's.
+
+- Where a worker that holds the prefix and has the highest score for a request is past a limit, `prefix-affinity` scores every worker alike, so load decides.
+  Any other request is scored as if the limits were off.
+
+- `warmup-slice` passes over a worker past a limit: it neither warms, nor counts as a holder, nor as the least loaded.
+
+- The classic policy stops both for the whole pool where one worker is past a limit.
+  [Decision 20](design-decisions.md#decision-20-the-requests-that-the-kv-limits-leave-to-load) keeps that difference.
 
 - Each limit at 1 or above is off.
 

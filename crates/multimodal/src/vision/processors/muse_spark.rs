@@ -12,14 +12,162 @@ use crate::{
     encoder_inputs::{
         EncoderDtype, EncoderInput, ModelSpecificValue, PixelNorm, PreprocessedEncoderInputs,
     },
+    pixel_convert::WireWriter,
     types::RgbFrameRef,
     vision::{
+        execution,
         preprocessor_config::PreProcessorConfig,
         processor::{VideoClipOptions, VisionPreProcessor},
         rgb_runs::{self, RgbSplitter},
         transforms::{self, rgb_bytes, ClipBicubic, ClipResizeScratch, TransformError},
     },
 };
+
+/// One-pass `bfloat16` wire floor: below one pool class (`256 KiB`) that road measured about a
+/// fifth slower in wall time on one thread despite fewer instructions, so a batch with a
+/// smaller resized frame stays on `preprocess_with_plans`.
+const ONE_PASS_WIRE_MIN_FRAME_BYTES: usize = buffer_pool::SMALLEST;
+
+fn takes_one_pass_wire(plan: ResizePlan) -> bool {
+    frame_byte_len(plan).is_ok_and(|bytes| bytes >= ONE_PASS_WIRE_MIN_FRAME_BYTES)
+}
+
+const STACK_PATCH_PIXELS: usize = 256;
+/// Measured wire crossover: square images through 600 px (3.96 MiB) stay serial;
+/// 640 px (4.75 MiB, level) and up split at grain 32.
+pub(in crate::vision) const WIRE_PATCHES_SPLIT_MIN_BYTES: usize = 4 << 20;
+/// Fine grain above the byte gate so >= 256 patches fill all 8 threads without a two-task valley.
+pub(in crate::vision) const WIRE_PATCHES_GRAIN: usize = 32;
+
+fn wire_split_tasks(wire_bytes: usize, rows: usize) -> usize {
+    execution::task_count_above(
+        WIRE_PATCHES_SPLIT_MIN_BYTES,
+        wire_bytes,
+        rows,
+        WIRE_PATCHES_GRAIN,
+    )
+}
+
+#[inline(always)]
+fn split_patch(
+    splitter: RgbSplitter,
+    frame: &[u8],
+    width: usize,
+    (top, left): (usize, usize),
+    patch: usize,
+    [r_buf, g_buf, b_buf]: [&mut [u8]; 3],
+) {
+    let first = (top * width + left) * CHANNELS;
+    if (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch) {
+        // Pass the rest of the frame so 14-pixel rows with 48 bytes
+        // remaining run a single 16-pixel vector step per row.
+        splitter.split_rows_short(&frame[first..], width, r_buf, g_buf, b_buf, patch);
+    } else if patch >= rgb_runs::WHOLE_RUN {
+        let end = ((top + patch - 1) * width + left + patch) * CHANNELS;
+        splitter.split_rows(&frame[first..end], width, r_buf, g_buf, b_buf, patch);
+    } else {
+        for (y, ((r, g), b)) in r_buf
+            .chunks_exact_mut(patch)
+            .zip(g_buf.chunks_exact_mut(patch))
+            .zip(b_buf.chunks_exact_mut(patch))
+            .enumerate()
+        {
+            let start = ((top + y) * width + left) * CHANNELS;
+            splitter.split(&frame[start..start + patch * CHANNELS], r, g, b);
+        }
+    }
+}
+
+fn reserve_patch_planes(channel_block: usize, tasks: usize) -> Result<Vec<u8>, TransformError> {
+    if channel_block <= STACK_PATCH_PIXELS {
+        return Ok(Vec::new());
+    }
+    let scratch_len = channel_block
+        .checked_mul(CHANNELS)
+        .and_then(|n| n.checked_mul(tasks.max(1)))
+        .ok_or_else(|| {
+            TransformError::ShapeError("Muse Spark patch planes size overflow".into())
+        })?;
+    let mut planes = Vec::new();
+    planes.try_reserve_exact(scratch_len).map_err(|error| {
+        TransformError::ReserveRefused(format!("cannot reserve Muse Spark patch planes: {error}"))
+    })?;
+    planes.resize(scratch_len, 0);
+    Ok(planes)
+}
+
+fn patchify_image_wire(
+    frame: &[u8],
+    plan: ResizePlan,
+    settings: MuseSparkVisionSettings,
+    writer: &WireWriter,
+    heap_rgb: &mut [u8],
+    out: &mut [u8],
+    tasks: usize,
+) {
+    let (patch, temporal, width) = (
+        settings.patch_size,
+        settings.temporal_patch_size,
+        plan.width,
+    );
+    let channel_block = patch * patch;
+    let chan_bytes = channel_block * writer.element_size();
+    let slot_bytes = CHANNELS * chan_bytes;
+    let row_bytes = temporal * slot_bytes;
+    let rows = plan.grid_h * plan.grid_w;
+    let wire_bytes = out.len();
+    debug_assert_eq!(wire_bytes, rows * row_bytes);
+    debug_assert_eq!(frame.len(), width * plan.height * CHANNELS);
+
+    let splitter = RgbSplitter::detect();
+    let scratch = if heap_rgb.is_empty() {
+        heap_rgb
+    } else {
+        &mut heap_rgb[..CHANNELS * channel_block * tasks.max(1)]
+    };
+    execution::for_each_row_band(
+        out,
+        scratch,
+        rows,
+        row_bytes,
+        tasks,
+        |first_row, band, buf| {
+            let mut stack = [0u8; CHANNELS * STACK_PATCH_PIXELS];
+            let planes = if channel_block <= STACK_PATCH_PIXELS {
+                &mut stack[..CHANNELS * channel_block]
+            } else {
+                buf
+            };
+            let (r_buf, rest) = planes.split_at_mut(channel_block);
+            let (g_buf, b_buf) = rest.split_at_mut(channel_block);
+            for (offset, row) in band.chunks_exact_mut(row_bytes).enumerate() {
+                let row_index = first_row + offset;
+                let origin = (
+                    (row_index / plan.grid_w) * patch,
+                    (row_index % plan.grid_w) * patch,
+                );
+                split_patch(splitter, frame, width, origin, patch, [r_buf, g_buf, b_buf]);
+                let (slot0, rest_slots) = row.split_at_mut(slot_bytes);
+                let (r0, rest0) = slot0.split_at_mut(chan_bytes);
+                let (g0, b0) = rest0.split_at_mut(chan_bytes);
+                if writer.uses_bf16_affine_twin(patch, temporal, wire_bytes) {
+                    let (r1, rest1) = rest_slots.split_at_mut(chan_bytes);
+                    let (g1, b1) = rest1.split_at_mut(chan_bytes);
+                    writer.write_run_twin(r0, r1, r_buf, 0);
+                    writer.write_run_twin(g0, g1, g_buf, 1);
+                    writer.write_run_twin(b0, b1, b_buf, 2);
+                } else {
+                    writer.write_run(r0, r_buf, 0);
+                    writer.write_run(g0, g_buf, 1);
+                    writer.write_run(b0, b_buf, 2);
+                    for slot in rest_slots.chunks_exact_mut(slot_bytes) {
+                        slot.copy_from_slice(slot0);
+                    }
+                }
+            }
+        },
+    );
+}
 
 pub(crate) const DEFAULT_PATCH_SIZE: usize = 14;
 pub(crate) const DEFAULT_MERGE_SIZE: usize = 2;
@@ -313,25 +461,14 @@ fn patchify_group(
                 Some(frame) => {
                     let (red, rest) = slot.split_at_mut(channel_block);
                     let (green, blue) = rest.split_at_mut(channel_block);
-                    let first = (top * width + left) * CHANNELS;
-                    if (rgb_runs::SHORT_RUN..rgb_runs::WHOLE_RUN).contains(&patch) {
-                        // Pass the rest of the frame so 14-pixel rows with 48 bytes
-                        // remaining run a single 16-pixel vector step per row.
-                        splitter.split_rows_short(&frame[first..], width, red, green, blue, patch);
-                    } else if patch >= rgb_runs::WHOLE_RUN {
-                        let end = ((top + patch - 1) * width + left + patch) * CHANNELS;
-                        splitter.split_rows(&frame[first..end], width, red, green, blue, patch);
-                    } else {
-                        for (y, ((r, g), b)) in red
-                            .chunks_exact_mut(patch)
-                            .zip(green.chunks_exact_mut(patch))
-                            .zip(blue.chunks_exact_mut(patch))
-                            .enumerate()
-                        {
-                            let start = ((top + y) * width + left) * CHANNELS;
-                            splitter.split(&frame[start..start + patch * CHANNELS], r, g, b);
-                        }
-                    }
+                    split_patch(
+                        splitter,
+                        frame,
+                        width,
+                        (top, left),
+                        patch,
+                        [red, green, blue],
+                    );
                 }
                 None => {
                     let previous = temporal - 1;
@@ -553,6 +690,15 @@ impl MuseSparkVisionProcessor {
         images: &[&DynamicImage],
         plans: &[ResizePlan],
     ) -> Result<PreprocessedEncoderInputs, TransformError> {
+        self.preprocess_images_with_plans(images, plans, None)
+    }
+
+    fn preprocess_images_with_plans(
+        &self,
+        images: &[&DynamicImage],
+        plans: &[ResizePlan],
+        wire: Option<(EncoderDtype, &WireWriter)>,
+    ) -> Result<PreprocessedEncoderInputs, TransformError> {
         debug_assert_eq!(
             plans.len(),
             images.len(),
@@ -564,12 +710,40 @@ impl MuseSparkVisionProcessor {
         let do_resize = self.do_resize;
         let features = settings.patch_features();
         let plans = &plans[..plans.len().min(images.len())];
+        let (row_bytes, max_tasks, mut heap_rgb) = match wire {
+            Some((_, writer)) => {
+                #[cfg(test)]
+                tests::one_pass_wire_probe::record();
+                let row_bytes = features.saturating_mul(writer.element_size());
+                let max_tasks = plans
+                    .iter()
+                    .map(|p| {
+                        let r = p.grid_h * p.grid_w;
+                        wire_split_tasks(r.saturating_mul(row_bytes), r)
+                    })
+                    .max()
+                    .unwrap_or(1);
+                let planes =
+                    reserve_patch_planes(settings.patch_size * settings.patch_size, max_tasks)?;
+                (row_bytes, max_tasks, planes)
+            }
+            None => (features, 1, Vec::new()),
+        };
         let total_rows = plans.iter().fold(0usize, |rows, plan| {
             rows.saturating_add(plan.grid_h.saturating_mul(plan.grid_w))
         });
         let mut out = PooledFrame(
-            buffer_pool::try_take(total_rows.saturating_mul(features)).map_err(refused)?,
+            buffer_pool::try_take(total_rows.saturating_mul(row_bytes)).map_err(refused)?,
         );
+        let mut write_frame = |frame: &[u8], plan: ResizePlan, dst: &mut [u8]| match wire {
+            Some((_, writer)) => {
+                let tasks = wire_split_tasks(dst.len(), plan.grid_h * plan.grid_w).min(max_tasks);
+                #[cfg(test)]
+                tests::one_pass_wire_probe::record_tasks(max_tasks, tasks);
+                patchify_image_wire(frame, plan, settings, writer, &mut heap_rgb, dst, tasks);
+            }
+            None => patchify_group(&[frame], plan, settings, dst),
+        };
         let mut tokens = Vec::with_capacity(plans.len());
         let mut sizes = Vec::with_capacity(plans.len());
         let mut grids = Vec::with_capacity(plans.len() * 3);
@@ -599,10 +773,11 @@ impl MuseSparkVisionProcessor {
                 run.shared = ClipBicubic::torch_aa_lanczos(2, source, target);
             }
             let item_rows = plan.grid_h * plan.grid_w;
-            let dst = &mut out.0[written * features..][..item_rows * features];
+            let dst = &mut out.0[written * row_bytes..][..item_rows * row_bytes];
             let reused = match run.shared.as_ref() {
                 Some(kernels) => {
-                    if run.reuse_buf.len() != frame_byte_len(*plan)? {
+                    let need = frame_byte_len(*plan)?;
+                    if run.reuse_buf.len() != need {
                         run.reuse_buf = frame_buffer(*plan)?;
                     }
                     let resized = run.resize_scratch.resize_into(
@@ -618,7 +793,7 @@ impl MuseSparkVisionProcessor {
                 None => false,
             };
             if reused {
-                patchify_group(&[&run.reuse_buf], *plan, settings, dst);
+                write_frame(&run.reuse_buf, *plan, dst);
                 if !next_same {
                     run.clear();
                 }
@@ -627,7 +802,7 @@ impl MuseSparkVisionProcessor {
                     run.clear();
                 }
                 let frame = resized_frame(data, width, height, *plan, do_resize)?;
-                patchify_group(&[&frame.data], *plan, settings, dst);
+                write_frame(&frame.data, *plan, dst);
             }
             written += item_rows;
             tokens.push(plan.tokens);
@@ -639,22 +814,25 @@ impl MuseSparkVisionProcessor {
             written, total_rows,
             "Muse Spark written rows ({written}) must match planned rows ({total_rows})",
         );
-        let encoder_input =
-            Array2::from_shape_vec((total_rows, features), out.take()).map_err(|error| {
-                TransformError::ShapeError(format!(
-                    "Muse Spark image encoder_input [{total_rows}, {features}]: {error}"
-                ))
-            })?;
-        Ok(PreprocessedEncoderInputs::new(
-            EncoderInput::bytes(encoder_input, self.norm),
-            tokens,
-            sizes,
-        )
-        .with_extra(
-            "image_grid_thw",
-            ModelSpecificValue::int_2d(grids, plans.len(), 3),
-        )
-        .with_extra("patches_per_image", ModelSpecificValue::int_1d(rows)))
+        let raw = out.take();
+        let encoder_input = if let Some((dtype, _)) = wire {
+            EncoderInput::wire(raw, dtype, vec![total_rows, features], self.norm)
+                .map_err(TransformError::ShapeError)?
+        } else {
+            let encoder_input =
+                Array2::from_shape_vec((total_rows, features), raw).map_err(|error| {
+                    TransformError::ShapeError(format!(
+                        "Muse Spark image encoder_input [{total_rows}, {features}]: {error}"
+                    ))
+                })?;
+            EncoderInput::bytes(encoder_input, self.norm)
+        };
+        Ok(PreprocessedEncoderInputs::new(encoder_input, tokens, sizes)
+            .with_extra(
+                "image_grid_thw",
+                ModelSpecificValue::int_2d(grids, plans.len(), 3),
+            )
+            .with_extra("patches_per_image", ModelSpecificValue::int_1d(rows)))
     }
 }
 
@@ -682,7 +860,18 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
         if dtype != EncoderDtype::BFloat16 {
             return None;
         }
-        Some(self.preprocess(images).and_then(|mut output| {
+        Some((|| {
+            let plans = self.plan_images(images)?;
+            if plans.iter().all(|&plan| takes_one_pass_wire(plan)) {
+                if let Some(writer) = WireWriter::new(&self.norm, dtype) {
+                    return self.preprocess_images_with_plans(
+                        images,
+                        &plans,
+                        Some((dtype, &writer)),
+                    );
+                }
+            }
+            let mut output = self.preprocess_with_plans(images, &plans)?;
             let dimensions = output.encoder_input.shape().to_vec();
             let bytes = output
                 .encoder_input
@@ -691,7 +880,7 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
             output.encoder_input = EncoderInput::wire(bytes, dtype, dimensions, self.norm)
                 .map_err(TransformError::ShapeError)?;
             Ok(output)
-        }))
+        })())
     }
 
     fn emits_pixel_bytes(&self) -> bool {
@@ -789,6 +978,38 @@ impl VisionPreProcessor for MuseSparkVisionProcessor {
 
 #[cfg(test)]
 mod tests {
+    pub(super) mod one_pass_wire_probe {
+        use std::{
+            cell::{Cell, RefCell},
+            mem,
+        };
+
+        thread_local! {
+            static CALLS: Cell<usize> = const { Cell::new(0) };
+            static TASKS: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+        }
+
+        pub(crate) fn record() {
+            CALLS.with(|c| c.set(c.get() + 1));
+        }
+
+        pub(crate) fn count() -> usize {
+            CALLS.with(Cell::get)
+        }
+
+        pub(crate) fn clear_tasks() {
+            TASKS.with(|t| t.borrow_mut().clear());
+        }
+
+        pub(crate) fn record_tasks(reserved: usize, used: usize) {
+            TASKS.with(|t| t.borrow_mut().push((reserved, used)));
+        }
+
+        pub(crate) fn take_tasks() -> Vec<(usize, usize)> {
+            TASKS.with(|t| mem::take(&mut *t.borrow_mut()))
+        }
+    }
+
     use super::transforms::resize_lanczos_torch_aa_rgb_bytes;
     #[test]
     fn independent_images_and_size_estimates_match_the_batch() {
@@ -2121,5 +2342,775 @@ mod tests {
                 assert_eq!(DIFF_PLAN_POOL.held(), 0);
             });
         }
+    }
+
+    fn synth_pattern(w: u32, h: u32, seed: u32) -> DynamicImage {
+        let mut raw = vec![0u8; w as usize * h as usize * 3];
+        let mut s = seed ^ 0x9E37_79B9;
+        for px in raw.as_chunks_mut::<3>().0 {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            px[0] = (s & 0xFF) as u8;
+            px[1] = ((s >> 8) & 0xFF) as u8;
+            px[2] = ((s >> 16) & 0xFF) as u8;
+        }
+        DynamicImage::ImageRgb8(RgbImage::from_raw(w, h, raw).unwrap())
+    }
+
+    fn assert_same_model_specific(
+        got: &std::collections::HashMap<String, ModelSpecificValue>,
+        want: &std::collections::HashMap<String, ModelSpecificValue>,
+        label: &str,
+    ) {
+        assert_eq!(got.len(), want.len(), "{label}: model_specific key count");
+        for (key, value) in want {
+            let actual = got
+                .get(key)
+                .unwrap_or_else(|| panic!("{label}: missing model_specific key {key}"));
+            assert_eq!(
+                format!("{actual:?}"),
+                format!("{value:?}"),
+                "{label}: model_specific[{key}]"
+            );
+        }
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_threshold_gates_and_non_bf16_declines() {
+        use crate::{pixel_convert::twin14_probe, test_support::assert_same_bytes};
+
+        let proc = MuseSparkVisionProcessor::new();
+        let img_256 = synth_pattern(256, 256, 1);
+        let img_below = synth_pattern(280, 308, 2);
+        let img_above = synth_pattern(308, 308, 3);
+        let img_wide = synth_pattern(336, 308, 4);
+        let img_unaligned = synth_pattern(315, 300, 12);
+
+        let cases: &[(&str, &[&DynamicImage], usize)] = &[
+            ("256x256_below", &[&img_256], 0),
+            ("280x308_just_below_256k", &[&img_below], 0),
+            ("308x308_just_above_256k", &[&img_above], 1),
+            ("315x300_unaligned_just_above_256k", &[&img_unaligned], 1),
+            ("mixed_batch_below_declines", &[&img_above, &img_256], 0),
+            ("equal_batch_above_accepts", &[&img_above, &img_above], 1),
+            ("distinct_batch_above_accepts", &[&img_above, &img_wide], 1),
+        ];
+        for &(label, batch, want_calls) in cases {
+            let before = one_pass_wire_probe::count();
+            let wire = proc
+                .preprocess_wire(batch, EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            let calls = one_pass_wire_probe::count() - before;
+            assert_eq!(calls, want_calls, "{label}: one-pass call count");
+            let two_pass = proc.preprocess(batch).unwrap();
+            assert_eq!(wire.encoder_input.shape(), two_pass.encoder_input.shape());
+            assert_eq!(wire.feature_token_counts, two_pass.feature_token_counts);
+            assert_eq!(wire.item_sizes, two_pass.item_sizes);
+            assert_same_model_specific(&wire.model_specific, &two_pass.model_specific, label);
+            if label == "315x300_unaligned_just_above_256k" {
+                assert_eq!(
+                    format!("{:?}", wire.model_specific["image_grid_thw"]),
+                    format!("{:?}", ModelSpecificValue::int_2d(vec![1, 22, 24], 1, 3)),
+                    "{label}: literal [t, grid_h=22, grid_w=24]"
+                );
+            }
+            if label == "distinct_batch_above_accepts" {
+                assert_eq!(
+                    format!("{:?}", wire.model_specific["patches_per_image"]),
+                    format!("{:?}", ModelSpecificValue::int_1d(vec![484, 528])),
+                    "{label}: literal patches_per_image for both images"
+                );
+            }
+            assert_same_bytes(
+                &wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                &two_pass.encoder_input.write_as(EncoderDtype::BFloat16),
+                label,
+            );
+        }
+
+        let exact_cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":1,"merge_size":1,"temporal_patch_size":2,"max_image_tokens":100000}"#,
+        )
+        .unwrap();
+        let exact_proc = MuseSparkVisionProcessor::from_preprocessor_config(&exact_cfg);
+        let below_1b = synth_pattern(63, 1387, 5);
+        let above_2b = synth_pattern(29, 3014, 6);
+        for (label, img, want_calls) in [
+            ("262143B_below", &below_1b, 0usize),
+            ("262218B_above", &above_2b, 1usize),
+        ] {
+            let before = one_pass_wire_probe::count();
+            let wire = exact_proc
+                .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                one_pass_wire_probe::count() - before,
+                want_calls,
+                "{label}: exact boundary count"
+            );
+            let two_pass = exact_proc.preprocess(&[img]).unwrap();
+            assert_same_bytes(
+                &wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                &two_pass.encoder_input.write_as(EncoderDtype::BFloat16),
+                label,
+            );
+        }
+
+        for dtype in [
+            EncoderDtype::Uint8,
+            EncoderDtype::Float32,
+            EncoderDtype::Float16,
+        ] {
+            let before = one_pass_wire_probe::count();
+            assert!(
+                proc.preprocess_wire(&[&img_above], dtype).is_none(),
+                "{dtype:?} must decline preprocess_wire"
+            );
+            assert_eq!(
+                one_pass_wire_probe::count() - before,
+                0,
+                "{dtype:?} must not enter one-pass wire"
+            );
+        }
+
+        let variant_cases = [
+            (
+                "t1_p15_stack",
+                r#"{"temporal_patch_size":1,"patch_size":15,"merge_size":2}"#,
+                synth_pattern(300, 300, 13),
+            ),
+            (
+                "t1_p16_stack_edge",
+                r#"{"temporal_patch_size":1,"patch_size":16,"merge_size":2}"#,
+                synth_pattern(320, 320, 7),
+            ),
+            (
+                "t2_p16_stack_edge",
+                r#"{"temporal_patch_size":2,"patch_size":16,"merge_size":2}"#,
+                synth_pattern(320, 320, 14),
+            ),
+            (
+                "t2_p17_heap_edge",
+                r#"{"temporal_patch_size":2,"patch_size":17,"merge_size":2}"#,
+                synth_pattern(306, 306, 15),
+            ),
+            (
+                "t2_p18_heap",
+                r#"{"temporal_patch_size":2,"patch_size":18,"merge_size":2}"#,
+                synth_pattern(324, 324, 16),
+            ),
+            (
+                "t2_p14_custom_norm_twin",
+                r#"{"temporal_patch_size":2,"patch_size":14,"merge_size":2,"image_mean":[0.25,0.5,0.75],"image_std":[0.25,0.5,1.0]}"#,
+                synth_pattern(308, 308, 17),
+            ),
+            (
+                "t3_custom_norm",
+                r#"{"temporal_patch_size":3,"patch_size":14,"merge_size":2,"image_mean":[0.1,0.2,0.3],"image_std":[0.2,0.4,0.8]}"#,
+                synth_pattern(308, 308, 8),
+            ),
+            (
+                "p7_scalar",
+                r#"{"patch_size":7,"merge_size":2,"temporal_patch_size":2}"#,
+                synth_pattern(308, 308, 9),
+            ),
+            (
+                "p20_heap_buf",
+                r#"{"patch_size":20,"merge_size":2,"temporal_patch_size":2}"#,
+                synth_pattern(320, 320, 10),
+            ),
+            (
+                "do_normalize_false",
+                r#"{"do_normalize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2}"#,
+                synth_pattern(308, 308, 11),
+            ),
+        ];
+        for (label, json, img) in variant_cases {
+            let cfg = PreProcessorConfig::from_json(json).unwrap();
+            let vp = MuseSparkVisionProcessor::from_preprocessor_config(&cfg);
+            let before = one_pass_wire_probe::count();
+            let (twin_calls, wire) = execution::on_caller(|| {
+                let twin_before = twin14_probe::count();
+                let out = vp
+                    .preprocess_wire(&[&img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                (twin14_probe::count() - twin_before, out)
+            });
+            assert_eq!(
+                one_pass_wire_probe::count() - before,
+                1,
+                "{label}: expected one-pass"
+            );
+            if label == "t2_p14_custom_norm_twin" {
+                let writer = WireWriter::new(&vp.norm, EncoderDtype::BFloat16).unwrap();
+                assert_eq!(
+                    twin_calls,
+                    usize::from(writer.has_bf16_affine_twin()) * 484 * 3,
+                    "{label}: expected twin14 road"
+                );
+            }
+            let two_pass = vp.preprocess(&[&img]).unwrap();
+            assert_same_model_specific(&wire.model_specific, &two_pass.model_specific, label);
+            assert_same_bytes(
+                &wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                &two_pass.encoder_input.write_as(EncoderDtype::BFloat16),
+                label,
+            );
+        }
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_overwrites_poisoned_pool_buffers_across_sizes() {
+        use crate::test_support::assert_same_bytes;
+
+        static TEST_POOL: buffer_pool::BufferPool = buffer_pool::BufferPool::new();
+        let proc = MuseSparkVisionProcessor::new();
+        let img_a = synth_pattern(308, 308, 21);
+        let img_b = synth_pattern(336, 308, 22);
+        let img_c = synth_pattern(560, 336, 23);
+        let img_just_above = synth_pattern(315, 300, 24);
+        let img_landscape = synth_pattern(600, 350, 25);
+        let img_portrait = synth_pattern(350, 600, 26);
+        let img_pair_a = synth_pattern(350, 315, 27);
+        let img_pair_b = synth_pattern(350, 315, 28);
+        let img_pair_c = synth_pattern(350, 315, 29);
+        let img_640 = synth_pattern(640, 640, 30);
+
+        let seed_poison = || {
+            for len in [256 << 10, 512 << 10, 1 << 20, 2 << 20, 4 << 20, 8 << 20] {
+                let mut bufs = Vec::with_capacity(3);
+                for _ in 0..3 {
+                    let mut buf = buffer_pool::take(len);
+                    buf.fill(0xA5);
+                    bufs.push(buf);
+                }
+                for buf in bufs {
+                    buffer_pool::recycle(buf);
+                }
+            }
+        };
+
+        buffer_pool::with_pool(&TEST_POOL, || {
+            let cases: [(&str, Vec<&DynamicImage>); 12] = [
+                ("poison_308x308_aligned", vec![&img_a]),
+                ("poison_336x308_aligned", vec![&img_b]),
+                ("poison_560x336_aligned", vec![&img_c]),
+                ("poison_315x300_just_above_resize", vec![&img_just_above]),
+                ("poison_600x350_landscape_resize", vec![&img_landscape]),
+                ("poison_350x600_portrait_resize", vec![&img_portrait]),
+                ("poison_640x640_split", vec![&img_640]),
+                ("poison_batch2_same_aligned", vec![&img_a, &img_a]),
+                ("poison_batch2_mixed_aligned", vec![&img_a, &img_b]),
+                (
+                    "poison_batch3_same_resize_distinct_seeds",
+                    vec![&img_pair_a, &img_pair_b, &img_pair_c],
+                ),
+                (
+                    "poison_batch_run_then_other_size",
+                    vec![&img_pair_a, &img_pair_b, &img_landscape],
+                ),
+                (
+                    "poison_batch2_mixed_resize",
+                    vec![&img_just_above, &img_landscape],
+                ),
+            ];
+            for (label, batch) in cases {
+                seed_poison();
+                let before = one_pass_wire_probe::count();
+                let wire = proc
+                    .preprocess_wire(&batch, EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(one_pass_wire_probe::count() - before, 1, "{label}");
+                let two_pass = proc.preprocess(&batch).unwrap();
+                assert_same_model_specific(&wire.model_specific, &two_pass.model_specific, label);
+                let got = wire
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                let want = two_pass
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .unwrap();
+                assert_same_bytes(&got, &want, label);
+                buffer_pool::recycle(got);
+                buffer_pool::recycle(want);
+            }
+
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(
+                TEST_POOL.held(),
+                0,
+                "pool must be empty before recycle pins"
+            );
+
+            let plan_315 = proc.image.plan(300, 315).unwrap();
+            let plan_308 = proc.image.plan(308, 308).unwrap();
+            assert_eq!((plan_315.width, plan_315.height), (336, 308));
+            let row_bytes = proc.image.patch_features() * 2;
+            let wire_len_315 = plan_315.grid_h * plan_315.grid_w * row_bytes;
+            let wire_len_308 = plan_308.grid_h * plan_308.grid_w * row_bytes;
+            assert_eq!(wire_len_315, 1_241_856);
+            assert_eq!(wire_len_308, 1_138_368);
+
+            let wire_cap_1 = buffer_pool::allocation_capacity(wire_len_315);
+            let ok_wire = proc
+                .preprocess_wire(&[&img_just_above], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                TEST_POOL.held(),
+                0,
+                "success road with unpooled resize must leave pool empty until wire is recycled"
+            );
+            let ok_bytes = ok_wire
+                .encoder_input
+                .into_bytes_as(EncoderDtype::BFloat16)
+                .unwrap();
+            assert_eq!(ok_bytes.len(), wire_len_315, "single bf16 wire length");
+            buffer_pool::recycle(ok_bytes);
+            assert_eq!(
+                TEST_POOL.held(),
+                wire_cap_1,
+                "recycling the returned wire must hold exactly one 2 MiB class buffer"
+            );
+
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0, "pool must be empty before error check");
+
+            let no_resize_cfg = PreProcessorConfig::from_json(
+                r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2}"#,
+            )
+            .unwrap();
+            let no_resize = MuseSparkVisionProcessor::from_preprocessor_config(&no_resize_cfg);
+            let err = no_resize
+                .preprocess_wire(&[&img_just_above], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(err, TransformError::ShapeError(_)),
+                "unaligned do_resize=false must return ShapeError, got {err:?}"
+            );
+            assert_eq!(
+                TEST_POOL.held(),
+                wire_cap_1,
+                "single-image early error must recycle exactly one 2 MiB wire buffer"
+            );
+
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.held(), 0, "pool must be empty before batch error");
+
+            let wire_cap_2 = buffer_pool::allocation_capacity(wire_len_308 + wire_len_315);
+            let batch_err = no_resize
+                .preprocess_wire(&[&img_a, &img_just_above], EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(batch_err, TransformError::ShapeError(_)),
+                "second-image batch error must return ShapeError, got {batch_err:?}"
+            );
+            assert_eq!(
+                TEST_POOL.held(),
+                wire_cap_2,
+                "second-image batch error must recycle exactly one 4 MiB wire buffer"
+            );
+
+            let _ = TEST_POOL.trim_if_quiet();
+            let _ = TEST_POOL.trim_if_quiet();
+            assert_eq!(TEST_POOL.trim_if_quiet(), 0, "pool must trim to 0");
+            assert_eq!(TEST_POOL.held(), 0, "isolated pool must drain to 0");
+        });
+    }
+
+    #[test]
+    fn patchify_image_wire_s2_matches_across_task_counts_1_to_8() {
+        use crate::test_support::assert_same_bytes;
+        let proc = MuseSparkVisionProcessor::new();
+        let img = synth_pattern(560, 336, 41);
+        let plan = proc.image.plan(336, 560).unwrap();
+        let writer = WireWriter::new(&proc.norm, EncoderDtype::BFloat16).unwrap();
+        let rgb = img.to_rgb8().into_raw();
+        let out_bytes = plan.grid_h * plan.grid_w * proc.image.patch_features() * 2;
+        let mut ref_out = vec![0xA5u8; out_bytes];
+        patchify_image_wire(&rgb, plan, proc.image, &writer, &mut [], &mut ref_out, 1);
+        for tasks in 2..=8 {
+            let mut got = vec![0x5Au8; out_bytes];
+            patchify_image_wire(&rgb, plan, proc.image, &writer, &mut [], &mut got, tasks);
+            assert_same_bytes(&got, &ref_out, &format!("tasks={tasks}"));
+        }
+
+        let cfg_17 = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":17,"merge_size":2,"temporal_patch_size":2}"#,
+        )
+        .unwrap();
+        let proc_17 = MuseSparkVisionProcessor::from_preprocessor_config(&cfg_17);
+        let img_17 = synth_pattern(306, 306, 42);
+        let plan_17 = proc_17.image.plan(306, 306).unwrap();
+        let writer_17 = WireWriter::new(&proc_17.norm, EncoderDtype::BFloat16).unwrap();
+        let rgb_17 = img_17.to_rgb8().into_raw();
+        let want_17 = proc_17
+            .preprocess(&[&img_17])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        let mut heap_17 = reserve_patch_planes(17 * 17, 8).unwrap();
+        for tasks in 1..=8 {
+            heap_17.fill(0xA5);
+            let mut got = vec![0x5Au8; want_17.len()];
+            patchify_image_wire(
+                &rgb_17,
+                plan_17,
+                proc_17.image,
+                &writer_17,
+                &mut heap_17,
+                &mut got,
+                tasks,
+            );
+            assert_same_bytes(&got, &want_17, &format!("p17_heap tasks={tasks}"));
+        }
+        let img_17_split = synth_pattern(612, 612, 43);
+        let want_17_split = proc_17
+            .preprocess(&[&img_17_split])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        assert_eq!(want_17_split.len(), 4_494_528);
+        assert!(
+            want_17_split.len() >= WIRE_PATCHES_SPLIT_MIN_BYTES,
+            "patch-17 preprocess_wire case must reach the 4 MiB split gate: {}",
+            want_17_split.len()
+        );
+        assert_wire_split_batch(
+            &proc_17,
+            &[&img_17_split],
+            &want_17_split,
+            &[true],
+            "p17_heap preprocess_wire",
+        );
+    }
+
+    /// Runs `preprocess_wire` and checks every invariant on every attempt before any retry
+    /// (bytes, worker caps, sub-gate serial, single batch reserve); retries only worker shortages.
+    fn assert_wire_split_batch(
+        proc: &MuseSparkVisionProcessor,
+        batch: &[&DynamicImage],
+        want: &[u8],
+        expect_split: &[bool],
+        label: &str,
+    ) {
+        use std::{
+            thread,
+            time::{Duration, Instant},
+        };
+
+        use crate::test_support::assert_same_bytes;
+
+        assert_eq!(batch.len(), expect_split.len());
+        let any_split = expect_split.iter().any(|&s| s);
+        let max_workers = match execution::parallelism() {
+            execution::Parallelism::Pool(threads) => threads.get().min(8),
+            execution::Parallelism::Inline => 1,
+        };
+        let _pool_guard = execution::POOL_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let attempts = if max_workers > 1 { 20 } else { 1 };
+        let mut got = Vec::new();
+        let mut saw_free = max_workers == 1;
+        let mut last_free = max_workers;
+        for attempt in 1..=attempts {
+            let attempt_free = if max_workers > 1 {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    last_free = execution::free_workers();
+                    if last_free >= 2 {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            } else {
+                true
+            };
+            saw_free |= attempt_free;
+            let before = one_pass_wire_probe::count();
+            one_pass_wire_probe::clear_tasks();
+            let out = proc
+                .preprocess_wire(batch, EncoderDtype::BFloat16)
+                .unwrap()
+                .unwrap();
+            assert_eq!(one_pass_wire_probe::count() - before, 1, "{label}");
+            got = one_pass_wire_probe::take_tasks();
+            assert_eq!(got.len(), batch.len(), "{label} attempt {attempt}: {got:?}");
+            for (&(reserved, used), &should_split) in got.iter().zip(expect_split) {
+                assert_eq!(
+                    reserved, got[0].0,
+                    "{label} attempt {attempt}: one reserve: {got:?}"
+                );
+                assert!(
+                    1 <= used && used <= reserved && reserved <= max_workers,
+                    "{label} attempt {attempt}: cap {max_workers}: {got:?}"
+                );
+                if !should_split {
+                    assert_eq!(used, 1, "{label} attempt {attempt}: sub-gate: {got:?}");
+                }
+                if !any_split {
+                    assert_eq!(reserved, 1, "{label} attempt {attempt}: serial: {got:?}");
+                }
+            }
+            let ctx = format!("{label} attempt {attempt} tasks={got:?}");
+            assert_same_bytes(
+                &out.encoder_input.write_as(EncoderDtype::BFloat16),
+                want,
+                &ctx,
+            );
+            let done = if any_split {
+                max_workers == 1
+                    || (got[0].0 > 1
+                        && got
+                            .iter()
+                            .zip(expect_split)
+                            .all(|(&(_, used), &s)| !s || used > 1))
+            } else {
+                attempt_free
+            };
+            if done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        if any_split && max_workers > 1 {
+            assert!(got[0].0 > 1, "{label}: batch must reserve split: {got:?}");
+            for (&(reserved, used), &should_split) in got.iter().zip(expect_split) {
+                if should_split {
+                    assert!(
+                        (2..=reserved).contains(&used),
+                        "{label}: large frame must split: {got:?}"
+                    );
+                }
+            }
+        } else {
+            assert!(
+                saw_free,
+                "{label}: <2 free workers after {attempts} attempts (last free={last_free})"
+            );
+            for &entry in &got {
+                assert_eq!(entry, (1, 1), "{label}: serial/single-worker: {got:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_split_gate_4_mib_boundary() {
+        assert_eq!(WIRE_PATCHES_SPLIT_MIN_BYTES, 4 << 20);
+        let cfg = PreProcessorConfig::from_json(concat!(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"#,
+            r#""temporal_patch_size":2,"max_image_tokens":1024}"#,
+        ))
+        .unwrap();
+        let proc = MuseSparkVisionProcessor::from_preprocessor_config(&cfg);
+        let under = synth_pattern(140, 2_492, 71);
+        let over = synth_pattern(56, 6_244, 73);
+        let want_under = proc
+            .preprocess(&[&under])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        let want_over = proc
+            .preprocess(&[&over])
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        assert_eq!(want_under.len(), 4_186_560);
+        assert_eq!(want_over.len(), 4_195_968);
+        assert!(want_under.len() < WIRE_PATCHES_SPLIT_MIN_BYTES);
+        assert!(want_over.len() >= WIRE_PATCHES_SPLIT_MIN_BYTES);
+
+        assert_wire_split_batch(&proc, &[&under], &want_under, &[false], "under_4mib");
+        assert_wire_split_batch(&proc, &[&over], &want_over, &[true], "over_4mib");
+    }
+
+    /// Each probe entry is `(reserved, used)`: the first number is the batch's `max_tasks`
+    /// reservation and the second is that frame's per-frame split count.
+    #[test]
+    fn one_pass_bf16_wire_mixed_batches_gate_per_frame() {
+        let proc = MuseSparkVisionProcessor::new();
+        let img_420 = synth_pattern(420, 420, 81);
+        let img_512 = synth_pattern(512, 512, 82);
+        let img_600 = synth_pattern(600, 600, 83);
+        let img_640 = synth_pattern(640, 640, 84);
+        let img_1080 = synth_pattern(1920, 1080, 85);
+
+        let batch_600x4 = [&img_600, &img_600, &img_600, &img_600];
+        let want_600x4 = proc
+            .preprocess(&batch_600x4)
+            .unwrap()
+            .encoder_input
+            .write_as(EncoderDtype::BFloat16);
+        assert_wire_split_batch(&proc, &batch_600x4, &want_600x4, &[false; 4], "600x4");
+
+        let mixed_cases: [(&str, [&DynamicImage; 2], [bool; 2]); 4] = [
+            ("512+1080p", [&img_512, &img_1080], [false, true]),
+            ("1080p+512", [&img_1080, &img_512], [true, false]),
+            ("640+420", [&img_640, &img_420], [true, false]),
+            ("420+640", [&img_420, &img_640], [false, true]),
+        ];
+        for (label, batch, expect_split) in mixed_cases {
+            let want = proc
+                .preprocess(&batch)
+                .unwrap()
+                .encoder_input
+                .write_as(EncoderDtype::BFloat16);
+            assert_wire_split_batch(&proc, &batch, &want, &expect_split, label);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "Muse Spark plans")]
+    fn preprocess_images_with_plans_wire_rejects_mismatched_plan_count() {
+        let proc = MuseSparkVisionProcessor::new();
+        let img_a = synth_pattern(308, 308, 51);
+        let img_b = synth_pattern(336, 308, 52);
+        let plans = proc.plan_images(&[&img_a, &img_b]).unwrap();
+        let writer = WireWriter::new(&proc.norm, EncoderDtype::BFloat16).unwrap();
+        let _ = proc.preprocess_images_with_plans(
+            &[&img_a, &img_b],
+            &plans[..1],
+            Some((EncoderDtype::BFloat16, &writer)),
+        );
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_mixed_and_transposed_plans_match_two_pass() {
+        use crate::test_support::assert_same_bytes;
+        let proc = MuseSparkVisionProcessor::new();
+        let compact_cfg = PreProcessorConfig::from_json(r#"{"max_image_tokens":64}"#).unwrap();
+        let compact = MuseSparkVisionProcessor::from_preprocessor_config(&compact_cfg);
+        let img_a = synth_pattern(640, 480, 61);
+        let img_b = synth_pattern(640, 480, 62);
+        let plan_large = proc.image.plan(480, 640).unwrap();
+        let plan_small = compact.image.plan(480, 640).unwrap();
+        let plan_transposed = proc.image.plan(640, 480).unwrap();
+        let writer = WireWriter::new(&proc.norm, EncoderDtype::BFloat16).unwrap();
+        for (label, plans) in [
+            ("small_then_large", [plan_small, plan_large]),
+            ("large_then_small", [plan_large, plan_small]),
+            ("large_then_transposed", [plan_large, plan_transposed]),
+        ] {
+            let wire = proc
+                .preprocess_images_with_plans(
+                    &[&img_a, &img_b],
+                    &plans,
+                    Some((EncoderDtype::BFloat16, &writer)),
+                )
+                .unwrap();
+            let two_pass = proc
+                .preprocess_with_plans(&[&img_a, &img_b], &plans)
+                .unwrap();
+            assert_same_model_specific(&wire.model_specific, &two_pass.model_specific, label);
+            assert_same_bytes(
+                &wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                &two_pass.encoder_input.write_as(EncoderDtype::BFloat16),
+                label,
+            );
+        }
+    }
+
+    #[test]
+    fn one_pass_bf16_wire_twin_cap_gates_16_mib_boundary() {
+        use crate::{pixel_convert::twin14_probe, test_support::assert_same_bytes};
+
+        const TWIN_MAX_WIRE_BYTES: usize = 16 << 20;
+        const BLOCK_BYTES: usize = 4 * 2 * 3 * 14 * 14 * 2;
+        assert_eq!(
+            WireWriter::BF16_AFFINE_TWIN_MAX_WIRE_BYTES,
+            TWIN_MAX_WIRE_BYTES
+        );
+        let cfg = PreProcessorConfig::from_json(
+            r#"{"do_resize":false,"patch_size":14,"merge_size":2,"temporal_patch_size":2,"max_image_tokens":4096}"#,
+        )
+        .unwrap();
+        let proc = MuseSparkVisionProcessor::from_preprocessor_config(&cfg);
+        let writer = WireWriter::new(&proc.norm, EncoderDtype::BFloat16).unwrap();
+        let has_twin = writer.has_bf16_affine_twin();
+        let max_blocks = TWIN_MAX_WIRE_BYTES / BLOCK_BYTES;
+        assert_eq!(max_blocks, 1_783);
+        let under = crate::test_support::lcg_rgb_image(28, (max_blocks * 28) as u32, 11);
+        let over = crate::test_support::lcg_rgb_image(224, ((max_blocks + 1) / 8 * 28) as u32, 23);
+
+        for (label, img, expect_bytes, expect_twin) in [
+            (
+                "muse_spark_largest_le_16mib",
+                &under,
+                max_blocks * BLOCK_BYTES,
+                usize::from(has_twin) * max_blocks * 4 * 3,
+            ),
+            (
+                "muse_spark_smallest_gt_16mib",
+                &over,
+                (max_blocks + 1) * BLOCK_BYTES,
+                0,
+            ),
+        ] {
+            let two_pass = proc.preprocess(&[img]).unwrap();
+            let want = two_pass.encoder_input.write_as(EncoderDtype::BFloat16);
+            assert_eq!(want.len(), expect_bytes, "{label}");
+            let one_pass_before = one_pass_wire_probe::count();
+            let (calls, wire) = execution::on_caller(|| {
+                let before = twin14_probe::count();
+                let out = proc
+                    .preprocess_wire(&[img], EncoderDtype::BFloat16)
+                    .unwrap()
+                    .unwrap();
+                (twin14_probe::count() - before, out)
+            });
+            assert_eq!(
+                one_pass_wire_probe::count() - one_pass_before,
+                1,
+                "{label}: one-pass road"
+            );
+            assert_eq!(calls, expect_twin, "{label}: twin14 call count");
+            assert_same_model_specific(&wire.model_specific, &two_pass.model_specific, label);
+            assert_same_bytes(
+                &wire.encoder_input.write_as(EncoderDtype::BFloat16),
+                &want,
+                label,
+            );
+        }
+
+        let default_proc = MuseSparkVisionProcessor::new();
+        let hd = crate::test_support::lcg_rgb_image(1920, 1080, 37);
+        let hd_two = default_proc.preprocess(&[&hd]).unwrap();
+        let one_pass_before = one_pass_wire_probe::count();
+        let hd_wire = default_proc
+            .preprocess_wire(&[&hd], EncoderDtype::BFloat16)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            one_pass_wire_probe::count() - one_pass_before,
+            1,
+            "hd_1080p: one-pass road"
+        );
+        let hd_want = hd_two.encoder_input.write_as(EncoderDtype::BFloat16);
+        assert!(hd_want.len() > TWIN_MAX_WIRE_BYTES);
+        assert_eq!(hd_wire.encoder_input.shape(), hd_two.encoder_input.shape());
+        assert_eq!(hd_wire.feature_token_counts, hd_two.feature_token_counts);
+        assert_eq!(hd_wire.item_sizes, hd_two.item_sizes);
+        assert_same_model_specific(&hd_wire.model_specific, &hd_two.model_specific, "hd_1080p");
+        assert_same_bytes(
+            &hd_wire.encoder_input.write_as(EncoderDtype::BFloat16),
+            &hd_want,
+            "hd_1080p",
+        );
     }
 }

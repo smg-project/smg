@@ -517,6 +517,12 @@ impl KvTables {
         Some(entry.rank == rank && model == Some(&*entry.model))
     }
 
+    /// Puts the rows that hold a lane ahead of those that hold none, each group in its order.
+    pub(super) fn lanes_first(&self, rows: &mut [(u16, WorkerId)]) {
+        let table = self.table.lock();
+        rows.sort_by_key(|(_, row)| !table.lanes.contains_key(row));
+    }
+
     /// Called under the holder's lock, as the row leaves: its refusals go with its lane.
     pub(super) fn forget(&self, id: WorkerId) {
         self.free_lane(id);

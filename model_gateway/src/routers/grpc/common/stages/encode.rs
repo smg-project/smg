@@ -205,7 +205,7 @@ impl PreparedEncodeJob {
         &self.worker
     }
 
-    pub(crate) async fn dispatch(self, count: CountAtSend) -> std::result::Result<(), String> {
+    pub(crate) async fn dispatch(self, count: CountAtSend) -> Result<(), EncodeDispatchFailure> {
         let _load = WorkerLoadGuard::with_key(Arc::clone(&self.worker), None);
         self.item
             .dispatch(
@@ -243,7 +243,7 @@ impl PreparedEncodeItem {
         target: EncodeTarget,
         bootstrap_room: i64,
         count: CountAtSend,
-    ) -> std::result::Result<(), String> {
+    ) -> Result<(), EncodeDispatchFailure> {
         match &mut self {
             Self::TokenSpeed {
                 item,
@@ -282,10 +282,10 @@ impl PreparedEncodeItem {
                 match target {
                     // Refuse before checkout too, so a revoked worker cannot replace a keyed pool.
                     EncodeTarget::Grpc if !is_tls_policy_current(worker) => {
-                        Err(STALE_POOL_TLS_POLICY.to_string())
+                        Err(STALE_POOL_TLS_POLICY.to_string().into())
                     }
                     EncodeTarget::Grpc => {
-                        let dial = EngineDial::for_worker(worker)?;
+                        let dial = EngineDial::for_worker(worker).map_err(str::to_string)?;
                         WorkerMetrics::record_worker_request(worker);
                         send_tokenspeed_encode_rpc(worker.base_url(), dial, request, count).await
                     }

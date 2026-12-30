@@ -10,8 +10,7 @@ use smg_grand_central::{
 };
 use tracing::{debug, info, warn};
 
-use super::lent_trees::LentTrees;
-use crate::routers::common::snapshot::WorkerRegistry;
+use crate::{policies::LentTrees, routers::common::snapshot::WorkerRegistry};
 
 /// `labels` maps exact model IDs to policy preset names; the second argument is the generation.
 pub(crate) type Respec = Box<
@@ -84,6 +83,8 @@ impl PolicyLabelHost for Host {
 
     fn before_apply(&self, document: PolicySpec, spec: &AppliedSpec) -> Option<PolicySpec> {
         let Maker { workers, trees, .. } = self.0.get()?;
+        #[cfg(test)]
+        tests::run_before_apply();
         trees_under(trees, workers, document, spec)
     }
 
@@ -107,7 +108,7 @@ impl PolicyLabelHost for Host {
 
 /// Before applying `spec`, pass its `document` here; if the engine refuses, pass the result to
 /// [`trees_back`], and on success call `WorkerRegistry::publish_again`, then
-/// `PolicyRegistry::read_spec_again`.
+/// `EngineHost::read_spec_again`.
 pub(crate) fn trees_under(
     trees: &OnceLock<Arc<LentTrees>>,
     workers: &WorkerRegistry,
@@ -134,5 +135,5 @@ pub(crate) fn cut_mark(model: &str) -> &'static str {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/policies/labels/tests.rs"]
-mod tests;
+#[path = "../../tests/unit/engine_host/labels/tests.rs"]
+pub(crate) mod tests;

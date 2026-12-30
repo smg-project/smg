@@ -5112,11 +5112,11 @@ async fn gateway_under_the_limit(address: SocketAddr, url: &str) -> (Arc<AppCont
         grand_central: true,
         ..RouterConfig::default()
     };
-    let alone = AppContext::from_config(flags, 60, None, None)
+    let alone = Box::pin(AppContext::from_config(flags, 60, None, None))
         .await
         .expect("a gateway of its own flags starts");
     let own_number = in_force(&alone).0;
-    let app = gateway_following(address, url).await;
+    let app = Box::pin(gateway_following(address, url)).await;
     until("the controller's spec in force", || {
         in_force(&app).0 == own_number + 1
     })

@@ -103,7 +103,7 @@ Under a mode the gateway reads only its role workers. `router.workerUrls` and th
 
 ### Admission Bound
 
-`router.maxConcurrentRequests` is the gateway's `--max-concurrent-requests`: the in-flight requests it admits before shedding with 429 or 503, each permit held for the whole response, streaming bodies included. `-1` (the default) derives the bound from the host, 1024 per available core and at least 4096; `0` lifts the bound; a positive value is the bound.
+`router.maxConcurrentRequests` is the gateway's `--max-concurrent-requests`: the in-flight requests it admits before shedding with 429 or 503, each permit held for the whole response, streaming bodies included. `-1` (the default) derives the bound from the host, 1024 per available core and at least 4096; `0` lifts the bound; a positive value is the bound. For sizing this bound beside SGLang engine flags, see [Start settings for SGLang](../../../grpc_servicer/README.md#start-settings-for-sglang).
 
 ### Native JPEG Decoder
 
@@ -342,7 +342,7 @@ shutdowns and local Ctrl+C exits. A value of 0 skips the propagation wait
 | `SmgNoHealthyWorker` | critical | no registered worker is healthy, or no worker is registered at all while the gateway's scrape is up, for `noHealthyWorkerFor` |
 | `SmgHighErrorRatio` | critical | the 5xx share of responses, the probe routes (`/health`, `/readiness`, `/liveness`) excluded, exceeds `errorRatio` for `errorRatioFor` |
 | `SmgHighRouterErrorRatio` | critical | the router's server-side failed share of its requests (upstream failures and streams that failed after their first token, which the edge counts as 200s; the client's own refusals are not counted) exceeds `errorRatio` for `errorRatioFor` |
-| `SmgTtftP99High` | critical | p99 time to first token of the gRPC router's streamed answers (the HTTP router records none; a collected answer records no first token) exceeds `ttftP99Seconds` for `ttftP99For`, evaluated per namespace and job |
+| `SmgTtftP99High` | critical | p99 time to first token of the streamed answers of the gRPC router and of single HTTP workers (a collected answer records no first token; nor does an HTTP answer on `/v1/messages` or `/v1/responses`, or to a request that the gateway passes on unread) exceeds `ttftP99Seconds` for `ttftP99For`, evaluated per namespace and job |
 | `SmgKvUsageNearCapacity` | warning | a worker's KV token usage exceeds `kvUsage` for `kvUsageFor` |
 | `SmgCircuitBreakerOpen` | warning | a worker's circuit breaker is open or half-open for `circuitBreakerOpenFor` (a worker failing requests while passing its probes cycles between the two) |
 | `SmgAdmissionRejections` | warning | the concurrency limit's queue or the priority scheduler's per-class queues reject requests for `admissionRejectionsFor` |

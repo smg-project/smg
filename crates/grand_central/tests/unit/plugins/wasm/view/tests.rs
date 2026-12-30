@@ -64,6 +64,7 @@ fn candidate_held() -> AffinityFacts {
         admitted_age_ms: 21,
         indexed_growth: 22,
         indexed_blocks: 26,
+        ..AffinityFacts::default()
     }
 }
 
@@ -521,6 +522,7 @@ fn a_twelve_byte_model_name_puts_the_hashes_at_ninety_six() {
         session_key_from_rid: false,
         held_tokens: 6,
         decode_kv: None,
+        estimates: false,
     };
     let exposure = Exposure {
         tenant: Reveal::Plain,

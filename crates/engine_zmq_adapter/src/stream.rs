@@ -12,8 +12,11 @@ use tokio::time::{Instant, Sleep};
 use tracing::warn;
 
 use crate::{
-    client::zmq_status, sglang::SglangGenerateStream, tokenspeed::TokenSpeedGenerateStream,
-    trtllm::TrtllmGenerateStream, vllm::VllmGenerateStream,
+    client::{own_report, zmq_status},
+    sglang::SglangGenerateStream,
+    tokenspeed::TokenSpeedGenerateStream,
+    trtllm::TrtllmGenerateStream,
+    vllm::VllmGenerateStream,
 };
 
 /// A generate stream over one engine request per choice, merged into one stream of vLLM-proto
@@ -124,10 +127,10 @@ impl RequestDeadline {
 
     /// The gateway handles this frontend timeout like a worker timeout (504 or a stream error).
     fn status(self) -> tonic::Status {
-        tonic::Status::deadline_exceeded(format!(
+        own_report(tonic::Status::deadline_exceeded(format!(
             "request timed out after {:?}: the engine did not finish it within the request timeout",
             self.timeout
-        ))
+        )))
     }
 }
 

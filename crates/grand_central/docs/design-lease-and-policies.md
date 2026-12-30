@@ -204,7 +204,7 @@ Each stood before the folds, the last at 57,344 threads:
 
 - Two ranks whose waits round to the same 32-bit float tie.
 
-- A send's size is held under 2^31 tokens.
+- A send's size is held under 2^30 tokens.
 
 - The word that counts a rank's sends has room while fewer than 7,168 threads record a send into that rank at one instant.
 

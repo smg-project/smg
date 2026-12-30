@@ -59,7 +59,9 @@ A host's start has these steps.
 
 4. **It hands its worker lists by model, once**: `engine.set_lists(lists)`, beside the start, which does not take them yet.
    The host implements `ModelLists` over its registry.
-   The engine's task fills a list's cell after the registry's event of the membership change.
+   The engine's task fills a list's cell after the registry's event of the membership change (`ModelLists::lists_of`).
+   Its upkeep joins to a model's load limits the lists that a request of the model lends (`ModelLists::pools_of`).
+   The host says which lists those are at each phase, and the engine takes the phases that the document in force places.
    A later call is ignored.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
@@ -193,7 +195,7 @@ There is a trap for the lender: classic asks its ring for two different texts.
 
 | Policy | What classic asks its ring for |
 |---|---|
-| `prefix_hash` | the sixteen hex digits of the hash of the bytes a request is placed by, also where those bytes are a routing key's (`ring_key` and `find_worker_with_load_balance` in `model_gateway/src/policies/prefix_hash.rs`) |
+| `prefix_hash` | the sixteen hex digits of the hash of the bytes a request is placed by, also where those bytes are a routing key's (`ring_key` in `model_gateway/src/engine_host/hash_ring.rs` and `find_worker_with_load_balance` in `model_gateway/src/policies/prefix_hash.rs`) |
 | `consistent_hashing` | the routing key's own text (`find_by_consistent_hash` in `model_gateway/src/policies/consistent_hashing.rs`) |
 
 A lender that states a request's place from the wrong text sends routing keys to other workers than classic does, and no test in the crate sees it.

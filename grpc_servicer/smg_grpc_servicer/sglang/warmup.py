@@ -67,6 +67,7 @@ from smg_grpc_servicer.sglang.compat import (
 )
 from smg_grpc_servicer.sglang.config_view import EngineConfigView
 from smg_grpc_servicer.warmup import (
+    FLUSH_IDLE_WAIT_SECS,
     OFF_VALUES,
     WarmupInputs,
     WarmupRequest,
@@ -451,7 +452,8 @@ class GrpcWire:
     def flush_cache(self) -> bool:
         from smg_grpc_proto.generated import common_pb2
 
-        response = self._stub.FlushCache(common_pb2.FlushCacheRequest(), timeout=60)
+        request = common_pb2.FlushCacheRequest(timeout_s=FLUSH_IDLE_WAIT_SECS)
+        response = self._stub.FlushCache(request, timeout=60)
         success = bool(getattr(response, "success", True))
         if not success and (message := str(getattr(response, "message", "") or "")):
             # The servicer answered the refusal with its reason: raised, the

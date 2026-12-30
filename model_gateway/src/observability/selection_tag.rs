@@ -92,5 +92,5 @@ pub(crate) fn class_for(worker: &dyn Worker) -> Option<PickClass> {
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/policies/selection_tag/tests.rs"]
+#[path = "../../tests/unit/observability/selection_tag/tests.rs"]
 mod tests;

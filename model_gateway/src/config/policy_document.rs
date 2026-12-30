@@ -228,6 +228,7 @@ impl RouterConfig {
             .asking_by_placing_calls()
             .holding_labels()
             .issuing_session_ids()
+            .sending_no_copies()
     }
 
     /// Check a document over this table, the one the start plans over: [`Self::hosted_stages`]

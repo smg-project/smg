@@ -4,14 +4,14 @@ use openai_protocol::{
 };
 use parking_lot::Mutex;
 use smg_grand_central::{
-    document::{AppliedSpec, PolicySpec},
+    document::{AppliedSpec, OverloadSpec, PolicySpec},
     engine::{Candidate, Constraints, Filter, RequestFacts},
     stages::StageRegistry,
 };
 use smg_worker::{health::circuit_breaker::CircuitBreakerConfig, runtime::StallReason};
 
 use super::{
-    tests::{engine_on, one_pair, pairs_of, pd_registry, MODEL},
+    tests::{engine_on, engine_registry, one_pair, pairs_of, pd_registry, MODEL},
     *,
 };
 use crate::{
@@ -67,12 +67,24 @@ fn kind(verdict: &PlacementFailure) -> &'static str {
     }
 }
 
+/// A registry whose engine takes turns, and sheds a side vetoed whole where `registry` sheds.
+fn turns_over(registry: &WorkerRegistry) -> PolicyRegistry {
+    let policies = engine_registry();
+    let mut document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
+    let mut overload = OverloadSpec::default();
+    overload.shed_when_all_vetoed = registry.overload_shed_enabled();
+    document.bindings[0].overload = Some(overload);
+    let spec = AppliedSpec::validate(&document);
+    engine_on(&policies, spec.expect("a valid document"));
+    policies
+}
+
 fn own_selection(
     registry: &WorkerRegistry,
     wire: Option<WireConstraint>,
     inputs: PlacementInputs<'_>,
 ) -> Option<(WorkerRole, &'static str)> {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = turns_over(registry);
     let pairs = pairs_of(registry, &policies);
     let stated = Stated::nothing;
     let placed = select_pair(
@@ -89,7 +101,7 @@ fn answered(
     inputs: PlacementInputs<'_>,
     side: Option<PairSide>,
 ) -> (WorkerRole, &'static str) {
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(registry, &policies);
     let refusal = Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
@@ -337,8 +349,7 @@ fn prefill_with(url: &str, circuit: CircuitBreakerConfig) -> Arc<dyn Worker> {
     Arc::new(worker)
 }
 
-#[test]
-fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
+fn a_prefill_replaced_behind_its_index() -> (WorkerRegistry, Arc<PdPairIndex>) {
     let (replaced, second) = ("grpc://p:1", "grpc://p:2");
     // The first object's circuit stays open for an hour: longer than the case runs.
     let slow = CircuitBreakerConfig {
@@ -353,8 +364,7 @@ fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
         .register(prefill_with(replaced, slow))
         .expect("worker registers");
     registry.set_overload_shed(true);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
-    let kept = pairs_of(&registry, &policies);
+    let kept = pairs_of(&registry, &engine_registry());
     leave(&registry, replaced, Stands::Tripped);
     let id = registry.get_id_by_url(replaced).expect("registered");
     let apart = CircuitBreakerConfig::default();
@@ -364,17 +374,15 @@ fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
     let first = kept.prefill.iter().find(|w| w.url() == replaced);
     let first = first.expect("the index keeps the prefill");
     assert!(first.is_available() && !first.circuit_breaker_can_execute());
+    (registry, kept)
+}
 
+#[test]
+fn a_replaced_worker_is_asked_for_its_own_circuit() {
+    let (registry, kept) = a_prefill_replaced_behind_its_index();
+    let policies = engine_registry();
     let decodes = (WorkerRole::Decode, "unavailable");
     let inputs = PlacementInputs::default();
-    let stated = Stated::nothing;
-    let placed = select_pair(
-        &registry, &policies, MODEL, &kept, None, None, inputs, stated, None,
-    );
-    let own = placed
-        .err()
-        .map(|failure| (failure.role, kind(&failure.verdict)));
-    assert_eq!(own, Some(decodes));
     for side in NAMED {
         let refusal = Unplaced::Shed {
             reason: ShedReason::NoEndpoints,
@@ -388,6 +396,21 @@ fn a_replaced_worker_is_asked_for_its_own_circuit_as_the_default_asks() {
         let read = (failure.role, kind(&failure.verdict));
         assert_eq!(read, decodes, "{side:?}");
     }
+}
+
+#[test]
+fn classic_a_replaced_worker_is_asked_for_its_own_circuit() {
+    let (registry, kept) = a_prefill_replaced_behind_its_index();
+    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let inputs = PlacementInputs::default();
+    let stated = Stated::nothing;
+    let placed = select_pair(
+        &registry, &policies, MODEL, &kept, None, None, inputs, stated, None,
+    );
+    let own = placed
+        .err()
+        .map(|failure| (failure.role, kind(&failure.verdict)));
+    assert_eq!(own, Some((WorkerRole::Decode, "unavailable")));
 }
 
 #[derive(Debug)]
@@ -417,7 +440,7 @@ fn a_prefill_side_its_stage_empties_is_the_role_beside_a_decode_side_vetoed_whol
         .filter
         .push("nobody".into());
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     engine_on(&policies, spec.expect("the stages hold the filter"));
     for decode in [Stands::Over, Stands::Doubted] {
         let registry = pair_left(Stands::Open, decode, false);
@@ -470,7 +493,7 @@ fn a_labelled_pair_is_placed_among_the_workers_that_carry_its_labels() {
         binding.labels.push("tier=gold".to_owned());
         let stages = RouterConfig::default().stage_table(None);
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         engine_on(&policies, spec.expect("the gateway's table holds labels"));
         policies
     };

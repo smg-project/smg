@@ -7,6 +7,7 @@ mod cli;
 pub mod config;
 mod discovery_host;
 pub mod endpoints;
+pub mod engine_host;
 #[cfg(feature = "gateway-api")]
 pub mod gateway_api;
 pub mod kv_events;

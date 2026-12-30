@@ -12,7 +12,7 @@ use smg_worker::{
 use tracing::warn;
 
 use super::index_backend::KvIndex;
-use crate::policies::{normalize_model_key, PolicyRegistry};
+use crate::{engine_host::normalize_model_key, policies::PolicyRegistry};
 
 mod admission;
 #[cfg(test)]

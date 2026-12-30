@@ -163,6 +163,7 @@ pub fn affinity_facts() -> &'static [&'static str] {
             admitted_age_ms,
             indexed_growth,
             indexed_blocks,
+            cut,
         }
     )
 }
@@ -205,6 +206,7 @@ pub fn request_facts() -> &'static [&'static str] {
             decode_ring_positions,
             held_tokens,
             decode_kv,
+            estimates,
         }
     )
 }

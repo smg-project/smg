@@ -178,6 +178,16 @@ impl Charged {
         }
     }
 
+    /// The word of a further call of the request, of which nothing is charged yet: it only takes.
+    pub(crate) const fn next_call(self) -> Self {
+        Self {
+            tokens: 0,
+            cached: 0,
+            marks: self.marks & LIMITS,
+            ..self
+        }
+    }
+
     pub(crate) const fn any(&self) -> bool {
         self.marks != 0
     }

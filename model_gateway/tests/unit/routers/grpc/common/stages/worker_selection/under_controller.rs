@@ -44,7 +44,7 @@ use crate::{
                 hold::{holding_spec, holding_spec_by},
                 HOLD_TIMEOUT_CODE, NO_PLAN_BOUND_CODE,
             },
-            prefill_admission::PrefillLoadGuard,
+            prefill_load::PrefillLoadGuard,
             snapshot::test_support::grpc_worker,
         },
         grpc::{

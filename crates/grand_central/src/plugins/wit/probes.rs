@@ -166,13 +166,14 @@ pub(crate) fn all() -> Vec<Probe> {
             } = &candidate,
             AffinityFacts {
                 overlap_blocks, predicted_blocks, admitted_age_ms, indexed_growth, indexed_blocks,
+                cut,
             } = &affinity,
             order [
                 id, role, dp_rank, dp_size, health, wire_modes, engine_kind, connector, in_flight,
                 load, overlap_blocks, predicted_blocks, session_hit, session_in_flight,
                 pair_class, has_capacity, has_room, admitted_age_ms, indexed_growth, zone,
                 labels, ec_compatible, vision, host_local, active_sessions, key, indexed_blocks,
-            ] host [position, load_sampled_at_micros, engine, decode_slot, load_publication, running_window]),
+            ] host [position, load_sampled_at_micros, engine, decode_slot, load_publication, running_window, cut]),
         probe!("media", before [], MediaCounts { images, audio, video, bytes } host [], &media),
         probe!("request", before [], RequestFacts {
             model, namespace_seed, tenant, priority, streaming, max_output_tokens,
@@ -180,12 +181,12 @@ pub(crate) fn all() -> Vec<Probe> {
             budget_micros, headers, media, seed, block_size, prompt_chars, prompt_bytes, now_micros,
             session_counted, affinity, named,
             model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv,
+            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv, estimates,
         } host [
             prompt_chars, prompt_bytes, now_micros,
             session_counted,
             affinity, named, model_fingerprint, signal_cells, client_key, ring, ring_positions,
-            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv
+            decode_ring_positions, session_key_from_rid, held_tokens, decode_kv, estimates
         ],
         &request),
         probe!("zone-capacity", before [], ZoneCapacity { zone, healthy, total } host [], &zone),

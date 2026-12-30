@@ -1703,8 +1703,16 @@ impl CompletionRequest {
 }
 
 impl GenerationRequest for CompletionRequest {
+    fn second_send(&self) -> SecondSend {
+        crate::second_send::judged(self)
+    }
+
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
+    }
+
+    fn hides_first_token(&self) -> bool {
+        self.echo
     }
 
     fn max_output_tokens(&self) -> Option<u32> {

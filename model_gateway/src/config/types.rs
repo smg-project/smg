@@ -8,7 +8,7 @@ use serde::{de, Deserialize, Deserializer, Serialize};
 pub use smg_data_connector::{
     HistoryBackend, MemoryConfig, OracleConfig, PostgresConfig, RedisConfig, SchemaConfig,
 };
-use smg_grand_central::document::PolicySpec;
+use smg_grand_central::document::{IndexKind, PolicySpec};
 use smg_service_discovery::Roles;
 pub use smg_service_discovery::{
     deserialize_discovery, ConsulDiscoveryConfig, DiscoveryConfig, FileDiscoveryConfig,
@@ -640,7 +640,7 @@ pub struct RouterConfig {
     /// the most stored responses and conversation items it keeps and how long
     /// it keeps a record; unset = the defaults (10,000 responses, 100,000
     /// items, one day). The Messages route's thread store, in memory under
-    /// every backend, keeps at most `max_responses` turns for the same
+    /// every backend but `none`, keeps at most `max_responses` turns for the same
     /// retention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryConfig>,
@@ -1533,6 +1533,17 @@ pub enum CacheIndexKind {
     Hash,
 }
 
+impl CacheIndexKind {
+    /// The `cache_ttl_secs` of a policy that states none.
+    pub fn default_ttl_secs(self) -> u64 {
+        let kind = match self {
+            Self::Tree => IndexKind::Tree,
+            Self::Hash => IndexKind::Hash,
+        };
+        u64::from(kind.default_ttl_seconds())
+    }
+}
+
 /// What `power_of_two` compares its candidates by.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1654,10 +1665,10 @@ pub enum PolicyConfig {
         /// placement map over `cache_boundaries` heads).
         #[serde(default)]
         cache_index: CacheIndexKind,
-        /// Seconds a cache-affinity placement stays routable; should
-        /// approximate serving-engine cache retention.
-        #[serde(default = "default_cache_ttl_secs")]
-        cache_ttl_secs: u64,
+        /// Seconds an unused placement, or a prompt prefix in the trees, stays
+        /// routable; `None` takes [`CacheIndexKind::default_ttl_secs`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_ttl_secs: Option<u64>,
         /// Boundary token positions for the hash index (copied from the
         /// shared `cache_boundaries` config).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1800,10 +1811,6 @@ fn default_selection_temperature() -> f32 {
     0.0
 }
 
-fn default_cache_ttl_secs() -> u64 {
-    180
-}
-
 fn default_prefix_token_count() -> usize {
     256
 }
@@ -1927,7 +1934,7 @@ impl PolicyConfig {
             overlap_decay: default_overlap_decay(),
             selection_temperature: default_selection_temperature(),
             cache_index: CacheIndexKind::default(),
-            cache_ttl_secs: default_cache_ttl_secs(),
+            cache_ttl_secs: None,
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,
@@ -3566,7 +3573,9 @@ mod tests {
                 ..
             } => {
                 assert_eq!(cache_index, CacheIndexKind::Tree);
-                assert_eq!(cache_ttl_secs, 180);
+                assert_eq!(cache_ttl_secs, None);
+                assert_eq!(CacheIndexKind::Tree.default_ttl_secs(), 86_400);
+                assert_eq!(CacheIndexKind::Hash.default_ttl_secs(), 180);
                 assert!(cache_boundaries.is_empty());
             }
             _ => panic!("Expected CacheAware"),
@@ -3599,7 +3608,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(cache_index, CacheIndexKind::Hash);
-                assert_eq!(cache_ttl_secs, 90);
+                assert_eq!(cache_ttl_secs, Some(90));
                 assert_eq!(cache_boundaries, vec![2048, 8192]);
             }
             _ => panic!("Expected CacheAware"),

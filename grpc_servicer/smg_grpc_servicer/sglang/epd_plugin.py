@@ -185,21 +185,31 @@ async def cached_direct_embedding(original, encoder, ctx, *args, **kwargs):
 
 async def await_encoder_forward(original, encoder, *args, **kwargs):
     """Retain dispatch/encode owners while GPU readiness waits outside the control loop."""
-    result = await original(encoder, *args, **kwargs)
-    if result is None or not result.is_cuda:
+    from .epd_video_inflight import _confirm_device_ready, _EphemeralVideoPublishScope
+
+    with _EphemeralVideoPublishScope() as publish_scope:
+        result = await original(encoder, *args, **kwargs)
+        if result is None:
+            return None
+        if not result.is_cuda:
+            if publish_scope:
+                dev = getattr(result, "device", None)
+                if getattr(dev, "type", "cpu") == "cpu" or await _confirm_device_ready(dev):
+                    publish_scope.commit()
+            return result
+        import torch
+
+        from .epd_encoder import run_uninterruptible
+
+        ready = torch.cuda.Event()
+        ready.record(torch.cuda.current_stream(result.device))
+        try:
+            await run_uninterruptible(None, ready.synchronize)
+        except RuntimeError:
+            ready.synchronize()
+            raise
+        publish_scope.commit()
         return result
-    import torch
-
-    from .epd_encoder import run_uninterruptible
-
-    ready = torch.cuda.Event()
-    ready.record(torch.cuda.current_stream(result.device))
-    try:
-        await run_uninterruptible(None, ready.synchronize)
-    except RuntimeError:
-        ready.synchronize()
-        raise
-    return result
 
 
 def encoder_initialized(result, encoder, *args, **kwargs):

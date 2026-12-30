@@ -61,7 +61,10 @@ use crate::{
                 finish_tokenspeed_request, finish_vllm_request, ProtoEmbedComplete,
                 ProtoEmbedRequest, ProtoGenerateRequest, ProtoStream,
             },
-            utils::{stream_failure::UpstreamClass, tonic_ext::TonicStatusExt},
+            utils::{
+                stream_failure::UpstreamClass,
+                tonic_ext::{LogStatus, TonicStatusExt},
+            },
             zmq_client::{
                 self, fold_tokenizer_eos_backstop, CacheSessionHeaders, EncodeRendezvous,
                 SglangProfileStart, ZmqDialect, ZmqEngineClient,
@@ -1013,14 +1016,14 @@ pub(crate) async fn send_tokenspeed_encode_frame(
     rendezvous: &EncodeRendezvous,
     request: tokenspeed_encoder::EncodeRequest,
     mut count: CountAtSend,
-) -> Result<(), String> {
+) -> Result<(), EncodeDispatchFailure> {
     let shown = worker.redacted_url();
     let client = get_backend_client(worker)
         .await
         .map_err(|e| format!("encode worker {shown} is not connected: {e}"))?
         .ok_or_else(|| format!("encode worker {shown} has no ZMQ connection"))?;
     let BackendClient::Zmq(client) = client.as_ref() else {
-        return Err(format!("encode worker {shown} is not a direct-ZMQ worker"));
+        return Err(format!("encode worker {shown} is not a direct-ZMQ worker").into());
     };
     let at_send = &mut || {
         WorkerMetrics::record_worker_request(worker);
@@ -1029,7 +1032,10 @@ pub(crate) async fn send_tokenspeed_encode_frame(
     client
         .encode_tokenspeed_at_send(request, rendezvous, at_send)
         .await
-        .map_err(|status| format!("encode request to {shown} failed: {}", status.message()))
+        .map_err(|status| {
+            let failed = format!("encode request to {shown} failed");
+            EncodeDispatchFailure::call(&failed, status.message(), &status)
+        })
 }
 
 /// Hand an encode request to a gRPC encode worker over its cached encoder
@@ -1041,21 +1047,18 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
     dial: EngineDial,
     request: tokenspeed_encoder::EncodeRequest,
     count: CountAtSend,
-) -> Result<(), String> {
+) -> Result<(), EncodeDispatchFailure> {
     let shown = || Endpoint::redacted_url(endpoint);
     count.count();
     let client = TokenSpeedEncoderClient::connect_cached_with(endpoint, &dial)
         .await
         .map_err(|e| format!("connect to encode worker {} failed: {e}", shown()))?;
-    let response = client
-        .encode(request)
-        .await
-        .map_err(|e| format!("encode RPC to {} failed: {}", shown(), e.client_message()))?;
+    let response = client.encode(request).await.map_err(|e| {
+        let failed = format!("encode RPC to {} failed", shown());
+        EncodeDispatchFailure::call(&failed, e.client_message(), &e)
+    })?;
     if !response.accepted {
-        return Err(format!(
-            "encode worker {} did not accept the request",
-            shown()
-        ));
+        return Err(format!("encode worker {} did not accept the request", shown()).into());
     }
     Ok(())
 }
@@ -1063,9 +1066,24 @@ pub(crate) async fn send_tokenspeed_encode_rpc(
 #[derive(Clone, Debug)]
 pub(crate) enum EncodeDispatchFailure {
     Status(Box<tonic::Status>),
+    /// The gateway's own words.
     Transport(String),
     LocalRefusal(String),
-    Refused { encoder: String, reason: String },
+    Refused {
+        encoder: String,
+        reason: String,
+    },
+    /// A transport failure whose `message` may quote the encoder; `logged` does not.
+    Quoting {
+        message: String,
+        logged: String,
+    },
+}
+
+impl From<String> for EncodeDispatchFailure {
+    fn from(message: String) -> Self {
+        Self::Transport(message)
+    }
 }
 
 impl EncodeDispatchFailure {
@@ -1083,15 +1101,32 @@ impl EncodeDispatchFailure {
                                 | tonic::Code::Cancelled
                         ))
             }
-            Self::LocalRefusal(_) | Self::Refused { .. } => false,
+            Self::Quoting { .. } | Self::LocalRefusal(_) | Self::Refused { .. } => false,
         };
         if refused {
             Self::Refused {
                 encoder: worker.base_url().to_owned(),
-                reason: self.to_string(),
+                reason: self.logged(),
             }
         } else {
             self
+        }
+    }
+
+    fn call(failed: &str, words: &str, status: &tonic::Status) -> Self {
+        Self::Quoting {
+            message: format!("{failed}: {words}"),
+            logged: format!("{failed}: {}", LogStatus(status)),
+        }
+    }
+
+    /// For a log line above DEBUG.
+    pub(crate) fn logged(&self) -> String {
+        match self {
+            Self::Status(status) => LogStatus(status).to_string(),
+            Self::Transport(message) | Self::LocalRefusal(message) => message.clone(),
+            Self::Refused { reason, .. } => reason.clone(),
+            Self::Quoting { logged, .. } => logged.clone(),
         }
     }
 }
@@ -1100,7 +1135,9 @@ impl std::fmt::Display for EncodeDispatchFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Status(status) => std::fmt::Display::fmt(status, f),
-            Self::Transport(message) | Self::LocalRefusal(message) => f.write_str(message),
+            Self::Transport(message)
+            | Self::LocalRefusal(message)
+            | Self::Quoting { message, .. } => f.write_str(message),
             Self::Refused { reason, .. } => f.write_str(reason),
         }
     }
@@ -1126,7 +1163,7 @@ pub(crate) fn record_sglang_encode_outcome(
                 status,
             );
         }
-        Err(EncodeDispatchFailure::Transport(_)) => {
+        Err(EncodeDispatchFailure::Transport(_) | EncodeDispatchFailure::Quoting { .. }) => {
             charges.record_outcome(worker, StatusCode::BAD_GATEWAY.as_u16());
             Metrics::record_worker_error(
                 worker.worker_type().as_metric_label(),

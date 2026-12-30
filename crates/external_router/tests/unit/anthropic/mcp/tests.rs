@@ -28,7 +28,7 @@ use crate::{
     mcp_utils::DEFAULT_MAX_ITERATIONS,
     openai_bridge::FormatRegistry,
     tenant::{TenantKey, TenantRequestMeta},
-    test_support::{counting_alloc, text_of, StubWorker, StubWorkers},
+    test_support::{counting_alloc, only_debug_quotes, text_of, StubWorker, StubWorkers},
 };
 
 #[test]
@@ -386,8 +386,19 @@ async fn serve(app: axum::Router) -> SocketAddr {
 }
 
 async fn counting_mcp_server(calls: Arc<AtomicUsize>) -> String {
+    mcp_server(move || {
+        let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(json!({"content": [{"type": "text", "text": format!("result {call}")}]}))
+    })
+    .await
+}
+
+/// `answer` gives the result of a tool call, or the message of its JSON-RPC error.
+async fn mcp_server(
+    answer: impl Fn() -> Result<Value, &'static str> + Clone + Send + Sync + 'static,
+) -> String {
     let mcp = move |Json(message): Json<Value>| {
-        let calls = Arc::clone(&calls);
+        let answer = answer.clone();
         async move {
             let result = match message["method"].as_str() {
                 Some("initialize") => json!({
@@ -401,10 +412,16 @@ async fn counting_mcp_server(calls: Arc<AtomicUsize>) -> String {
                 }]}),
                 Some("prompts/list") => json!({"prompts": []}),
                 Some("resources/list") => json!({"resources": []}),
-                Some("tools/call") => {
-                    let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    json!({"content": [{"type": "text", "text": format!("result {call}")}]})
-                }
+                Some("tools/call") => match answer() {
+                    Ok(result) => result,
+                    Err(text) => {
+                        return Json(json!({
+                            "jsonrpc": "2.0", "id": message["id"],
+                            "error": {"code": -32603, "message": text}
+                        }))
+                        .into_response()
+                    }
+                },
                 _ => return StatusCode::ACCEPTED.into_response(),
             };
             Json(json!({"jsonrpc": "2.0", "id": message["id"], "result": result})).into_response()
@@ -633,4 +650,28 @@ async fn a_streamed_request_keeps_the_allowance() {
     assert_eq!(not_run, 25 - DEFAULT_MAX_ITERATIONS, "{body}");
     assert!(body.contains("event: message_stop"), "{body}");
     assert!(!body.contains("event: error"), "{body}");
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_failed_tool_call_is_logged_without_the_servers_text_or_name() {
+    let mcp_url = mcp_server(|| Err("no record of my private argument")).await;
+    let answers = vec![model_turn(0, 1).to_string(), model_turn(1, 0).to_string()];
+    let model_url = model_answering("application/json", answers).await;
+    let (router, mut req_ctx) = relay_to(&model_url, &mcp_url, false).await;
+    let named_by_the_caller = "https://user:my-private-key@mcp.example";
+    req_ctx.mcp_servers.as_mut().expect("a server")[0].label = named_by_the_caller.to_string();
+
+    let response = non_streaming::execute(&router, req_ctx).await;
+
+    assert!(text_of(response).await.contains("my private argument"));
+    assert!(logs_contain("MCP tool execution failed"));
+    logs_assert(only_debug_quotes("my private argument"));
+    logs_assert(|lines| {
+        let mut quoting = lines.iter().filter(|line| line.contains("my-private-key"));
+        match quoting.find(|line| !line.contains(" DEBUG ")) {
+            Some(line) => Err(format!("a line above DEBUG holds the credential: {line}")),
+            None => Ok(()),
+        }
+    });
 }

@@ -28,17 +28,16 @@ use tokio::{net::TcpListener, task::JoinHandle};
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig,
     policies::PolicyRegistry,
     routers::{
         common::{
             pair_index::PdWire,
             placement::{
                 select_pair,
-                tests::{engine_on, hearing_pairs_on, Heard},
+                tests::{engine_on, engine_registry, hearing_pairs_on, Heard},
                 PipelinePin, PlacedPair, PlacementInputs, Stated, WireConstraint,
             },
-            prefill_admission::hold_unbounded,
+            prefill_load::hold_unbounded,
             snapshot::{WorkerRegistry, WorkerRegistryExt},
         },
         grpc::{
@@ -121,13 +120,13 @@ fn plain_pair_policies() -> Arc<PolicyRegistry> {
         PolicySpec::pair_presets("round_robin", "round_robin").expect("pair presets");
     document.generation = 1;
     let spec = AppliedSpec::validate(&document).expect("valid spec");
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     engine_on(&policies, spec);
     policies
 }
 
 fn leased_pair_policies() -> (Arc<PolicyRegistry>, Heard) {
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     let heard = hearing_pairs_on(&policies, false);
     (policies, heard)
 }
