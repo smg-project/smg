@@ -19702,8 +19702,6 @@ mod tests {
             side(9031, WorkerType::Prefill, NIXL_CONNECTOR, "a"),
             side(9032, WorkerType::Decode, MORIIO_CONNECTOR, "b"),
             side(9033, WorkerType::Decode, NIXL_CONNECTOR, "a"),
-            // It pairs with the MoRIIO prefill alone, so it is as idle as the MoRIIO decode.
-            side(9034, WorkerType::Decode, NIXL_CONNECTOR, "b"),
         ];
         for engine in [false, true] {
             for overloaded in ["grpc://127.0.0.1:9031", "grpc://127.0.0.1:9033"] {

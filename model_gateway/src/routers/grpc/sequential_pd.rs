@@ -418,6 +418,7 @@ fn solicits_identity(mode: &KvConnectorMode, relay_kv_params: bool) -> bool {
         )
 }
 
+/// The routing snapshot keeps these workers out of mixed gRPC pools (`refused_over_grpc`).
 fn moriio_unsupported() -> Response {
     error::not_implemented(
         "moriio_grpc_pd_unsupported",

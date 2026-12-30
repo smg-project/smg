@@ -218,10 +218,10 @@ fn build_http_pd_paired(
     paired
 }
 
-/// The workers that the gRPC prefill and decode pools leave out, by address. gRPC dispatch refuses a
-/// vLLM pair with a MoRIIO side, so those go, and with them each worker that pairs with them alone.
-/// Where the rest forms no pair, all stay, and the refusal names the connector. A generation knows no
-/// pairing mode: this judges by the default one.
+/// The workers that the gRPC prefill and decode pools leave out, by address: gRPC dispatch refuses a
+/// vLLM pair with a MoRIIO side (`moriio_unsupported` in the gateway). A worker that pairs with those
+/// alone stays, since the pairing mode in force can change. Where the rest forms no pair under the
+/// default mode, all stay, and the refusal names the connector.
 fn refused_over_grpc(members: &[Arc<dyn Worker>]) -> FxHashSet<usize> {
     let refused = |worker: &&Arc<dyn Worker>| {
         let spec = &worker.metadata().spec;
@@ -237,25 +237,17 @@ fn refused_over_grpc(members: &[Arc<dyn Worker>]) -> FxHashSet<usize> {
             .filter(|worker| pool.matches(worker.as_ref()));
         side.partition::<Vec<_>, _>(refused)
     });
-    let pairs = |worker: &Arc<dyn Worker>, others: &FxHashSet<&PdPairing>| {
-        let (own, mode) = (worker.pd_pairing(), PdPairingMode::default());
-        others
-            .iter()
-            .any(|other| own.mismatch(other, mode).is_none())
+    let kept: FxHashSet<&PdPairing> = decodes.1.iter().map(|w| w.pd_pairing()).collect();
+    let mode = PdPairingMode::default();
+    let pairs = |w: &&Arc<dyn Worker>| {
+        kept.iter()
+            .any(|d| w.pd_pairing().mismatch(d, mode).is_none())
     };
-    let mut left_out = FxHashSet::default();
-    for ((out, kept), others) in [(&prefills, &decodes), (&decodes, &prefills)] {
-        let others_out = others.0.iter().map(|w| w.pd_pairing()).collect();
-        let others_kept = others.1.iter().map(|w| w.pd_pairing()).collect();
-        if !kept.iter().any(|w| pairs(w, &others_kept)) {
-            return FxHashSet::default();
-        }
-        let alone = kept
-            .iter()
-            .filter(|w| !pairs(w, &others_kept) && pairs(w, &others_out));
-        left_out.extend(out.iter().chain(alone).map(|w| worker_address(w)));
+    if !prefills.1.iter().any(pairs) {
+        return FxHashSet::default();
     }
-    left_out
+    let out = prefills.0.iter().chain(&decodes.0);
+    out.map(|worker| worker_address(worker)).collect()
 }
 
 /// A request that names no model is placed under the primary model even where its cards leave that
@@ -1134,11 +1126,15 @@ mod tests {
         let and = |more: &[Side]| [&mixed, more].concat();
         for (sides, runtime, connection, prefills, decodes) in [
             (mixed.clone(), Vllm, Grpc, "p1", "d1"),
-            // These pair with the MoRIIO workers alone.
-            (and(&[("d3", Decode, NIXL, "b")]), Vllm, Grpc, "p1", "d1"),
-            (and(&[("p3", Prefill, NIXL, "b")]), Vllm, Grpc, "p1", "d1"),
-            // This one had no partner to lose.
-            (and(&[("d3", Decode, NIXL, "c")]), Vllm, Grpc, "p1", "d1 d3"),
+            // These pair with the MoRIIO workers alone under the default mode; another pairs them.
+            (and(&[("d3", Decode, NIXL, "b")]), Vllm, Grpc, "p1", "d1 d3"),
+            (
+                and(&[("p3", Prefill, NIXL, "b")]),
+                Vllm,
+                Grpc,
+                "p1 p3",
+                "d1",
+            ),
             (moriio.to_vec(), Vllm, Grpc, "p2", "d2"),
             // The rest forms no pair.
             (
