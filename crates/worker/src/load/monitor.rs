@@ -3643,7 +3643,7 @@ fn polled_engines(polled: &[Arc<dyn Worker>]) -> Vec<Vec<Arc<dyn Worker>>> {
     let mut engines: Vec<Vec<Arc<dyn Worker>>> = Vec::with_capacity(polled.len());
     let mut by_address: HashMap<&str, usize> = HashMap::new();
     for worker in polled {
-        if worker.dp_rank().is_some() {
+        if engine_of(worker.as_ref()).0 {
             if let Some(&engine) = by_address.get(worker.base_url()) {
                 engines[engine].push(Arc::clone(worker));
                 continue;
@@ -3960,11 +3960,11 @@ impl Drop for FetchClaims {
 
 /// The engine a worker's fetch asks, as [`polled_engines`] groups them: the
 /// address of a data-parallel engine for each of its rank workers, and a
-/// worker's own URL otherwise.
+/// worker's own URL otherwise. A gRPC rank is asked alone, over the connection it holds.
 fn engine_of(worker: &dyn Worker) -> (bool, &str) {
     match worker.dp_rank() {
-        Some(_) => (true, worker.base_url()),
-        None => (false, worker.url()),
+        Some(_) if *worker.connection_mode() != ConnectionMode::Grpc => (true, worker.base_url()),
+        _ => (false, worker.url()),
     }
 }
 

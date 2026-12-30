@@ -1,18 +1,20 @@
-//! The hashes other processes compute or keep, as recorded values: a release that moves one finds
-//! no block of a release that did not, and nothing reports it.
+//! Recorded hashes: two processes of different releases that differ in one find no block of each
+//! other's, and nothing reports it. No process uses the rule of the media rows yet.
 
 use super::*;
 use crate::request_prefix_hashes;
 
 const TOKENS: [u32; 12] = [11, 22, 33, 44, 55, 66, 77, 88, 99, 110, 121, 132];
 const BLOCK: usize = 4;
+/// The gateway's seed for `cache_salt=salty`, as its own test records it.
+const PARTITION_SEED: u64 = 0xf751_7235_951d_7a8a;
 
 fn token_block(lora_name: Option<&str>, cache_salt: Option<&str>) -> u64 {
     content_hash_with_seed(&TOKENS[..BLOCK], namespace_seed(lora_name, cache_salt)).0
 }
 
-fn text_window(cache_salt: Option<&str>) -> u64 {
-    request_text_hashes_with_seed(b"abcd", BLOCK, namespace_seed(None, cache_salt))[0].0
+fn text_window(seed: u64) -> u64 {
+    request_text_hashes_with_seed(b"abcd", BLOCK, seed)[0].0
 }
 
 fn media_block(index: usize, cache_salt: Option<&str>, spans: &[(&str, usize, usize)]) -> u64 {
@@ -62,11 +64,11 @@ fn each_input_of_the_recipe_hashes_to_its_recorded_value() {
             token_block(Some("adapter"), salt),
             0x51c3_c060_80f7_02da,
         ),
-        ("text", text_window(None), 0x2362_a320_a73b_5d8d),
+        ("text", text_window(XXH3_SEED), 0x2362_a320_a73b_5d8d),
         (
-            "text under a cache salt",
-            text_window(salt),
-            0xd784_d9cf_03fb_f7f4,
+            "text under a cache partition",
+            text_window(PARTITION_SEED),
+            0x5ce4_0b24_3ac7_0bf4,
         ),
         (
             "media from the block's start",

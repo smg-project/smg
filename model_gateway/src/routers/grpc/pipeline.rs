@@ -173,11 +173,11 @@ impl PipelineDeps {
 
     #[cfg(test)]
     fn test_default() -> Self {
-        use crate::config::types::PolicyConfig;
+        use crate::routers::common::placement::tests::placing;
         Self {
             prepared_input: false,
             worker_registry: Arc::new(WorkerRegistry::new()),
-            policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            policy_registry: Arc::new(placing("round_robin")),
             prefill_admission: None,
             rate_limit_manager: None,
             queue_timeout: Duration::from_secs(60),

@@ -425,8 +425,8 @@ pub async fn connect_channel_with_tls(
 ///
 /// The gateway's liveness asks a different question of the ends of its
 /// polls and streams, whether the peer is reachable for work, and answers
-/// it from the code alone (`worker::health::liveness::is_connection_code` in the
-/// gateway crate); the two are not interchangeable.
+/// it from the code; an event stream also asks for a source, to tell whose connection
+/// failed (`kv_events::subscription` in `smg-worker`). The two are not interchangeable.
 pub fn is_transport_failure(status: &tonic::Status) -> bool {
     sources(status).any(|error| error.is::<h2::Error>())
 }
