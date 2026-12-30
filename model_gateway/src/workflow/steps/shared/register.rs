@@ -9,6 +9,7 @@ use smg_worker::{
     connection::{backend_tls::PoolTlsPolicyGuard, http_client::STALE_POOL_TLS_POLICY},
     health::bootstrap_probe,
     identity::basic::{is_tls_policy_current, BasicWorker, Worker},
+    jobs::WorkerJobAsker,
     registry::WorkerId,
 };
 use tracing::debug;
@@ -199,11 +200,11 @@ fn write_batch(
     registry.batch_membership(workers.len(), || -> WorkflowResult<()> {
         for worker in workers {
             let worker_id = register_worker(registry, Arc::clone(worker), registration_mode)?;
-            if matches!(registration_mode, WorkerRegistrationMode::CreateOnly) {
-                if let Some(ids) = registered_ids {
-                    ids.lock().push(worker_id.clone());
-                }
+            if let Some(ids) = registered_ids {
+                ids.lock().push(worker_id.clone());
             }
+            #[cfg(test)]
+            registration_hold::after_register(worker.url());
             debug!(
                 "Registered worker {} (model: {}) with ID {:?}",
                 worker.redacted_url(),
@@ -264,13 +265,15 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
         // Read before the write: only the registry as it is now knows the replaced workers.
         let left_models = models_left(&app_context.worker_registry, workers);
 
+        let record_ids = matches!(registration_mode, WorkerRegistrationMode::CreateOnly)
+            && context.data.asker() == WorkerJobAsker::Api;
         write_batch(
             &app_context,
             workers,
             &registration_mode,
             context.data.expected_pool_tls_digest(),
             context.data.symphony_table(),
-            context.data.registered_ids(),
+            record_ids.then(|| context.data.registered_ids()).flatten(),
         )?;
 
         for model_id in &left_models {

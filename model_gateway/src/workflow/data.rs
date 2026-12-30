@@ -45,13 +45,18 @@ pub trait WorkerRegistrationData: WorkflowData {
         WorkerRegistrationMode::Upsert
     }
 
+    fn asker(&self) -> WorkerJobAsker {
+        WorkerJobAsker::Api
+    }
+
     /// Expected `InferencePool` `BackendTlsPolicyConfig` BLAKE3 digest for a discovery-queued
     /// `https://` pool registration, if any.
     fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
         None
     }
 
-    /// Registry ids acquired by this registration's [`crate::workflow::RegisterWorkersStep`].
+    /// Ids that a `POST` (`CreateOnly`, `Api`) run of [`crate::workflow::RegisterWorkersStep`]
+    /// acquired, pushed as each lands (other modes/askers push none); clones share the list.
     fn registered_ids(&self) -> Option<&Arc<Mutex<Vec<WorkerId>>>> {
         None
     }
@@ -87,6 +92,10 @@ impl WorkerRegistrationData for WorkerWorkflowData {
 
     fn registration_mode(&self) -> WorkerRegistrationMode {
         self.registration_mode.clone()
+    }
+
+    fn asker(&self) -> WorkerJobAsker {
+        self.asker.clone()
     }
 
     fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
