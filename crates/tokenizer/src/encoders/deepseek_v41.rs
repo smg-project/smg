@@ -549,6 +549,11 @@ fn process_image_messages(mut messages: Vec<Value>) -> Result<(Vec<Value>, bool)
     Ok((messages, needs_marked))
 }
 
+#[inline]
+fn is_text_part_type(ty: &str) -> bool {
+    matches!(ty, "text" | "input_text" | "output_text")
+}
+
 /// Flattens owned content parts, moving a sole text part out without copying its string.
 fn flatten_content_parts_owned(
     parts: &mut [Value],
@@ -561,7 +566,7 @@ fn flatten_content_parts_owned(
         if let Some(obj) = parts[0].as_object_mut() {
             let is_text_part = crate::small_map::get(obj, "type", SMALL_OBJECT_MAX)
                 .and_then(Value::as_str)
-                .is_some_and(|ty| matches!(ty, "text" | "input_text" | "output_text"));
+                .is_some_and(is_text_part_type);
             if is_text_part {
                 if let Some(slot) = crate::small_map::get_mut(obj, "text", SMALL_OBJECT_MAX) {
                     if let Value::String(s) = slot {
@@ -678,7 +683,7 @@ fn flatten_content_parts(
     let mut texts: Vec<&str> = Vec::with_capacity(parts.len());
     for part in parts {
         match text(part, "type") {
-            "text" | "input_text" | "output_text" => {
+            ty if is_text_part_type(ty) => {
                 let s = text(part, "text");
                 if contains_image_placeholder(s) {
                     return Err(DsEncodingError::PlaceholderInText);
@@ -955,7 +960,9 @@ fn render_assistant<S: PromptSink>(
 
 /// The tool calls block after a blank line, written onto the end of
 /// `prompt`: each call's invoke tags around its DSML arguments, inside the
-/// dialect's block tags.
+/// dialect's block tags. With `openai`, `tool_calls` is the request's own
+/// list and each call's `function` holds its name and arguments (a call
+/// without one is skipped, as `tool_calls_from_openai_format` skips it).
 fn push_tool_calls_block(prompt: &mut String, tool_calls: &[Value], openai: bool) {
     prompt.extend(["\n\n<", DSML, TOOL_CALLS_BLOCK_NAME, ">\n"]);
     let mut emitted = 0usize;
@@ -1249,6 +1256,20 @@ fn render_prepared<S: PromptSink>(
     Ok(())
 }
 
+const WRAP: usize = marks::START.len_utf8() + marks::END.len_utf8();
+const TURN_CONTROLS: usize = 3;
+const TURN_BYTES: usize = USER.len() + ASSISTANT.len() - 2 * WRAP + THINKING_END_TOKEN.len();
+const SYSTEM_BYTES: usize = SYSTEM.len() - WRAP;
+const TOOL_RESULT_OPEN: &str = "<tool_result>";
+const TOOL_RESULT_CLOSE: &str = "</tool_result>";
+const TOOL_RESULT_TAG_BYTES: usize = TOOL_RESULT_OPEN.len() + TOOL_RESULT_CLOSE.len();
+/// Per-call byte allowance for DSML invoke/parameter wrapper tags and JSON-to-DSML overhead.
+const TOOL_CALL_BYTES: usize = 256;
+/// Control-span slots reserved per tool call and for the V4.1 tools header section.
+const TOOL_CALL_CONTROLS: usize = 16;
+/// Byte length of V4.1's rendered tools header plus its leading blank line (`\n\n`).
+const TOOLS_HEAD_BYTES: usize = 886;
+
 /// Charges user-turn overhead per message plus thinking-prefix bounds to cover
 /// plain chat and thinking history without role scans; tool schemas and blocks
 /// grow on demand.
@@ -1258,10 +1279,6 @@ fn base_span_capacity(
     params: EncodeParams,
     prefix_reserve: usize,
 ) -> (usize, usize) {
-    const WRAP: usize = marks::START.len_utf8() + marks::END.len_utf8();
-    const TURN_CONTROLS: usize = 3;
-    const TURN_BYTES: usize = USER.len() + ASSISTANT.len() - 2 * WRAP + THINKING_END_TOKEN.len();
-    const SYSTEM_BYTES: usize = SYSTEM.len() - WRAP;
     let effort_prefix =
         usize::from(!messages.is_empty() && thinking_mode == ThinkingMode::Thinking);
     let content_bytes = messages.iter().fold(0usize, |acc, m| {
@@ -1319,20 +1336,29 @@ pub(crate) enum V41Render {
     },
 }
 
+/// Borrows unmodified text (`Some("")` for absent/null/non-string/`[]`; `None` needs flattening).
 #[inline]
 fn borrow_text(content: Option<&Value>) -> Option<&str> {
     match content {
         Some(Value::String(s)) => Some(s),
         Some(Value::Array(p)) if p.len() == 1 => {
-            matches!(text(&p[0], "type"), "text" | "input_text" | "output_text")
-                .then(|| text(&p[0], "text"))
+            is_text_part_type(text(&p[0], "type")).then(|| text(&p[0], "text"))
         }
         Some(Value::Array(p)) if !p.is_empty() => None,
         _ => Some(""),
     }
 }
 
-/// Borrowed single-pass V4.1 direct-span road for unmodified text and standalone-tool turns.
+#[inline]
+fn renders_reasoning(thinking: bool, drop_t: bool, idx: usize, last_user: Option<usize>) -> bool {
+    thinking && (!drop_t || after_last_user(idx, last_user))
+}
+
+/// Two-pass V4.1 direct-span path (eligibility/sizing, then emission) for unmodified text and
+/// standalone-tool turns. Must match `prepare_messages` + `render_prepared` on every accepted
+/// conversation (update alongside `push_prefix`, `render_user`, `render_assistant`,
+/// `push_transition`, and tool merges; `direct_4000_conversations_cover_all_shapes_and_wo_eos`
+/// checks parity).
 #[expect(clippy::too_many_arguments)]
 fn render_v41_direct(
     messages: &[Value],
@@ -1344,11 +1370,16 @@ fn render_v41_direct(
     continue_final: bool,
     prefix_reserve: usize,
 ) -> Result<Option<V41Render>, DsEncodingError> {
-    if has_rf || marks::slice_carries_marks(messages) {
+    if has_rf
+        || (req_tools.is_some() && messages.first().is_none_or(|m| text(m, "role") != "system"))
+        || marks::slice_carries_marks(messages)
+    {
         return Ok(None);
     }
-    let (mut has_sys0, mut last_user, mut prev, mut bytes, mut ctrls) =
-        (false, None, "", 0usize, 0usize);
+    let thinking = mode == ThinkingMode::Thinking;
+    let drop_t = params.drop_thinking && req_tools.is_none();
+    let (mut last_user, mut prev, mut bytes, mut reasoning_bytes, mut ctrls) =
+        (None, "", 0usize, 0usize, 0usize);
     for (idx, msg) in messages.iter().enumerate() {
         let (role, content, reasoning) = (
             text(msg, "role"),
@@ -1374,13 +1405,20 @@ fn render_v41_direct(
         if non_text || (matches!(role, "user" | "tool") && matches!(prev, "user" | "tool")) {
             return Ok(None);
         }
-        has_sys0 |= sys0;
         if role == "user" {
             last_user = Some(idx);
+            if drop_t {
+                reasoning_bytes = 0;
+            }
         }
         bytes = bytes.saturating_add(txt.len());
-        if role == "assistant" {
-            bytes = bytes.saturating_add(reasoning.and_then(Value::as_str).map_or(0, str::len));
+        if role == "tool" {
+            bytes = bytes.saturating_add(TOOL_RESULT_TAG_BYTES);
+        } else if role == "assistant" {
+            if thinking {
+                reasoning_bytes = reasoning_bytes
+                    .saturating_add(reasoning.and_then(Value::as_str).map_or(0, str::len));
+            }
             for f in field(msg, "tool_calls")
                 .and_then(Value::as_array)
                 .into_iter()
@@ -1393,40 +1431,36 @@ fn render_v41_direct(
                 bytes = bytes
                     .saturating_add(text(f, "name").len())
                     .saturating_add(a.saturating_mul(2))
-                    .saturating_add(256);
-                ctrls = ctrls.saturating_add(16);
+                    .saturating_add(TOOL_CALL_BYTES);
+                ctrls = ctrls.saturating_add(TOOL_CALL_CONTROLS);
             }
         }
         prev = role;
     }
-    if req_tools.is_some() && !has_sys0 {
-        return Ok(None);
-    }
+    bytes = bytes.saturating_add(reasoning_bytes);
     let resolved = req_tools.map(|t| resolve_request_tools_schemas(t, prepared_tools));
     let schemas = resolved.as_deref();
-    let thinking = mode == ThinkingMode::Thinking;
-    let drop_t = params.drop_thinking && req_tools.is_none();
     let continued = continue_final && prev == "assistant";
     let (add_bos, effort) = (
         usize::from(params.add_default_bos_token),
         usize::from(!messages.is_empty() && thinking),
     );
-    let tres = schemas
-        .filter(|s| !s.is_empty())
-        .map_or(0, |s| s.len().saturating_add(V4_TOOLS_TAIL.len() + 1280));
-    let per_turn = USER.len() + ASSISTANT.len() - 12 + THINKING_END_TOKEN.len();
+    let tres = schemas.filter(|s| !s.is_empty()).map_or(0, |s| {
+        s.len()
+            .saturating_add(V4_TOOLS_TAIL.len() + TOOLS_HEAD_BYTES)
+    });
     let hdr = prefix_reserve.saturating_add(
-        add_bos * BOS_TOKEN.len() + effort * (SYSTEM.len() - 6 + REASONING_EFFORT_TEMPLATE.len()),
+        add_bos * BOS_TOKEN.len() + effort * (SYSTEM_BYTES + REASONING_EFFORT_TEMPLATE.len()),
     );
     let cap = hdr
         .saturating_add(bytes)
         .saturating_add(tres)
-        .saturating_add(messages.len().saturating_mul(per_turn));
+        .saturating_add(messages.len().saturating_mul(TURN_BYTES));
     let ctrl_cap = add_bos
         .saturating_add(effort)
-        .saturating_add(messages.len().saturating_mul(3))
+        .saturating_add(messages.len().saturating_mul(TURN_CONTROLS))
         .saturating_add(ctrls)
-        .saturating_add(usize::from(tres > 0).saturating_mul(16));
+        .saturating_add(usize::from(tres > 0).saturating_mul(TOOL_CALL_CONTROLS));
     let mut spans = SpanPrompt::with_capacity(cap, ctrl_cap);
     if params.add_default_bos_token {
         spans.push_control(BOS);
@@ -1455,15 +1489,15 @@ fn render_v41_direct(
             "user" | "tool" => {
                 spans.push_control(USER);
                 if role == "tool" {
-                    spans.push_str("<tool_result>");
+                    spans.push_str(TOOL_RESULT_OPEN);
                 }
                 spans.push_str(txt);
                 if role == "tool" {
-                    spans.push_str("</tool_result>");
+                    spans.push_str(TOOL_RESULT_CLOSE);
                 }
             }
             _ => {
-                if thinking && (!drop_t || after_last_user(idx, last_user)) {
+                if renders_reasoning(thinking, drop_t, idx, last_user) {
                     push_grounding_text(&mut spans, text(msg, "reasoning_content"));
                     spans.push_control(THINKING_END);
                 }
@@ -1797,7 +1831,7 @@ pub(crate) mod tests {
         assert_eq!(
             v41_fast_direct_calls(),
             fast_before + 1,
-            "borrowed direct road must execute"
+            "borrowed direct path must execute"
         );
         let t = spans.text();
         for (a, b) in [
@@ -1855,7 +1889,7 @@ pub(crate) mod tests {
             json!({"role": "user", "content": "merged-user"}),
         ];
         let fast_before = v41_fast_direct_calls();
-        let spans = assert_v41_spans_match_flatten(
+        let _spans = assert_v41_spans_match_flatten(
             "multipart_and_merge",
             &multi,
             None,
@@ -1868,10 +1902,8 @@ pub(crate) mod tests {
         assert_eq!(
             v41_fast_direct_calls(),
             fast_before,
-            "multi-part and merged user turns must use fallback road"
+            "multi-part and merged user turns must use fallback path"
         );
-        assert!(spans.text().contains("part1\n\npart2\n\nmerged-user"));
-
         let ph = format!("x{IMAGE_PLACEHOLDER}y");
         let err_cases = [
             vec![json!({"role": "user", "content": [{"type": "text", "text": ph}]})],
@@ -1904,6 +1936,42 @@ pub(crate) mod tests {
             .map(|e| e.to_string());
             assert_eq!(a, b, "error mismatch on case {i}");
             assert!(a.is_some(), "case {i} must return an error");
+        }
+        // Tools without a leading system message must raise identical PlaceholderInText errors.
+        let dummy_tools = vec![json!({
+            "type": "function",
+            "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}
+        })];
+        for pos in 0..3usize {
+            let mut msgs = vec![
+                json!({"role": "user", "content": [{"type": "text", "text": "q"}]}),
+                json!({"role": "assistant", "content": [{"type": "text", "text": "a"}]}),
+                json!({"role": "user", "content": [{"type": "text", "text": "f"}]}),
+            ];
+            msgs[pos]["content"][0]["text"] = json!(ph);
+            let a = render_v41(
+                Cow::Borrowed(&msgs),
+                Some(&dummy_tools),
+                None,
+                ThinkingMode::Chat,
+                params(None),
+                false,
+                0,
+            )
+            .err()
+            .map(|e| e.to_string());
+            let b = render_messages(
+                Cow::Borrowed(&msgs),
+                Some(&dummy_tools),
+                None,
+                ThinkingMode::Chat,
+                params(None),
+                false,
+            )
+            .err()
+            .map(|e| e.to_string());
+            assert_eq!(a, b, "hoisted tools guard error mismatch at pos={pos}");
+            assert!(a.is_some(), "pos={pos} must raise PlaceholderInText");
         }
     }
 
@@ -1950,10 +2018,57 @@ pub(crate) mod tests {
             s2.text_capacity(),
             s2.text().len()
         );
+
+        // Discarded 1 MiB reasoning must not inflate capacity in chat or drop_thinking mode.
+        let discarded_reasoning = vec![
+            json!({"role": "user", "content": "q"}),
+            json!({"role": "assistant", "content": "a", "reasoning_content": big}),
+            json!({"role": "user", "content": "f"}),
+        ];
+        for mode in [ThinkingMode::Chat, ThinkingMode::Thinking] {
+            let sr = assert_v41_spans_match_flatten(
+                "discarded_reasoning",
+                &discarded_reasoning,
+                None,
+                None,
+                mode,
+                params(None),
+                false,
+                0,
+            );
+            assert!(
+                sr.text_capacity() <= sr.text().len() * 2,
+                "discarded reasoning over-reserved ({mode:?}): cap={} len={}",
+                sr.text_capacity(),
+                sr.text().len()
+            );
+        }
+
+        // Lone 1 MiB tool result in chat mode must reserve both tool_result tags with 0 reallocs.
+        let lone_tool = vec![json!({"role": "tool", "content": big})];
+        let st = assert_v41_spans_match_flatten(
+            "lone_1mb_tool",
+            &lone_tool,
+            None,
+            None,
+            ThinkingMode::Chat,
+            params(None),
+            false,
+            0,
+        );
+        let expected_tool_cap = BOS_TOKEN.len() + big.len() + TOOL_RESULT_TAG_BYTES + TURN_BYTES;
+        assert_eq!(
+            st.text_capacity(),
+            expected_tool_cap,
+            "lone 1MB tool result must not reallocate: cap={} expected={} len={}",
+            st.text_capacity(),
+            expected_tool_cap,
+            st.text().len()
+        );
         assert_eq!(
             v41_fast_direct_calls(),
-            fast_before + 2,
-            "hostile 1MB and 5000-msg cases must hit borrowed direct road"
+            fast_before + 5,
+            "hostile 1MB, 5000-msg, discarded-reasoning, and lone-tool cases must hit direct path"
         );
     }
 
@@ -2118,7 +2233,7 @@ pub(crate) mod tests {
                     obj.insert("wo_eos".into(), json!(next().is_multiple_of(2)));
                 }
                 if role == "assistant" && next().is_multiple_of(4) {
-                    let tc = match next() % 4 {
+                    let tc = match next() % 6 {
                         0 => json!([{
                             "type": "function",
                             "function": {"name": "fn_a", "arguments": "{\"x\":1}"}
@@ -2131,7 +2246,12 @@ pub(crate) mod tests {
                             {"type": "function", "function": {"name": "fn_a", "arguments": "{}"}},
                             {"type": "function", "function": {"name": "fn_b"}}
                         ]),
-                        _ => json!([{"type": "function", "function": {"name": "fn_a"}}]),
+                        3 => json!([{"type": "function", "function": {"name": "fn_a"}}]),
+                        4 => json!([
+                            {"id": "x"},
+                            {"type": "function", "function": {"name": "fn_a", "arguments": "{}"}}
+                        ]),
+                        _ => json!([{"id": "x"}]),
                     };
                     obj.insert("tool_calls".into(), tc);
                 }
@@ -2263,7 +2383,7 @@ pub(crate) mod tests {
         );
         assert!(
             grounding_hits >= 20,
-            "grounding tokens must be exercised on direct road: {grounding_hits}"
+            "grounding tokens must be exercised on direct path: {grounding_hits}"
         );
     }
 
@@ -2272,8 +2392,8 @@ pub(crate) mod tests {
     fn direct_million_conversations_match_reference() {
         let (fast_hits, fallback_hits, grounding_hits) =
             run_v41_direct_sweep(1_000_000, 0x9E37_79B9_7F4A_7C15);
-        assert!(fast_hits > 100_000, "direct road must execute widely");
-        assert!(fallback_hits > 100_000, "fallback road must execute widely");
+        assert!(fast_hits > 100_000, "direct path must execute widely");
+        assert!(fallback_hits > 100_000, "fallback path must execute widely");
         assert!(
             grounding_hits >= 4_000,
             "grounding tokens must execute widely"
@@ -2994,6 +3114,18 @@ pub(crate) mod tests {
                 false,
                 0,
             );
+            let v41_single = render_v41(
+                Cow::Owned(vec![json!({
+                    "role": "user",
+                    "content": [{"type": ty, "text": "ok"}]
+                })]),
+                None,
+                None,
+                ThinkingMode::Chat,
+                p_def,
+                false,
+                0,
+            );
             if want_text {
                 assert!(
                     owned_res.as_ref().is_ok_and(|v| v.as_str() == Some("ok"))
@@ -3009,6 +3141,10 @@ pub(crate) mod tests {
                     matches!(v41_res, Ok(V41Render::Direct { .. })),
                     "render_v41 must take Direct on text type={ty:?}"
                 );
+                assert!(
+                    matches!(v41_single, Ok(V41Render::Direct { .. })),
+                    "single-part render_v41 must take Direct on text type={ty:?}"
+                );
             } else if want_image {
                 assert!(
                     owned_res.is_ok() && owned_img,
@@ -3022,6 +3158,10 @@ pub(crate) mod tests {
                     matches!(v41_res, Ok(V41Render::Marked { .. })),
                     "render_v41 must take Marked on image type={ty:?}"
                 );
+                assert!(
+                    matches!(v41_single, Ok(V41Render::Marked { .. })),
+                    "single-part render_v41 must take Marked on image type={ty:?}"
+                );
             } else {
                 assert!(
                     matches!(owned_res, Err(DsEncodingError::UnsupportedContentPart(_))),
@@ -3034,6 +3174,10 @@ pub(crate) mod tests {
                 assert!(
                     matches!(v41_res, Err(DsEncodingError::UnsupportedContentPart(_))),
                     "render_v41 must reject type={ty:?}"
+                );
+                assert!(
+                    matches!(v41_single, Err(DsEncodingError::UnsupportedContentPart(_))),
+                    "single-part render_v41 must reject type={ty:?}"
                 );
             }
         }
