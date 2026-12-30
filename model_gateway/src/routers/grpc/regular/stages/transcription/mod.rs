@@ -7,11 +7,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use llm_multimodal::registry::transcription::{TranscriptionFamily, FAMILIES};
-use openai_protocol::transcription::AudioFile;
+use openai_protocol::{model_card::ModelCard, transcription::AudioFile};
 pub(crate) use preparation::TranscriptionPreparationStage;
 pub(crate) use request_building::TranscriptionRequestBuildingStage;
 pub(crate) use response_processing::TranscriptionResponseProcessingStage;
 use serde_json::json;
+use smg_worker::identity::basic::{RuntimeType, Worker};
 
 use crate::routers::{
     common::{json_response, snapshot::WorkerRegistry},
@@ -34,17 +35,53 @@ pub(crate) fn resolve_family(
     worker_registry: &WorkerRegistry,
     model_id: &str,
 ) -> Option<&'static dyn TranscriptionFamily> {
-    FAMILIES.iter().copied().find(|family| {
-        if family.is_identifier(model_id) {
-            return true;
-        }
-        worker_registry.get_by_model(model_id).iter().any(|worker| {
-            let metadata = worker.metadata();
-            family.is_identifier(metadata.model_id())
-                || metadata.spec.labels.iter().any(|(key, value)| {
-                    MODEL_IDENTITY_LABEL_KEYS.contains(&key.as_str()) && family.is_identifier(value)
-                })
-        })
+    worker_registry
+        .model_generation(model_id)
+        .map_or_else(|| family_for_id(model_id), |s| s.transcription_family())
+        .map(|i| FAMILIES[i])
+}
+
+fn family_for_id(value: &str) -> Option<usize> {
+    FAMILIES.iter().position(|f| f.is_identifier(value))
+}
+
+fn card_family(c: &ModelCard) -> Option<usize> {
+    c.hf_model_type
+        .as_deref()
+        .and_then(family_for_id)
+        .or_else(|| family_for_id(&c.id))
+}
+
+pub(crate) fn family_for_worker(worker: &dyn Worker, model_id: &str) -> Option<usize> {
+    let metadata = worker.metadata();
+    if metadata.spec.runtime_type == RuntimeType::External {
+        return family_for_id(model_id);
+    }
+    let spec = metadata.spec.models.all();
+    let same = spec
+        .first()
+        .is_some_and(|f| worker.any_model(&mut |c| std::ptr::eq(c, f)));
+    let mut count = 0;
+    let card = if same {
+        count = spec.len();
+        metadata.find_model(model_id).and_then(card_family)
+    } else {
+        let mut hit = None;
+        worker.any_model(&mut |c| {
+            count += 1;
+            hit = hit.or_else(|| (c.id == model_id).then(|| card_family(c)));
+            false
+        });
+        hit.flatten()
+    };
+    if card.is_some() || count > 1 {
+        return card;
+    }
+    FAMILIES.iter().position(|family| {
+        (count == 0 && family.is_identifier(metadata.model_id()))
+            || metadata.spec.labels.iter().any(|(key, value)| {
+                MODEL_IDENTITY_LABEL_KEYS.contains(&key.as_str()) && family.is_identifier(value)
+            })
     })
 }
 
