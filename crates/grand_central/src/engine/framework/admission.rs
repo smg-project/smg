@@ -1735,7 +1735,7 @@ impl Drop for Member {
 
 type Key = (WorkerId, u16);
 
-/// Panic payloads caught under `kept`; declare before the `kept` guard so destructors run unlocked.
+/// Panic payloads caught under an admission lock; declare before the lock guard to run unlocked.
 #[derive(Default)]
 pub(crate) struct DeferredPayloads {
     pub(super) payloads: Vec<Box<dyn Any + Send>>,
@@ -1756,7 +1756,8 @@ thread_local! {
     static LOAD_PAYS: RefCell<Vec<Box<dyn Any + Send>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Defers `Worker::load` panic payloads caught under `kept`; declare before `kept.lock()`.
+/// Defers `Worker::load` panic payloads caught under `kept`, `Tickets::file`, or `shard.listed`;
+/// declare before acquiring the lock. Nesting defers drops until the outermost guard ends.
 pub(crate) struct LoadDefer<'a> {
     active: bool,
     sink: &'a mut DeferredPayloads,

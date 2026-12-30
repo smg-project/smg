@@ -10427,3 +10427,736 @@ async fn requeue_wake_defers_reentrant_load_panic_destructor_past_file_lock() {
     engine.give_up(t_high, ReleaseReason::ClientGone);
     drop((g1, g3));
 }
+
+struct ReentrantGiveUp {
+    engine: &'static InProcess,
+    other: Ticket,
+    dropped_unlocked: Arc<AtomicBool>,
+    saw_locked: Arc<AtomicBool>,
+}
+
+impl Drop for ReentrantGiveUp {
+    fn drop(&mut self) {
+        if self.engine.tickets.file_locked() {
+            self.saw_locked.store(true, Ordering::SeqCst);
+            return;
+        }
+        self.engine.give_up(self.other, ReleaseReason::ClientGone);
+        self.dropped_unlocked.store(true, Ordering::SeqCst);
+    }
+}
+
+fn open_first_fit_in_flight_bed(
+    gen_num: u64,
+    preempt: bool,
+) -> (
+    &'static InProcess,
+    PublishedList,
+    Placement<'static>,
+    Vec<Ticket>,
+) {
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "candidate.in_flight", "multiplier": 10.0 },
+            ],
+        }]
+    });
+    let low_q = json!({
+        "priority": -100,
+        "size": 4,
+        "timeout_ms": 600_000,
+    });
+    let mid_q = json!({
+        "priority": -50,
+        "size": 4,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    });
+    let mut main_q = json!({
+        "priority": -10,
+        "size": 6,
+        "timeout_ms": 600_000,
+        "starvation_threshold_ms": 599_999,
+        "order": "first-fit",
+    });
+    if preempt {
+        main_q["can_preempt"] = json!(true);
+    }
+    let queues = json!([low_q, mid_q, main_q]);
+    let doc = queued(
+        holding(stock("round_robin"), gen_num, load_limits, 8),
+        queues,
+    );
+    let engine = counting_hosted(&doc);
+    let members = PublishedList::new(pool(1));
+    let ids = [7_u32; 100];
+    let place_tok = |priority: i32, tokens: usize| {
+        let mut p = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+            .expect("room");
+        p.sent(Side::Single);
+        p
+    };
+    // 50 sent + 10 in_flight each => 120 >= 100 (full) so tickets wait.
+    let kept = place_tok(0, 50);
+    let dropped = place_tok(0, 50);
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let Err(Unplaced::Held(t)) = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..50]),
+                    ..Prompt::NONE
+                },
+                ..request(-10, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(|_| ())
+        else {
+            panic!("50-token ticket must wait while worker is full");
+        };
+        held.push(t);
+    }
+    // Dropping half leaves 60/100 (open, free == 1) while 60 + 60 > 100 keeps tickets waiting.
+    drop(dropped);
+    (engine, members, kept, held)
+}
+
+fn assert_wake_or_sweep_defers_load_panic(mode: &str) {
+    let (engine, _members, kept, held) = open_first_fit_in_flight_bed(1, false);
+    let [t1, t_other, t_extra] = [held[0], held[1], held[2]];
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+    let now = Instant::now();
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let dropped_cb = Arc::clone(&dropped_unlocked);
+    let saw_locked_cb = Arc::clone(&saw_locked);
+    let hook = on_worker_load(move |_| {
+        if engine.tickets.file_locked() && armed_cb.swap(false, Ordering::SeqCst) {
+            panic_any(ReentrantGiveUp {
+                engine,
+                other: t_other,
+                dropped_unlocked: Arc::clone(&dropped_cb),
+                saw_locked: Arc::clone(&saw_locked_cb),
+            });
+        }
+    });
+    match mode {
+        "reported" => engine.tickets.reported(&*doc, now),
+        "woken" => engine.tickets.woken(&*doc, now),
+        "wake_one" => engine.tickets.wake_one((&room, MODEL), &*doc, now),
+        "sweep" => engine.tickets.sweep(&*doc, now),
+        other => panic!("unexpected mode {other}"),
+    }
+    drop(hook);
+    assert!(
+        !saw_locked.load(Ordering::SeqCst),
+        "{mode}: load-panic payload dropped while Tickets::file was still locked"
+    );
+    assert!(
+        dropped_unlocked.load(Ordering::SeqCst),
+        "{mode}: reentrant GiveUp destructor must run after unlock"
+    );
+    assert!(
+        engine.tickets.waiter(t_other.id).is_none(),
+        "{mode}: reentrant give_up must have removed t_other"
+    );
+    engine.give_up(t1, ReleaseReason::ClientGone);
+    engine.give_up(t_extra, ReleaseReason::ClientGone);
+    drop(kept);
+}
+
+#[test]
+fn reported_defers_reentrant_load_panic_past_file_lock() {
+    assert_wake_or_sweep_defers_load_panic("reported");
+}
+
+#[test]
+fn woken_defers_reentrant_load_panic_past_file_lock() {
+    assert_wake_or_sweep_defers_load_panic("woken");
+}
+
+#[test]
+fn wake_deferred_orders_defers_reentrant_load_panic_past_file_lock() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "candidate.in_flight", "multiplier": 10.0 },
+            ],
+        }]
+    });
+    let queues = json!([
+        {
+            "priority": -50,
+            "size": 6,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "first-fit",
+        },
+        {
+            "priority": -10,
+            "size": 6,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "first-fit",
+        },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&doc);
+    let members = PublishedList::new(pool(2));
+    let ids = [7_u32; 100];
+    let place_on = |at: usize, priority: i32, tokens: usize| {
+        let on_one = |worker: &dyn Worker| worker.url() == url(at);
+        let mut p = engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                admits: Some(&on_one),
+                ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+            .expect("room");
+        p.sent(Side::Single);
+        p
+    };
+    let ask = |priority: i32, tokens: usize, ticket: Option<Ticket>| {
+        engine.place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..tokens]),
+                ..Prompt::NONE
+            },
+            ..request(priority, 0, ticket, WorkerLists::Single(members.lent()))
+        })
+    };
+    let kept = [place_on(0, 0, 50), place_on(1, 0, 50)];
+    let dropped = [place_on(0, 0, 50), place_on(1, 0, 50)];
+    let Err(Unplaced::Held(t_hi1)) = ask(-10, 10, None).map(|_| ()) else {
+        panic!("t_hi1 must wait");
+    };
+    let Err(Unplaced::Held(t_low1)) = ask(-50, 50, None).map(|_| ()) else {
+        panic!("t_low1 must wait");
+    };
+    let Err(Unplaced::Held(t_other)) = ask(-50, 50, None).map(|_| ()) else {
+        panic!("t_other must wait");
+    };
+    let doc_in_force = engine.in_force();
+    let room = Rooms::room(&*doc_in_force, "batch", MODEL, FIRST).expect("room");
+    // Reopen both workers at 60/100 without waking t_hi1 yet, so t_hi2 triggers fits_behind -> defer_order.
+    room.mark_unobservable_stale();
+    assert!(room.begin_unbook_hold());
+    drop(dropped);
+    let _ = room.end_unbook_hold_quiet();
+    let admitted = doc_in_force.spec.engine().admitted().expect("admitted");
+    let _ = admitted.recheck_unobservable_in_flight(&room);
+    let Err(Unplaced::Held(t_hi2)) = ask(-10, 10, None).map(|_| ()) else {
+        panic!("t_hi2 must file behind t_hi1 and trigger fits_behind");
+    };
+    let mut p_hi1 = ask(-10, 10, Some(t_hi1))
+        .map(Placement::kept)
+        .expect("t_hi1 turned");
+    p_hi1.sent(Side::Single);
+    let mut p_hi2 = ask(-10, 10, Some(t_hi2))
+        .map(Placement::kept)
+        .expect("t_hi2 turned");
+    p_hi2.sent(Side::Single);
+
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let dropped_cb = Arc::clone(&dropped_unlocked);
+    let saw_locked_cb = Arc::clone(&saw_locked);
+    let hook = on_worker_load(move |_| {
+        if engine.tickets.file_locked() && armed_cb.swap(false, Ordering::SeqCst) {
+            panic_any(ReentrantGiveUp {
+                engine,
+                other: t_other,
+                dropped_unlocked: Arc::clone(&dropped_cb),
+                saw_locked: Arc::clone(&saw_locked_cb),
+            });
+        }
+    });
+    engine.wake_tickets(Instant::now());
+    drop(hook);
+    assert!(
+        !saw_locked.load(Ordering::SeqCst),
+        "wake_deferred_orders: load-panic payload dropped while Tickets::file was still locked"
+    );
+    assert!(
+        dropped_unlocked.load(Ordering::SeqCst),
+        "wake_deferred_orders: reentrant GiveUp destructor must run after unlock"
+    );
+    assert!(
+        engine.tickets.waiter(t_other.id).is_none(),
+        "wake_deferred_orders: reentrant give_up must have removed t_other"
+    );
+    engine.give_up(t_low1, ReleaseReason::ClientGone);
+    drop((kept, p_hi1, p_hi2));
+}
+
+#[test]
+fn wake_one_defers_reentrant_load_panic_past_file_lock() {
+    assert_wake_or_sweep_defers_load_panic("wake_one");
+}
+
+#[test]
+fn sweep_defers_reentrant_load_panic_past_file_lock() {
+    assert_wake_or_sweep_defers_load_panic("sweep");
+}
+
+fn assert_release_defers_load_panic(mode: &str) {
+    let (engine, _members, kept, held) = open_first_fit_in_flight_bed(1, false);
+    let [t_leave, t_stay, t_other] = [held[0], held[1], held[2]];
+    let doc = engine.in_force();
+    let now = Instant::now();
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let dropped_cb = Arc::clone(&dropped_unlocked);
+    let saw_locked_cb = Arc::clone(&saw_locked);
+    let hook = on_worker_load(move |_| {
+        if engine.tickets.file_locked() && armed_cb.swap(false, Ordering::SeqCst) {
+            panic_any(ReentrantGiveUp {
+                engine,
+                other: t_other,
+                dropped_unlocked: Arc::clone(&dropped_cb),
+                saw_locked: Arc::clone(&saw_locked_cb),
+            });
+        }
+    });
+    match mode {
+        "give_up" => assert!(engine.tickets.give_up(t_leave.id, &*doc, now)),
+        "give_up_untaken" => assert!(engine.tickets.give_up_untaken(t_leave.id, &*doc, now)),
+        "waited" => {
+            let _ = engine.tickets.waited(t_leave.id, &*doc, now);
+        }
+        other => panic!("unexpected mode {other}"),
+    }
+    drop(hook);
+    assert!(
+        !saw_locked.load(Ordering::SeqCst),
+        "{mode}: load-panic payload dropped while Tickets::file was still locked"
+    );
+    assert!(
+        dropped_unlocked.load(Ordering::SeqCst),
+        "{mode}: reentrant GiveUp destructor must run after unlock"
+    );
+    assert!(
+        engine.tickets.waiter(t_other.id).is_none(),
+        "{mode}: reentrant give_up must have removed t_other"
+    );
+    engine.give_up(t_stay, ReleaseReason::ClientGone);
+    drop(kept);
+}
+
+#[test]
+fn give_up_defers_reentrant_load_panic_past_file_lock() {
+    assert_release_defers_load_panic("give_up");
+}
+
+#[test]
+fn give_up_untaken_defers_reentrant_load_panic_past_file_lock() {
+    assert_release_defers_load_panic("give_up_untaken");
+}
+
+#[test]
+fn waited_defers_reentrant_load_panic_past_file_lock() {
+    assert_release_defers_load_panic("waited");
+}
+
+#[test]
+fn handed_defers_reentrant_load_panic_past_file_lock() {
+    let load_limits = json!({
+        "single": [{
+            "limit": 100,
+            "metrics": [
+                { "name": "sent.tokens", "multiplier": 1.0 },
+                { "name": "candidate.in_flight", "multiplier": 10.0 },
+            ],
+        }]
+    });
+    let queues = json!([
+        {
+            "priority": -100,
+            "size": 4,
+            "timeout_ms": 600_000,
+            "preemptible": "before_first_byte",
+        },
+        {
+            "priority": -10,
+            "size": 6,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "first-fit",
+            "can_preempt": true,
+        },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&doc);
+    let members = PublishedList::new(pool(1));
+    let ids = [7_u32; 100];
+    let mut unheld = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..50]),
+                ..Prompt::NONE
+            },
+            ..request(0, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(Placement::kept)
+        .expect("room");
+    unheld.sent(Side::Single);
+    let (victim, wait) = engine.preemptible(|| {
+        engine
+            .place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..50]),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, None, WorkerLists::Single(members.lent()))
+            })
+            .map(Placement::kept)
+    });
+    let mut victim = victim.expect("room");
+    victim.sent(Side::Single);
+    let _wait = wait.expect("listed");
+    // 30 sent + 10 in_flight fits beside 60/100 once the 50-token victim leaves.
+    let Err(Unplaced::Held(t1)) = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..30]),
+                ..Prompt::NONE
+            },
+            ..request(-10, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(|_| ())
+    else {
+        panic!("t1 must wait and evict victim");
+    };
+    let Err(Unplaced::Held(t_other)) = engine
+        .place(&PlaceRequest {
+            prompt: Prompt {
+                tokens: Some(&ids[..30]),
+                ..Prompt::NONE
+            },
+            ..request(-10, 0, None, WorkerLists::Single(members.lent()))
+        })
+        .map(|_| ())
+    else {
+        panic!("t_other must wait");
+    };
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let dropped_cb = Arc::clone(&dropped_unlocked);
+    let saw_locked_cb = Arc::clone(&saw_locked);
+    let hook = on_worker_load(move |_| {
+        if engine.tickets.file_locked() && armed_cb.swap(false, Ordering::SeqCst) {
+            panic_any(ReentrantGiveUp {
+                engine,
+                other: t_other,
+                dropped_unlocked: Arc::clone(&dropped_cb),
+                saw_locked: Arc::clone(&saw_locked_cb),
+            });
+        }
+    });
+    drop(victim);
+    drop(hook);
+    assert!(
+        !saw_locked.load(Ordering::SeqCst),
+        "handed: load-panic payload dropped while Tickets::file was still locked"
+    );
+    assert!(
+        dropped_unlocked.load(Ordering::SeqCst),
+        "handed: reentrant GiveUp destructor must run after unlock"
+    );
+    assert!(engine.tickets.waiter(t_other.id).is_none());
+    engine.give_up(t1, ReleaseReason::ClientGone);
+    drop(unheld);
+}
+
+#[test]
+fn filed_back_defers_reentrant_load_panic_past_file_lock() {
+    use crate::engine::{
+        framework::admission::{put_out::Carried, Part},
+        in_process::tickets::PutBack,
+    };
+
+    let (engine, _members, kept, held) = open_first_fit_in_flight_bed(1, false);
+    let [t_back, t_other, t_extra] = [held[0], held[1], held[2]];
+    let doc = engine.in_force();
+    let room = Rooms::room(&*doc, "batch", MODEL, FIRST).expect("room");
+    let back = PutBack {
+        room: &room,
+        lent: Some(&*room),
+        model: MODEL,
+        band: -10,
+        part: Part::default(),
+        pools: FIRST,
+        carried: Carried::default(),
+    };
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let dropped_cb = Arc::clone(&dropped_unlocked);
+    let saw_locked_cb = Arc::clone(&saw_locked);
+    let hook = on_worker_load(move |_| {
+        if engine.tickets.file_locked() && armed_cb.swap(false, Ordering::SeqCst) {
+            panic_any(ReentrantGiveUp {
+                engine,
+                other: t_other,
+                dropped_unlocked: Arc::clone(&dropped_cb),
+                saw_locked: Arc::clone(&saw_locked_cb),
+            });
+        }
+    });
+    engine
+        .tickets
+        .filed_back(t_back.id, &back, &*doc, Instant::now());
+    drop(hook);
+    assert!(
+        !saw_locked.load(Ordering::SeqCst),
+        "filed_back: load-panic payload dropped while Tickets::file was still locked"
+    );
+    assert!(
+        dropped_unlocked.load(Ordering::SeqCst),
+        "filed_back: reentrant GiveUp destructor must run after unlock"
+    );
+    assert!(engine.tickets.waiter(t_other.id).is_none());
+    engine.give_up(t_back, ReleaseReason::ClientGone);
+    engine.give_up(t_extra, ReleaseReason::ClientGone);
+    drop(kept);
+}
+
+#[test]
+fn pushing_applied_defers_reentrant_load_panic_past_file_lock() {
+    let (engine, _members, kept, held) = open_first_fit_in_flight_bed(1, false);
+    let [t1, t_other, t_extra] = [held[0], held[1], held[2]];
+    let doc = engine.in_force();
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let saw_locked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+    let armed_cb = Arc::clone(&armed);
+    let dropped_cb = Arc::clone(&dropped_unlocked);
+    let saw_locked_cb = Arc::clone(&saw_locked);
+    let hook = on_worker_load(move |_| {
+        if engine.tickets.file_locked() && armed_cb.swap(false, Ordering::SeqCst) {
+            panic_any(ReentrantGiveUp {
+                engine,
+                other: t_other,
+                dropped_unlocked: Arc::clone(&dropped_cb),
+                saw_locked: Arc::clone(&saw_locked_cb),
+            });
+        }
+    });
+    let push = engine.tickets.pushing();
+    let _wakes = push.applied(&*doc, Instant::now());
+    drop(hook);
+    assert!(
+        !saw_locked.load(Ordering::SeqCst),
+        "applied: load-panic payload dropped while Tickets::file was still locked"
+    );
+    assert!(
+        dropped_unlocked.load(Ordering::SeqCst),
+        "applied: reentrant GiveUp destructor must run after unlock"
+    );
+    assert!(engine.tickets.waiter(t_other.id).is_none());
+    engine.give_up(t1, ReleaseReason::ClientGone);
+    engine.give_up(t_extra, ReleaseReason::ClientGone);
+    drop(kept);
+}
+
+fn assert_listed_load_panic_deferred(mode: &str) {
+    use crate::engine::framework::admission::{DeferredPayloads, LoadDefer, Part, FIRST};
+
+    struct ReentrantSweep {
+        engine: &'static InProcess,
+        room: Arc<LoadLimits>,
+        saw_listed_locked: Arc<AtomicBool>,
+        saw_file_locked: Arc<AtomicBool>,
+        dropped_unlocked: Arc<AtomicBool>,
+    }
+    impl Drop for ReentrantSweep {
+        fn drop(&mut self) {
+            if self.room.listed_locked() {
+                self.saw_listed_locked.store(true, Ordering::SeqCst);
+                return;
+            }
+            if self.engine.tickets.file_locked() {
+                self.saw_file_locked.store(true, Ordering::SeqCst);
+                return;
+            }
+            let _ = self.engine.admitted_swept(Instant::now());
+            self.dropped_unlocked.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let load_limits = json!({
+        "single": [{
+            "limit": 2,
+            "metrics": [{ "name": "candidate.in_flight" }],
+        }],
+    });
+    let queues = json!([
+        {
+            "priority": -100,
+            "size": 4,
+            "timeout_ms": 600_000,
+            "preemptible": "before_first_byte",
+        },
+        {
+            "priority": -10,
+            "size": 4,
+            "timeout_ms": 600_000,
+            "starvation_threshold_ms": 599_999,
+            "order": "first-fit",
+            "can_preempt": true,
+        },
+    ]);
+    let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+    let engine = counting_hosted(&doc);
+    let members = PublishedList::new(pool(1));
+    let victims: Vec<_> = (0..2)
+        .map(|_| {
+            let (p, wait) = engine.preemptible(|| {
+                engine
+                    .place(&request(-100, 0, None, WorkerLists::Single(members.lent())))
+                    .map(Placement::kept)
+            });
+            (placed_guard(p.expect("room")), wait.expect("victim listed"))
+        })
+        .collect();
+    let doc_in_force = engine.in_force();
+    let room = Rooms::room(&*doc_in_force, "batch", MODEL, FIRST).expect("room");
+
+    let saw_listed = Arc::new(AtomicBool::new(false));
+    let saw_file = Arc::new(AtomicBool::new(false));
+    let dropped_unlocked = Arc::new(AtomicBool::new(false));
+    let armed = Arc::new(AtomicBool::new(true));
+
+    let make_hook = |room: Arc<LoadLimits>,
+                     armed: Arc<AtomicBool>,
+                     saw_listed: Arc<AtomicBool>,
+                     saw_file: Arc<AtomicBool>,
+                     dropped_unlocked: Arc<AtomicBool>| {
+        on_worker_load(move |_| {
+            if room.listed_locked() && armed.swap(false, Ordering::SeqCst) {
+                panic_any(ReentrantSweep {
+                    engine,
+                    room: Arc::clone(&room),
+                    saw_listed_locked: Arc::clone(&saw_listed),
+                    saw_file_locked: Arc::clone(&saw_file),
+                    dropped_unlocked: Arc::clone(&dropped_unlocked),
+                });
+            }
+        })
+    };
+
+    if mode == "direct" {
+        let hook = make_hook(
+            Arc::clone(&room),
+            Arc::clone(&armed),
+            Arc::clone(&saw_listed),
+            Arc::clone(&saw_file),
+            Arc::clone(&dropped_unlocked),
+        );
+        let _ = room.put_out_checked((-10, false), Some((Part::default(), FIRST)), true);
+        drop(hook);
+    } else if mode == "nested" {
+        let hook = make_hook(
+            Arc::clone(&room),
+            Arc::clone(&armed),
+            Arc::clone(&saw_listed),
+            Arc::clone(&saw_file),
+            Arc::clone(&dropped_unlocked),
+        );
+        let mut outer = DeferredPayloads::default();
+        {
+            let _outer_guard = LoadDefer::enter(&mut outer);
+            let _ = room.put_out_checked((-10, false), Some((Part::default(), FIRST)), true);
+            assert!(
+                !dropped_unlocked.load(Ordering::SeqCst),
+                "nested: inner put_out_checked guard must not drop payload before outer guard ends"
+            );
+        }
+        drop(outer);
+        drop(hook);
+    } else {
+        // Hold unbooking across filing so the waiting head marks Seek::Deferred for seek_all.
+        room.mark_unobservable_stale();
+        assert!(room.begin_unbook_hold());
+        let Err(Unplaced::Held(t_high)) = engine
+            .place(&request(-10, 0, None, WorkerLists::Single(members.lent())))
+            .map(|_| ())
+        else {
+            panic!("{mode}: arrival must wait while worker is full");
+        };
+        let _ = room.end_unbook_hold_quiet();
+        let admitted = doc_in_force.spec.engine().admitted().expect("admitted");
+        let _ = admitted.recheck_unobservable_in_flight(&room);
+        let hook = make_hook(
+            Arc::clone(&room),
+            Arc::clone(&armed),
+            Arc::clone(&saw_listed),
+            Arc::clone(&saw_file),
+            Arc::clone(&dropped_unlocked),
+        );
+        if mode == "wake_orders_seek_all" {
+            engine.tickets.reported(&*doc_in_force, Instant::now());
+        } else {
+            engine.tickets.sweep(&*doc_in_force, Instant::now());
+        }
+        drop(hook);
+        engine.give_up(t_high, ReleaseReason::ClientGone);
+    }
+
+    assert!(
+        !saw_listed.load(Ordering::SeqCst),
+        "{mode}: victim load-panic payload dropped while shard.listed was still locked"
+    );
+    assert!(
+        !saw_file.load(Ordering::SeqCst),
+        "{mode}: victim load-panic payload dropped while Tickets::file was still locked"
+    );
+    assert!(
+        dropped_unlocked.load(Ordering::SeqCst),
+        "{mode}: reentrant ReentrantSweep destructor must have run after locks released"
+    );
+    drop(victims);
+}
+
+#[test]
+fn put_out_checked_defers_reentrant_load_panic_past_listed_lock() {
+    assert_listed_load_panic_deferred("direct");
+    assert_listed_load_panic_deferred("nested");
+}
+
+#[test]
+fn wake_orders_seek_all_defers_reentrant_load_panic_past_listed_lock() {
+    assert_listed_load_panic_deferred("wake_orders_seek_all");
+}
+
+#[test]
+fn sweep_seek_all_defers_reentrant_load_panic_past_listed_lock() {
+    assert_listed_load_panic_deferred("sweep_seek_all");
+}
