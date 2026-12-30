@@ -287,9 +287,10 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   With `fast=prod` and `prod=MiniMax-M3` configured, `fast` selected the MiniMax profile or the
   default one by the order of the two. It selects the default one.
 - `responses::from_turn_boundary` keeps waiting calls (with their turn's reasoning and assistant
-  text, including across non-rendering hosted items such as `web_search_call`) when they stand
-  directly ahead of a hosted `mcp_call` or an answered sibling call in the same mixed turn. Pure
-  client turns and standalone hosted calls keep their previous boundary behavior.
+  text, including across non-rendering hosted items such as `web_search_call`, `tool_search_call`,
+  and a `tool_search_output` without a `call_id`) when they stand directly ahead of a hosted
+  `mcp_call`, `web_search_call`, or an answered sibling call in the same mixed turn. Pure client
+  turns and standalone hosted calls keep their previous boundary behavior.
 - A function declared as a member of a Responses namespace is held to the two rules a top-level
   function is held to. `parameters` that are not a JSON object are refused (`400`, `error.code`
   `invalid_type`, `Invalid type for 'tools[0].tools[1].parameters': expected an object, but got a

@@ -7773,11 +7773,19 @@ pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseIn
             walk -= 1;
             waiting |= tool_call_id(&items[walk]).is_some();
         }
-        let has_mcp = items[walk..]
+        // Gate on a hosted call so pure client turns keep their boundary (an abandoned sibling
+        // ahead of an answered call would otherwise turn into a prefix-order refusal).
+        let has_hosted = items[walk..]
             .iter()
             .take_while(|item| is_mixed_turn_item(item))
-            .any(|item| matches!(item, ResponseInputOutputItem::McpCall { .. }));
-        Some(if waiting && has_mcp { walk } else { first })
+            .any(|item| {
+                matches!(
+                    item,
+                    ResponseInputOutputItem::McpCall { .. }
+                        | ResponseInputOutputItem::WebSearchCall { .. }
+                )
+            });
+        Some(if waiting && has_hosted { walk } else { first })
     });
     let Some(boundary) = boundary else {
         return items;
@@ -7814,6 +7822,7 @@ fn is_mixed_turn_item(item: &ResponseInputOutputItem) -> bool {
         } => false,
         I::McpCall { .. } | I::Reasoning { .. } | I::WebSearchCall { .. } => true,
         I::ToolSearchCall { .. } | I::McpListTools { .. } => true,
+        I::ToolSearchOutput { call_id, .. } => call_id.as_deref().is_none_or(str::is_empty),
         I::McpApprovalRequest { .. } | I::AdditionalTools { .. } => true,
         I::Message { role, .. } | I::SimpleInputMessage { role, .. } => role == "assistant",
         _ => tool_call_id(item).is_some(),
@@ -9924,6 +9933,66 @@ mod tests {
     }
 
     #[test]
+    fn from_turn_boundary_keeps_waiting_call_across_tool_search_without_call_id() {
+        let with_tool_search = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "tool_search_call", "id": "tsc_1", "arguments": {}, "execution": "server"},
+            {"type": "tool_search_output", "id": "tso_1", "execution": "server", "tools": []},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(with_tool_search)),
+            [
+                "function_call",
+                "tool_search_call",
+                "tool_search_output",
+                "mcp_call"
+            ]
+        );
+
+        let with_earlier_search_output = items(serde_json::json!([
+            {"type": "function_call", "call_id": "stale_orphan", "name": "old",
+             "arguments": "{}", "status": "completed"},
+            {"type": "tool_search_output", "id": "tso_0", "call_id": "ts_gone",
+             "execution": "client", "tools": []},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(with_earlier_search_output)),
+            ["function_call", "mcp_call"]
+        );
+    }
+
+    #[test]
+    fn from_turn_boundary_keeps_waiting_sibling_beside_web_search_call() {
+        let with_web_search = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "call_id": "call_b", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed",
+             "action": {"type": "search", "query": "rust"}},
+            {"type": "function_call_output", "call_id": "call_b", "output": "2"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(with_web_search)),
+            [
+                "function_call",
+                "function_call",
+                "web_search_call",
+                "function_call_output"
+            ]
+        );
+    }
+
+    #[test]
     fn from_turn_boundary_leaves_pure_client_and_standalone_hosted_windows_unchanged() {
         let pure_client_abandoned = items(serde_json::json!([
             {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
@@ -9938,18 +10007,17 @@ mod tests {
             ["function_call", "function_call_output"]
         );
 
-        let pure_client_with_web_search = items(serde_json::json!([
+        let pure_client_with_list_tools = items(serde_json::json!([
             {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
             {"type": "function_call", "call_id": "call_a", "name": "calc",
              "arguments": "{}", "status": "completed"},
-            {"type": "web_search_call", "id": "ws_1", "status": "completed",
-             "action": {"type": "search", "query": "rust"}},
+            {"type": "mcp_list_tools", "id": "ml_1", "server_label": "docs", "tools": []},
             {"type": "function_call", "call_id": "call_b", "name": "calc",
              "arguments": "{}", "status": "completed"},
             {"type": "function_call_output", "call_id": "call_b", "output": "2"},
         ]));
         assert_eq!(
-            kinds(&from_turn_boundary(pure_client_with_web_search)),
+            kinds(&from_turn_boundary(pure_client_with_list_tools)),
             ["function_call", "function_call_output"]
         );
 

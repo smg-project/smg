@@ -1320,6 +1320,84 @@ async fn a_cut_window_with_no_user_message_starts_at_a_call_with_its_output() {
 }
 
 #[tokio::test]
+async fn a_cut_window_inside_a_mixed_turn_keeps_its_waiting_client_calls() {
+    let raw_row = |item_type: &str, content: Value| NewConversationItem {
+        id: None,
+        response_id: None,
+        item_type: item_type.to_string(),
+        role: None,
+        content,
+        status: Some("completed".to_string()),
+        tenant: None,
+    };
+    let mcp_row = |id: &str| {
+        raw_row(
+            "mcp_call",
+            json!({
+                "type": "mcp_call", "id": id, "name": "search", "server_label": "docs",
+                "arguments": "{}", "output": "found", "status": "completed"
+            }),
+        )
+    };
+    // Plain mixed turn at the start of the 100-item cut window survives deserialization, `replays`,
+    // `from_turn_boundary`, and post-cut cleanup.
+    let stores_plain = Stores::with_conversation().await;
+    let mut rows = vec![message_row(1), call_row("call_0"), output_row("call_0")];
+    rows.push(reasoning_row(1));
+    rows.push(call_row("call_wait"));
+    rows.push(mcp_row("mcp_1"));
+    for step in 2..=33 {
+        rows.push(reasoning_row(step));
+        rows.push(call_row(&format!("call_{step}")));
+        rows.push(output_row(&format!("call_{step}")));
+    }
+    link_rows(&stores_plain, rows).await;
+    let plain_kinds = shape(&replayed_items(&stores_plain, "go on").await);
+    assert_eq!(
+        &plain_kinds[..3],
+        ["reasoning", "function_call:call_wait", "mcp_call"],
+        "{plain_kinds:?}"
+    );
+    assert!(
+        !plain_kinds.contains(&"function_call_output:call_0".to_string()),
+        "{plain_kinds:?}"
+    );
+
+    // Mixed turn with server-side tool_search_call + tool_search_output (no call_id) before mcp_call.
+    let stores_search = Stores::with_conversation().await;
+    let mut rows = vec![message_row(1), call_row("call_0"), output_row("call_0")];
+    rows.push(reasoning_row(1));
+    rows.push(call_row("call_wait"));
+    rows.push(raw_row(
+        "tool_search_call",
+        json!({"type": "tool_search_call", "id": "tsc_1", "arguments": {}, "execution": "server"}),
+    ));
+    rows.push(raw_row(
+        "tool_search_output",
+        json!({"type": "tool_search_output", "id": "tso_1", "execution": "server", "tools": []}),
+    ));
+    rows.push(mcp_row("mcp_1"));
+    for step in 2..=32 {
+        rows.push(reasoning_row(step));
+        rows.push(call_row(&format!("call_{step}")));
+        rows.push(output_row(&format!("call_{step}")));
+    }
+    rows.push(reasoning_row(33));
+    assert_eq!(rows.len(), 102);
+    link_rows(&stores_search, rows).await;
+    let search_kinds = shape(&replayed_items(&stores_search, "go on").await);
+    assert_eq!(
+        &search_kinds[..3],
+        ["reasoning", "function_call:call_wait", "mcp_call"],
+        "{search_kinds:?}"
+    );
+    assert!(
+        !search_kinds.contains(&"function_call_output:call_0".to_string()),
+        "{search_kinds:?}"
+    );
+}
+
+#[tokio::test]
 async fn continuations_preserve_inline_additional_tools() {
     let stores = Stores::with_conversation().await;
     let turn_1_req: ResponsesRequest = serde_json::from_value(json!({
