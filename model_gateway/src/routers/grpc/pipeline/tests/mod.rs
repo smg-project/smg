@@ -2938,10 +2938,11 @@ async fn queued_requests_behind_a_failed_first_connect_cool_down_the_worker() {
     tokio::time::timeout(CASE_CAP, stock_entered.notified())
         .await
         .expect("stock leader enters dial");
-    let stock_waiter = tokio::spawn(async move { acquire_clients(&stock_sel, MODEL, false).await });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let mut stock_waiter = std::pin::pin!(acquire_clients(&stock_sel, MODEL, false));
+    assert!(
+        futures::poll!(stock_waiter.as_mut()).is_pending(),
+        "stock waiter must queue on the worker's cell before release"
+    );
     stock_release.notify_one();
     let leader_err = tokio::time::timeout(CASE_CAP, stock_leader)
         .await
@@ -2956,7 +2957,6 @@ async fn queued_requests_behind_a_failed_first_connect_cool_down_the_worker() {
     let resp = tokio::time::timeout(CASE_CAP, stock_waiter)
         .await
         .expect("stock waiter finishes")
-        .expect("stock waiter join")
         .err()
         .expect("stock waiter must fail with 503");
     assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
@@ -3009,10 +3009,11 @@ async fn queued_requests_behind_a_failed_first_connect_cool_down_the_worker() {
     tokio::time::timeout(CASE_CAP, entered.notified())
         .await
         .expect("fronted leader reaches back health ask");
-    let waiter = tokio::spawn(async move { acquire_clients(&fronted_sel, MODEL, false).await });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let mut waiter = std::pin::pin!(acquire_clients(&fronted_sel, MODEL, false));
+    assert!(
+        futures::poll!(waiter.as_mut()).is_pending(),
+        "fronted waiter must queue on Fronted::make before release"
+    );
     release.notify_one();
     let e1 = tokio::time::timeout(CASE_CAP, leader)
         .await
@@ -3027,7 +3028,6 @@ async fn queued_requests_behind_a_failed_first_connect_cool_down_the_worker() {
     let w_resp = tokio::time::timeout(CASE_CAP, waiter)
         .await
         .expect("fronted waiter finishes")
-        .expect("fronted waiter join")
         .err()
         .expect("queued waiter must fail with 503");
     assert_eq!(w_resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
