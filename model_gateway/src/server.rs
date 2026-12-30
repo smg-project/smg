@@ -1190,6 +1190,8 @@ pub struct ServerConfig {
     pub shutdown_settle_secs: Option<u64>,
     pub control_plane_auth: Option<smg_auth::ControlPlaneAuthConfig>,
     pub mesh_server_config: Option<MeshServerConfig>,
+    /// The mesh's join peers given as `host:port`, beside `init_peers` of `mesh_server_config`.
+    pub mesh_peer_names: Vec<String>,
     /// `None` means the default (0.0.0.0, auto-detect candidate IP).
     pub webrtc_bind_addr: Option<std::net::IpAddr>,
     /// host:port; defaults to `stun.l.google.com:19302`; `"none"` disables.
@@ -1227,6 +1229,7 @@ impl ServerConfig {
             shutdown_settle_secs: None,
             control_plane_auth: None,
             mesh_server_config: None,
+            mesh_peer_names: Vec::new(),
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             secret_sources: Default::default(),
@@ -2766,7 +2769,9 @@ async fn startup_with_inner(
     // for an unregistered prefix would merge with the wrong last-writer-wins semantics.
     let (mesh_server, mesh_handler) = match &config.mesh_server_config {
         Some(mesh_server_config) => {
-            let (server, handler) = MeshServerBuilder::from(mesh_server_config).build();
+            let (server, handler) = MeshServerBuilder::from(mesh_server_config)
+                .with_init_peer_names(config.mesh_peer_names.clone())
+                .build();
             (Some(server), Some(Arc::new(handler)))
         }
         None => (None, None),
