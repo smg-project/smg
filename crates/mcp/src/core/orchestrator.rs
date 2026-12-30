@@ -544,24 +544,28 @@ fn sse_unsupported(server_name: &str) -> McpError {
     ))
 }
 
-/// Returns `label` when it starts with an ASCII letter and contains only ASCII letters, digits,
-/// `-`, and `_`; returns `"unnamed"` otherwise.
+// Long enough for host-like names, short enough to mask signed tokens (68+ bytes) and long keys.
+const MAX_LABEL_LEN: usize = 64;
+
+/// Request-supplied label for logs and errors: kept when <= `MAX_LABEL_LEN` bytes, starting with
+/// an ASCII letter and using only ASCII letters, digits, `-`, and `_`; else `"unnamed"`.
 pub fn printable_label(label: &str) -> &str {
     let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if label.starts_with(|c: char| c.is_ascii_alphabetic()) && label.chars().all(plain) {
+    if label.len() <= MAX_LABEL_LEN
+        && label.starts_with(|c: char| c.is_ascii_alphabetic())
+        && label.chars().all(plain)
+    {
         label
     } else {
         "unnamed"
     }
 }
 
-const MAX_CONFIGURED_LABEL_LEN: usize = 64;
-
-/// Returns `label` when it is non-empty, at most `MAX_CONFIGURED_LABEL_LEN` bytes, and contains
-/// only ASCII letters, digits, `.`, `-`, and `_`; returns `"unnamed"` otherwise.
+/// Configured server name for tool-listing logs; request labels must use [`printable_label`].
+/// Kept for 1..=`MAX_LABEL_LEN` ASCII letters, digits, `.`, `-`, and `_`; else `"unnamed"`.
 fn configured_label(label: &str) -> &str {
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
-    if !label.is_empty() && label.len() <= MAX_CONFIGURED_LABEL_LEN && label.chars().all(plain) {
+    if !label.is_empty() && label.len() <= MAX_LABEL_LEN && label.chars().all(plain) {
         label
     } else {
         "unnamed"

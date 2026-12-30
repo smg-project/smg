@@ -1430,6 +1430,7 @@ async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words
     let denies = answering(401, DENIED, false).await;
     let errs = answering(200, RPC_ERROR, false).await;
     let (orchestrator, format_registry) = create_test_orchestrator_no_builtin().await;
+    let long_key = format!("sk-{}", "a".repeat(64));
 
     let mut missing = Vec::new();
     for (label, url, warning) in [
@@ -1478,6 +1479,11 @@ async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words
             "https://sse.example.com: Transport error: server 'unnamed'".to_string(),
         ),
         (
+            long_key.as_str(),
+            Some("https://long-key.example.com/sse".to_string()),
+            "https://long-key.example.com: Transport error: server 'unnamed'".to_string(),
+        ),
+        (
             "tools",
             Some("https://user:s3cret/@mcp.example.com/mcp".to_string()),
             "Ignoring malformed MCP server_url: invalid port number".to_string(),
@@ -1509,6 +1515,7 @@ async fn no_warning_of_an_unbound_server_shows_a_credential_or_the_servers_words
     assert!(missing.is_empty(), "not logged: {missing:#?}");
     assert!(!logs_contain("s3cret"));
     assert!(!logs_contain("mF_9.B5f-4.1JqM"));
+    assert!(!logs_contain(&long_key));
 }
 
 #[tracing_test::traced_test]
