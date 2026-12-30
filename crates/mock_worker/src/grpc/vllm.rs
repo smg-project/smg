@@ -1407,6 +1407,16 @@ mod tests {
                     assert_eq!(done.kv_transfer_params, None, "{id}");
                 }
             }
+            if role == Some(Role::Decode) {
+                let mut req = request("vw-obj-over-emptied-legacy", &[1, 2, 3], false);
+                req.kv_transfer_params_json = Some("{}".to_string());
+                req.kv_transfer_params = Some(vllm::KvTransferParams::default());
+                let frames = read_frames(&worker, req).await;
+                assert!(
+                    !frames.is_empty(),
+                    "valid JSON takes precedence over an emptied legacy pair"
+                );
+            }
         }
     }
 
