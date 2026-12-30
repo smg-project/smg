@@ -1004,7 +1004,7 @@ impl Router {
             .collect()
     }
 
-    /// The join peers of `mesh_peer_urls`, each an `ip:port`. The binary's
+    /// The join peers of `mesh_peer_urls` given as an `ip:port`. The binary's
     /// flag takes the entries space- or comma-separated (clap splits the
     /// list); the Python launcher hands each argument through as typed, so
     /// the comma list is split here for both. An empty entry (an empty
@@ -1017,17 +1017,27 @@ impl Router {
         entries
             .iter()
             .flat_map(|entry| entry.split(','))
+            .filter(|url| !config::is_mesh_peer_name(url))
             .map(|url| {
                 if url.trim().is_empty() {
                     return Err(String::from(
                         "Invalid mesh peer URL '': an entry of mesh_peer_urls is empty; \
-                         every entry is an ip:port",
+                         every entry is an ip:port or a host:port",
                     ));
                 }
-                url.parse::<std::net::SocketAddr>()
-                    .map_err(|e| format!("Invalid mesh peer URL '{url}': {e}"))
+                let peer = url.parse::<std::net::SocketAddr>().ok();
+                peer.filter(|peer| peer.port() != 0).ok_or_else(|| {
+                    format!("Invalid mesh peer URL '{url}': expected ip:port or host:port")
+                })
             })
             .collect()
+    }
+
+    /// The other join peers, each a `host:port`.
+    fn mesh_peer_names(entries: &[String]) -> Vec<String> {
+        let urls = entries.iter().flat_map(|entry| entry.split(','));
+        let names = urls.filter(|url| config::is_mesh_peer_name(url));
+        names.map(str::to_owned).collect()
     }
 
     fn parse_mesh_socket_addr(
@@ -2686,6 +2696,7 @@ impl Router {
             } else {
                 None
             },
+            mesh_peer_names: Self::mesh_peer_names(&self.mesh_peer_urls),
             webrtc_bind_addr,
             webrtc_stun_server: self.webrtc_stun_server.clone(),
             secret_sources: Self::secret_sources(
@@ -2713,14 +2724,8 @@ impl Router {
                 .map_err(pyo3::exceptions::PyRuntimeError::new_err);
         }
 
-        let runtime = match server_config.router_config.runtime_worker_threads {
-            Some(threads) => tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(threads)
-                .enable_all()
-                .build(),
-            None => tokio::runtime::Runtime::new(),
-        }
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let runtime = server::build_runtime(server_config.router_config.runtime_worker_threads)
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
         py.detach(|| {
             runtime.block_on(async move {
@@ -3148,6 +3153,12 @@ mod tests {
             .expect("a comma list");
         assert_eq!(separate, comma);
         assert_eq!(separate.len(), 2);
+        let named = ["smg-1.smg:1,10.0.0.2:2".to_string()];
+        assert_eq!(
+            Router::parse_mesh_peer_urls(&named),
+            Ok(vec!["10.0.0.2:2".parse().unwrap()])
+        );
+        assert_eq!(Router::mesh_peer_names(&named), ["smg-1.smg:1"]);
         for bad in [
             vec![String::new()],
             vec!["10.0.0.1:1,".to_string()],

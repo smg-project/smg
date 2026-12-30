@@ -485,6 +485,431 @@ async fn publisher_incarnation_rides_every_stamped_suppressed_and_load_only_path
     assert_eq!(no_source.publisher_incarnation, INC);
 }
 
+/// Two ranks whose running counts a test moves, each move counted as a write.
+struct Counted {
+    running: [AtomicU64; 2],
+    /// A request of the first rank ends right behind its next read.
+    ends_at_read: AtomicBool,
+    asked: [AtomicU64; 2],
+    moved: LoadSignal,
+}
+
+impl Counted {
+    fn new(first: u64, second: u64) -> Arc<Self> {
+        Arc::new(Self {
+            running: [AtomicU64::new(first), AtomicU64::new(second)],
+            ends_at_read: AtomicBool::new(false),
+            asked: [AtomicU64::new(0), AtomicU64::new(0)],
+            moved: LoadSignal::default(),
+        })
+    }
+
+    fn runs(&self, rank: usize, running: u64) {
+        self.running[rank].store(running, Ordering::Relaxed);
+        self.moved.bump();
+    }
+
+    fn asked(&self) -> [u64; 2] {
+        [0, 1].map(|rank: usize| self.asked[rank].load(Ordering::Relaxed))
+    }
+
+    fn subscriber(self: &Arc<Self>, rx: broadcast::Receiver<Live>) -> Subscriber {
+        let relay = KvEventRelay::new(RelayConfig::for_publisher(
+            "tcp://127.0.0.1:1",
+            None,
+            "kv",
+            2,
+        ));
+        let (source, source_installed) = load_slot(Some(Arc::clone(self) as Arc<dyn LoadSource>));
+        Subscriber {
+            snapshot: SnapshotPhase::None,
+            replay: VecDeque::new(),
+            refilled: false,
+            pending_live: None,
+            rx,
+            generation: 0,
+            incarnation: 0,
+            sent: BTreeMap::new(),
+            ranks: vec![0, 1],
+            shared: Arc::clone(&relay.shared),
+            endpoint: "test".to_string(),
+            done: false,
+            source,
+            source_installed,
+            engine_closed: None,
+            engine_closed_checked: true,
+            records_before_first_batch: true,
+            load_tick: DEFAULT_LOAD_TICK,
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            heartbeat_backoff: DEFAULT_HEARTBEAT_BACKOFF,
+            clocks: vec![RankClock::new(), RankClock::new()],
+            subscribed_at: tokio::time::Instant::now(),
+            next_tick: None,
+            tick_sleep: None,
+            due: VecDeque::new(),
+            prefer_live: false,
+            sample: 0,
+            last_telemetry_at: BTreeMap::new(),
+            yield_before_next: false,
+            has_unstamped_buffered: false,
+        }
+    }
+}
+
+impl LoadSource for Counted {
+    fn load(&self, dp_rank: Option<i32>) -> Option<common::EngineLoad> {
+        let rank = usize::try_from(dp_rank?).ok()?;
+        self.asked[rank].fetch_add(1, Ordering::Relaxed);
+        let running = self.running[rank].load(Ordering::Relaxed);
+        if rank == 0 && self.ends_at_read.swap(false, Ordering::Relaxed) {
+            self.runs(0, running - 1);
+        }
+        Some(common::EngineLoad {
+            running_requests: u32::try_from(running).ok()?,
+            max_total_num_tokens: Some(4_096),
+            ..Default::default()
+        })
+    }
+
+    fn load_signal(&self) -> Option<LoadSignal> {
+        Some(self.moved.clone())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_is_reported_ahead_of_the_load_tick() {
+    let engine = Counted::new(2, 5);
+    let (_live, rx) = broadcast::channel(4);
+    let start = tokio::time::Instant::now();
+    let mut sub = engine.subscriber(rx);
+    // A rank with no load, read at each tick: `next` must not wait on its read, or it spins,
+    // which hangs the test on the paused clock.
+    sub.ranks.push(-1);
+    sub.clocks.push(RankClock::new());
+    let mut heard = Vec::new();
+    let mut hear = async |sub: &mut Subscriber| {
+        let batch = next_batch(sub).await;
+        assert!(load_only_marker(&batch));
+        let running = record_of(&batch).running_requests;
+        heard.push((start.elapsed().as_millis(), batch.dp_rank, running));
+    };
+    let wait = || tokio::time::advance(Duration::from_millis(30));
+
+    hear(&mut sub).await;
+    hear(&mut sub).await;
+    wait().await;
+    engine.runs(0, 3);
+    hear(&mut sub).await;
+    wait().await;
+    engine.runs(0, 2);
+    let [first, second] = engine.asked();
+    hear(&mut sub).await;
+    assert_eq!(
+        engine.asked(),
+        [first + 1, second + 1],
+        "one read a rank finds the end and is the record sent"
+    );
+    engine.runs(0, 1);
+    hear(&mut sub).await;
+    engine.runs(1, 6);
+    hear(&mut sub).await;
+    assert_eq!(
+        heard,
+        [
+            (100, Some(0), 2),
+            (100, Some(1), 5),
+            (200, Some(0), 3),
+            (230, Some(0), 2),
+            (250, Some(0), 1),
+            (300, Some(1), 6),
+        ],
+        "a start waits for the tick; an end goes out at once, one read each 20 ms"
+    );
+
+    tokio::time::advance(DEFAULT_LOAD_TICK).await;
+    engine.runs(0, 0);
+    let [first, second] = engine.asked();
+    let batch = next_batch(&mut sub).await;
+    let record = record_of(&batch);
+    assert_eq!(start.elapsed(), DEFAULT_LOAD_TICK * 4, "at a tick");
+    assert_eq!((batch.dp_rank, record.running_requests), (Some(0), 0));
+    assert_eq!(record.max_total_num_tokens, Some(4_096), "the tick's own");
+    assert_eq!(engine.asked(), [first + 1, second + 1], "one read a rank");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_is_reported_between_another_ranks_buffered_batches() {
+    const STEP: Duration = Duration::from_millis(7);
+    const BATCHES: u64 = 8;
+    let batch = |rank: i32, sequence_number: u64| common::KvEventBatch {
+        sequence_number,
+        dp_rank: Some(rank),
+        ..Default::default()
+    };
+    let batches = || std::iter::once(batch(0, 1)).chain((1..=BATCHES).map(|seq| batch(1, seq)));
+    let snapshot = || {
+        let mut state = LiveState::new();
+        for (rank, chunks) in [(0, 1), (1, BATCHES as i64)] {
+            let blocks = (1..=CHUNK_BLOCKS as i64 * chunks).map(|block_hash| common::KvBlock {
+                block_hash,
+                block_size: 16,
+                ..Default::default()
+            });
+            state.apply(&common::KvEventBatch {
+                events: vec![common::KvCacheEvent {
+                    event_id: 1,
+                    data: Some(kv_cache_event::Data::Stored(common::KvBlocksStored {
+                        blocks: blocks.collect(),
+                        ..Default::default()
+                    })),
+                }],
+                ..batch(rank, 1)
+            });
+        }
+        let cut = RankCut {
+            through: BATCHES,
+            unknown_before: 0,
+        };
+        let cuts = BTreeMap::from([(Some(0), cut), (Some(1), cut)]);
+        let chunks = Arc::new(SnapshotChunks::new(state.snapshot(), &cuts, 1.0));
+        assert_eq!(chunks.chunk_count(), 1 + BATCHES as u32);
+        let built = watch::channel(Some(Ok(chunks))).1;
+        SnapshotPhase::Building(Arc::new(SnapshotBuild {
+            cuts,
+            generation: 0,
+            timestamp: 1.0,
+            built,
+        }))
+    };
+
+    let mut late = Vec::new();
+    for from in ["snapshot", "replay", "live"] {
+        let engine = Counted::new(2, 5);
+        let (live, rx) = broadcast::channel(16);
+        let mut sub = engine.subscriber(rx);
+        match from {
+            "snapshot" => sub.snapshot = snapshot(),
+            "replay" => sub.replay = batches().map(|batch| EncodedBatch::new(&batch)).collect(),
+            _ => batches().for_each(|batch| {
+                let _ = live.send(Live::Batch(Arc::new(LiveBatch::new(batch, 1))));
+            }),
+        }
+        let first = next_batch(&mut sub).await;
+        assert_eq!(first.dp_rank, Some(0), "{from}");
+        assert_eq!(record_of(&first).running_requests, 2, "{from}");
+
+        let mut passed = 0;
+        for running in [1, 0] {
+            engine.runs(0, running);
+            let ended = tokio::time::Instant::now();
+            let record = loop {
+                tokio::time::advance(STEP).await;
+                let batch = next_batch(&mut sub).await;
+                if batch.dp_rank == Some(0) {
+                    break batch;
+                }
+                passed += u64::from(!load_only_marker(&batch));
+            };
+            assert!(load_only_marker(&record), "{from}");
+            let stated = u64::from(record_of(&record).running_requests);
+            assert_eq!(stated, running, "{from}");
+            assert!(ended.elapsed() >= STAMP_MAX_GAP, "{from}: read too soon");
+            if ended.elapsed() > STAMP_MAX_GAP + STEP || passed >= BATCHES {
+                late.push((from, running, ended.elapsed().as_millis(), passed));
+            }
+        }
+    }
+    assert!(
+        late.is_empty(),
+        "(source, running, ms, batches ahead): {late:?}"
+    );
+}
+
+fn event(rank: i32, sequence_number: u64) -> common::KvEventBatch {
+    common::KvEventBatch {
+        sequence_number,
+        dp_rank: Some(rank),
+        ..Default::default()
+    }
+}
+
+/// Hands `sub` the batches as a replay and reads them.
+async fn replayed(sub: &mut Subscriber, batches: &[(i32, u64)]) -> Vec<Option<u32>> {
+    let mut running = Vec::new();
+    for &(rank, sequence) in batches {
+        sub.replay
+            .push_back(EncodedBatch::new(&event(rank, sequence)));
+        let batch = next_batch(sub).await;
+        assert!(!load_only_marker(&batch));
+        running.push(batch.load.map(|load| load.running_requests));
+    }
+    running
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_behind_its_ranks_sample_is_reported_within_the_gap() {
+    let mut behind = Vec::new();
+    for (case, primed, runs) in [
+        ("first stamp", 1, 2),
+        ("later stamp", 0, 2),
+        ("behind a start that no record told", 0, 3),
+    ] {
+        let engine = Counted::new(2, 5);
+        let (_live, rx) = broadcast::channel(4);
+        let mut sub = engine.subscriber(rx);
+        replayed(&mut sub, &[(primed, 1)]).await;
+        tokio::time::advance(Duration::from_millis(25)).await;
+        if runs > 2 {
+            engine.runs(0, runs);
+            let [asked, _] = engine.asked();
+            replayed(&mut sub, &[(1, 1)]).await;
+            assert_eq!(engine.asked()[0], asked + 1, "the start is read");
+            tokio::time::advance(Duration::from_millis(25)).await;
+        }
+        let ended = tokio::time::Instant::now();
+        engine.ends_at_read.store(true, Ordering::Relaxed);
+        let stamped = u32::try_from(runs).ok();
+        assert_eq!(replayed(&mut sub, &[(0, 2)]).await, [stamped], "{case}");
+
+        let record = next_batch(&mut sub).await;
+        assert!(load_only_marker(&record), "{case}");
+        assert_eq!(record.dp_rank, Some(0), "{case}");
+        let stated = u64::from(record_of(&record).running_requests);
+        assert_eq!(stated, runs - 1, "{case}");
+        behind.push((case, ended.elapsed().as_millis()));
+    }
+    assert!(behind.iter().all(|(_, ms)| *ms == 20), "{behind:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn counts_that_fall_at_each_poll_hold_back_no_batch_and_no_failure() {
+    for (falling, as_replay) in [(0, false), (1, false), (1, true)] {
+        let engine = Counted::new(100, 100);
+        let (live, rx) = broadcast::channel(4);
+        let mut sub = engine.subscriber(rx);
+        replayed(&mut sub, &[(0, 1), (1, 1)]).await;
+        if as_replay {
+            sub.replay.push_back(EncodedBatch::new(&event(0, 2)));
+        } else {
+            let batch = Arc::new(LiveBatch::new(event(0, 2), 1));
+            let _ = live.send(Live::Batch(batch));
+        }
+        let _ = live.send(Live::Failed("gone".to_string()));
+
+        let mut load_only = Vec::new();
+        for running in (80..100).rev() {
+            tokio::time::advance(Duration::from_millis(25)).await;
+            engine.runs(falling, running);
+            match sub.next().await.expect("the stream is open") {
+                Ok(batch) => load_only.push(load_only_marker(&batch)),
+                Err(_) => break,
+            }
+        }
+        assert_eq!(
+            load_only,
+            [true, false, true],
+            "rank {falling} falls, replay={as_replay}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_write_during_a_trailing_refresh_is_read_behind_the_tick() {
+    for (case, primed, second_runs) in [
+        ("a write ahead of the tick too", &[(0, 1), (1, 1)][..], 6),
+        (
+            "no other write, and no record of the second rank",
+            &[(0, 1)],
+            5,
+        ),
+    ] {
+        let engine = Counted::new(2, 5);
+        let (_live, rx) = broadcast::channel(4);
+        let start = tokio::time::Instant::now();
+        let mut sub = engine.subscriber(rx);
+        tokio::time::advance(Duration::from_millis(70)).await;
+        replayed(&mut sub, primed).await;
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert_eq!(replayed(&mut sub, &[(0, 2)]).await, [None]);
+        assert_eq!(
+            sub.clocks[0].trailing_refresh_at(),
+            Some(start + DEFAULT_LOAD_TICK),
+            "the refresh and the tick fall together"
+        );
+        tokio::time::advance(STAMP_MAX_GAP).await;
+
+        if second_runs != 5 {
+            engine.runs(1, second_runs);
+        }
+        engine.ends_at_read.store(true, Ordering::Relaxed);
+        let [first, second] = engine.asked();
+        let mut heard = Vec::new();
+        for _ in 0..3 {
+            let batch = next_batch(&mut sub).await;
+            let running = u64::from(record_of(&batch).running_requests);
+            heard.push((start.elapsed().as_millis(), batch.dp_rank, running));
+            if heard.len() == 1 {
+                let once = [first + 1, second + 1];
+                assert_eq!(engine.asked(), once, "{case}: one read a rank");
+            }
+        }
+        let told = [
+            (100, Some(0), 2),
+            (100, Some(1), second_runs),
+            (120, Some(0), 1),
+        ];
+        assert_eq!(heard, told, "{case}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unread_write_leaves_a_batchs_own_refresh_with_the_batch() {
+    let engine = Counted::new(2, 5);
+    let (_live, rx) = broadcast::channel(4);
+    let mut sub = engine.subscriber(rx);
+    replayed(&mut sub, &[(0, 1), (1, 1)]).await;
+    tokio::time::advance(Duration::from_millis(5)).await;
+    assert_eq!(replayed(&mut sub, &[(0, 2)]).await, [None]);
+    let due_at = sub.clocks[0].trailing_refresh_at();
+    assert!(due_at.is_some());
+
+    tokio::time::advance(STAMP_MAX_GAP).await;
+    let asked = engine.asked();
+    assert!(!sub.queue_overdue_refreshes(Some(0)).await);
+    assert_eq!(engine.asked(), asked, "no write, no read");
+    engine.runs(1, 6);
+    assert!(!sub.queue_overdue_refreshes(Some(0)).await);
+    assert!(sub.due.is_empty());
+    assert_eq!(sub.clocks[0].trailing_refresh_at(), due_at);
+    assert_eq!(replayed(&mut sub, &[(0, 3)]).await, [Some(2)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_request_that_ends_restarts_its_ranks_heartbeats() {
+    let engine = Counted::new(2, 5);
+    let (_live, rx) = broadcast::channel(4);
+    let start = tokio::time::Instant::now();
+    let mut sub = engine.subscriber(rx);
+    let mut hear = async || loop {
+        let batch = next_batch(&mut sub).await;
+        if batch.dp_rank == Some(0) {
+            let capacity = record_of(&batch).max_total_num_tokens;
+            break (start.elapsed().as_millis(), capacity);
+        }
+    };
+    assert_eq!(hear().await, (100, Some(4_096)));
+    assert_eq!(hear().await, (1_100, Some(4_096)));
+    assert_eq!(hear().await, (2_100, Some(4_096)));
+    tokio::time::advance(Duration::from_millis(30)).await;
+    engine.runs(0, 1);
+    assert_eq!(hear().await, (2_130, None), "an end's record is the core");
+    assert_eq!(
+        hear().await,
+        (3_200, Some(4_096)),
+        "the full record follows within a heartbeat, not a backoff"
+    );
+}
+
 #[tokio::test]
 async fn load_sourced_resume_restart_and_multichunk_snapshot_preserve_incarnation() {
     async fn read_refresh(stream: &mut BoxStream<common::KvEventBatch>) -> common::KvEventBatch {

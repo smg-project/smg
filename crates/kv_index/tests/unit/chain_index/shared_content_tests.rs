@@ -189,13 +189,30 @@ fn a_wrong_block_inside_a_run_is_counted_once_for_any_sender() {
         }
     }
     assert!(other.is_empty(), "of 640 stores: {other:?}");
+    let runs_before = both.index.stats().runs_live;
     let right = blocks_of(&chain(1, LEN));
     both.store(HONEST, &right, None);
+    let run_id = both.maps[HONEST as usize]
+        .get(right[0].seq_hash)
+        .expect("a run")
+        .run;
+    let mut slots_seen = Vec::new();
     for sibling in 0..24 {
+        let wrong = with_wrong(&right, 5..6, 2 + sibling);
         let before = both.mismatches();
-        both.store(FAULTY, &with_wrong(&right, 5..6, 2 + sibling), None);
+        both.store(FAULTY, &wrong, None);
         assert_eq!(both.mismatches() - before, 1, "child {sibling}");
+        both.store(2, &blocks_of(&contents(&wrong)), None);
+        let table = both.index.slab.run(run_id).children.load(Ordering::Relaxed);
+        let slots = both.index.arena.table_slots(table);
+        if slots_seen.last() != Some(&slots) {
+            slots_seen.push(slots);
+        }
     }
+    let table = both.index.slab.run(run_id).children.load(Ordering::Relaxed);
+    assert_eq!(slots_seen, [2, 4, 8, 16, 32]);
+    assert_eq!(both.index.arena.table_live(table), 24);
+    assert_eq!(both.index.stats().runs_live - runs_before, 25);
     assert_eq!(both.index.debug_blocks(), both.reference.blocks());
 }
 
@@ -257,13 +274,14 @@ fn a_compare_holds_while_its_run_keeps_its_array_and_is_not_cut() {
             .as_slice()
             .first()
             .map(|placed| (placed.count, placed.conflicts));
+        let got_mismatch = usize::from(matches!(end, InRun::ContinueAt(_, _, true)));
         assert_eq!(
             matches!(end, InRun::Again),
             expected.is_none(),
             "case {case}"
         );
         assert_eq!(placed, expected, "case {case}");
-        assert_eq!(both.mismatches(), mismatches, "case {case}");
+        assert_eq!(got_mismatch, mismatches, "case {case}");
     }
 }
 
@@ -656,4 +674,262 @@ fn four_threads_that_share_cut_and_leave_runs_keep_their_own_scores() {
         }
     }
     assert_eq!(index.debug_blocks(), expected);
+}
+
+fn rehashed(blocks: &[StoredBlock], salt: u64) -> Vec<StoredBlock> {
+    blocks
+        .iter()
+        .map(|block| StoredBlock {
+            seq_hash: SequenceHash(block.seq_hash.0 ^ salt),
+            content_hash: block.content_hash,
+        })
+        .collect()
+}
+
+#[test]
+fn a_run_handoff_to_other_engine_hashes_still_counts_every_conflict() {
+    let prompt = chain(1, 4);
+    let a = blocks_of(&prompt);
+    let b = rehashed(&a, 0x5bd1_e995);
+    let mut fork = b.clone();
+    fork[3].content_hash = content(2, 3);
+    for from_root in [false, true] {
+        let mut both = Both::new(3);
+        both.store(0, &a[..2], None);
+        both.store(1, &b[..2], None);
+        both.index.apply_cleared(0, &mut both.maps[0]);
+        both.reference.apply_cleared(0);
+        if from_root {
+            both.store(1, &b, None);
+        } else {
+            both.store(1, &b[2..], Some(b[1].seq_hash));
+        }
+        for sent in [&fork[..], &b[..], &b[..3]] {
+            let before = both.conflicts();
+            both.store(2, sent, None);
+            assert_eq!(both.conflicts() - before, 2, "from_root={from_root}");
+            both.index.apply_cleared(2, &mut both.maps[2]);
+            both.reference.apply_cleared(2);
+        }
+        assert_eq!(both.index.debug_blocks(), both.reference.blocks());
+    }
+    let mut from_root_same = Both::new(2);
+    let long = blocks_of(&chain(3, 6));
+    from_root_same.store(0, &long[..2], None);
+    from_root_same.store(0, &long[..4], None);
+    assert_eq!(from_root_same.index.stats().runs_live, 1);
+    let mut same = Both::new(2);
+    same.store(0, &long[..2], None);
+    same.store(0, &long[2..4], Some(long[1].seq_hash));
+    assert_eq!(same.index.stats().runs_live, 1);
+    same.store(1, &long[..4], None);
+    same.remove(0, &[long[1].seq_hash]);
+    let at = same.maps[0].get(long[2].seq_hash).expect("at");
+    let suffix = same.index.resolve(at).expect("suffix").0.run;
+    assert!(same.index.slab.run(suffix).base.load(Ordering::Relaxed) > 0);
+    same.index.apply_cleared(1, &mut same.maps[1]);
+    same.reference.apply_cleared(1);
+    let runs = same.index.stats().runs_live;
+    same.store(0, &long[4..], Some(long[3].seq_hash));
+    assert_eq!(same.index.stats().runs_live, runs);
+    let mut hand = Both::new(3);
+    let six = blocks_of(&chain(11, 6));
+    let six_b = rehashed(&six, 0x9e37_79b9);
+    hand.store(0, &six[..4], None);
+    hand.store(1, &six_b[..4], None);
+    hand.remove(0, &[six[1].seq_hash]);
+    let h_at = hand.maps[1].get(six_b[2].seq_hash).expect("at");
+    let h_suf = hand.index.resolve(h_at).expect("suffix").0.run;
+    assert!(hand.index.slab.run(h_suf).base.load(Ordering::Relaxed) > 0);
+    hand.index.apply_cleared(0, &mut hand.maps[0]);
+    hand.reference.apply_cleared(0);
+    hand.store(1, &six_b[4..], Some(six_b[3].seq_hash));
+    let mut fork6 = six_b.clone();
+    fork6[5].content_hash = content(12, 5);
+    let before = hand.conflicts();
+    hand.store(2, &fork6, None);
+    assert_eq!(hand.conflicts() - before, 4);
+}
+
+#[test]
+fn double_run_handoff_back_to_first_engine_still_counts_middle_conflict() {
+    let prompt = chain(4, 5);
+    let a = blocks_of(&prompt);
+    let b = rehashed(&a, 0x5bd1_e995);
+    let mut fork_a = a.clone();
+    fork_a[4].content_hash = content(5, 4);
+    let mut both = Both::new(3);
+    both.store(0, &a[..2], None);
+    both.store(1, &b[..2], None);
+    both.index.apply_cleared(0, &mut both.maps[0]);
+    both.reference.apply_cleared(0);
+    both.store(1, &b[2..3], Some(b[1].seq_hash));
+    let before = both.conflicts();
+    both.store(0, &a[..3], None);
+    assert_eq!(both.conflicts() - before, 1);
+    both.index.apply_cleared(1, &mut both.maps[1]);
+    both.reference.apply_cleared(1);
+    both.store(0, &a[3..5], Some(a[2].seq_hash));
+    let before = both.conflicts();
+    both.store(2, &fork_a, None);
+    assert_eq!(both.conflicts() - before, 1);
+    assert_eq!(both.index.debug_blocks(), both.reference.blocks());
+}
+
+#[test]
+fn a_declined_store_counts_no_mismatch() {
+    let right = blocks_of(&chain(6, 20));
+    let wrong = with_wrong(&right, 5..6, 7);
+    let mut index = ChainIndex::with_max_workers(8);
+    index.lower_arena_cap(96);
+    for worker in 0..2 {
+        assert_eq!(index.intern_worker(&format!("w{worker}")), Ok(worker));
+    }
+    let (mut m0, mut m1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    index
+        .apply_stored(HONEST, &right, None, &mut m0)
+        .expect("fit");
+    let big_wrong: Vec<StoredBlock> = wrong[..5]
+        .iter()
+        .copied()
+        .chain(
+            blocks_of(&chain(8, 128))
+                .into_iter()
+                .enumerate()
+                .map(|(i, mut b)| {
+                    if i == 0 {
+                        b.seq_hash = right[5].seq_hash;
+                    }
+                    b
+                }),
+        )
+        .collect();
+    let err = index.apply_stored(FAULTY, &big_wrong, None, &mut m1);
+    assert!(
+        matches!(err, Err(ApplyError::ArenaCapReached { .. })),
+        "{err:?}"
+    );
+    assert_eq!(index.landing_mismatches.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_restarted_store_counts_a_mismatch_once() {
+    const NEED_RESTARTS: usize = 50;
+    let right = blocks_of(&chain(9, 20));
+    let branch = with_wrong(&right, 5..6, 10);
+    let other_branch = blocks_of(&contents(&branch));
+    let index = ChainIndex::with_max_workers(8);
+    for worker in 0..3 {
+        assert_eq!(index.intern_worker(&format!("w{worker}")), Ok(worker));
+    }
+    let (mut mh, mut mf, mut m2) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    index
+        .apply_stored(HONEST, &right, None, &mut mh)
+        .expect("honest");
+    index
+        .apply_stored(FAULTY, &right[..5], None, &mut mf)
+        .expect("prefix");
+    let suffix_names: Vec<SequenceHash> = branch[5..].iter().map(|b| b.seq_hash).collect();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (mut rounds, mut double_counted) = (0usize, 0usize);
+    let restarts = || index.arena.walk_restarts.load(Ordering::Relaxed);
+    while restarts() < NEED_RESTARTS && Instant::now() < deadline {
+        index
+            .apply_stored(2, &other_branch, None, &mut m2)
+            .expect("holder");
+        let before = index.landing_mismatches.load(Ordering::Relaxed);
+        let gate = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let clear = scope.spawn(|| {
+                gate.wait();
+                index.apply_cleared(2, &mut m2);
+            });
+            gate.wait();
+            index
+                .apply_stored(FAULTY, &branch, None, &mut mf)
+                .expect("faulty");
+            clear.join().expect("clear");
+        });
+        let delta = index.landing_mismatches.load(Ordering::Relaxed) - before;
+        if delta != 1 {
+            double_counted += 1;
+        }
+        index.apply_removed(FAULTY, &suffix_names, &mut mf);
+        rounds += 1;
+    }
+    assert!(
+        restarts() >= NEED_RESTARTS,
+        "only {} restarts in {rounds} rounds",
+        restarts()
+    );
+    assert_eq!(
+        double_counted, 0,
+        "double-counted in {double_counted} of {rounds} rounds"
+    );
+}
+
+#[test]
+fn concurrent_mismatch_inserters_both_count_once() {
+    const NEED_EXISTS: usize = 20;
+    let right = blocks_of(&chain(13, 20));
+    let other_child = with_wrong(&right, 19..20, 14);
+    let index = ChainIndex::with_max_workers(8);
+    for worker in 0..4 {
+        assert_eq!(index.intern_worker(&format!("w{worker}")), Ok(worker));
+    }
+    let (mut mh, mut mo, mut ma, mut mb) = (
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+        ChainBlockMap::default(),
+    );
+    index
+        .apply_stored(0, &right, None, &mut mh)
+        .expect("honest");
+    index
+        .apply_stored(1, &other_child, None, &mut mo)
+        .expect("table");
+    index
+        .apply_stored(2, &right[..5], None, &mut ma)
+        .expect("a");
+    index
+        .apply_stored(3, &right[..5], None, &mut mb)
+        .expect("b");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (mut rounds, mut wrong_count) = (0usize, 0usize);
+    let exists = || index.arena.claim_exists.load(Ordering::Relaxed);
+    while exists() < NEED_EXISTS && Instant::now() < deadline {
+        let branch = with_wrong(&right, 5..6, 100 + rounds as u64);
+        let suffix: Vec<SequenceHash> = branch[5..].iter().map(|b| b.seq_hash).collect();
+        let before = index.landing_mismatches.load(Ordering::Relaxed);
+        let gate = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let t2 = scope.spawn(|| {
+                gate.wait();
+                index.apply_stored(2, &branch, None, &mut ma).expect("2");
+            });
+            gate.wait();
+            index.apply_stored(3, &branch, None, &mut mb).expect("3");
+            t2.join().expect("join");
+        });
+        if index.landing_mismatches.load(Ordering::Relaxed) - before != 2 {
+            wrong_count += 1;
+        }
+        index.apply_removed(2, &suffix, &mut ma);
+        index.apply_removed(3, &suffix, &mut mb);
+        rounds += 1;
+    }
+    assert!(
+        exists() >= NEED_EXISTS,
+        "only {} Claim::Exists in {rounds} rounds",
+        exists()
+    );
+    assert_eq!(
+        wrong_count, 0,
+        "wrong count in {wrong_count} of {rounds} rounds"
+    );
 }

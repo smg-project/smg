@@ -257,6 +257,7 @@ impl Default for ChainIndex {
 #[derive(Clone, Copy)]
 enum Holding {
     Full,
+    Inline(usize),
     Partial { slot: usize, cutoff: usize },
     None,
 }
@@ -266,7 +267,7 @@ impl Holding {
     fn held(self, len: usize) -> usize {
         match self {
             Self::Full => len,
-            Self::Partial { cutoff, .. } => cutoff,
+            Self::Inline(cutoff) | Self::Partial { cutoff, .. } => cutoff,
             Self::None => 0,
         }
     }
@@ -322,7 +323,7 @@ enum InRun<'b> {
     /// The run was not compared as it is now: look again, without its lock.
     Again,
     Continue(&'b [StoredBlock]),
-    ContinueAt(&'b [StoredBlock], usize),
+    ContinueAt(&'b [StoredBlock], usize, bool),
     MoveTo(u32, u32),
     AtCap,
 }
@@ -414,17 +415,31 @@ struct Compared {
 }
 
 #[inline]
+fn mismatch_of(found: Option<Compared>) -> usize {
+    usize::from(found.is_some_and(|found| found.mismatch))
+}
+
+#[inline]
 fn leading_same_contents(stored: &[StoredBlock], slots: &[AtomicU64]) -> usize {
+    let len = stored.len().min(slots.len());
     let same = |(block, slot): (&StoredBlock, &AtomicU64)| {
         block.content_hash.0 == slot.load(Ordering::Relaxed)
     };
-    let steps = stored.as_chunks::<8>().0.iter();
-    let whole = 8 * steps
-        .zip(slots.as_chunks::<8>().0)
-        .take_while(|(blocks, slots)| blocks.iter().zip(*slots).all(same))
-        .count();
-    let rest = stored[whole..].iter().zip(&slots[whole..]);
-    whole + rest.take_while(|&pair| same(pair)).count()
+    let (blocks, rest_blocks) = stored[..len].as_chunks::<8>();
+    let (words, rest_words) = slots[..len].as_chunks::<8>();
+    let mut matched = 0;
+    for (blocks, words) in blocks.iter().zip(words) {
+        if let Some(pos) = blocks.iter().zip(words).position(|pair| !same(pair)) {
+            return matched + pos;
+        }
+        matched += 8;
+    }
+    matched
+        + rest_blocks
+            .iter()
+            .zip(rest_words)
+            .take_while(|&pair| same(pair))
+            .count()
 }
 
 fn engine_conflicts(stored: &[StoredBlock], engines: &[AtomicU64]) -> usize {
@@ -1067,6 +1082,14 @@ impl ChainIndex {
         if state.partials == NONE {
             return Holding::None;
         }
+        if is_inline_partial(state.partials) {
+            let (held, cutoff) = decode_inline_partial(state.partials);
+            return if held == worker {
+                Holding::Inline(cutoff as usize)
+            } else {
+                Holding::None
+            };
+        }
         match self.arena.partial_find(state.partials, worker) {
             Some((slot, cutoff)) => Holding::Partial {
                 slot,
@@ -1112,9 +1135,13 @@ impl ChainIndex {
         if cutoff == state.len {
             match current {
                 Holding::Full => {}
+                Holding::Inline(_) => {
+                    set(state.coverage, worker);
+                    self.drop_partial(state.run, state.partials, None);
+                }
                 Holding::Partial { slot, .. } => {
                     set(state.coverage, worker);
-                    self.drop_partial(state.run, state.partials, slot);
+                    self.drop_partial(state.run, state.partials, Some(slot));
                 }
                 Holding::None => set(state.coverage, worker),
             }
@@ -1122,12 +1149,24 @@ impl ChainIndex {
         } else if cutoff == 0 {
             match current {
                 Holding::Full => clear(state.coverage, worker),
-                Holding::Partial { slot, .. } => self.drop_partial(state.run, state.partials, slot),
+                Holding::Inline(_) => self.drop_partial(state.run, state.partials, None),
+                Holding::Partial { slot, .. } => {
+                    self.drop_partial(state.run, state.partials, Some(slot));
+                }
                 Holding::None => {}
             }
             true
         } else {
             match current {
+                Holding::Inline(_) => {
+                    state.run.begin_update();
+                    state.run.partials.store(
+                        encode_inline_partial(worker, cutoff as u32),
+                        Ordering::Relaxed,
+                    );
+                    state.run.end_update();
+                    true
+                }
                 Holding::Partial { slot, .. } => {
                     self.arena
                         .partial_set(state.partials, slot, worker, cutoff as u32);
@@ -1147,45 +1186,71 @@ impl ChainIndex {
         }
     }
 
-    fn add_partial(&self, run: &Run, table: u32, worker: u32, cutoff: u32) -> bool {
-        let grown = if table == NONE {
-            self.arena.alloc_partials(MIN_TABLE_SLOTS)
-        } else if self.arena.partial_put(table, worker, cutoff) {
-            return true;
-        } else {
-            self.arena.partials_grown(table, 1)
-        };
-        let Some(grown) = grown else {
-            return false;
-        };
-        let placed = self.arena.partial_put(grown, worker, cutoff);
-        debug_assert!(placed);
+    fn store_partials(run: &Run, next: u32) {
         let nested = run.version.load(Ordering::Relaxed) & 1 == 1;
         if !nested {
             run.begin_update();
         }
-        run.partials.store(grown, Ordering::Relaxed);
+        run.partials.store(next, Ordering::Relaxed);
         if !nested {
             run.end_update();
         }
-        if table != NONE {
-            self.arena.free_partials(table);
+    }
+
+    fn add_partial(&self, run: &Run, partials: u32, worker: u32, cutoff: u32) -> bool {
+        if partials == NONE {
+            Self::store_partials(run, encode_inline_partial(worker, cutoff));
+            return true;
         }
+        if is_inline_partial(partials) {
+            let (first_worker, first_cutoff) = decode_inline_partial(partials);
+            let Some(table) = self.arena.alloc_partials(MIN_TABLE_SLOTS) else {
+                return false;
+            };
+            let first = self.arena.partial_put(table, first_worker, first_cutoff);
+            let second = self.arena.partial_put(table, worker, cutoff);
+            debug_assert!(first && second);
+            Self::store_partials(run, table);
+            return true;
+        }
+        if self.arena.partial_put(partials, worker, cutoff) {
+            return true;
+        }
+        let Some(grown) = self.arena.partials_grown(partials, 1) else {
+            return false;
+        };
+        let placed = self.arena.partial_put(grown, worker, cutoff);
+        debug_assert!(placed);
+        Self::store_partials(run, grown);
+        self.arena.free_partials(partials);
         true
     }
 
-    fn drop_partial(&self, run: &Run, table: u32, slot: usize) {
-        if self.arena.partial_remove(table, slot) == 0 {
-            run.begin_update();
-            run.partials.store(NONE, Ordering::Relaxed);
-            run.end_update();
-            self.arena.free_partials(table);
+    fn drop_partial(&self, run: &Run, partials: u32, slot: Option<usize>) {
+        match slot {
+            None => {
+                debug_assert!(
+                    is_inline_partial(partials),
+                    "`None` drops an inline word only"
+                );
+                run.begin_update();
+                run.partials.store(NONE, Ordering::Relaxed);
+                run.end_update();
+            }
+            Some(slot) => {
+                if self.arena.partial_remove(partials, slot) == 0 {
+                    run.begin_update();
+                    run.partials.store(NONE, Ordering::Relaxed);
+                    run.end_update();
+                    self.arena.free_partials(partials);
+                }
+            }
         }
     }
 
     #[inline]
     fn cap_prefix_holders(&self, run_id: u32, run: &Run, meta: &mut RunMeta, table: u32) {
-        if self.arena.table_live(table) > PARTIAL_CAP {
+        if self.arena.partial_live(table) > PARTIAL_CAP {
             self.split_prefix_holders(run_id, run, meta, table);
         }
     }
@@ -1545,6 +1610,8 @@ impl ChainIndex {
     ) -> Walk {
         // Kept until the walk moves: others can change a run faster than it is compared.
         let mut found: Option<Compared> = None;
+        let mut mismatches = 0usize;
+        let origin_name = origin.map(|origin| origin.0);
         let (mut run_id, mut offset, mut expected) = match origin {
             None => {
                 let root = self.root_for(blocks[0].content_hash.0);
@@ -1569,6 +1636,8 @@ impl ChainIndex {
             let (run, writer, coverage) = self.run_writer_and_coverage(run_id);
             let (window, version) = run.snapshot_full(writer);
             if (version >> 32) as u32 != expected || (!is_root(run_id) && window.len == 0) {
+                #[cfg(test)]
+                self.arena.walk_restarts.fetch_add(1, Ordering::Relaxed);
                 return Walk::Restart;
             }
             let len = window.len as usize;
@@ -1634,7 +1703,7 @@ impl ChainIndex {
                     set(self.slab.coverage(new_id), worker);
                     match self.insert_child(run_id, new_id, at, head, version) {
                         Claim::Inserted => {
-                            self.count_mismatch(found);
+                            mismatches += mismatch_of(found);
                             pending.push(Placed {
                                 run: new_id,
                                 offset: 0,
@@ -1644,10 +1713,12 @@ impl ChainIndex {
                             });
                             self.credit(worker, remaining.len());
                             self.distinct_add(worker, remaining.len());
-                            return Walk::Done;
+                            return self.finish_walk(mismatches);
                         }
                         Claim::Exists(child, generation) => {
-                            self.count_mismatch(found.take());
+                            #[cfg(test)]
+                            self.arena.claim_exists.fetch_add(1, Ordering::Relaxed);
+                            mismatches += mismatch_of(found.take());
                             self.discard_run(new_id, worker);
                             run_id = child;
                             expected = generation;
@@ -1672,14 +1743,14 @@ impl ChainIndex {
                         conflicts,
                     });
                     if matched == remaining.len() {
-                        return Walk::Done;
+                        return self.finish_walk(mismatches);
                     }
                     remaining = &remaining[matched..];
                     offset += matched;
                     found = None;
                 }
                 Plan::Descend(child, generation) => {
-                    self.count_mismatch(found.take());
+                    mismatches += mismatch_of(found.take());
                     run_id = child;
                     expected = generation;
                     offset = 0;
@@ -1687,6 +1758,8 @@ impl ChainIndex {
                 Plan::Lock => {
                     let mut meta = writer.meta.lock();
                     if meta.dead || run.generation() != expected || offset > run.len() {
+                        #[cfg(test)]
+                        self.arena.walk_restarts.fetch_add(1, Ordering::Relaxed);
                         return Walk::Restart;
                     }
                     let in_run = match coverage {
@@ -1705,22 +1778,21 @@ impl ChainIndex {
                         None => InRun::Continue(remaining),
                     };
                     let next = match in_run {
-                        InRun::Done => return Walk::Done,
+                        InRun::Done => return self.finish_walk(mismatches),
                         InRun::Again => continue,
                         InRun::Continue(rest) => {
                             remaining = rest;
                             let end = run.len();
+                            let placed = blocks.len() - remaining.len();
+                            let prev_name = placed
+                                .checked_sub(1)
+                                .map_or(origin_name, |at| Some(blocks[at].seq_hash));
                             self.store_at(
-                                worker,
-                                run_id,
-                                &meta,
-                                end,
-                                remaining,
-                                blocks.len() - remaining.len(),
-                                pending,
+                                worker, run_id, &meta, end, remaining, placed, prev_name, pending,
                             )
                         }
-                        InRun::ContinueAt(rest, at) => {
+                        InRun::ContinueAt(rest, at, mismatch) => {
+                            mismatches += usize::from(mismatch);
                             remaining = rest;
                             let next = self.store_at(
                                 worker,
@@ -1729,6 +1801,7 @@ impl ChainIndex {
                                 at,
                                 remaining,
                                 blocks.len() - remaining.len(),
+                                None,
                                 pending,
                             );
                             self.cap_prefix_holders(
@@ -1750,7 +1823,7 @@ impl ChainIndex {
                             expected = generation;
                             offset = 0;
                         }
-                        Ok(None) => return Walk::Done,
+                        Ok(None) => return self.finish_walk(mismatches),
                         Err(AtCap) => return Walk::AtCap(0),
                     }
                 }
@@ -1758,19 +1831,19 @@ impl ChainIndex {
         }
     }
 
-    /// How many leading blocks of `stored` the run holds from `offset`, which is below its end. Engine
-    /// hashes are chain hashes: where the last of them is the run's, all are.
+    /// Leading blocks of `stored` the run holds from `offset` (below its end). `store_at` keeps each
+    /// run to one engine naming, so for chain hashes an equal last hash implies all earlier ones match.
     fn match_run(&self, stored: &[StoredBlock], window: &Window, offset: usize) -> Compared {
         let left = window.len as usize - offset;
-        let slots = |array: u32| {
-            let first = array + window.base + offset as u32;
-            self.arena.words(first, left)
-        };
-        let names = slots(window.engine);
-        let matched = leading_same_contents(stored, slots(window.block));
+        let from = window.base + offset as u32;
+        let blocks = self.arena.words(window.block + from, left);
+        let matched = leading_same_contents(stored, blocks);
         #[cfg(test)]
         self.arena.compared.fetch_add(matched, Ordering::Relaxed);
-        let same_name = |at: usize| stored[at].seq_hash.0 == names[at].load(Ordering::Relaxed);
+        let engines = window.engine + from;
+        let same_name = |at: usize| {
+            stored[at].seq_hash.0 == self.arena.word(engines + at as u32).load(Ordering::Relaxed)
+        };
         Compared {
             block: window.block,
             end: window.len,
@@ -1778,9 +1851,9 @@ impl ChainIndex {
             conflicts: if matched == 0 || same_name(matched - 1) {
                 0
             } else {
-                engine_conflicts(&stored[..matched], names)
+                engine_conflicts(&stored[..matched], self.arena.words(engines, matched))
             },
-            mismatch: matched < stored.len().min(names.len()) && same_name(matched),
+            mismatch: matched < stored.len().min(blocks.len()) && same_name(matched),
         }
     }
 
@@ -1813,23 +1886,22 @@ impl ChainIndex {
         })
     }
 
-    /// For a store that leaves a run where `found` ended.
-    fn count_mismatch(&self, found: Option<Compared>) {
-        if found.is_some_and(|found| found.mismatch) {
-            self.landing_mismatches.fetch_add(1, Ordering::Relaxed);
+    fn finish_walk(&self, mismatches: usize) -> Walk {
+        if mismatches != 0 {
+            self.landing_mismatches
+                .fetch_add(mismatches, Ordering::Relaxed);
         }
+        Walk::Done
     }
 
     #[inline]
     fn held_in(&self, coverage: Coverage<'_>, window: &Window, worker: u32) -> usize {
         if has(coverage, worker) {
             window.len as usize
-        } else if window.partials == NONE {
-            0
         } else {
             self.arena
-                .partial_find(window.partials, worker)
-                .map_or(0, |(_, cutoff)| cutoff as usize)
+                .partial_cutoff(window.partials, worker)
+                .unwrap_or(0) as usize
         }
     }
 
@@ -1940,8 +2012,7 @@ impl ChainIndex {
             return InRun::Done;
         }
         if reach != len {
-            self.count_mismatch(Some(found));
-            return InRun::ContinueAt(&remaining[matched..], reach);
+            return InRun::ContinueAt(&remaining[matched..], reach, found.mismatch);
         }
         InRun::Continue(&remaining[matched..])
     }
@@ -1955,6 +2026,7 @@ impl ChainIndex {
         offset: usize,
         remaining: &[StoredBlock],
         block_start: usize,
+        prev_name: Option<SequenceHash>,
         pending: &mut PendingRuns,
     ) -> Result<Option<(u32, u32)>, AtCap> {
         let (run, writer, coverage) = self.run_writer_and_coverage(run_id);
@@ -1979,7 +2051,13 @@ impl ChainIndex {
         let own_leaf = offset == len
             && children == NONE
             && writer.forwards.load(Ordering::Relaxed) == NONE
-            && coverage.is_some_and(|cov| covered_only_by(cov, worker, self.coverage_words()));
+            && coverage.is_some_and(|cov| covered_only_by(cov, worker, self.coverage_words()))
+            && prev_name.is_some_and(|name| {
+                let last = writer.engine.load(Ordering::Relaxed)
+                    + run.base.load(Ordering::Relaxed)
+                    + (len - 1) as u32;
+                name.0 == self.arena.word(last).load(Ordering::Relaxed)
+            });
         let (target, first) = if own_leaf {
             self.append(run, writer, remaining)?;
             (run_id, len)
@@ -2487,7 +2565,7 @@ impl ChainIndex {
             stats.runs_live += 1;
             stats.blocks_live += run.len();
             let (window, _) = run.snapshot();
-            let partials = self.arena.partial_entries(window.partials).len();
+            let partials = self.arena.partial_live(window.partials);
             stats.partial_entries += partials;
             stats.max_partials = stats.max_partials.max(partials);
             if window.children != NONE {

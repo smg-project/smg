@@ -42,10 +42,6 @@ pub enum Values {
 }
 
 impl Values {
-    fn verbatim(self) -> bool {
-        self.verbatim_quote().is_some()
-    }
-
     fn verbatim_quote(self) -> Option<char> {
         match self {
             Self::Quoted => Some('"'),
@@ -876,18 +872,17 @@ fn cut_word(text: &str) -> String {
 }
 
 fn open_string(inner: &str, quote: char, scan: Extent, values: Values) -> String {
-    if !values.verbatim() {
-        let escape = last_escape_start(inner);
+    if scan.escapes {
+        let escape = last_escape_start(inner).filter(|&at| unfinished_escape(inner, at));
         let before_the_pair = escape.and_then(|at| {
-            let start = at.checked_sub(6)?;
-            let half = |text: &str| u32::from_str_radix(text.strip_prefix("\\u")?, 16).ok();
-            let high = half(inner.get(start..at)?)?;
+            let start = preceding_high_surrogate(&inner[..at])?;
             let rest = &inner[at..];
-            let low = half(&format!("{rest}{}", "\\udc00".get(rest.len()..)?))?;
-            ((0xd800..=0xdbff).contains(&high)
-                && (0xdc00..=0xdfff).contains(&low)
-                && last_escape_start(&inner[..at]) == Some(start))
-            .then_some(start)
+            let low = u32::from_str_radix(
+                format!("{rest}{}", "\\udc00".get(rest.len()..)?).strip_prefix("\\u")?,
+                16,
+            )
+            .ok()?;
+            (0xdc00..=0xdfff).contains(&low).then_some(start)
         });
         let decoded = [Some(inner.len()), escape, before_the_pair]
             .into_iter()
@@ -942,6 +937,52 @@ fn last_escape_start(text: &str) -> Option<usize> {
         }
     }
     start
+}
+
+fn preceding_high_surrogate(prefix: &str) -> Option<usize> {
+    let start = prefix.len().checked_sub(6)?;
+    let hex = prefix.get(start..)?.strip_prefix("\\u")?;
+    let high = u32::from_str_radix(hex, 16).ok()?;
+    ((0xd800..=0xdbff).contains(&high) && last_escape_start(prefix) == Some(start)).then_some(start)
+}
+
+fn unfinished_escape(inner: &str, at: usize) -> bool {
+    let rest = &inner[at..];
+    if rest == "\\" {
+        return true;
+    }
+    let (need, hex) = if let Some(hex) = rest.strip_prefix("\\x") {
+        (2, hex)
+    } else if let Some(hex) = rest.strip_prefix("\\u") {
+        (4, hex)
+    } else if let Some(hex) = rest.strip_prefix("\\U") {
+        (8, hex)
+    } else {
+        return false;
+    };
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if hex.len() < need {
+        if hex.is_empty() {
+            return true;
+        }
+        let Ok(value) = u32::from_str_radix(hex, 16) else {
+            return false;
+        };
+        let lo = value << (4 * (need - hex.len()));
+        return match need {
+            // A `\U` past U+10FFFF or inside the surrogate hole never decodes.
+            8 => char::from_u32(lo).is_some(),
+            4 if (0xdc00..=0xdfff).contains(&lo) => {
+                preceding_high_surrogate(&inner[..at]).is_some()
+            }
+            _ => true,
+        };
+    }
+    need == 4
+        && hex.len() == 4
+        && u32::from_str_radix(hex, 16).is_ok_and(|code| (0xd800..=0xdbff).contains(&code))
 }
 
 impl crate::engine::CallAssembler for Assembler {
@@ -1515,7 +1556,7 @@ mod tests {
 
     #[test]
     fn a_member_the_stream_end_cuts_leaves_as_the_calls_own_fragment_and_nothing_as_content() {
-        let cases: [(Dialect, &str, &str, &[&str]); 31] = [
+        let cases: [(Dialect, &str, &str, &[&str]); 68] = [
             (
                 Dialect::OLMO3,
                 "get_weather(city=\"Par",
@@ -1677,6 +1718,228 @@ mod tests {
                 &[],
             ),
             (Dialect::LLAMA4, "[get_weather(city=", r#"{"city": "#, &[]),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='it\\'s",
+                r#"{"city": "it's"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\xZZtail",
+                r#"{"city": "abc\\xZZtail"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\x4",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\xZ",
+                r#"{"city": "abc\\xZ"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0001F6",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0010F",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U1",
+                r#"{"city": "abc\\U1"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0011",
+                r#"{"city": "abc\\U0011"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uDC00",
+                r#"{"city": "abc\\uDC00"#,
+                &[],
+            ),
+            (
+                Dialect::OLMO3,
+                "get_weather(city=\"abc\\xZZtail",
+                r#"{"city": "abc\\xZZtail"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5,
+                "[get_weather(city='abc\\xZZtail",
+                r#"{"city": "abc\\xZZtail"#,
+                &[],
+            ),
+            (
+                Dialect::LLAMA4,
+                "[get_weather(city='it\\'s",
+                r#"{"city": "it's"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_SINGLE_QUOTED,
+                "[get_weather(city=\"it\\\"s",
+                r#"{"city": "it\"s"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0010FFF",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0000D",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0000D7",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0000D8",
+                r#"{"city": "abc\\U0000D8"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0000D80",
+                r#"{"city": "abc\\U0000D80"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0000DF",
+                r#"{"city": "abc\\U0000DF"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0000E0",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\U0000D800",
+                r#"{"city": "abc\\U0000D800"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uD800",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uDBFF",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uDB",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uDC",
+                r#"{"city": "abc\\uDC"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uDC0",
+                r#"{"city": "abc\\uDC0"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uDFF",
+                r#"{"city": "abc\\uDFF"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uE0",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uD83D\\uDC",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uD800\\uDC0",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uDBFF\\uDFF",
+                r#"{"city": "abc"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\\\uD83D\\uDC",
+                r#"{"city": "abc\\\\uD83D\\uDC"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uD83D\\uD8",
+                r#"{"city": "abc\\uD83D\\uD8"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uD7FF\\uDC",
+                r#"{"city": "abc\\uD7FF\\uDC"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\uDC00\\uDC",
+                r#"{"city": "abc\\uDC00\\uDC"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\u+4",
+                r#"{"city": "abc\\u+4"#,
+                &[],
+            ),
         ];
         for (dialect, call, expected, wrapping) in cases {
             let characters = by_the_character(call);
