@@ -11,7 +11,7 @@ use std::sync::{
 use rustc_hash::FxHashMap;
 #[cfg(feature = "in-process")]
 use smg_worker::runtime::{DecodeMembers, PoolRoutingSummary};
-#[cfg(feature = "controller")]
+#[cfg(any(feature = "in-process", feature = "controller"))]
 use smg_worker::UNKNOWN_MODEL_ID;
 use smg_worker::{
     identity::basic::Worker,
@@ -36,6 +36,8 @@ pub struct Members {
     summaries: [Option<Arc<PoolRoutingSummary>>; 4],
     #[cfg(feature = "controller")]
     staged_reach: Option<Arc<[ListReach; 4]>>,
+    #[cfg(feature = "in-process")]
+    model: Option<Arc<str>>,
     #[cfg(feature = "in-process")]
     by_role: OnceLock<ByRole>,
     #[cfg(feature = "controller")]
@@ -65,6 +67,8 @@ impl Members {
             #[cfg(feature = "controller")]
             staged_reach: None,
             #[cfg(feature = "in-process")]
+            model: None,
+            #[cfg(feature = "in-process")]
             by_role: OnceLock::new(),
             #[cfg(feature = "controller")]
             cut_init: parking_lot::Mutex::new(()),
@@ -80,9 +84,12 @@ impl Generation for Members {
         this
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     fn of_model(model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
-        let this = Self::uninitialized(Arc::clone(members));
+        let mut this = Self::uninitialized(Arc::clone(members));
+        if members.iter().any(|m| m.is_native_realtime_capable()) {
+            this.model = Some(Arc::from(model_id));
+        }
         this.init_staged(Some(model_id));
         Some(this)
     }
@@ -116,6 +123,8 @@ impl Generation for Members {
                 .is_none()
                 .then(|| self.staged_reach.clone())
                 .flatten(),
+            #[cfg(feature = "in-process")]
+            model: self.model.clone(),
             #[cfg(feature = "in-process")]
             by_role: by_role
                 .map(|by_role| self.with_cells(Arc::clone(&by_role.cut)))
@@ -715,7 +724,7 @@ impl Members {
         CUT_PARTS_CALLS.with(|n| n.set(n.get() + 1));
         assert_eq!(stated.len(), self.members.len(), "one answer a member");
         let mut workers: [Vec<Arc<dyn Worker>>; 4] = Default::default();
-        let mut facts: [Vec<FixedFacts>; 4] = Default::default();
+        let mut facts_out: [Vec<FixedFacts>; 4] = Default::default();
         let mut reach: [Vec<Reach>; 4] = Default::default();
         let mut decode_members = DecodeMembers::default();
         for (member, stated) in self.members.iter().zip(stated) {
@@ -726,16 +735,53 @@ impl Members {
             if at == place(Role::Decode) {
                 decode_members.add_worker(member.as_ref());
             }
+            let mut facts = stated.facts;
+            if facts.demands.support.native_realtime
+                && self.model.as_deref().is_some_and(|model| {
+                    !worker_supports_native_realtime_model(member.as_ref(), model)
+                })
+            {
+                facts.demands.support.native_realtime = false;
+            }
             workers[at].push(Arc::clone(member));
-            facts[at].push(stated.facts);
+            facts_out[at].push(facts);
             reach[at].push(stated.reach);
         }
         CutParts {
             workers,
-            facts,
+            facts: facts_out,
             reach,
             decode_members,
         }
+    }
+}
+
+#[cfg(feature = "in-process")]
+fn worker_supports_native_realtime_model(worker: &dyn Worker, model_id: &str) -> bool {
+    let Some(caps) = worker.native_realtime_capabilities() else {
+        return false;
+    };
+    if model_id == UNKNOWN_MODEL_ID {
+        return true;
+    }
+    let mut has_cards = false;
+    let mut exact = None;
+    let mut first_alias = None;
+    worker.any_model(&mut |card| {
+        has_cards = true;
+        if card.id == model_id {
+            exact = Some(card.id == caps.model_id);
+            return true;
+        }
+        if first_alias.is_none() && card.aliases.iter().any(|a| a == model_id) {
+            first_alias = Some(card.id == caps.model_id);
+        }
+        false
+    });
+    if has_cards {
+        exact.or(first_alias).unwrap_or(false)
+    } else {
+        caps.model_id == model_id
     }
 }
 
