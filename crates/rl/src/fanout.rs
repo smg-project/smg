@@ -10,6 +10,7 @@ use axum::{
 use futures::{stream, StreamExt};
 use openai_protocol::rl::{RlFailedCall, RlFanoutResponse};
 use serde::Deserialize;
+use tokio::runtime::Handle;
 use tracing::info;
 
 use crate::{
@@ -54,10 +55,11 @@ pub async fn run_fanout(
     run_fanout_with_selector(state, targets, req, None).await
 }
 
-struct FlushOnDrop<'a>(&'a RlState, Vec<FlushKey>);
+struct FlushOnDrop<'a>(&'a RlState, Vec<FlushKey>, Option<Handle>);
 impl Drop for FlushOnDrop<'_> {
     fn drop(&mut self) {
-        let _ = self.0.spawn_flush(std::mem::take(&mut self.1));
+        let keys = std::mem::take(&mut self.1);
+        let _ = self.0.spawn_flush(keys, self.2.as_ref());
     }
 }
 
@@ -70,7 +72,7 @@ pub async fn run_fanout_with_selector(
 ) -> RlFanoutResponse {
     let total = targets.len();
     let should_flush = flushes_cache(req);
-    let mut pending = FlushOnDrop(state, Vec::new());
+    let mut pending = FlushOnDrop(state, Vec::new(), Handle::try_current().ok());
     let mut outcomes = stream::iter(targets)
         .map(|w| async move {
             let r = call_worker_matching(state, &w, req, selector).await;
@@ -86,7 +88,9 @@ pub async fn run_fanout_with_selector(
         match r {
             Ok(o) if o.is_success() => {
                 if should_flush && o.body["success"] != false {
-                    pending.1.push((w.url, w.is_dp_aware.then_some(w.base_url)));
+                    pending
+                        .1
+                        .push((w.id.clone(), w.url, w.is_dp_aware.then_some(w.base_url)));
                 }
                 report.succeeded += 1;
                 report.results.insert(w.id, o);

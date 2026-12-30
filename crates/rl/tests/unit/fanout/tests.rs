@@ -327,8 +327,22 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
     );
     assert_eq!(
         seen.lock().unwrap().get(3).cloned(),
-        Some(both_ranks),
+        Some(both_ranks.clone()),
         "last duplicate flush_cache:true must clear both DP ranks"
+    );
+
+    let dup_mixed = Request::post("/workers/r0/engine/update_weights_from_disk")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"flush_cache":0,"flush_cache":true}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(dup_mixed).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        seen.lock().unwrap().get(4).cloned(),
+        Some(both_ranks),
+        "last duplicate flush_cache:true after non-bool must clear both DP ranks"
     );
 
     let dup_false = Request::post("/workers/r0/engine/update_weights_from_disk")
@@ -341,9 +355,168 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
     );
     assert_eq!(
         seen.lock().unwrap().len(),
-        4,
+        5,
         "last duplicate flush_cache:false must not clear cache"
     );
+}
+
+#[test]
+fn cache_flush_warning_redacts_credentials_and_drop_outside_runtime_still_cleans() {
+    use std::{fmt, future::pending, sync::Mutex, time::Duration};
+
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+    use tracing::{
+        field::{Field, Visit},
+        span::{Attributes, Id, Record},
+        Event, Metadata, Subscriber,
+    };
+
+    use crate::calls::{CallFailure, RankReply, RlControlCalls};
+
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    struct Msg(String);
+    impl Visit for Msg {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+    impl Subscriber for Capture {
+        fn enabled(&self, meta: &Metadata<'_>) -> bool {
+            *meta.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            let mut m = Msg(String::new());
+            event.record(&mut m);
+            self.0.lock().unwrap().push(m.0);
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    #[derive(Debug)]
+    struct ParkCall(Arc<Notify>);
+    #[async_trait]
+    impl RlControlCalls for ParkCall {
+        async fn call(
+            &self,
+            _: &str,
+            _: Option<Value>,
+            _: Duration,
+        ) -> Result<Vec<RankReply>, CallFailure> {
+            self.0.notify_one();
+            pending().await
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let ok_url = rt.block_on(async { FakeEngine::start(StatusCode::OK, json!({}), 0).await.url });
+
+    let mut cred = worker(
+        "w-secret",
+        "http://user:oksecret@127.0.0.1:9?token=qok",
+        RuntimeType::Sglang,
+    );
+    cred.control_url = Some(ok_url.clone());
+    let fail_st = Arc::new(RlState::new(
+        Arc::new(FakeView(vec![cred])),
+        RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 1,
+        },
+    ));
+    fail_st.set_cache_flush_hook(Arc::new(|_| {
+        Box::pin(async { Err("controller unavailable".to_owned()) })
+    }));
+    tracing::subscriber::with_default(Capture(Arc::clone(&logs)), || {
+        rt.block_on(async {
+            let resp = router::<()>(fail_st)
+                .oneshot(
+                    Request::post("/workers/w-secret/engine/flush_cache")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        });
+    });
+    let joined = logs.lock().unwrap().join("\n");
+    assert!(
+        joined.contains("w-secret"),
+        "cleanup warning must name the worker id, got: {joined}"
+    );
+    assert!(
+        !joined.contains("oksecret") && !joined.contains("qok"),
+        "cleanup warning must not leak URL credentials or query tokens, got: {joined}"
+    );
+
+    let (seen, notify) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
+    let slow_started = Arc::new(Notify::new());
+    let mut slow = worker("slow", "zmq://slow:1", RuntimeType::TokenSpeed);
+    (slow.connection_mode, slow.control_url) = (ConnectionMode::Zmq, None);
+    slow.control_calls = Some(Arc::new(ParkCall(Arc::clone(&slow_started))));
+    let targets = vec![worker("fast", &ok_url, RuntimeType::Sglang), slow];
+    let st = RlState::new(
+        Arc::new(FakeView(targets.clone())),
+        RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 1,
+        },
+    );
+    let hook: crate::CacheFlushHook = {
+        let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
+        Arc::new(move |urls| {
+            let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
+            Box::pin(async move {
+                seen.lock().unwrap().push(urls);
+                notify.notify_waiters();
+                Ok(())
+            })
+        })
+    };
+    st.set_cache_flush_hook(hook);
+    let req = ProxyRequest::from_parts(
+        Method::POST,
+        "flush_cache",
+        None,
+        &HeaderMap::new(),
+        Bytes::new(),
+    )
+    .unwrap();
+    let mut fut = Box::pin(run_fanout(&st, targets, &req));
+    rt.block_on(async {
+        tokio::select! {
+            _ = &mut fut => panic!("slow target must stay parked"),
+            () = slow_started.notified() => {}
+        }
+    });
+    // Drop outside the Tokio runtime context while `rt` is still alive.
+    drop(fut);
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().is_empty() {
+            let notified = notify.notified();
+            if !seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::timeout_at(deadline, notified).await.expect(
+                "drop outside tokio context must still schedule cleanup via captured handle",
+            );
+        }
+    });
+    assert_eq!(seen.lock().unwrap()[0], vec![ok_url]);
 }
 
 #[tokio::test]

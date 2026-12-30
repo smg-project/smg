@@ -8,7 +8,7 @@ use crate::{config::RlConfig, metrics::record_cache_cleanup_failure, view::RlWor
 
 pub type CacheFlushHook =
     Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, Result<(), String>> + Send + Sync>;
-pub(crate) type FlushKey = (String, Option<String>);
+pub(crate) type FlushKey = (String, String, Option<String>);
 
 pub struct RlState {
     pub(crate) view: Arc<dyn RlWorkerView>,
@@ -32,36 +32,43 @@ impl RlState {
     }
 
     /// Spawns on the runtime so cleanup outlives a cancelled caller and logs errors or panics.
-    pub(crate) fn spawn_flush(&self, keys: Vec<FlushKey>) -> Option<JoinHandle<()>> {
+    pub(crate) fn spawn_flush(
+        &self,
+        keys: Vec<FlushKey>,
+        handle: Option<&Handle>,
+    ) -> Option<JoinHandle<()>> {
         let hook = (!keys.is_empty()).then(|| self.flush_hook.get())??;
+        let worker_ids: Vec<String> = keys.iter().map(|(id, _, _)| id.clone()).collect();
+        let Some(rt) = handle.cloned().or_else(|| Handle::try_current().ok()) else {
+            record_cache_cleanup_failure();
+            warn!(target: "smg_rl", workers = ?worker_ids, "rl.cache_cleanup_no_runtime");
+            return None;
+        };
         let (hook, view) = (Arc::clone(hook), Arc::clone(&self.view));
-        Some(Handle::try_current().ok()?.spawn(async move {
+        Some(rt.spawn(async move {
             use std::collections::HashSet;
-            let fallback: Vec<String> = keys.iter().map(|(u, _)| u.clone()).collect();
             let outcome = std::panic::AssertUnwindSafe(async move {
-                let mut urls: HashSet<_> = keys.iter().map(|(u, _)| u.clone()).collect();
-                let dp: HashSet<_> = keys.iter().filter_map(|(_, b)| b.as_deref()).collect();
+                let mut urls: HashSet<_> = keys.iter().map(|(_, u, _)| u.clone()).collect();
+                let dp: HashSet<_> = keys.iter().filter_map(|(_, _, b)| b.as_deref()).collect();
                 for base in dp {
                     urls.extend(view.dp_rank_urls(base));
                 }
-                let urls: Vec<String> = urls.into_iter().collect();
-                let res = hook(urls.clone()).await;
-                (urls, res)
+                hook(urls.into_iter().collect()).await
             })
             .catch_unwind()
             .await;
-            let (workers, err) = match outcome {
-                Ok((_, Ok(()))) => return,
-                Ok((urls, Err(e))) => (urls, e),
-                Err(_) => (fallback, "cache flush hook panicked".to_owned()),
+            let err = match outcome {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e,
+                Err(_) => "cache flush hook panicked".to_owned(),
             };
             record_cache_cleanup_failure();
-            warn!(target: "smg_rl", error = %err, ?workers, "rl.cache_cleanup_failed");
+            warn!(target: "smg_rl", error = %err, workers = ?worker_ids, "rl.cache_cleanup_failed");
         }))
     }
 
     pub(crate) async fn finish_flush(&self, keys: Vec<FlushKey>) {
-        let Some(task) = self.spawn_flush(keys) else {
+        let Some(task) = self.spawn_flush(keys, None) else {
             return;
         };
         if let Err(error) = task.await {

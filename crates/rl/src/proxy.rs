@@ -137,7 +137,7 @@ fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
         && selected.control_dial_url == live.control_dial_url
 }
 
-struct FlushFlag(Option<bool>);
+struct FlushFlag(Option<Value>);
 
 impl<'de> serde::Deserialize<'de> for FlushFlag {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -152,7 +152,7 @@ impl<'de> serde::Deserialize<'de> for FlushFlag {
                 let mut flush = None;
                 while let Some(k) = m.next_key::<std::borrow::Cow<'de, str>>()? {
                     if k == "flush_cache" {
-                        flush = m.next_value()?;
+                        flush = Some(m.next_value()?);
                     } else {
                         let _ = m.next_value::<IgnoredAny>()?;
                     }
@@ -171,7 +171,7 @@ pub(crate) fn flushes_cache(req: &ProxyRequest) -> bool {
             && !req.path.contains('/')
             && (req.body.is_empty()
                 || serde_json::from_slice::<FlushFlag>(&req.body)
-                    .is_ok_and(|f| f.0 != Some(false))))
+                    .is_ok_and(|f| matches!(f.0, None | Some(Value::Null | Value::Bool(true))))))
 }
 
 /// Send `req` to `worker`. `Err` only for transport failures; an upstream
@@ -184,7 +184,9 @@ pub async fn call_worker(
     let outcome = call_worker_matching(state, worker, req, None).await?;
     if flushes_cache(req) && outcome.is_success() && outcome.body["success"] != false {
         let dp = worker.is_dp_aware.then(|| worker.base_url.clone());
-        state.finish_flush(vec![(worker.url.clone(), dp)]).await;
+        state
+            .finish_flush(vec![(worker.id.clone(), worker.url.clone(), dp)])
+            .await;
     }
     Ok(outcome)
 }
