@@ -17,6 +17,8 @@ use crate::gemma::Spelling;
 const LITERALS: &str = r"-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?|true|false";
 const KEY_STAR: &str = r"[^:,{}\[\]<]*";
 const KEY: &str = r"[^:,{}\[\]<]+";
+const PATTERN_KEY: &str = r"[^:,{}\[\]<\s]+";
+const MAX_PATTERN_DEPTH: usize = 32;
 const APPLICATORS: [&str; 7] = [
     "allOf",
     "anyOf",
@@ -47,6 +49,8 @@ struct Walk {
     work: usize,
     open: usize,
     used_open: usize,
+    used_map: bool,
+    flat_maps: bool,
     in_tag: bool,
     #[cfg(test)]
     calls: usize,
@@ -61,6 +65,8 @@ impl Walk {
             work: WORK,
             open: OPEN_DEPTH,
             used_open: 0,
+            used_map: false,
+            flat_maps: false,
             in_tag: false,
             #[cfg(test)]
             calls: 0,
@@ -107,21 +113,37 @@ impl Ends<'_> {
     /// empty and a map follows its key patterns and `additionalProperties` within [`NODES`].
     fn members(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
         let target = definitions.target_of(schema);
-        let properties = keyword(schema, target, "properties")
-            .and_then(Value::as_object)
-            .filter(|properties| !properties.is_empty());
-        let Some(properties) = properties else {
+        let Some(properties) = nonempty_object(schema, target, "properties") else {
             return self.unlisted_members(schema, target, definitions, walk);
         };
-        let required: Vec<&str> = keyword(schema, target, "required")
-            .and_then(Value::as_array)
-            .map(|names| names.iter().filter_map(Value::as_str).collect())
-            .unwrap_or_default();
+        let required: Vec<&str> = [Some(schema), target]
+            .into_iter()
+            .flatten()
+            .filter_map(|node| node.get("required").and_then(Value::as_array))
+            .flat_map(|names| names.iter().filter_map(Value::as_str))
+            .collect();
         let required = Required::from(required);
         let mut sorted: Vec<(&String, &Value)> = properties.iter().collect();
         sorted.sort_by_cached_key(|(key, _)| key.to_lowercase());
         let flags: Vec<bool> = sorted.iter().map(|(key, _)| required.holds(key)).collect();
-        let pairs = fit_slots(
+        let (before_values, outer_map) = (walk.values, walk.used_map);
+        walk.used_map = false;
+        let check = |pairs: &[Grammar]| {
+            let weights: Vec<(usize, bool)> = pairs
+                .iter()
+                .zip(&flags)
+                .map(|(pair, &required)| (pair.nodes(), required))
+                .collect();
+            (joined_nodes(&weights) <= NODES).then(|| {
+                let tagged: Vec<(Grammar, bool)> = pairs
+                    .iter()
+                    .zip(&flags)
+                    .map(|(pair, &required)| (pair.clone(), required))
+                    .collect();
+                joined(&tagged, ",")
+            })
+        };
+        let mut pairs = fit_slots(
             &sorted,
             walk,
             |(key, property), walk| {
@@ -130,22 +152,27 @@ impl Ends<'_> {
                     self.value(property, definitions, walk),
                 ])
             },
-            |pairs| {
-                let weights: Vec<(usize, bool)> = pairs
-                    .iter()
-                    .zip(&flags)
-                    .map(|(pair, &required)| (pair.nodes(), required))
-                    .collect();
-                (joined_nodes(&weights) <= NODES).then(|| {
-                    let tagged: Vec<(Grammar, bool)> = pairs
-                        .iter()
-                        .zip(&flags)
-                        .map(|(pair, &required)| (pair.clone(), required))
-                        .collect();
-                    joined(&tagged, ",")
-                })
-            },
+            check,
         );
+        if pairs.is_none() && walk.used_map && !walk.flat_maps {
+            let saved_open = walk.open;
+            walk.values = before_values;
+            walk.open = 0;
+            walk.flat_maps = true;
+            let flat: Vec<Grammar> = sorted
+                .iter()
+                .map(|(key, property)| {
+                    Grammar::Sequence(vec![
+                        Grammar::ConstString(format!("{key}:")),
+                        self.value(property, definitions, walk),
+                    ])
+                })
+                .collect();
+            walk.flat_maps = false;
+            walk.open = saved_open;
+            pairs = check(&flat);
+        }
+        walk.used_map |= outer_map;
         pairs.unwrap_or_else(|| any_pairs(self.open_value(walk)))
     }
 
@@ -156,6 +183,7 @@ impl Ends<'_> {
         definitions: Definitions<'_>,
         walk: &mut Walk,
     ) -> Grammar {
+        const OPEN_PAIR_MIN: usize = 9;
         let extra = keyword(schema, target, "additionalProperties");
         let is_open_schema = |value: &Value| {
             value == &Value::Bool(true) || value.as_object().is_some_and(serde_json::Map::is_empty)
@@ -163,14 +191,12 @@ impl Ends<'_> {
         let extra_min = match extra {
             Some(Value::Bool(false)) => 0,
             Some(values) if values.is_object() && !is_open_schema(values) => 4,
-            _ => 8,
+            _ => OPEN_PAIR_MIN,
         };
-        let open_extra = extra_min == 8;
+        let open_extra = extra_min == OPEN_PAIR_MIN;
         let mut rules: Vec<(String, Option<&Value>)> = Vec::new();
         let mut min_sum = extra_min;
-        if let Some(patterns) =
-            keyword(schema, target, "patternProperties").and_then(Value::as_object)
-        {
+        if let Some(patterns) = nonempty_object(schema, target, "patternProperties") {
             for (pattern, value) in patterns {
                 let rule_schema = if is_open_schema(value) {
                     if open_extra {
@@ -182,8 +208,12 @@ impl Ends<'_> {
                 } else {
                     continue;
                 };
-                // Even at depth 0 an open pair is 8 nodes and a typed pair is at least 4.
-                min_sum += if rule_schema.is_none() { 8 } else { 4 };
+                // At depth 0 an open pair is 9 nodes (1+1+1+6) and a typed pair is at least 4.
+                min_sum += if rule_schema.is_none() {
+                    OPEN_PAIR_MIN
+                } else {
+                    4
+                };
                 if (extra_min > 0 || !rules.is_empty()) && 2 * (1 + min_sum) + 5 > NODES {
                     return any_pairs(self.open_value(walk));
                 }
@@ -228,6 +258,9 @@ impl Ends<'_> {
         definitions: Definitions<'_>,
         walk: &mut Walk,
     ) -> Grammar {
+        if walk.flat_maps {
+            return any_pairs(self.any_value(0, walk.in_tag));
+        }
         let map = fit_slots(
             rules,
             walk,
@@ -259,7 +292,12 @@ impl Ends<'_> {
                 })
             },
         );
-        map.unwrap_or_else(|| any_pairs(self.open_value(walk)))
+        if let Some(grammar) = map {
+            walk.used_map = true;
+            grammar
+        } else {
+            any_pairs(self.open_value(walk))
+        }
     }
 
     fn value(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
@@ -498,13 +536,14 @@ fn fit_slots<T>(
 }
 
 /// Translates a delimiter-safe JSON Schema key pattern into a non-empty full-match Gemma key
-/// regex; uncompiled, nullable, or delimiter-matching patterns fall back to [`KEY`].
+/// regex, keeping the non-empty subset of simple nullable patterns and falling back to
+/// [`PATTERN_KEY`].
 fn pattern_key(pattern: &str) -> String {
     if !compiles(pattern) {
-        return KEY.to_string();
+        return PATTERN_KEY.to_string();
     }
     let Some(branches) = split_key_branches(pattern) else {
-        return KEY.to_string();
+        return PATTERN_KEY.to_string();
     };
     let mut out = Vec::with_capacity(branches.len());
     for branch in branches {
@@ -514,12 +553,107 @@ fn pattern_key(pattern: &str) -> String {
         let (suf, body) = rest
             .strip_suffix('$')
             .map_or((KEY_STAR, rest), |body| ("", body));
-        if body.is_empty() || !safe_key_body(body) || nullable_key_body(body) {
-            return KEY.to_string();
+        if body.is_empty() || !safe_key_body(body) {
+            return PATTERN_KEY.to_string();
         }
-        out.push(format!("{pre}{body}{suf}"));
+        if nullable_key_body(body) {
+            if !pre.is_empty() || !suf.is_empty() {
+                return PATTERN_KEY.to_string();
+            }
+            let Some(nonempty) = nonempty_key_body(body) else {
+                return PATTERN_KEY.to_string();
+            };
+            out.push(nonempty);
+        } else {
+            out.push(format!("{pre}{body}{suf}"));
+        }
     }
     out.join("|")
+}
+
+fn nonempty_key_body(body: &str) -> Option<String> {
+    if !nullable_key_body(body) {
+        return Some(body.to_string());
+    }
+    let bytes = body.as_bytes();
+    let atom_end = match *bytes.first()? {
+        b'(' => {
+            let (mut depth, mut in_class, mut i, mut end) = (0usize, false, 0, None);
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\\' => i += 2,
+                    b'[' if !in_class => {
+                        in_class = true;
+                        i += 1;
+                    }
+                    b']' if in_class => {
+                        in_class = false;
+                        i += 1;
+                    }
+                    b'(' if !in_class => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' if !in_class => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            end = Some(i);
+                            break;
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+            end?
+        }
+        b'[' => body[1..].find(']')? + 2,
+        b'\\' => 2.min(bytes.len()),
+        _ => body.chars().next()?.len_utf8(),
+    };
+    let (atom, quant) = (&body[..atom_end], &body[atom_end..]);
+    let base = if atom.starts_with('(') && nullable_key_body(atom) {
+        let inner = &atom[1..atom.len() - 1];
+        let parts: Vec<String> = split_key_branches(inner)?
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .map(nonempty_key_body)
+            .collect::<Option<Vec<_>>>()?;
+        if parts.is_empty() {
+            return None;
+        }
+        format!("({})", parts.join("|"))
+    } else {
+        atom.to_string()
+    };
+    match quant {
+        "" => atom.starts_with('(').then_some(base),
+        "?" => Some(base),
+        "*" | "+" => Some(format!("{base}+")),
+        _ if quant.starts_with('{') && quant.ends_with('}') => {
+            let inside = &quant[1..quant.len() - 1];
+            match inside.split_once(',') {
+                Some((_, "")) => Some(format!("{base}+")),
+                Some((_, hi)) if hi.parse::<u32>().is_ok_and(|n| n > 0) => {
+                    Some(format!("{base}{{1,{hi}}}"))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn nonempty_object<'a>(
+    schema: &'a Value,
+    target: Option<&'a Value>,
+    name: &str,
+) -> Option<&'a serde_json::Map<String, Value>> {
+    [Some(schema), target]
+        .into_iter()
+        .flatten()
+        .filter_map(|node| node.get(name).and_then(Value::as_object))
+        .find(|map| !map.is_empty())
 }
 
 fn nullable_key_body(body: &str) -> bool {
@@ -654,13 +788,9 @@ fn schema_declares_members(
     };
     *budget = remaining;
     let target = definitions.target_of(schema);
-    let has_props = keyword(schema, target, "properties")
-        .and_then(Value::as_object)
-        .is_some_and(|map| !map.is_empty());
-    let has_patterns = keyword(schema, target, "patternProperties")
-        .and_then(Value::as_object)
-        .is_some_and(|map| !map.is_empty());
-    if has_props || has_patterns {
+    if nonempty_object(schema, target, "properties").is_some()
+        || nonempty_object(schema, target, "patternProperties").is_some()
+    {
         return true;
     }
     if let Some(target) = target {
@@ -692,7 +822,12 @@ fn split_key_branches(pattern: &str) -> Option<Vec<&str>> {
         }
         match c {
             '[' => in_class = true,
-            '(' => depth += 1,
+            '(' => {
+                depth += 1;
+                if depth > MAX_PATTERN_DEPTH {
+                    return None;
+                }
+            }
             ')' => depth = depth.checked_sub(1)?,
             '|' if depth == 0 => {
                 branches.push(&pattern[start..at]);
@@ -1552,55 +1687,65 @@ mod tests {
             ("^a|b$", &format!("a{KEY_STAR}|{KEY_STAR}b")),
             ("^[a-z0-9_-]+$", "[a-z0-9_-]+"),
             (r"^x_\d{1,3}$", r"x_\d{1,3}"),
-            ("(?!bad)", KEY),
-            ("^.*$", KEY),
-            ("^a:b$", KEY),
-            ("[^a]", KEY),
-            ("^[0-Z]+$", KEY),
-            ("^[a:b]$", KEY),
-            ("^[a-", KEY),
-            ("^(a", KEY),
-            ("^a)", KEY),
-            ("^a^b$", KEY),
-            ("^$", KEY),
-            (r"^a\s$", KEY),
-            (r"^a\:$", KEY),
-            ("^a{1,2,3}$", KEY),
-            ("^a{}$", KEY),
-            ("^[z-a]$", KEY),
-            (r"^[a-\:]$", KEY),
-            ("^[]$", KEY),
-            ("^*a$", KEY),
-            ("^a**$", KEY),
-            ("^{1}$", KEY),
-            ("^a{3,1}$", KEY),
-            (r"^\Afoo\z$", KEY),
-            (r"^a\x3Ab$", KEY),
-            (r"^\u003a$", KEY),
-            (r"^\x2c$", KEY),
-            (r"^\x7d$", KEY),
-            (r"^[a-\x3a]$", KEY),
-            (r"^a[\.-A]b$", KEY),
-            (r"^[\!-~]+$", KEY),
-            (r"^[\|-~]+$", KEY),
-            (r"^[\+-/]+$", KEY),
-            (r"^[\;-=]+$", KEY),
-            (r"^[\\-a]+$", KEY),
-            (r"^[\d-a]+$", KEY),
-            (r"^[0-\~]+$", KEY),
-            (r"^[a-\}]+$", KEY),
-            (r"^[a-\d]+$", KEY),
-            ("^ +$", KEY),
-            ("^\t+$", KEY),
-            ("^[ ]+$", KEY),
-            ("^a*$", KEY),
-            ("^[a-z]*$", KEY),
-            ("x?", KEY),
-            ("^a?b?$", KEY),
-            ("^a{0,3}$", KEY),
-            ("^(a?)+$", KEY),
-            ("^(?:a|)$", KEY),
-            ("^é?$", KEY),
+            ("(?!bad)", PATTERN_KEY),
+            ("^.*$", PATTERN_KEY),
+            ("^a:b$", PATTERN_KEY),
+            ("[^a]", PATTERN_KEY),
+            ("^[0-Z]+$", PATTERN_KEY),
+            ("^[a:b]$", PATTERN_KEY),
+            ("^[a-", PATTERN_KEY),
+            ("^(a", PATTERN_KEY),
+            ("^a)", PATTERN_KEY),
+            ("^a^b$", PATTERN_KEY),
+            ("^$", PATTERN_KEY),
+            (r"^a\s$", PATTERN_KEY),
+            (r"^a\:$", PATTERN_KEY),
+            ("^a{1,2,3}$", PATTERN_KEY),
+            ("^a{}$", PATTERN_KEY),
+            ("^[z-a]$", PATTERN_KEY),
+            (r"^[a-\:]$", PATTERN_KEY),
+            ("^[]$", PATTERN_KEY),
+            ("^*a$", PATTERN_KEY),
+            ("^a**$", PATTERN_KEY),
+            ("^{1}$", PATTERN_KEY),
+            ("^a{3,1}$", PATTERN_KEY),
+            (r"^\Afoo\z$", PATTERN_KEY),
+            (r"^a\x3Ab$", PATTERN_KEY),
+            (r"^\u003a$", PATTERN_KEY),
+            (r"^\x2c$", PATTERN_KEY),
+            (r"^\x7d$", PATTERN_KEY),
+            (r"^[a-\x3a]$", PATTERN_KEY),
+            (r"^a[\.-A]b$", PATTERN_KEY),
+            (r"^[\!-~]+$", PATTERN_KEY),
+            (r"^[\|-~]+$", PATTERN_KEY),
+            (r"^[\+-/]+$", PATTERN_KEY),
+            (r"^[\;-=]+$", PATTERN_KEY),
+            (r"^[\\-a]+$", PATTERN_KEY),
+            (r"^[\d-a]+$", PATTERN_KEY),
+            (r"^[0-\~]+$", PATTERN_KEY),
+            (r"^[a-\}]+$", PATTERN_KEY),
+            (r"^[a-\d]+$", PATTERN_KEY),
+            ("^ +$", PATTERN_KEY),
+            ("^\t+$", PATTERN_KEY),
+            ("^[ ]+$", PATTERN_KEY),
+            ("^a*$", "a+"),
+            ("^[a-z]*$", "[a-z]+"),
+            ("x?", PATTERN_KEY),
+            ("^a?b?$", PATTERN_KEY),
+            ("^a{0,3}$", "a{1,3}"),
+            ("^a{0,}$", "a+"),
+            ("^a{0,0}$", PATTERN_KEY),
+            ("^a{0}$", PATTERN_KEY),
+            ("^a?$", "a"),
+            ("^(a?)+$", "(a)+"),
+            ("^(a|)$", "(a)"),
+            ("^(?:a|)$", PATTERN_KEY),
+            ("^(ab)*$", "(ab)+"),
+            (r"^(\)a)*$", r"(\)a)+"),
+            ("^([)a])*$", "([)a])+"),
+            (r"^[\da-z]*$", r"[\da-z]+"),
+            ("^é?$", "é"),
+            (r"^\d*$", r"\d+"),
             (r"^\d+$", r"\d+"),
             (r"^\w+$", r"\w+"),
             (r"^a\.b$", r"a\.b"),
@@ -1951,5 +2096,126 @@ mod tests {
         assert!(compared >= 3, "every property is looked up");
         assert_eq!(compared, comparisons(), "one comparison a property");
         assert_eq!(repeated, once);
+    }
+
+    #[test]
+    fn v7_deep_groups_masked_ref_enclosing_map_and_preflight_hold() {
+        let ends = Ends {
+            call_exits: &[],
+            spelling: Spelling::GEMMA4,
+        };
+        let build =
+            |schema: &Value| ends.members(schema, Definitions::of(schema), &mut Walk::new());
+
+        let ok_32 = format!(
+            "^{}a{}$",
+            "(".repeat(MAX_PATTERN_DEPTH),
+            ")".repeat(MAX_PATTERN_DEPTH)
+        );
+        let over_33 = format!(
+            "^{}a{}$",
+            "(".repeat(MAX_PATTERN_DEPTH + 1),
+            ")".repeat(MAX_PATTERN_DEPTH + 1)
+        );
+        assert_eq!(pattern_key(&ok_32), ok_32[1..ok_32.len() - 1]);
+        assert_eq!(pattern_key(&over_33), PATTERN_KEY);
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let deep = format!("^{}a{}$", "(".repeat(25_000), ")".repeat(25_000));
+                assert_eq!(pattern_key(&deep), PATTERN_KEY);
+            })
+            .expect("spawn");
+        handle
+            .join()
+            .expect("25,000 nested groups finished on 256 KiB stack");
+
+        let masked = value!({
+            "$defs": {"T": {
+                "type": "object",
+                "properties": {"id": {"type": "integer"}},
+                "required": ["id"],
+                "additionalProperties": false,
+            }},
+            "$ref": "#/$defs/T",
+            "properties": {},
+            "required": [],
+            "allOf": [{}],
+        });
+        assert_eq!(
+            build(&masked).to_json(),
+            value!({"type": "sequence", "elements": [
+                pair("id", value!({"type": "json_schema", "json_schema": {"type": "integer"}})),
+            ]})
+        );
+        let masked_in_allof = value!({
+            "$defs": {"T": {"type": "object", "properties": {"id": {"type": "integer"}}}},
+            "type": "object",
+            "additionalProperties": false,
+            "allOf": [{"$ref": "#/$defs/T", "properties": {}}],
+        });
+        assert_ne!(
+            build(&masked_in_allof).to_json(),
+            value!({"type": "const_string", "value": ""})
+        );
+
+        let mut b_props = serde_json::Map::new();
+        for i in 0..21 {
+            let ty = if i == 9 { "boolean" } else { "string" };
+            b_props.insert(format!("k{i:02}"), value!({"type": ty}));
+        }
+        let enclosing = value!({
+            "type": "object",
+            "properties": {
+                "m": {
+                    "type": "object",
+                    "patternProperties": {
+                        "^n$": true,
+                        "^big$": {"type": "object", "properties": b_props},
+                    },
+                },
+            },
+            "required": ["m"],
+        });
+        let enc_g = build(&enclosing);
+        assert!(enc_g.nodes() <= NODES, "nodes={}", enc_g.nodes());
+        assert_eq!(
+            enc_g.to_json()["elements"][0]["elements"][0],
+            value!({"type": "const_string", "value": "m:"})
+        );
+
+        let mk_pat = |n: usize| -> serde_json::Map<String, Value> {
+            (0..n)
+                .map(|i| (format!("^k{i:03}$"), value!(true)))
+                .collect()
+        };
+        let a_map = value!({
+            "type": "object",
+            "additionalProperties": false,
+            "patternProperties": mk_pat(228),
+        });
+        let b_map = value!({
+            "type": "object",
+            "additionalProperties": false,
+            "patternProperties": mk_pat(12),
+        });
+        let two_maps = value!({
+            "type": "object",
+            "properties": {"a": a_map, "b": b_map},
+            "required": ["a", "b"],
+        });
+        let two_g = build(&two_maps);
+        assert!(two_g.nodes() <= NODES, "nodes={}", two_g.nodes());
+        let b_str = two_g.to_json()["elements"][1].to_string();
+        assert!(
+            b_str.contains("\"begin\":\"[\""),
+            "sibling b must keep depth >= 1: {b_str}"
+        );
+        let fit_227 = value!({
+            "type": "object",
+            "additionalProperties": false,
+            "patternProperties": mk_pat(227),
+        });
+        assert!(build(&fit_227).to_json().to_string().contains("k226"));
     }
 }
