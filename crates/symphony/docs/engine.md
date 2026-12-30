@@ -52,16 +52,19 @@ What the engine decides for every format, and what it leaves open:
   answers leave it out.
 - A terminal with no transition from the current state is text, as the model wrote it:
   `</think>` in content is content. A terminal inside a code fence is a terminal, as for every
-  parser that reads markers (Bellwether #16). Inside a JSON call (`CallSyntax::Json`) whose layout
-  closes after a line break (`qwen3`, `qwen2.5` and `ripple`; not `ergo`) and whose text opens
-  with a line break (`<tool_call>\n`, leaving inline calls such as EXAONE, Granite 4.1 llmon
-  preview and A.X untouched), a terminal in a string's plain text is that string's text while
-  everything the call holds so far is strictly valid JSON with no raw control character, so the
-  template's line break before `</tool_call>` still ends a string the model never closed; a named
-  call's arguments (`CallSyntax::NamedArguments`) keep a terminal inside any open string as text.
-  In the other call syntaxes a terminal ends the call there. Under `Engine::reads_json_answer`,
-  the option the gateway sets for a `json_object` or `json_schema` response format, the engine
-  reads the quote state over
+  parser that reads markers (Bellwether #16). Inside a call's arguments, each syntax's assembler
+  decides whether a terminal closes the call (`CallAssembler::closes`): inside a JSON call
+  (`CallSyntax::Json`) whose layout closes after a line break (`qwen3`, `qwen2.5` and `ripple`;
+  not `ergo`, `without_reasoning` included) and whose text opens with a line break
+  (`<tool_call>\n`, leaving inline calls such as EXAONE, Granite 4.1 llmon preview and A.X
+  untouched), a terminal in a string's plain text is that string's text while everything the call
+  holds so far is strictly valid JSON with no raw control character, so the template's line break
+  before `</tool_call>` still ends a string the model never closed; a named call's arguments
+  (`CallSyntax::NamedArguments`) keep a terminal inside any open string as text; started
+  `ForcedArguments` and unframed JSON lists keep terminals as text, shaped calls close only where
+  their trailer can end, and the remaining call syntaxes end the call at the terminal. Under
+  `Engine::reads_json_answer`, the option the gateway sets for a `json_object` or `json_schema`
+  response format, the engine reads the quote state over
   the text of a content state and over the arguments of a call whose syntax is JSON (fresh at
   every row into one, never in a thought, a thought the request keeps in the content included,
   a tagged or shaped call or the template's wrapping; in a call's arguments over the bytes of

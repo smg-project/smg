@@ -310,6 +310,7 @@ pub struct Format {
     needs_tool_descriptions: bool,
     one_call_a_message: bool,
     keeps_exits_out_of_json: bool,
+    json_call_closes_after_newline: bool,
     marker_tokens: Vec<String>,
     layout: Option<Box<Layout>>,
     answer_whitespace: Whitespace,
@@ -410,6 +411,7 @@ impl Format {
             needs_tool_descriptions: false,
             one_call_a_message: false,
             keeps_exits_out_of_json: false,
+            json_call_closes_after_newline: true,
             marker_tokens: Vec::new(),
             layout: None,
             answer_whitespace: Whitespace::Free,
@@ -868,6 +870,9 @@ impl Format {
     /// The text of a call's header is the giver's to get right: nothing reads it back.
     #[must_use]
     pub fn with_layout(mut self, layout: Layout) -> Self {
+        self.json_call_closes_after_newline = layout
+            .json_call("")
+            .is_none_or(|(_, trailer)| trailer.ends_with('\n'));
         self.layout = Some(Box::new(layout));
         self
     }
@@ -890,13 +895,10 @@ impl Format {
         self.layout.as_deref()
     }
 
-    /// Whether a JSON call's tag writes a line break before the closing marker: the family's
-    /// spelling does, and so does a layout whose call trailer ends with one.
+    /// Whether a JSON call closes after a line break; kept across [`Self::without_reasoning`],
+    /// which drops the layout, and off when the variant reads no `CallSyntax::Json` calls.
     pub(crate) fn json_call_closes_after_newline(&self) -> bool {
-        self.layout
-            .as_deref()
-            .and_then(|layout| layout.json_call(""))
-            .is_none_or(|(_, trailer)| trailer.ends_with('\n'))
+        self.calls == Some(CallSyntax::Json) && self.json_call_closes_after_newline
     }
 
     /// The table for a request with `separate_reasoning: false`: the thought and every marker that

@@ -1872,11 +1872,31 @@ mod tests {
             (&q3, two(qwen, "\n", r#"{"code": "5" pipe"}}"#)),
             (&q3, two(qwen, "\n", r#"{"path": "C:\"}}"#)),
             (&ergo(), ergo_open_nl.to_string()),
+            (&ergo().without_reasoning(), ergo_open_nl.to_string()),
             (&ax, two(qwen, "", r#"{"path": "C:\"}}"#)),
         ] {
             let said = the_same_at_every_cut(|p| read_with(table, p), &output);
             assert_eq!(said.calls.last(), Some(&second), "{output}");
         }
+        assert!(Format::new("bare")
+            .calls(CallSyntax::Json)
+            .json_call_closes_after_newline());
+        assert!(q3
+            .clone()
+            .without_reasoning()
+            .json_call_closes_after_newline());
+        assert!(ergo_closing_after_newline
+            .without_reasoning()
+            .json_call_closes_after_newline());
+        assert!(!q3.clone().without_calls().json_call_closes_after_newline());
+        assert!(!q3
+            .clone()
+            .without_calls_as_written()
+            .json_call_closes_after_newline());
+        assert!(!q3
+            .clone()
+            .with_forced_call(crate::ForcedCall::Arguments)
+            .json_call_closes_after_newline());
         let cut =
             "<tool_call>\n{\"name\": \"first\", \"arguments\": {\"p\": \"C:\\</tool_call>Sorry.";
         let said = the_same_at_every_cut(|p| read_with(&q3, p), cut);
