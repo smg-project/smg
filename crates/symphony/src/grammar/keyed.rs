@@ -545,21 +545,36 @@ mod tests {
                 "$defs": {
                     "A": {"$ref": "#/$defs/B"},
                     "B": {"type": "string", "const": "i<arg_key_count"},
-                    "Big": {"type": "string", "const": "a".repeat(64 * 1024)},
+                    "Plain": {"type": "string"},
+                    "NullStr": {"type": "string", "nullable": true},
+                    "Big": {"type": "string", "const": format!("<arg_key{}", "a".repeat(64 * 1024 - 8))},
+                    "BigPlain": {"type": "string", "const": "a".repeat(64 * 1024)},
                 },
                 "properties": {
                     "a0": {"$ref": "#/$defs/Big"},
                     "a1": {"$ref": "#/$defs/Big"},
                     "a2": {"$ref": "#/$defs/Big"},
                     "a3": {"$ref": "#/$defs/Big"},
+                    "p0": {"$ref": "#/$defs/BigPlain"},
+                    "p1": {"$ref": "#/$defs/BigPlain"},
+                    "p2": {"$ref": "#/$defs/BigPlain"},
+                    "p3": {"$ref": "#/$defs/BigPlain"},
                     "expr": {"type": "string", "const": "i<arg_key_count"},
-                    "unsafe_close": {"type": "string", "const": "a</arg_value>b"},
-                    "unsafe_exit": {"type": "string", "const": "a<tool_call>b"},
-                    "lt_raw": {"type": "string", "const": "<"},
-                    "nullable_str": {"type": "string", "const": "abc", "nullable": true},
+                    "unsafe_close": {"type": "string", "const": "a<arg_key</arg_value>b"},
+                    "unsafe_exit": {"type": "string", "const": "a<arg_key<tool_call>b"},
+                    "plain_const": {"type": "string", "const": "<"},
+                    "nullable_direct": {"type": "string", "const": "i<arg_key_count", "nullable": true},
+                    "nullable_ref_target": {"$ref": "#/$defs/NullStr", "const": "i<arg_key_count"},
+                    "nullable_ref_sibling": {"$ref": "#/$defs/Plain", "const": "i<arg_key_count", "nullable": true},
+                    "array_null": {"type": ["string", "null"], "const": "i<arg_key_count"},
                     "two_hop": {"$ref": "#/$defs/A"},
                 },
-                "required": ["expr", "unsafe_close", "unsafe_exit", "lt_raw", "nullable_str", "two_hop"],
+                "required": [
+                    "p0", "p1", "p2", "p3",
+                    "expr", "unsafe_close", "unsafe_exit", "plain_const",
+                    "nullable_direct", "nullable_ref_target", "nullable_ref_sibling",
+                    "array_null", "two_hop",
+                ],
                 "additionalProperties": false,
             }),
         );
@@ -570,30 +585,39 @@ mod tests {
             .payload();
         let pairs = required_calls(&payload)[0]["content"]["elements"]
             .as_array()
-            .expect("ten pairs");
+            .expect("seventeen pairs");
         assert_eq!(
             pairs[3]["content"]["elements"][3]["type"], "any_text",
-            "optional a3 falls back after required literals take priority"
+            "optional a3 past the budget the required literals drew first"
         );
         assert_eq!(
-            pairs[4]["elements"][3],
-            value!({"type": "const_string", "value": "i<arg_key_count"})
-        );
-        assert_eq!(pairs[5]["elements"][3]["type"], "any_text");
-        assert_eq!(pairs[6]["elements"][3]["type"], "any_text");
-        assert_eq!(
-            pairs[7]["elements"][3],
-            value!({"type": "const_string", "value": "<"})
+            pairs[4]["elements"][3]["type"], "any_text",
+            "a const without the word"
         );
         assert_eq!(
             pairs[8]["elements"][3],
-            value!({"type": "or", "elements": [
-                {"type": "const_string", "value": "abc"},
-                {"type": "const_string", "value": "null"},
-            ]})
+            value!({"type": "const_string", "value": "i<arg_key_count"})
+        );
+        assert_eq!(pairs[9]["elements"][3]["type"], "any_text");
+        assert_eq!(pairs[10]["elements"][3]["type"], "any_text");
+        assert_eq!(pairs[11]["elements"][3]["type"], "any_text");
+        let lit_or_null = value!({"type": "or", "elements": [
+            {"type": "const_string", "value": "i<arg_key_count"},
+            {"type": "const_string", "value": "null"},
+        ]});
+        assert_eq!(pairs[12]["elements"][3], lit_or_null);
+        assert_eq!(pairs[13]["elements"][3], lit_or_null);
+        assert_eq!(
+            pairs[14]["elements"][3],
+            value!({"type": "const_string", "value": "i<arg_key_count"}),
+            "nullable beside the $ref"
         );
         assert_eq!(
-            pairs[9]["elements"][3],
+            pairs[15]["elements"][3],
+            value!({"type": "const_string", "value": "i<arg_key_count"})
+        );
+        assert_eq!(
+            pairs[16]["elements"][3],
             value!({"type": "const_string", "value": "i<arg_key_count"})
         );
     }

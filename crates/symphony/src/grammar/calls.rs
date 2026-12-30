@@ -42,8 +42,9 @@ pub(super) fn in_block(
     }
 }
 
-/// Bytes of string literals (`const`, and on DSML `enum` words too) one call may spell before
-/// falling back to value text; required arguments draw before optional ones.
+/// Bytes of string literals (a `const` holding the next parameter's word, and on DSML every
+/// `const` and `enum` word) one call may spell before falling back to value text; required
+/// arguments draw before optional ones.
 pub(super) const LITERAL_BYTES: usize = 256 * 1024;
 const CDATA_OPEN: &str = "<![CDATA[";
 const CDATA_CLOSE: &str = "]]>";
@@ -55,7 +56,7 @@ pub(super) enum Literal {
 }
 
 fn needs_cdata(value: &str) -> bool {
-    !value.is_empty() && (CDATA_OPEN.starts_with(value) || value.starts_with(CDATA_OPEN))
+    value.starts_with(CDATA_OPEN)
 }
 
 pub(super) fn arguments(
@@ -69,16 +70,19 @@ pub(super) fn arguments(
     schema::arguments(
         parameters,
         |key, property, definitions| {
-            let value = match string_const(property, definitions) {
+            let value = match string_const(property, definitions)
+                .filter(|found| found.value.contains(ends.next_open))
+            {
                 Some(found) => match ends.literal(found.value, &mut budget) {
-                    Literal::Written(literal) if found.nullable && literal != "null" => {
-                        Grammar::Or(vec![
-                            Grammar::ConstString(literal),
-                            Grammar::ConstString("null".to_string()),
-                        ])
-                    }
+                    Literal::Written(literal) if found.nullable => Grammar::Or(vec![
+                        Grammar::ConstString(literal),
+                        Grammar::ConstString("null".to_string()),
+                    ]),
                     Literal::Written(literal) => Grammar::ConstString(literal),
-                    Literal::OverBudget | Literal::Unsafe => ends.text(),
+                    // Past the budget the value is text that may hold the word, so the `const`
+                    // stays writable.
+                    Literal::OverBudget => ends.until(&[ends.close]),
+                    Literal::Unsafe => ends.text(),
                 },
                 None => shape(property, definitions, text).map_or_else(text, |(_, value)| value),
             };

@@ -1,12 +1,16 @@
 //! What a call's parameter value may be, read from the tool's parameters schema: the JSON types it
 //! takes, each under the part of the schema that types it, or a constant.
 
-use std::{borrow::Cow, collections::HashSet};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 use serde_json::{json, Map, Value};
 
 /// How deep `$ref`s and combinators are followed within one value.
 const MAX_DEPTH: usize = 32;
+const TOO_DEEP: &str = "references nested too deep";
 
 pub(super) static ANY: Value = Value::Bool(true);
 
@@ -137,18 +141,54 @@ pub(super) fn narrowed(schema: &Map<String, Value>, kind: Kind) -> Cow<'_, Map<S
 pub(super) struct Root<'a>(pub(super) &'a Value);
 
 /// The reference targets one value's options expanded, whether one was skipped as expanded, and
-/// the first part of the schema the options take more loosely than it does.
+/// the first part of the schema the options take more loosely than it does. A `$ref` beside a
+/// `const` or `enum` reads its target whole instead: the targets being read so, and each one's
+/// options once read.
 #[derive(Default)]
-struct Expanded {
+struct Expanded<'a> {
     targets: HashSet<*const Value>,
     skipped: bool,
     loose: Option<&'static str>,
+    reading: HashSet<*const Value>,
+    whole: HashMap<*const Value, (Vec<ValueOption<'a>>, Option<&'static str>)>,
 }
 
-impl Expanded {
+impl Expanded<'_> {
     fn loosely<'a>(&mut self, why: &'static str) -> Vec<ValueOption<'a>> {
         self.loose.get_or_insert(why);
         ValueOption::any()
+    }
+}
+
+/// Whether `option` takes `value`: a literal by equal JSON, else by type, where a number takes
+/// every integer and an integer every whole number.
+fn admits(option: &ValueOption<'_>, value: &Value) -> bool {
+    match option.source {
+        Source::Literal(literal) => same_json(literal, value),
+        Source::Schema(_) | Source::Any => match (option.kind, Kind::of(value)) {
+            (taken, kind) if taken == kind => true,
+            (Kind::Number, Kind::Integer) => true,
+            (Kind::Integer, Kind::Number) => value.as_f64().is_some_and(|f| f.fract() == 0.0),
+            _ => false,
+        },
+    }
+}
+
+/// JSON equality with `1` and `1.0` alike.
+fn same_json(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) if x.is_f64() || y.is_f64() => {
+            x.as_f64() == y.as_f64()
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| same_json(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).is_some_and(|w| same_json(v, w)))
+        }
+        _ => a == b,
     }
 }
 
@@ -199,6 +239,46 @@ impl<'a> Root<'a> {
         self.options_loosely(schema).0
     }
 
+    /// `target`'s options read apart from the rest of the value, once per target, so that every
+    /// `$ref` to it beside a `const` or `enum` narrows all of them; a target met again while it is
+    /// being read admits nothing there.
+    fn whole(
+        self,
+        target: &'a Value,
+        depth: usize,
+        expanded: &mut Expanded<'a>,
+    ) -> Vec<ValueOption<'a>> {
+        let at = std::ptr::from_ref(target);
+        if let Some((options, loose)) = expanded.whole.get(&at) {
+            if let Some(why) = *loose {
+                expanded.loose.get_or_insert(why);
+            }
+            return options.clone();
+        }
+        if !expanded.reading.insert(at) {
+            expanded.skipped = true;
+            return Vec::new();
+        }
+        let mut apart = Expanded {
+            targets: HashSet::from([at]),
+            reading: std::mem::take(&mut expanded.reading),
+            whole: std::mem::take(&mut expanded.whole),
+            ..Expanded::default()
+        };
+        let options = self.options_at(target, depth, &mut apart);
+        apart.reading.remove(&at);
+        expanded.reading = apart.reading;
+        expanded.whole = apart.whole;
+        expanded.skipped |= apart.skipped;
+        if let Some(why) = apart.loose {
+            expanded.loose.get_or_insert(why);
+        }
+        if apart.loose != Some(TOO_DEEP) {
+            expanded.whole.insert(at, (options.clone(), apart.loose));
+        }
+        options
+    }
+
     pub(super) fn options_loosely(
         self,
         schema: &'a Value,
@@ -222,10 +302,10 @@ impl<'a> Root<'a> {
         self,
         schema: &'a Value,
         depth: usize,
-        expanded: &mut Expanded,
+        expanded: &mut Expanded<'a>,
     ) -> Vec<ValueOption<'a>> {
         let schema = match schema {
-            _ if depth > MAX_DEPTH => return expanded.loosely("references nested too deep"),
+            _ if depth > MAX_DEPTH => return expanded.loosely(TOO_DEEP),
             Value::Bool(false) => return Vec::new(),
             Value::Object(schema) => schema,
             Value::Bool(true) => return ValueOption::any(),
@@ -235,37 +315,26 @@ impl<'a> Root<'a> {
             let Some(target) = self.target(reference) else {
                 return expanded.loosely("a $ref that does not resolve");
             };
-            if !expanded.targets.insert(std::ptr::from_ref(target)) {
-                expanded.skipped = true;
-                return Vec::new();
-            }
-            let target_options = self.options_at(target, depth + 1, expanded);
-            if let Some(value) = schema.get("const") {
-                let option = ValueOption::literal(value);
-                if target_options
-                    .iter()
-                    .any(|allowed| allowed.kind == option.kind)
-                {
-                    return vec![option];
+            let members: Vec<&'a Value> = match (schema.get("const"), schema.get("enum")) {
+                (Some(value), _) => vec![value],
+                (None, Some(Value::Array(values))) => values.iter().collect(),
+                _ => {
+                    if !expanded.targets.insert(std::ptr::from_ref(target)) {
+                        expanded.skipped = true;
+                        return Vec::new();
+                    }
+                    return self.options_at(target, depth + 1, expanded);
                 }
-                return target_options;
-            }
-            if let Some(values) = schema.get("enum").and_then(Value::as_array) {
-                let narrowed: Vec<ValueOption<'a>> = values
-                    .iter()
-                    .map(ValueOption::literal)
-                    .filter(|option| {
-                        target_options
-                            .iter()
-                            .any(|allowed| allowed.kind == option.kind)
-                    })
-                    .collect();
-                if !narrowed.is_empty() {
-                    return narrowed;
-                }
-                return target_options;
-            }
-            return target_options;
+            };
+            // The keywords beside a `$ref` hold too: keep the members the target takes, or the
+            // target's options where it takes none.
+            let allowed = self.whole(target, depth + 1, expanded);
+            let kept: Vec<ValueOption<'a>> = members
+                .into_iter()
+                .filter(|value| allowed.iter().any(|option| admits(option, value)))
+                .map(ValueOption::literal)
+                .collect();
+            return if kept.is_empty() { allowed } else { kept };
         }
         if let Some(value) = schema.get("const") {
             return vec![ValueOption::literal(value)];
@@ -422,6 +491,83 @@ mod tests {
         assert!(matches!(options[0].source, Source::Literal(_)));
         let cyclic = json!({"$defs": {"A": {"$ref": "#/$defs/A"}}, "$ref": "#/$defs/A"});
         assert_eq!(kinds(&cyclic), Kind::ALL.to_vec());
+    }
+
+    #[test]
+    fn sibling_const_and_enum_beside_ref_intersect_and_reuse_targets_across_anyof() {
+        let literals = |schema: &Value, prop: &str| -> Vec<Value> {
+            Root(schema)
+                .options(&schema["properties"][prop])
+                .into_iter()
+                .filter_map(|o| match o.source {
+                    Source::Literal(v) => Some(v.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let schema = json!({
+            "$defs": {
+                "S": {"enum": ["a", "b"]},
+                "Alias": {"$ref": "#/$defs/S"},
+                "Ok": {"const": "ok"},
+                "Str": {"type": "string"},
+                "Any": {},
+                "Int": {"type": "integer"},
+                "AllOf": {"type": "string", "allOf": [{"minLength": 1}, {"maxLength": 32}]},
+                "One": {"enum": [1]},
+                "T": {"anyOf": [{"$ref": "#/$defs/T", "const": "a"}, {"const": "a"}]},
+                "Loop": {"$ref": "#/$defs/Loop"},
+            },
+            "properties": {
+                "both": {"anyOf": [
+                    {"$ref": "#/$defs/S", "const": "a"},
+                    {"$ref": "#/$defs/S", "const": "b"},
+                ]},
+                "both_alias": {"anyOf": [
+                    {"$ref": "#/$defs/Alias", "const": "a"},
+                    {"$ref": "#/$defs/S", "const": "b"},
+                ]},
+                "narrow_const": {"$ref": "#/$defs/Ok", "enum": ["ok", "bad"]},
+                "contradict_const": {"$ref": "#/$defs/Ok", "const": "bad"},
+                "wrong_type_enum": {"$ref": "#/$defs/Str", "enum": [1, "ok"]},
+                "any_num": {"$ref": "#/$defs/Any", "enum": [1, "one"]},
+                "int_num": {"$ref": "#/$defs/Int", "enum": [1, 1.5, 2.0]},
+                "allof_const": {"$ref": "#/$defs/AllOf", "const": "<｜DSML｜note>"},
+                "num_literal": {"$ref": "#/$defs/One", "const": 1.0},
+                "self_filtered": {"$ref": "#/$defs/T", "const": "a"},
+                "self_cycle": {"$ref": "#/$defs/Loop", "const": "a"},
+            },
+        });
+        assert_eq!(literals(&schema, "both"), vec![json!("a"), json!("b")]);
+        assert_eq!(
+            literals(&schema, "both_alias"),
+            vec![json!("a"), json!("b")]
+        );
+        assert_eq!(literals(&schema, "narrow_const"), vec![json!("ok")]);
+        assert_eq!(literals(&schema, "contradict_const"), vec![json!("ok")]);
+        assert_eq!(literals(&schema, "wrong_type_enum"), vec![json!("ok")]);
+        assert_eq!(literals(&schema, "any_num"), vec![json!(1), json!("one")]);
+        assert_eq!(literals(&schema, "int_num"), vec![json!(1), json!(2.0)]);
+        let (opts, loose) = Root(&schema).options_loosely(&schema["properties"]["allof_const"]);
+        assert!(loose.is_some());
+        assert_eq!(opts.len(), 1);
+        assert!(matches!(opts[0].source, Source::Literal(v) if v == "<｜DSML｜note>"));
+        assert_eq!(literals(&schema, "num_literal"), vec![json!(1.0)]);
+        let (opts, loose) = Root(&schema).options_loosely(&schema["properties"]["self_filtered"]);
+        assert_eq!(loose, None);
+        assert!(
+            matches!(opts.as_slice(), [only] if matches!(only.source, Source::Literal(v) if v == "a"))
+        );
+        let cycle: Vec<Kind> = Root(&schema)
+            .options(&schema["properties"]["self_cycle"])
+            .into_iter()
+            .map(|option| option.kind)
+            .collect();
+        assert_eq!(
+            cycle,
+            Kind::ALL.to_vec(),
+            "a $ref that leads only back into itself"
+        );
     }
 
     #[test]

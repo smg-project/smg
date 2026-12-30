@@ -132,6 +132,17 @@ pub(crate) fn prepare(
                     format!("Invalid tool configuration: {e}"),
                 )
             })?;
+            let constraint = constraint.filter(|schema| {
+                let keeps = symphony::keeps_references(schema, tools);
+                if !keeps {
+                    debug!(
+                        function = stage,
+                        "The JSON schema for the forced call loses a reference's target; the call \
+                         is not held"
+                    );
+                }
+                keeps
+            });
             Ok(symphony::Prepared::from(constraint))
         }
         (prepared, _) => prepared,
@@ -640,6 +651,72 @@ mod tests {
         .unwrap();
         assert!(decided.tool_constraints.is_some());
         assert_eq!(decided.assignment.table(), "plain");
+    }
+
+    #[test]
+    fn an_unrepresentable_dsml_tool_does_not_drop_another_callable_tool_or_break_definitions() {
+        let model = "deepseek-ai/DeepSeek-V4.1-Flash";
+        let bad = json!({
+            "type": "function",
+            "function": {
+                "name": "bad",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "definitions": {"S": {"type": "string"}},
+                    "properties": {
+                        "x": {"type": "string", "enum": ["</｜DSML｜ parameter>"]},
+                        "y": {"$ref": "#/definitions/S"},
+                    },
+                    "required": ["x"],
+                    "additionalProperties": false,
+                },
+            },
+        });
+        let good = json!({
+            "type": "function",
+            "function": {
+                "name": "good",
+                "strict": true,
+                "parameters": {
+                    "type": "object",
+                    "definitions": {"S": {"type": "string"}},
+                    "properties": {"s": {"$ref": "#/definitions/S"}},
+                    "required": ["s"],
+                    "additionalProperties": false,
+                },
+            },
+        });
+        let run = |tools: serde_json::Value| {
+            let chat: Arc<ChatCompletionRequest> = Arc::new(
+                serde_json::from_value(json!({
+                    "model": model, "messages": [], "tools": tools, "tool_choice": "required",
+                }))
+                .unwrap(),
+            );
+            let mut ctx =
+                RequestContext::for_chat(Arc::clone(&chat), None, model.into(), components());
+            let asks = Asks::Chat(&chat);
+            let list = chat.tools.as_deref().unwrap();
+            let prepared = prepare(&ctx, asks, list, None, "", false, &hiding(&[]), "test")
+                .map_err(|response| response.status())
+                .unwrap();
+            decide(&mut ctx, asks, list, "", prepared.constraint, |_| {
+                panic!("required does not request an auto tag")
+            })
+            .map_err(|response| response.status())
+            .unwrap()
+            .tool_constraints
+        };
+        let (kind, tag) = run(json!([bad.clone(), good])).expect("good keeps its DSML tag");
+        assert_eq!(kind, "structural_tag");
+        assert!(tag.contains("name=\\\"good\\\""), "{tag}");
+        assert!(!tag.contains("name=\\\"bad\\\""), "{tag}");
+        assert_eq!(
+            run(json!([bad])),
+            None,
+            "dangling #/definitions fallback is not emitted when every DSML tool declines"
+        );
     }
 
     #[test]

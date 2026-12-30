@@ -6,7 +6,7 @@ use std::{collections::HashSet, sync::Arc};
 use serde_json::{json, Value};
 
 use super::Grammar;
-use crate::format::Whitespace;
+use crate::{format::Whitespace, tagged::value::HOPS};
 
 pub(super) fn arguments(
     parameters: &Value,
@@ -207,19 +207,36 @@ pub(super) fn string_const<'a>(
     if !definitions.pointers_resolve(schema) {
         return None;
     }
-    let mut nullable = definitions
-        .first_keyword(schema, "nullable")
-        .and_then(Value::as_bool)
-        == Some(true);
-    match definitions.first_keyword(schema, "type") {
-        None => {}
-        Some(Value::String(kind)) if kind == "string" => {}
-        Some(Value::Array(kinds)) if kinds.iter().any(|k| k.as_str() == Some("string")) => {
-            nullable |= kinds.iter().any(|k| k.as_str() == Some("null"));
+    let target = definitions.resolve_chain(schema)?;
+    // Every `type` along the chain must admit strings; `["string", "null"]` beside a string
+    // `const` still admits only that string, never `null`.
+    let admits_string = |node: &Value| match node.get("type") {
+        None => true,
+        Some(Value::String(kind)) => kind == "string",
+        Some(Value::Array(kinds)) => kinds.iter().any(|k| k.as_str() == Some("string")),
+        Some(_) => false,
+    };
+    let mut value: Option<&'a str> = None;
+    let mut node = schema;
+    loop {
+        if !admits_string(node) {
+            return None;
         }
-        Some(_) => return None,
+        if let Some(constant) = node.get("const") {
+            let constant = constant.as_str()?;
+            if value.is_some_and(|prev| prev != constant) {
+                return None;
+            }
+            value = Some(constant);
+        }
+        if std::ptr::eq(node, target) {
+            break;
+        }
+        node = definitions.target_of(node)?;
     }
-    let value = definitions.first_keyword(schema, "const")?.as_str()?;
+    let value = value?;
+    // Only the resolved target's `nullable` reaches the reader (`tagged::value::resolve`).
+    let nullable = target.get("nullable") == Some(&Value::Bool(true));
     Some(StringConst { value, nullable })
 }
 
@@ -297,19 +314,15 @@ impl<'a> Definitions<'a> {
         self.resolve(schema.get("$ref")?.as_str()?)
     }
 
-    /// First occurrence of `name` along a `$ref` chain (bounded and cycle-safe).
-    fn first_keyword(self, mut schema: &'a Value, name: &str) -> Option<&'a Value> {
-        let mut seen: HashSet<*const Value> = HashSet::new();
-        loop {
-            if let Some(value) = schema.get(name) {
-                return Some(value);
-            }
-            let next = self.target_of(schema)?;
-            if !seen.insert(std::ptr::from_ref(next)) || seen.len() > 64 {
-                return None;
-            }
+    /// Follows up to [`HOPS`] local `$ref` steps to a non-`$ref` target (matching the reader).
+    fn resolve_chain(self, mut schema: &'a Value) -> Option<&'a Value> {
+        for _ in 0..HOPS {
+            let Some(next) = self.target_of(schema) else {
+                return schema.get("$ref").is_none().then_some(schema);
+            };
             schema = next;
         }
+        schema.get("$ref").is_none().then_some(schema)
     }
 
     /// A pending list, not recursion, keeps a long chain of definitions to one definition's stack;
