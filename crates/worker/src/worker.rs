@@ -2027,9 +2027,9 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub verdict_excluded: bool,
-    /// Prompt tokens of every request at this rank without a first output yet, stated on a pushed
-    /// load record (`prefill_pending_tokens`). `None` on polled answers and records that omit it.
-    /// Never serialized.
+    /// Prompt tokens without a first output yet on a single-rank sender (`prefill_pending_tokens`),
+    /// copied only when `dp_rank_mask` has one bit and `dp_rank_count` is `0` or `1`. `None` for
+    /// multi-rank senders, polled answers, and records that omit it. Never serialized.
     #[serde(skip)]
     #[schemars(skip)]
     pub prefill_pending_tokens: Option<u32>,
@@ -3217,7 +3217,7 @@ mod load_snapshot_tests {
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 384);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 392);
     }
 
     /// A count the entry keeps from an older record is offered where the

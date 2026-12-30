@@ -1153,10 +1153,14 @@ fn pushed_figures(
             )
         })
         .collect();
-    if rows.iter().any(|(_, _, pp)| pp.is_some()) {
+    if sample
+        .load
+        .current_ranks()
+        .any(|r| r.prefill_pending_tokens.is_some())
+    {
         assert!(
             snap.has_prefill_pending(),
-            "has_prefill_pending must be true whenever a scored row carries prefill_pending_tokens"
+            "has_prefill_pending must be true whenever a scored current rank carries prefill_pending_tokens"
         );
     }
     Some((sample.load.source, sample.load.dp_rank_count, rows))
@@ -1360,6 +1364,10 @@ async fn prefill_pending_matches_waiting_across_polls_placeholders_foreign_ranks
         pushed_figures(&monitor, &worker),
         Some((LoadReportSource::Poll, 2, vec![(1, 0, None)]))
     );
+    assert!(
+        !monitor.load_snapshot().has_prefill_pending(),
+        "flushed foreign-rank poll must leave has_prefill_pending false"
+    );
 
     monitor.apply_pushed_load(&worker, 0, &ph_push, t0 + Duration::from_millis(60));
     publish_poll_at(
@@ -1375,6 +1383,10 @@ async fn prefill_pending_matches_waiting_across_polls_placeholders_foreign_ranks
             3,
             vec![(0, 6_000, Some(6_000)), (1, 0, None)]
         ))
+    );
+    assert!(
+        !monitor.load_snapshot().has_prefill_pending(),
+        "excluded rank-0 row must not keep has_prefill_pending true"
     );
 
     // 4. OverloadWriter width-only empty poll dp_poll(2, &[], 0) after push (both flush orders).
@@ -1555,6 +1567,41 @@ async fn prefill_pending_follows_incarnation_isolation_and_snapshot_lifecycle() 
     monitor.stop().await;
     assert_eq!(pushed_figures(&monitor, &worker_b), None);
     assert!(!monitor.load_snapshot().has_prefill_pending());
+}
+
+#[tokio::test]
+async fn pinned_rank_of_multi_rank_sender_does_not_inherit_servicer_wide_prefill_pending() {
+    let t0 = Instant::now() + Duration::from_secs(1);
+    let (registry, monitor) = build_monitor();
+    let pinned: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://pp-pinned.invalid:50051@1")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .dp_config(1, 2)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    pinned.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&pinned)).expect("register");
+    let two_rank_push = common::EngineLoad {
+        dp_rank_count: Some(2),
+        dp_rank_mask: Some(0b0011),
+        waiting_uncached_tokens: Some(0),
+        prefill_pending_tokens: Some(6_000),
+        ..Default::default()
+    };
+    assert_eq!(two_rank_push.prefill_pending(), Some(6_000));
+    monitor.apply_pushed_load(&pinned, 1, &two_rank_push, t0);
+    monitor.flush_pushed();
+    let snap = monitor.load_snapshot();
+    let report = snap.get(pinned.url()).expect("published");
+    assert_eq!(report.verified_dp_rank_count(), Some(1));
+    assert_eq!(
+        pushed_figures(&monitor, &pinned),
+        Some((LoadReportSource::Events, 1, vec![(1, 0, None)]))
+    );
+    assert!(!snap.has_prefill_pending());
 }
 
 #[tokio::test]

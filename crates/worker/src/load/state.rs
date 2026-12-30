@@ -719,8 +719,7 @@ impl LoadEntry {
         self.sample.as_ref().is_some_and(|s| {
             s.scored()
                 && s.load
-                    .loads
-                    .iter()
+                    .current_ranks()
                     .any(|r| r.prefill_pending_tokens.is_some())
         })
     }
