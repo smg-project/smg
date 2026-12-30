@@ -1034,18 +1034,20 @@ impl RequestContext {
         model_id: String,
         components: Arc<SharedComponents>,
     ) -> Self {
-        Self::new_inner(request_type, headers, model_id, components, None)
+        Self::new_inner(request_type, headers, model_id, components, false, None)
     }
 
-    /// `resolved` is the provider profile of a `model_id` its caller resolved already.
+    /// `model_resolved` skips alias re-resolution when the caller resolved `model_id` already;
+    /// `provider` carries a pre-derived vendor profile when supplied.
     fn new_inner(
         mut request_type: RequestType,
         headers: Option<HeaderMap>,
         mut model_id: String,
         components: Arc<SharedComponents>,
-        resolved: Option<ProviderProfile>,
+        model_resolved: bool,
+        provider: Option<ProviderProfile>,
     ) -> Self {
-        if resolved.is_none() {
+        if !model_resolved {
             if let Some(canonical_model_id) =
                 components.worker_registry.resolve_model_alias(&model_id)
             {
@@ -1069,7 +1071,7 @@ impl RequestContext {
                 request_type,
                 headers,
                 model_id,
-                model_resolved: resolved.is_some(),
+                model_resolved,
                 streaming,
                 tenant_request_meta: None,
                 rate_limit_cell: None,
@@ -1077,7 +1079,7 @@ impl RequestContext {
             },
             components,
             state: ProcessingState {
-                provider: resolved,
+                provider,
                 ..ProcessingState::default()
             },
         }
@@ -1211,12 +1213,24 @@ impl RequestContext {
             headers,
             model_id,
             components,
+            true,
             Some(provider),
         );
         ctx.state.alias_wire = alias_wire;
         ctx
     }
 
+    /// Context for a `model_id` whose alias the caller resolved already.
+    pub(crate) fn for_resolved(
+        request_type: RequestType,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        components: Arc<SharedComponents>,
+    ) -> Self {
+        Self::new_inner(request_type, headers, model_id, components, true, None)
+    }
+
+    #[cfg(test)]
     pub fn for_transcription(
         request: Arc<TranscriptionRequest>,
         audio: Arc<AudioFile>,
@@ -1232,6 +1246,7 @@ impl RequestContext {
         )
     }
 
+    #[cfg(test)]
     pub fn for_generate(
         request: Arc<GenerateRequest>,
         headers: Option<HeaderMap>,
@@ -1246,6 +1261,7 @@ impl RequestContext {
         )
     }
 
+    #[cfg(test)]
     pub fn for_completion(
         request: Arc<CompletionRequest>,
         headers: Option<HeaderMap>,
@@ -1261,6 +1277,7 @@ impl RequestContext {
     }
 
     /// Create context for a Decisions scoring request.
+    #[cfg(test)]
     pub fn for_decisions(
         request: Arc<DecisionsRequest>,
         headers: Option<HeaderMap>,
@@ -1305,6 +1322,7 @@ impl RequestContext {
 
     /// A Messages context carrying `tools`, which the route took out of the request, for the
     /// preparation to build the response spec from.
+    #[cfg(test)]
     pub fn for_messages(
         request: Arc<CreateMessageRequest>,
         tools: MessagesTools,

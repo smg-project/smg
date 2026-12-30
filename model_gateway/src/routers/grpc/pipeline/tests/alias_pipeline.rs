@@ -13,6 +13,171 @@ use crate::routers::grpc::{
 const CANONICAL_MODEL: &str = "canonical-model";
 const MODEL_ALIAS: &str = "model-alias";
 
+#[tokio::test]
+async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
+    use http::StatusCode;
+    use openai_protocol::{
+        completion::CompletionRequest,
+        decisions::DecisionsRequest,
+        messages::CreateMessageRequest,
+        transcription::{AudioFile, TranscriptionRequest},
+    };
+
+    const OLD_CANONICAL: &str = "Qwen/Qwen3-ASR-0.6B";
+    const REPLACEMENT: &str = "Qwen/Qwen3-ASR-1.7B";
+
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:1")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .model(ModelCard::new(REPLACEMENT).with_alias(OLD_CANONICAL))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    worker_registry.register(Arc::new(worker)).unwrap();
+
+    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+    for name in [OLD_CANONICAL, REPLACEMENT] {
+        let tok = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
+        tokenizer_registry
+            .load(name, name, "test", || async move { Ok(tok) })
+            .await
+            .unwrap();
+    }
+
+    let deps = PipelineDeps::new(
+        worker_registry.clone(),
+        placing_by("round_robin"),
+        None,
+        None,
+        Duration::from_secs(60),
+    );
+    let components = Arc::new(SharedComponents {
+        templates: Arc::new(Templates::new(tokenizer_registry.clone())),
+        tokenizer_registry,
+        worker_registry,
+        parser_resolver: utils::ParserResolver::disabled(),
+        multimodal: None,
+        tokenizer_autoload: false,
+        tokenizer_load_failures: Arc::default(),
+    });
+
+    let generate_pipe = RequestPipeline::build(Endpoint::Chat, Mode::Regular, &deps).unwrap();
+    for (label, body) in [
+        (
+            "generate-text",
+            json!({"model": OLD_CANONICAL, "text": "hi"}),
+        ),
+        (
+            "generate-input-ids",
+            json!({"model": OLD_CANONICAL, "input_ids": [1, 2, 3]}),
+        ),
+    ] {
+        let req: GenerateRequest = serde_json::from_value(body).unwrap();
+        let resp = generate_pipe
+            .execute_generate(
+                Arc::new(req),
+                None,
+                OLD_CANONICAL.to_owned(),
+                Arc::clone(&components),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{label}");
+    }
+
+    let completion_pipe =
+        RequestPipeline::build(Endpoint::Completion, Mode::Regular, &deps).unwrap();
+    let comp_req: CompletionRequest =
+        serde_json::from_value(json!({"model": OLD_CANONICAL, "prompt": "hi"})).unwrap();
+    let resp = completion_pipe
+        .execute_completion(
+            Arc::new(comp_req),
+            None,
+            OLD_CANONICAL.to_owned(),
+            Arc::clone(&components),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "completion");
+
+    let messages_pipe = RequestPipeline::build(Endpoint::Messages, Mode::Regular, &deps).unwrap();
+    let msg_req: CreateMessageRequest = serde_json::from_value(json!({
+        "model": OLD_CANONICAL,
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    let tools = MessagesTools::from(&msg_req);
+    let resp = messages_pipe
+        .execute_messages(
+            Arc::new(msg_req),
+            tools,
+            None,
+            OLD_CANONICAL.to_owned(),
+            Arc::clone(&components),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "messages");
+
+    let decisions_pipe = RequestPipeline::build(Endpoint::Decisions, Mode::Regular, &deps).unwrap();
+    let dec_req: DecisionsRequest = serde_json::from_value(json!({
+        "model": OLD_CANONICAL,
+        "input": "Evidence.",
+        "questions": [{
+            "type": "choice",
+            "instructions": "Choose.",
+            "choices": [{"value": "a"}, {"value": "b"}]
+        }]
+    }))
+    .unwrap();
+    let resp = decisions_pipe
+        .execute_decisions(
+            Arc::new(dec_req),
+            None,
+            OLD_CANONICAL.to_owned(),
+            Arc::clone(&components),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "decisions");
+
+    let transcription_pipe =
+        RequestPipeline::build(Endpoint::Transcription, Mode::Regular, &deps).unwrap();
+    let tx_req: TranscriptionRequest =
+        serde_json::from_value(json!({"model": OLD_CANONICAL})).unwrap();
+    let audio = AudioFile {
+        bytes: bytes::Bytes::from_static(b"RIFFtest"),
+        file_name: "sample.wav".to_owned(),
+        content_type: Some("audio/wav".to_owned()),
+    };
+    let resp = transcription_pipe
+        .execute_transcription(
+            Arc::new(tx_req),
+            Arc::new(audio),
+            None,
+            OLD_CANONICAL.to_owned(),
+            Arc::clone(&components),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "transcription");
+}
+
 fn register_pd_worker(registry: &WorkerRegistry, url: &str, worker_type: WorkerType) {
     let worker = BasicWorkerBuilder::new(url)
         .worker_type(worker_type)
