@@ -103,7 +103,7 @@ async fn glm53_media_returns_normal_completion_and_stream_without_media_processi
         register_worker_with_labels(&registry, port, WorkerType::Regular, LANGUAGE_MODEL_ONLY);
         let deps = PipelineDeps::new(
             registry.clone(),
-            Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+            placing_by("random"),
             None,
             None,
             Duration::from_secs(60),
@@ -169,7 +169,7 @@ async fn glm53_sglang_pd_builds_text_only_for_chat_and_messages() {
         }
         let deps = PipelineDeps::new(
             registry.clone(),
-            Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+            placing_by("random"),
             None,
             None,
             Duration::from_secs(60),
@@ -410,7 +410,7 @@ async fn glm53_medium_effort_is_rendered_as_high() {
     register_worker_with_labels(&registry, port, WorkerType::Regular, LANGUAGE_MODEL_ONLY);
     let deps = PipelineDeps::new(
         registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -450,7 +450,7 @@ async fn glm53_flash_continues_an_answer_after_a_literal_think_opener() {
     register_worker_with_labels(&registry, port, WorkerType::Regular, LANGUAGE_MODEL_ONLY);
     let deps = PipelineDeps::new(
         registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -499,7 +499,7 @@ async fn glm53_flash_tool_reference_reaches_the_prompt() {
     let registry = Arc::new(WorkerRegistry::new());
     let deps = PipelineDeps::new(
         registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),

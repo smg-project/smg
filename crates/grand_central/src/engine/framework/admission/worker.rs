@@ -1192,6 +1192,8 @@ impl Since {
                 sizing.unregister(slot, &self.load);
             }
         }
+        // A pick that finds these bits set moves no count, so it must find the count moved too.
+        let _judging = self.load.judging.lock();
         let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
         self.load_limits.moved_over(was, was | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);

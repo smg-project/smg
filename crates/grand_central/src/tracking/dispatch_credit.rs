@@ -221,7 +221,7 @@ impl DispatchCredit {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: impl FnOnce() -> bool,
     ) {
         self.credits().dispatched(
@@ -259,7 +259,7 @@ impl DispatchCredit {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: impl FnOnce() -> bool,
         held: u32,
     ) {
@@ -282,10 +282,10 @@ impl DispatchCredit {
             return size;
         }
         if tokens != 0 {
-            return SendSize::stated(left(tokens, held, self.floor));
+            return size.cut_to(left(tokens, held, self.floor));
         }
         if self.settings.credits_text {
-            return SendSize::estimated(left(size.estimate(), held, self.floor));
+            return size.cut_to(left(size.estimate(), held, self.floor));
         }
         size
     }
@@ -358,7 +358,7 @@ impl DispatchCredit {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: &impl Fn() -> bool,
     ) {
         let (teller, held) = told;
@@ -629,6 +629,8 @@ impl DispatchCreditPass<'_> {
             self.through(sampled_at),
             self.through(observed_at),
             load.waiting_uncached_tokens.into(),
+            // A report delay dates a send that was counted ahead of its dispatch.
+            self.delay > 0,
         );
         if waiting < sent {
             load.waiting_uncached_tokens -= shared as u32;

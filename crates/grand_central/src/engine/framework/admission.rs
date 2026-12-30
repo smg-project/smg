@@ -1154,7 +1154,7 @@ impl Drop for LoadLimits {
 }
 
 /// A member, its sender tables and its bookings can all keep writing the same state.
-/// Departure waits for none of them.
+/// Departure waits for none of them to let go.
 #[derive(Debug)]
 pub(super) struct Since {
     load_limits: Arc<LoadLimits>,

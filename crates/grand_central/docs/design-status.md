@@ -212,7 +212,7 @@ The record writer and its tests are 3,354 more.
 - The gateway as a host: section 9, behind `--grand-central on`, which is off by default: single requests and pairs on the HTTP and gRPC routes, a realtime session's set-up, a pair's decode asked again, a host's table of stages at the start, an encode request that carries an item on the gRPC route (section 9 names its refusals);
   every classic test of the gateway with the engine on (the bar's fourth point) is not met yet;
   it hands the engine no worker lists by model yet (section 8.1's step 4);
-  on the gRPC encode stage three parts are planned: the gateway's whole rule at the first ask of a request that names its worker, the class rule's read of a decode, which ends the stage's second ask, and one fleet that differs from classic still, an encoder over its thresholds beside one under them (section 9)
+  on the gRPC encode stage two parts are planned: the gateway's whole rule at the first ask of a request that names its worker, and the class rule's read of a decode, which ends the stage's second ask (section 9)
 
 - The controller: service, election, replication, document apply and roll back: a session restores a gateway's single leases and its pairs' sides from the pages behind its hello (the `HelloPage` frames that follow its `Hello`), and the reference client's link lists both;
   a session restores the pins those pages list too, and the reference link lists them, for at least the 32,768 keys it sent last and 65,536 at the most;

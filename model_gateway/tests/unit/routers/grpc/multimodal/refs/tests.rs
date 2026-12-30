@@ -1496,7 +1496,7 @@ fn worker_only_model_drops_detail_instead_of_refusing_on_inprocess_fleet() {
 fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
     use smg_worker::pd::pairing::PdPairingMode;
 
-    use crate::{config::PolicyConfig, policies::PolicyRegistry};
+    use crate::routers::common::placement::tests::engine_registry;
 
     let worker_only = PlaceholderTokens::worker_only();
     let pd_worker = |url: &str, role: WorkerType, kv_connector: &str, detail: bool| {
@@ -1526,9 +1526,8 @@ fn mixed_worker_only_pd_fleet_checks_pair_compatibility_for_detail() {
     let components_with_pairing = |mode: MmProcessingMode, pairing: PdPairingMode| {
         let mut c = components(mode);
         c.pixels_go_to = WorkerType::Prefill;
-        c.policy_registry = Some(Arc::new(
-            PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(pairing),
-        ));
+        let policies = engine_registry().with_pd_pairing_mode(pairing);
+        c.policy_registry = Some(Arc::new(policies));
         c
     };
     let detail_image_plan = || {

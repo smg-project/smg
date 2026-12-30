@@ -454,10 +454,7 @@ async fn check_initial_busy_relist_and_late(
         .expect("gateway starts");
     until("session open", || stands(&app)).await;
     let engine = app.policy_registry.engine().expect("engine runs");
-    until("spec applied", || {
-        spec_applied(engine, |spec| spec.digest() == Some(pushed))
-    })
-    .await;
+    until("spec applied", || engine.spec().digest() == Some(pushed)).await;
     let stage = WorkerSelectionStage::new(
         Arc::clone(&app.worker_registry),
         Arc::clone(&app.policy_registry),

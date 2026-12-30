@@ -462,7 +462,8 @@ fn spec_counted(app: &AppContext) -> (u64, u64, u64) {
 
 /// Whether `engine` has applied in full the spec that `is` names. An apply stores the document, its
 /// number and its flags in separate steps and is counted last, so a request behind a wait on `spec()`
-/// alone can meet the old document or the old flags.
+/// alone can meet the old document or the old flags. The count equals the generation only for an
+/// engine whose first spec is generation 1 and whose applies add one each; else this never holds.
 pub(crate) fn spec_applied(engine: &InProcess, is: impl FnOnce(&AppliedSpec) -> bool) -> bool {
     let spec = engine.spec();
     let (generation, counted, _) = spec_counts(engine);
@@ -2810,9 +2811,12 @@ async fn a_request_its_controller_holds_waits_for_its_turn(kind: Sent, takes: bo
         };
         let app = gateway_of(settings, address, &url).await;
         let engine = app.policy_registry.engine().expect("the engine runs");
-        let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
         if takes {
+            let taken = || spec_applied(engine, |spec| spec.digest() == Some(pushed));
             until("the controller's spec in force", taken).await;
+        } else {
+            let refused = || spec_counts(engine).2 > 0;
+            until("the controller's spec refused", refused).await;
         }
         let router = Router::new(&app).await.expect("the HTTP router");
         let ahead = kept_by_the_controller(&app).await;
@@ -2835,7 +2839,8 @@ async fn a_request_its_controller_holds_waits_for_its_turn(kind: Sent, takes: bo
         assert_eq!(answered, StatusCode::OK);
         let at_its_turn = sent.load(Ordering::SeqCst) - before;
         assert_eq!(at_its_turn, 1, "the worker is sent the request at its turn");
-        assert_eq!(taken(), takes, "the spec in force at the gateway");
+        let stands = engine.spec().digest() == Some(pushed);
+        assert_eq!(stands, takes, "the spec in force at the gateway");
         if takes {
             assert_eq!(placed_without_controller(&app, &[]), 0);
         }
