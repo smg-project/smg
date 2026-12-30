@@ -3065,7 +3065,7 @@ mod tests {
     }
 
     #[test]
-    fn non_mixed_provider_check_does_not_scan_custom_groups() {
+    fn a_named_provider_that_lists_the_id_settles_the_filter_and_asks_no_custom_one() {
         use std::sync::atomic::AtomicUsize;
 
         let setup_calls = |customs: usize| {
@@ -3109,7 +3109,7 @@ mod tests {
         assert_eq!(
             setup_calls(64),
             setup_calls(4),
-            "deciding whether the filter runs must not walk custom provider groups"
+            "where a named provider lists the id, no custom provider is asked"
         );
     }
 
