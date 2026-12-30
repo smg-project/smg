@@ -42,7 +42,7 @@ pub(crate) fn on_next_insert_unlock_pause(hook: impl FnOnce() + 'static) {
 }
 
 #[cfg(any(feature = "controller", feature = "in-process"))]
-pub(super) fn on_next_lock_lanes_pause(hook: impl FnOnce() + 'static) {
+pub(crate) fn on_next_lock_lanes_pause(hook: impl FnOnce() + 'static) {
     BEFORE_LOCK_LANES.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
@@ -1363,7 +1363,7 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
     let empty = RankCredit::default();
     assert_eq!(
         empty.counts_reconciling_single(80, 100, 4_000, false),
-        (DispatchCounts::default(), 0)
+        (DispatchCounts::default(), 0, 0)
     );
 
     let o1 = RankCredit::default();
@@ -1376,7 +1376,8 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
                 requests: 2,
                 tokens: 4_000
             },
-            4_000
+            4_000,
+            1
         )
     );
     assert_eq!(
@@ -1386,7 +1387,8 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
                 requests: 2,
                 tokens: 4_000
             },
-            3_000
+            3_000,
+            1
         )
     );
 
@@ -1399,7 +1401,8 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
                 requests: 3,
                 tokens: 5_500
             },
-            4_000
+            4_000,
+            1
         )
     );
 
@@ -1415,7 +1418,8 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
                 requests: 9_000,
                 tokens: 9_000
             },
-            9_000
+            9_000,
+            0
         )
     );
     folded.record(105, SendSize::stated(500));
@@ -1426,7 +1430,8 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
                 requests: 9_001,
                 tokens: 9_500
             },
-            9_000
+            9_000,
+            0
         )
     );
 
@@ -1442,6 +1447,7 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
                 requests: 9_000,
                 tokens: 9_000
             },
+            0,
             0
         )
     );
@@ -1460,7 +1466,8 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
                 requests: 1,
                 tokens: 4_000
             },
-            4_000
+            4_000,
+            0
         )
     );
 }
@@ -1476,7 +1483,7 @@ fn an_estimate_holds_no_token_of_a_send_counted_early_unless_the_reader_dates_it
     copy.hold(&row.held_sends());
     for (of, row) in [("the row", &row), ("its copy", &copy)] {
         let read = |rel, early| {
-            let (counts, shared) = row.counts_reconciling_single(rel, 100, 9_000, early);
+            let (counts, shared, _) = row.counts_reconciling_single(rel, 100, 9_000, early);
             (counts.requests, counts.tokens, shared)
         };
         assert_eq!(read(80, false), (3, 5_200, 1_200), "{of}");
@@ -1493,7 +1500,7 @@ fn an_estimate_holds_no_token_of_a_send_counted_early_unless_the_reader_dates_it
     let folds = u64::from(folded.folded.load(Ordering::Relaxed));
     assert!(folds > 0, "the oldest sends are folded");
     let shared = |early| {
-        let (_, shared) = folded.counts_reconciling_single(80, 100, 10_000, early);
+        let (_, shared, _) = folded.counts_reconciling_single(80, 100, 10_000, early);
         shared
     };
     assert_eq!((shared(false), shared(true)), (9_001 - folds, 9_001));
@@ -1514,4 +1521,23 @@ fn a_send_cut_to_its_uncached_part_stays_early_and_as_sized() {
         let most = SendSize::stated(size).early();
         assert_eq!((most.tokens(), most.estimate()), ((1 << 30) - 1, 0));
     }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn sends_behind_an_estimate_alone_are_read_without_the_lanes_locks() {
+    let row = RankCredit::default();
+    let locked = Arc::new(AtomicUsize::new(0));
+    let read = || {
+        let seen = Arc::clone(&locked);
+        on_next_lock_lanes_pause(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let (counts, shared, _) = row.counts_reconciling_single(80, 100, 4_000, false);
+        (counts.tokens, shared, locked.load(Ordering::Relaxed))
+    };
+    row.record(101, SendSize::stated(3_000));
+    assert_eq!(read(), (3_000, 0, 0), "behind the estimate");
+    row.record(100, SendSize::stated(1_000));
+    assert_eq!(read(), (4_000, 1_000, 1), "one as the estimate came");
 }

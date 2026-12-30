@@ -21,7 +21,7 @@ use std::{
 };
 
 use engine_zmq_adapter::ZmqEngineClient;
-use engine_zmq_client::codec::TrailingTolerant;
+use engine_zmq_client::{codec::TrailingTolerant, LoadSignal};
 use futures::stream;
 use parking_lot::MutexGuard;
 use smg_grpc_client::common_proto::{self as common};
@@ -619,6 +619,11 @@ mod load_source {
             None
         }
 
+        /// Bumped at every write that may move a record.
+        fn load_signal(&self) -> Option<LoadSignal> {
+            None
+        }
+
         /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
         /// snapshot chunk or a `load_only` batch.
         fn note_engine_progress(&self) {}
@@ -832,6 +837,10 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
         self.0.upgrade()?.engine_link().closed()
     }
 
+    fn load_signal(&self) -> Option<LoadSignal> {
+        Some(self.0.upgrade()?.engine_link().load_signal.clone())
+    }
+
     fn note_engine_progress(&self) {
         if let Some(state) = self.0.upgrade() {
             state.engine_link().note_engine_progress();
@@ -852,6 +861,8 @@ pub(crate) struct RankClock {
     last_sent_at: Option<tokio::time::Instant>,
     idle_heartbeats: u32,
     trailing_refresh_at: Option<tokio::time::Instant>,
+    /// When the rank was last sampled, and the [`LoadSignal`] version before that sample.
+    read: Option<(tokio::time::Instant, u64)>,
 }
 
 impl RankClock {
@@ -862,7 +873,17 @@ impl RankClock {
             last_sent_at: None,
             idle_heartbeats: 0,
             trailing_refresh_at: None,
+            read: None,
         }
+    }
+
+    /// Whether a rank with a record has a write that no sample was taken behind, and its last
+    /// sample is [`STAMP_MAX_GAP`] old.
+    fn unread(&self, version: Option<u64>, now: tokio::time::Instant) -> bool {
+        self.last_record.is_some()
+            && self.read.is_some_and(|(at, seen)| {
+                version.is_some_and(|version| version != seen) && now >= at + STAMP_MAX_GAP
+            })
     }
 
     pub(crate) fn due(
@@ -941,6 +962,16 @@ impl RankClock {
         } else {
             false
         }
+    }
+
+    /// Whether fewer requests run than the last record says, which restarts the heartbeats.
+    fn freed(&mut self, current: &common::EngineLoad) -> bool {
+        let last = self.last_record.as_ref();
+        let freed = last.is_some_and(|last| last.running_requests > current.running_requests);
+        if freed {
+            self.published();
+        }
+        freed
     }
 
     pub(crate) fn stamp_gate(&self, now: tokio::time::Instant) -> StampGate {
@@ -1578,6 +1609,15 @@ pub(crate) async fn engine_dead(closed: &mut Option<watch::Receiver<bool>>) {
     std::future::pending::<()>().await;
 }
 
+/// Waits until [`RankClock::unread`] holds for the rank with the `oldest` read.
+async fn loads_moved(signal: Option<&LoadSignal>, oldest: Option<(tokio::time::Instant, u64)>) {
+    let Some((signal, (at, seen))) = signal.zip(oldest) else {
+        return std::future::pending().await;
+    };
+    signal.changed(seen).await;
+    tokio::time::sleep_until(at + STAMP_MAX_GAP).await;
+}
+
 /// The receiver count is exact because the send reads it under the lock in which subscribe adds a
 /// receiver; a receiver that lags or drops leaves its claim unmade.
 struct LiveBatch {
@@ -1677,6 +1717,10 @@ impl LoadSource for RevocableLoadSource {
 
     fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
         (!self.1.load(Ordering::Acquire)).then(|| self.0.engine_closed())?
+    }
+
+    fn load_signal(&self) -> Option<LoadSignal> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load_signal())?
     }
 
     fn note_engine_progress(&self) {
@@ -2504,7 +2548,7 @@ impl Subscriber {
             yield_for_flush().await;
             return Stamped::Deferred(batch);
         }
-        let sample = self.current(rank);
+        let sample = self.current(index, rank);
         let stamped_at = tokio::time::Instant::now();
         if self.queue_overdue_refreshes(rank).await {
             return Stamped::Deferred(batch);
@@ -2540,7 +2584,16 @@ impl Subscriber {
             .fold(next_tick, tokio::time::Instant::min)
     }
 
-    fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
+    fn signal_version(&self) -> Option<u64> {
+        Some(self.source.get()?.load_signal()?.version())
+    }
+
+    fn current(&mut self, index: Option<usize>, rank: Option<i32>) -> Option<LoadSample> {
+        // Ahead of the sample: a write that the sample may miss stays unread.
+        let version = self.signal_version();
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            clock.read = version.map(|version| (tokio::time::Instant::now(), version));
+        }
         self.source.get()?.load_sample(rank)
     }
 
@@ -2572,10 +2625,13 @@ impl Subscriber {
 
     async fn queue_overdue_refreshes(&mut self, exclude_rank: Option<i32>) -> bool {
         let now = tokio::time::Instant::now();
+        // Behind a round of records the batch goes next, however often the counts fall.
+        let version = self.signal_version().filter(|_| !self.prefer_live);
         if self.source.get().is_none()
             || !self.clocks.iter().zip(&self.ranks).any(|(clock, &rank)| {
                 Some(rank) != exclude_rank
-                    && clock.trailing_refresh_at().is_some_and(|at| now >= at)
+                    && (clock.unread(version, now)
+                        || clock.trailing_refresh_at().is_some_and(|at| now >= at))
             })
         {
             return false;
@@ -2587,9 +2643,11 @@ impl Subscriber {
         self.queue_due_records(
             tokio::time::Instant::now(),
             false,
+            version,
             exclude_rank.as_slice(),
             None,
         );
+        self.prefer_live |= !self.due.is_empty();
         !self.due.is_empty()
     }
 
@@ -2597,6 +2655,7 @@ impl Subscriber {
         &mut self,
         now: tokio::time::Instant,
         on_tick: bool,
+        version: Option<u64>,
         exclude: &[i32],
         mut refreshed: Option<&mut Vec<i32>>,
     ) {
@@ -2611,7 +2670,9 @@ impl Subscriber {
                 .clocks
                 .get_mut(index)
                 .is_some_and(|clock| clock.take_trailing_refresh_if_due(now));
-            if !on_tick && !trailing_due {
+            let clock = self.clocks.get(index);
+            let unread = clock.is_some_and(|clock| clock.unread(version, now));
+            if !on_tick && !trailing_due && !unread {
                 continue;
             }
             // A gateway that predates `load_records_before_first_batch` would take the rank's first
@@ -2624,7 +2685,7 @@ impl Subscriber {
             if let Some(refreshed) = refreshed.as_deref_mut() {
                 refreshed.push(rank);
             }
-            let Some(sample) = self.current(Some(rank)) else {
+            let Some(sample) = self.current(Some(index), Some(rank)) else {
                 if trailing_due {
                     if let Some(clock) = self.clocks.get_mut(index) {
                         clock.schedule_trailing_refresh(tokio::time::Instant::now());
@@ -2640,7 +2701,10 @@ impl Subscriber {
                     .clocks
                     .get_mut(index)
                     .is_some_and(|clock| clock.due(&current, sampled_at, now, interval, backoff));
-            if !tick_due && !trailing_due {
+            // A request's end stores no block, so no KV event carries it.
+            let clock = self.clocks.get_mut(index);
+            let freed = clock.is_some_and(|clock| unread && clock.freed(&current));
+            if !tick_due && !trailing_due && !freed {
                 continue;
             }
             // The record read for the change check is the one sent: one build per rank and tick.
@@ -2762,6 +2826,7 @@ impl Subscriber {
                         if let SnapshotPhase::Serving { next, .. } = &mut self.snapshot {
                             *next += 1;
                         }
+                        self.prefer_live = false;
                         self.sent.insert(chunk.dp_rank, chunk.sequence_number);
                         return Some(self.emit(chunk));
                     }
@@ -2824,18 +2889,23 @@ impl Subscriber {
                 if sleep.deadline() != wake {
                     sleep.as_mut().reset(wake);
                 }
+                let signal = self.source.get().and_then(|source| source.load_signal());
+                let recorded = self.clocks.iter().filter(|c| c.last_record.is_some());
+                let moved = loads_moved(signal.as_ref(), recorded.filter_map(|c| c.read).min());
                 if self.prefer_live {
                     tokio::select! {
                         biased;
                         () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
                         received = self.rx.recv() => Waited::Live(received),
                         () = sleep.as_mut() => Waited::Tick(next_tick),
+                        () = moved => Waited::Tick(next_tick),
                     }
                 } else {
                     tokio::select! {
                         biased;
                         () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
                         () = sleep.as_mut() => Waited::Tick(next_tick),
+                        () = moved => Waited::Tick(next_tick),
                         received = self.rx.recv() => Waited::Live(received),
                     }
                 }
@@ -2854,11 +2924,13 @@ impl Subscriber {
                     }
                     let now = tokio::time::Instant::now();
                     let mut refreshed = Vec::new();
-                    self.queue_due_records(now, false, &[], Some(&mut refreshed));
+                    // A tick reads each rank by itself.
+                    let version = self.signal_version().filter(|_| now < next_tick);
+                    self.queue_due_records(now, false, version, &[], Some(&mut refreshed));
                     if now >= next_tick {
                         next_tick = now + self.load_tick;
                         self.next_tick = Some(next_tick);
-                        self.queue_due_records(now, true, &refreshed, None);
+                        self.queue_due_records(now, true, None, &refreshed, None);
                     }
                     let next_wake = self.next_wake(next_tick);
                     if let Some(sleep) = self.tick_sleep.as_mut() {

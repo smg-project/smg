@@ -974,6 +974,7 @@ pub struct WorkerRuntime {
     last_sibling_contact_ms: AtomicU64,
     last_waiting_reqs: AtomicI64,
     contact_state: AtomicU64,
+    stream_refused_ms: AtomicU64,
     unreachable_since_ms: Mutex<u64>,
     pushed_loads: AtomicBool,
     load_record_seq: AtomicU64,
@@ -1661,6 +1662,7 @@ impl WorkerRuntime {
             last_sibling_contact_ms: AtomicU64::new(0),
             last_waiting_reqs: AtomicI64::new(0),
             contact_state: AtomicU64::new(0),
+            stream_refused_ms: AtomicU64::new(0),
             unreachable_since_ms: Mutex::new(u64::MAX),
             pushed_loads: AtomicBool::new(false),
             load_record_seq: AtomicU64::new(0),
@@ -1809,17 +1811,35 @@ impl WorkerRuntime {
         let mut since = self.unreachable_since_ms.lock();
         if trial.is_zero()
             || self.stall_reason() != Some(StallReason::Unreachable)
-            || Self::age_of(*since) < trial
+            || Self::age_of(self.stream_refused_ms.load(Ordering::Acquire).max(*since)) < trial
         {
             return false;
         }
+        self.stream_refused_ms.store(0, Ordering::Release);
         self.contact_state
             .fetch_and(!TRANSPORT_FAILED_BIT, Ordering::Release);
         self.set_stall_locked(&mut since, None)
     }
 
+    /// A failure of the worker's own transport, or a sibling's stream that the engine refused with
+    /// nothing heard from the worker since.
     pub fn transport_failure_pending(&self) -> bool {
-        self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0
+        self.silent_since_failure(Duration::ZERO)
+    }
+
+    pub(crate) fn note_stream_refused(&self) {
+        let now = super::health::liveness::now_ms();
+        self.stream_refused_ms.store(now, Ordering::Release);
+    }
+
+    /// Whether nothing was heard for `stall` behind a failure: on the worker's own transport where
+    /// that failed, and on a sibling's too where the engine refused the sibling's stream.
+    pub(crate) fn silent_since_failure(&self, stall: Duration) -> bool {
+        let own = self.last_contact_ms.load(Ordering::Acquire);
+        let heard = own.max(self.last_sibling_contact_ms.load(Ordering::Relaxed));
+        let refused = self.stream_refused_ms.load(Ordering::Acquire) >= heard;
+        let failed = self.contact_state.load(Ordering::Acquire) & TRANSPORT_FAILED_BIT != 0;
+        (failed && Self::age_of(own) >= stall) || (refused && Self::age_of(heard) >= stall)
     }
 
     pub(crate) fn contact_failure_active(&self) -> bool {

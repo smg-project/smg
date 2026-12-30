@@ -4179,6 +4179,10 @@ impl<'v_a> ValidateArgs<'v_a> for ChatCompletionRequest {
 }
 
 impl GenerationRequest for ChatCompletionRequest {
+    fn second_send(&self) -> crate::common::SecondSend {
+        crate::second_send::judged(self)
+    }
+
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
     }

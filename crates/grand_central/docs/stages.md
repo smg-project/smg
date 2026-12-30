@@ -220,6 +220,11 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 
 - A send that states no size counts at `mean_prefill_tokens`.
 
+- A worker with exactly one rank can [estimate its waiting tokens](#has-room-with-a-rule) before its engine's first snapshot.
+  A token that both the estimate and a send hold counts once, by the rule of `has-room`.
+
+- It counts twice while the tally holds a send of no stated size to the worker.
+
 | Parameter | Default | Bound |
 |---|---|---|
 | `kv_pressure_weight` | 0.15 | Finite, zero or above. |
