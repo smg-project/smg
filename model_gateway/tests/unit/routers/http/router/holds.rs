@@ -184,6 +184,16 @@ async fn a_held_chat_passes_where_the_stream_ahead_of_it_ends() {
     a_held_chat_passes_at_the_end_of_the_chat_ahead(true).await;
 }
 
+/// The stub accepts this no-op coding. It exercises opaque chat uploads which the
+/// gateway must pass through without interpreting the body.
+pub(super) fn opaque_chat(mut request: Request) -> Request {
+    request.headers_mut().insert(
+        CONTENT_ENCODING,
+        HeaderValue::from_static("x-test-identity"),
+    );
+    request
+}
+
 pub(super) fn streamed_chat() -> Request {
     streamed(&asking("hello", false))
 }
@@ -372,7 +382,8 @@ async fn a_streamed_chat_a_limit_refuses_is_decided_and_counted_once() {
     router.policy_registry.set_engine(engine);
     tokio::task::yield_now().await;
     let_go.notify_one();
-    let served = router.route_streaming_request(streamed_chat(), "/v1/chat/completions", false);
+    let served =
+        router.route_streaming_request(opaque_chat(streamed_chat()), "/v1/chat/completions", false);
     let (served, on_served) = with_rows("smg_router_", served).await;
     assert_eq!(served.expect("a streamed answer").status(), StatusCode::OK);
     let refused =
@@ -3313,7 +3324,11 @@ async fn a_smallest_first_queue_buffers_plain_http_requests_while_unsized_orders
         let probe = asking("probe", false);
         let (result, rows) = with_rows(
             "smg_router_request_body_path_total{",
-            router.route_streaming_request(streamed(&probe), "/v1/chat/completions", false),
+            router.route_streaming_request(
+                opaque_chat(streamed(&probe)),
+                "/v1/chat/completions",
+                false,
+            ),
         )
         .await;
         assert_eq!(result.is_err(), buffers, "order={order}");
@@ -3543,7 +3558,11 @@ mod under_controller {
             let probe = asking_for(MODEL, "probe");
             let (streamed_out, rows) = with_rows(
                 "smg_router_request_body_path_total{",
-                router.route_streaming_request(streamed(&probe), "/v1/chat/completions", false),
+                router.route_streaming_request(
+                    opaque_chat(streamed(&probe)),
+                    "/v1/chat/completions",
+                    false,
+                ),
             )
             .await;
             assert!(

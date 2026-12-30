@@ -8,9 +8,10 @@ workers:
 script:
   # Until the load limit counts the worker: see the README (#11676).
   - send:
+      path: /v1/completions
       as: prime
       headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers
@@ -22,26 +23,29 @@ script:
         labels: { admission: gate }
         is: 0
   - send:
+      path: /v1/completions
       as: low
       count: 2
       open: true
-      body: { model: mock-model, max_tokens: 40, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 40, prompt: hello }
   - until:
       report_read: { worker: a, running: 2 }
   # Two of four is the whole of what the default band may take.
   - send:
+      path: /v1/completions
       as: waits
       open: true
       held: true
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
   # One word, one output token: placed at once past the held ticket,
   # answered in one pass.
   - send:
+      path: /v1/completions
       as: high
       headers: { x-smg-priority: interactive }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   # The room `high` left is the top queue's: `waits` stays held until `low` ends.
   # A grant leaves `held` before its turn is counted, so both are read. `high` is
   # answered in one 250 ms pass, so the wait and the two 500 ms reads fall inside

@@ -8373,6 +8373,7 @@ pub(crate) mod tests {
             None,
         );
         let routing = RoutingSnapshot {
+            needs_thinking_budget: false,
             context_requirements: ContextRequirements::default(),
             routing_text: None,
             prefill_image_prefix: None,

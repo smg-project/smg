@@ -208,6 +208,7 @@ fn place_stated_pair(
 
 fn routing_snapshot(reads_grids: bool) -> RoutingSnapshot {
     RoutingSnapshot {
+        needs_thinking_budget: false,
         context_requirements: ContextRequirements::default(),
         routing_text: None,
         prefill_image_prefix: None,
