@@ -977,81 +977,105 @@ fn perturb_in_place(v: &mut Value, controls: &AddedTokens) {
     }
 }
 
-/// Returns perturbed message values for Render 2, or `None` with zero allocations when clean.
-pub(crate) fn perturb_messages(messages: &[Value], controls: &AddedTokens) -> Option<Vec<Value>> {
-    if !messages.iter().any(|v| has_control_match(v, controls)) {
+/// Returns perturbed messages plus matching message indices, or `None` with zero allocations.
+pub(crate) fn perturb_messages(
+    messages: &[Value],
+    controls: &AddedTokens,
+) -> Option<(Vec<Value>, Vec<usize>)> {
+    let hits: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| has_control_match(v, controls).then_some(i))
+        .collect();
+    if hits.is_empty() {
         return None;
     }
     let mut out = messages.to_vec();
-    out.iter_mut().for_each(|v| perturb_in_place(v, controls));
-    Some(out)
+    for &i in &hits {
+        perturb_in_place(&mut out[i], controls);
+    }
+    Some((out, hits))
 }
 
-/// Aligns Render 1 (`text`) against Render 2 (`probe`) up to `prefix_start` and builds segments
-/// with full-match masked replay; on probe absence or divergence keeps `prefix_start..` protected.
+/// Returns untrusted byte ranges in `text` when `probe` aligns end-to-end, or `None` on divergence.
+pub(crate) fn align_probe(text: &str, probe: &str) -> Option<Vec<Range<usize>>> {
+    let (mut untrusted, mut pi): (Vec<Range<usize>>, _) = (Vec::new(), probe.chars());
+    for (off, tc) in text.char_indices() {
+        match pi.next() {
+            Some(pc) if tc == pc => {}
+            Some(pc) if pc == START => {
+                let end = off + tc.len_utf8();
+                match untrusted.last_mut().filter(|r| r.end == off) {
+                    Some(last) => last.end = end,
+                    None => untrusted.push(off..end),
+                }
+            }
+            _ => return None,
+        }
+    }
+    pi.next().is_none().then_some(untrusted)
+}
+
+/// Splits `text` into trusted controls and plain-text segments with full-match masked replay,
+/// treating `untrusted` ranges and `prefix_start..text.len()` as untrusted.
 pub(crate) fn provenance_segments(
     text: &str,
-    probe: Option<&str>,
+    mut untrusted: Vec<Range<usize>>,
     prefix_start: usize,
     controls: &AddedTokens,
 ) -> Option<(Vec<PromptSegment>, Box<str>)> {
-    let mut untrusted: Vec<Range<usize>> = Vec::new();
-    if let Some(probe) = probe {
-        let (mut aligned, mut pi) = (true, probe.chars());
-        for (off, tc) in text[..prefix_start].char_indices() {
-            match pi.next() {
-                Some(pc) if tc == pc => {}
-                Some(pc) if pc == START => {
-                    let end = off + tc.len_utf8();
-                    match untrusted.last_mut().filter(|r| r.end == off) {
-                        Some(last) => last.end = end,
-                        None => untrusted.push(off..end),
-                    }
-                }
-                _ => {
-                    aligned = false;
-                    break;
-                }
-            }
-        }
-        if !aligned || pi.next().is_some() {
-            untrusted.clear();
-        }
-    }
+    untrusted.sort_unstable_by_key(|r| r.start);
     if prefix_start < text.len() {
         untrusted.push(prefix_start..text.len());
     }
-    let (mut segs, mut replay) = (Vec::new(), String::with_capacity(text.len()));
-    let (mut seg_at, mut rep_at, mut ui, mut masked) = (0, 0, 0, false);
+    let (mut segs, mut trusted, mut seg_at, mut ui) = (Vec::new(), Vec::new(), 0, 0);
     for r in controls.ranges(text) {
         while untrusted.get(ui).is_some_and(|u| u.end <= r.start) {
             ui += 1;
         }
         if untrusted.get(ui).is_some_and(|u| u.start < r.end) {
-            replay.push_str(&text[rep_at..r.start]);
-            replay.extend(
-                text[r.clone()]
-                    .chars()
-                    .map(|c| if c == ' ' { '_' } else { ' ' }),
-            );
-            (rep_at, masked) = (r.end, true);
-        } else {
-            if seg_at < r.start {
-                segs.push(PromptSegment::text(&text[seg_at..r.start]));
-            }
-            segs.push(PromptSegment::control(&text[r.clone()]));
-            replay.push_str(&text[rep_at..r.end]);
-            (seg_at, rep_at) = (r.end, r.end);
+            continue;
         }
+        if seg_at < r.start {
+            segs.push(PromptSegment::text(&text[seg_at..r.start]));
+        }
+        segs.push(PromptSegment::control(&text[r.clone()]));
+        trusted.push(r.clone());
+        seg_at = r.end;
     }
-    if !masked {
-        return None;
-    }
+    let replay = mask_untrusted_replay(text, &trusted, controls)?;
     if seg_at < text.len() {
         segs.push(PromptSegment::text(&text[seg_at..]));
     }
-    replay.push_str(&text[rep_at..]);
-    Some((segs, replay.into_boxed_str()))
+    Some((segs, replay))
+}
+
+/// Masks every match of `controls` in `text` that does not equal a trusted range in `trusted`.
+pub(crate) fn mask_untrusted_replay(
+    text: &str,
+    trusted: &[Range<usize>],
+    controls: &AddedTokens,
+) -> Option<Box<str>> {
+    let (mut replay, mut at, mut ti) = (String::new(), 0, 0);
+    for r in controls.ranges(text) {
+        while trusted.get(ti).is_some_and(|t| t.end <= r.start) {
+            ti += 1;
+        }
+        if trusted.get(ti) == Some(&r) {
+            continue;
+        }
+        replay.push_str(&text[at..r.start]);
+        replay.extend(
+            text[r.clone()]
+                .chars()
+                .map(|c| if c == ' ' { '_' } else { ' ' }),
+        );
+        at = r.end;
+    }
+    (at > 0).then(|| {
+        replay.push_str(&text[at..]);
+        replay.into_boxed_str()
+    })
 }
 
 #[cfg(test)]
