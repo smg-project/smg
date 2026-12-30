@@ -2,7 +2,8 @@
 //! leaves that one the newer of the two, whatever older hits are still running.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    hint,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, Arc,
@@ -88,10 +89,17 @@ impl Leaves {
         }
     }
 
+    /// Asserts which leaf is the newer one, and that a hit which begins now puts the other on top: a
+    /// stamp left ahead of the clock gives the right order too, but no hit can pass it.
     fn assert_newer(&self, alpha: bool, case: &str) {
         let stamp = |leaf: &NodeTenants| leaf.get(&self.key).expect("stamp");
-        let (a, b) = (stamp(&self.alpha), stamp(&self.bravo));
-        assert!(a != b && (a > b) == alpha, "{case}: alpha {a}, bravo {b}");
+        let older = if alpha { &self.bravo } else { &self.alpha };
+        for (newer, when) in [(alpha, "at rest"), (!alpha, "after one more hit")] {
+            let (a, b) = (stamp(&self.alpha), stamp(&self.bravo));
+            let ordered = a != b && (a > b) == newer;
+            assert!(ordered, "{case}, {when}: alpha {a}, bravo {b}");
+            older.restamp(&self.key, || self.draw());
+        }
     }
 }
 
@@ -143,31 +151,38 @@ fn a_restamp_held_between_its_locks_keeps_the_order_of_another_thread() {
 
 #[test]
 fn a_restamp_held_after_its_last_draw_keeps_the_order_of_another_thread() {
-    let leaves = &Leaves::new(u64::MAX);
-    let (held_tx, held) = mpsc::channel();
-    let mut draws = 0;
-    thread::scope(|scope| {
-        scope.spawn(move || {
-            held.recv().expect("no held hit");
-            leaves.hit_both(false);
+    // A write made after the lock is let go shows only if the other thread gets in between the two,
+    // so it reaches the lock a little later in each of many rounds.
+    for round in 0..if cfg!(miri) { 4 } else { 2_000 } {
+        let leaves = &Leaves::new(u64::MAX);
+        let (held_tx, held) = mpsc::channel();
+        let mut draws = 0;
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                held.recv().expect("no held hit");
+                leaves.bravo.restamp(&leaves.key, || leaves.draw());
+                for _ in 0..round % 100 {
+                    hint::spin_loop();
+                }
+                leaves.alpha.restamp(&leaves.key, || leaves.draw());
+            });
+            leaves.alpha.restamp(&leaves.key, || {
+                draws += 1;
+                let epoch = leaves.draw();
+                if draws == 3 {
+                    assert!(leaves.alpha.is_write_locked(), "drew outside the lock");
+                    held_tx.send(()).expect("other thread is gone");
+                    wait_for("other hit on bravo", || {
+                        leaves.bravo.get(&leaves.key) != Some(3)
+                    });
+                }
+                epoch
+            });
+            drop(held_tx);
         });
-        leaves.alpha.restamp(&leaves.key, || {
-            draws += 1;
-            let epoch = leaves.draw();
-            if draws == 3 {
-                assert!(leaves.alpha.is_write_locked(), "drew outside the lock");
-                held_tx.send(()).expect("other thread is gone");
-                // Its next hit is on `alpha`, and has to wait for the lock.
-                wait_for("other hit on bravo", || {
-                    leaves.bravo.get(&leaves.key) != Some(3)
-                });
-            }
-            epoch
-        });
-        drop(held_tx);
-    });
-    assert_eq!(draws, 3, "never held");
-    leaves.assert_newer(true, "bravo, then alpha");
+        assert_eq!(draws, 3, "never held");
+        leaves.assert_newer(true, &format!("round {round}, bravo, then alpha"));
+    }
 }
 
 #[test]
@@ -205,52 +220,69 @@ struct Hit {
 fn racing_hits_stand_in_the_order_they_returned_in() {
     const THREADS: usize = 3;
     let imports = [4, 11, 12, 13, 14, 16, 20, u64::MAX];
-    let rounds: Vec<Leaves> = (0..if cfg!(miri) { 16 } else { 4_000 })
+    let rounds: Vec<(Leaves, AtomicUsize)> = (0..if cfg!(miri) { 16 } else { 6_000 })
         .map(|round| Leaves::new(imports[round % imports.len()]))
+        .map(|leaves| (leaves, AtomicUsize::new(0)))
         .collect();
+    // In these rounds the last hit of thread 0 stops between its first draw and the use of it, and
+    // the other threads hit one leaf and then the other meanwhile. The rest is a free race.
+    let is_held = |round: usize| round % 3 == 1;
     let arrived = AtomicUsize::new(0);
     let run = |thread: usize| -> Vec<[Hit; 2]> {
-        let hit = |round: usize, leaves: &Leaves, nth: usize| {
+        let hit = |round: usize, nth: usize| {
+            let (leaves, turn) = &rounds[round];
             // Two bits a hit pick its leaf and how it touches; the odd factor spreads the choices.
             let pick = (round / imports.len() * 2_531) >> (2 * (2 * thread + nth));
-            let on_alpha = pick & 1 == 0;
+            let on_alpha = match (is_held(round), thread, nth) {
+                // Lowers the import: the others must not need a lock that the held hit has.
+                (true, 0, 0) => true,
+                (true, 1.., _) => round / 3 % 2 == nth,
+                _ => pick & 1 == 0,
+            };
             let leaf = if on_alpha {
                 &leaves.alpha
             } else {
                 &leaves.bravo
             };
-            let mut first = None;
+            let first = Cell::new(None);
             let draw = || {
                 let epoch = leaves.draw();
-                // Between a draw and its use, so that hits overlap on one processor too.
-                if round.is_multiple_of(5) {
+                let is_first = first.get().is_none();
+                first.set(first.get().or(Some(epoch)));
+                if is_first && is_held(round) && (thread, nth) == (0, 1) {
+                    turn.store(1, Ordering::Release);
+                    wait_for("other hits", || turn.load(Ordering::Acquire) == THREADS);
+                } else if round.is_multiple_of(5) {
+                    // More orders in the free races, above all on few processors.
                     thread::yield_now();
                 }
                 epoch
             };
             if pick & 2 == 0 {
-                leaf.restamp(&leaves.key, || {
-                    let epoch = draw();
-                    first.get_or_insert(epoch);
-                    epoch
-                });
+                leaf.restamp(&leaves.key, draw);
             } else {
-                let epoch = *first.insert(draw());
-                leaf.restamp_drawn(&leaves.key, epoch, draw);
+                leaf.restamp_drawn(&leaves.key, draw(), draw);
             }
             Hit {
                 on_alpha,
-                first: first.expect("drew"),
+                first: first.get().expect("drew"),
                 returned: leaves.clock.load(Ordering::Relaxed),
             }
         };
         let mut hits = Vec::with_capacity(rounds.len());
-        for (round, leaves) in rounds.iter().enumerate() {
+        for (round, (_, turn)) in rounds.iter().enumerate() {
             arrived.fetch_add(1, Ordering::AcqRel);
             wait_for("other threads", || {
                 arrived.load(Ordering::Acquire) >= THREADS * (round + 1)
             });
-            hits.push([hit(round, leaves, 0), hit(round, leaves, 1)]);
+            let beside_held = is_held(round) && thread > 0;
+            if beside_held {
+                wait_for("held hit", || turn.load(Ordering::Acquire) > 0);
+            }
+            hits.push([hit(round, 0), hit(round, 1)]);
+            if beside_held {
+                turn.fetch_add(1, Ordering::AcqRel);
+            }
         }
         hits
     };
@@ -260,23 +292,22 @@ fn racing_hits_stand_in_the_order_they_returned_in() {
         threads.into_iter().map(join).collect()
     });
 
-    let (mut ordered, mut overlapped) = (0, 0);
-    for (round, leaves) in rounds.iter().enumerate() {
+    for (round, (leaves, _)) in rounds.iter().enumerate() {
         let hits: Vec<&Hit> = threads.iter().flat_map(|hits| &hits[round]).collect();
-        for (nth, a) in hits.iter().enumerate() {
-            let beside = |b: &&&Hit| a.first < b.returned && b.first < a.returned;
-            overlapped += hits[..nth].iter().filter(beside).count();
-        }
-        for newer in &hits {
+        let newest = hits.iter().find(|newer| {
             let on_other = || hits.iter().filter(|hit| hit.on_alpha != newer.on_alpha);
-            if on_other().any(|hit| hit.returned <= newer.first)
+            on_other().any(|hit| hit.returned <= newer.first)
                 && on_other().all(|hit| hit.first < newer.first)
-            {
-                ordered += 1;
-                leaves.assert_newer(newer.on_alpha, &format!("round {round}"));
-            }
+        });
+        if is_held(round) {
+            let older_runs = |newer: &&Hit| {
+                hits.iter()
+                    .any(|hit| hit.first < newer.first && newer.first < hit.returned)
+            };
+            assert!(newest.is_some_and(older_runs), "round {round}: no overlap");
+        }
+        if let Some(newer) = newest {
+            leaves.assert_newer(newer.on_alpha, &format!("round {round}"));
         }
     }
-    assert!(ordered > 0, "no round had two hits in order");
-    assert!(overlapped > 0, "no two hits ran at once");
 }
