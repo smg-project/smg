@@ -10,7 +10,7 @@ use smg_external_router::retry::{is_request_timeout, REQUEST_TIMEOUT_CODE};
 use smg_worker::identity::basic::Worker;
 use tracing::warn;
 
-use super::answer_times::AnswerTimes;
+use super::{super::common::copies::LiveMirror, answer_times::AnswerTimes};
 use crate::{
     observability::metrics::{
         error_reason_from_status, metrics_labels, Metrics, StreamingMetricsParams,
@@ -89,6 +89,7 @@ pub(crate) struct RelaySource {
     worker_type: &'static str,
     backend: &'static str,
     pub(crate) times: Option<AnswerTimes>,
+    pub(crate) mirror: Option<LiveMirror>,
 }
 
 impl RelaySource {
@@ -126,6 +127,13 @@ impl RelaySource {
             worker_type,
             backend,
             times: None,
+            mirror: None,
+        }
+    }
+
+    pub(crate) fn end_mirror(&mut self, outcome: &'static str) {
+        if let Some(mirror) = self.mirror.take() {
+            mirror.finish((outcome, None));
         }
     }
 
@@ -173,8 +181,11 @@ impl RelaySource {
     /// Call at the end of an answer that ended well, with its output tokens where its usage was read.
     pub(crate) fn record_times(&mut self, output_tokens: Option<u64>) {
         let Some((first_token, whole)) = self.times.take().and_then(AnswerTimes::ended) else {
-            return;
+            return self.end_mirror("error");
         };
+        if let Some(mirror) = self.mirror.take() {
+            mirror.finish(("ok", Some((first_token, whole))));
+        }
         Metrics::record_streaming_metrics(StreamingMetricsParams {
             router_type: metrics_labels::ROUTER_HTTP,
             backend_type: self.backend,
