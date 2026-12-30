@@ -622,11 +622,22 @@ It is read from the engine at each scrape.
 
 ### Copies of a shadow
 
-`smg_mirror_dropped_total{binding,reason}` counts requests whose copy a gateway did not send, or whose copy ended early, under a binding's [`shadow`](policy-spec.md#a-shadow).
-A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
+Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow), by `model`, `binding` and `side` (`live` or `shadow`).
+Both sides are recorded only for requests whose copy was sent.
+`binding` is the binding's position in the policy spec from 0, and `15` stands for every binding from the sixteenth on.
 
-`binding` is the binding's position in the policy spec from 0.
-`15` stands for every binding from the sixteenth on.
+| Series | What it holds |
+|---|---|
+| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for copied requests, where `outcome` is `ok`, `error` or `cut`. |
+| `smg_mirror_first_token_seconds{model,binding,side}` | Time to first token of clean streamed answers, on the fine first-token buckets. |
+| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean answers, streamed or collected, from each side's send. |
+
+When the live client leaves before its answer ends, the copy is cut too.
+Both sides count `cut` and record no time.
+A copy cut because its worker left or was registered again counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
+
+`smg_mirror_dropped_total{binding,reason}` counts requests whose copy a gateway did not send, or whose copy ended early.
+A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
 
 | `reason` | What happened |
 |---|---|
