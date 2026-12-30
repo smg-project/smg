@@ -16,9 +16,7 @@ pub(crate) struct MissingRouter {
 /// as its fallback. The models listing reads a worker's provider here too, so
 /// admission and the listing judge a worker alike.
 pub(crate) fn provider_of(spec: &WorkerSpec) -> Option<ProviderType> {
-    spec.provider
-        .clone()
-        .or_else(|| ProviderType::from_url(&spec.url))
+    spec.reached_provider()
 }
 
 pub(crate) fn targets_provider(spec: &WorkerSpec) -> bool {

@@ -59,7 +59,9 @@ A host's start has these steps.
 
 4. **It hands its worker lists by model, once**: `engine.set_lists(lists)`, beside the start, which does not take them yet.
    The host implements `ModelLists` over its registry.
-   The engine's task fills a list's cell after the registry's event of the membership change.
+   The engine's task fills a list's cell after the registry's event of the membership change (`ModelLists::lists_of`).
+   Its upkeep joins to a model's load limits the lists that a request of the model lends (`ModelLists::pools_of`).
+   The host says which lists those are at each phase, and the engine takes the phases that the document in force places.
    A later call is ignored.
 
 5. **It hands its load monitor's channel again where it builds another monitor**: `engine.set_loads(channel)`.
