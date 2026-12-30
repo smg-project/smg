@@ -1,4 +1,4 @@
-shows: A shadow that refuses every request leaves each live answer 200 on the one worker, and its series counts another outcome for each.
+shows: A compare profile that refuses every request leaves each live answer 200 on the one worker, and its series counts another outcome for each.
 
 workers:
   - name: a
@@ -17,16 +17,16 @@ expect:
       status: 200
       worker: { a: 4 }
   - received: { a: 4 }
-  # The live pick beside the shadow's shed.
+  # The live pick beside the compare profile's shed.
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: other-outcome }
       is: 4
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: agreed }
       is: 0
-  # A shadow's shed refuses no request.
+  # A compare profile's shed refuses no request.
   - metric:
       name: smg_worker_overload_shed_total
       labels: { stage: selection }

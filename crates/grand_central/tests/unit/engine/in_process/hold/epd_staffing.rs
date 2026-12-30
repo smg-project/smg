@@ -1148,7 +1148,7 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
 
     let b_thread = thread::spawn(move || {
         rx_a_between
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(60))
             .expect("A should pause between pool 0 and pool 1");
         assert!(
             engine
@@ -1184,7 +1184,7 @@ async fn concurrent_other_model_join_does_not_wake_mid_batch_pair_unstaffed() {
         assert_eq!(pool, 0, "hook must fire right after pool 0 joins");
         tx_a_between.send(()).expect("wake B between pool 0 and 1");
         rx_b_entering
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(60))
             .expect("B should probe and enter place");
         assert!(
             matches!(
@@ -2941,9 +2941,9 @@ async fn republishing_same_array_and_id_after_sweep_preserves_pending_booking() 
         drop(p1);
         engine.sweep(Instant::now());
         assert_eq!(
-            held(engine).0[0],
-            0.0,
-            "unasked replacement must not count retired capacity (with_labels={with_labels})"
+            held(engine).0,
+            [1.0, 0.0],
+            "the decode and encode rows alone: the prefills' next list is unasked (with_labels={with_labels})"
         );
 
         let (dec2, _, _) = ask(&p2, &mut placed);

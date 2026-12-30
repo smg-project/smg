@@ -262,8 +262,8 @@ async fn a_gateway_with_debug_logging_waits_for_its_hash_rings_to_fill() {
     let log = dir.path().join("gateway.log");
     std::fs::write(
         &log,
-        "2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"mock-model\" workers=1 elapsed=1ms\n\
-         2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"mock-model\" workers=20 elapsed=1ms\n",
+        "2026-12-16 00:00:00 DEBUG smg::engine_host::kept_rings: Filled the hash ring model_id=\"mock-model\" workers=1 elapsed=1ms\n\
+         2026-12-16 00:00:00 DEBUG smg::engine_host::kept_rings: Filled the hash ring model_id=\"mock-model\" workers=20 elapsed=1ms\n",
     )
     .unwrap();
     let mut bed = bed_of(&[]);
@@ -279,7 +279,7 @@ async fn a_gateway_with_debug_logging_waits_for_its_hash_rings_to_fill() {
     );
     std::fs::write(
         &log,
-        "2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"unknown\" workers=2 elapsed=1ms\n",
+        "2026-12-16 00:00:00 DEBUG smg::engine_host::kept_rings: Filled the hash ring model_id=\"unknown\" workers=2 elapsed=1ms\n",
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_millis(120);
@@ -293,8 +293,8 @@ async fn a_gateway_with_debug_logging_waits_for_its_hash_rings_to_fill() {
     );
     std::fs::write(
         &log,
-        "2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"mock-model\" workers=2 elapsed=1ms\n\
-         2026-12-16 00:00:00 DEBUG smg::policies::kept_rings: Filled the hash ring model_id=\"unknown\" workers=2 elapsed=1ms\n",
+        "2026-12-16 00:00:00 DEBUG smg::engine_host::kept_rings: Filled the hash ring model_id=\"mock-model\" workers=2 elapsed=1ms\n\
+         2026-12-16 00:00:00 DEBUG smg::engine_host::kept_rings: Filled the hash ring model_id=\"unknown\" workers=2 elapsed=1ms\n",
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_millis(200);

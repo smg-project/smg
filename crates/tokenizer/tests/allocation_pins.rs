@@ -414,7 +414,7 @@ fn forty_messages() -> Vec<serde_json::Value> {
         .collect()
 }
 
-const PIN_SEGMENTED_ENCODE_CALLS: usize = 828;
+const PIN_SEGMENTED_ENCODE_CALLS: usize = 2;
 
 #[test]
 fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
@@ -444,16 +444,12 @@ fn a_segmented_render_of_forty_turns_encodes_its_ids_into_one_buffer() {
     assert_eq!(
         calls,
         PIN_SEGMENTED_ENCODE_CALLS,
-        "encoding the segments of a forty-turn render ({} ids; about twenty segments per turn, \
-         every piece of a tag's attributes one of them) allocated {calls} times: the direct \
-         encoder's encodes make almost all of it (an ids list per piece; the units live inline), the \
-         ids buffer sized up front at one id per three bytes makes one and its regrowths on \
-         this one-id-per-byte vocabulary the rest of its share, special_tokens() stays unbuilt on \
-         the direct path, and nothing is made per \
-         segment by the segmented encode itself; a list per segment (the checkpoint's cut of \
-         a segment shorter than its bounds, or a vector around the text) moves this up by the \
-         segment count (about 760), an eager special_tokens() build by 1, a tighter or looser sizing rule by the regrowths it saves \
-         or adds, and a change of the encoder by what its encodes make",
+        "encoding the segments of a forty-turn render ({} ids) allocated {calls} times: after the \
+         warm-up render fills the per-tokenizer static-tag ID cache, PieceSession writes dynamic \
+         segments directly into the single ids buffer sized at one id per three bytes (1 initial \
+         allocation plus 1 regrowth on this one-id-per-byte vocabulary, with special_tokens() \
+         unbuilt on the direct path); losing static-tag cache hits moves this up by about 700, a \
+         Vec per segment moves it back near 125, and an eager special_tokens() build adds 1",
         ids.token_ids().len()
     );
 }

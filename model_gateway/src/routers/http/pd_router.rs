@@ -48,7 +48,8 @@ use super::{
     request_body::RawBody,
     stream_failure::{cause, head_success_recorded, RelaySource},
     stream_relay::{relay_streaming_body, ChunkHook, ChunkMode, ChunkStep, Relay},
-    tenant_rate_limit::{self, TenantCharge},
+    tenant_rate_limit,
+    token_estimate::TenantCharge,
     usage, ResolvedModel,
 };
 use crate::{
@@ -60,7 +61,7 @@ use crate::{
         metrics::{bool_to_static_str, metrics_labels, Metrics},
         otel_trace::with_trace_context_http,
     },
-    policies::{CacheNamespace, PolicyRegistry, WorkerRole},
+    policies::PolicyRegistry,
     rate_limit::RateLimitManager,
     routers::{
         common::{
@@ -69,6 +70,7 @@ use crate::{
                 failed_side_type, is_definitive_failure, mark_failed_side, mark_upstream_answer,
                 AttemptLedger,
             },
+            cache_namespace::CacheNamespace,
             header_utils,
             kv_transfer::{
                 carries_moriio_peer_markers, connector_mode_for_worker, is_moriio_worker,
@@ -83,12 +85,13 @@ use crate::{
             pd_failure::{deregistered_decode_response, PdSide, SidePhase},
             placement::{
                 self, CandidateFilter, CountAtSend, PairFailure, Placed, PlacementFailure,
-                PlacementInputs, RefusalSite, RequestEnd, SingleMiss,
+                PlacementInputs, RefusalSite, RequestEnd, SingleMiss, WorkerRole,
             },
             prefill_admission::{
                 acquire_prefill, PrefillAcquireError, PrefillAdmission, PrefillAdmissionRejection,
-                PrefillAhead, PrefillSelectionContext,
+                PrefillSelectionContext,
             },
+            prefill_load::PrefillAhead,
             request_lease::{ReleasePoint, RequestLease, RoutingDerivatives},
             responses_compat::lower_responses_request_for_local_backend,
             retry::{
@@ -972,6 +975,7 @@ impl PDRouter {
                     missed: None,
                     paid_admission,
                     paid_admission_kept: None,
+                    one_decode_room: placement::OneDecodeRoom::Never,
                 },
                 sticky_key,
                 move || {
@@ -3933,7 +3937,7 @@ mod tests {
                     engine_on, hearing_engine_on, hearing_pair_sides_on, hearing_pairs_on, Heard,
                     Refusing,
                 },
-                prefill_admission::PrefillLoadGuard,
+                prefill_load::PrefillLoadGuard,
                 sse::SSE_CHANNEL_BUFFER,
             },
             grpc::backend_client::BasicWorkerBuilder,

@@ -181,7 +181,7 @@ fn no_ruled_place_that_asks_more_asks_the_maker() {
     let twin = PolicySpec::preset("random").expect("a built-in preset");
     let twin = twin.profiles.into_values().next().expect("its profile");
     shadowed.profiles.insert("twin".into(), twin);
-    shadowed.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    shadowed.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     let documents = [
         ("a shadow", shadowed),
         (

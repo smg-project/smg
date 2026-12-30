@@ -17,7 +17,7 @@ use smg_worker::test_support::ready_worker;
 use super::*;
 use crate::{
     config::{types::PolicyConfig, RouterConfig},
-    policies::kv_index::index_backend::{KvIndex, WorkerBlocks},
+    kv_events::index_backend::{KvIndex, WorkerBlocks},
     routers::common::snapshot::WorkerRegistry,
 };
 
@@ -181,7 +181,7 @@ fn the_monitors_index_and_block_size_are_read_through_the_one_object() {
 fn hashed(ttl_s: u32, sweep_s: u32) -> IndexSpec {
     let mut index = IndexSpec::default();
     index.kind = IndexKind::Hash;
-    index.ttl_s = ttl_s;
+    index.ttl_s = Some(ttl_s);
     index.sweep_s = sweep_s;
     index
 }
@@ -229,7 +229,7 @@ fn a_store_no_sweep_bounds_is_said_when_its_first_map_is_lent() {
     stated.index.insert("swept*".to_owned(), hashed(60, 1));
     stated.index.insert("longer*".to_owned(), hashed(90, 1));
     let mut tree = entry(1_000, u32::MAX);
-    tree.ttl_s = 60;
+    tree.ttl_s = Some(60);
     stated.index.insert("tree*".to_owned(), tree);
     let maps = owner(stated);
     maps.placement_map("swept-a");

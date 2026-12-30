@@ -9,7 +9,7 @@ fn a_shadow_of_another_ring_form_is_lent_no_ring() {
     document
         .profiles
         .insert("twin".into(), twin.expect("the preset's profile"));
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     document.generation = 1;
     let engine = hosted(engine_of(&document));
     let list = pool(2);
@@ -61,7 +61,7 @@ fn a_shadow_is_lent_the_ring_where_it_places_as_its_live_profile_does() {
             .into();
         }
         document.profiles.insert("twin".into(), twin);
-        document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
         document.generation = 1;
         let engine = hosted(engine_of(&document));
         let list = pool(2);
@@ -106,7 +106,7 @@ fn a_shadow_alone_walks_the_lent_ring() {
         .profiles
         .insert("live".into(), live.expect("the preset's profile"));
     document.bindings[0].profile = Some("live".into());
-    document.bindings[0].shadow = twin.map(ShadowSpec::Profile);
+    document.bindings[0].compare = twin.map(ShadowSpec::Profile);
     document.generation = 1;
     let engine = hosted(engine_of(&document));
     let list = pool(2);
@@ -176,7 +176,7 @@ fn ring_shadowed(prefill: &str, decode: &str, after: bool) -> PolicySpec {
         (side, name)
     });
     let sides = ShadowSpec::Sides(sides.collect());
-    document.bindings[0].shadow = Some(sides);
+    document.bindings[0].compare = Some(sides);
     if after {
         document.plans.pd_pair.decode = DecodePick::AfterPrefill;
     }
@@ -434,7 +434,7 @@ fn a_decodes_shadow_of_another_depth_asks_its_own_profile_and_moves_no_live_side
     let live = |shadowed: bool| {
         let mut document = prefix_shadowed(Some(16), true);
         if !shadowed {
-            document.bindings[0].shadow = None;
+            document.bindings[0].compare = None;
         }
         let engine = hosted(engine_of(&document));
         let list = pool(2);
@@ -605,7 +605,7 @@ fn a_decode_decided_again_walks_the_lent_ring_once_more() {
 fn a_steered_decodes_shadow_is_stated_its_place_on_the_lent_ring() {
     let plain = "consistent_hashing";
     let mut document = ring_shadowed(plain, plain, true);
-    if let Some(ShadowSpec::Sides(sides)) = document.bindings[0].shadow.as_mut() {
+    if let Some(ShadowSpec::Sides(sides)) = document.bindings[0].compare.as_mut() {
         sides.retain(|side, _| side.contains("decode"));
     }
     let engine = hosted(engine_of(&document));
@@ -663,7 +663,7 @@ fn a_prefix_shadow_alone_walks_the_lent_ring() {
         .profiles
         .insert("live".into(), live.expect("the preset's profile"));
     document.bindings[0].profile = Some("live".into());
-    document.bindings[0].shadow = twin.map(ShadowSpec::Profile);
+    document.bindings[0].compare = twin.map(ShadowSpec::Profile);
     document.generation = 1;
     let engine = hosted(engine_of(&document));
     let list = pool(2);
@@ -872,7 +872,7 @@ fn a_prefills_shadow_judges_its_admission_limit_on_the_lent_ring() {
     added.expect("a free name");
     let plain = "consistent_hashing";
     let mut document = ring_shadowed(plain, plain, false);
-    if let Some(ShadowSpec::Sides(sides)) = document.bindings[0].shadow.as_mut() {
+    if let Some(ShadowSpec::Sides(sides)) = document.bindings[0].compare.as_mut() {
         sides.retain(|side, _| side.contains("prefill"));
     }
     let shadow = document.profiles.get_mut("prefill-next");
@@ -923,7 +923,7 @@ fn a_prefills_shadow_that_sheds_is_shown_the_lent_ring_in_the_defaults_step() {
     added.expect("a free name");
     let plain = "consistent_hashing";
     let mut document = ring_shadowed(plain, plain, false);
-    if let Some(ShadowSpec::Sides(sides)) = document.bindings[0].shadow.as_mut() {
+    if let Some(ShadowSpec::Sides(sides)) = document.bindings[0].compare.as_mut() {
         sides.retain(|side, _| side.contains("prefill"));
     }
     let shadow = document.profiles.get_mut("prefill-next");
@@ -1035,7 +1035,7 @@ fn a_prefills_shadow_lent_no_ring_shows_the_live_decodes_filter_the_ring_in_the_
             let name = format!("{side}-next");
             document.profiles.insert(name.clone(), shadow);
             let sides = ShadowSpec::Sides([(side, name)].into_iter().collect());
-            document.bindings[0].shadow = Some(sides);
+            document.bindings[0].compare = Some(sides);
         }
         document.generation = 1;
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
@@ -1068,7 +1068,7 @@ fn a_steered_decodes_shadow_whose_filter_declares_the_ring_need_asks_the_lender(
     added.expect("a free name");
     let plain = "consistent_hashing";
     let mut document = ring_shadowed(plain, plain, true);
-    if let Some(ShadowSpec::Sides(sides)) = document.bindings[0].shadow.as_mut() {
+    if let Some(ShadowSpec::Sides(sides)) = document.bindings[0].compare.as_mut() {
         sides.retain(|side, _| side.contains("decode"));
     }
     let shadow = document.profiles.get_mut("decode-next");
@@ -1148,7 +1148,7 @@ fn a_sides_shadow_asks_the_lender_once_a_decision_or_never() {
         added.expect("a free name");
         let plain = "consistent_hashing";
         let mut document = ring_shadowed(plain, plain, true);
-        if let Some(ShadowSpec::Sides(sides)) = document.bindings[0].shadow.as_mut() {
+        if let Some(ShadowSpec::Sides(sides)) = document.bindings[0].compare.as_mut() {
             sides.retain(|side, _| side.contains("decode"));
         }
         let shadow = document.profiles.get_mut("decode-next");

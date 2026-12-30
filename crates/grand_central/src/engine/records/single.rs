@@ -431,7 +431,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
-    facts.now_micros = live.now_micros;
+    live.date(facts);
     let facts = &*facts;
     // The closure takes its captures by value; a borrow of `cx` would be the address of this body's
     // own copy of it, one more write a decision.
@@ -499,7 +499,7 @@ pub(crate) fn decide_by_canary(
     facts: &mut RequestFacts<'_>,
     cx: &Constraints<'_>,
 ) -> Decision {
-    facts.now_micros = live.now_micros;
+    live.date(facts);
     if cx.stalled.is_empty() {
         by_canary_as::<false>(engine, pool, workers, live, facts, cx)
     } else {

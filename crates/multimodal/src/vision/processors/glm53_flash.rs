@@ -793,8 +793,11 @@ fn wire_len(elements: &[usize], element_size: usize) -> Result<usize, TransformE
         .ok_or_else(|| shape("GLM image batch size overflow"))
 }
 
-/// The merged blocks go to the pool in bands by the rule [`EncoderInput::into_bytes_as`] splits its
-/// patch rows by: at least 32 patches a band.
+/// Measured wire crossover: 512 px stays serial, 640 px and up split at grain 32.
+pub(in crate::vision) const WIRE_PATCHES_SPLIT_MIN_BYTES: usize = 4 << 20;
+/// Fine grain above the byte gate so >= 256 patches fill all 8 threads without a two-task valley.
+pub(in crate::vision) const WIRE_PATCHES_GRAIN: usize = 32;
+
 fn write_image_wire(
     rgb: &[u8],
     geometry: Geometry,
@@ -803,7 +806,12 @@ fn write_image_wire(
     band: &mut [u8],
 ) -> Result<(), TransformError> {
     let (grid_h, grid_w) = params.patch_grid(geometry);
-    let tasks = execution::task_count(band.len(), grid_h * grid_w, 32);
+    let tasks = execution::task_count_above(
+        WIRE_PATCHES_SPLIT_MIN_BYTES,
+        band.len(),
+        grid_h * grid_w,
+        WIRE_PATCHES_GRAIN,
+    );
     write_image_wire_in_bands(rgb, geometry, params, writer, band, tasks)
 }
 
@@ -1127,7 +1135,12 @@ fn write_image_wire_f16(
     band: &mut [u8],
 ) -> Result<(), TransformError> {
     let (grid_h, grid_w) = params.patch_grid(geometry);
-    let tasks = execution::task_count(band.len(), grid_h * grid_w, 32);
+    let tasks = execution::task_count_above(
+        WIRE_PATCHES_SPLIT_MIN_BYTES,
+        band.len(),
+        grid_h * grid_w,
+        WIRE_PATCHES_GRAIN,
+    );
     if splits_short_rows(params.patch) {
         write_image_wire_in_bands_of::<true, _>(rgb, geometry, params, &formula, band, tasks)
     } else {

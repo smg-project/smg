@@ -13,7 +13,9 @@ use wfaas::{
 
 use crate::{
     app_context::AppContext,
-    policies::{kv_index::event_monitor::KvEventMonitor, PolicyRegistry},
+    engine_host::labels::cut_mark,
+    kv_events::event_monitor::KvEventMonitor,
+    policies::PolicyRegistry,
     routers::common::snapshot::{WorkerMonitor, WorkerRegistry},
     workflow::data::{require_app_context, WorkerRegistrationData},
 };
@@ -268,7 +270,7 @@ impl UpdatePoliciesStep {
             let policies = &app_context.policy_registry;
             for model_id in &updated_models {
                 if policies.label_places(model_id, hint) == Some(false) {
-                    let cut = crate::policies::cut_mark(model_id);
+                    let cut = cut_mark(model_id);
                     warn!(
                         "Worker label policy of model {model_id:.64}{cut} is not what places \
                          the model under the policy spec in force"
@@ -321,9 +323,10 @@ mod tests {
     use crate::{
         app_context::{testing::app_context_for_tests, AppContext},
         config::{PolicyConfig, RouterConfig},
+        kv_events::event_monitor::KvEventMonitor,
         policies::{
-            as_cache_aware, kv_index::event_monitor::KvEventMonitor, BucketPolicy,
-            LoadBalancingPolicy, PolicyFactory, PolicyRegistry, SelectWorkerInfo,
+            as_cache_aware, BucketPolicy, LoadBalancingPolicy, PolicyFactory, PolicyRegistry,
+            SelectWorkerInfo,
         },
         routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder},
         workflow::{data::WorkerRegistrationMode, steps::create_worker_workflow_data},

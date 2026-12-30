@@ -672,7 +672,7 @@ pub(super) fn shadow_each_side(document: &mut PolicySpec) {
         document.profiles.insert(twin.clone(), profile);
         shadows.insert(side.to_owned(), twin);
     }
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(shadows));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(shadows));
 }
 
 fn measure_pair(

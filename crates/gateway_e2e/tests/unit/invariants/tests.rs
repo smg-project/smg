@@ -129,6 +129,22 @@ fn a_worker_is_booked_once_it_counts_a_request_of_the_gateway() {
     }
 }
 
+#[test]
+fn a_providers_worker_is_never_booked() {
+    let mut bed = bed_of(&[("a", "http://127.0.0.1:7001")]);
+    assert!(placed_since_registration(
+        &Seen::default(),
+        &bed.workers[0],
+        1
+    ));
+    bed.workers[0].serve_a_provider();
+    assert!(!placed_since_registration(
+        &Seen::default(),
+        &bed.workers[0],
+        1
+    ));
+}
+
 #[tokio::test]
 async fn a_replaced_worker_is_booked_only_after_serving_under_its_new_registration() {
     use std::sync::{

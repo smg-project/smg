@@ -21,6 +21,7 @@ fn named(holders: &[AffinityHolder], cap: Cap) -> AffinityRows<'_> {
         drawn_idle_peer: false,
         tree: None,
         cap,
+        cut: false,
     }
 }
 

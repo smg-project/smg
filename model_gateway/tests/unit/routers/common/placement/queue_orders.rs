@@ -125,7 +125,7 @@ fn on_a_pair(mut document: PolicySpec) -> PolicySpec {
 
 fn pair_under(document: PolicySpec) -> (Arc<WorkerRegistry>, PolicyRegistry, Arc<PdPairIndex>) {
     let registry = Arc::new(one_pair());
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     policies.set_engine(engine_under(&registry, &on_a_pair(document)));
     let pairs = pairs_of(&registry, &policies);
     (registry, policies, pairs)

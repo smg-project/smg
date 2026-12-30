@@ -33,6 +33,18 @@ const DENIED_HEADERS: [&str; 7] = [
     "x-goog-api-key",
 ];
 
+/// Peers start with 65,535 bytes and WINDOW_UPDATE can only add credit (RFC 9113 §6.9).
+pub(crate) fn validate_http2_connection_window(bytes: Option<u32>) -> ConfigResult<()> {
+    if let Some(bytes) = bytes.filter(|n| !(65_535..=2_147_483_647).contains(n)) {
+        return Err(ConfigError::invalid_value(
+            "http2_connection_window_bytes",
+            bytes,
+            "--http2-connection-window-bytes must be in 65535..=2147483647",
+        ));
+    }
+    Ok(())
+}
+
 /// Report the first collision before a partial startup can expose the first listener.
 fn validate_distinct_listener_ports(listeners: &[(&str, &str, u16)]) -> ConfigResult<()> {
     for (i, (field, flag, port)) in listeners.iter().enumerate() {
@@ -1132,7 +1144,9 @@ impl ConfigValidator {
                     ));
                 }
 
-                require_positive("cache_ttl_secs", *cache_ttl_secs)?;
+                if let Some(secs) = *cache_ttl_secs {
+                    require_positive("cache_ttl_secs", secs)?;
+                }
 
                 if *cache_index == CacheIndexKind::Hash && cache_boundaries.is_empty() {
                     return Err(ConfigError::invalid_value(
@@ -1421,6 +1435,8 @@ impl ConfigValidator {
         }
 
         require_positive("request_timeout_secs", config.request_timeout_secs)?;
+
+        validate_http2_connection_window(config.http2_connection_window_bytes)?;
 
         // Connection limits count semaphore permits. Exceeding the maximum panics at construction.
         if config.max_connections > Semaphore::MAX_PERMITS {

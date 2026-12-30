@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use uuid::Uuid;
 
+pub use crate::routers::http::token_estimate::UsageSettlement;
 use crate::tenant::TenantKey;
 
 #[derive(Debug, Clone)]
@@ -15,16 +16,6 @@ pub struct ReserveRequest<'a> {
 pub enum ReserveOutcome {
     Admitted,
     Denied { retry_after_secs: u64 },
-}
-
-/// Adjust by `actual_input_tokens + completion_tokens - estimated_input_tokens`; cached and
-/// reasoning counts are already in the totals, so do not add them again.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct UsageSettlement {
-    pub actual_input_tokens: u32,
-    pub completion_tokens: u32,
-    pub cached_input_tokens: u32,
-    pub reasoning_tokens: u32,
 }
 
 /// Reserves and settles a request's rate-limit charge: one reservation per logical request,

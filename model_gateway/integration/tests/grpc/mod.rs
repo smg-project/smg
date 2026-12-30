@@ -29,6 +29,7 @@ mod media_fault_breaker_test;
 mod python_chat_renderer;
 mod response_template_test;
 mod return_prompt_text_test;
+mod stop_strings_test;
 mod tenant_rate_limiting_grpc_test;
 mod tool_choice_none_renders_the_tools;
 

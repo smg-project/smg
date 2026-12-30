@@ -41,7 +41,7 @@ fn an_encode_requests_decode_decided_again_counts_its_decode_shadow() {
     let twin = decode.clone();
     document.profiles.insert("decode-next".to_owned(), twin);
     let sides = BTreeMap::from([("decode".to_owned(), "decode-next".to_owned())]);
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(sides));
     let spec = AppliedSpec::validate(&document).expect("a valid document");
     let host = Host::under(spec, 2, 2, 1);
     let by_side = |host: &Host| {

@@ -42,9 +42,11 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
+    engine_host::labels::Respec,
+    kv_events::event_monitor::KvEventMonitor,
     middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
-    policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
+    policies::{EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
     rl_adapter,
     routers::{
@@ -1144,7 +1146,7 @@ impl AppContextBuilder {
     fn with_engine(
         self,
         policy: Option<(PolicySpec, AppliedSpec)>,
-        respec: Option<crate::policies::Respec>,
+        respec: Option<Respec>,
         pushed: bool,
     ) -> Result<Self, String> {
         let Some((document, spec)) = policy else {
@@ -1182,7 +1184,7 @@ impl AppContextBuilder {
         config: &RouterConfig,
         stages: Option<StageRegistry>,
         caps: Option<SchedulerSettings>,
-    ) -> crate::policies::Respec {
+    ) -> Respec {
         let config = config.clone();
         let stages = stages.unwrap_or_else(|| config.stage_table(None));
         Box::new(move |labels, generation| {
@@ -1210,7 +1212,7 @@ impl AppContextBuilder {
         data: WorkerData,
         policies: &PolicyRegistry,
         workers: &Arc<WorkerRegistry>,
-        respec: Option<crate::policies::Respec>,
+        respec: Option<Respec>,
     ) -> Result<(), String> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
             format!("Grand Central: the engine's task needs a Tokio runtime: {error}")
@@ -1699,7 +1701,7 @@ mod tests {
             overlap_decay: 1.0,
             selection_temperature: 0.0,
             cache_index: Default::default(),
-            cache_ttl_secs: 180,
+            cache_ttl_secs: None,
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,
@@ -2102,7 +2104,7 @@ mod tests {
         use openai_protocol::worker::RuntimeType;
 
         use crate::{
-            policies::kv_index::index_backend::{KvIndex, WorkerBlocks},
+            kv_events::index_backend::{KvIndex, WorkerBlocks},
             routers::common::{
                 placement::{select_single, PlacementInputs, Stated},
                 snapshot::{test_support::grpc_worker, RoutingPool},

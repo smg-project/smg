@@ -103,6 +103,7 @@ pub(crate) struct Generations {
     deferred: Mutex<Option<(Vec<u8>, Format)>>,
     handing: Mutex<()>,
     file_sourced: AtomicBool,
+    file_restless: AtomicBool,
     fence: Option<Arc<Fence>>,
     takes: watch::Sender<u64>,
     /// A replica that follows writes it under the lock of the door's `held`, which entries also
@@ -263,6 +264,7 @@ impl Generations {
             deferred: Mutex::new(None),
             handing: Mutex::new(()),
             file_sourced: AtomicBool::new(false),
+            file_restless: AtomicBool::new(false),
             fence,
             takes: watch::Sender::new(0),
             handed: Mutex::new(Handed::Stood),
@@ -319,7 +321,11 @@ impl Generations {
             |checked| {
                 if news {
                     match checked {
-                        Ok(passed) => self.sourced(passed.digest, passed.line),
+                        // It rested and passed, also where the lead is lost before it runs.
+                        Ok(passed) => {
+                            self.sourced(passed.digest, passed.line);
+                            self.restless(false);
+                        }
                         Err(_) => {
                             *self.handed.lock() = Handed::Undigested;
                             *self.file.lock() = file_of(checked);
@@ -483,7 +489,10 @@ impl Generations {
         let checked = document.map(|document| {
             self.look(self.standing(), document, format, Line::Claim)
                 .inspect_err(|rejected| {
-                    debug!(%rejected, "policy spec file does not run on a standby: its take tells it");
+                    // A file refused for its line alone differs, and is told as that.
+                    if file_of(Err(rejected)).is_none() {
+                        warn!(%rejected, "policy spec file does not run on a standby: a takeover will refuse it");
+                    }
                 })
         });
         let file = checked
@@ -535,6 +544,14 @@ impl Generations {
             differs = self.differing_file(number, standing, base, led).is_some();
         });
         differs
+    }
+
+    /// Whether the last reading of the spec file failed or did not pass, or no look finds the file at
+    /// rest: it passed at the start, and only such a reading leaves none behind. A file refused for
+    /// its `generation` line differs.
+    pub(crate) fn file_faulted(&self) -> bool {
+        self.file_restless.load(Ordering::Relaxed)
+            || (self.file_sourced.load(Ordering::Relaxed) && self.file.lock().is_none())
     }
 
     fn differing_file(
@@ -603,7 +620,7 @@ impl Generations {
             .lag
             .read(Instant::now())
             .is_some_and(|(_, lapse)| lapse.synced());
-        if self.lead().is_some() || !synced {
+        if self.lead().is_some() || !synced || self.file_restless.load(Ordering::Relaxed) {
             return;
         }
         let differing = self
@@ -826,6 +843,13 @@ impl Door for Generations {
 
     fn shown(&self, document: Option<&[u8]>, format: Format) {
         Self::shown(self, document, format);
+    }
+
+    fn restless(&self, moves: bool) {
+        // The comparison that a moving file put off.
+        if self.file_restless.swap(moves, Ordering::Relaxed) && !moves {
+            self.compare_now();
+        }
     }
 
     fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected> {

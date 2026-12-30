@@ -131,8 +131,8 @@ impl LoadLimits {
     /// at all: a ticket that waits across a pushed document stands on
     /// the later document's load limits, which no request was judged over.
     /// Such a pool's load limits count no worker, and a request alone asks a
-    /// list. The word is taken at its read, and the next whole pass of
-    /// the load limits says it again while it holds: the file of tickets gives
+    /// list. The word is taken at its read, and the next upkeep
+    /// says it again while it holds: the file of tickets gives
     /// one ticket its turn by it, whose request has the list asked.
     ///
     /// The word is a pair's two pools': a load limit of the encoders
@@ -372,6 +372,10 @@ impl LoadLimits {
         rejudge: bool,
         plain: Option<u64>,
     ) -> bool {
+        #[cfg(test)]
+        if !rejudge {
+            tests::visited_for_preemption();
+        }
         let turn = load.restating.load(SeqCst);
         let over = load.over.load(SeqCst);
         let word = plain.map_or_else(|| self.usable_word(over), |mask| over & mask);
@@ -549,10 +553,22 @@ impl LoadLimits {
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
+        // Read before any member is: a pick adds its part to one, then ends its turn.
+        let usable = |pool| self.usable_beyond_turns(pool, part.level());
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), true))
+                .all(|pool| usable(pool) && self.taken_on(pool, (part.level(), part.whole()), true))
+    }
+
+    /// A turn out may take any usable worker, and none that a request limit refuses.
+    fn usable_beyond_turns(&self, pool: usize, level: usize) -> bool {
+        if self.request_rules == 0 || self.hears_no_report() {
+            return true;
+        }
+        let room = &self.pools[pool];
+        let out = room.turns_out.load(SeqCst);
+        i64::from(room.usable[level].load(SeqCst)) > i64::from(out)
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {

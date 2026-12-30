@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::logs::subscribe;
 
 #[test]
 fn a_fallen_term_logs_one_line_a_streak_and_one_more_when_it_falls_again() {
@@ -31,13 +32,10 @@ fn a_fallen_term_logs_one_line_a_streak_and_one_more_when_it_falls_again() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let (stop, stopped) = mpsc::channel();
     let looping = thread::spawn(move || {
-        tracing::subscriber::with_default(subscriber, || {
-            run(follower, &Arc::new(MemoryStore::new()), &standing, &stopped);
-        });
+        let _kept = subscribe(subscriber);
+        run(follower, &Arc::new(MemoryStore::new()), &standing, &stopped);
     });
     until("the first look", || stood.borrow().holder == first.holder);
 
@@ -234,16 +232,15 @@ fn a_take_whose_slow_step_closed_its_fence_logs_no_wait() {
         .with_writer(move || writer.clone())
         .finish();
     let mut leading = false;
-    tracing::subscriber::with_default(subscriber, || {
-        super::super::report(
-            &taker,
-            &tick,
-            &MemoryStore::new(),
-            &mut String::new(),
-            &mut super::super::Streak::default(),
-            &mut leading,
-        );
-    });
+    let _kept = subscribe(subscriber);
+    super::super::report(
+        &taker,
+        &tick,
+        &MemoryStore::new(),
+        &mut String::new(),
+        &mut super::super::Streak::default(),
+        &mut leading,
+    );
     let text = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
     assert_eq!(text.matches(TOOK).count(), 0, "{text}");
     assert_eq!(text.matches(LATE).count(), 1, "{text}");

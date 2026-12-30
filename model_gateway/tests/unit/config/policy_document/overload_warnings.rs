@@ -116,19 +116,19 @@ fn a_bare_filter_inherits_only_its_own_live_or_shadow_refusal() {
         (
             "bare",
             "bare",
-            json!({"shadow": {"prefill": "refuse"}}),
+            json!({"compare": {"prefill": "refuse"}}),
             true,
         ),
         (
             "refuse",
             "healthy",
-            json!({"shadow": {"decode": "bare"}}),
+            json!({"compare": {"decode": "bare"}}),
             true,
         ),
         (
             "bare",
             "bare",
-            json!({"shadow": {"prefill": "refuse", "decode": "healthy"}}),
+            json!({"compare": {"prefill": "refuse", "decode": "healthy"}}),
             false,
         ),
     ] {
@@ -170,7 +170,7 @@ fn startup_names_a_shadow_refusal_without_a_load_limit() {
                 "pick": "round-robin"
             }
         },
-        "bindings": [{ "profile": "live", "shadow": "shadow" }]
+        "bindings": [{ "profile": "live", "compare": "shadow" }]
     });
     let document = serde_json::from_value(document).expect("a spec");
     let lines = warned(&supplied(document), "states no load limit");

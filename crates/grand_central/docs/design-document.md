@@ -76,7 +76,7 @@ pub struct BindingSpec {
     pub labels: Vec<String>,                 // the labels of the view each worker must carry
     pub overload: Option<OverloadSpec>,      // the overload switch (`enabled`) and shed word (`shed_when_all_vetoed`) of these workers
     pub sessions: Option<String>,            // the name of a sticky rule under `sessions`
-    pub shadow: Option<ShadowSpec>,          // a second profile run for comparison only
+    pub compare: Option<ShadowSpec>,         // a second profile run for comparison only
     pub canary: Option<CanarySpec>,          // a second profile that decides a share of the requests
     pub profile_override: Override,          // whether a request may name its profile (`override`)
     pub admission: Option<String>,           // the name of an entry in `admissions`
@@ -262,7 +262,7 @@ An encode request's pair asks the same way, right behind its pass.
 A decode decided after its prefill asks the decode side's shadow of the binding its own call's request takes, as the call finds its decode profile.
 Where none of them takes that request, it asks the shadow of the first, which the call runs under.
 Each of those decisions hands its sides' shadows the place of the binding it ran under: no lookup stands beside the decision's own, under any document.
-A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `shadow` and in words that name the binding's plan.
+A side's shadow that reads who holds a prompt is refused there, and so is one that reads the hash ring, each at the side's own path under the binding's `compare` and in words that name the binding's plan.
 
 Under `pd-pair`, each side's first binding that reads holders determines how the host reads its table before a request arrives.
 At the first decision, the matched binding's prefill profile or its canary determines whether to read the column and report overlap.
@@ -486,7 +486,7 @@ Classic's recorded rows under a decay replay through the stage (`tests/classic/s
 With the classic policies a registration can name its model's policy.
 Under the engine the gateway follows the label where its document is built from the routing settings.
 
-The document's builder takes the label, and the engine's table of the workers' labels puts the document the gateway builds in force on the running engine (`engine/in_process/policy_labels.rs`, the gateway's host of it in `model_gateway/src/policies/labels.rs`).
+The document's builder takes the label, and the engine's table of the workers' labels puts the document the gateway builds in force on the running engine (`engine/in_process/policy_labels.rs`, the gateway's host of it in `model_gateway/src/engine_host/labels.rs`).
 A document put in force keeps the stages of a profile that did not change.
 What stays different from classic is named below, where it stands.
 
@@ -630,7 +630,7 @@ A list item with nothing in it is refused in a list of the spec's own.
 
 A key with nothing under it reads as a key left out where the field may be null.
 The view's `routing_key` may be null.
-A binding's `profile`, `plan`, `overload`, `sessions`, `shadow`, `canary` and `admission` may be too.
+A binding's `profile`, `plan`, `overload`, `sessions`, `compare`, `canary` and `admission` may be too.
 
 A local tag, as `!mine`, is refused by its name on a value, a list, a map and a key.
 A global tag is read as YAML reads it.

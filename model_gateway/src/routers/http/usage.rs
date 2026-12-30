@@ -11,7 +11,7 @@ use serde::{
     Deserialize, Deserializer,
 };
 
-use super::tenant_rate_limit::usage_from_body;
+use super::token_estimate::usage_from_body;
 use crate::{
     observability::metrics::{metrics_labels, Metrics},
     routers::common::{place_request::Callers, placement::RequestEnd},
@@ -1407,6 +1407,10 @@ impl StreamUsageObserver {
         if let Some(usage) = self.tracker.reported() {
             usage.state(end, cached);
         }
+    }
+
+    pub(crate) fn output_tokens(&self) -> Option<u64> {
+        self.tracker.reported().map(|usage| usage.output_tokens)
     }
 
     pub(crate) fn finish_clean(self) {

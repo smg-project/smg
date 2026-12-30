@@ -1931,7 +1931,7 @@ fn a_pair_that_its_step_answers_counts_no_word_of_a_sides_shadow() {
     let shadow = shadow.expect("the preset's profile");
     document.profiles.insert("prefill-next".to_owned(), shadow);
     let named = BTreeMap::from([("prefill".to_owned(), "prefill-next".to_owned())]);
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(named));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(named));
     let engine = hosted(&holding(document, 1, pair_load_limits(), 1));
     let sides = Sides::one_prefill();
     let place = |first: u32| {

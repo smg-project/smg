@@ -24,13 +24,12 @@ use super::{
     ProtoGenerateResponse, ProtoResponseVariant, ProtoStream,
 };
 use crate::{
-    config::types::PolicyConfig,
     policies::PolicyRegistry,
     routers::{
         common::{
             placement::{
                 hold::{amount_with_no_room, limited_spec, placed_or_limited},
-                tests::{engine_on, heard_pair, heard_request, Heard, MODEL},
+                tests::{engine_on, engine_registry, heard_pair, heard_request, Heard, MODEL},
                 Placed, PlacementInputs, RequestEnd, SharedEnd, Stated,
             },
             snapshot::WorkerRegistry,
@@ -482,7 +481,7 @@ fn limited(budget: u32) -> (WorkerRegistry, PolicyRegistry) {
 
 fn limited_in(unit: &str, budget: u32) -> (WorkerRegistry, PolicyRegistry) {
     let registry = grpc_registry();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     let limits = serde_json::json!([
         { "by": "admission", unit: budget, "mode": "enforce" }
@@ -673,7 +672,7 @@ fn placed_hearing_outcomes() -> (HeardOutcomes, WorkerLoadGuard) {
     )
     .expect("a policy document");
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     engine_on(&policies, spec.expect("the stages hold the scorer"));
     let registry = grpc_registry();
     let inputs = PlacementInputs::default();

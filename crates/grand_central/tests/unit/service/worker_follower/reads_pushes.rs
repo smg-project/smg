@@ -33,6 +33,7 @@ use crate::{
     service::proto,
     stages::StageRegistry,
     store::{MemoryStore, StaleGeneration},
+    tests::logs::{subscribe, ThreadSubscriber},
 };
 
 fn validated(document: &str) -> AppliedSpec {
@@ -109,18 +110,14 @@ pub(super) async fn answers(
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-/// Keep both guards alive. With a single subscriber the first thread at a call site can
-/// determine whether this thread logs it.
-fn logged() -> (Logged, impl Sized) {
+fn logged() -> (Logged, ThreadSubscriber) {
     let lines = Logged::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let taken = tracing::subscriber::set_default(subscriber);
-    (lines, (beside, taken))
+    (lines, subscribe(subscriber))
 }
 
 fn said(lines: &Logged, words: &str) -> usize {

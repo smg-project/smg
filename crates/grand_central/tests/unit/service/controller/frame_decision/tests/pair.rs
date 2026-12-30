@@ -892,7 +892,7 @@ fn shadowed_document(live: [&str; 2]) -> PolicySpec {
     let next = next.expect("the preset's profile");
     document.profiles.insert("next".into(), next);
     let sides = ["prefill", "decode"].map(|side| (side.to_owned(), "next".to_owned()));
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into_iter().collect()));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(sides.into_iter().collect()));
     document
 }
 
@@ -911,7 +911,7 @@ pub(super) fn shadowed_by_size(
     document.bindings.insert(0, first);
     for (binding, named) in document.bindings.iter_mut().zip(named) {
         if !named {
-            binding.shadow = None;
+            binding.compare = None;
         }
     }
     staged(&document, &StageRegistry::builtin())

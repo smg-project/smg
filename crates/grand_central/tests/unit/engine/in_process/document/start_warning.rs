@@ -101,10 +101,10 @@ fn a_ring_whose_requests_have_no_key_source_is_warned_of_at_its_start() {
         header: None,
     };
     let mut shadowed = ringed(preset("round_robin"));
-    shadowed.bindings[0].shadow = Some(ShadowSpec::Profile("ring".into()));
+    shadowed.bindings[0].compare = Some(ShadowSpec::Profile("ring".into()));
     assert_eq!(warned(&started(shadowed)), 1, "a shadow's ring");
     let mut shadowed = ringed(pair("round_robin"));
-    shadowed.bindings[0].shadow = Some(ShadowSpec::Sides(under("prefill")));
+    shadowed.bindings[0].compare = Some(ShadowSpec::Sides(under("prefill")));
     assert_eq!(warned(&started(shadowed)), 1, "the ring of a side's shadow");
     let mut drawn = ringed(preset("round_robin"));
     drawn.bindings[0].canary = Some(canary("ring"));

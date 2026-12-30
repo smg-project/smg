@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, sync::Arc};
 
 use parking_lot::RwLock;
 #[expect(
@@ -9,13 +9,13 @@ use rmcp::model::{LoggingLevel, LoggingMessageNotificationParam};
 use rmcp::{
     model::{
         CancelledNotificationParam, ClientConfig, ElicitRequestParams, ElicitResult,
-        ElicitationAction, ProgressNotificationParam, ResourceUpdatedNotificationParam,
+        ElicitationAction, ProgressNotificationParam, RequestId, ResourceUpdatedNotificationParam,
     },
     service::{NotificationContext, RequestContext},
     ClientHandler, RoleClient,
 };
 use tokio::sync::mpsc;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, enabled, error, info, warn, Level};
 
 use crate::{
     approval::{ApprovalManager, ApprovalMode, ApprovalOutcome, ApprovalParams},
@@ -120,6 +120,84 @@ impl SmgClientHandler {
                 });
         }
     }
+
+    #[expect(
+        deprecated,
+        reason = "MCP deprecated server-to-client logging (SEP-2577); servers on the earlier protocol versions still send it, so the handler keeps forwarding it until the type goes"
+    )]
+    fn log_server_message(&self, params: &LoggingMessageNotificationParam) {
+        if params.level == LoggingLevel::Debug && !enabled!(Level::DEBUG) {
+            return;
+        }
+        // The server writes all of it, and may quote a tool call's arguments or output.
+        let data = params.data.to_string();
+        let data_bytes = data.len();
+
+        match params.level {
+            LoggingLevel::Emergency | LoggingLevel::Alert | LoggingLevel::Critical => {
+                error!(
+                    server_key = %self.server_key,
+                    data_bytes,
+                    server_level = ?params.level,
+                    "MCP server log message"
+                );
+            }
+            LoggingLevel::Error => {
+                error!(
+                    server_key = %self.server_key,
+                    data_bytes,
+                    "MCP server log message"
+                );
+            }
+            LoggingLevel::Warning => {
+                warn!(
+                    server_key = %self.server_key,
+                    data_bytes,
+                    "MCP server log message"
+                );
+            }
+            LoggingLevel::Notice | LoggingLevel::Info => {
+                info!(
+                    server_key = %self.server_key,
+                    data_bytes,
+                    "MCP server log message"
+                );
+            }
+            LoggingLevel::Debug => {}
+        }
+        debug!(
+            server_key = %self.server_key,
+            logger = shown(params.logger.as_deref().unwrap_or("mcp")),
+            server_level = ?params.level,
+            data_bytes,
+            data = shown(&data),
+            "MCP server log text"
+        );
+    }
+
+    fn log_cancellation(&self, params: &CancelledNotificationParam) {
+        info!(server_key = %self.server_key, "MCP server cancelled request");
+        let request_id = params.request_id.as_ref().map(|id| match id {
+            RequestId::String(id) => Cow::Borrowed(shown(id)),
+            RequestId::Number(id) => Cow::Owned(id.to_string()),
+        });
+        debug!(
+            server_key = %self.server_key,
+            request_id = request_id.as_deref(),
+            reason = params.reason.as_deref().map(shown),
+            "MCP cancellation reason"
+        );
+    }
+
+    fn log_resource_update(&self, params: &ResourceUpdatedNotificationParam) {
+        info!(server_key = %self.server_key, "MCP server resource updated");
+        debug!(server_key = %self.server_key, uri = shown(&params.uri), "MCP updated resource");
+    }
+}
+
+/// What one DEBUG line holds of a text the server wrote.
+fn shown(text: &str) -> &str {
+    &text[..text.floor_char_boundary(8 * 1024)]
 }
 
 impl ClientHandler for SmgClientHandler {
@@ -131,8 +209,8 @@ impl ClientHandler for SmgClientHandler {
         use crate::annotations::ToolAnnotations;
 
         let elicitation_id = match &context.id {
-            rmcp::model::RequestId::String(s) => s.to_string(),
-            rmcp::model::RequestId::Number(n) => n.to_string(),
+            RequestId::String(s) => s.to_string(),
+            RequestId::Number(n) => n.to_string(),
         };
 
         let req_ctx = self.request_ctx.read().clone().ok_or_else(|| {
@@ -198,12 +276,7 @@ impl ClientHandler for SmgClientHandler {
         params: CancelledNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) {
-        info!(
-            server_key = %self.server_key,
-            request_id = ?params.request_id,
-            reason = ?params.reason,
-            "MCP server cancelled request"
-        );
+        self.log_cancellation(&params);
     }
 
     async fn on_progress(
@@ -226,11 +299,7 @@ impl ClientHandler for SmgClientHandler {
         params: ResourceUpdatedNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) {
-        info!(
-            server_key = %self.server_key,
-            uri = %params.uri,
-            "MCP server resource updated"
-        );
+        self.log_resource_update(&params);
     }
 
     async fn on_resource_list_changed(&self, _context: NotificationContext<RoleClient>) {
@@ -261,51 +330,7 @@ impl ClientHandler for SmgClientHandler {
         params: LoggingMessageNotificationParam,
         _context: NotificationContext<RoleClient>,
     ) {
-        let logger = params.logger.as_deref().unwrap_or("mcp");
-
-        match params.level {
-            LoggingLevel::Emergency | LoggingLevel::Alert | LoggingLevel::Critical => {
-                error!(
-                    server_key = %self.server_key,
-                    logger = %logger,
-                    level = ?params.level,
-                    "MCP: {}",
-                    params.data
-                );
-            }
-            LoggingLevel::Error => {
-                error!(
-                    server_key = %self.server_key,
-                    logger = %logger,
-                    "MCP: {}",
-                    params.data
-                );
-            }
-            LoggingLevel::Warning => {
-                warn!(
-                    server_key = %self.server_key,
-                    logger = %logger,
-                    "MCP: {}",
-                    params.data
-                );
-            }
-            LoggingLevel::Notice | LoggingLevel::Info => {
-                info!(
-                    server_key = %self.server_key,
-                    logger = %logger,
-                    "MCP: {}",
-                    params.data
-                );
-            }
-            LoggingLevel::Debug => {
-                debug!(
-                    server_key = %self.server_key,
-                    logger = %logger,
-                    "MCP: {}",
-                    params.data
-                );
-            }
-        }
+        self.log_server_message(&params);
     }
 }
 

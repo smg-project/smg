@@ -366,7 +366,7 @@ fn the_tempered_picker_runs_where_best_runs_and_at_zero_decides_as_it_does() {
     };
     for binding in [
         r#"{"profile":"t"}"#,
-        r#"{"profile":"q","shadow":"t"}"#,
+        r#"{"profile":"q","compare":"t"}"#,
         r#"{"plan":"pd-pair","profile":{"prefill":"t","decode":"t"}}"#,
         r#"{"plan":"epd","profile":{"encode":"t","prefill":"t","decode":"t"}}"#,
     ] {

@@ -1,4 +1,4 @@
-# The live profile filters out the overloaded worker; its shadow, twin,
+# The live profile filters out the overloaded worker; its compare profile, twin,
 # reads no load and takes both workers in turn.
 apiVersion: smg.policy/v1
 admissions:
@@ -16,4 +16,4 @@ bindings:
   - match: { model: "*" }
     profile: live
     admission: worker_load
-    shadow: twin
+    compare: twin

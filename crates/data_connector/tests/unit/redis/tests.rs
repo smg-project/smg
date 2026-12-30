@@ -91,6 +91,28 @@ fn store_if_open_script_writes_the_output_item_keys_and_the_expiry_with_the_fiel
 }
 
 #[test]
+fn close_unstored_script_adds_only_the_expiry_script_and_lets_only_that_fail() {
+    let script = close_unstored_script();
+    let store = format!("local function store() {} end", store_if_open_script());
+    let expire = format!("local function expire(KEYS, ARGV) {EXPIRE_IF_EARLIER_SCRIPT} end");
+    let rest = script.replacen(&store, "", 1).replacen(&expire, "", 1);
+    assert_eq!(
+        rest.len(),
+        script.len() - store.len() - expire.len(),
+        "both scripts are taken as they are: {script}"
+    );
+    assert!(!rest.contains("redis."), "no command of its own: {rest}");
+    let stored = rest.find("local outcome = store()\nif outcome == 'stored' then");
+    let soft = rest
+        .find("pcall(function()\n    for k = #KEYS, 1, -1 do expire({KEYS[k]}, {'600000'}) end");
+    assert!(
+        stored.is_some() && stored < soft,
+        "the expiry follows a stored object, the hash last: {rest}"
+    );
+    assert!(rest.trim_end().ends_with("return outcome"));
+}
+
+#[test]
 fn store_script_writes_the_identifier_entry_in_the_run_of_the_record() {
     let script = store_script(false);
     let check = script.find("return 'held'").expect("the tenant check");
@@ -1804,6 +1826,7 @@ struct FakeRedisState {
     fail_key: Option<String>,
     fail_key_once: Option<(String, String)>,
     fail_key_after_load: Option<(String, String)>,
+    refuse: Vec<&'static str>,
 }
 
 impl FakeRedisState {
@@ -1836,6 +1859,52 @@ impl FakeRedisState {
         } else {
             0
         }
+    }
+
+    fn refuses(&self, commands: &[&str]) -> bool {
+        commands.iter().any(|command| self.refuse.contains(command))
+    }
+
+    /// `STORE_IF_OPEN` without its tenant check and identifier entry, then the expiry of
+    /// `CLOSE_UNSTORED`. The tests of the script texts hold the order of the commands.
+    fn run_store_if_open(
+        &mut self,
+        closes_unstored: bool,
+        keys: &[String],
+        argv: &[String],
+    ) -> &str {
+        const REFUSED: &str = "-NOPERM this user has no permissions to run the command";
+        let Some(raw) = self.hashes.get(&keys[0]) else {
+            return "+missing";
+        };
+        let raw: Value = serde_json::from_str(raw).unwrap();
+        let status = raw["status"].as_str().unwrap_or("");
+        if TERMINAL_RESPONSE_STATUSES.contains(&status) {
+            return "+closed";
+        }
+        if self.refuses(&["HSET"]) {
+            return REFUSED;
+        }
+        self.hashes.insert(keys[0].clone(), argv[7].clone());
+        let seconds = argv[4].parse::<i64>().ok();
+        if keys.len() > 1 && self.refuses(&[if seconds.is_some() { "SETEX" } else { "SET" }]) {
+            return REFUSED;
+        }
+        let pttl = seconds.map_or(-1, |seconds| seconds * 1000);
+        self.pttls
+            .extend(keys[1..].iter().map(|key| (key.clone(), pttl)));
+        if seconds.is_some() {
+            if self.refuses(&["EXPIRE"]) {
+                return REFUSED;
+            }
+            self.pttls.insert(keys[0].clone(), pttl);
+        }
+        if closes_unstored && !self.refuses(&["PTTL", "PEXPIRE"]) {
+            for key in keys {
+                self.run_script(EXPIRE_IF_EARLIER_SCRIPT, key, 600_000);
+            }
+        }
+        "+stored"
     }
 }
 
@@ -1891,6 +1960,17 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
                     let reply = match cmd.as_str() {
                         "CLIENT" => "+OK\r\n".to_string(),
                         "PING" => "+PONG\r\n".to_string(),
+                        "HGET" if args[2] == "safety_identifier" => "$3\r\nsid\r\n".to_string(),
+                        "HGETALL" => {
+                            let raw = conn_state.lock().hashes[&args[1]].clone();
+                            let fields =
+                                ["created_at", "2026-01-01T00:00:00Z", "raw_response", &raw];
+                            let mut reply = format!("*{}\r\n", fields.len());
+                            for field in fields {
+                                reply.push_str(&format!("${}\r\n{field}\r\n", field.len()));
+                            }
+                            reply
+                        }
                         "HGET" => {
                             let guard = conn_state.lock();
                             match guard.hashes.get(&args[1]) {
@@ -1935,6 +2015,17 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
                                 || guard.fail_key.as_deref() == Some(args[3].as_str())
                             {
                                 "-ERR script failed\r\n".to_string()
+                            } else if [STORE_IF_OPEN.get_hash(), CLOSE_UNSTORED.get_hash()]
+                                .contains(&args[1].as_str())
+                            {
+                                let closes_unstored = args[1] == CLOSE_UNSTORED.get_hash();
+                                let (keys, argv) =
+                                    args[3..].split_at(args[2].parse::<usize>().unwrap());
+                                let answer = guard.run_store_if_open(closes_unstored, keys, argv);
+                                format!("{answer}\r\n")
+                            } else if guard.refuses(&["PTTL", "PEXPIRE"]) {
+                                "-NOPERM this user has no permissions to run the command\r\n"
+                                    .to_string()
                             } else if args[2] != "1" {
                                 "-ERR CROSSSLOT multi-key script\r\n".to_string()
                             } else if let Some(script) = guard.scripts.get(&args[1]).cloned() {
@@ -2015,16 +2106,178 @@ async fn spawn_fake_redis() -> (String, Arc<parking_lot::Mutex<FakeRedisState>>)
 }
 
 fn fake_redis_storage(url: String) -> RedisResponseStorage {
+    fake_redis_storage_keeping(url, Some(30))
+}
+
+fn fake_redis_storage_keeping(url: String, retention_days: Option<u64>) -> RedisResponseStorage {
     RedisResponseStorage::new(
         RedisStore::new(RedisConfig {
             url,
             pool_max: 2,
             op_timeout_secs: 5,
             schema: None,
-            retention_days: Some(30),
+            retention_days,
         })
         .expect("pool builds without connecting"),
     )
+}
+
+#[tokio::test]
+async fn a_closing_write_of_an_unstored_record_sets_its_window_though_its_answer_is_lost() {
+    for (retention_days, refuse) in [
+        (Some(30), vec![]),
+        (None, vec![]),
+        (None, vec!["EXPIRE", "SETEX"]),
+    ] {
+        let case = format!("retention {retention_days:?}, {refuse:?} refused");
+        let (url, state) = spawn_fake_redis().await;
+        let storage = fake_redis_storage_keeping(url, retention_days);
+        let id = ResponseId::from("resp_1");
+        let open = json!({"status": "in_progress", "store": false, "output": []});
+        let standing = retention_days.map_or(-1, |_| 2_592_000_000);
+        state.lock().put_response("resp_1", &open, standing);
+        state.lock().refuse = refuse;
+        state.lock().drop_after_evalsha = Some(1);
+
+        let closed = json!({"status": "completed", "store": false,
+            "output": [{"id": "rs_1"}, {"id": "msg_1"}]});
+        let lost = storage.update_response_object_if_open(&id, closed).await;
+        assert!(
+            matches!(lost, Err(ResponseStorageError::Unavailable(_))),
+            "{case}: the answer went with the connection: {lost:?}"
+        );
+        let keys = ["response:resp_1", "output_item:rs_1", "output_item:msg_1"];
+        for key in keys {
+            assert_eq!(state.lock().pttls[key], 600_000, "{case}: {key}");
+        }
+
+        state.lock().drop_after_evalsha = None;
+        for key in keys {
+            state.lock().pttls.insert(key.into(), 300_000);
+        }
+        let cancelled = json!({"status": "cancelled", "store": false, "output": []});
+        let second = storage.update_response_object_if_open(&id, cancelled).await;
+        assert!(
+            matches!(&second, Ok(ConditionalStore::Closed(current)) if current.raw_response["status"] == "completed"),
+            "{case}: the record was closed already: {second:?}"
+        );
+        storage
+            .expire_response(&id, Duration::from_secs(600))
+            .await
+            .unwrap();
+        for key in keys {
+            let left = state.lock().pttls[key];
+            assert_eq!(left, 300_000, "{case}: {key}: neither call moves it later");
+        }
+    }
+}
+
+/// `store: true` runs `STORE_IF_OPEN` alone, so it shows how a refused command ends without the
+/// expiry in the same run.
+#[tokio::test]
+async fn a_refused_command_ends_an_unstored_close_as_it_ends_any_other_write() {
+    const KEYS: [&str; 3] = ["response:resp_1", "output_item:rs_1", "output_item:msg_1"];
+    const DAYS: Option<u64> = Some(30);
+    const KEPT: Option<i64> = Some(2_000_000_000);
+    const FULL: Option<i64> = Some(2_592_000_000);
+    const WINDOW: Option<i64> = Some(600_000);
+    const OFF: Option<i64> = Some(-1);
+    // What refuses the command, the status, and what is left of the record and of the item keys.
+    for (retention_days, denied, refused_by, status, record_left, items_left) in [
+        (DAYS, "HSET", "write", "in_progress", KEPT, None),
+        (DAYS, "SETEX", "write", "completed", KEPT, None),
+        (DAYS, "SET", "nothing", "completed", WINDOW, WINDOW),
+        (DAYS, "EXPIRE", "write", "completed", KEPT, FULL),
+        (DAYS, "PTTL", "second call", "completed", FULL, FULL),
+        (DAYS, "PEXPIRE", "second call", "completed", FULL, FULL),
+        (None, "HSET", "write", "in_progress", OFF, None),
+        (None, "SETEX", "nothing", "completed", WINDOW, WINDOW),
+        (None, "SET", "write", "completed", OFF, None),
+        (None, "EXPIRE", "nothing", "completed", WINDOW, WINDOW),
+        (None, "PTTL", "second call", "completed", OFF, OFF),
+        (None, "PEXPIRE", "second call", "completed", OFF, OFF),
+    ] {
+        for store in [true, false] {
+            let case = format!("store {store}, retention {retention_days:?}, {denied} denied");
+            let (url, state) = spawn_fake_redis().await;
+            let storage = fake_redis_storage_keeping(url, retention_days);
+            let id = ResponseId::from("resp_1");
+            let open = json!({"status": "in_progress", "store": store, "output": []});
+            let standing = if retention_days.is_some() { KEPT } else { OFF };
+            state
+                .lock()
+                .put_response("resp_1", &open, standing.unwrap());
+            state.lock().refuse = vec![denied];
+            let refused = |answer: String| answer.contains("NoPerm");
+            let left = || KEYS.map(|key| state.lock().pttls.get(key).copied());
+
+            let closed = json!({"status": "completed", "store": store,
+                "output": [{"id": "rs_1"}, {"id": "msg_1"}]});
+            let answer = storage.update_response_object_if_open(&id, closed).await;
+            if refused_by == "write" {
+                assert!(answer.is_err(), "{case}: {answer:?}");
+                assert!(refused(format!("{answer:?}")), "{case}: {answer:?}");
+            } else {
+                assert!(
+                    matches!(answer, Ok(ConditionalStore::Stored)),
+                    "{case}: {answer:?}"
+                );
+            }
+            let object: Value = serde_json::from_str(&state.lock().hashes[KEYS[0]]).unwrap();
+            assert_eq!(object["status"], status, "{case}");
+            let end = [record_left, items_left, items_left];
+            let after_write = if store && refused_by == "nothing" {
+                [if retention_days.is_some() { FULL } else { OFF }; 3]
+            } else {
+                end
+            };
+            assert_eq!(left(), after_write, "{case}: after the write");
+
+            if refused_by != "write" {
+                let window = Duration::from_secs(600);
+                let second = storage.expire_response(&id, window).await;
+                if refused_by == "second call" {
+                    assert!(second.is_err(), "{case}: {second:?}");
+                    assert!(refused(format!("{second:?}")), "{case}: {second:?}");
+                } else {
+                    assert!(second.is_ok(), "{case}: {second:?}");
+                }
+                assert_eq!(left(), end, "{case}: after the second call");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_a_closing_write_of_an_unstored_record_gives_less_than_the_retention() {
+    for (written, kept) in [
+        (json!({"status": "in_progress", "store": false}), 2_592_000),
+        (json!({"status": "expired", "store": false}), 2_592_000),
+        (json!({"store": false}), 2_592_000),
+        (json!({"status": "completed", "store": true}), 2_592_000),
+        (json!({"status": "completed"}), 2_592_000),
+        (json!({"status": "completed", "store": "false"}), 2_592_000),
+        (json!({"status": "completed", "store": false}), 600),
+        (json!({"status": "incomplete", "store": false}), 600),
+        (json!({"status": "failed", "store": false}), 600),
+        (json!({"status": "cancelled", "store": false}), 600),
+    ] {
+        let (url, state) = spawn_fake_redis().await;
+        let storage = fake_redis_storage(url);
+        let open = json!({"status": "queued"});
+        state.lock().put_response("resp_1", &open, 1_000);
+        let stored = storage
+            .update_response_object_if_open(&ResponseId::from("resp_1"), written.clone())
+            .await;
+        assert!(matches!(stored, Ok(ConditionalStore::Stored)), "{stored:?}");
+        let guard = state.lock();
+        assert_eq!(guard.pttls["response:resp_1"], kept * 1000, "{written}");
+        assert_eq!(
+            guard.commands,
+            [("EXPIRE".into(), "safety:sid:responses".into(), 2_592_000)],
+            "the identifier index keeps the retention: {written}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -1093,6 +1093,45 @@ fn a_plugin_reads_the_band_of_an_admission_with_a_load_limit() {
     }
 }
 
+/// Only a kept profile's plugins go along to the copies' document. One that hears events and is a
+/// filter there is refused as in any document, since nothing would tell it.
+#[cfg(feature = "in-process")]
+#[test]
+fn the_copies_document_holds_the_plugins_that_a_copy_is_placed_by() {
+    let told = r#"{ "score": ["told"], "pick": "best" }"#;
+    let plain = r#"{ "pick": "random" }"#;
+    let filter = r#"{ "filter": ["told"], "pick": "random" }"#;
+    let hearing = EventSet::of([EventKind::Signal]);
+    let compared = r#""compare": "next","#;
+    for (live, next, first, more, listed, held, validates) in [
+        (plain, told, "next", "", EventSet::NONE, false, true),
+        (plain, told, "live", compared, EventSet::NONE, false, true),
+        (told, plain, "next", "", hearing, true, true),
+        (filter, told, "next", "", EventSet::NONE, true, true),
+        (filter, told, "next", "", hearing, true, false),
+    ] {
+        let mut catalog = StageRegistry::builtin().holding_labels().sending_copies();
+        let loaded = Arc::new(Loads(Told::listing(listed)));
+        catalog.plugin(&loaded).expect("a free name");
+        let written = format!(
+            r#"{{ "apiVersion": "smg.policy/v1", "plugins": {{ "told": {{}} }},
+                "view": {{ "labels": ["lane=live", "lane=trial"] }},
+                "profiles": {{ "live": {live}, "next": {next} }},
+                "bindings": [
+                    {{ "match": {{ "model": "small-*" }}, "labels": ["lane=live"], "profile": "{first}" }},
+                    {{ "labels": ["lane=live"], "profile": "live", {more} "shadow": {{ "labels": ["lane=trial"] }} }}
+                ] }}"#
+        );
+        let document: PolicySpec = serde_json::from_str(&written).expect("a well-formed document");
+        let whole = document.validate_in(&catalog, &[]);
+        assert!(whole.is_ok(), "{:?}: {written}", whole.err());
+        let copies = document.for_copies().expect("a binding has a shadow");
+        let read = copies.validate_in(&catalog, &[]);
+        assert_eq!(read.is_ok(), validates, "{:?}: {written}", read.err());
+        assert_eq!(copies.plugins.contains_key("told"), held, "{written}");
+    }
+}
+
 #[test]
 fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
     let catalog_of = |listed: EventSet| {
@@ -1122,11 +1161,11 @@ fn a_plugin_named_in_the_block_meets_the_checks_a_registered_adapter_meets() {
         );
         read(&document).validate_in(&catalog_of(EventSet::NONE), &[])
     };
-    let single = shadowed(r#"{"profile":"live","shadow":"p"}"#);
+    let single = shadowed(r#"{"profile":"live","compare":"p"}"#);
     assert!(single.is_ok(), "{:?}", single.err());
     let side = shadowed(
         r#"{"plan":"pd-pair","profile":{"prefill":"live","decode":"live"},
-            "shadow":{"decode":"p"}}"#,
+            "compare":{"decode":"p"}}"#,
     );
     let side = side.expect("a side's shadow may name a plugin");
     let shown = [Phase::Prefill, Phase::Decode].map(|phase| side.reads_for("m", phase).1);

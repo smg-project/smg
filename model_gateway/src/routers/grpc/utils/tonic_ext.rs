@@ -1,4 +1,7 @@
+use std::{error::Error, fmt};
+
 use axum::response::Response;
+use engine_zmq_adapter::is_own_report;
 use http::StatusCode;
 use llm_multimodal::MediaErrorCode;
 use smg_grpc_client::{
@@ -263,6 +266,29 @@ impl TonicStatusExt for tonic::Status {
             self.to_http_error(UNSUPPORTED_CONSTRAINT_CODE, self.message().to_string());
         mark_non_retryable(&mut response);
         Some(response)
+    }
+}
+
+/// A status for a log line above DEBUG. An engine's message may quote the request, so only its length
+/// shows; the words of a failure of the connection, which carries a source, or of this gateway stay.
+/// A worker can send the request timeout's mark and tonic's size words, so both show as fixed words.
+pub(crate) struct LogStatus<'a>(pub(crate) &'a tonic::Status);
+
+impl fmt::Display for LogStatus<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(status) = self;
+        let is_local =
+            status.source().is_some() || is_own_report(status) || is_the_engines_own_report(status);
+        write!(f, "{:?} ({})", status.code(), status.error_reason())?;
+        if is_request_timeout(status) {
+            write!(f, ": the request timeout passed")
+        } else if is_receive_bound_refusal(status) {
+            write!(f, ": a message is over the receiver's size limit")
+        } else if is_local {
+            write!(f, ": {}", status.message())
+        } else {
+            write!(f, ", message of {} bytes", status.message().len())
+        }
     }
 }
 

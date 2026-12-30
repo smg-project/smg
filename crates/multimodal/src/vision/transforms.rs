@@ -15,7 +15,7 @@ use image::{imageops::FilterType, DynamicImage, GenericImageView, Rgb, RgbImage}
 use ndarray::{s, Array3, Array4, Axis};
 
 use super::{
-    execution::{scope as parallel_scope, task_count},
+    execution::{scope as parallel_scope, task_count, task_count_above},
     scratch,
 };
 use crate::buffer_pool;
@@ -245,6 +245,14 @@ fn deinterleave_rgb_to_planes_by_table(
     });
 }
 
+/// Minimum output bytes for splitting RGB-to-f32 deinterleave across the pool (12 MiB,
+/// ~1,048,576 pixels), keeping sub-millisecond 336x336/672x672 tile passes serial across both
+/// SIMD and generic scalar/table kernels on all targets.
+pub(super) const DEINTERLEAVE_SPLIT_MIN_BYTES: usize = 12 << 20;
+
+/// Minimum pixels per pool task once RGB-to-f32 deinterleave crosses its byte gate.
+pub(super) const DEINTERLEAVE_GRAIN: usize = 32;
+
 fn deinterleave_banded<K>(
     rgb: &[u8],
     r_plane: &mut [f32],
@@ -259,7 +267,12 @@ fn deinterleave_banded<K>(
     debug_assert_eq!(pixels, b_plane.len());
     debug_assert!(rgb.len() >= pixels * 3);
 
-    let nthreads = par_threads(pixels * 3 * 4, pixels);
+    let nthreads = task_count_above(
+        DEINTERLEAVE_SPLIT_MIN_BYTES,
+        pixels.saturating_mul(3 * 4),
+        pixels,
+        DEINTERLEAVE_GRAIN,
+    );
     if nthreads <= 1 {
         kernel(rgb, r_plane, g_plane, b_plane);
         return;
@@ -6998,6 +7011,50 @@ impl<const C: usize> BandedPasses<'_, C> {
     }
 }
 
+/// Reference tap count (4-tap bicubic) for scaling two-pass PIL resize work against the pool floor.
+pub(super) const PIL_RESAMPLE_REF_TAPS: usize = 4;
+
+/// Average taps per output pixel, rounded to the nearest whole tap, on the axis with more.
+fn pil_avg_taps(width: &FixedKernel, out_w: usize, height: &FixedKernel, out_h: usize) -> usize {
+    let avg = |taps: usize, outputs: usize| {
+        let outputs = outputs.max(1);
+        (taps + outputs / 2) / outputs
+    };
+    avg(width.taps.values.len(), out_w).max(avg(height.taps.values.len(), out_h))
+}
+
+fn pil_retained_span(bounds: &[(usize, usize)], limit: usize) -> usize {
+    let Some(&(first, _)) = bounds.first() else {
+        return 0;
+    };
+    let Some(&(last_start, last_n)) = bounds.last() else {
+        return 0;
+    };
+    last_start
+        .saturating_add(last_n)
+        .min(limit)
+        .saturating_sub(first)
+}
+
+fn pil_retained_src_bytes(
+    width: &FixedKernel,
+    in_w: usize,
+    height: &FixedKernel,
+    in_h: usize,
+    channels: usize,
+    src_len: usize,
+) -> usize {
+    pil_retained_span(&height.bounds, in_h)
+        .saturating_mul(pil_retained_span(&width.bounds, in_w))
+        .saturating_mul(channels)
+        .min(src_len)
+}
+
+pub(super) fn pil_both_work_bytes(src_len: usize, out_len: usize, avg_taps: usize) -> usize {
+    let mean_bytes = src_len.saturating_add(out_len) / 2;
+    mean_bytes.saturating_mul(avg_taps.min(PIL_RESAMPLE_REF_TAPS)) / PIL_RESAMPLE_REF_TAPS
+}
+
 /// The width pass runs first and rounds to bytes before the height pass, as Pillow and torch do.
 fn pil_resample_both_into<const C: usize>(
     src: &[u8],
@@ -7019,7 +7076,9 @@ fn pil_resample_both_into<const C: usize>(
         band_bytes,
         buffers,
     };
-    let tasks = par_threads(out.len(), out_h);
+    let src_bytes = pil_retained_src_bytes(width, in_w, height, in_h, C, src.len());
+    let avg_taps = pil_avg_taps(width, out_w, height, out_h);
+    let tasks = par_threads(pil_both_work_bytes(src_bytes, out.len(), avg_taps), out_h);
     if tasks <= 1 {
         passes.rows(0, out, mid);
         return;
@@ -7074,15 +7133,17 @@ fn resize_pil_image(
     )
 }
 
-pub(crate) fn resize_bicubic_pil_rgb(
+fn resize_bicubic_pil_rgb_in(
     data: &[u8],
     width: u32,
     height: u32,
     out_w: u32,
     out_h: u32,
-) -> Result<RgbImage> {
-    let (in_w, in_h) = (width as usize, height as usize);
-    let expected = in_w.saturating_mul(in_h).saturating_mul(3);
+    buffers: Buffers,
+) -> Result<Vec<u8>> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(3);
     if data.len() != expected {
         return Err(TransformError::ShapeError(format!(
             "PIL bicubic RGB source has {} bytes, expected {expected} for {width}x{height}",
@@ -7099,15 +7160,23 @@ pub(crate) fn resize_bicubic_pil_rgb(
             "PIL bicubic RGB target {out_w}x{out_h} must be non-empty"
         )));
     }
-    let output = resize_pil_bytes::<3>(
+    Ok(resize_pil_bytes_in::<3>(
         data,
-        width,
-        height,
-        out_w,
-        out_h,
-        PilResizeFilter::Bicubic,
-        KernelQuantization::Pillow,
-    );
+        (width, height),
+        (out_w, out_h),
+        (PilResizeFilter::Bicubic, KernelQuantization::Pillow),
+        buffers,
+    ))
+}
+
+pub(crate) fn resize_bicubic_pil_rgb(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Result<RgbImage> {
+    let output = resize_bicubic_pil_rgb_in(data, width, height, out_w, out_h, Buffers::Fresh)?;
     RgbImage::from_raw(out_w, out_h, output).ok_or_else(|| {
         TransformError::ShapeError(format!(
             "failed to build PIL bicubic RGB image for {out_w}x{out_h}"
@@ -7115,7 +7184,56 @@ pub(crate) fn resize_bicubic_pil_rgb(
     })
 }
 
-pub(crate) fn resize_bilinear_pil_rgb(
+/// [`resize_bicubic_pil_rgb`] into a pooled buffer (`Buffers::Pooled`); wrap in
+/// [`crate::buffer_pool::PooledFrame`] to recycle on drop.
+pub(super) fn resize_bicubic_pil_rgb_pooled(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Result<Vec<u8>> {
+    resize_bicubic_pil_rgb_in(data, width, height, out_w, out_h, Buffers::Pooled)
+}
+
+pub(super) fn resize_bilinear_pil_rgb_pooled_into(
+    data: &[u8],
+    (width, height): (u32, u32),
+    (out_w, out_h): (u32, u32),
+    out: &mut [u8],
+) -> Result<()> {
+    let expected = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(3);
+    let out_expected = (out_w as usize)
+        .saturating_mul(out_h as usize)
+        .saturating_mul(3);
+    if data.len() != expected
+        || out.len() != out_expected
+        || width == 0
+        || height == 0
+        || out_w == 0
+        || out_h == 0
+    {
+        let (in_len, out_len) = (data.len(), out.len());
+        return Err(TransformError::ShapeError(format!(
+            "PIL bilinear RGB resize {width}x{height} ({in_len}B/{expected}B) -> \
+             {out_w}x{out_h} ({out_len}B/{out_expected}B)"
+        )));
+    }
+    resize_pil_bytes_into::<3>(
+        data,
+        (width, height),
+        (out_w, out_h),
+        (PilResizeFilter::Bilinear, KernelQuantization::Pillow),
+        Buffers::Pooled,
+        out,
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn resize_bilinear_pil_rgb(
     data: &[u8],
     width: u32,
     height: u32,
@@ -9989,14 +10107,33 @@ pub(crate) fn rgb_pixels(image: &RgbImage) -> &[u8] {
 
 pub(crate) fn crop_rgb(image: &RgbImage, x: u32, y: u32, width: u32, height: u32) -> RgbImage {
     let (image_w, image_h) = image.dimensions();
+    crop_rgb_bytes(image.as_raw(), image_w, image_h, x, y, width, height)
+}
+
+/// Caller invariant: `src.len() >= image_w * image_h * 3` packed RGB bytes.
+pub(super) fn crop_rgb_bytes(
+    src: &[u8],
+    image_w: u32,
+    image_h: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> RgbImage {
+    debug_assert!(
+        (image_w as usize)
+            .checked_mul(3)
+            .and_then(|row| row.checked_mul(image_h as usize))
+            .is_some_and(|needed| src.len() >= needed),
+        "crop_rgb_bytes source shorter than {image_w}x{image_h}x3 RGB"
+    );
     let (x, y) = (x.min(image_w), y.min(image_h));
     let (width, height) = (width.min(image_w - x), height.min(image_h - y));
     // A zero-width image has no rows; a chunk size of 0 would panic.
     let stride = (image_w as usize * 3).max(1);
     let (start, len) = (x as usize * 3, width as usize * 3);
     let mut data = Vec::with_capacity(len * height as usize);
-    for row in image
-        .as_raw()
+    for row in src
         .chunks_exact(stride)
         .skip(y as usize)
         .take(height as usize)
@@ -10129,6 +10266,53 @@ fn pad_to_size_pil(
 
 /// `contain` uses exact round-half-to-even, so `471.49999999999994` rounds to 471 like Python, not
 /// up like an epsilon tie test would.
+/// Pillow-exact `ImageOps.pad` geometry `(target_w, target_h, pad_x, pad_y)` with `(0.5, 0.5)`
+/// centering.
+pub(super) fn contain_pad_plan(
+    width: u32,
+    height: u32,
+    out_w: u32,
+    out_h: u32,
+) -> Result<(u32, u32, u32, u32)> {
+    let (mut target_w, mut target_h) = (out_w, out_h);
+    let im_ratio = f64::from(width) / f64::from(height);
+    let dest_ratio = f64::from(out_w) / f64::from(out_h);
+    if im_ratio != dest_ratio {
+        if im_ratio > dest_ratio {
+            let new_h =
+                (f64::from(height) / f64::from(width) * f64::from(out_w)).round_ties_even() as u32;
+            if new_h != out_h {
+                target_h = new_h;
+            }
+        } else {
+            let new_w =
+                (f64::from(width) / f64::from(height) * f64::from(out_h)).round_ties_even() as u32;
+            if new_w != out_w {
+                target_w = new_w;
+            }
+        }
+    }
+    if target_w == 0 || target_h == 0 {
+        return Err(TransformError::ShapeError(format!(
+            "contain fit of {width}x{height} into {out_w}x{out_h} has a zero dimension ({target_w}x{target_h})"
+        )));
+    }
+    let (pad_x, pad_y) = if target_w == out_w && target_h == out_h {
+        (0, 0)
+    } else if target_w == out_w {
+        (
+            0,
+            (f64::from(out_h - target_h) * 0.5).round_ties_even() as u32,
+        )
+    } else {
+        (
+            (f64::from(out_w - target_w) * 0.5).round_ties_even() as u32,
+            0,
+        )
+    };
+    Ok((target_w, target_h, pad_x, pad_y))
+}
+
 pub(crate) fn pad_to_size_pil_rgb(
     data: &[u8],
     width: u32,
@@ -10146,34 +10330,12 @@ pub(crate) fn pad_to_size_pil_rgb(
             data.len()
         )));
     }
-    let (w, h) = (width, height);
-    let (mut target_w, mut target_h) = (out_w, out_h);
-
-    let im_ratio = f64::from(w) / f64::from(h);
-    let dest_ratio = f64::from(out_w) / f64::from(out_h);
-    if im_ratio != dest_ratio {
-        if im_ratio > dest_ratio {
-            let new_h = (f64::from(h) / f64::from(w) * f64::from(out_w)).round_ties_even() as u32;
-            if new_h != out_h {
-                target_h = new_h;
-            }
-        } else {
-            let new_w = (f64::from(w) / f64::from(h) * f64::from(out_h)).round_ties_even() as u32;
-            if new_w != out_w {
-                target_w = new_w;
-            }
-        }
-    }
-    if target_w == 0 || target_h == 0 {
-        return Err(TransformError::ShapeError(format!(
-            "contain fit of {w}x{h} into {out_w}x{out_h} has a zero dimension ({target_w}x{target_h})"
-        )));
-    }
+    let (target_w, target_h, x, y) = contain_pad_plan(width, height, out_w, out_h)?;
 
     let resized = resize_pil_bytes::<3>(
         data,
-        w,
-        h,
+        width,
+        height,
         target_w,
         target_h,
         PilResizeFilter::Bicubic,
@@ -10187,17 +10349,6 @@ pub(crate) fn pad_to_size_pil_rgb(
     if target_w == out_w && target_h == out_h {
         return Ok(resized);
     }
-    let (x, y) = if target_w == out_w {
-        (
-            0,
-            (f64::from(out_h - target_h) * 0.5).round_ties_even() as u32,
-        )
-    } else {
-        (
-            (f64::from(out_w - target_w) * 0.5).round_ties_even() as u32,
-            0,
-        )
-    };
     Ok(paste_rgb(&resized, out_w, out_h, x, y, color.0))
 }
 
@@ -14177,15 +14328,22 @@ mod tests {
                     check::<1>(&gradient_grey(in_w, in_h, seed), case, kernel, &what);
                 }
             }
-            let pooled = (640, 480, 512, 384);
-            assert!(pooled.2 * pooled.3 * 3 >= 1 << 19);
-            let what = format!("{quantization:?} Bicubic: 640x480 -> 512x384");
-            let data = gradient_rgb(pooled.0, pooled.1, 7);
+            use crate::vision::execution::PARALLEL_MIN_BYTES;
+
+            let pooled = (1024, 768, 960, 720);
+            assert!(
+                pil_both_work_bytes(
+                    pooled.0 * pooled.1 * 3,
+                    pooled.2 * pooled.3 * 3,
+                    PIL_RESAMPLE_REF_TAPS,
+                ) >= PARALLEL_MIN_BYTES
+            );
+            let pooled_data = gradient_rgb(pooled.0, pooled.1, 11);
             check::<3>(
-                &data,
+                &pooled_data,
                 pooled,
                 (PilResizeFilter::Bicubic, quantization),
-                &what,
+                &format!("{quantization:?} Bicubic pooled: 1024x768 -> 960x720"),
             );
         }
     }
@@ -15099,6 +15257,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn pil_avg_taps_pins_filter_scaling_on_real_kernels() {
+        use crate::vision::execution::PARALLEL_MIN_BYTES;
+
+        let cases = [
+            (640, 480, 1344, 1008, PilResizeFilter::Bilinear, 2, false),
+            (512, 512, 896, 896, PilResizeFilter::Bicubic, 4, false),
+            (768, 768, 1024, 1024, PilResizeFilter::Bicubic, 4, true),
+            (960, 720, 1440, 1080, PilResizeFilter::Bicubic, 4, true),
+            (1024, 768, 1008, 756, PilResizeFilter::Bilinear, 2, false),
+            (1920, 1080, 1344, 756, PilResizeFilter::Bilinear, 3, true),
+            (1024, 768, 896, 896, PilResizeFilter::Bicubic, 5, true),
+            (1024, 768, 672, 672, PilResizeFilter::Bicubic, 6, false),
+        ];
+        for (in_w, in_h, out_w, out_h, filter, want_taps, splits) in cases {
+            let wk = FixedKernel::new(in_w, out_w, filter, KernelQuantization::Pillow);
+            let hk = FixedKernel::new(in_h, out_h, filter, KernelQuantization::Pillow);
+            let taps = pil_avg_taps(&wk, out_w, &hk, out_h);
+            assert_eq!(taps, want_taps);
+            let src_bytes = pil_retained_src_bytes(&wk, in_w, &hk, in_h, 3, in_w * in_h * 3);
+            assert_eq!(src_bytes, in_w * in_h * 3);
+            let work = pil_both_work_bytes(src_bytes, out_w * out_h * 3, taps);
+            assert_eq!(work >= PARALLEL_MIN_BYTES, splits);
+        }
+
+        let wk = FixedKernel::new(
+            400,
+            336,
+            PilResizeFilter::Bicubic,
+            KernelQuantization::TorchUint8,
+        );
+        let hk = FixedKernel::new(
+            4000,
+            3360,
+            PilResizeFilter::Bicubic,
+            KernelQuantization::TorchUint8,
+        )
+        .window(1512..1848);
+        let retained = pil_retained_src_bytes(&wk, 400, &hk, 4000, 3, 400 * 4000 * 3);
+        assert_eq!(retained, 404 * 400 * 3);
+        assert_eq!(
+            pil_retained_src_bytes(&hk, 4000, &wk, 400, 3, 4000 * 400 * 3),
+            400 * 404 * 3
+        );
+        let taps = pil_avg_taps(&wk, 336, &hk, 336);
+        assert!(pil_both_work_bytes(retained, 336 * 336 * 3, taps) < PARALLEL_MIN_BYTES);
+        assert!(pil_both_work_bytes(400 * 4000 * 3, 336 * 336 * 3, taps) >= PARALLEL_MIN_BYTES);
     }
 
     #[test]

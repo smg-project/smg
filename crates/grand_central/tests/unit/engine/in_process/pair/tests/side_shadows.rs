@@ -80,7 +80,7 @@ pub(super) fn shadowing(
         sides.insert(side.to_owned(), name);
     }
     if !sides.is_empty() {
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
+        document.bindings[0].compare = Some(ShadowSpec::Sides(sides));
     }
     edit(&mut document);
     let digest = document.digest().expect("a digest");
@@ -106,7 +106,7 @@ fn stock(live: [&str; 2], next: [Option<&str>; 2], (prefills, decodes): (usize, 
         document.profiles.insert(name.clone(), profile);
         sides.insert(side.to_owned(), name);
     }
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(sides));
     host_of(document, prefills, decodes)
 }
 
@@ -406,7 +406,7 @@ fn a_pairs_binding_behind_another_counts_under_its_own_position() {
     let (host, seen) = shadowing((2, 2), [Rule::Place(0); 2], next, |document| {
         let mut ahead = document.bindings[0].clone();
         ahead.matcher.model = "another-model".to_owned();
-        ahead.shadow = None;
+        ahead.compare = None;
         document.bindings.insert(0, ahead);
     });
     let (decision, said) = said_beside(&host, keyed());
@@ -1208,7 +1208,7 @@ fn showing_sides_over(preset: &str, live: [&[&str]; 2], next: [&[&str]; 2]) -> (
         sides.insert(side.to_owned(), name);
     }
     if !sides.is_empty() {
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides));
+        document.bindings[0].compare = Some(ShadowSpec::Sides(sides));
     }
     for (side, stages) in ["prefill", "decode"].into_iter().zip(live) {
         let profile = document.profiles.get_mut(side);

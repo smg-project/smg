@@ -1,6 +1,8 @@
 //! Persistent string-keyed map whose snapshots clone in O(1); a write copies only the nodes on the
 //! changed key's path, and unshared nodes mutate in place.
 
+#[cfg(any(test, feature = "test-util"))]
+use std::cell::Cell;
 use std::{hash::BuildHasher, sync::Arc};
 
 use rustc_hash::FxBuildHasher;
@@ -8,6 +10,9 @@ use rustc_hash::FxBuildHasher;
 const BITS: u32 = 4;
 const ARITY: usize = 1 << BITS;
 const MASK: usize = ARITY - 1;
+
+#[cfg(any(test, feature = "test-util"))]
+thread_local!(pub static URL_LOOKUPS: Cell<usize> = const { Cell::new(0) });
 
 #[inline]
 fn hash_key(key: &str) -> u64 {
@@ -105,6 +110,8 @@ impl<V> PersistentMap<V> {
 
     #[inline]
     pub(super) fn get(&self, key: &str) -> Option<&V> {
+        #[cfg(any(test, feature = "test-util"))]
+        URL_LOOKUPS.set(URL_LOOKUPS.get() + 1);
         Some(get_in(self.root.as_deref()?, hash_key(key), key)?.1)
     }
 

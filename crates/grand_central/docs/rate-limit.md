@@ -306,7 +306,7 @@ Its answers may hold 400,000 tokens.
 
 - **One charge a request.**
   It falls at the request's first decision, or ahead of the one pick or the draw that decides its place.
-  Retries, recognized tickets, pair decodes and shadows charge nothing.
+  Retries, recognized tickets, pair decodes and compare profiles charge nothing.
   A canary's request is charged once, under its binding's admission.
 
 - **An ask made again inside one attempt.**
@@ -404,9 +404,10 @@ Its answers may hold 400,000 tokens.
 
 - **A ticket keeps the part charged as cached.**
   When the request ends, that estimate affects the correction to the cached and uncached budgets alone.
+  Where a host's own ticket expires inside its turn's decision, the ticket filed in its place keeps the same charge.
 
 - **A retry is given nothing back**, in any counter: its end only takes what the request used beyond the size it states.
-  So it is for a ticket's turn behind a pushed spec, and for a later decision of a turn's call.
+  So it is for a later decision of a turn's call.
 
 - **So it is for an ask made again inside one attempt.**
   In an SMG gateway the one such request that is trued up is a pair that waited for a prefill slot, under the prefill admission.
@@ -470,7 +471,15 @@ Its answers may hold 400,000 tokens.
 
 - **A spec pushed under a request.**
   A request sent under an earlier spec is not trued up: it pays the size it stated, as its decision split it, whatever its end.
-  Its retry is given nothing back, and neither is a held request that takes its turn behind the push.
+  Its retry is given nothing back.
+
+- **A held request that takes its turn behind a push** gets its unused tokens back on each limit that charged it and whose counter the push carried over.
+  A new token budget on a limit counts as added, whatever the limit's other budgets do.
+
+- **Such a turn gets nothing back** on a limit that the push added or replaced, for another tenant or size, or under a controller's later term.
+  So it is on every limit if an ask of it was charged with a cached part, or if it was put out and queued again.
+
+- **The ticket keeps the charge**, for one more take of the ticket file's lock where the request is held.
 
 ### The kinds at the end
 
@@ -700,6 +709,63 @@ The rate stays two budgets a minute: each such gateway then refuses that key unt
 - A pick that is given up is asked no second time: the gateway's own engine decides that request.
   That is a pick behind its lease's dispatch deadline, or one with no target to send to.
   Its gateway's limits charge that request no second time: the controller's charge stands.
+
+### A model that an external provider serves
+
+A request for such a model goes to the provider's router, which picks the worker without the engine.
+The gateway charges it first, in the rate limits of the admission that its binding names.
+Over a limit in `enforce` it is refused as any request is, and the provider is not called.
+
+- **It is charged once, ahead of the call.**
+  A limit of tokens charges the gateway's estimate of its input.
+  The provider router's retries are inside that charge, and the charge stands after an error.
+
+- **On `/v1/responses` the answer corrects that charge**, whole or streamed, with a tool loop or without.
+  The usage that the provider states takes the place of the estimate, stored history that it read included.
+  A tool loop calls the provider several times: each further call is added, as soon as the gateway has read its end.
+
+- **A request that a worker's router handed back** after it paid there is only corrected upward.
+
+- **On every other route the estimate stands.**
+  The output is not counted there, whatever usage the answer states.
+  So `tokens_per_minute` bounds less than the provider bills.
+
+- **What each budget of tokens takes.**
+  Ahead of the call, `tokens_per_minute`, `input_tokens_per_minute` and `uncached_tokens_per_minute` take the estimate.
+  `cached_tokens_per_minute` and `output_tokens_per_minute` take nothing until an answer corrects the charge.
+  They refuse such a request only while they are in debt.
+
+- **A call that states no usage changes nothing.**
+  That is an error, an answer that failed, whole or streamed, a stream that is cut ahead of its last event, or an answer whose caller leaves ahead of its end.
+  A first call without a usage leaves the estimate, and the later calls of its tool loop are added to that.
+  A later call without one is not counted.
+  With `store` on and no tool loop, a stream goes on without its caller, and counts.
+
+- **At the tool call limit**, that of `max_tool_calls` or the gateway's own, the client gets its answer at once.
+  The gateway reads the provider's stream on for up to 30 seconds, for the usage of that call alone.
+  A call that takes longer states none.
+
+- **An event that does not end within 8 MiB** in a provider's stream leaves that call without a usage.
+  The client still gets the whole event.
+
+- **Behind a spec pushed under the request** a call that ends later is not counted, as for a worker's request.
+
+- **A request that the provider's router declines with 501 is charged as well.**
+  That is one on `/v1/chat/completions`, `/v1/responses`, `/v1/messages` or `/v1/interactions` which that router does not serve.
+  On any other route the gateway answers 501 itself, and charges nothing.
+
+- **Without a controller it spends the budget that local models spend**, where one admission takes both.
+  To keep the two apart, bind the provider's models to an admission of their own.
+
+- **Under a controller there are two budgets.**
+  A local model's request spends the controller's count.
+  A provider's request spends its own gateway's part, by the limit's `share`, and the controller is not asked.
+  Together they can pass more than one budget a minute.
+
+- **Only the rate limits apply.**
+  The admission's hold and load limits are not asked, so such a request never waits.
+
+- **A realtime session that a provider serves is not limited.**
 
 ## What a gateway states
 

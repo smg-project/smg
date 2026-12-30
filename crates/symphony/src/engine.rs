@@ -27,6 +27,10 @@ use crate::{
     Declared,
 };
 
+mod stops;
+
+pub use stops::StopStrings;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Closed {
     Marker,
@@ -70,6 +74,8 @@ pub struct Engine {
     /// The stay in a state whose JSON call the request's variant hands on
     /// ([`Format::handed_calls`]), made at its first text under `json_answer` alone.
     handed: Option<Box<Handed>>,
+    /// The request's stop strings and what is held for them ([`Self::stopping_at`]).
+    stops: Option<Box<stops::Stopping>>,
 }
 
 /// A stay in a state that hands a JSON call on, under the JSON-answer option: what names the
@@ -89,14 +95,14 @@ thread_local! {
 
 const HELD_TAG: usize = 128;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Region {
     fed: usize,
     out: usize,
     carried: Vec<(usize, String)>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Pending {
     terminal: usize,
     from: usize,
@@ -104,14 +110,14 @@ struct Pending {
     call: shape::Assembler,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Stay {
     begun: bool,
     held: Vec<Held>,
     tag: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Held {
     Space(String),
     Ignored(String),
@@ -143,9 +149,10 @@ impl Quoted {
     }
 }
 
-fn longest_stop_prefix_suffix(text: &str, stops: &[String]) -> usize {
+fn longest_stop_prefix_suffix<S: AsRef<str>>(text: &str, stops: &[S]) -> usize {
     let mut best = 0;
     for stop in stops {
+        let stop = stop.as_ref();
         let limit = text.len().min(stop.len().saturating_sub(1));
         for len in (best + 1..=limit).rev() {
             if text.as_bytes()[text.len() - len..] == stop.as_bytes()[..len]
@@ -193,7 +200,7 @@ pub(crate) fn is_strip_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
+pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync + Copied {
     /// Takes the next bytes of the region and pushes the events they complete; the number of bytes
     /// taken. A JSON syntax stops at its object's end and leaves the rest to the engine, which
     /// reports it as text after the object; every other syntax takes every byte. The events may
@@ -261,7 +268,18 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync {
     }
 }
 
-#[derive(Debug)]
+/// A copy of an assembler as it stands, for the engine's copy of itself ([`Engine::copied`]).
+pub(crate) trait Copied {
+    fn copied(&self) -> Box<dyn CallAssembler>;
+}
+
+impl<A: CallAssembler + Clone + 'static> Copied for A {
+    fn copied(&self) -> Box<dyn CallAssembler> {
+        Box::new(self.clone())
+    }
+}
+
+#[derive(Clone, Debug)]
 struct ShapedCall {
     call: shape::Assembler,
     declared: Declared,
@@ -423,6 +441,7 @@ impl Engine {
             stop_tail: String::new(),
             quoted: Quoted::default(),
             handed: None,
+            stops: None,
         };
         // A table whose output starts inside a call (a bare list of calls, with no marker before
         // it) opens the call here, since no terminal will.
@@ -494,6 +513,69 @@ impl Engine {
 
     fn emits(&self) -> Emits {
         self.format.emits(self.state)
+    }
+
+    fn thinks(&self) -> bool {
+        self.format.thinks(self.state)
+    }
+
+    /// Reads bytes apart from the rest of their delta, as the stop strings have them read: always
+    /// through the scan. Never inlined and without [`Scanner::reads_as_text`]: that test stays
+    /// the code of `feed_plain` alone, which a second caller would move out.
+    #[inline(never)]
+    fn read_apart<'d>(&mut self, text: &'d str, out: &mut Events<'d>) {
+        let scanned = self.scanner.feed(text);
+        self.run(&scanned, None, out);
+        self.scanner.reclaim(scanned);
+    }
+
+    /// [`Self::read_apart`] for bytes held back for a stop string, whose events own their text.
+    #[inline(never)]
+    fn read_kept<'d>(&mut self, text: &str, out: &mut Events<'d>) {
+        let scanned = self.scanner.feed(text);
+        let mut queue: VecDeque<Piece<'d>> = scanned.pieces().map(Piece::into_owned).collect();
+        self.scanner.reclaim(scanned);
+        while let Some(piece) = queue.pop_front() {
+            if let Some(again) = self.step(piece, None, out) {
+                self.scan_again(again, &mut queue, false);
+            }
+        }
+    }
+
+    /// The engine as it stands, without its stop strings.
+    fn copied(&self) -> Self {
+        Self {
+            scanner: self.scanner.clone(),
+            format: Arc::clone(&self.format),
+            declared: self.declared.clone(),
+            names: self.names.clone(),
+            state: self.state,
+            call: self.call.as_deref().map(Copied::copied),
+            calls: self.calls,
+            ids: self.ids,
+            given_ids: self.given_ids.clone(),
+            tokens: self.tokens.clone(),
+            reasoning_tokens: self.reasoning_tokens,
+            stage: self.stage,
+            at_turn_start: self.at_turn_start,
+            stay: self.stay.clone(),
+            pending: self.pending.clone(),
+            moved: self.moved.clone(),
+            region: self.region.clone(),
+            scratch: Events::new(),
+            json_answer: self.json_answer,
+            past_the_end: self.past_the_end,
+            passed_the_stop: self.passed_the_stop,
+            stop_tail: self.stop_tail.clone(),
+            quoted: self.quoted,
+            handed: self.handed.as_deref().map(|handed| {
+                Box::new(Handed {
+                    call: handed.call.copied(),
+                    held: handed.held.clone(),
+                })
+            }),
+            stops: None,
+        }
     }
 
     fn run<'d>(&mut self, scanned: &Scanned<'d>, end: Option<Closed>, out: &mut Events<'d>) {
@@ -1747,8 +1829,11 @@ fn header_bytes(moved: Option<Pending>) -> Option<String> {
     moved.map(|moved| moved.call.into_header_bytes())
 }
 
-impl Parser for Engine {
-    fn feed<'d>(&mut self, input: Input<'d>, out: &mut Events<'d>) -> Result<(), ParseError> {
+impl Engine {
+    /// [`Parser::feed`] as an engine given no stop string reads: its one body, which the stop
+    /// strings' own feed calls for what reads as without them, so its helpers keep one caller.
+    #[inline(never)]
+    fn feed_plain<'d>(&mut self, input: Input<'d>, out: &mut Events<'d>) -> Result<(), ParseError> {
         match input {
             Input::Prompt { text, .. } => {
                 if self.stage != Stage::Fresh {
@@ -1793,6 +1878,16 @@ impl Parser for Engine {
                 Ok(())
             }
         }
+    }
+}
+
+impl Parser for Engine {
+    #[inline]
+    fn feed<'d>(&mut self, input: Input<'d>, out: &mut Events<'d>) -> Result<(), ParseError> {
+        if self.stops.is_some() {
+            return self.feed_for_stops(input, out);
+        }
+        self.feed_plain(input, out)
     }
 }
 

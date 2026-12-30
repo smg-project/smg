@@ -1,0 +1,29 @@
+# Per-profile stateless has-capacity.limits without an admission block.
+# Limit 1000 with headroom_percent 10 gives ceiling 900.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    filter:
+      - healthy
+      - has-capacity:
+          limits:
+            - limit: 1000
+              headroom_percent: 10
+              metrics:
+                - name: load.running
+                  multiplier: 100
+                - name: request.prompt_tokens
+                - name: request.max_output_tokens
+            - limit: load.max_running
+              metrics:
+                - name: candidate.in_flight
+          refuse_when_all_overloaded: true
+          refusal:
+            status: 529
+            headers:
+              x-busy: profile-limits
+    score: [{ least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero } }]
+    pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default

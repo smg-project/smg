@@ -15,6 +15,7 @@ use crate::{
         overload::OverloadThresholds,
     },
     identity::metadata::DecodingLabels,
+    labels::MediaRefSchemes,
     runtime::CIRCUIT_OPEN_CODE,
     test_support::{no_health_check, BasicWorkerBuilder, RefusedAddress},
     worker::{HealthCheckConfig, WorkerSpec},
@@ -29,6 +30,11 @@ pub(super) fn fire_liveness_guard_hook() {
     if let Some(hook) = LIVENESS_GUARD_HOOK.with(|slot| slot.borrow_mut().take()) {
         hook();
     }
+}
+
+pub(crate) fn transport_hook_of(worker: &dyn Worker) -> TransportStateHook {
+    let basic = worker.as_any().downcast_ref::<BasicWorker>();
+    basic.expect("a basic worker").primary_transport_hook()
 }
 
 fn cb_state_gauge(rendered: &str) -> Option<f64> {
@@ -1512,6 +1518,7 @@ fn test_worker_metadata_empty_models_accepts_all() {
         decoding: DecodingLabels::default(),
         running_window: None,
         peer_prefix: None,
+        media_ref_schemes: MediaRefSchemes::default(),
         bootstrap_port: None,
         health_config: HealthCheckConfig::default(),
         health_endpoint: "/health".to_string(),
@@ -1548,6 +1555,7 @@ fn test_worker_metadata_find_model() {
         decoding: DecodingLabels::default(),
         running_window: None,
         peer_prefix: None,
+        media_ref_schemes: MediaRefSchemes::default(),
         bootstrap_port: None,
         health_config: HealthCheckConfig::default(),
         health_endpoint: "/health".to_string(),

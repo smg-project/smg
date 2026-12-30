@@ -17,6 +17,7 @@ use axum::{
     routing::{delete, get, post, Route},
     Json, Router,
 };
+use hyper_util::server::conn::auto::Builder as AutoHttpBuilder;
 use llm_tokenizer::TokenizerRegistry;
 use metrics_exporter_prometheus::PrometheusHandle;
 use openai_protocol::{
@@ -1295,7 +1296,7 @@ where
     }
 }
 
-type Serving = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
+pub(crate) type Serving = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
 
 /// The routers of one start: the data plane's and, with an admin listener, the control plane's.
 pub struct GatewayApps {
@@ -2322,6 +2323,13 @@ enum ListenerServeMode {
     },
 }
 
+/// Leave Hyper's connection and stream defaults intact unless a connection override is set.
+pub(crate) fn configure_http2_window<E>(builder: &mut AutoHttpBuilder<E>, bytes: Option<u32>) {
+    if let Some(bytes) = bytes {
+        builder.http2().initial_connection_window_size(bytes);
+    }
+}
+
 fn serve_listeners(
     listeners: BoundListeners,
     apps: GatewayApps,
@@ -2354,6 +2362,13 @@ fn serve_listeners(
         "HTTP connection limit on the data listener (0 = unlimited; the admin listener has a bound \
          of its own, the probe listener none)"
     );
+    let http2_connection_window_bytes = router_config.http2_connection_window_bytes;
+    if let Some(bytes) = http2_connection_window_bytes {
+        info!(
+            http2_connection_window_bytes = bytes,
+            "HTTP/2 connection receive window on data listeners"
+        );
+    }
     let admission_limit = effective_max_concurrent_requests(router_config.max_concurrent_requests);
     if let Some(admission_limit) =
         admission_limit.filter(|limit| max_connections > 0 && max_connections < *limit)
@@ -2391,6 +2406,7 @@ fn serve_listeners(
                     router: admin_app,
                     tls_state,
                     timeouts: connection_timeouts,
+                    http2_connection_window_bytes: None,
                     listener: BoundedListener::Admin,
                     max_connections: admin_max_connections,
                     handle: admin_handle,
@@ -2431,6 +2447,7 @@ fn serve_listeners(
                 router: app,
                 tls_state,
                 timeouts: connection_timeouts,
+                http2_connection_window_bytes,
                 listener: BoundedListener::Data,
                 max_connections,
                 handle,
@@ -2438,8 +2455,10 @@ fn serve_listeners(
         }
         ListenerServeMode::Http(handle) => {
             let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            let mut server = axum_server::from_tcp(listener)?;
+            configure_http2_window(server.http_builder(), http2_connection_window_bytes);
             Box::pin(
-                axum_server::from_tcp(listener)?
+                server
                     .acceptor(ConnectionLimitAcceptor::new(
                         http_acceptor(connection_timeouts),
                         BoundedListener::Data,
