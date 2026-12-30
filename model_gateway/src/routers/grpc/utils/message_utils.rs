@@ -220,7 +220,12 @@ fn process_messages_prompt(
         .transpose()?
         .unzip();
 
-    let thinking = request.thinking;
+    // Render-side twin of `native_effort_thinking`: native off words own the effort switch.
+    let thinking = if tokenizer.native_reasoning_effort_off_values().is_empty() {
+        request.thinking
+    } else {
+        request.explicit_thinking
+    };
 
     let mut kwargs = messages_thinking_kwargs(request.explicit_thinking, tokenizer)
         .unwrap_or_else(|| HashMap::with_capacity(2));

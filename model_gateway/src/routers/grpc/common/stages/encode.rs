@@ -9,6 +9,7 @@ use async_trait::async_trait;
 use axum::response::Response;
 use futures::future::try_join_all;
 use llm_multimodal::{ImageDetail, MediaContentPart};
+use smg_grand_central::engine::MediaCounts;
 #[cfg(test)]
 use smg_grpc_client::sglang_managed::proto;
 use smg_grpc_client::{
@@ -17,7 +18,7 @@ use smg_grpc_client::{
     sglang_managed::{Limits, PreparedAttempt, PreparedDetail, PreparedMedia},
     sglang_proto,
     tokenspeed_encoder::tokenspeed_encoder_proto as tokenspeed_encoder,
-    vllm_proto as vllm,
+    vllm_proto as vllm, RequestDeadline,
 };
 #[cfg(test)]
 use smg_worker::identity::basic::WorkerType;
@@ -540,6 +541,7 @@ pub(crate) struct PreparedInputPlan {
     details: Vec<Option<ImageDetail>>,
     digests: Vec<Vec<u8>>,
     deadline: Instant,
+    pub(crate) request_deadline: Option<RequestDeadline>,
 }
 
 pub(crate) fn plan_prepared_input(
@@ -617,6 +619,7 @@ pub(crate) fn plan_prepared_input(
         details,
         digests,
         deadline: Instant::now() + PREPARED_INPUT_TIMEOUT,
+        request_deadline: None,
     }))
 }
 
@@ -643,8 +646,30 @@ fn item_digest(item: &vllm::MediaRef, detail: Option<ImageDetail>) -> Vec<u8> {
 }
 
 impl PreparedInputPlan {
+    /// Clamp the wire budget and retain the source of the winning deadline.
+    pub(super) fn limit_deadline(&mut self, limit: RequestDeadline) {
+        let at = limit.at().into_std();
+        if at <= self.deadline {
+            self.deadline = at;
+            self.request_deadline = Some(limit);
+        }
+    }
+
     pub(crate) fn hashes(&self) -> &[Vec<u8>] {
         &self.digests
+    }
+
+    /// Restate the same media demand when replacing a refused encoder.
+    pub(crate) fn media_counts(&self) -> MediaCounts {
+        let mut counts = MediaCounts::NONE;
+        for item in &self.refs.items {
+            if item.modality == common_proto::Modality::Video as i32 {
+                counts.video = counts.video.saturating_add(1);
+            } else {
+                counts.images = counts.images.saturating_add(1);
+            }
+        }
+        counts
     }
 
     pub(crate) fn job(
@@ -694,7 +719,11 @@ impl PreparedInputPlan {
         let remaining = self
             .deadline
             .checked_duration_since(Instant::now())
-            .ok_or_else(|| tonic::Status::deadline_exceeded("prepared request expired"))?;
+            .filter(|left| left.as_millis() > 0)
+            .ok_or_else(|| match self.request_deadline {
+                Some(limit) => limit.status(),
+                None => tonic::Status::deadline_exceeded("prepared request expired"),
+            })?;
         let attempt = Uuid::now_v7().to_string();
         let rendezvous = generation
             .disaggregated_params
@@ -797,7 +826,7 @@ impl PreparedInputPart {
         if result.is_ok() {
             liveness::on_sibling_contact(&self.worker);
         }
-        result
+        result.map_err(|failure| failure.on_encoder(self.worker.as_ref()))
     }
 }
 
