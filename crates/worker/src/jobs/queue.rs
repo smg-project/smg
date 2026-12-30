@@ -44,9 +44,6 @@ pub trait QueueJob: Clone + Send + Sync + 'static {
     fn asker(&self) -> Option<&WorkerJobAsker> {
         None
     }
-    fn status_key(&self) -> Option<&str> {
-        None
-    }
 }
 
 #[async_trait]
@@ -696,7 +693,6 @@ impl<H: JobHost> JobQueue<H> {
                 Some(JobStatus::processing(job_type, worker_url)),
                 None,
             );
-            Self::note_key(status_map, &job, JobStatus::processing);
             let start = std::time::Instant::now();
             let own_id = host.mark_id(&job);
             let ended_by_delete = AtomicBool::new(false);
@@ -723,7 +719,6 @@ impl<H: JobHost> JobQueue<H> {
             Self::record_job_completion(
                 job_type,
                 worker_url,
-                job.status_key(),
                 start.elapsed(),
                 &result,
                 status_map,
@@ -788,7 +783,6 @@ impl<H: JobHost> JobQueue<H> {
             count,
         };
         Self::write_pending(&self.status_map, &worker_url, job_type, claimed);
-        Self::note_key(&self.status_map, &job, JobStatus::pending);
         host.accepted(&job);
         permit.send(Queued { job, waiter, held });
 
@@ -856,10 +850,6 @@ impl<H: JobHost> JobQueue<H> {
     /// Reads the status of the job recorded under the key.
     pub fn get_status(&self, worker_url: &str) -> Option<JobStatus> {
         self.status_map.get(worker_url).map(|entry| entry.clone())
-    }
-
-    pub fn clear_status(&self, key: &str, job_type: &'static str) {
-        Self::record_own_status(&self.status_map, key, job_type, None, None);
     }
 
     /// Gets the host if it is still alive.
@@ -936,7 +926,6 @@ impl<H: JobHost> JobQueue<H> {
             Some(JobStatus::processing(job_type, &worker_url)),
             None,
         );
-        Self::note_key(&status_map, &job, JobStatus::processing);
 
         debug!(
             asker = job.asker().map(field::debug),
@@ -978,7 +967,6 @@ impl<H: JobHost> JobQueue<H> {
                 Self::record_job_completion(
                     job_type,
                     &worker_url,
-                    job.status_key(),
                     duration,
                     &result,
                     &status_map,
@@ -1049,16 +1037,9 @@ impl<H: JobHost> JobQueue<H> {
         stood
     }
 
-    fn note_key(m: &DashMap<String, JobStatus>, j: &H::Job, f: fn(&str, &str) -> JobStatus) {
-        if let Some(k) = j.status_key() {
-            Self::record_own_status(m, k, j.job_type(), Some(f(j.job_type(), j.key())), None);
-        }
-    }
-
     fn record_job_completion(
         job_type: &'static str,
         worker_url: &str,
-        status_key: Option<&str>,
         _duration: Duration,
         result: &Result<String, String>,
         status_map: &Arc<DashMap<String, JobStatus>>,
@@ -1067,9 +1048,6 @@ impl<H: JobHost> JobQueue<H> {
         match result {
             Ok(message) => {
                 Self::record_own_status(status_map, worker_url, job_type, None, reg_guard);
-                if let Some(k) = status_key {
-                    Self::record_own_status(status_map, k, job_type, None, None);
-                }
                 debug!(
                     "Completed job: type={}, worker={}, result={}",
                     job_type,
@@ -1078,12 +1056,13 @@ impl<H: JobHost> JobQueue<H> {
                 );
             }
             Err(error) => {
-                let failed = JobStatus::failed(job_type, worker_url, error.clone());
-                let on_url = status_key.is_none().then(|| failed.clone());
-                Self::record_own_status(status_map, worker_url, job_type, on_url, reg_guard);
-                if let Some(k) = status_key {
-                    Self::record_own_status(status_map, k, job_type, Some(failed), None);
-                }
+                Self::record_own_status(
+                    status_map,
+                    worker_url,
+                    job_type,
+                    Some(JobStatus::failed(job_type, worker_url, error.clone())),
+                    reg_guard,
+                );
                 warn!(
                     "Failed job: type={}, worker={}, error={}",
                     job_type,

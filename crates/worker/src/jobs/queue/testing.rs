@@ -126,9 +126,7 @@ impl<'a, H: JobHost> QueueTest<'a, H> {
         result: &Result<String, String>,
         status_map: &Arc<DashMap<String, JobStatus>>,
     ) {
-        JobQueue::<H>::record_job_completion(
-            job_type, url, None, duration, result, status_map, None,
-        );
+        JobQueue::<H>::record_job_completion(job_type, url, duration, result, status_map, None);
     }
 
     pub fn write_pending(

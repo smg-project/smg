@@ -593,18 +593,6 @@ async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
             .map(String::as_str),
         Some("b")
     );
-    assert!(live.get_status(url).is_none());
-    assert!(live.get_status(id_a.as_str()).is_some());
-    let read_b = live_ctx
-        .worker_service
-        .get_worker(id_b.as_str())
-        .expect("GET replacement B")
-        .0;
-    assert!(read_b.job_status.is_none());
-    assert!(matches!(
-        live_ctx.worker_service.get_worker(id_a.as_str()),
-        Err(WorkerServiceError::NotFound { .. })
-    ));
 
     let dp_url = "http://10.0.0.9:8000";
     let group_p = registry.reserve_id_for_url(dp_url);
@@ -632,7 +620,7 @@ async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
         registry.remove(&rank_id).expect("remove P rank");
     }
     registry.release_reservation_if_id(dp_url, &group_p);
-    let group_q = registry.reserve_id_for_url(dp_url);
+    let _group_q = registry.reserve_id_for_url(dp_url);
     let q_ranks: Vec<_> = (0..2)
         .map(|rank| {
             let w = BasicWorkerBuilder::new(dp_url)
@@ -656,17 +644,6 @@ async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
             Some("q")
         );
     }
-    assert!(live.get_status(dp_url).is_none());
-    let read_q = live_ctx
-        .worker_service
-        .get_worker(group_q.as_str())
-        .expect("GET replacement group Q")
-        .0;
-    assert!(read_q.job_status.is_none());
-    assert!(matches!(
-        live_ctx.worker_service.get_worker(group_p.as_str()),
-        Err(WorkerServiceError::NotFound { .. })
-    ));
 
     // Removing P2's ranks individually leaves P2's base reservation intact; a new group Q2
     // registered with a trailing slash shares the normalized endpoint with its own reservation.
@@ -740,10 +717,6 @@ async fn a_stale_patch_does_not_mutate_a_replacement_worker_at_the_same_url() {
         .0
         .job_status
         .is_none());
-    assert!(matches!(
-        live_ctx.worker_service.get_worker(group_p2.as_str()),
-        Err(WorkerServiceError::NotFound { .. })
-    ));
     let empty_patch: WorkerUpdateRequest =
         serde_json::from_value(json!({"priority": 5})).expect("patch");
     assert!(matches!(
@@ -764,7 +737,7 @@ async fn a_stale_patch_does_not_mutate_a_replacement_zmq_rank_group() {
     let PatchHarness {
         registry,
         rec_ctx,
-        live_ctx,
+        live_ctx: _live_ctx,
         live,
         mut next,
     } = patch_test_harness();
@@ -823,18 +796,6 @@ async fn a_stale_patch_does_not_mutate_a_replacement_zmq_rank_group() {
     for (rank_id, _) in &q_ranks {
         assert_ne!(registry.get(rank_id).expect("Q rank").priority(), 9);
     }
-    assert!(live.get_status(url).is_none());
-    assert!(live_ctx
-        .worker_service
-        .get_worker(id_q.as_str())
-        .expect("GET replacement ZMQ group Q")
-        .0
-        .job_status
-        .is_none());
-    assert!(matches!(
-        live_ctx.worker_service.get_worker(id_p.as_str()),
-        Err(WorkerServiceError::NotFound { .. })
-    ));
 }
 
 #[tokio::test]
@@ -844,7 +805,7 @@ async fn a_live_patch_by_id_updates_only_its_own_worker_despite_coexisting_regis
     let PatchHarness {
         registry,
         rec_ctx,
-        live_ctx,
+        live_ctx: _live_ctx,
         live,
         mut next,
     } = patch_test_harness();
@@ -914,126 +875,6 @@ async fn a_live_patch_by_id_updates_only_its_own_worker_despite_coexisting_regis
         "stale PATCH(R0) against replacement R0'",
     );
     assert_eq!(registry.get(&id_r0_prime).expect("R0'").priority(), 2);
-    assert!(live_ctx
-        .worker_service
-        .get_worker(id_r0_prime.as_str())
-        .expect("GET R0'")
-        .0
-        .job_status
-        .is_none());
-}
-
-#[tokio::test]
-async fn a_failed_patch_does_not_mask_later_put_delete_or_retained_post_failure() {
-    use std::time::Duration;
-
-    let PatchHarness {
-        registry,
-        rec_ctx,
-        live_ctx,
-        live,
-        mut next,
-    } = patch_test_harness();
-
-    let url = "http://10.0.0.12:8000";
-    let (hold_ctx, hold_q, _hold_reg, hold_svc) = service_that_runs_no_job(8);
-    let hold_id = hold_ctx
-        .worker_registry
-        .register(Arc::new(
-            BasicWorkerBuilder::new(url)
-                .worker_type(WorkerType::Regular)
-                .model(ModelCard::new("served"))
-                .build(),
-        ))
-        .expect("register held");
-    let hold_statuses = QueueTest::state(&hold_q).status_map;
-    hold_statuses.insert(
-        hold_id.as_str().to_owned(),
-        JobStatus::failed("UpdateWorker", url, "old patch".to_owned()),
-    );
-    hold_svc
-        .replace_worker(hold_id.as_str(), worker_spec(url))
-        .await
-        .expect("PUT accepted");
-    assert!(hold_q.get_status(hold_id.as_str()).is_none());
-    let after_put = hold_svc
-        .get_worker(hold_id.as_str())
-        .expect("GET after PUT")
-        .0
-        .job_status
-        .expect("PUT status visible");
-    assert_eq!(after_put.job_type, Job::REGISTRATION_TYPE);
-    hold_statuses.remove(url);
-    assert!(hold_svc
-        .get_worker(hold_id.as_str())
-        .expect("GET after successful PUT")
-        .0
-        .job_status
-        .is_none());
-
-    let (del_ctx, del_q, _del_reg, del_svc) = service_that_runs_no_job(8);
-    let del_id = del_ctx
-        .worker_registry
-        .register(Arc::new(
-            BasicWorkerBuilder::new(url)
-                .worker_type(WorkerType::Regular)
-                .model(ModelCard::new("served"))
-                .build(),
-        ))
-        .expect("register for delete");
-    QueueTest::state(&del_q).status_map.insert(
-        del_id.as_str().to_owned(),
-        JobStatus::failed("UpdateWorker", url, "old patch 2".to_owned()),
-    );
-    del_svc
-        .delete_worker(del_id.as_str())
-        .await
-        .expect("DELETE accepted");
-    assert!(del_q.get_status(del_id.as_str()).is_none());
-    let after_delete = del_svc
-        .get_worker(del_id.as_str())
-        .expect("GET after DELETE")
-        .0
-        .job_status
-        .expect("DELETE status visible");
-    assert_eq!(after_delete.job_type, "RemoveWorker");
-
-    let failed_url = "http://10.0.0.13:8000";
-    let failed_post_id = registry.reserve_id_for_url(failed_url);
-    let rank = BasicWorkerBuilder::new(failed_url)
-        .worker_type(WorkerType::Regular)
-        .model(ModelCard::new("served"))
-        .dp_config(0, 1)
-        .build();
-    let rank_id = registry.register(Arc::new(rank)).expect("temp rank");
-    let patch: WorkerUpdateRequest = serde_json::from_value(json!({"priority": 4})).expect("patch");
-    rec_ctx
-        .worker_service
-        .update_worker(failed_post_id.as_str(), patch)
-        .await
-        .expect("queued");
-    let late_job = next().expect("late patch job");
-    registry.remove(&rank_id).expect("remove temp rank");
-    registry.release_reservation_if_id(failed_url, &failed_post_id);
-    let statuses = QueueTest::state(&live).status_map;
-    statuses.insert(
-        failed_post_id.as_str().to_owned(),
-        JobStatus::failed(Job::REGISTRATION_TYPE, failed_url, "post boom".to_owned()),
-    );
-    assert_stale_patch_failed(
-        live.submit_and_wait(late_job, Duration::from_secs(10))
-            .await,
-        "late PATCH over failed POST",
-    );
-    let kept = live_ctx
-        .worker_service
-        .get_worker(failed_post_id.as_str())
-        .expect("retained POST failure survives late PATCH")
-        .0
-        .job_status
-        .expect("retained status");
-    assert_eq!(kept.job_type, Job::REGISTRATION_TYPE);
-    assert_eq!(kept.message.as_deref(), Some("post boom"));
 }
 
 #[tokio::test]
