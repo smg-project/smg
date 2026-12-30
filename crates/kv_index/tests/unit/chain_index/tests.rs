@@ -2205,9 +2205,16 @@ fn a_child_insert_planned_before_a_split_gives_up() {
 
 #[test]
 fn a_lookup_follows_a_prefix_holder_past_the_cut_of_a_split_in_progress() {
+    // Alone it stands in the run's header, beside another one in a table.
+    follow_a_prefix_holder_past_the_cut(1);
+    follow_a_prefix_holder_past_the_cut(2);
+}
+
+fn follow_a_prefix_holder_past_the_cut(holders: usize) {
     let index = ChainIndex::with_max_workers(8);
     let first = index.intern_worker("first").expect("id");
     let leaver = index.intern_worker("leaver").expect("id");
+    let other = index.intern_worker("other").expect("id");
     let (mut first_map, mut leaver_map) = (ChainBlockMap::default(), ChainBlockMap::default());
     let run: Vec<ContentHash> = (0..10).map(|p| content(1, p)).collect();
     let blocks = blocks_of(&run);
@@ -2219,10 +2226,18 @@ fn a_lookup_follows_a_prefix_holder_past_the_cut_of_a_split_in_progress() {
     index
         .apply_stored(leaver, &blocks_of(&left), None, &mut leaver_map)
         .expect("leaver");
-    let told = vec![(first, 4), (leaver, 10)];
+    let mut told = vec![(first, 4), (leaver, 10)];
+    if holders == 2 {
+        index
+            .apply_stored(other, &blocks[..2], None, &mut ChainBlockMap::default())
+            .expect("other");
+        told.push((other, 2));
+    }
     assert_eq!(scores(&index, &left), told);
     let cut = first_map.get(blocks[0].seq_hash).expect("mapped").run;
     let cut = index.slab.run(cut);
+    let inline = is_inline_partial(cut.partials.load(Ordering::Relaxed));
+    assert_eq!(inline, holders == 1);
     cut.begin_update();
     cut.len.store(4, Ordering::Relaxed);
     cut.end_update();
@@ -5944,6 +5959,13 @@ fn concurrent_lookups_see_a_lone_holder_move_between_a_prefix_and_the_run() {
     let run_id = full_map.get(blocks[0].seq_hash).expect("mapped").run;
     let partials = &index.slab.run(run_id).partials;
 
+    assert_eq!(scores(&index, &chain), vec![(full, 4), (mover, 2)]);
+    index
+        .apply_stored(mover, &blocks[2..], Some(blocks[1].seq_hash), &mut map)
+        .expect("whole run");
+    assert_eq!(scores(&index, &chain), vec![(full, 4), (mover, 4)]);
+    index.apply_removed(mover, &tail, &mut map);
+
     // Odd while the mover is on its way to the whole run.
     let step = AtomicUsize::new(0);
     let gone = AtomicBool::new(false);
@@ -5968,7 +5990,11 @@ fn concurrent_lookups_see_a_lone_holder_move_between_a_prefix_and_the_run() {
                     fence(Ordering::Acquire);
                     let after = step.load(Ordering::Relaxed);
                     seen[score as usize] += 1;
-                    if before % 2 == 1 || before != after {
+                    if score != 2 && score != 4 {
+                        break;
+                    }
+                    // Only once both places were seen: the mover may sleep on its way.
+                    if seen[2] > 0 && seen[4] > 0 && (before % 2 == 1 || before != after) {
                         overlaps += 1;
                     }
                 }
@@ -5990,9 +6016,8 @@ fn concurrent_lookups_see_a_lone_holder_move_between_a_prefix_and_the_run() {
         drop(mover_gone);
         for reader in readers {
             let (seen, overlaps) = reader.join().expect("reader");
-            assert_eq!(overlaps, OVERLAPS);
-            assert!(seen[2] > 0 && seen[4] > 0, "both places seen: {seen:?}");
             assert_eq!(seen[0] + seen[1] + seen[3], 0, "scores seen: {seen:?}");
+            assert_eq!(overlaps, OVERLAPS);
         }
     });
 }

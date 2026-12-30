@@ -299,6 +299,11 @@ fn recycled_partial_table_clears_live_count_and_avoids_zombie_runs() {
     index
         .apply_stored(workers[1], &blocks_b[..2], None, &mut maps[1])
         .expect("store partial b");
+    let used = index.arena.used();
+    index
+        .apply_stored(workers[2], &blocks_b[..2], None, &mut maps[2])
+        .expect("store second partial b");
+    assert_eq!(index.arena.used(), used, "the table that chain a gave back");
 
     for idx in 0..4 {
         index.apply_cleared(workers[idx], &mut maps[idx]);

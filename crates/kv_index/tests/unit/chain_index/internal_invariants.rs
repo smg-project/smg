@@ -222,7 +222,9 @@ fn unnested_partial_table_publication_advances_run_version_by_two() {
     let index = ChainIndex::with_max_workers(8);
     let w0 = index.intern_worker("w0").expect("id");
     let w1 = index.intern_worker("w1").expect("id");
+    let w2 = index.intern_worker("w2").expect("id");
     let (mut map0, mut map1) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let mut map2 = ChainBlockMap::default();
     let chain: Vec<ContentHash> = (0..4).map(|p| content(511, p)).collect();
     let blocks = blocks_of(&chain);
     index
@@ -236,6 +238,12 @@ fn unnested_partial_table_publication_advances_run_version_by_two() {
         .expect("store prefix");
     assert_eq!(run.version.load(Ordering::Relaxed), 2);
     assert_eq!(scores(&index, &chain), vec![(w0, 4), (w1, 2)]);
+    index
+        .apply_stored(w2, &blocks[..3], None, &mut map2)
+        .expect("store second prefix");
+    assert!(!is_inline_partial(run.partials.load(Ordering::Relaxed)));
+    assert_eq!(run.version.load(Ordering::Relaxed), 4);
+    assert_eq!(scores(&index, &chain), vec![(w0, 4), (w1, 2), (w2, 3)]);
 }
 
 #[test]
