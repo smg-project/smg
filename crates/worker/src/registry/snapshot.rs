@@ -332,6 +332,7 @@ impl InferencePoolCounts {
 struct ModelGroups {
     groups: ProviderGroups,
     named: Vec<((WorkerType, Wire), u8)>,
+    custom: Vec<((WorkerType, Wire), ProviderType)>,
 }
 
 #[derive(Default)]
@@ -696,6 +697,10 @@ impl RoutingSnapshot {
                         Some((_, bits)) => *bits |= 1 << slot,
                         None => entry.named.push((k, 1 << slot)),
                     }
+                } else if let Some(custom @ ProviderType::Custom(_)) = &p {
+                    if !entry.custom.iter().any(|(b, c)| *b == k && c == custom) {
+                        entry.custom.push((k, custom.clone()));
+                    }
                 }
                 group_workers(&mut entry.groups, (k, p, fallback)).push(Arc::clone(w));
             }
@@ -846,8 +851,8 @@ impl RoutingSnapshot {
     /// Workers for `model_id` (card/alias or wildcard) matching `(wt, cm, rt)`, or `None` on a
     /// per-model snapshot built without [`Self::of_fleet`]. Where the workers' providers differ (a
     /// providerless worker's cards never count), keeps those `takes` accepts by effective provider,
-    /// plus providerless ones if `takes(None)`. Else, when not `takes(None)` and it accepts a named
-    /// provider listed for `model_id`, drops the cards naming a provider it refuses.
+    /// plus providerless ones if `takes(None)`. Else, when not `takes(None)` and it accepts a
+    /// provider listed for `model_id` (`Custom` included), drops cards naming one it refuses.
     pub fn eligible_for_model<'a, F: Fn(Option<&ProviderType>) -> bool + 'a>(
         &'a self,
         model_id: &str,
@@ -877,6 +882,10 @@ impl RoutingSnapshot {
                     super::NAMED_PROVIDERS
                         .iter()
                         .any(|p| mask & (1u8 << super::prov_slot(Some(p))) != 0 && f(Some(p)))
+                        || entry
+                            .into_iter()
+                            .flat_map(|e| &e.custom)
+                            .any(|(b, p)| ok(b.0, b.1) && f(Some(p)))
                 })
         });
         let by_id = entry.into_iter().flat_map(|e| &e.groups);
@@ -3102,6 +3111,33 @@ mod tests {
             setup_calls(4),
             "deciding whether the filter runs must not walk custom provider groups"
         );
+    }
+
+    #[test]
+    fn custom_provider_router_keeps_only_its_own_providerless_proxy_on_shared_model() {
+        let proxy = |url: &str, name: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .runtime_type(RuntimeType::External)
+                    .model(
+                        ModelCard::new("shared")
+                            .with_provider(ProviderType::Custom(name.to_owned())),
+                    )
+                    .build(),
+            )
+        };
+        let snap = RoutingSnapshot::of_fleet(Arc::from([
+            proxy("http://oci:8000", "oci"),
+            proxy("http://together:8000", "together"),
+        ]));
+        let oci = |p: Option<&ProviderType>| matches!(p, Some(ProviderType::Custom(name)) if name == "oci");
+        let mut urls: Vec<&str> = snap
+            .eligible_for_model("shared", (None, None, None), Some(oci))
+            .expect("fleet snapshot carries provider index")
+            .map(|w| w.url())
+            .collect();
+        urls.sort_unstable();
+        assert_eq!(urls, ["http://oci:8000"]);
     }
 
     #[test]
