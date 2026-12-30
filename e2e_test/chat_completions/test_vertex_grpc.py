@@ -2,9 +2,10 @@
 
 The method wraps a ``/v1/chat/completions`` request: its JSON goes in ``http_body`` and the
 answer comes back in ``google.api.HttpBody`` messages, one for an answer and one per server-sent
-event for ``"stream": true``. A call has the HTTP route's rules and answers, so the cases send the
-request over HTTP too and compare. The gateway writes the events of a gRPC worker's answer and
-relays those of an HTTP worker as the engine wrote them, so a class runs behind each.
+event for ``"stream": true``. A call has the HTTP route's rules and answers, so the answer and the
+refusal are compared with the same request over HTTP. A request that names no model gets the
+gateway's only model, a rule of the method's own. The gateway writes the events of a gRPC worker's
+answer and relays those of an HTTP worker as the engine wrote them, so a class runs behind each.
 
 The messages are written and read on the wire here: the method's request message is defined in
 ``google-cloud-aiplatform`` alone, and generated code for the others would have to match the
@@ -22,6 +23,7 @@ import json
 import grpc
 import httpx
 import pytest
+from infra import ConnectionMode, get_connection_mode_override
 
 _SERVICE = "/google.cloud.aiplatform.v1beta1.PredictionService"
 _ENDPOINT = b"projects/e2e/locations/local/endpoints/smg"
@@ -64,6 +66,8 @@ def _fields(message: bytes) -> dict[int, list]:
             value, at = _read_varint(message, at)
         elif key & 7 == 2:
             length, at = _read_varint(message, at)
+            if length > len(message) - at:
+                raise AssertionError(f"field {key >> 3} holds {length} bytes, the message fewer")
             value, at = message[at : at + length], at + length
         else:
             raise AssertionError(f"wire type {key & 7} in field {key >> 3}")
@@ -123,6 +127,8 @@ class _VertexChatBehavior:
         assert answer["model"] == expected["model"]
         assert answer["choices"][0]["message"]["role"] == "assistant"
         assert answer["choices"][0]["message"]["content"]
+        if mock_answers.active:
+            assert answer["choices"][0]["message"]["content"] == _ANSWER
         # The same prompt, rendered and counted alike.
         assert answer["usage"]["prompt_tokens"] == expected["usage"]["prompt_tokens"]
 
@@ -139,15 +145,23 @@ class _VertexChatBehavior:
         messages = _call(gateway, body)
 
         assert messages, "the call ended without a message"
-        assert all(content_type.startswith("text/event-stream") for content_type, _ in messages)
-        events = [data.decode() for _, data in messages if data.startswith(b"data:")]
-        for event in events:
-            assert event.endswith("\n\n"), repr(event)
-            assert "\n\n" not in event.rstrip("\r\n").replace("\r\n", "\n"), repr(event)
-        assert events[-1].strip() == "data: [DONE]"
+        events = []
+        for content_type, data in messages:
+            assert content_type.startswith("text/event-stream"), content_type
+            event = data.decode().replace("\r\n", "\n")
+            # One event a message, which its blank line ends; a keepalive is a comment alone.
+            assert event.endswith("\n\n") and "\n\n" not in event[:-2], repr(event)
+            if not all(line.startswith(":") for line in event[:-2].split("\n")):
+                events.append(event.strip())
+        assert events[-1] == "data: [DONE]" == messages[-1][1].decode().strip()
         chunks = [json.loads(event.removeprefix("data:")) for event in events[:-1]]
-        deltas = [chunk["choices"][0]["delta"] for chunk in chunks if chunk["choices"]]
-        assert "".join(delta.get("content") or "" for delta in deltas)
+        choices = [chunk["choices"][0] for chunk in chunks if chunk["choices"]]
+        text = "".join(choice["delta"].get("content") or "" for choice in choices)
+        assert text
+        reasons = [choice["finish_reason"] for choice in choices if choice.get("finish_reason")]
+        assert reasons and reasons[-1] in ("stop", "length"), reasons
+        if mock_answers.active:
+            assert text == _ANSWER
 
     def test_a_request_that_names_no_model_gets_the_only_one_served(
         self, setup_backend, mock_answers
@@ -177,6 +191,8 @@ class _VertexChatBehavior:
             _call(gateway, {"model": model, "messages": _QUESTION}, method="RawPredict")
 
         assert refused.value.code() == grpc.StatusCode.UNIMPLEMENTED
+        # A path the gateway does not route is a 404, which grpcio reads as UNIMPLEMENTED too.
+        assert refused.value.details() == "RawPredict is not served"
 
 
 @pytest.mark.engine("sglang", "vllm", "trtllm", "tokenspeed", "mock")
@@ -193,6 +209,10 @@ class TestVertexChatCompletions(_VertexChatBehavior):
 @pytest.mark.engine("sglang", "vllm", "mock")
 @pytest.mark.gpu(1)
 @pytest.mark.model("meta-llama/Llama-3.2-1B-Instruct", mock="RedHatAI/Llama-3.2-1B-Instruct-FP8")
+@pytest.mark.skipif(
+    get_connection_mode_override() not in (None, ConnectionMode.HTTP),
+    reason="an HTTP worker's events have no counterpart on another wire",
+)
 @pytest.mark.parametrize("setup_backend", ["http"], indirect=True)
 class TestVertexChatCompletionsHttpWorkers(_VertexChatBehavior):
     """Behind HTTP workers, whose events the gateway relays as the engine wrote them."""
