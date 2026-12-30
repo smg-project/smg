@@ -1078,7 +1078,7 @@ pub struct ChatTemplateParams<'a> {
     pub now: Option<DateTime<FixedOffset>>,
     /// Leave the final message open for the model to continue, as
     /// transformers' `continue_final_message` does: the conversation is
-    /// rendered with that message and cut right after its text. Not
+    /// rendered with that message and cut after its text or relocated calls. Not
     /// compatible with `add_generation_prompt`. Where the template cannot
     /// continue the message, its text follows the generation prompt instead
     /// (`ChatTemplateOutput::continued_final_message` says which happened),
@@ -5545,6 +5545,22 @@ fn cut_at_final_message(
     Ok(rendered)
 }
 
+/// Whether cutting `out` at its last `marker` keeps `text`: `probe` renders the same
+/// conversation with `sentinel` between `text` and `marker` (`tags = (marker, sentinel)`),
+/// and must equal `out` with `sentinel` right after `text` (whitespace aside) and `marker` behind.
+fn probe_relocated(out: &str, probe: &str, text: &str, tags: (&str, &str), marked: bool) -> bool {
+    let (tag, sentinel) = (tags.0.trim_end(), tags.1);
+    let Some(at) = probe.rfind(sentinel) else {
+        return false;
+    };
+    let (end, after) = (at + sentinel.len(), &probe[at + sentinel.len()..]);
+    let mid = out
+        .strip_prefix(probe[..at].trim_end_matches(python_isspace))
+        .and_then(|r| r.strip_suffix(after));
+    mid.is_some_and(|m| after.contains(tag) && m.chars().all(python_isspace))
+        && cut_at_final_message(probe[..end].to_string(), text, sentinel, marked).is_ok()
+}
+
 /// Render with the final message left open, following transformers'
 /// `continue_final_message`: mark the end of the message's text, render the
 /// whole conversation without a generation prompt, and cut at the marker.
@@ -5552,7 +5568,7 @@ fn cut_at_final_message(
 /// Where transformers raises instead (no text to continue, the template
 /// fails on the message, or the text never reaches the prompt, as with a
 /// template that renders no assistant turns), or would cut anywhere but
-/// right after the final message's text, the message is left out and
+/// after the final text (or its relocated calls), the message is left out and
 /// its text appended after the generation prompt, which is how every
 /// continued message rendered before. Speech-recognition prompts rely on
 /// this: their forced-language prefill follows a generation prompt the
@@ -5605,14 +5621,46 @@ pub(crate) fn continue_final_message(
                 .ok_or_else(|| anyhow!("the final message has no text to continue"))?;
             let mut tagged = last.clone();
             tag_final_message(&mut tagged, &marker)?;
+            let calls = last.get("tool_calls").and_then(JsonValue::as_array);
+            let has_calls = calls.is_some_and(|c| !c.is_empty());
             let params = ChatTemplateParams {
                 continue_final_message: false,
+                now: params.now.or_else(|| has_calls.then(render_instant)),
                 ..params
             };
             let mut tagged_messages = head.to_vec();
             tagged_messages.push(tagged);
-            let rendered = render(&tagged_messages, params)?;
-            cut_at_final_message(rendered, text, &marker, marked)
+            let rendered = render(&tagged_messages, ChatTemplateParams { ..params })?;
+            if !has_calls {
+                return cut_at_final_message(rendered, text, &marker, marked);
+            }
+            cut_at_final_message(rendered.clone(), text, &marker, marked).or_else(|err| {
+                if !rendered.contains(marker.trim_end()) {
+                    return Err(err);
+                }
+                // Case filters leave digits alone, and digits never spell the marker, so a
+                // template that splits at the marker keeps the sentinel.
+                const BASE: &str = "91730462";
+                let mut pad = 0;
+                for s in [rendered.as_str(), text] {
+                    for (i, _) in s.match_indices(BASE) {
+                        let tail = &s[i + BASE.len()..];
+                        pad = pad.max(tail.bytes().take_while(|&b| b == b'0').count() + 1);
+                    }
+                }
+                let sent = format!("{BASE}{}", "0".repeat(pad));
+                tagged_messages[head.len()] = last.clone();
+                tag_final_message(&mut tagged_messages[head.len()], &format!("{sent}{marker}"))?;
+                let probe = render(&tagged_messages, params)
+                    .inspect_err(|e| tracing::debug!(%e, "continuation probe failed"));
+                let ok = probe
+                    .is_ok_and(|p| probe_relocated(&rendered, &p, text, (&marker, &sent), marked));
+                if !ok {
+                    return Err(err);
+                }
+                // `probe_relocated` already verified the final text precedes the relocated marker.
+                cut_at_final_message(rendered, "", &marker, marked)
+            })
         })();
         match continued {
             Ok(prompt) => return Ok((prompt, true)),
@@ -6611,6 +6659,8 @@ pub struct ChatTemplateState {
     /// Whether the template writes a history tool call's `arguments` as the
     /// text the request sent (see [`Self::raw_tool_call_arguments`]).
     raw_tool_call_arguments: bool,
+    /// Refuses several calls in one message (`[absent, empty, nonempty]` tools; [`Self::refuses_several_calls`]).
+    one_call_a_message: [bool; 3],
     /// The `tool_use` template of a configuration that names its templates
     /// (see [`ConfigChatTemplates`]), rendered in place of the default one
     /// when the request declares tools, as the engine's chat utils render.
@@ -6696,6 +6746,7 @@ impl ChatTemplateState {
             developer_role_supported,
             root_role_supported,
             raw_tool_call_arguments: false,
+            one_call_a_message: [false; 3],
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -6915,6 +6966,7 @@ impl ChatTemplateState {
             developer_role_supported: true,
             root_role_supported: true,
             raw_tool_call_arguments: false,
+            one_call_a_message: [false; 3],
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -7526,6 +7578,7 @@ impl ChatTemplateState {
             developer_role_supported: self.developer_role_supported,
             root_role_supported: self.root_role_supported,
             raw_tool_call_arguments: self.raw_tool_call_arguments,
+            one_call_a_message: self.one_call_a_message,
             tool_use: None,
             output_len: RenderedLength::default(),
             processor: None,
@@ -8064,6 +8117,50 @@ impl ChatTemplateState {
         renders(serde_json::json!("{\"probe\": 1}")) && !renders(serde_json::json!({"probe": 1}))
     }
 
+    /// Whether the template selected for `tools` takes one call a message.
+    pub(crate) fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        let slot = tools.map_or(0, |n| 1 + usize::from(n > 0));
+        self.template_for_tools(tools.is_some()).one_call_a_message[slot]
+    }
+
+    /// Whether two calls render as two messages and fail as one with a refusal, for absent, empty,
+    /// and nonempty tool declarations.
+    fn refuses_several_calls(&self) -> [bool; 3] {
+        if self.env.is_none() {
+            return [false; 3];
+        }
+        let args = if self.raw_tool_call_arguments {
+            serde_json::json!("{\"probe\": 1}")
+        } else {
+            serde_json::json!({"probe": 1})
+        };
+        let (a, b) = ("callprob1", "callprob2"); // Mistral takes 9-char ids.
+        let tools = [a, b].map(|n| {
+            serde_json::json!({"type": "function", "function": {"name": n, "description": "probe",
+                "parameters": {"type": "object", "properties": {"probe": {"type": "integer"}}}}})
+        });
+        let user = serde_json::json!({"role": "user", "content": "probe"});
+        let call = |id| serde_json::json!({"id": id, "type": "function", "function": {"name": id, "arguments": args}});
+        let tool = |id| serde_json::json!({"role": "tool", "tool_call_id": id, "content": "probe"});
+        let turn = |calls: &[serde_json::Value]| serde_json::json!({"role": "assistant", "content": "", "tool_calls": calls});
+        let one = |id| turn(&[call(id)]);
+        let split = [user.clone(), one(a), tool(a), one(b), tool(b)];
+        // Probing `&grouped[..3]` (one result) rules out templates that only forbid adjacent tools.
+        let grouped = [user, turn(&[call(a), call(b)]), tool(a), tool(b)];
+        let run = |m, tools| {
+            let params = ChatTemplateParams {
+                tools,
+                ..Default::default()
+            };
+            self.apply(m, params)
+        };
+        [None, Some(&[][..]), Some(tools.as_slice())].map(|t| {
+            run(&split, t).is_ok()
+                && run(&grouped, t).is_err_and(|e| TemplateRefusal::is(&e))
+                && run(&grouped[..3], t).is_err_and(|e| TemplateRefusal::is(&e))
+        })
+    }
+
     /// Decide the thinking switch's default by the template's behaviour, not
     /// its source: one bare user turn with the generation prompt, rendered
     /// with the switch absent, on and off, at one instant (a template may
@@ -8202,14 +8299,15 @@ impl ChatTemplateState {
     }
 
     /// The answers read from the template's behaviour once its environment
-    /// is in place: how it writes a history tool call's arguments, the
-    /// thinking switch's key and its default where its renders say them
+    /// is in place: tool-call arguments, one call a message ([`Self::refuses_several_calls`]),
+    /// the thinking switch's key and its default where its renders say them
     /// (`boolean_toggle`: the default of the boolean switch the text names,
     /// see [`Self::rendered_thinking_key`]), and whether the prefill opens a
     /// `<think>` block the source walk missed (see
     /// [`Self::rendered_prefill_opens_think_block`]).
     fn settle_by_behaviour(&mut self, boolean_toggle: ThinkingToggle) {
         self.raw_tool_call_arguments = self.writes_tool_call_arguments_as_text();
+        self.one_call_a_message = self.refuses_several_calls();
         self.enable_thinking_alias = false;
         self.thinking_mode_words = false;
         if let Some(rendered) = self.rendered_thinking_key(boolean_toggle) {
