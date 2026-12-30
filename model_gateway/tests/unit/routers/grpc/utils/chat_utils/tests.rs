@@ -2745,6 +2745,36 @@ fn a_turn_of_several_calls_reaches_a_template_that_refuses_it_as_one_message_a_c
     )
     .unwrap_err();
     assert!(detached.contains("single tool-calls at once"), "{detached}");
+    // A second result for the same call outside the adjacent tool run also stays whole.
+    let repeated = render(
+        json!([
+            user,
+            turn(None),
+            result("a", json!("first")),
+            {"role": "user", "content": "more"},
+            result("a", json!("second"))
+        ]),
+        false,
+    )
+    .unwrap_err();
+    assert!(repeated.contains("single tool-calls at once"), "{repeated}");
+    // A later turn that reissues the same call id does not block splitting the earlier turn.
+    let reused = json!({"role": "assistant", "content": null, "tool_calls": [call("a", "e")]});
+    assert_eq!(
+        render(
+            json!([
+                user,
+                turn(None),
+                of_f,
+                of_g,
+                reused,
+                result("a", json!("reissued"))
+            ]),
+            false,
+        )
+        .unwrap(),
+        "<user><image>\nhi<call>f<tool>of f<call>g<tool>of g<call>e<tool>reissued"
+    );
     let one_call = json!({"role": "assistant", "content": null, "tool_calls": [call("x", "e")]});
     assert_eq!(
         render(

@@ -1390,44 +1390,44 @@ pub(crate) struct CallTurns {
     pub(crate) one_call_a_message: bool,
 }
 
-/// Whether `msgs` has a multi-call turn safe to split (no continued multi-call turn, tool media,
-/// or nonadjacent tool result of a multi-call turn).
+/// Whether `msgs` has a multi-call turn safe to split: no continued multi-call turn, no media in
+/// its tool run, and every result naming one of its ids (until reissued) lies directly behind it.
 pub(crate) fn can_split_by_template(msgs: &[Value], anchors: &[ControlSpan], cont: bool) -> bool {
     let is_media = |p: &Value| {
         p["type"]
             .as_str()
             .is_some_and(|t| modality_for_chat_part(t).is_some())
     };
-    let (mut several, mut adjacent, mut open, mut detached) =
-        (false, false, HashSet::new(), HashSet::new());
+    let (mut several, mut current, mut past) = (false, None::<&[Value]>, HashSet::new());
     for (i, v) in msgs.iter().enumerate() {
         if v["role"] == "tool" {
             let id = v["tool_call_id"].as_str();
-            if id.is_some_and(|id| detached.contains(id)) {
+            let has_media = || {
+                anchors.iter().any(|s| s.message == i)
+                    || v["content"]
+                        .as_array()
+                        .is_some_and(|ps| ps.iter().any(is_media))
+            };
+            if id.is_some_and(|id| past.contains(id)) || (current.is_some() && has_media()) {
                 return false;
-            }
-            if adjacent {
-                let media = v["content"]
-                    .as_array()
-                    .is_some_and(|ps| ps.iter().any(is_media));
-                if media || anchors.iter().any(|s| s.message == i) {
-                    return false;
-                }
-                if let Some(id) = id {
-                    open.remove(id);
-                }
             }
             continue;
         }
-        detached.extend(open.drain());
-        let calls = (v["role"] == "assistant")
-            .then(|| v["tool_calls"].as_array().filter(|c| c.len() > 1))
-            .flatten();
-        adjacent = calls.is_some();
-        several |= adjacent;
-        open.extend(calls.into_iter().flatten().filter_map(|c| c["id"].as_str()));
+        if let Some(prev) = current.take() {
+            past.extend(prev.iter().filter_map(|c| c["id"].as_str()));
+        }
+        if v["role"] == "assistant" {
+            let calls = v["tool_calls"].as_array().map_or(&[][..], Vec::as_slice);
+            for id in calls.iter().filter_map(|c| c["id"].as_str()) {
+                past.remove(id);
+            }
+            if calls.len() > 1 {
+                several = true;
+                current = Some(calls);
+            }
+        }
     }
-    several && !(cont && adjacent && msgs.last().is_some_and(|v| v["role"] == "assistant"))
+    several && !(cont && current.is_some() && msgs.last().is_some_and(|v| v["role"] == "assistant"))
 }
 
 type SplitIndexMap = Option<Vec<Option<usize>>>;
