@@ -9,9 +9,10 @@ use smg_worker::{
 
 use super::{
     Generations, LoadTotals, MemoryStore, Metrics, ProbeTotals, Scraped, StoreStats,
-    MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL, POLICY_SHADOW_DECISIONS_HELP,
-    POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS, REPLICATION_RESTORES_ASKED_TOTAL,
-    REPLICATION_SYNCED, SPEC_APPLY_TOTAL, SPEC_GENERATION, START_TIME_SECONDS, STATE,
+    LEASE_TAKEOVERS_TOTAL, MEMBERS_OUTSIDE_LIST, POLICY_FAULTS_HELP, POLICY_FAULTS_TOTAL,
+    POLICY_SHADOW_DECISIONS_HELP, POLICY_SHADOW_DECISIONS_TOTAL, REPLICATION_LAG_SECONDS,
+    REPLICATION_OFF, REPLICATION_RESTORES_ASKED_TOTAL, REPLICATION_SYNCED, SPEC_APPLY_TOTAL,
+    SPEC_FILE_DIFFERS, SPEC_FILE_FAULT, SPEC_GENERATION, START_TIME_SECONDS, STATE,
     WORKER_HEALTH_CHECKS_TOTAL,
 };
 use crate::{
@@ -24,8 +25,6 @@ use crate::{
     store::EngineFaults,
 };
 
-/// The store's counts alone, for a case that reads no member outside a
-/// list. No scrape is built so: the gauge is never rendered unread.
 impl From<StoreStats> for Scraped<'_> {
     fn from(store: StoreStats) -> Self {
         Self {
@@ -36,9 +35,18 @@ impl From<StoreStats> for Scraped<'_> {
 }
 
 impl Metrics {
-    /// Whether the spec series are bound, as a case reads it.
     pub(in crate::service::controller) fn spec_bound(&self) -> bool {
         self.spec.get().is_some()
+    }
+
+    pub(in crate::service::controller) fn replication_off_line(&self) -> Option<String> {
+        let rendered = self.render(
+            || State::Starting,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        line(&rendered, REPLICATION_OFF, "")
     }
 }
 
@@ -116,9 +124,6 @@ fn two_scrapes_across_a_change_of_role_each_render_one_state() {
     let stats = LoadTotals::default();
     let inside = Arc::new(AtomicBool::new(false));
     let (sampling, sampled) = mpsc::channel();
-    // The first scrape stays inside its sample while the second begins,
-    // and the role changes between the two. It runs on a thread the
-    // case does not wait for without a bound.
     let first = thread::spawn({
         let (metrics, inside) = (Arc::clone(&metrics), Arc::clone(&inside));
         move || {
@@ -136,7 +141,6 @@ fn two_scrapes_across_a_change_of_role_each_render_one_state() {
             )
         }
     });
-    // A scrape that blocks before its sample fails the case by name.
     sampled
         .recv_timeout(Duration::from_secs(20))
         .expect("the first scrape samples within 20 s");
@@ -174,11 +178,88 @@ fn two_scrapes_across_a_change_of_role_each_render_one_state() {
     }
 }
 
-/// Every load series renders the number the load monitor's one read
-/// states for it, each mode and each reason under its own label, and
-/// the overload flips render the registry's count of its edges. Every
-/// number of the read is another, so a series that took a neighbour's
-/// would read wrong.
+#[tokio::test]
+async fn a_scrape_leaves_health_free_and_keeps_its_turn_after_disconnect() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+        thread,
+    };
+
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use parking_lot::Mutex;
+    use tokio::sync::oneshot;
+    use tower::ServiceExt;
+
+    use crate::service::controller::{
+        admin::{router, Admin},
+        readiness::tests::fenced,
+    };
+
+    let runtime = thread::current().id();
+    let (entered, started) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    let first = Mutex::new(Some((entered, resume)));
+    let (_elector, _phase, _steps, readiness) = fenced();
+    let app = router(Admin {
+        readiness,
+        metrics: Arc::new(Metrics::new()),
+        loads: Arc::new(LoadTotals::default),
+        decides: Arc::default(),
+        store: Arc::new(MemoryStore::new()),
+        outside: Arc::new(move || {
+            assert_ne!(
+                thread::current().id(),
+                runtime,
+                "render on the runtime thread"
+            );
+            if let Some((entered, resume)) = first.lock().take() {
+                entered.send(()).expect("the scrape started");
+                let _ = resume.blocking_recv();
+            }
+            [0; 2]
+        }),
+    });
+    let get = |path: &str| {
+        app.clone()
+            .oneshot(Request::get(path).body(Body::empty()).expect("a request"))
+    };
+    tokio::select! {
+        _ = get("/metrics") => panic!("the first render should still be waiting"),
+        result = started => result.expect("the first render entered"),
+    }
+    assert_eq!(
+        get("/health").await.expect("health").status(),
+        StatusCode::OK
+    );
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut waiting = Vec::new();
+    for _ in 0..32 {
+        let mut next = Box::pin(get("/metrics"));
+        assert!(next.as_mut().poll(&mut cx).is_pending());
+        waiting.push(next);
+    }
+    let mut extra = Box::pin(get("/metrics"));
+    let Poll::Ready(response) = extra.as_mut().poll(&mut cx) else {
+        panic!("a full scrape queue must refuse the next request");
+    };
+    assert_eq!(
+        response.expect("busy").status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(waiting);
+    let mut next = Box::pin(get("/metrics"));
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    release
+        .send(())
+        .expect("the first render still holds its turn");
+    assert_eq!(next.await.expect("next scrape").status(), StatusCode::OK);
+}
+
 #[test]
 fn the_load_counters_render_the_monitors_counts() {
     let metrics = Metrics::new();
@@ -243,9 +324,6 @@ fn the_load_counters_render_the_monitors_counts() {
     }
 }
 
-/// A worker type and result join the render at their first probe, and
-/// their number only grows. The load counters beside them stand at 0 from
-/// the start.
 #[test]
 fn a_probes_series_joins_the_render_at_its_first_count_and_only_grows() {
     let metrics = Metrics::new();
@@ -295,10 +373,6 @@ fn a_probes_series_joins_the_render_at_its_first_count_and_only_grows() {
     );
 }
 
-/// The series is the worker crate's own to the letter: its name, its
-/// description, its type and its labels in their order. The case holds
-/// the render against that crate's own write of each worker type and
-/// result, on a recorder of the case's.
 #[test]
 fn the_probes_series_reads_as_the_worker_crates_own_write() {
     let recorder = PrometheusBuilder::new().build_recorder();
@@ -342,8 +416,6 @@ fn the_probes_series_reads_as_the_worker_crates_own_write() {
 
 #[test]
 fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
-    use std::sync::atomic::Ordering;
-
     let metrics = Metrics::new();
     let counts = DecideStats::default();
     let rendered = metrics.render(
@@ -352,7 +424,6 @@ fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
         &counts,
         StoreStats::default,
     );
-    // Every series stands at zero from the first scrape, by its labels.
     for (series, labels) in [
         (
             "decide_busy_total",
@@ -384,38 +455,13 @@ fn the_decide_counters_render_the_deciders_and_the_streams_counts() {
         ("decide_budget_outlasted_total", &[String::new()][..]),
     ] {
         for labels in labels {
-            // A whole line of the scrape, as each count's below.
             let line = format!("smg_grand_central_{series}{labels} 0");
             let whole = rendered.lines().any(|found| found == line);
             assert!(whole, "{line}\n{rendered}");
         }
     }
 
-    // Each count under its own series and label, none under another's.
-    let all = counts.busy.iter().chain([
-        &counts.faults,
-        &counts.pair_sides,
-        &counts.texts,
-        &counts.gone,
-        &counts.dropped_full,
-        &counts.dropped_gone,
-        &counts.outlasted,
-        &counts.unleased,
-        &counts.awaited,
-        &counts.again[0],
-        &counts.again[1],
-        &counts.no_member,
-    ]);
-    for (count, value) in all.zip(1..) {
-        count.store(value, Ordering::Relaxed);
-    }
-    // The two counts kept in parts are read as the sums of their
-    // deciders' parts.
-    let (first, fourth) = (counts.part(0), counts.part(3));
-    first.undialed.store(14, Ordering::Relaxed);
-    fourth.undialed.store(17, Ordering::Relaxed);
-    first.hashes_cut.store(20, Ordering::Relaxed);
-    fourth.hashes_cut.store(22, Ordering::Relaxed);
+    counts.set_distinct_counts();
     let rendered = metrics.render(
         || State::Starting,
         &LoadTotals::default(),
@@ -476,6 +522,7 @@ fn the_stores_counts_render_by_list_from_each_scrapes_own_read() {
             engine_faults: EngineFaults::default(),
         },
         outside: [2, 5],
+        list_unproven: false,
         shadows: None,
     };
     let rendered = metrics.render(
@@ -494,7 +541,6 @@ fn the_stores_counts_render_by_list_from_each_scrapes_own_read() {
     );
     assert!(rendered.contains("smg_grand_central_lifecycle_faults_total 4"));
 
-    // The count outside a list falls once a generation names the member.
     let rendered = metrics.render(
         || State::Leader,
         &LoadTotals::default(),
@@ -507,11 +553,6 @@ fn the_stores_counts_render_by_list_from_each_scrapes_own_read() {
     );
 }
 
-/// The panics the store's engine held render as the engine's
-/// family, a series a kind, each at zero from the first scrape. Each is
-/// set to its count as its scrape's read answers it, under its own kind.
-/// The store's counts never fall. Were a read to answer less, the series
-/// would stay where it stood: a scraper reads a fall as a restart.
 #[test]
 fn the_panics_the_stores_engine_held_render_by_kind_and_never_fall() {
     let metrics = Metrics::new();
@@ -552,7 +593,6 @@ fn the_panics_the_stores_engine_held_render_by_kind_and_never_fall() {
     );
     assert_eq!(scraped([4, 2, 5]), [4, 2, 5]);
     assert_eq!(scraped([0, 0, 0]), [4, 2, 5]);
-    // The older series are not this family's: neither moved.
     let rendered = metrics.render(
         || State::Leader,
         &LoadTotals::default(),
@@ -582,9 +622,6 @@ fn the_start_time_is_set_once_at_construction() {
     assert!(start > 1.7e9, "seconds since the epoch, read {start}");
 }
 
-/// A controller with no spec source renders no spec series. Once one is
-/// bound, every render reads the generation and the apply counter by
-/// result as they stand at that render.
 #[test]
 fn the_spec_series_render_once_a_source_is_bound() {
     use crate::{
@@ -626,6 +663,7 @@ fn the_spec_series_render_once_a_source_is_bound() {
                 "no line {line:?} in {rendered}"
             );
         }
+        assert!(!rendered.contains("spec_store_refused"), "{rendered}");
     };
     series(0, 0, 0);
     generations
@@ -644,15 +682,159 @@ fn the_spec_series_render_once_a_source_is_bound() {
 }
 
 #[test]
+fn a_scrape_tells_whether_this_replicas_spec_file_differs_from_its_leaders() {
+    use crate::{
+        service::controller::policy::generations::{
+            tests::{LEAST_LOAD, RANDOM},
+            Format,
+        },
+        stages::StageRegistry,
+    };
+
+    let scraped = |metrics: &Metrics, state: State| {
+        let sample = || Sample {
+            state,
+            leads: state == State::Leader,
+            lag: None,
+            synced: state == State::Follower,
+            restores: 0,
+            takeovers: [0; 2],
+        };
+        let rendered = metrics.render(
+            sample,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        line(&rendered, SPEC_FILE_DIFFERS, "")
+    };
+    let door = |store| {
+        Arc::new(Generations::new(
+            Arc::new(store),
+            Arc::new(StageRegistry::builtin()),
+        ))
+    };
+    let (leader, standby) = (door(MemoryStore::new()), door(MemoryStore::new()));
+    let metrics = Metrics::new();
+    metrics.spec(Arc::clone(&standby));
+    standby.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+    leader
+        .apply(RANDOM.into(), Format::Yaml)
+        .expect("a valid document");
+    let told = leader.standing_sent();
+    standby
+        .following(&told)
+        .expect("above its own")
+        .land(None)
+        .expect("it lands");
+    standby.streams_under(1);
+    let read = |differs: u8| Some(format!("{SPEC_FILE_DIFFERS} {differs}"));
+    assert_eq!(scraped(&metrics, State::Follower), read(1));
+    assert_eq!(
+        scraped(&metrics, State::Leader),
+        read(0),
+        "a scrape that sampled a leader"
+    );
+}
+
+#[test]
+fn a_scrape_tells_whether_this_replicas_spec_file_is_broken() {
+    use crate::{
+        service::controller::policy::generations::{tests::LEAST_LOAD, Format},
+        stages::StageRegistry,
+    };
+
+    let door = Arc::new(Generations::new(
+        Arc::new(MemoryStore::new()),
+        Arc::new(StageRegistry::builtin()),
+    ));
+    let metrics = Metrics::new();
+    metrics.spec(Arc::clone(&door));
+    let read = || {
+        let sample = || Sample {
+            state: State::Follower,
+            leads: false,
+            lag: None,
+            synced: false,
+            restores: 0,
+            takeovers: [0; 2],
+        };
+        let (loads, decides) = (LoadTotals::default(), DecideStats::default());
+        let rendered = metrics.render(sample, &loads, &decides, StoreStats::default);
+        line(&rendered, SPEC_FILE_FAULT, "")
+    };
+    let reads = |fault: u8| Some(format!("{SPEC_FILE_FAULT} {fault}"));
+    assert_eq!(read(), reads(0), "no spec file");
+    door.start_with(LEAST_LOAD.into(), Format::Yaml)
+        .expect("a valid document");
+    assert_eq!(read(), reads(0));
+    for broken in [None, Some(&b"{ no policy"[..])] {
+        door.shown(broken, Format::Yaml);
+        assert_eq!(read(), reads(1), "{broken:?}");
+        door.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+        assert_eq!(read(), reads(0), "put right");
+    }
+}
+
+#[test]
+fn a_standby_at_the_last_number_tells_a_file_that_differs() {
+    use crate::{
+        service::controller::policy::generations::{
+            tests::{with_line, LEAST_LOAD, RANDOM},
+            Format,
+        },
+        stages::StageRegistry,
+    };
+
+    let door = || {
+        Arc::new(Generations::new(
+            Arc::new(MemoryStore::new()),
+            Arc::new(StageRegistry::builtin()),
+        ))
+    };
+    let (leader, standby) = (door(), door());
+    let metrics = Metrics::new();
+    metrics.spec(Arc::clone(&standby));
+    leader
+        .apply(with_line(RANDOM, u64::MAX), Format::Yaml)
+        .expect("a valid document");
+    let told = leader.standing_sent();
+    standby
+        .following(&told)
+        .expect("above its own")
+        .land(None)
+        .expect("it lands");
+    standby.streams_under(1);
+    standby.shown(Some(LEAST_LOAD.as_bytes()), Format::Yaml);
+    let rendered = metrics.render(
+        || Sample {
+            state: State::Follower,
+            leads: false,
+            lag: None,
+            synced: true,
+            restores: 0,
+            takeovers: [0; 2],
+        },
+        &LoadTotals::default(),
+        &DecideStats::default(),
+        StoreStats::default,
+    );
+    let differs = Some(format!("{SPEC_FILE_DIFFERS} 1"));
+    assert_eq!(line(&rendered, SPEC_FILE_DIFFERS, ""), differs);
+}
+
+#[test]
 fn a_scrape_tells_the_standbys_sync_and_its_lag_from_one_sample() {
     let metrics = Metrics::new();
     let scrape = |state, lag, synced| {
         let rendered = metrics.render(
             || Sample {
                 state,
+                leads: state == State::Leader,
                 lag,
                 synced,
                 restores: 0,
+                takeovers: [0; 2],
             },
             &LoadTotals::default(),
             &DecideStats::default(),
@@ -669,17 +851,14 @@ fn a_scrape_tells_the_standbys_sync_and_its_lag_from_one_sample() {
             Some(format!("smg_grand_central_replication_lag_seconds {lag}")),
         )
     };
-    // A follower a second and a half behind its leader, and synced.
     assert_eq!(
         scrape(State::Follower, Some(Duration::from_millis(1500)), true),
         read("1", "1.5")
     );
-    // Its stream fell silent: the lag grows and the sync is gone.
     assert_eq!(
         scrape(State::Syncing, Some(Duration::from_secs(40)), false),
         read("0", "40")
     );
-    // A leader follows nobody: both read zero, as before any frame.
     let rendered = metrics.render(
         || State::Leader,
         &LoadTotals::default(),
@@ -695,6 +874,24 @@ fn a_scrape_tells_the_standbys_sync_and_its_lag_from_one_sample() {
     );
     assert!(rendered.contains("# HELP smg_grand_central_replication_synced "));
     assert!(rendered.contains("# HELP smg_grand_central_replication_lag_seconds "));
+}
+
+#[test]
+fn a_scrape_tells_whether_this_replica_copies_nothing_from_a_leader() {
+    let metrics = Metrics::new();
+    let read = |off: &str| Some(format!("smg_grand_central_replication_off {off}"));
+    metrics.replication_off(true);
+    assert_eq!(metrics.replication_off_line(), read("1"));
+    let rendered = metrics.render(
+        || State::Leader,
+        &LoadTotals::default(),
+        &DecideStats::default(),
+        StoreStats::default,
+    );
+    assert_eq!(line(&rendered, REPLICATION_OFF, ""), read("1"));
+    assert!(rendered.contains("# HELP smg_grand_central_replication_off "));
+    metrics.replication_off(false);
+    assert_eq!(metrics.replication_off_line(), read("0"));
 }
 
 #[test]
@@ -717,10 +914,9 @@ fn a_scrape_tells_the_restores_this_replica_asked_of_its_leader() {
             "smg_grand_central_replication_restores_asked_total {asked}"
         ))
     };
-    // The series is there before any ask.
     assert_eq!(scrape(0), read(0));
-    // A scrape tells the standby's own count: it is set, never added.
     assert_eq!(scrape(2), read(2));
+    // A scrape sets the count, never adds to it: a second reads the same.
     assert_eq!(scrape(2), read(2));
     assert_eq!(scrape(3), read(3));
     let rendered = metrics.render(
@@ -732,21 +928,48 @@ fn a_scrape_tells_the_restores_this_replica_asked_of_its_leader() {
     assert!(rendered.contains("# TYPE smg_grand_central_replication_restores_asked_total counter"));
 }
 
-/// The `random` preset as generation `generation`, with a twin of its
-/// profile named as its binding's shadow.
+#[test]
+fn a_scrape_tells_the_lease_takeovers_by_whether_the_standby_was_synced() {
+    let metrics = Metrics::new();
+    let scrape = |takeovers| {
+        let rendered = metrics.render(
+            || Sample {
+                takeovers,
+                ..Sample::from(State::Leader)
+            },
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        );
+        ["false", "true"].map(|synced| {
+            line(
+                &rendered,
+                LEASE_TAKEOVERS_TOTAL,
+                &format!("synced=\"{synced}\""),
+            )
+        })
+    };
+    let read = |synced: &str, count: u64| {
+        Some(format!(
+            "smg_grand_central_lease_takeovers_total{{synced=\"{synced}\"}} {count}"
+        ))
+    };
+    assert_eq!(scrape([0, 0]), [read("false", 0), read("true", 0)]);
+    assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
+    // A scrape sets the count, never adds to it: a second reads the same.
+    assert_eq!(scrape([2, 1]), [read("false", 2), read("true", 1)]);
+}
+
 pub(in crate::service::controller) fn shadowed(generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::preset("random").expect("a preset of this build");
     let twin = document.profiles.values().next().cloned();
     let twin = twin.expect("the preset's profile");
     document.profiles.insert("twin".into(), twin);
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("twin".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("twin".into()));
     document.generation = generation;
     AppliedSpec::validate(&document).expect("the document validates")
 }
 
-/// Counts `times` shadow decisions of `kind` beside single requests of
-/// the first binding, under the document `store` holds: what a deciding
-/// thread counts behind a decision whose lease it filed.
 pub(in crate::service::controller) fn count_shadows(
     store: &MemoryStore,
     kind: ShadowKind,
@@ -764,10 +987,6 @@ pub(in crate::service::controller) fn count_shadows(
     });
 }
 
-/// One scrape of `metrics` over `store`'s engine: its text, and the shadow
-/// series of the first binding's single requests in the order of the
-/// kinds, `None` for a kind that has no series. The series are read by the
-/// text a gateway's endpoint shows them under.
 fn shadow_series(metrics: &Metrics, store: &MemoryStore) -> (String, [Option<u64>; 4]) {
     let rendered = metrics.render(
         || State::Leader,
@@ -780,7 +999,7 @@ fn shadow_series(metrics: &Metrics, store: &MemoryStore) -> (String, [Option<u64
     );
     let kinds = ["agreed", "other-target", "other-outcome", "skipped"].map(|kind| {
         let series = format!(
-            "smg_policy_shadow_decisions_total{{binding=\"0\",side=\"single\",kind=\"{kind}\"}} "
+            "smg_policy_compare_decisions_total{{binding=\"0\",side=\"single\",kind=\"{kind}\"}} "
         );
         let line = rendered.lines().find(|line| line.starts_with(&series))?;
         line.rsplit(' ').next()?.parse().ok()
@@ -788,14 +1007,6 @@ fn shadow_series(metrics: &Metrics, store: &MemoryStore) -> (String, [Option<u64
     (rendered, kinds)
 }
 
-/// A served controller's shadow decisions render as the family a gateway
-/// that embeds the engine publishes: its name, its labels and their
-/// texts, and the engine's description. A document that names no shadow
-/// has no series. Each kind of a binding that names one has its series
-/// from the first scrape under its document, at zero. A scrape adds what
-/// each count grew by since the scrape before, and one with nothing
-/// counted between adds nothing. A scrape that reads no store's engine
-/// leaves the series where they stood.
 #[test]
 fn a_served_controllers_shadow_decisions_render_as_the_engines_family() {
     let (metrics, store) = (Metrics::new(), MemoryStore::new());
@@ -805,20 +1016,21 @@ fn a_served_controllers_shadow_decisions_render_as_the_engines_family() {
     store.apply(unshadowed).expect("above the unbound start");
     let (rendered, kinds) = shadow_series(&metrics, &store);
     assert_eq!(kinds, [None; 4], "no binding names a shadow");
-    assert!(!rendered.contains("smg_policy_shadow_decisions_total{"));
+    assert!(!rendered.contains("smg_policy_compare_decisions_total{"));
 
     store.apply(shadowed(2)).expect("a later generation");
     let (rendered, kinds) = shadow_series(&metrics, &store);
     assert_eq!(kinds, [Some(0); 4], "a zero series from the first scrape");
     assert_eq!(
         POLICY_SHADOW_DECISIONS_TOTAL,
-        "smg_policy_shadow_decisions_total"
+        "smg_policy_compare_decisions_total"
     );
-    let help = format!("# HELP smg_policy_shadow_decisions_total {POLICY_SHADOW_DECISIONS_HELP}\n");
+    let help =
+        format!("# HELP smg_policy_compare_decisions_total {POLICY_SHADOW_DECISIONS_HELP}\n");
     assert!(rendered.contains(&help), "{rendered}");
-    assert!(rendered.contains("# TYPE smg_policy_shadow_decisions_total counter"));
+    assert!(rendered.contains("# TYPE smg_policy_compare_decisions_total counter"));
     let series = |rendered: &str| {
-        let family = |line: &&str| line.starts_with("smg_policy_shadow_decisions_total{");
+        let family = |line: &&str| line.starts_with("smg_policy_compare_decisions_total{");
         rendered.lines().filter(family).count()
     };
     assert_eq!(series(&rendered), 4, "one side of one binding");
@@ -843,17 +1055,10 @@ fn a_served_controllers_shadow_decisions_render_as_the_engines_family() {
     );
     assert_eq!(series(&rendered), 4, "the series stand");
     let skipped =
-        "smg_policy_shadow_decisions_total{binding=\"0\",side=\"single\",kind=\"skipped\"} 2";
+        "smg_policy_compare_decisions_total{binding=\"0\",side=\"single\",kind=\"skipped\"} 2";
     assert!(rendered.contains(skipped), "{rendered}");
 }
 
-/// A policy document put in force later starts its shadow counts at zero.
-/// The series never fall: at the first scrape under the new document they
-/// stand where they stood. A count of the new document is added whole,
-/// though it reads under the one the scrape before read of the old
-/// document. What the old document counted behind its last scrape is in
-/// no series. Two controllers' recorders in one process keep their own
-/// series.
 #[test]
 fn a_shadow_count_under_a_later_document_is_added_whole_and_no_series_falls() {
     let (metrics, store) = (Metrics::new(), MemoryStore::new());
@@ -882,9 +1087,6 @@ fn a_shadow_count_under_a_later_document_is_added_whole_and_no_series_falls() {
     );
 }
 
-/// The engine in a host's own process writes the controller's two names
-/// of the spec it runs, each family once: the names are held one here,
-/// where the controller declares its own.
 #[test]
 fn an_engine_in_its_hosts_own_process_writes_the_controllers_two_names() {
     use crate::{engine::InProcess, stages::registry::StageRegistry};
@@ -901,3 +1103,1094 @@ fn an_engine_in_its_hosts_own_process_writes_the_controllers_two_names() {
         assert_eq!(page.matches(&head).count(), 1, "{head}: {page}");
     }
 }
+
+mod worker_loads {
+    use std::{collections::BTreeSet, fmt::Display, sync::Arc, time::Duration};
+
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use smg_worker::{
+        common_proto::EngineLoad,
+        identity::basic::Worker,
+        load::{
+            monitor::poll_group_once_for_test,
+            state::{one_rank_load_reqs_only, LoadSnapshot},
+        },
+        metrics::writers::{describe_series, registered_engine_role, Metrics as WorkerSeries},
+        model_card::ModelCard,
+        registry::WorkerRegistry,
+        runtime::StallReason,
+        test_support::BasicWorkerBuilder,
+        worker::{
+            ConnectionMode, SchedulerLoadSnapshot, WorkerGroupKey, WorkerLoadResponse,
+            WorkerStatus, WorkerType,
+        },
+        UNKNOWN_MODEL_ID,
+    };
+    use tokio::{sync::watch, time::Instant};
+
+    use super::super::{
+        HeldLoads, Metrics, ENGINE_CACHE_HIT_RATE, ENGINE_KV_CAPACITY_TOKENS,
+        ENGINE_RUNNING_REQUESTS, ENGINE_TOKEN_USAGE, ENGINE_WAITING_REQUESTS, WORKERS_OVERLOADED,
+    };
+    use crate::{
+        service::controller::{decision_slots::DecideStats, metrics::LoadTotals, readiness::State},
+        store::StoreStats,
+        worker_host::{load_monitor, Members, Objects},
+    };
+
+    fn worker(url: &str, worker_type: WorkerType, models: &[&str]) -> Arc<dyn Worker> {
+        let cards = models
+            .iter()
+            .copied()
+            .map(ModelCard::new)
+            .collect::<Vec<_>>();
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .worker_type(worker_type)
+                .models(cards)
+                .build(),
+        )
+    }
+
+    fn report(running: i32, waiting: i32) -> WorkerLoadResponse {
+        let mut report = one_rank_load_reqs_only(waiting, 0.5, 1.0);
+        report.loads[0].num_running_reqs = running;
+        report
+    }
+
+    fn snapshot(
+        registry: &WorkerRegistry<Members>,
+        reports: Vec<(String, WorkerLoadResponse)>,
+    ) -> Arc<LoadSnapshot> {
+        LoadSnapshot::from_loads_with_sources_for_test(reports, |url| registry.get_by_url(url))
+    }
+
+    fn page(workers: Vec<Arc<dyn Worker>>, reports: Vec<(String, WorkerLoadResponse)>) -> String {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        for worker in workers {
+            registry.register(worker).expect("distinct worker URL");
+        }
+        scrape(&metrics_for(&registry, snapshot(&registry, reports)))
+    }
+
+    fn metrics_for(registry: &Arc<WorkerRegistry<Members>>, loads: Arc<LoadSnapshot>) -> Metrics {
+        let metrics = Metrics::new();
+        metrics.worker_loads(Arc::clone(registry), watch::channel(loads).1);
+        metrics
+    }
+
+    fn scrape(metrics: &Metrics) -> String {
+        metrics.render(
+            || State::Leader,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        )
+    }
+
+    const FAMILIES: [&str; 6] = [
+        ENGINE_CACHE_HIT_RATE,
+        ENGINE_KV_CAPACITY_TOKENS,
+        ENGINE_RUNNING_REQUESTS,
+        ENGINE_TOKEN_USAGE,
+        ENGINE_WAITING_REQUESTS,
+        WORKERS_OVERLOADED,
+    ];
+
+    fn samples(page: &str) -> Vec<&str> {
+        let mut lines: Vec<_> = page
+            .lines()
+            .filter(|line| FAMILIES.iter().any(|&name| line.starts_with(name)))
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    #[test]
+    fn the_page_shows_each_workers_running_and_waiting_counts_and_the_overloaded_count() {
+        let (calm, busy) = (
+            worker("http://w:1", WorkerType::Regular, &["m"]),
+            worker("http://w:2", WorkerType::Decode, &["m"]),
+        );
+        busy.set_overloaded(true);
+        let loads = vec![
+            ("http://w:1".to_owned(), report(3, 1)),
+            ("http://w:2".to_owned(), report(9, 40)),
+        ];
+        let rendered = page(vec![calm, busy], loads);
+        assert_eq!(
+            rendered
+                .matches("# TYPE smg_grand_central_decide_seconds histogram\n")
+                .count(),
+            1
+        );
+        assert_eq!(
+            samples(&rendered),
+            [
+                r#"smg_engine_cache_hit_rate{worker="http://w:1",model="m",dp_rank="0",role="null"} 0"#,
+                r#"smg_engine_cache_hit_rate{worker="http://w:2",model="m",dp_rank="0",role="decode"} 0"#,
+                r#"smg_engine_running_requests{worker="http://w:1",model="m",dp_rank="0",role="null"} 3"#,
+                r#"smg_engine_running_requests{worker="http://w:2",model="m",dp_rank="0",role="decode"} 9"#,
+                r#"smg_engine_token_usage{worker="http://w:1",model="m",dp_rank="0",role="null"} 0.5"#,
+                r#"smg_engine_token_usage{worker="http://w:2",model="m",dp_rank="0",role="decode"} 0.5"#,
+                r#"smg_engine_waiting_requests{worker="http://w:1",model="m",dp_rank="0",role="null"} 1"#,
+                r#"smg_engine_waiting_requests{worker="http://w:2",model="m",dp_rank="0",role="decode"} 40"#,
+                r#"smg_workers_overloaded{model="m"} 1"#,
+            ]
+        );
+    }
+
+    fn requests<T: Display>(
+        address: &str,
+        model: &str,
+        rank: i32,
+        running: T,
+        waiting: T,
+    ) -> [String; 4] {
+        rank_series(address, model, rank, running, waiting, 0.5, 0)
+    }
+
+    fn rank_series<R: Display, W: Display, U: Display, H: Display>(
+        address: &str,
+        model: &str,
+        rank: i32,
+        running: R,
+        waiting: W,
+        token_usage: U,
+        cache_hit_rate: H,
+    ) -> [String; 4] {
+        let labels = format!(r#"worker="{address}",model="{model}",dp_rank="{rank}",role="null""#);
+        [
+            format!("smg_engine_cache_hit_rate{{{labels}}} {cache_hit_rate}"),
+            format!("smg_engine_running_requests{{{labels}}} {running}"),
+            format!("smg_engine_token_usage{{{labels}}} {token_usage}"),
+            format!("smg_engine_waiting_requests{{{labels}}} {waiting}"),
+        ]
+    }
+
+    fn ready_worker(url: &str, model: &str) -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .model(ModelCard::new(model))
+                .connection_mode(ConnectionMode::Grpc)
+                .status(WorkerStatus::Ready)
+                .build(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_replacement_at_the_same_url_inherits_neither_live_nor_kept_requests() {
+        const URL: &str = "grpc://replacement:1";
+        let interval = Duration::from_secs(1);
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let monitor = load_monitor(&Arc::new(Objects::new(Arc::clone(&registry))), interval);
+        let old = ready_worker(URL, "old");
+        let id = registry.register(Arc::clone(&old)).expect("registered");
+        let received = Instant::now().into_std();
+        let record = EngineLoad {
+            running_requests: 3,
+            waiting_requests: 2,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&old, 0, &record, received);
+        monitor.flush_pushed_for_test();
+        let live = metrics_for(&registry, monitor.load_snapshot());
+        let current = Metrics::new();
+        current.worker_loads(Arc::clone(&registry), monitor.subscribe());
+        assert!(monitor.load_snapshot().get(URL).is_some());
+        let group = WorkerGroupKey {
+            model_id: "old".into(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        poll_group_once_for_test(&monitor, &group, interval, received + 2 * interval).await;
+        assert!(monitor.load_snapshot().get(URL).is_none());
+        let mut expected = Vec::from(rank_series(URL, "old", 0, 3, 2, 0, 0));
+        expected.push(r#"smg_workers_overloaded{model="old"} 0"#.to_owned());
+        expected.sort_unstable();
+        for metrics in [&live, &current] {
+            assert_eq!(samples(&scrape(metrics)), expected);
+        }
+
+        let new = ready_worker(URL, "new");
+        assert!(registry.replace(&id, Arc::clone(&new)));
+        for metrics in [&live, &current] {
+            assert_eq!(
+                samples(&scrape(metrics)),
+                [r#"smg_workers_overloaded{model="new"} 0"#]
+            );
+        }
+        let record = EngineLoad {
+            running_requests: 7,
+            waiting_requests: 4,
+            ..Default::default()
+        };
+        monitor.apply_pushed_load(&new, 0, &record, received);
+        monitor.flush_pushed_for_test();
+        let mut expected = Vec::from(rank_series(URL, "new", 0, 7, 4, 0, 0));
+        expected.push(r#"smg_workers_overloaded{model="new"} 0"#.to_owned());
+        expected.sort_unstable();
+        assert_eq!(samples(&scrape(&current)), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_poll_keeps_both_request_gauges_only_for_a_recent_report_of_work() {
+        const URL: &str = "grpc://worker:1";
+        let interval = Duration::from_secs(1);
+        let group = WorkerGroupKey {
+            model_id: "m".into(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        for (running_requests, waiting_requests, age_ms, kept) in [
+            (3, 0, 0, true),
+            (0, 2, 0, true),
+            (0, 0, 0, false),
+            (3, 2, 30_000, false),
+        ] {
+            let registry = Arc::new(WorkerRegistry::<Members>::new());
+            let monitor = load_monitor(&Arc::new(Objects::new(Arc::clone(&registry))), interval);
+            let worker = ready_worker(URL, "m");
+            registry.register(Arc::clone(&worker)).expect("registered");
+            let metrics = Metrics::new();
+            metrics.worker_loads(registry, monitor.subscribe());
+            let record = EngineLoad {
+                running_requests,
+                waiting_requests,
+                age_ms,
+                ..Default::default()
+            };
+            let received = Instant::now().into_std();
+            monitor.apply_pushed_load(&worker, 0, &record, received);
+            monitor.flush_pushed_for_test();
+            let overload = r#"smg_workers_overloaded{model="m"} 0"#;
+            let mut expected = Vec::from(rank_series(
+                URL,
+                "m",
+                0,
+                running_requests,
+                waiting_requests,
+                0,
+                0,
+            ));
+            expected.push(overload.to_owned());
+            expected.sort_unstable();
+            assert_eq!(samples(&scrape(&metrics)), expected);
+
+            // The stream goes quiet and the worker has no connector to answer the poll.
+            poll_group_once_for_test(&monitor, &group, interval, received + 2 * interval).await;
+            assert!(monitor.load_snapshot().get(URL).is_none());
+            let after = scrape(&metrics);
+            if kept {
+                assert_eq!(samples(&after), expected);
+            } else {
+                assert_eq!(samples(&after), [overload]);
+            }
+        }
+    }
+
+    #[test]
+    fn each_model_label_shows_both_ranks_and_counts_an_overloaded_worker_once() {
+        let long = "x".repeat(257);
+        let mut response = report(9, 40);
+        response.dp_rank_count = 2;
+        response.loads[0].dp_rank = 1;
+        response.loads.extend(report(3, 1).loads);
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["m", "n"], &["m", "n"]),
+            (&["m", "m"], &["m"]),
+            (&[], &[UNKNOWN_MODEL_ID]),
+            (&["m", long.as_str(), "other"], &["m", "other"]),
+        ];
+        for &(models, labels) in cases {
+            let busy = worker("http://w:1", WorkerType::Regular, models);
+            busy.set_overloaded(true);
+            let rendered = page(
+                vec![busy],
+                vec![("http://w:1".to_owned(), response.clone())],
+            );
+            let mut expected = Vec::new();
+            for &model in labels {
+                expected.push(format!(r#"smg_workers_overloaded{{model="{model}"}} 1"#));
+                expected.extend(requests("http://w:1", model, 0, 3, 1));
+                expected.extend(requests("http://w:1", model, 1, 9, 40));
+            }
+            expected.sort_unstable();
+            assert_eq!(samples(&rendered), expected, "{models:?}");
+        }
+    }
+
+    #[test]
+    fn workers_with_the_same_redacted_address_keep_separate_labels_across_scrapes() {
+        for (one, two, address) in [
+            (
+                "http://private-user:private-pass@w:1/v1",
+                "http://private-token@w:1/v1",
+                "http://***@w:1/v1",
+            ),
+            (
+                "http://w:1/v1?token=private-query",
+                "http://w:1/v1#private-fragment",
+                "http://w:1/v1",
+            ),
+        ] {
+            let registry = Arc::new(WorkerRegistry::<Members>::new());
+            let register = |url| {
+                registry
+                    .register(worker(url, WorkerType::Regular, &["m"]))
+                    .expect("distinct worker URL")
+            };
+            let first = register(one);
+            let second = register(two);
+            let loads = snapshot(
+                &registry,
+                vec![
+                    (one.to_owned(), report(3, 1)),
+                    (two.to_owned(), report(9, 40)),
+                ],
+            );
+            let metrics = metrics_for(&registry, loads);
+            let remaining = format!("{address} [{}]", second.as_str());
+            let mut expected = Vec::from(requests(&remaining, "m", 0, 9, 40));
+            expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
+            let mut both = expected.clone();
+            let leaving = format!("{address} [{}]", first.as_str());
+            both.extend(requests(&leaving, "m", 0, 3, 1));
+            both.sort_unstable();
+            let before = scrape(&metrics);
+            assert!(!before.contains("private"));
+            assert_eq!(samples(&before), both);
+
+            registry.remove(&first).expect("first worker");
+            assert_eq!(samples(&scrape(&metrics)), expected);
+        }
+    }
+
+    #[test]
+    fn literal_backslashes_survive_in_each_worker_and_model_label() {
+        let at_limit = "\\".repeat(256);
+        let escaped = "\\".repeat(512);
+        let models = [
+            (r"team\model", r"team\\model"),
+            (r"team\\model", r"team\\\\model"),
+            (r#"team"model"#, r#"team\"model"#),
+            (r#"team\"model"#, r#"team\\\"model"#),
+            (r"team\", r"team\\"),
+            (r"team\\", r"team\\\\"),
+            (at_limit.as_str(), escaped.as_str()),
+        ];
+        let names = models.map(|(name, _)| name);
+        let mut workers = Vec::new();
+        let mut reports = Vec::new();
+        let mut expected = Vec::new();
+        for (url, address, running, waiting) in [
+            (r"http://w:1/a\b", r"http://w:1/a\\b", 3, 1),
+            (r"http://w:1/a\\b", r"http://w:1/a\\\\b", 9, 40),
+        ] {
+            let busy = worker(url, WorkerType::Regular, &names);
+            busy.set_overloaded(true);
+            workers.push(busy);
+            reports.push((url.to_owned(), report(running, waiting)));
+            for (_, model) in models {
+                expected.extend(requests(address, model, 0, running, waiting));
+            }
+        }
+        for (_, model) in models {
+            expected.push(format!(r#"smg_workers_overloaded{{model="{model}"}} 2"#));
+        }
+        expected.sort_unstable();
+        let rendered = page(workers, reports);
+        assert_eq!(samples(&rendered), expected);
+    }
+
+    #[test]
+    fn each_gauge_is_written_once_even_when_many_rows_share_a_rank() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let models = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        let url = "http://gateway:1";
+        registry
+            .register(worker(url, WorkerType::Regular, &models))
+            .expect("gateway registration");
+        for (rows, ranks) in [(1, 1), (100, 1), (100, 4)] {
+            let response = WorkerLoadResponse {
+                dp_rank_count: rows,
+                loads: (1..=rows)
+                    .map(|i| SchedulerLoadSnapshot {
+                        worker: Some(format!("http://w:{i}")),
+                        dp_rank: i % ranks,
+                        num_running_reqs: 3,
+                        num_waiting_reqs: 1,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let loads = snapshot(&registry, vec![(url.to_owned(), response)]);
+            let held = HeldLoads {
+                registry: Arc::clone(&registry),
+                loads: watch::channel(loads).1,
+            };
+            let mut keys = BTreeSet::new();
+            held.for_each_sample(true, |key, _| {
+                assert!(
+                    keys.insert(key),
+                    "a gauge was written twice for {rows} rows and {ranks} ranks"
+                );
+            });
+            assert_eq!(keys.len(), models.len() * (1 + 4 * ranks as usize));
+        }
+    }
+
+    #[test]
+    fn a_gateways_requests_add_up_per_rank_and_model_on_each_scrape() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let gateway = "http://gateway:1";
+        registry
+            .register(worker(gateway, WorkerType::Regular, &["m", "n"]))
+            .expect("gateway registration");
+        let (publish, loads) = watch::channel(Arc::new(LoadSnapshot::default()));
+        let metrics = Metrics::new();
+        metrics.worker_loads(Arc::clone(&registry), loads);
+        let rows = [
+            ("a", 0, 3, 1, 0.25, 0.5, 1000),
+            ("a", 1, 2, 8, 0.4, 0.25, 2000),
+            ("b", 0, 9, 40, 0.75, 1.0, 3000),
+        ];
+        let mut expected = Vec::new();
+        for model in ["m", "n"] {
+            expected.extend(rank_series(gateway, model, 0, 12, 41, 0.625, 0.75));
+            expected.push(format!(
+                r#"smg_engine_kv_capacity_tokens{{worker="{gateway}",model="{model}",dp_rank="0",role="null"}} 4000"#
+            ));
+            expected.extend(rank_series(gateway, model, 1, 2, 8, 0.4, 0.25));
+            expected.push(format!(
+                r#"smg_engine_kv_capacity_tokens{{worker="{gateway}",model="{model}",dp_rank="1",role="null"}} 2000"#
+            ));
+            expected.push(format!(r#"smg_workers_overloaded{{model="{model}"}} 0"#));
+        }
+        expected.sort_unstable();
+        let downstream = |(
+            name,
+            dp_rank,
+            num_running_reqs,
+            num_waiting_reqs,
+            token_usage,
+            cache_hit_rate,
+            max_total_num_tokens,
+        )| SchedulerLoadSnapshot {
+            worker: Some(format!("http://{name}:1")),
+            worker_type: Some("decode".to_owned()),
+            dp_rank,
+            num_running_reqs,
+            num_waiting_reqs,
+            token_usage,
+            cache_hit_rate,
+            max_total_num_tokens,
+            ..Default::default()
+        };
+        for order in [rows, [rows[2], rows[1], rows[0]]] {
+            let response = WorkerLoadResponse {
+                dp_rank_count: 3,
+                loads: order.map(downstream).into(),
+                ..Default::default()
+            };
+            publish.send_replace(snapshot(&registry, vec![(gateway.to_owned(), response)]));
+            assert_eq!(samples(&scrape(&metrics)), expected);
+        }
+        publish.send_replace(Arc::new(LoadSnapshot::default()));
+        assert_eq!(
+            samples(&scrape(&metrics)),
+            [
+                r#"smg_workers_overloaded{model="m"} 0"#,
+                r#"smg_workers_overloaded{model="n"} 0"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gateways_rank_without_full_capacity_averages_usage_and_omits_capacity() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let gateway = "http://gateway:1";
+        registry
+            .register(worker(gateway, WorkerType::Regular, &["m"]))
+            .expect("gateway registration");
+        let response = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    worker: Some("http://a:1".to_owned()),
+                    dp_rank: 0,
+                    num_running_reqs: 3,
+                    num_waiting_reqs: 1,
+                    token_usage: 0.25,
+                    cache_hit_rate: 0.5,
+                    max_total_num_tokens: 1000,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    worker: Some("http://b:1".to_owned()),
+                    dp_rank: 0,
+                    num_running_reqs: 9,
+                    num_waiting_reqs: 40,
+                    token_usage: 0.75,
+                    cache_hit_rate: 1.0,
+                    max_total_num_tokens: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let loads = snapshot(&registry, vec![(gateway.to_owned(), response)]);
+        let metrics = metrics_for(&registry, loads);
+        let mut expected = Vec::from(rank_series(gateway, "m", 0, 12, 41, 0.5, 0.75));
+        expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
+        expected.sort_unstable();
+        let rendered = scrape(&metrics);
+        assert_eq!(samples(&rendered), expected);
+        assert!(
+            !rendered.contains(ENGINE_KV_CAPACITY_TOKENS),
+            "partial capacity must not be exported:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_withdrawn_rank_is_omitted_from_scraped_gauges() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let url = "http://w:1";
+        registry
+            .register(worker(url, WorkerType::Regular, &["m"]))
+            .expect("worker registration");
+        let response = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                SchedulerLoadSnapshot {
+                    dp_rank: 0,
+                    num_running_reqs: 2,
+                    num_waiting_reqs: 8,
+                    token_usage: 0.9,
+                    cache_hit_rate: 0.8,
+                    max_total_num_tokens: 4096,
+                    verdict_excluded: true,
+                    ..Default::default()
+                },
+                SchedulerLoadSnapshot {
+                    dp_rank: 1,
+                    num_running_reqs: 1,
+                    num_waiting_reqs: 0,
+                    token_usage: 0.1,
+                    cache_hit_rate: 0.25,
+                    max_total_num_tokens: 8192,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let loads = snapshot(&registry, vec![(url.to_owned(), response)]);
+        let metrics = metrics_for(&registry, loads);
+        let mut expected = Vec::from(rank_series(url, "m", 1, 1, 0, 0.1, 0.25));
+        expected.push(format!(
+            r#"smg_engine_kv_capacity_tokens{{worker="{url}",model="m",dp_rank="1",role="null"}} 8192"#
+        ));
+        expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
+        expected.sort_unstable();
+        let rendered = scrape(&metrics);
+        assert_eq!(samples(&rendered), expected);
+    }
+
+    #[test]
+    fn excluded_ranks_export_nothing_and_do_not_add_to_a_rollup() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let gateway = "http://gateway:1";
+        registry
+            .register(worker(gateway, WorkerType::Regular, &["m"]))
+            .expect("gateway registration");
+        let (publish, loads) = watch::channel(Arc::new(LoadSnapshot::default()));
+        let metrics = Metrics::new();
+        metrics.worker_loads(Arc::clone(&registry), loads);
+
+        let row = |name: &str,
+                   dp_rank: i32,
+                   running: i32,
+                   waiting: i32,
+                   token_usage: f64,
+                   cache_hit_rate: f64,
+                   max_total_num_tokens: i32,
+                   excluded: bool| SchedulerLoadSnapshot {
+            worker: Some(format!("http://{name}:1")),
+            dp_rank,
+            num_running_reqs: running,
+            num_waiting_reqs: waiting,
+            token_usage,
+            cache_hit_rate,
+            max_total_num_tokens,
+            verdict_excluded: excluded,
+            ..Default::default()
+        };
+        let partial = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                row("a", 0, 5, 2, 0.25, 0.5, 1000, false),
+                row("b", 0, 7, 3, 0.9, 1.0, 0, true),
+                row("c", 1, 9, 4, 0.8, 0.75, 2000, true),
+            ],
+            ..Default::default()
+        };
+        publish.send_replace(snapshot(&registry, vec![(gateway.to_owned(), partial)]));
+        let mut expected = Vec::from(rank_series(gateway, "m", 0, 5, 2, 0.25, 0.5));
+        expected.push(format!(
+            r#"smg_engine_kv_capacity_tokens{{worker="{gateway}",model="m",dp_rank="0",role="null"}} 1000"#
+        ));
+        expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
+        expected.sort_unstable();
+        assert_eq!(samples(&scrape(&metrics)), expected);
+
+        let all_excluded = WorkerLoadResponse {
+            dp_rank_count: 1,
+            loads: vec![row("a", 0, 5, 2, 0.25, 0.5, 1000, true)],
+            ..Default::default()
+        };
+        publish.send_replace(snapshot(
+            &registry,
+            vec![(gateway.to_owned(), all_excluded)],
+        ));
+        assert_eq!(
+            samples(&scrape(&metrics)),
+            [r#"smg_workers_overloaded{model="m"} 0"#]
+        );
+    }
+
+    #[test]
+    fn the_three_gauges_share_the_gateway_model_limit() {
+        use std::{env, process::Command};
+
+        const NAME: &str = concat!(
+            "service::controller::metrics::tests::worker_loads::",
+            "the_three_gauges_share_the_gateway_model_limit"
+        );
+        const ALONE: &str = "SMG_TEST_CONTROLLER_MODEL_LABELS";
+
+        // Filling the gateway's process-wide label set must not change other tests.
+        if env::var_os(ALONE).is_none() {
+            let child = Command::new(env::current_exe().expect("this test binary"))
+                .args(["--exact", NAME])
+                .env(ALONE, "1")
+                .output()
+                .expect("run the label test alone");
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            let stderr = String::from_utf8_lossy(&child.stderr);
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{stdout}{stderr}"
+            );
+            return;
+        }
+        WorkerSeries::set_workers_overloaded("other", 0);
+        for index in 1..1_024 {
+            WorkerSeries::set_workers_overloaded(&format!("m{index}"), 0);
+        }
+        let first = worker(
+            "http://w:1",
+            WorkerType::Regular,
+            &["m1023", "m1024", "m1025"],
+        );
+        let second = worker("http://w:2", WorkerType::Decode, &["other", "m1026"]);
+        first.set_overloaded(true);
+        second.set_overloaded(true);
+        let loads = vec![("http://w:1".to_owned(), report(3, 1))];
+        let rendered = page(vec![first, second], loads);
+        let mut expected = Vec::from(requests("http://w:1", "m1023", 0, 3, 1));
+        expected.extend(requests("http://w:1", "other", 0, 3, 1));
+        expected.extend([
+            r#"smg_workers_overloaded{model="m1023"} 1"#.to_owned(),
+            r#"smg_workers_overloaded{model="other"} 2"#.to_owned(),
+        ]);
+        expected.sort_unstable();
+        assert_eq!(samples(&rendered), expected);
+    }
+
+    #[test]
+    fn removing_the_last_worker_for_a_model_drops_its_series_even_if_the_report_remains() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let busy = worker("http://left:1", WorkerType::Regular, &["gone"]);
+        busy.set_overloaded(true);
+        let leaving = registry.register(busy).expect("first registration");
+        let staying = registry
+            .register(worker("http://w:1", WorkerType::Regular, &["m"]))
+            .expect("second registration");
+        let loads = snapshot(&registry, vec![("http://left:1".to_owned(), report(5, 5))]);
+        let metrics = metrics_for(&registry, loads);
+        assert_eq!(
+            samples(&scrape(&metrics)),
+            [
+                r#"smg_engine_cache_hit_rate{worker="http://left:1",model="gone",dp_rank="0",role="null"} 0"#,
+                r#"smg_engine_running_requests{worker="http://left:1",model="gone",dp_rank="0",role="null"} 5"#,
+                r#"smg_engine_token_usage{worker="http://left:1",model="gone",dp_rank="0",role="null"} 0.5"#,
+                r#"smg_engine_waiting_requests{worker="http://left:1",model="gone",dp_rank="0",role="null"} 5"#,
+                r#"smg_workers_overloaded{model="gone"} 1"#,
+                r#"smg_workers_overloaded{model="m"} 0"#,
+            ]
+        );
+
+        registry.remove(&leaving).expect("worker was registered");
+        let remaining = scrape(&metrics);
+        assert_eq!(
+            samples(&remaining),
+            [r#"smg_workers_overloaded{model="m"} 0"#]
+        );
+        for name in [
+            ENGINE_RUNNING_REQUESTS,
+            ENGINE_WAITING_REQUESTS,
+            ENGINE_TOKEN_USAGE,
+            ENGINE_CACHE_HIT_RATE,
+            ENGINE_KV_CAPACITY_TOKENS,
+        ] {
+            assert!(!remaining.contains(name), "{name}\n{remaining}");
+        }
+        registry
+            .remove(&staying)
+            .expect("last worker was registered");
+        let empty = scrape(&metrics);
+        for name in FAMILIES {
+            assert!(!empty.contains(name), "{name}\n{empty}");
+        }
+    }
+
+    #[test]
+    fn the_load_series_read_as_the_worker_crates_own_writes() {
+        let busy = worker("http://w:2", WorkerType::Prefill, &["m"]);
+        busy.set_overloaded(true);
+        let mut response = report(9, 40);
+        response.loads[0].cache_hit_rate = 0.75;
+        response.loads[0].max_total_num_tokens = 131_072;
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            describe_series();
+            let role = registered_engine_role(*busy.worker_type());
+            WorkerSeries::record_engine_load(busy.as_ref(), "m", role, &response);
+            WorkerSeries::set_workers_overloaded("m", 1);
+        });
+        let rendered = page(vec![busy], vec![("http://w:2".to_owned(), response)]);
+        let of = |text: &str| {
+            let mut lines: Vec<String> = text
+                .lines()
+                .filter(|line| {
+                    FAMILIES.iter().any(|name| {
+                        line.contains(&format!("{name} ")) || line.contains(&format!("{name}{{"))
+                    })
+                })
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            lines
+        };
+        let own = of(&recorder.handle().render());
+        assert_eq!(
+            own.len(),
+            18,
+            "six descriptions, six types and six series: {own:?}"
+        );
+        assert_eq!(of(&rendered), own);
+    }
+
+    #[test]
+    fn annotated_rollup_matches_worker_crate_writes() {
+        let row = |name: &str,
+                   dp_rank: i32,
+                   running: i32,
+                   waiting: i32,
+                   token_usage: f64,
+                   cache_hit_rate: f64,
+                   capacity: i32| SchedulerLoadSnapshot {
+            worker: Some(format!("http://{name}:1")),
+            dp_rank,
+            num_running_reqs: running,
+            num_waiting_reqs: waiting,
+            token_usage,
+            cache_hit_rate,
+            max_total_num_tokens: capacity,
+            ..Default::default()
+        };
+        let full = WorkerLoadResponse {
+            dp_rank_count: 3,
+            loads: vec![
+                row("a", 0, 3, 1, 0.25, 0.5, 1000),
+                row("b", 0, 9, 40, 0.75, 1.0, 3000),
+                row("a", 1, 2, 8, 0.4, 0.25, 2000),
+            ],
+            ..Default::default()
+        };
+        let partial = WorkerLoadResponse {
+            dp_rank_count: 2,
+            loads: vec![
+                row("a", 0, 3, 1, 0.25, 0.5, 1000),
+                row("b", 0, 9, 40, 0.75, 1.0, 0),
+            ],
+            ..Default::default()
+        };
+        let of = |text: &str| {
+            let mut lines: Vec<String> = text
+                .lines()
+                .filter(|line| {
+                    !line.starts_with('#')
+                        && FAMILIES.iter().any(|name| {
+                            line.starts_with(&format!("{name} "))
+                                || line.starts_with(&format!("{name}{{"))
+                        })
+                })
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            lines
+        };
+        for response in [full, partial] {
+            let gw = worker("http://gw:1", WorkerType::Regular, &["m"]);
+            let recorder = PrometheusBuilder::new().build_recorder();
+            metrics::with_local_recorder(&recorder, || {
+                let role = registered_engine_role(*gw.worker_type());
+                WorkerSeries::record_engine_load(gw.as_ref(), "m", role, &response);
+                WorkerSeries::set_workers_overloaded("m", 0);
+            });
+            let controller = page(vec![gw], vec![("http://gw:1".to_owned(), response)]);
+            assert_eq!(of(&controller), of(&recorder.handle().render()));
+        }
+    }
+
+    #[test]
+    fn the_page_counts_the_workers_whose_circuit_breaker_is_open_inside_its_timeout() {
+        use smg_worker::{
+            health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            identity::basic::BasicWorker,
+        };
+
+        let held = |url: &str, timeout: Duration| -> Arc<dyn Worker> {
+            let config = CircuitBreakerConfig {
+                failure_threshold: 2,
+                timeout_duration: timeout,
+                ..CircuitBreakerConfig::default()
+            };
+            let builder = BasicWorkerBuilder::new(url).circuit_breaker_config(config);
+            Arc::new(builder.build())
+        };
+        let hour = Duration::from_secs(3600);
+        let failing = held("http://w:1", hour);
+        let lapsed = held("http://w:2", Duration::ZERO);
+        let sound = held("http://w:3", hour);
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        for worker in [&failing, &lapsed, &sound] {
+            let worker = Arc::clone(worker);
+            registry.register(worker).expect("distinct worker URL");
+        }
+        let metrics = metrics_for(&registry, snapshot(&registry, Vec::new()));
+        let series = "smg_grand_central_circuit_breakers_open";
+        let open = || {
+            let page = scrape(&metrics);
+            let line = page.lines().find(|line| line.starts_with(series));
+            line.map(str::to_owned)
+        };
+        let read = |open: u8| Some(format!("{series} {open}"));
+        assert_eq!(open(), read(0));
+        for worker in [&failing, &lapsed] {
+            worker.record_circuit_breaker_outcome(false);
+            worker.record_circuit_breaker_outcome(false);
+        }
+        assert_eq!(open(), read(1), "one of the two is past its timeout");
+        let object = lapsed.as_any().downcast_ref::<BasicWorker>();
+        let state = object.map(|object| object.circuit_breaker.load().peek_state());
+        assert!(
+            matches!(state, Some(CircuitState::Open)),
+            "a scrape puts no breaker on trial"
+        );
+    }
+
+    fn stalled_lines(page: &str) -> Vec<&str> {
+        let mut lines: Vec<&str> = page
+            .lines()
+            .filter(|line| line.starts_with("smg_worker_stalled{"))
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    #[test]
+    fn a_stalled_worker_exports_worker_stalled_without_a_load_report_and_clears_on_recovery_and_removal(
+    ) {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let dead = worker("grpc://w:1", WorkerType::Regular, &["m"]);
+        let stuck = worker("grpc://w:2", WorkerType::Decode, &["m"]);
+        let calm = worker("grpc://w:3", WorkerType::Regular, &["m"]);
+        registry
+            .register(Arc::clone(&dead))
+            .expect("dead worker registration");
+        let stuck_id = registry
+            .register(Arc::clone(&stuck))
+            .expect("stuck worker registration");
+        registry.register(calm).expect("calm worker registration");
+        let metrics = metrics_for(&registry, Arc::new(LoadSnapshot::default()));
+
+        let before = scrape(&metrics);
+        assert!(
+            !before.contains("smg_worker_stalled"),
+            "healthy workers export no stall series:\n{before}"
+        );
+
+        assert!(dead.set_stall(Some(StallReason::Unreachable)));
+        assert!(stuck.set_stall(Some(StallReason::Wedged)));
+        let stalled = scrape(&metrics);
+        assert_eq!(
+            stalled_lines(&stalled),
+            [
+                r#"smg_worker_stalled{worker="grpc://w:1",reason="unreachable"} 1"#,
+                r#"smg_worker_stalled{worker="grpc://w:2",reason="wedged"} 1"#,
+            ]
+        );
+
+        assert!(stuck.set_stall(Some(StallReason::Unreachable)));
+        let switched = scrape(&metrics);
+        assert_eq!(
+            stalled_lines(&switched),
+            [
+                r#"smg_worker_stalled{worker="grpc://w:1",reason="unreachable"} 1"#,
+                r#"smg_worker_stalled{worker="grpc://w:2",reason="unreachable"} 1"#,
+            ]
+        );
+
+        assert!(dead.set_stall(None));
+        let recovered = scrape(&metrics);
+        assert_eq!(
+            stalled_lines(&recovered),
+            [r#"smg_worker_stalled{worker="grpc://w:2",reason="unreachable"} 1"#]
+        );
+
+        registry.remove(&stuck_id).expect("stuck worker");
+        let removed = scrape(&metrics);
+        assert!(
+            !removed.contains("smg_worker_stalled"),
+            "removed worker leaves no stall series:\n{removed}"
+        );
+    }
+
+    #[test]
+    fn the_worker_stalled_series_reads_as_the_worker_crates_own_writes() {
+        let stalled = worker("grpc://w:2", WorkerType::Regular, &["m"]);
+        assert!(stalled.set_stall(Some(StallReason::Unreachable)));
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            describe_series();
+            WorkerSeries::set_worker_stalled(
+                stalled.url(),
+                StallReason::Unreachable.as_str(),
+                true,
+            );
+        });
+        let rendered = page(vec![stalled], Vec::new());
+        let of = |text: &str| {
+            let mut lines: Vec<String> = text
+                .lines()
+                .filter(|line| {
+                    line.contains("smg_worker_stalled ") || line.contains("smg_worker_stalled{")
+                })
+                .map(str::to_owned)
+                .collect();
+            lines.sort();
+            lines
+        };
+        let own = of(&recorder.handle().render());
+        assert_eq!(own.len(), 3, "help, type and sample: {own:?}");
+        assert_eq!(of(&rendered), own);
+    }
+
+    #[test]
+    fn stalled_workers_redact_credentials_disambiguate_collisions_and_escape_backslashes() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let one = worker(
+            "http://private-user:private-pass@w:1/v1",
+            WorkerType::Regular,
+            &["m"],
+        );
+        let two = worker("http://private-token@w:1/v1", WorkerType::Regular, &["m"]);
+        let three = worker(r"http://w:1/a\b", WorkerType::Regular, &["m"]);
+        assert!(one.set_stall(Some(StallReason::Unreachable)));
+        assert!(two.set_stall(Some(StallReason::Wedged)));
+        assert!(three.set_stall(Some(StallReason::Unreachable)));
+        let first = registry.register(one).expect("first registration");
+        let second = registry.register(two).expect("second registration");
+        registry.register(three).expect("third registration");
+
+        let rendered = scrape(&metrics_for(&registry, Arc::new(LoadSnapshot::default())));
+        assert!(
+            !rendered.contains("private"),
+            "credentials leaked:\n{rendered}"
+        );
+        let mut expected = vec![
+            format!(
+                r#"smg_worker_stalled{{worker="http://***@w:1/v1 [{}]",reason="unreachable"}} 1"#,
+                first.as_str()
+            ),
+            format!(
+                r#"smg_worker_stalled{{worker="http://***@w:1/v1 [{}]",reason="wedged"}} 1"#,
+                second.as_str()
+            ),
+            r#"smg_worker_stalled{worker="http://w:1/a\\b",reason="unreachable"} 1"#.to_owned(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(stalled_lines(&rendered), expected);
+    }
+
+    #[test]
+    fn a_wedged_worker_with_a_load_report_exports_both_load_and_stalled_gauges() {
+        let stuck = worker("grpc://w:1", WorkerType::Regular, &["m"]);
+        assert!(stuck.set_stall(Some(StallReason::Wedged)));
+        let rendered = page(vec![stuck], vec![("grpc://w:1".to_owned(), report(3, 5))]);
+        assert_eq!(
+            stalled_lines(&rendered),
+            [r#"smg_worker_stalled{worker="grpc://w:1",reason="wedged"} 1"#]
+        );
+        let mut expected = Vec::from(requests("grpc://w:1", "m", 0, 3, 5));
+        expected.push(r#"smg_workers_overloaded{model="m"} 0"#.to_owned());
+        expected.sort_unstable();
+        assert_eq!(samples(&rendered), expected);
+    }
+
+    fn scrape_as(metrics: &Metrics, state: State) -> String {
+        metrics.render(
+            || state,
+            &LoadTotals::default(),
+            &DecideStats::default(),
+            StoreStats::default,
+        )
+    }
+
+    #[test]
+    fn a_stalled_worker_exports_worker_stalled_only_while_leading() {
+        let registry = Arc::new(WorkerRegistry::<Members>::new());
+        let dead = worker("grpc://w:1", WorkerType::Regular, &["m"]);
+        let stuck = worker("grpc://w:2", WorkerType::Decode, &["m"]);
+        assert!(dead.set_stall(Some(StallReason::Unreachable)));
+        assert!(stuck.set_stall(Some(StallReason::Wedged)));
+        registry.register(dead).expect("dead worker registration");
+        registry.register(stuck).expect("stuck worker registration");
+        let loads = snapshot(&registry, vec![("grpc://w:2".to_owned(), report(3, 5))]);
+        let metrics = metrics_for(&registry, loads);
+
+        let expected = [
+            r#"smg_worker_stalled{worker="grpc://w:1",reason="unreachable"} 1"#,
+            r#"smg_worker_stalled{worker="grpc://w:2",reason="wedged"} 1"#,
+        ];
+        assert_eq!(stalled_lines(&scrape_as(&metrics, State::Leader)), expected);
+        for state in [
+            State::Follower,
+            State::Draining,
+            State::Syncing,
+            State::Starting,
+        ] {
+            let page = scrape_as(&metrics, state);
+            assert!(
+                !page.contains("smg_worker_stalled"),
+                "{state:?} replica exported smg_worker_stalled:\n{page}"
+            );
+        }
+        assert_eq!(stalled_lines(&scrape_as(&metrics, State::Leader)), expected);
+    }
+}
+
+mod worker_kv;

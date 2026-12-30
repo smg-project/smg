@@ -58,6 +58,12 @@ A supplied spec's record carries none.
 - Where its answer states the part of the request's tokens that came from a cache, the host states that part too: `RequestEnd::add_cached_tokens`, or `SharedEnd::add_cached_tokens`.
   It is a part of the request's tokens, and a zero says that the whole counts as uncached.
 
+- A host that streams states when it dispatched and when it read the first output token: `RequestEnd::state_ttft`, or `SharedEnd::state_ttft`.
+  The dispatch stated is no earlier than the side's send: the outcome's span runs from that send.
+
+- The least stated time to a first token stands, and the request's end falls no earlier than that token's read.
+  Under a controller, a cancelled end that states one is not counted as put out.
+
 - Of a pick with no lease the host owes the engine no word.
   It reads the target from the decision (`DecisionGuard::decision`), since `DecisionGuard::take` answers `None` for such a pick.
 
@@ -113,7 +119,7 @@ A supplied spec's record carries none.
   Any other miss takes nothing back.
 
 - The engine catches a stage's panic in a decision and counts it (`DecisionEngine::faults`).
-  A panic in the live decision answers `DecisionRefused::Faulted`, and a shadow's costs its request nothing.
+  A panic in the live decision answers `DecisionRefused::Faulted`, and one in a compare profile costs its request nothing.
 
 - It also catches a stage's panic at a lease's word or at a change of membership, and counts it apart (`InProcess::unheard`).
   The request, the registration or the removal goes on.
@@ -136,8 +142,13 @@ A supplied spec's record carries none.
 - A pair's first pick states the same of its prefill, which its first target names, from the prefills' column.
   It states nothing of its decode.
 
-- Nothing is stated for a pair's decode decided again, nor for an encode request's pair.
-  An encode request that names a worker and is answered as a pair states what a pair does.
+- An encode request's pick states what a pair's does, of its prefill.
+  It does so with an item or with none, in every band, at a first ask and at a retry.
+
+- Nothing is stated for a pair's decode decided again.
+
+- Under a load limit that reads `sent.uncached_tokens`, an admission sizes an encode request of a held band by its prefills' column.
+  It sizes a pair the same way.
 
 - Nothing is stated for a pick the sessions rule keeps from the profile, nor under a profile that reads no affinity.
 
@@ -169,6 +180,15 @@ A supplied spec's record carries none.
 - A side of a pair is decided inside the token tree its host lends for the side's phase (`CacheIndexes::token_tree`).
   Its column holds the match in whole blocks, a tree a side.
 
+- A single request whose profile reads sent prefixes and is handed a whole column is decided inside the token tree lent for its place.
+  Its column holds the match in whole blocks, and its pick states its worker's entry of that column (`OverlapSource::Predictor`).
+
+- That road is for a request its host hands with no list of block hashes.
+  A request handed with its list is read by that list, in the engine's own record.
+
+- A host hands its list for every request of a place or for none.
+  Requests on the two roads do not see each other's sends.
+
 - A pair's pick states what its prefill holds in blocks, as under a host that lends no tree.
 
 - `InProcess::place` hashes no block of a pair's prompt where both of its lists hold a tree and the request names its entry by token ids.
@@ -198,6 +218,9 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - A decision made with a `SpecHandle` taken before the call still runs under the handle's spec.
 
+- Publish each worker list again with a fresh `ListCell` after `InProcess::apply`, as the gateway and controller do with `WorkerRegistry::publish_again`.
+  Without republishing, each apply appends a value to the cell's chain that stays allocated and walked past until the list is published again.
+
 **What stands across the call.**
 
 - The session table stands.
@@ -206,7 +229,7 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 
 - The stages of a profile whose name and text did not change stand too, with what they hold.
 
-- That holds where the new spec changes no `signals`, and its `view` is the same or differs in its header list alone.
+- That holds where `signals` and every view field except `headers`, `priority` and `routing_key` agree.
 
 - A profile that names a plugin is built anew where the plugin's entry under `plugins` changed.
 
@@ -235,6 +258,21 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
   The engine's task reads the registry whole once more at its next upkeep.
 
 - A stage that keeps load reports is told the reports at hand at the engine task's next upkeep.
+  A decision ahead of that upkeep reads the load snapshot that the engine's task kept last.
+
+- Under every spec, the task keeps the newest snapshot it has read from the host's channel.
+  So a spec that starts to read load reports judges its first request on the snapshot the task kept last.
+
+- A snapshot that the host has published and the task has not read yet is read by no decision whose request gives none.
+
+- A call that lands while the task tells a newer snapshot reads the one before until the task has kept the newer one.
+  The spec's load limits read the newest at the task's next step: the next publication, or the next upkeep.
+
+- The task tells a new snapshot to a spec's load limits first, and keeps it then.
+  When a list joins, admission compares the request's snapshot, the task's publication and the pool's records.
+  It uses each worker's latest publication, including withdrawals.
+
+- An engine whose task was never spawned keeps no snapshot, and reads no report but one its request gives (`RequestMaker::loads`).
 
 **Reading the spec in force.**
 
@@ -279,7 +317,11 @@ A host that keeps one `InProcess` for its life gives it a later spec with `InPro
 - A host that started from a spec file can watch that file: `document::operator::SpecFileWatch::start`, under the features `operator` and `in-process`.
 
 - The watch is the one a controller keeps of its own file.
-  It looks at the file each second, and reads a file that moved once the file stood still for one look.
+  It reads a file that moved once the file stood still for one look, a second.
+
+- Under the feature `fs-watch` the file system's change notices wake the look, and the file is looked at every 30 seconds besides.
+  The features `controller` and `follower` turn it on.
+  Without it, and where the file's directory cannot be watched, the file is looked at each second.
 
 - Each such file is numbered the engine's next and handed to the host's own check, the one its start runs.
   A document that the check takes goes to the host's `put`, which calls `InProcess::apply`.
@@ -304,7 +346,9 @@ A host whose `Watcher` opened on a link keeps none for a row that names another 
   A client certificate in them is presented to every such worker.
 
 - A gRPC worker's object and one of the host-local wire take no client from them.
-  The stock controller hands none: its discovery's workers take its found clients, and a worker a `RegisterWorker` call registered keeps the worker crate's own.
+
+- The stock controller hands its own, built with no client certificate and no private CA: a worker a `RegisterWorker` call registered takes its client from them.
+  Its discovery's workers take its found clients where its start gave a client identity or a CA, and its own else.
 
 - A host with breaker settings of its own hands the holder those settings with `Objects::with_circuit_breaker`.
   Each object is then built with them, and one laid in a standing object's place keeps that object's breaker.
@@ -353,9 +397,9 @@ The last column names the crate's own features that a feature turns on directly.
 | `operator` | The operators' door for a host's own process. It builds no server, and it builds on every target. | |
 | `worker-host` | An optional registry of worker objects, one for each membership row, and the cache feed. A host whose `Watcher` opened on a link keeps none for another gateway's row. | |
 | `protocol` | The service's protocol as code: the generated contract, and what its two sides write over it. | |
-| `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `protocol` |
-| `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `protocol` |
-| `client` | `follower` and `controller` together: what it built before `follower` stood. | `follower`, `controller` |
+| `fs-watch` | The file system's change notices wake the watch of a spec file. It brings the discovery crate's watch on a directory, with no provider. | `operator`, `in-process` |
+| `controller` | The service, its command line and the gRPC plugin host. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
+| `follower` | The reference client, the link, the watcher and the worker follower. It builds no part of the service. | `operator`, `worker-host`, `in-process`, `fs-watch`, `protocol` |
 | `discovery` | A worker discovery provider that the controller runs. See [Worker discovery](service.md#worker-discovery). | `controller` |
 | `kubernetes` | The namespaced Lease backend. | |
 | `test-util` | Support for the crate's tests and benches. | |
@@ -366,6 +410,7 @@ The last column names the crate's own features that a feature turns on directly.
 
 - The stock controller hands its holder a gRPC connector (`Objects::with_connector`), which makes each object's engine connection.
   Without one, an object of a gRPC or a host-local worker refuses its connect.
+  A controller of your own can hand another ([Dial workers with a client of your own](service.md#dial-workers-with-a-client-of-your-own)).
 
 - The cache feed has two parts.
   `worker_host::KvAdapter` writes a worker's cache events to the index, and `worker_host::KvHost` gives each event subscription its row.
@@ -512,7 +557,7 @@ A call that lends none is decided over no worker, and the guard keeps the decode
 - A lease the sweep took off its file stays known to `MemoryStore::dispatched` for 120 seconds, the last 4,096 such leases of its file at most.
   A dispatch in that time files it again, books each side that waited and answers `true`.
 
-- A pair takes its prefill's dispatch for that, or its decode's where the prefill had ended.
+- A pair takes its prefill's dispatch for that, or its decode's whether the prefill still waits or had ended.
   A pair with a side in flight stays on file and is kept too: a dispatch of the side the sweep ended takes that side up again there.
 
 - Where the side in flight ends first, the lease is kept as it left the file.
@@ -541,7 +586,7 @@ A placement made by a controller's answer asks that decode again over the link i
 
 ## A request an admission holds
 
-An admission under `mode: enforce` can make a request of a held band wait.
+An admission with a `scheduler` can make a request of a held band wait.
 A host is handed such a spec only where its catalog says `StageRegistry::holding_requests`.
 That word promises the four steps below.
 A load limit that reads a `load.` name is fed by the engine's own task: a host that holds requests under such a load limit spawns it.
@@ -595,7 +640,7 @@ An answer that comes behind its ask's wait is not taken: a pick's lease is given
 So for a request that states its ticket the asked call waits as long as the ticket has left, where the host's wait is shorter and not zero.
 A pick that comes more than a lease's dispatch deadline behind its ask is not placed all the same.
 
-The first ask of a band that the host's own spec holds under `enforce` is kept behind the host's wait, while it is out.
+The first ask of a band that the host's own spec holds is kept behind the host's wait, while it is out.
 Its frame states its band's longest wait, and the call still returns at the host's wait, with the host's own ticket.
 That ticket's turn comes at once: its ask waits for the kept frame's answer, or sends a new frame where none is out.
 So the controller's limits charge such a request once, and a request that leaves gives a later answer back.
@@ -607,10 +652,10 @@ At each grant of credit the link ends one such wait for each credit it then hold
 A ticket past that room waits for the next grant.
 A ticket that a controller issued does not wait for room: its wait ends at the turn its controller tells, or one second on.
 
-A request that passes books its part on the admission's load limits until its send is counted.
+The pick of a request that passes puts its part on the picked worker until its send is counted.
 The words of its lease end the booking: `Placement::sent`, a release and the placement's drop.
-A retry books no part, and neither does a decision that a placing call makes again behind a pick it gave up.
-Such a request is in no load limit from that decision to its send.
+A retry keeps no booking, and neither does a decision that a placing call makes again behind a pick it gave up.
+Such a request stands on no worker's load from that decision to its send.
 
 The placing calls alone take a ticket back.
 A request that a host decides by its own lists passes the same hold, and that call hands no ticket back.
@@ -626,7 +671,8 @@ See [the Rust view types](../src/engine/view.rs) and [the wire records](../contr
 
 | Signal | Where it comes from |
 |---|---|
-| Model, phase, tenant, namespace seed, priority, streaming, output limit, prompt size, media counts, retry attempt and seed | The caller's `RequestFacts`. |
+| Model, phase, tenant, namespace seed, streaming, output limit, prompt size, media counts, retry attempt and seed | The caller's `RequestFacts`. |
+| Priority | The engine applies the [tenant's cap](policy-spec.md#tenants) under a spec that states or reads priority and otherwise keeps the host's number. |
 | Request hashes and headers | The caller: hashes of token blocks or of text windows, and headers as positions in `view.headers`. |
 | Ready, draining, stall, breaker and reachability | Membership and health probes, plus the asking gateway's vetoes and wire constraints. |
 | Running, queued and waiting uncached work, KV usage and active KV usage, drain rate, resident tokens, admission window, sample age and source | Host load reports. |
@@ -646,7 +692,7 @@ The lists below take the rows in that order.
 
 - An otherwise valid frame with raw prompt text receives `Busy`.
 
-- The built-in binding matcher reads model and phase.
+- The engine checks the model against the binding's `match` and the phase against its plan.
 
 **Hashes and headers.**
 
@@ -683,19 +729,17 @@ The lists below take the rows in that order.
 - It also takes the load records on a worker's stream, and asks no load of a worker whose records are fresh.
 
 - Its decisions read those reports.
-  A spec that holds a stage that keeps reports is given none yet.
+  Under a spec that holds a stage that keeps reports, the controller's load task delivers new reports to those stages first, then keeps that snapshot for decisions.
 
 - The store holds no load row, and a report's fields depend on its reporter.
 
-- A worker whose load call fails keeps its last report, where that report states a running or waiting request.
+- A worker whose load call fails keeps its last report, where that report states a running or waiting request sampled within the last 30 seconds.
   The report stays as old as its sample.
 
 - That report stands until the worker's load call answers again, a load record comes on its stream or the worker leaves.
 
-- It stands no further than the first load poll that finds the sample 30 seconds old.
+- It stands no further than the first load poll that finds the report or that work 30 seconds old.
   Past that poll the worker has no report.
-
-- Use `view.max_report_age_ms` to age out reports for the affected scorers and KV gates.
 
 - Overload is a separate latched verdict.
 
@@ -772,8 +816,7 @@ The lists below take the rows in that order.
 
 - A native stage that resolved a signal's column reads them.
 
-- In a standalone controller's decision that snapshot is the one its load monitor last published.
-  No snapshot is given under a spec that holds a stage that keeps reports.
+- In a standalone controller's decision that snapshot is the one its load monitor last published, or the snapshot kept after the controller's load task tells stages that keep reports.
 
 - No plugin contract carries them, and a standby does not follow them.
 
@@ -948,7 +991,7 @@ The lists below take the rows in that order.
 
 [Store API](../src/store/mod.rs) · [Sent-prefix predictor](../src/tracking/prefix_predictor.rs)
 
-## Keys and shadows: a host's calls
+## Keys and compare profiles: a host's calls
 
 These calls belong to a host's own code, not to a spec.
 
@@ -956,16 +999,17 @@ These calls belong to a host's own code, not to a spec.
 
 - The host resolves a key and supplies it as `RequestFacts::session_key`, or as `facts.session_key` on the wire.
 
-- The header fields say what the host reads.
+- The host reads `view.routing_key` for every binding.
   Sending the header in a `DecideRequest` alone creates no key.
 
 - A host reads a binding's sources with `AppliedSpec::key_sources_for` and derives a request's key with `KeySources::derive`.
 
 - Under a spec that matches on a fact of the request, the host asks `AppliedSpec::key_sources_of` with the request's facts.
-  For a model whose first binding states such a fact, `key_sources_for` answers the sources that model's bindings name alike, and none where they differ.
+  If the model's first binding asks such a fact, `key_sources_for` answers only when its bindings read the same sources.
+  Where their sessions rules give them different sources, it answers none.
 
 - A host that keys by the request says it where it validates a spec: its catalog says `StageRegistry::keying_by_binding`.
-  Over any other catalog the validator holds the bindings one request can be taken by to one key.
+  Over any other catalog it refuses sessions rules that give different key sources to bindings that can take the same request.
 
 - The placing calls keep that word by themselves.
   A host that asks the engine by them alone says `StageRegistry::asking_by_placing_calls`, the sum of such words, and no single one.
@@ -996,20 +1040,20 @@ These calls belong to a host's own code, not to a spec.
 - A gRPC plugin's frame carries zero in that field under every exposure.
   A WebAssembly guest's request record has no such field.
 
-**Shadows.**
+**Compare profiles.**
 
-- A host reads every shadow count in one call, `InProcess::shadow_counts`.
+- A host reads every compare count in one call, `InProcess::shadow_counts`.
   The fault count is `DecisionEngine::faults`.
 
-- A host that drives the engine itself runs a single binding's shadow through `Engine::shadow`.
+- A host that drives the engine itself runs a single binding's compare profile through `Engine::shadow`.
 
 - It makes the request's live decision through `Engine::decide_keeping`, and calls `Engine::shadow` with that decision's scratch.
 
-- Under a sessions rule the shadow then starts from the session pins that decision read, whether or not the decision is committed first.
+- Under a sessions rule the compare profile then starts from the session pins that decision read, whether or not the decision is committed first.
 
 - With a scratch that holds no reading of that decision, it reads the pins as they stand.
 
-- A host that shadows a request decides it through `Engine::decide_keeping`, each time it decides it.
+- A host that asks a request's compare profile decides the request through `Engine::decide_keeping`, each time it decides it.
   A debug build can stop on a mix of the two entries on one request.
 
 **A request that names its profile.**
@@ -1063,10 +1107,11 @@ These calls belong to a host's own code, not to a spec.
 
 - That target is the first decision's own.
   One rebuilt from ids by `Target::paired` or `Pair::of` says no canary's bit, and reads as a pair its canary left.
-  A host that keeps ids alone asks by `Engine::decide_decode_held`.
+  A host that keeps ids alone asks by `Engine::decide_decode_held`, passing any prefill position hint.
 
-- The engine's own two entries take worker ids and hold no pair: they ask the canary again, of the later call's request.
-  A host on them hands the first decision's seed to `Engine::decide_decode_held`.
+- The engine's own two entries take `(WorkerId, u32)` and hold no pair: they ask the canary again, of the later call's request.
+  The `u32` is the prefill's `Target::position`, a hint; on a miss, lookup uses the id.
+  A host on them hands the first seed to `Engine::decide_decode_held`.
 
 - `Engine::decide_decode` is handed no first decision.
   A pair with no key under `percent` is decided there by the binding's own decode profile, so a host on it does not say the word.
@@ -1075,6 +1120,62 @@ These calls belong to a host's own code, not to a spec.
   A placement labels each side by the profile that ran it, in `Placement::profile` and `Placement::decode_profile`.
 
 - [The policy spec](policy-spec.md#a-canary-profile) has the rules.
+
+**Copies of a request.**
+
+- A host says that it sends the copies of a [`shadow`](policy-spec.md#a-shadow) where it validates a spec: its catalog adds `StageRegistry::sending_copies()`.
+  Over any other catalog the validator refuses the field.
+
+- The host runs a second engine under `PolicySpec::for_copies`, over the same worker data.
+  That document holds only the bindings with a `shadow`, so it can pick no live worker.
+  Validate it as the call returns it: read back from text, it no longer says that it is for copies.
+
+- The document holds only the profiles and sessions rules that its bindings name, and the plugins of those profiles.
+  Where a new spec gives an equal one (`PolicySpec::digest`), the second engine needs no change.
+
+- At a request's first send it asks the live engine: `InProcess::copied_under`, with the `PlaceRequest` that placed the request.
+  The answer is the place of the binding whose `shadow` gets a copy, or `None`.
+  A request over a pair's lists and a retry get none.
+
+- The second engine places the copy with `InProcess::place`, and the host sends it.
+  The host keeps the live request from waiting for the copy, bounds the copies in flight, and counts the ones it drops.
+
+- The engine reads no body, so the host judges what must not be sent twice.
+  A body can hold a credential for another service, or have a second server call one again.
+
+- A new spec can move a worker from one side to the other, so the host changes both engines with no copy on its way:
+
+  1. Start no more copies, and let those in flight end.
+  2. Hand each engine its own document of the new spec, and join the workers to their peer groups again.
+  3. Start copies again once the live requests placed under the old spec have ended.
+
+- Where `for_copies` answers `None`, the new spec has no `shadow`.
+  The host then stops after the first step, updates the live engine and asks the second one nothing.
+
+**A peer to read a prefix from.**
+
+- A host says that it names peers where it validates a spec: its catalog is `StageRegistry::builtin().naming_peers()`.
+  Over any other catalog the validator refuses `peer_reads`.
+
+- The host asks `InProcess::peer_source` as it sends a request to its worker, once for each prompt it sends.
+  The call moves no request, and no placing call makes it.
+
+- It takes the worker that computes the prompt, which is a pair's prefill, the model that the request names, the prompt's token ids and `HashSeeds`.
+  It also takes a lookup of a worker by its address, which the host's registry answers by key.
+
+- The answer is a holder's peer endpoint, and how many tokens of the prompt that holder has past the worker's own share.
+
+- The engine finds the holders in the host's index of cache events (`CacheIndex`), among the workers of one group.
+  The host keeps a `PeerGroups` beside that index, and `CacheIndex::peers` hands it out: with the trait's default, no peer is named.
+
+- The host indexes the cache events of each worker that `AppliedSpec::peer_groups` answers a group for.
+
+- It joins the worker to those groups as it numbers it (`PeerGroups::join`).
+  It joins it again when the worker's status or its labels change, and after an edit of the spec.
+  It takes the worker out as it takes its number back (`PeerGroups::leave`).
+
+- Under a spec with a [`shadow`](policy-spec.md#a-shadow), a join also keeps which side the worker is on.
+  After an edit of the `shadow`s, and where another `Worker` takes the address, it reads from nobody and nobody reads from it until it joins again.
 
 **A session id the engine issues.**
 

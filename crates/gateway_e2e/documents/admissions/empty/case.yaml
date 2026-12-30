@@ -1,0 +1,7 @@
+kind: refused
+command: smg --check-policy-spec
+spec: spec.yaml
+exit: 1
+contains:
+  - "admissions.batch"
+  - "an admission that states a load limit, a rate limit or both"

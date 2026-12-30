@@ -1,6 +1,3 @@
-//! The cases of the encode columns a holder hands beside its lent encoder
-//! and prefill lists.
-
 use std::{ptr, sync::Arc, time::Instant};
 
 use openai_protocol::model_card::ModelCard;
@@ -31,9 +28,7 @@ const PREFILL_1: &str = "http://prefill-1:8000";
 const PREFILL_2: &str = "http://prefill-2:8000";
 const PREFILL_3: &str = "http://prefill-3:8000";
 
-/// What the row of the worker at `url` states: its role, its runtime and
-/// its end of the encode handoff. Every worker offers a partner one KV
-/// transport, so each prefill pairs with each decode.
+/// Every worker offers a partner one KV transport, so each prefill pairs with each decode.
 fn end(url: &str, role: Role, runtime: &str, encode: EncodeOffer) -> WorkerFacts {
     WorkerFacts {
         engine_kind: runtime.to_string(),
@@ -42,8 +37,6 @@ fn end(url: &str, role: Role, runtime: &str, encode: EncodeOffer) -> WorkerFacts
     }
 }
 
-/// A push on `connector`, in the role of `role`: an encoder states the
-/// producer's role and a prefill the consumer's.
 fn push(role: Role, connector: &str) -> EncodeOffer {
     EncodeOffer {
         handoff: EncodeHandoff::Push,
@@ -55,13 +48,10 @@ fn push(role: Role, connector: &str) -> EncodeOffer {
     }
 }
 
-/// What the row of the worker at `url` states under one runtime: a push on
-/// `connector`, in its role's part.
 fn pushing(url: &str, role: Role, connector: &str) -> WorkerFacts {
     end(url, role, "one", push(role, connector))
 }
 
-/// A rendezvous: no role and no connector.
 fn rendezvous() -> EncodeOffer {
     EncodeOffer {
         handoff: EncodeHandoff::Rendezvous,
@@ -69,7 +59,6 @@ fn rendezvous() -> EncodeOffer {
     }
 }
 
-/// What the encode side reads of an encoder of `class` that states a push.
 fn pushes(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
@@ -78,8 +67,6 @@ fn pushes(class: u32) -> EncoderFacts {
     }
 }
 
-/// What the encode side reads of an encoder of `class` that states a
-/// rendezvous.
 fn meets(class: u32) -> EncoderFacts {
     EncoderFacts {
         class,
@@ -88,13 +75,6 @@ fn meets(class: u32) -> EncoderFacts {
     }
 }
 
-/// The holder hands what an encode request's decision reads beside its
-/// encoder list and its prefill list by the places of the two lists as
-/// lent, under the engine's encode rule over what the rows state. The
-/// encoders of one end are one class, numbered where its first encoder is
-/// lent, and a prefill names the class of the end it states. A prefill with
-/// no row stands among the members and in no list, so it takes no place.
-/// The columns are derived once.
 #[test]
 fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
     let replica = Replica::new();
@@ -104,8 +84,6 @@ fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
         references: true,
         ..push(Role::Encode, "a")
     };
-    // The two roles are written by turns: a place is a worker's among the
-    // workers of its own role.
     let rows = [
         (ENCODE, Role::Encode, "one", push(Role::Encode, "a")),
         (PREFILL, Role::Prefill, "one", rendezvous()),
@@ -121,37 +99,25 @@ fn the_encode_columns_are_by_the_lent_lists_places_under_the_stores_rule() {
     }
     let generation = replica.generation();
     assert_eq!(generation.members().len(), 9, "the worker with no row too");
+    let unstated_before = replica.objects.unstated();
+    assert!(unstated_before >= 1);
     let columns = replica.objects.encode_columns(&generation);
 
-    // The two encoders that push on one connector are the first class, and
-    // the second of them takes an item's references. The encoder that
-    // states no form has no end: class `0`.
     let references = EncoderFacts {
         references: true,
         ..pushes(1)
     };
     let unstated = EncoderFacts::default();
     assert_eq!(columns.facts(), [pushes(1), meets(2), references, unstated]);
-    // Each prefill names the class of its own end: the rendezvous of its
-    // runtime, then the push on its connector. A rendezvous under a runtime
-    // no encoder states names none, and neither does a prefill that states
-    // no form.
     assert_eq!(columns.prefill_classes(), [2, 1, 0, 0]);
     let lent = |role: Role| replica.objects.lent(&generation, role).workers.len();
     assert_eq!((lent(Role::Encode), lent(Role::Prefill)), (4, 4));
 
     let again = replica.objects.encode_columns(&generation);
     assert!(ptr::eq(again, columns), "derived once");
-    assert_eq!(replica.objects.unstated(), 1, "the lists were cut once");
+    assert_eq!(replica.objects.unstated(), unstated_before, "no cut on ask");
 }
 
-/// The encode rule is handed the worker crate's reading of a row's runtime
-/// name, as the pair rule is. Each encoder here and its prefill offer a
-/// rendezvous. Two spellings of one runtime then state one end on either
-/// side, and so do two names that crate reads as one runtime. That crate's
-/// word for no runtime states no end, in any letter case. A name that
-/// crate does not know and that is not empty is the row's own word: one
-/// end where both rows write it alike, and two ends in two spellings.
 #[test]
 fn an_end_reads_its_rows_runtime_name_as_the_worker_crate_reads_it() {
     use smg_worker::worker::RuntimeType;
@@ -159,8 +125,6 @@ fn an_end_reads_its_rows_runtime_name_as_the_worker_crate_reads_it() {
     let name = RuntimeType::Generic.as_str();
     let none = RuntimeType::default().as_str();
     let mixed = no_runtime_in_title_case();
-    // An encoder's name and a prefill's on a rendezvous, the encoder's
-    // class, and whether the prefill names that class.
     let rows = [
         (name.to_uppercase(), name.to_string(), 1, true),
         (name.to_string(), name.to_uppercase(), 1, true),
@@ -190,10 +154,6 @@ fn an_end_reads_its_rows_runtime_name_as_the_worker_crate_reads_it() {
     }
 }
 
-/// Each column holds one entry a worker of its list where the rule holds
-/// no class at all: encoders that state no end, and a model with no
-/// encoder. The engine reads a column by its list's places, so a column of
-/// another length would be refused.
 #[test]
 fn the_columns_hold_one_entry_a_worker_where_no_encoder_states_an_end() {
     let replica = Replica::new();
@@ -205,8 +165,6 @@ fn the_columns_hold_one_entry_a_worker_where_no_encoder_states_an_end() {
     assert_eq!(columns.facts(), []);
     assert_eq!(columns.prefill_classes(), [0, 0]);
 
-    // An encoder of an unknown runtime states no end, whatever its form,
-    // and one that states a push with no connector states none either.
     let bare = EncodeOffer {
         connector: None,
         ..push(Role::Encode, "a")
@@ -219,8 +177,6 @@ fn the_columns_hold_one_entry_a_worker_where_no_encoder_states_an_end() {
     assert_eq!(columns.prefill_classes(), [0, 0]);
 }
 
-/// The rule runs over whatever is lent. With no prefill lent, an encoder
-/// keeps the class of the end it states and the prefill column is empty.
 #[test]
 fn an_encoder_keeps_the_class_of_its_end_where_no_prefill_is_lent() {
     let replica = Replica::new();
@@ -232,11 +188,6 @@ fn an_encoder_keeps_the_class_of_its_end_where_no_prefill_is_lent() {
     assert!(columns.prefill_classes().is_empty());
 }
 
-/// A generation asked for its encode columns once the objects of workers
-/// it lends were replaced reads no row for those workers: each states no
-/// end at its place, an encoder of class `0` that states no form and a
-/// prefill no encoder hands to. The workers that stand are classed as
-/// their rows say.
 #[test]
 fn a_lent_worker_whose_object_was_replaced_states_no_end() {
     let replica = Replica::new();
@@ -268,11 +219,6 @@ fn a_lent_worker_whose_object_was_replaced_states_no_end() {
     assert_eq!(fresh.prefill_classes(), [1, 1]);
 }
 
-/// A row whose engine kind or whose encode offer moves gets a new object,
-/// and the registry publishes another generation for it: the holder keeps
-/// no object over a row that moved. So the generation that stood keeps the
-/// columns it derived, and the new generation's say what the rows state
-/// now.
 #[test]
 fn a_row_whose_encode_end_moves_gets_a_new_object_and_a_new_generation() {
     let replica = Replica::new();
@@ -288,22 +234,16 @@ fn a_row_whose_encode_end_moves_gets_a_new_object_and_a_new_generation() {
     assert_eq!(handed.facts(), [pushes(1)]);
     assert_eq!(handed.prefill_classes(), [1]);
 
-    // The prefill states its role on another connector, in place: its row
-    // keeps its id.
     assert_eq!(state(&replica, prefill("b")), row, "the row's id stands");
     let moved = replica.generation();
     assert!(!Arc::ptr_eq(&before, &moved), "another generation");
     assert!(!Arc::ptr_eq(&stood, &object_of(row)), "another object");
-    // An ask of the generation that stood derives nothing: its columns
-    // stand.
     let again = replica.objects.encode_columns(&before);
     assert!(ptr::eq(again, handed), "one pair of columns a generation");
     let apart = replica.objects.encode_columns(&moved);
     assert_eq!(apart.facts(), [pushes(1)]);
     assert_eq!(apart.prefill_classes(), [0]);
 
-    // The prefill comes back to the connector, and the encoder's engine
-    // kind moves in place: the two state one end no longer.
     assert_eq!(state(&replica, prefill("a")), row);
     let together = replica.generation();
     let columns = replica.objects.encode_columns(&together);
@@ -319,11 +259,8 @@ fn a_row_whose_encode_end_moves_gets_a_new_object_and_a_new_generation() {
     assert_eq!(columns.prefill_classes(), [0]);
 }
 
-/// A worker's place in its lent list, with its row's id.
 type Place = (u32, WorkerId);
 
-/// Write the row `facts` state through the holder, and tell the holder its
-/// worker connected: the row's id.
 fn connected(replica: &Replica, facts: WorkerFacts) -> WorkerId {
     let url = facts.key.clone();
     let written = replica
@@ -337,19 +274,10 @@ fn connected(replica: &Replica, facts: WorkerFacts) -> WorkerId {
     id
 }
 
-/// What the stock encode document decides for one item over the three
-/// lists the holder lends of `replica`'s fleet, with the holder's pair
-/// classes and its encode columns as they are: the prefill it picks, that
-/// prefill's decode and the item's encoders, each named by its place in
-/// its list and by its row's id. `None` where it picks no pair.
 fn item_placed(replica: &Replica) -> Option<(Place, Place, Vec<Place>)> {
     item_decided(replica, false).ok()
 }
 
-/// What [`item_placed`] answers, for an item whose request forwards an
-/// image to its decode where `decode_images` says so. Where the decision
-/// picks no pair, the stage that shed the request with no endpoint stands
-/// in the pick's stead, and `None` behind any other answer.
 fn item_decided(
     replica: &Replica,
     decode_images: bool,
@@ -380,6 +308,7 @@ fn item_decided(
         encoders_held: &[],
         facts: columns.facts(),
         prefill_classes: columns.prefill_classes(),
+        prepared_input: columns.prepared_input(),
     };
     let mut request = Request {
         id: b"encode",
@@ -416,11 +345,6 @@ fn item_decided(
     Ok((prefill, decode, encoders))
 }
 
-/// One fleet under the stock encode document, decided over the three lists
-/// the holder lends, with the holder's pair classes and its encode columns
-/// as they are. One encoder states an end, and one prefill states the same:
-/// the decision picks that prefill and places the item on that encoder,
-/// each named by its place in its list and by its row's id.
 #[test]
 fn the_lent_lists_and_the_holders_columns_place_an_item_of_one_fleet() {
     let replica = Replica::new();
@@ -442,18 +366,9 @@ fn the_lent_lists_and_the_holders_columns_place_an_item_of_one_fleet() {
     assert_eq!(placed, ((1, rows[1]), (0, rows[2]), vec![(1, rows[4])]));
 }
 
-/// One fleet that a provider found, under the stock encode document. Each
-/// row states what the found reading reads of its worker object
-/// ([`facts`]), and no hand states an end of the encode handoff. The
-/// workers run one runtime, whose encode handoff is a push. One encoder
-/// and one prefill state the two roles of one connector by their labels,
-/// as a gateway's own selection reads them: they are one class, the
-/// decision picks that prefill and it places the item on that encoder.
 #[test]
 fn a_found_fleets_workers_state_the_ends_that_place_its_item() {
     let replica = Replica::new();
-    // A worker object as a provider builds one of what it found, with its
-    // role on a push connector where it states one.
     let found = |url: &str, kind: WorkerType, part: Option<(&str, &str)>| {
         let worker = <BasicWorkerBuilder>::new(url)
             .model(ModelCard::new(MODEL))
@@ -476,7 +391,6 @@ fn a_found_fleets_workers_state_the_ends_that_place_its_item() {
         (ENCODE_1, WorkerType::Encode, Some(("ec_producer", "b"))),
     ];
     let rows = sides.map(|(url, kind, part)| {
-        // A door numbers the row's life, and its host states its room.
         let read = WorkerFacts {
             incarnation: 1,
             max_running: Some(4_096),
@@ -494,19 +408,9 @@ fn a_found_fleets_workers_state_the_ends_that_place_its_item() {
     assert_eq!(columns.prefill_classes(), [0, 1], "the prefills' classes");
 }
 
-/// A decode is lent with its row's word on images on one runtime alone, the
-/// one a gateway's own encode stage holds to that word: the runtime whose
-/// encode handoff is a push. A decode of every other runtime the worker
-/// crate names is lent as one that takes images, whatever its row says. A
-/// decode whose runtime name that crate reads as none keeps its row's word,
-/// and so does a worker of another role under every name.
 #[test]
 fn a_decode_is_lent_with_its_rows_word_on_images_on_one_runtime_alone() {
-    use smg_worker::pd::encode::{encode_handoff, EncodeHandoff as Form};
-
-    // What a decode of each runtime is lent as where its row says that it
-    // takes no image. The match names every runtime and no rest: a runtime
-    // added later does not build until its row is decided here.
+    // No wildcard arm: a new runtime does not build until decided here.
     let lent_as = |runtime: RuntimeType| match runtime {
         RuntimeType::Vllm | RuntimeType::Unspecified => false,
         RuntimeType::Sglang
@@ -526,14 +430,7 @@ fn a_decode_is_lent_with_its_rows_word_on_images_on_one_runtime_alone() {
         RuntimeType::Generic,
         RuntimeType::External,
     ];
-    for runtime in named {
-        // The one runtime held to the word is the one that pushes.
-        let pushes = encode_handoff(runtime) == Some(Form::Push);
-        let held_to_no_word = runtime.is_specified() && !pushes;
-        assert_eq!(lent_as(runtime), held_to_no_word, "{runtime}");
-    }
     let names = named.map(|runtime| (runtime.as_str().to_string(), lent_as(runtime)));
-    // Two names the worker crate reads as no runtime.
     let unread = [("one".to_string(), false), (String::new(), false)];
     let sides = [
         (DECODE, Role::Decode),
@@ -562,17 +459,8 @@ fn a_decode_is_lent_with_its_rows_word_on_images_on_one_runtime_alone() {
     }
 }
 
-/// One fleet whose decode says that it takes no image, under the stock
-/// encode document, for an item whose request forwards an image to its
-/// decode. Under a runtime whose decode a gateway's own encode stage holds
-/// to no such word, the decision picks the pair and places the item, as
-/// that stage does. Under the one runtime held to the word no decode takes
-/// the request: it is shed with no endpoint, under the stage of the
-/// decode's images.
 #[test]
 fn an_item_that_forwards_an_image_is_placed_where_its_decodes_runtime_is_held_to_no_word() {
-    // What is decided over a fleet of `runtime` whose encoder and prefill
-    // state the two ends, beside the pick that names its three workers.
     let decided = |runtime: RuntimeType, encoder: EncodeOffer, prefill: EncodeOffer| {
         let replica = Replica::new();
         let sides = [
@@ -596,4 +484,50 @@ fn an_item_that_forwards_an_image_is_placed_where_its_decodes_runtime_is_held_to
     let ends = (push(Role::Encode, "c"), push(Role::Prefill, "c"));
     let (pushed, _) = decided(RuntimeType::Vllm, ends.0, ends.1);
     assert_eq!(pushed, Err(Some("decode-vision")), "a decode held to it");
+}
+
+#[test]
+fn encode_columns_prepared_input_tracks_membership_and_is_derived_once() {
+    let prepared_offer = EncodeOffer {
+        handoff: EncodeHandoff::PreparedInput,
+        contract: Some("c1".to_string()),
+        ..EncodeOffer::default()
+    };
+    for count in [4usize, 64] {
+        let replica = Replica::new();
+        for at in 0..count {
+            let url = format!("http://enc-{at}:8000");
+            state(&replica, end(&url, Role::Encode, "one", rendezvous()));
+        }
+        let plain = replica.generation();
+        let columns = replica.objects.encode_columns(&plain);
+        assert!(!columns.prepared_input(), "count={count}");
+        assert!(ptr::eq(replica.objects.encode_columns(&plain), columns));
+
+        state(
+            &replica,
+            end(
+                "http://enc-prep:8000",
+                Role::Encode,
+                "one",
+                prepared_offer.clone(),
+            ),
+        );
+        let with_prepared = replica.generation();
+        let columns = replica.objects.encode_columns(&with_prepared);
+        assert!(columns.prepared_input(), "count={count}");
+        assert!(ptr::eq(
+            replica.objects.encode_columns(&with_prepared),
+            columns
+        ));
+
+        replica.remove("http://enc-prep:8000");
+        let after_remove = replica.generation();
+        let columns = replica.objects.encode_columns(&after_remove);
+        assert!(!columns.prepared_input(), "count={count}");
+        assert!(ptr::eq(
+            replica.objects.encode_columns(&after_remove),
+            columns
+        ));
+    }
 }

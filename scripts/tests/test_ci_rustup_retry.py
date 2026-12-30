@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -189,6 +191,18 @@ def test_the_toolchain_install_is_retried_after_a_failed_download(tmp_path: Path
     calls = lines(tmp_path / "calls")
     assert len(calls) == 2 and calls[0] == calls[1]
     assert calls[0].startswith("-y --default-toolchain ")
+    assert "--profile minimal" in calls[0]
+    tokens = shlex.split(calls[0])
+    installed_components: set[str] = set()
+    for idx, token in enumerate(tokens):
+        if token in {"-c", "--component"} and idx + 1 < len(tokens):
+            installed_components.update(tokens[idx + 1].split(","))
+    toolchain = tomllib.loads((REPO / "rust-toolchain.toml").read_text())["toolchain"]
+    required_components = set(toolchain.get("components", ()))
+    assert required_components <= installed_components, (
+        f"ci_install_rust.sh must install rust-toolchain.toml components "
+        f"{sorted(required_components)} inside the retried rustup call; got {sorted(installed_components)}"
+    )
     assert lines(tmp_path / "sleeps") == ["10"]
     assert lines(tmp_path / "github_path") == [f"{tmp_path}/home/.cargo/bin"]
     assert lines(tmp_path / "ceilings") == ["180", "180"]

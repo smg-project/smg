@@ -35,9 +35,9 @@ profiles:
     pick:
       best: { sample: 16 }
 bindings:
-  - match: { model: "*", phase: [prefill, decode] }
+  - match: { model: "*" }
     plan: pd-pair
-    profiles: { prefill: prefill, decode: decode }
+    profile: { prefill: prefill, decode: decode }
   - match: { model: "*" }
     profile: cache_aware
 ```

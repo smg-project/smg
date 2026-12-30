@@ -1,0 +1,33 @@
+shows: A rate limit under a labelled binding passes three requests to the labelled worker, then refuses two with no worker named.
+
+workers:
+  - name: long
+    args: [--context-length, "65536"]
+  - name: other
+
+script:
+  - send: { as: five, count: 5 }
+
+expect:
+  # Round robin without the label would give other one of the three.
+  - answers:
+      of: five
+      status: { 200: 3, 429: 2 }
+      worker: { long: 3 }
+  # The admission refuses ahead of any placement.
+  - answers:
+      of: five
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        x-smg-routed-worker-id: { present: false }
+  - received: { long: 3, other: 0 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused, amount: requests }
+      is: 2

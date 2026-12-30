@@ -87,7 +87,6 @@ fn a_round_sends_a_fresh_batch_once_and_the_unacked_ops_every_tick() {
         [StreamMessageType::StreamBatch, StreamMessageType::CrdtBatch]
     );
 
-    // The same Arc again: the stream batch is consumed, the op is still unacked.
     send_round(
         &mut state,
         &batch,
@@ -99,7 +98,6 @@ fn a_round_sends_a_fresh_batch_once_and_the_unacked_ops_every_tick() {
     );
     assert_eq!(kinds(&mut rx), [StreamMessageType::CrdtBatch]);
 
-    // Acked: nothing left to send for this Arc.
     acked.write().merge_max(&CrdtWatermark::from_ops(&[first]));
     send_round(
         &mut state,
@@ -112,7 +110,6 @@ fn a_round_sends_a_fresh_batch_once_and_the_unacked_ops_every_tick() {
     );
     assert!(kinds(&mut rx).is_empty());
 
-    // A new round batch (fresh Arc) is sent again; frames are numbered in order.
     let next = round(&[("td:x", b"d")], &[], vec![]);
     send_round(&mut state, &next, Some("peer"), &acked, "me", &mut seq, &tx);
     let msg = rx.try_recv().expect("the fresh batch is sent");
@@ -132,7 +129,6 @@ fn a_round_before_the_peer_is_known_sends_the_ops_but_keeps_the_batch() {
     send_round(&mut state, &batch, None, &acked, "me", &mut seq, &tx);
     assert_eq!(kinds(&mut rx), [StreamMessageType::CrdtBatch]);
 
-    // Once the peer is learned the same Arc still counts as fresh.
     send_round(
         &mut state,
         &batch,
@@ -167,8 +163,6 @@ fn a_closed_sink_ends_the_round() {
     assert_eq!(outcome, RoundOutcome::Closed);
 }
 
-/// A sink with room for everything but stream batches, which it refuses as
-/// full after the first: the shape of a channel that fills mid-round.
 struct FullForStreamBatches {
     inner: mpsc::Sender<StreamMessage>,
     stream_batches_taken: AtomicUsize,
@@ -194,7 +188,7 @@ fn a_full_sink_drops_the_rest_of_the_stream_batches_and_the_ops_still_go_out() {
     };
     let acked = RwLock::new(CrdtWatermark::new());
     let mut state = SenderState::default();
-    // Six drain entries make two stream batches (five chunks per batch).
+    // Six entries make two stream batches at `DEFAULT_MAX_CHUNKS_PER_BATCH` (5).
     let keys: Vec<String> = (0..6).map(|i| format!("td:{i}")).collect();
     let drain: Vec<(&str, &[u8])> = keys.iter().map(|k| (k.as_str(), b"d".as_slice())).collect();
     let batch = round(&drain, &[], vec![op("worker:a", 1)]);
@@ -241,13 +235,18 @@ fn frame(kind: StreamMessageType, payload: Option<StreamPayload>, sequence: u64)
     }
 }
 
+fn peer_name(name: &str) -> Arc<str> {
+    Arc::from(name)
+}
+
 #[tokio::test]
 async fn a_heartbeat_is_handed_to_the_end_unanswered() {
     let (tx, mut rx) = mpsc::channel::<StreamMessage>(4);
     let acked = RwLock::new(CrdtWatermark::new());
+    let peer = peer_name("peer");
     let outcome = handle_frame(
         frame(StreamMessageType::Heartbeat, None, 9),
-        "peer",
+        &peer,
         "me",
         None,
         &acked,
@@ -263,6 +262,7 @@ async fn a_heartbeat_is_handed_to_the_end_unanswered() {
 async fn acks_and_nacks_are_handed_to_the_end() {
     let (tx, _rx) = mpsc::channel::<StreamMessage>(4);
     let acked = RwLock::new(CrdtWatermark::new());
+    let peer = peer_name("peer");
     let ack = frame(
         StreamMessageType::Ack,
         Some(StreamPayload::Ack(StreamAck {
@@ -273,7 +273,7 @@ async fn acks_and_nacks_are_handed_to_the_end() {
         3,
     );
     assert_eq!(
-        handle_frame(ack, "peer", "me", None, &acked, &mut || 1, &tx).await,
+        handle_frame(ack, &peer, "me", None, &acked, &mut || 1, &tx).await,
         Frame::Ack {
             success: Some(true),
             sequence: 3
@@ -281,7 +281,7 @@ async fn acks_and_nacks_are_handed_to_the_end() {
     );
     let bare_ack = frame(StreamMessageType::Ack, None, 4);
     assert_eq!(
-        handle_frame(bare_ack, "peer", "me", None, &acked, &mut || 1, &tx).await,
+        handle_frame(bare_ack, &peer, "me", None, &acked, &mut || 1, &tx).await,
         Frame::Ack {
             success: None,
             sequence: 4
@@ -289,7 +289,7 @@ async fn acks_and_nacks_are_handed_to_the_end() {
     );
     let nack = frame(StreamMessageType::Nack, None, 5);
     assert_eq!(
-        handle_frame(nack, "peer", "me", None, &acked, &mut || 1, &tx).await,
+        handle_frame(nack, &peer, "me", None, &acked, &mut || 1, &tx).await,
         Frame::Nack { sequence: 5 }
     );
 }
@@ -305,20 +305,66 @@ async fn a_stream_batch_reaches_the_mesh_kv_subscriber() {
         },
     );
     let mut sub = ns.subscribe("model-1");
+    let mut peer_sub = ns.subscribe_with_sender("model-1");
     let (tx, _rx) = mpsc::channel::<StreamMessage>(4);
     let acked = RwLock::new(CrdtWatermark::new());
+    let peer = peer_name("peer");
 
-    let batch = round(&[("td:model-1", b"delta")], &[], vec![]);
-    let mut batches = build_peer_stream_batches(&batch, "receiver");
-    let msg = wrap_stream_batch(batches.remove(0), 1, "peer");
-    let outcome = handle_frame(msg, "peer", "me", Some(&mesh_kv), &acked, &mut || 1, &tx).await;
+    let batch1 = round(&[("td:model-1", b"delta")], &[], vec![]);
+    let mut batches1 = build_peer_stream_batches(&batch1, "receiver");
+    let msg1 = wrap_stream_batch(batches1.remove(0), 1, "peer");
+    let outcome = handle_frame(msg1, &peer, "me", Some(&mesh_kv), &acked, &mut || 1, &tx).await;
     assert_eq!(outcome, Frame::Continue);
 
-    let (key, payload) = sub.receiver.recv().await.expect("the entry is published");
+    let batch2 = round(&[("td:model-1", b"delta2")], &[], vec![]);
+    let mut batches2 = build_peer_stream_batches(&batch2, "receiver");
+    let msg2 = wrap_stream_batch(batches2.remove(0), 2, "");
+    assert_eq!(
+        handle_frame(msg2, &peer, "me", Some(&mesh_kv), &acked, &mut || 2, &tx).await,
+        Frame::Continue
+    );
+
+    let (key, payload) = sub.receiver.try_recv().expect("the entry is published");
     assert_eq!(key, "td:model-1");
     let fragments = payload.expect("a value, not a delete");
     let value: Vec<u8> = fragments.iter().flat_map(|b| b.iter().copied()).collect();
     assert_eq!(value, b"delta");
+
+    let (sender1, _, _) = peer_sub.receiver.try_recv().expect("first peer event");
+    let (sender2, _, _) = peer_sub.receiver.try_recv().expect("second peer event");
+    let s1 = sender1.expect("first sender");
+    let s2 = sender2.expect("second sender");
+    assert_eq!(s1.as_ref(), "peer");
+    assert!(
+        Arc::ptr_eq(&s1, &peer) && Arc::ptr_eq(&s2, &peer),
+        "batches on one connection must share the connection's Arc<str>"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_batch_with_conflicting_peer_id_closes_stream_without_dispatching() {
+    let mesh_kv = MeshKV::new("receiver".to_owned());
+    let ns = mesh_kv.configure_stream_prefix(
+        "td:",
+        StreamConfig {
+            max_buffer_bytes: 64 * 1024,
+            routing: StreamRouting::Broadcast,
+        },
+    );
+    let mut peer_sub = ns.subscribe_with_sender("model-1");
+    let (tx, _rx) = mpsc::channel::<StreamMessage>(4);
+    let acked = RwLock::new(CrdtWatermark::new());
+    let dialed = peer_name("dialed-peer");
+
+    let batch = round(&[("td:model-1", b"spoofed-delta")], &[], vec![]);
+    let mut batches = build_peer_stream_batches(&batch, "receiver");
+    let msg = wrap_stream_batch(batches.remove(0), 1, "other-peer");
+    let outcome = handle_frame(msg, &dialed, "me", Some(&mesh_kv), &acked, &mut || 1, &tx).await;
+    assert_eq!(outcome, Frame::PeerMismatch);
+    assert!(
+        matches!(peer_sub.receiver.try_recv(), Err(TryRecvError::Empty)),
+        "conflicting peer_id frame must never reach subscribers"
+    );
 }
 
 #[tokio::test]
@@ -335,7 +381,16 @@ async fn a_crdt_batch_is_merged_and_acked_back() {
     let (tx, mut rx) = mpsc::channel::<StreamMessage>(4);
     let acked = RwLock::new(CrdtWatermark::new());
 
-    let outcome = handle_frame(msg, "peer", "me", Some(&receiver), &acked, &mut || 8, &tx).await;
+    let outcome = handle_frame(
+        msg,
+        &peer_name("peer"),
+        "me",
+        Some(&receiver),
+        &acked,
+        &mut || 8,
+        &tx,
+    )
+    .await;
     assert_eq!(outcome, Frame::Continue);
     assert_eq!(
         r_ns.get("worker:a"),
@@ -372,9 +427,10 @@ async fn a_crdt_batch_on_a_full_sink_is_merged_and_its_ack_dropped_without_block
         .expect("the one slot is taken");
     let acked = RwLock::new(CrdtWatermark::new());
 
+    let peer = peer_name("peer");
     let outcome = tokio::time::timeout(
         Duration::from_millis(500),
-        handle_frame(msg, "peer", "me", Some(&receiver), &acked, &mut || 8, &tx),
+        handle_frame(msg, &peer, "me", Some(&receiver), &acked, &mut || 8, &tx),
     )
     .await;
     assert_eq!(
@@ -409,7 +465,7 @@ async fn a_crdt_ack_advances_the_send_watermark() {
         2,
         "peer",
     );
-    let outcome = handle_frame(msg, "peer", "me", None, &acked, &mut || 1, &tx).await;
+    let outcome = handle_frame(msg, &peer_name("peer"), "me", None, &acked, &mut || 1, &tx).await;
     assert_eq!(outcome, Frame::Continue);
     assert!(
         !acked.read().allows(&first),
@@ -425,6 +481,7 @@ async fn a_crdt_ack_advances_the_send_watermark() {
 async fn the_retired_v1_types_are_ignored() {
     let (tx, mut rx) = mpsc::channel::<StreamMessage>(4);
     let acked = RwLock::new(CrdtWatermark::new());
+    let peer = peer_name("peer");
     for kind in [
         StreamMessageType::IncrementalUpdate,
         StreamMessageType::SnapshotRequest,
@@ -433,7 +490,7 @@ async fn the_retired_v1_types_are_ignored() {
     ] {
         let outcome = handle_frame(
             frame(kind, None, 1),
-            "peer",
+            &peer,
             "me",
             None,
             &acked,

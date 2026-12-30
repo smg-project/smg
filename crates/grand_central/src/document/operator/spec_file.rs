@@ -1,65 +1,30 @@
-//! The policy spec's file source (design 10.1): the document is a file, read
-//! at the start and watched from then on.
-//!
-//! One watch serves two hosts, each through its door ([`Door`]). A
-//! controller's door is the one of its generations, under its lease: the
-//! rest of this page says what the watch does there. A host that runs its
-//! own engine, and read its file at its own start, watches the file through
-//! a door that leads alone ([`SpecFileWatch`]): each state of the file that
-//! stood still is handed to the host's own check, whole.
-//!
-//! The start reads the file as it stands, through every link on its path (a
-//! mounted ConfigMap's file is a link), and applies its document as the
-//! source's first ([`Door`]). A file that cannot be read, a file over
-//! the bound (refused by its size, unread) and a document that does not run
-//! each refuse the start. So does a pipe, a device or a directory: the look
-//! refuses it by its kind, unopened. A name may turn between a look and its
-//! read, so the read opens without waiting and never as a controlling
-//! terminal, and reads only what the opened file says is a regular file.
-//!
-//! The watch is a poll. A second after each look ended the path is resolved
-//! and the file's identity read: where the path leads once every link is
-//! followed, the file's size and times, and on Unix its inode. Two looks
-//! are never closer than a poll, however long one took. A file is read
-//! only when its identity moved from the one last read and then stood still
-//! for one poll: an update that swaps a link is a new identity at once, and
-//! an edit in place is not read half written. A leader's read applies the
-//! document, leaves it unchanged or rejects it. A rejected state (a
-//! document that does not run, a file over the bound, a file that cannot
-//! be read) is counted once while it stands under a lead, and the running
-//! generation stays. A file that keeps moving is never read and is told
-//! as a rejected state.
-//!
-//! Under a shared lease the watch looks whether its replica leads or
-//! follows. A leader's look hands the document to the door, which applies
-//! it. The look of a replica that follows shows the door the document
-//! ([`Door::shown`]): the door passes it and keeps none of its
-//! bytes, nothing is applied, and nothing is said of a file that cannot be
-//! read or does not run. So the door knows
-//! whether the file moved before or after the generations its replica
-//! followed, and a take runs the file only where it holds the newer word.
-//!
-//! A file is read whole or not at all, at the start and under the watch: its
-//! identity is looked at before and after the read, and the opened file's
-//! identity is checked before and after its bytes. What a read gave while
-//! the file moved, bytes or an error, is no state of the file: a mount's
-//! rotation takes a version's directory from under an open. The start reads
-//! such a file again, and the watch reads it once it stood still.
-//!
-//! Limit. An identity is the file system's word: an edit in place that keeps
-//! the file's size, made within the timestamp grain of the last look, is
-//! seen at the file's next change. A swapped link is always seen.
+//! A mount can remove a version directory mid-read: recheck the path before accepting a file's
+//! bytes or read error, and discard either result if it moved.
 
+#[cfg(feature = "fs-watch")]
+use std::{ffi::OsString, path::Component};
 use std::{
     fs,
+    future::Future,
     io::{self, Read},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
 };
 
-use tokio::{sync::watch, task::JoinError, time::sleep};
-use tracing::{debug, error, info, warn};
+use sha2::{Digest as _, Sha256};
+#[cfg(feature = "fs-watch")]
+use smg_service_discovery::fs_watch::{directory_of, settle, DirectoryWatch};
+#[cfg(feature = "fs-watch")]
+use tokio::sync::mpsc;
+use tokio::{
+    sync::watch,
+    task::JoinError,
+    time::{sleep, sleep_until, Instant},
+};
+#[cfg(feature = "fs-watch")]
+use tracing::debug;
+use tracing::{error, info, warn};
 
 use super::{spec_store::NOT_A_FILE, ApplyOutcome, Format, SpecRejected, MAX_DOCUMENT_BYTES};
 use crate::{
@@ -68,57 +33,41 @@ use crate::{
     store::StaleGeneration,
 };
 
-/// The lead a source read its bytes under ([`Door::lead`]): its entry is
-/// admitted under that lead, and under no other.
+/// A watch may publish bytes only under the lead sampled before the read, so overlapping looks on
+/// two replicas cannot apply one file under two generation numbers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Leading {
-    /// A replica alone over its lease: its source writes always. A host
-    /// that runs its own engine leads so.
     Alone,
-    /// A replica under a shared lease, whose fence showed this term.
     #[cfg(feature = "controller")]
     Term(u64),
 }
 
-/// The door a file's watch hands its document to: who applies it, under
-/// which lead, and who is told a rejected state. A controller's door is the
-/// one of its generations, which stands under its lease. A host that runs
-/// its own engine has a door that leads alone ([`SpecFileWatch`]).
 pub(crate) trait Door: Send + Sync {
-    /// The lead the door writes under now: `None` for a replica that
-    /// follows.
+    /// The current lead, or `None` for a follower.
     fn lead(&self) -> Option<Leading>;
 
-    /// Hands the door the start's document, where it still waits for its
-    /// replica's first lead.
     fn deferred_now(&self);
 
-    /// The door's count of takes of its lead.
     fn takes(&self) -> u64;
 
-    /// Whether the file's document has stood on this replica since the
-    /// file took it.
+    #[cfg(feature = "controller")]
+    fn taken(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+
     fn source_stood(&self) -> bool;
 
-    /// Shows the door what the file holds, read by the look of a replica
-    /// that follows: nothing is applied.
+    /// A follower neither applies nor keeps the bytes; `None` reports a file that could not be
+    /// read, including on a leader.
     fn shown(&self, document: Option<&[u8]>, format: Format);
 
-    /// The start's document: applied as the source's first, or kept for
-    /// the replica's first lead. A controller's start hands it: a host
-    /// reads its file at its own start.
-    ///
-    /// # Errors
-    ///
-    /// The refusal of a document that does not run: it refuses the start.
+    /// Whether no look finds the file at rest: it moved at each of the last looks, too many to call
+    /// it settling, or its path cannot be looked up.
+    fn restless(&self, _moves: bool) {}
+
     #[cfg(feature = "controller")]
     fn start_with(&self, document: Vec<u8>, format: Format) -> Result<(), SpecRejected>;
 
-    /// Applies `document`, read under `lead`.
-    ///
-    /// # Errors
-    ///
-    /// Why the document was not applied: the running generation stays.
     fn apply_under(
         &self,
         lead: Option<Leading>,
@@ -126,39 +75,32 @@ pub(crate) trait Door: Send + Sync {
         format: Format,
     ) -> Result<ApplyOutcome, SpecRejected>;
 
-    /// Tells a rejected state of the file: one event and one count.
     fn reject(&self, rejected: SpecRejected) -> SpecRejected;
 
-    /// How long the watch sleeps ahead of its next step: `most`, or less
-    /// where the start's document waits for a lead that opens sooner.
     fn nap(&self, most: Duration) -> Duration;
 }
 
-/// Between two looks at the file.
 pub(crate) const POLL: Duration = Duration::from_secs(1);
 
-/// How many times a start reads a file that moves under its read before it
-/// refuses.
+#[cfg(any(test, feature = "fs-watch"))]
+pub(crate) const SLOW_LOOK: Duration = Duration::from_secs(30);
+
 #[cfg(feature = "controller")]
 const START_READS: usize = 3;
 
-/// How many looks in a row find the file moved before the watch tells it as
-/// a file that does not stand still.
 const RESTLESS_LOOKS: u32 = 5;
 
-/// What one look at the path found.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Seen {
-    /// A file, by its identity.
     File(Identity),
-    /// No file a look could read the identity of, by the error's text.
+    /// No regular file stands at the path.
     Unreadable(String),
+    /// The lookup itself failed, which says nothing of the file.
+    LookupFailed(String),
 }
 
-/// A file's identity: two looks that read the same one saw the same bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Identity {
-    /// Where the path leads once every link is followed.
     resolved: PathBuf,
     len: u64,
     modified: Option<SystemTime>,
@@ -166,7 +108,6 @@ struct Identity {
     inode: Inode,
 }
 
-/// The file's inode, with the time of its last change.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Inode {
@@ -178,8 +119,19 @@ struct Inode {
 fn look(path: &Path) -> Seen {
     match identity(path) {
         Ok(identity) => Seen::File(identity),
-        Err(error) => Seen::Unreadable(error.to_string()),
+        // An error of no system call is [`NOT_A_FILE`].
+        Err(error) if error.raw_os_error().is_none() || is_gone(&error) => {
+            Seen::Unreadable(error.to_string())
+        }
+        Err(error) => Seen::LookupFailed(error.to_string()),
     }
+}
+
+fn is_gone(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
 }
 
 fn identity(path: &Path) -> io::Result<Identity> {
@@ -190,8 +142,6 @@ fn identity(path: &Path) -> io::Result<Identity> {
 
 impl Identity {
     fn from_metadata(resolved: PathBuf, metadata: &fs::Metadata) -> io::Result<Self> {
-        // A pipe, a device or a directory is no regular-file identity. This
-        // is checked both for a path look and for an opened descriptor.
         if !metadata.is_file() {
             return Err(io::Error::other(NOT_A_FILE));
         }
@@ -212,10 +162,8 @@ impl Identity {
     }
 }
 
-/// Opens the file without waiting, and never as the process's controlling
-/// terminal. An open of a pipe waits for a writer otherwise, a start's
-/// without end, and a session leader that has no terminal takes the first
-/// terminal's device it opens: the kind is read after the open.
+/// A pipe could block startup waiting for a writer, and a session leader without a controlling
+/// terminal could acquire one by opening a terminal device.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn open(path: &Path) -> io::Result<fs::File> {
     use rustix::fs::{Mode, OFlags};
@@ -225,24 +173,16 @@ fn open(path: &Path) -> io::Result<fs::File> {
     Ok(opened.into())
 }
 
-/// [`open`] on a target whose file calls this crate does not hold: the
-/// plain open, behind a look that found a regular file.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn open(path: &Path) -> io::Result<fs::File> {
     fs::File::open(path)
 }
 
-/// The file's bytes, whole, when its opened descriptor was the looked file
-/// and kept that identity through the read, and `None` where it was not: a
-/// file that moved. A file over the bound is refused by its size, unread. A
-/// descriptor that is no regular file is no looked file, so it is `None`,
-/// unread: a read of a pipe or of a terminal's device waits on a writer.
+/// `None` means the file moved.
 fn read(identity: &Identity) -> Option<Result<Vec<u8>, SpecRejected>> {
     read_with(identity, fs::File::metadata, read_to_bound)
 }
 
-/// [`read`] with descriptor operations as arguments, so cases can observe a
-/// byte read and make descriptor metadata fail.
 fn read_with(
     identity: &Identity,
     mut metadata: impl FnMut(&fs::File) -> io::Result<fs::Metadata>,
@@ -252,15 +192,10 @@ fn read_with(
         return Some(Err(SpecRejected::TooLarge(identity.len)));
     }
     let unreadable = |error: io::Error| SpecRejected::Unreadable(error.to_string());
-    // The opened file has the word, not the path a look found: the name may
-    // have turned between the two.
     let file = match open(&identity.resolved) {
         Ok(file) => file,
         Err(error) => {
-            if matches!(
-                error.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) {
+            if is_gone(&error) {
                 return None;
             }
             return Some(Err(unreadable(error)));
@@ -275,11 +210,6 @@ fn read_with(
         return None;
     }
     let mut bytes = Vec::with_capacity(usize::try_from(identity.len).unwrap_or(0));
-    // One byte past the bound and no more. A file that grew since the look
-    // is another file at the look after the read. A file whose size a look
-    // cannot read (one the kernel writes as it is read) and that streams
-    // past the bound hands the door one byte over it and is refused by its
-    // size, never cut to a prefix that may parse.
     let document = read_bytes(&file, &mut bytes)
         .map(|_| bytes)
         .map_err(unreadable);
@@ -291,80 +221,203 @@ fn read_with(
     (after == opened).then_some(document)
 }
 
+/// Read up to one extra byte so the door can reject an oversized stream by size, even if its
+/// truncated prefix would parse.
 fn read_to_bound(file: &fs::File, bytes: &mut Vec<u8>) -> io::Result<usize> {
     file.take(MAX_DOCUMENT_BYTES + 1).read_to_end(bytes)
 }
 
-/// What one look of the watch did.
-#[derive(Debug, Eq, PartialEq)]
-enum Look {
-    /// The file is as it was last read.
-    Same,
-    /// The file moved: it is read once it has stood still for one poll.
-    Settling,
-    /// The file moved at [`RESTLESS_LOOKS`] looks in a row and was never
-    /// read: told at this look, once.
-    Restless,
-    /// The file was read while its replica follows: the door was shown what
-    /// the file holds and applied nothing ([`Door::shown`]).
-    Shown,
-    /// The file was read and the door read nothing of it: its replica
-    /// stopped leading under the look, or leads under another term by now,
-    /// and the number is the standing one ([`ApplyOutcome::Waits`]). The state
-    /// stays unread.
-    Waits(u64),
-    /// The file was read and its document handed to the door, with this
-    /// outcome.
-    Read(Result<ApplyOutcome, SpecRejected>),
+fn digest_of(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
 }
 
-/// The file source: the path, and where its watch stands.
+#[derive(Debug, Eq, PartialEq)]
+enum Look {
+    Same,
+    Settling,
+    Restless,
+    Shown,
+    /// Leadership ended or changed terms during the look. Keep the state unread for retry.
+    /// The number is the standing generation ([`ApplyOutcome::Waits`]).
+    Waits(u64),
+    Read(Result<ApplyOutcome, SpecRejected>),
+    Unread(SpecRejected),
+}
+
+/// What was told of the pending state's read error: to the door under a lead, and in a
+/// standby's log since a lead last looked.
+#[derive(Default)]
+struct Unread {
+    /// With the count of takes for a lead alone, whose takes all read alike.
+    leader: Option<(Leading, Option<u64>, String)>,
+    standby: Option<String>,
+}
+
+#[derive(Eq, PartialEq)]
+enum FileState {
+    Bytes(Identity, [u8; 32]),
+    /// A regular file with no read bytes: oversized when settled, or a failed read while pending.
+    WithoutBytes(Identity),
+    Unreadable(String),
+}
+
+impl FileState {
+    fn of(seen: Seen, digest: Option<[u8; 32]>) -> Self {
+        match (seen, digest) {
+            (Seen::File(identity), Some(digest)) => Self::Bytes(identity, digest),
+            (Seen::File(identity), None) => Self::WithoutBytes(identity),
+            (Seen::Unreadable(error) | Seen::LookupFailed(error), _) => Self::Unreadable(error),
+        }
+    }
+
+    fn identity(&self) -> Option<&Identity> {
+        match self {
+            Self::Bytes(identity, _) | Self::WithoutBytes(identity) => Some(identity),
+            Self::Unreadable(_) => None,
+        }
+    }
+}
+
+/// Last settled file state by who recorded it; `under` is `None` only for startup.
+enum Recorded {
+    None,
+    Read {
+        state: FileState,
+        took: u64,
+        under: Option<Leading>,
+    },
+    Shown(FileState),
+}
+
+impl Recorded {
+    fn state(&self) -> Option<&FileState> {
+        match self {
+            Self::None => None,
+            Self::Read { state, .. } | Self::Shown(state) => Some(state),
+        }
+    }
+
+    fn awaits(&self, leading: Leading, takes: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::Shown(_) => true,
+            // A fence shows a take's term ahead of its count; a lead alone has only the count.
+            Self::Read { took, under, .. } => {
+                takes != *took && (leading == Leading::Alone || Some(leading) != *under)
+            }
+        }
+    }
+}
+
+/// A state seen since `recorded`, held until a matching look settles it or read retries succeed.
+enum Pending {
+    File {
+        identity: Identity,
+        digest: Option<[u8; 32]>,
+        unread: Unread,
+    },
+    Unreadable {
+        error: String,
+        unread: Unread,
+    },
+}
+
+impl Pending {
+    fn of(state: FileState) -> Self {
+        match state {
+            FileState::Bytes(identity, digest) => Self::File {
+                identity,
+                digest: Some(digest),
+                unread: Unread::default(),
+            },
+            FileState::WithoutBytes(identity) => Self::File {
+                identity,
+                digest: None,
+                unread: Unread::default(),
+            },
+            FileState::Unreadable(error) => Self::Unreadable {
+                error,
+                unread: Unread::default(),
+            },
+        }
+    }
+
+    fn matches(&self, state: &FileState) -> bool {
+        match (self, state) {
+            (
+                Self::File {
+                    identity, digest, ..
+                },
+                FileState::Bytes(id, d),
+            ) => identity == id && *digest == Some(*d),
+            (Self::File { identity, .. }, FileState::WithoutBytes(id)) => identity == id,
+            (Self::Unreadable { error, .. }, FileState::Unreadable(e)) => error == e,
+            _ => false,
+        }
+    }
+}
+
+/// Only a leader reconsiders an unchanged state. It does so when [`Door::source_stood`]
+/// is false and either a take came after its last leader read or a follower last showed
+/// the state.
+/// The latter covers leadership regained by renewal without a take. This rule keeps
+/// a lagging mount from restoring an older document.
+/// A rejected file state counts once while it stands under one lead.
 pub(crate) struct SpecFile {
     path: PathBuf,
     format: Format,
     door: Arc<dyn Door>,
-    /// The state last read, by a leader's look or by the look of a replica
-    /// that follows: seen again, it is read again only by a leader's look,
-    /// while its document has not stood on this replica since the file
-    /// took it ([`Door::source_stood`]). A leader runs what its
-    /// file says, and a mount that lags brings nothing older back. A
-    /// host's watch starts with no state read ([`Self::watching`]).
-    read: Seen,
-    /// The door's count of takes at the last read by a leader's look, or
-    /// by the start. A state that such a read handed to the door is read
-    /// again behind a take alone, as a start reads it, though it never
-    /// moved: a rejected state stays one event under one lead.
-    took: u64,
-    /// Whether the state last read was shown to the door by the look of a
-    /// replica that follows, and by no leader's look since: the next look
-    /// that leads reads it again, behind a take or behind none. A lead
-    /// that a renewal brings back runs what its file says as well.
-    shown: bool,
-    /// A state other than the last read, seen once: read when the next look
-    /// finds it standing.
-    moved: Option<Seen>,
-    /// The looks in a row that found the file moved since the look before.
+    recorded: Recorded,
+    pending: Option<Pending>,
     unsettled: u32,
+    restless_told: bool,
+}
+
+#[cfg(feature = "controller")]
+pub(crate) struct Staged {
+    path: PathBuf,
+    format: Format,
+    found: Seen,
+    document: Vec<u8>,
+}
+
+#[cfg(feature = "controller")]
+impl Staged {
+    /// Under a shared lease the commit validates without applying; [`Door::deferred_now`] applies
+    /// the startup bytes only if no generation stands.
+    pub(crate) fn commit(self, door: Arc<impl Door + 'static>) -> Result<SpecFile, SpecRejected> {
+        let Self {
+            path,
+            format,
+            found,
+            document,
+        } = self;
+        let read_digest = Some(digest_of(&document));
+        door.start_with(document, format)?;
+        let took = door.takes();
+        Ok(SpecFile {
+            path,
+            format,
+            door,
+            recorded: Recorded::Read {
+                state: FileState::of(found, read_digest),
+                took,
+                under: None,
+            },
+            pending: None,
+            unsettled: 0,
+            restless_told: false,
+        })
+    }
 }
 
 impl SpecFile {
-    /// The start: reads the file at `path` as it stands and hands its
-    /// document to the door, which knows the start its replica makes
-    /// ([`Door::start_with`]). A replica alone over its lease
-    /// applies the document as the source's first. A file that cannot be
-    /// read, or a document that does not run, refuses the start.
-    ///
-    /// A replica under a shared lease passes the document and never
-    /// applies it at the start. A file that cannot be read, or a document
-    /// that does not run, refuses the start all the same. Until it leads,
-    /// a replica that follows a leader runs what the leader's log gives
-    /// it. Under its first lead the door applies these bytes where the
-    /// replica runs nothing, at the take or behind the lead's opening
-    /// ([`Door::deferred_now`]). Behind a take the watch reads the
-    /// file as it stands then, though it never moved, while its document
-    /// has not stood on this replica since the file took it: a replica
-    /// that followed another document runs its own file's once it leads.
     #[cfg(feature = "controller")]
+    pub(crate) fn stage(path: PathBuf) -> Result<Staged, SpecRejected> {
+        Self::stage_reading(path, look, read)
+    }
+
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn start(
         path: PathBuf,
         door: Arc<impl Door + 'static>,
@@ -372,10 +425,7 @@ impl SpecFile {
         Self::start_looking(path, door, look)
     }
 
-    /// [`SpecFile::start`] with the look as its argument: the identity is
-    /// the file system's word, and a case hands in a file that moves under
-    /// its read.
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     fn start_looking(
         path: PathBuf,
         door: Arc<impl Door + 'static>,
@@ -384,60 +434,54 @@ impl SpecFile {
         Self::start_reading(path, door, look, read)
     }
 
-    /// The watch of a host that read the file at its own start and runs
-    /// what it read: no state of the file is taken as read. The first look
-    /// finds the file moved, and the look behind it reads it whole and
-    /// hands it to the door, which answers that its engine runs it already
-    /// or takes what an edit left between the host's read and this watch.
+    /// Start with no recorded state so an edit since the host's startup read can take effect.
     fn watching(path: PathBuf, door: Arc<dyn Door>) -> Self {
         Self {
             format: Format::of(&path),
             path,
             door,
-            // No look answers this state: a look's error has a text.
-            read: Seen::Unreadable(String::new()),
-            took: 0,
-            shown: false,
-            moved: None,
+            recorded: Recorded::None,
+            pending: None,
             unsettled: 0,
+            restless_told: false,
         }
     }
 
-    /// [`SpecFile::start_looking`] with the descriptor read as its
-    /// argument: the start's read, and the document handed to the door.
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     fn start_reading(
         path: PathBuf,
         door: Arc<impl Door + 'static>,
+        look: impl FnMut(&Path) -> Seen,
+        read: impl FnMut(&Identity) -> Option<Result<Vec<u8>, SpecRejected>>,
+    ) -> Result<Self, SpecRejected> {
+        Self::stage_reading(path, look, read)?.commit(door)
+    }
+
+    #[cfg(feature = "controller")]
+    fn stage_reading(
+        path: PathBuf,
         mut look: impl FnMut(&Path) -> Seen,
         mut read: impl FnMut(&Identity) -> Option<Result<Vec<u8>, SpecRejected>>,
-    ) -> Result<Self, SpecRejected> {
+    ) -> Result<Staged, SpecRejected> {
         let format = Format::of(&path);
-        // The look after the read has the word. A file that moved under its
-        // read is read again, the read's bytes or its error dropped; one
-        // that stood still gives its bytes or its own error. One that never
-        // rests is no document.
         for _ in 0..START_READS {
             let found = look(&path);
             let document = match &found {
                 Seen::File(identity) => read(identity),
-                Seen::Unreadable(error) => Some(Err(SpecRejected::Unreadable(error.clone()))),
+                Seen::Unreadable(error) | Seen::LookupFailed(error) => {
+                    Some(Err(SpecRejected::Unreadable(error.clone())))
+                }
             };
             let Some(document) = document else {
                 continue;
             };
             if look(&path) == found {
-                door.start_with(document?, format)?;
-                let took = door.takes();
-                return Ok(Self {
+                let document = document?;
+                return Ok(Staged {
                     path,
                     format,
-                    door,
-                    read: found,
-                    took,
-                    shown: false,
-                    moved: None,
-                    unsettled: 0,
+                    found,
+                    document,
                 });
             }
         }
@@ -446,115 +490,150 @@ impl SpecFile {
         )))
     }
 
-    /// One look at the file: the watch's whole step, which the loop takes a
-    /// poll after the last one ended and a case takes when it chooses. The
-    /// look is its argument: the identity is the file system's word, and a
-    /// case hands in a file that moves under its read. No clock is read:
-    /// "stood still for one poll" is two looks in a row that agree.
     fn poll_looking(&mut self, mut look: impl FnMut(&Path) -> Seen) -> Look {
         self.poll_reading(&mut look, read)
     }
 
-    /// [`SpecFile::poll_looking`] with the descriptor read as its argument.
     fn poll_reading(
         &mut self,
         mut look: impl FnMut(&Path) -> Seen,
         mut read: impl FnMut(&Identity) -> Option<Result<Vec<u8>, SpecRejected>>,
     ) -> Look {
-        // The lead this look's bytes are read under: the door applies them
-        // while its fence shows that term, and under no other. The start's
-        // document, where it still waits for the replica's first lead, goes
-        // through the door first.
+        // Offer any deferred startup document before processing this look's file.
         let lead = self.door.lead();
         self.door.deferred_now();
         let now = look(&self.path);
         let takes = self.door.takes();
-        // A state seen again is read again by a leader's look alone, while
-        // its document has not stood on this replica since the file took
-        // it: behind a take, or at any look where a replica that followed
-        // showed it last.
-        let again =
-            lead.is_some() && (self.shown || takes != self.took) && !self.door.source_stood();
-        if now == self.read && !again {
-            self.moved = None;
-            self.unsettled = 0;
-            return Look::Same;
-        }
-        if self.moved.as_ref() != Some(&now) {
-            self.moved = Some(now);
-            return self.settling(lead.is_some());
-        }
+        let again = lead.is_some_and(|leading| self.recorded.awaits(leading, takes))
+            && !self.door.source_stood();
+        // Settling requires the same identity or lookup error. When bytes are available,
+        // their digest must also match. A read error on a stable file preserves any pending digest.
         let document = match &now {
-            Seen::Unreadable(error) => Err(SpecRejected::Unreadable(error.clone())),
-            Seen::File(identity) => {
-                let Some(document) = read(identity) else {
-                    return self.settling(lead.is_some());
-                };
-                let after = look(&self.path);
-                if after != now {
-                    // It moved under the read: what the read gave, bytes or
-                    // an error, is no state of the file.
-                    self.moved = Some(after);
+            Seen::Unreadable(error) | Seen::LookupFailed(error) => {
+                Err(SpecRejected::Unreadable(error.clone()))
+            }
+            Seen::File(identity) => match read(identity) {
+                Some(document) => document,
+                None => {
+                    // If the same identity returns, avoid restarting settling or reporting the same read error twice.
+                    if !matches!(&self.pending, Some(Pending::File { identity: p, .. }) if p == identity)
+                    {
+                        self.pending = None;
+                    }
                     return self.settling(lead.is_some());
                 }
-                document
-            }
+            },
         };
-        self.moved = None;
-        self.unsettled = 0;
-        if lead.is_none() {
-            // A replica that follows: the door is shown what the file
-            // holds and applies nothing, and nothing is said of a file the
-            // look could not read, but for one debug line. The next look
-            // that leads reads the state again where its document has not
-            // stood since.
+        let unfound = matches!(now, Seen::LookupFailed(_));
+        let failed = matches!(document, Err(SpecRejected::Unreadable(_)))
+            && !matches!(now, Seen::Unreadable(_));
+        let digest = document.as_deref().ok().map(digest_of);
+        let state = FileState::of(now, digest);
+        if !failed && self.recorded.state() == Some(&state) && !again {
+            self.pending = None;
+            self.rests();
+            return Look::Same;
+        }
+        if self.pending.as_ref().is_none_or(|p| !p.matches(&state)) {
+            self.pending = Some(Pending::of(state));
+            return self.settling(lead.is_some());
+        }
+        if state.identity().is_some_and(
+            |identity| !matches!(look(&self.path), Seen::File(after) if after == *identity),
+        ) {
+            self.pending = None;
+            return self.settling(lead.is_some());
+        }
+        // A missing or an oversized file is a state. A lookup or a read can fail even on a
+        // stable file (e.g. descriptor exhaustion), so retry while the error repeats.
+        if let (
+            true,
+            Err(SpecRejected::Unreadable(error)),
+            Some(Pending::File { unread, .. } | Pending::Unreadable { unread, .. }),
+        ) = (failed, &document, &mut self.pending)
+        {
+            // Keep the last state and the door's verdict only at the same identity, or where
+            // none is known. Otherwise a return to the old file must count as a change.
+            let recorded = self.recorded.state().and_then(FileState::identity);
+            if !unfound && recorded != state.identity() {
+                self.recorded = Recorded::None;
+                self.door.shown(None, self.format);
+            }
+            (self.unsettled, self.restless_told) = (0, false);
+            self.door.restless(unfound);
+            let failed = SpecRejected::Unreadable(error.clone());
+            let Some(leading) = lead else {
+                if unread.standby.as_ref() != Some(error) {
+                    warn!(%failed, "policy spec file not read on a standby: a takeover will refuse it");
+                    unread.standby = Some(error.clone());
+                }
+                return Look::Unread(failed);
+            };
+            unread.standby = None;
+            let take = (leading == Leading::Alone).then_some(takes);
+            let told = (leading, take, error.clone());
+            if unread.leader.as_ref() == Some(&told) {
+                return Look::Unread(failed);
+            }
+            unread.leader = Some(told);
+            return Look::Unread(self.door.reject(failed));
+        }
+        self.pending = None;
+        // This run of moves is over, whatever the door says: the next one warns again.
+        (self.unsettled, self.restless_told) = (0, false);
+        let Some(leading) = lead else {
             if let Err(unread) = &document {
-                debug!(%unread, "policy spec file not read on a standby: its take tells it");
+                warn!(%unread, "policy spec file not read on a standby: a takeover will refuse it");
             }
             self.door.shown(document.as_deref().ok(), self.format);
-            self.read = now;
-            self.shown = true;
+            self.rests();
+            self.recorded = Recorded::Shown(state);
             return Look::Shown;
-        }
+        };
         let outcome = match document {
-            Ok(document) => self.door.apply_under(lead, document, self.format),
+            Ok(document) => self.door.apply_under(Some(leading), document, self.format),
             Err(unread) => {
-                // No document: the file holds none that stood.
                 self.door.shown(None, self.format);
                 Err(unread)
             }
         };
-        // The door read nothing: this replica stopped leading while the
-        // look was in flight, or leads under another term by now. The state
-        // stays unread, so the next look reads it.
         if let Ok(ApplyOutcome::Waits(standing)) = outcome {
             return Look::Waits(standing);
         }
-        self.read = now;
-        self.took = takes;
-        self.shown = false;
+        self.rests();
+        self.recorded = Recorded::Read {
+            state,
+            took: takes,
+            under: Some(leading),
+        };
         Look::Read(outcome.map_err(|rejected| self.door.reject(rejected)))
     }
 
-    /// The loop's step behind a sleep of `nap`. Woken short of a poll, at
-    /// the opening of a lead the start's document waited for, it hands the
-    /// door that document and makes no look: two looks are never closer
-    /// than a poll. Behind a whole poll it looks.
-    fn woken(&mut self, nap: Duration, look: impl FnMut(&Path) -> Seen) {
+    fn woken(&mut self, nap: Duration, look: impl FnMut(&Path) -> Seen) -> bool {
         if nap < POLL {
             self.door.deferred_now();
-        } else {
-            self.poll_looking(look);
+            return false;
         }
+        matches!(self.poll_looking(look), Look::Same | Look::Read(_))
     }
 
-    /// A look that found the file moved since the look before. A file that
-    /// moved at [`RESTLESS_LOOKS`] looks in a row is told at that look, as a
-    /// rejected state is: one event and one count, however long it goes on,
-    /// until a look reads it or finds it as it was last read. A replica
-    /// that follows says nothing of its file: its count waits one short of
-    /// the event, and the look that tells it is a leader's (`leads`).
+    /// Call where the door has its word on what the look found, or had it before.
+    fn rests(&mut self) {
+        (self.unsettled, self.restless_told) = (0, false);
+        self.door.restless(false);
+    }
+
+    /// Followers stop incrementing one short of [`RESTLESS_LOOKS`] so only a leader can reject the
+    /// file. From there on it is a fault under either role; what was last read of it stands.
     fn settling(&mut self, leads: bool) -> Look {
+        if self.unsettled >= RESTLESS_LOOKS - 2 {
+            self.door.restless(true);
+            if !leads && !std::mem::replace(&mut self.restless_told, true) {
+                warn!(
+                    "policy spec file moves at each look of a standby: a takeover will refuse it"
+                );
+            }
+        }
         if !leads {
             if self.unsettled < RESTLESS_LOOKS - 1 {
                 self.unsettled += 1;
@@ -571,78 +650,415 @@ impl SpecFile {
         Look::Restless
     }
 
-    /// Looks at the file a [`POLL`] after each look ended, until `stop`
-    /// turns. A look reads the file system, so each runs off the runtime's
-    /// workers, one at a time. The stop ends the watch at once: a look in
-    /// flight ends by itself and the watch does not wait on it. The runtime
-    /// that ran it does, at its own end: the controller's `run` bounds that
-    /// wait.
-    ///
-    /// A replica under a shared lease that does not lead looks all the
-    /// same, and applies nothing: its look shows the door what the file
-    /// holds, passed and by its digest and its own line
-    /// ([`Door::shown`]). The door holds who
-    /// writes, and a look that was in flight when the replica stopped
-    /// leading applies nothing there ([`ApplyOutcome::Waits`]). So two replicas
-    /// that read one file never apply it twice under two numbers. The
-    /// first looks after a take read the file as a start does, though it
-    /// never moved, while its document has not stood on this replica since
-    /// the file took it ([`Door::source_stood`]).
+    /// Stopping leaves an in-flight look to finish on its own; runtime shutdown waits for it.
     pub(crate) async fn run(self, stop: watch::Receiver<bool>) -> Result<(), JoinError> {
+        #[cfg(feature = "fs-watch")]
+        {
+            if self.door.lead() == Some(Leading::Alone) {
+                let notices = DirectoryNotices::of(self.path.clone());
+                return self.run_noticing(stop, look, notices).await;
+            }
+        }
         self.run_looking(stop, look).await
     }
 
-    /// [`SpecFile::run`] with the look as its argument.
-    async fn run_looking<L>(
-        mut self,
-        mut stop: watch::Receiver<bool>,
-        mut look: L,
+    #[cfg(feature = "controller")]
+    pub(crate) async fn run_with_role(
+        self,
+        stop: watch::Receiver<bool>,
+        led: watch::Receiver<Option<u64>>,
+    ) -> Result<(), JoinError> {
+        self.run_with_role_looking(stop, look, led).await
+    }
+
+    #[cfg(feature = "controller")]
+    async fn run_with_role_looking<L>(
+        self,
+        stop: watch::Receiver<bool>,
+        look: L,
+        led: watch::Receiver<Option<u64>>,
     ) -> Result<(), JoinError>
     where
         L: FnMut(&Path) -> Seen + Send + 'static,
     {
+        let notices = DirectoryNotices::of(self.path.clone());
+        if self.door.lead() == Some(Leading::Alone) {
+            return self.run_noticing(stop, look, notices).await;
+        }
+        let taken = self.door.taken();
+        self.run_noticing(stop, look, WithRole::of(notices, led, taken))
+            .await
+    }
+
+    async fn run_looking<L>(self, stop: watch::Receiver<bool>, look: L) -> Result<(), JoinError>
+    where
+        L: FnMut(&Path) -> Seen + Send + 'static,
+    {
+        self.run_noticing(stop, look, ()).await
+    }
+
+    async fn run_noticing<L, N>(
+        mut self,
+        mut stop: watch::Receiver<bool>,
+        mut look: L,
+        mut notices: N,
+    ) -> Result<(), JoinError>
+    where
+        L: FnMut(&Path) -> Seen + Send + 'static,
+        N: Notices,
+    {
+        let mut rests = false;
+        let mut looked = Instant::now();
         loop {
-            // A poll after the last look ended: two looks are never closer,
-            // so "stood still for one poll" holds after a look that stalled.
-            // The sleep is shorter where the start's document waits for a
-            // lead that opens sooner.
-            let nap = self.door.nap(POLL);
-            tokio::select! {
-                () = sleep(nap) => {}
+            let nap = tokio::select! {
+                nap = rest(&mut notices, &*self.door, rests, looked) => nap,
                 _ = stop.wait_for(|stop| *stop) => return Ok(()),
-            }
+            };
             let looking = tokio::task::spawn_blocking(move || {
-                self.woken(nap, &mut look);
-                (self, look)
+                // Even watch maintenance can stall on a mount. Offer the deferred document
+                // from memory first and leave the watch untouched after a short nap.
+                if nap < POLL {
+                    let at_rest = self.woken(nap, &mut look);
+                    return (self, look, notices, at_rest);
+                }
+                self.door.deferred_now();
+                // Clear notices before maintaining the watch so a loss during this step can wake
+                // the next; look after installation to cover changes before it started.
+                notices.clear();
+                let stands = notices.kept();
+                let at_rest = self.woken(nap, &mut look) && stands;
+                (self, look, notices, at_rest)
             });
-            let (file, looked) = tokio::select! {
+            let (file, look_back, kept, at_rest) = tokio::select! {
                 joined = looking => joined?,
                 _ = stop.wait_for(|stop| *stop) => return Ok(()),
             };
             self = file;
-            look = looked;
+            look = look_back;
+            notices = kept;
+            rests = at_rest;
+            looked = Instant::now();
         }
     }
 }
 
-/// What a host's own check answers of a document: the document with its
-/// checked form, and `None` where the host runs no document of its own.
+/// Even after a notice, allow a full poll from the last look's end, including after a stall.
+async fn rest<N: Notices>(
+    notices: &mut N,
+    door: &dyn Door,
+    rests: bool,
+    looked: Instant,
+) -> Duration {
+    let nap = door.nap(POLL);
+    if !rests || nap < POLL {
+        sleep(nap).await;
+        return nap;
+    }
+    tokio::select! {
+        () = sleep_until(looked + N::SLOW) => POLL,
+        () = notices.noticed() => {
+            let nap = door.nap(POLL);
+            if nap < POLL {
+                sleep(nap).await;
+            } else {
+                sleep_until(looked + POLL).await;
+            }
+            nap
+        }
+    }
+}
+
+trait Notices: Send + 'static {
+    const SLOW: Duration;
+
+    fn kept(&mut self) -> bool;
+
+    fn noticed(&mut self) -> impl Future<Output = ()> + Send;
+
+    fn clear(&mut self);
+}
+
+impl Notices for () {
+    const SLOW: Duration = POLL;
+
+    fn kept(&mut self) -> bool {
+        false
+    }
+
+    async fn noticed(&mut self) {
+        std::future::pending::<()>().await;
+    }
+
+    fn clear(&mut self) {}
+}
+
+/// The elector stamps the fence before counting the take, so a look woken by the term may see the
+/// old count and need another wake.
+#[cfg(feature = "controller")]
+struct WithRole<N> {
+    notices: N,
+    led: watch::Receiver<Option<u64>>,
+    seen: Option<u64>,
+    taken: Option<watch::Receiver<u64>>,
+}
+
+#[cfg(feature = "controller")]
+impl<N> WithRole<N> {
+    fn of(
+        notices: N,
+        mut led: watch::Receiver<Option<u64>>,
+        taken: Option<watch::Receiver<u64>>,
+    ) -> Self {
+        let seen = *led.borrow_and_update();
+        Self {
+            notices,
+            led,
+            seen,
+            taken,
+        }
+    }
+}
+
+/// Terms are sent only on change, so the same term again can mean a late renewal closed the lead
+/// and a timely one reopened it; on closure of `led` this wait stays pending.
+#[cfg(feature = "controller")]
+async fn turned(
+    led: &mut watch::Receiver<Option<u64>>,
+    seen: Option<u64>,
+    mut taken: Option<&mut watch::Receiver<u64>>,
+) {
+    loop {
+        tokio::select! {
+            sent = led.changed() => {
+                if sent.is_err() {
+                    return std::future::pending().await;
+                }
+                if led.borrow_and_update().is_some() || seen.is_some() {
+                    return;
+                }
+            }
+            () = counted(taken.as_deref_mut()) => {
+                if led.borrow().is_some() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+async fn counted(taken: Option<&mut watch::Receiver<u64>>) {
+    let Some(taken) = taken else {
+        return std::future::pending().await;
+    };
+    if taken.changed().await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(feature = "controller")]
+impl<N: Notices> Notices for WithRole<N> {
+    const SLOW: Duration = N::SLOW;
+
+    fn kept(&mut self) -> bool {
+        self.notices.kept()
+    }
+
+    async fn noticed(&mut self) {
+        tokio::select! {
+            () = self.notices.noticed() => {}
+            () = turned(&mut self.led, self.seen, self.taken.as_mut()) => {}
+        }
+    }
+
+    fn clear(&mut self) {
+        self.notices.clear();
+        self.seen = *self.led.borrow_and_update();
+        if let Some(taken) = &mut self.taken {
+            taken.borrow_and_update();
+        }
+    }
+}
+
+#[cfg(feature = "fs-watch")]
+struct DirectoryNotices {
+    path: PathBuf,
+    wake: mpsc::Sender<()>,
+    woken: mpsc::Receiver<()>,
+    watch: Option<(DirectoryWatch, WatchedAt)>,
+    warned: bool,
+}
+
+/// Match Linux's limit on symlinks in a single path lookup.
+#[cfg(feature = "fs-watch")]
+const LINK_HOPS: usize = 40;
+
+#[cfg(feature = "fs-watch")]
+#[derive(Debug, Eq, PartialEq)]
+struct WatchedAt {
+    /// Resolved parent, if available. Swapping a link may leave the watch on the old directory.
+    directory: Option<PathBuf>,
+    /// Device and inode can reveal a replacement at the same path after an ancestor
+    /// moves. A watch on the displaced directory may report no loss.
+    #[cfg(unix)]
+    inode: Option<(u64, u64)>,
+    /// Include the file and names found by [`Self::looked_up_in`]. If `policy.yaml` links
+    /// to `data/policy.yaml`, swapping the `data` link may name only `data` in the notice.
+    names: Vec<OsString>,
+}
+
+#[cfg(feature = "fs-watch")]
+enum Step {
+    Start(OsString),
+    Up,
+    Name(OsString),
+}
+
+#[cfg(feature = "fs-watch")]
+impl Step {
+    fn of(path: &Path) -> impl Iterator<Item = Self> + '_ {
+        path.components().rev().filter_map(|step| match step {
+            Component::Prefix(_) | Component::RootDir => Some(Self::Start(step.as_os_str().into())),
+            Component::CurDir => None,
+            Component::ParentDir => Some(Self::Up),
+            Component::Normal(name) => Some(Self::Name(name.into())),
+        })
+    }
+}
+
+#[cfg(feature = "fs-watch")]
+impl WatchedAt {
+    fn of(path: &Path) -> Self {
+        let directory = directory_of(path);
+        let resolved = directory.canonicalize().ok();
+        let mut names: Vec<OsString> = path.file_name().map(OsString::from).into_iter().collect();
+        if let (Some(own), Ok(whole)) = (resolved.as_deref(), std::path::absolute(path)) {
+            Self::looked_up_in(own, &whole, &mut names);
+        }
+        Self {
+            #[cfg(unix)]
+            inode: fs::metadata(directory).ok().map(|directory| {
+                use std::os::unix::fs::MetadataExt;
+                (directory.dev(), directory.ino())
+            }),
+            directory: resolved,
+            names,
+        }
+    }
+
+    fn looked_up_in(own: &Path, path: &Path, names: &mut Vec<OsString>) {
+        let mut ahead: Vec<Step> = Step::of(path).collect();
+        let mut at = PathBuf::new();
+        let mut hops = 0;
+        while let Some(step) = ahead.pop() {
+            let name = match step {
+                Step::Start(start) => {
+                    at.push(start);
+                    continue;
+                }
+                Step::Up => {
+                    at.pop();
+                    continue;
+                }
+                Step::Name(name) => name,
+            };
+            if Self::stands_in(&at, own) && !names.contains(&name) {
+                names.push(name.clone());
+            }
+            at.push(name);
+            let link = (hops < LINK_HOPS).then(|| fs::read_link(&at).ok());
+            if let Some(target) = link.flatten() {
+                hops += 1;
+                at.pop();
+                ahead.extend(Step::of(&target));
+            }
+        }
+    }
+
+    fn stands_in(at: &Path, own: &Path) -> bool {
+        at == own || at.canonicalize().is_ok_and(|at| at == own)
+    }
+}
+
+#[cfg(feature = "fs-watch")]
+impl DirectoryNotices {
+    fn of(path: PathBuf) -> Self {
+        let (wake, woken) = mpsc::channel(1);
+        Self {
+            path,
+            wake,
+            woken,
+            watch: None,
+            warned: false,
+        }
+    }
+}
+
+#[cfg(feature = "fs-watch")]
+impl Notices for DirectoryNotices {
+    const SLOW: Duration = SLOW_LOOK;
+
+    fn kept(&mut self) -> bool {
+        let now = WatchedAt::of(&self.path);
+        if let Some((watch, started_on)) = &self.watch {
+            if watch.is_lost() {
+                warn!(
+                    path = %self.path.display(),
+                    "the policy spec file's directory was removed or moved: the file is looked at each second until its directory is watched again"
+                );
+                self.warned = true;
+                self.watch = None;
+            } else if *started_on != now {
+                debug!(
+                    path = %self.path.display(),
+                    "the policy spec file is read through other links or another directory: its directory is watched anew"
+                );
+                self.watch = None;
+            }
+        }
+        if self.watch.is_none() {
+            let names = now.names.clone();
+            match DirectoryWatch::start(directory_of(&self.path), names, self.wake.clone()) {
+                Ok(watch) => {
+                    if std::mem::take(&mut self.warned) {
+                        info!(path = %self.path.display(), "the policy spec file's directory is watched again");
+                    }
+                    self.watch = Some((watch, now));
+                }
+                Err(refused) => {
+                    if !std::mem::replace(&mut self.warned, true) {
+                        warn!(
+                            path = %self.path.display(),
+                            %refused,
+                            "the policy spec file's directory cannot be watched: the file is looked at each second, and the watch is tried again at each look"
+                        );
+                    }
+                }
+            }
+        }
+        self.watch.is_some()
+    }
+
+    async fn noticed(&mut self) {
+        // This value holds a sender, so the channel does not close.
+        if self.woken.recv().await.is_some() {
+            settle(&mut self.woken).await;
+        }
+    }
+
+    fn clear(&mut self) {
+        while self.woken.try_recv().is_ok() {}
+    }
+}
+
 type Checked = Option<(PolicySpec, AppliedSpec)>;
 
-/// A host's two hands at its file's watch ([`SpecFileWatch::start`]).
 struct Hands {
-    /// The host's own check of a document, the one its start runs.
     check: Box<dyn FnMut(PolicySpec) -> Result<Checked, String> + Send>,
-    /// What puts a checked document in force on the host's engine.
     put: Box<dyn FnMut(PolicySpec, AppliedSpec) -> Result<(), StaleGeneration> + Send>,
-    /// Whether the watch handed its first document yet: the file as the
-    /// host's start read it, as a rule.
     handed: bool,
 }
 
-/// The door of a host that runs its own engine ([`SpecFileWatch`]). It
-/// leads alone and always: a host has no lease, no replica and no start of
-/// the watch's own to wait for.
 struct HostDoor {
     engine: &'static InProcess,
     hands: parking_lot::Mutex<Hands>,
@@ -670,15 +1086,7 @@ impl Door for HostDoor {
         self.apply_under(self.lead(), document, format).map(|_| ())
     }
 
-    /// The document is read by the read every source's document passes,
-    /// numbered the engine's next, handed to the host's own check and, where
-    /// that check takes it, put in force. A document whose digest is the
-    /// standing one's is no change, behind the check: nothing is applied.
-    ///
-    /// The watch's first document is the file as the host's start read it,
-    /// which that start checked: where its digest is the standing one's it
-    /// is taken as read, and the check does not say its warnings twice a
-    /// start.
+    /// Skip the first check on a matching digest to avoid repeating startup warnings.
     fn apply_under(
         &self,
         _: Option<Leading>,
@@ -688,8 +1096,6 @@ impl Door for HostDoor {
         let mut document = format.read(&document)?;
         let mut hands = self.hands.lock();
         let first = !std::mem::replace(&mut hands.handed, true);
-        // The handle is let go ahead of the apply: the standing document
-        // is the engine's to free.
         let (stood, standing) = {
             let standing = self.engine.spec();
             (standing.generation(), standing.digest())
@@ -698,9 +1104,6 @@ impl Door for HostDoor {
             return Ok(ApplyOutcome::Unchanged(stood));
         }
         document.generation = stood.saturating_add(1);
-        // The check runs with its fault held, as a controller's door holds
-        // a document's pass: a panic inside it is a refused state, and the
-        // watch looks on.
         let checked = super::document_manager::holding(|| {
             (hands.check)(document).map_err(SpecRejected::Refused)
         })?;
@@ -713,8 +1116,6 @@ impl Door for HostDoor {
         Ok(ApplyOutcome::Generation(generation))
     }
 
-    /// One warning and one count for a state of the file that is not put
-    /// in force. A number the engine's own apply refused is counted there.
     fn reject(&self, rejected: SpecRejected) -> SpecRejected {
         if !matches!(rejected, SpecRejected::Stale(_)) {
             self.engine.spec_rejected();
@@ -728,51 +1129,14 @@ impl Door for HostDoor {
     }
 }
 
-/// A host's watch of the policy spec file it started with: the watch a
-/// controller keeps of its own file, through a door that leads alone. The
-/// host runs its own engine and read the file at its own start. From then
-/// on the file is looked at each second, and a state that moved and then
-/// stood still for one look is read whole: an update that swaps a link, as
-/// a mounted volume does, is seen at once, and an edit in place is not
-/// read half written.
-///
-/// The watch ends where this value is dropped. A look in flight ends by
-/// itself.
+/// Watches the policy spec file a host read at startup for its own engine.
 #[must_use = "the watch ends where its value is dropped"]
 pub struct SpecFileWatch {
-    /// The watch's loop ends where this end is dropped.
     _stop: watch::Sender<bool>,
 }
 
 impl SpecFileWatch {
-    /// Starts the watch of the file at `path` for `engine`, the host's own.
-    ///
-    /// Each state of the file that stood still is read by the read every
-    /// source's document passes ([`Format::read`], in the form the path's
-    /// name states), numbered the engine's next, whatever its own line
-    /// writes, and handed to `check`: the host's own check of a document,
-    /// the one its start runs. It answers the document with its checked
-    /// form, `None` where the host runs no document of its own, or its
-    /// refusal in its own words. A checked document whose digest is not the
-    /// standing one's is handed to `put`, which puts it in force and
-    /// answers what [`InProcess::apply`] answered, as the `put` of a pushed
-    /// document does
-    /// ([`apply_pushes`](crate::service::client::apply_pushes)).
-    ///
-    /// A state that is not put in force is one warning and one count of
-    /// the engine's refused documents, and the document in force stays: a
-    /// file that cannot be read, one over the size bound, one that does not
-    /// read, one `check` refuses or panics on, and a file that never stands
-    /// still. The state is read no second time while it stands.
-    ///
-    /// The first state the watch reads is the file as the host's start read
-    /// it, as a rule: where its digest is the standing one's, nothing is
-    /// checked or applied. An edit between that start's read and this call
-    /// is taken as any later one.
-    ///
-    /// `check` and `put` run on a blocking thread of the runtime, one look
-    /// at a time. The call spawns the watch's task, so it is made inside a
-    /// Tokio runtime.
+    /// Call inside a Tokio runtime.
     pub fn start(
         path: PathBuf,
         engine: &'static InProcess,
@@ -813,8 +1177,6 @@ impl SpecFileWatch {
 #[path = "../../../tests/unit/document/operator/spec_file/host.rs"]
 mod host;
 
-// A controller's cases. The test gate stands on a line of its own, as the
-// lints read a test module by it.
 #[cfg(test)]
 #[cfg(feature = "controller")]
 #[path = "../../../tests/unit/document/operator/spec_file/tests.rs"]

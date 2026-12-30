@@ -1,0 +1,8 @@
+kind: printed
+flags:
+  - --policy
+  - passthrough
+  - --disable-worker-overload-protection
+  - --priority-scheduler-default-max-class
+  - interactive
+expected: spec.yaml

@@ -3,16 +3,20 @@ use std::{collections::HashMap, marker::PhantomData, sync::Arc, time::Duration};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio::sync::mpsc;
 
+#[cfg(feature = "workflow")]
+use super::basic::ExplicitCardFields;
 use super::{
     basic::{
-        running_window, BasicWorker, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
+        BasicWorker, CardIndex, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
         WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
-    metadata::DecodingLabels,
+    metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
+    running_window::running_window,
 };
 use crate::{
     connection::{
+        backend_tls::PoolTlsPolicyGuard,
         engine::{
             ConnectorDefault, EngineConnection, EngineConnectionCache, EngineConnector, NoConnector,
         },
@@ -24,6 +28,7 @@ use crate::{
         resilience::{ResolvedResilience, StatusTables},
     },
     identity::basic::Worker,
+    labels::{MediaRefSchemes, PeerPrefix},
     metrics::writers::WorkerHandles,
     model_card::ModelCard,
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
@@ -40,62 +45,40 @@ pub fn rank_url(base: &str, rank: usize) -> String {
     format!("{base}@{rank}")
 }
 
-/// Builder for creating BasicWorker instances with fluent API.
-///
-/// Internally stores a [`WorkerSpec`] for identity/config fields.
-/// Callers with a pre-built `WorkerSpec` can use [`from_spec()`](Self::from_spec).
-///
-/// `D` names the connector of a worker the builder is handed none for, as a
-/// map's type names its hasher: none here, and a host names the builder with
-/// its own ([`ConnectorDefault`]).
+/// `D` names the connector of a worker the builder is handed none for; a host names the builder
+/// with its own ([`ConnectorDefault`]).
 pub struct BasicWorkerBuilder<D = NoConnector> {
     spec: WorkerSpec,
-    /// Resolved health config (router defaults + per-worker overrides).
-    /// If not set, falls back to `HealthCheckConfig::default()`.
+    key_check: WorkerKeyCheck,
     health_config: Option<HealthCheckConfig>,
     health_endpoint: String,
-    /// The per-stage silence bound of a ZMQ engine's startup handshake; the
-    /// router config's default when not set.
     zmq_startup_timeout: Option<Duration>,
-    /// The bound on a request over the worker's ZMQ link, from its dispatch
-    /// to its last message (the worker's own `http_pool.timeout_secs`, else
-    /// the router config's `request_timeout_secs`, as the registration step
-    /// resolves it); the link's streams are unbounded when not set.
+    /// Bounds a request over the ZMQ link from dispatch to last message; the link's streams are
+    /// unbounded when not set.
     zmq_request_timeout: Option<Duration>,
     circuit_breaker_config: CircuitBreakerConfig,
-    /// An engine connection that is already made (if not set, the worker
-    /// connects on first use).
     engine_connection: Option<Arc<dyn EngineConnection>>,
     zmq_rank_discovery: ZmqRankDiscovery,
-    /// The connection slot of the rank workers of one ZMQ engine group (if
-    /// not set, the worker has a slot of its own).
     shared_engine_connection: Option<Arc<EngineConnectionCache>>,
-    /// What makes the worker's engine connection (if not set, the default
-    /// `D` names).
     engine_connector: Option<Arc<dyn EngineConnector>>,
-    /// The type that names the default; no value is held.
     default_connector: PhantomData<fn() -> D>,
-    /// Pre-built worker-directed HTTP client (if not set, a default is created).
-    http_client: Option<Arc<reqwest::Client>>,
-    /// Whether `http_client` speaks HTTP/2 prior knowledge.
+    http_client: Option<Arc<LazyHttpClient>>,
+    http_client_policy_guard: Option<PoolTlsPolicyGuard>,
+    http_request_base_url: Option<String>,
     http2: bool,
-    /// Resolved resilience config (if not set, defaults are used).
     resilience: Option<ResolvedResilience>,
-    /// Initial lifecycle status. If unset, defaults to `Pending` for
-    /// health-checked workers and `Ready` for `disable_health_check == true`.
-    /// Callers replacing an existing worker (e.g. metadata updates) should
-    /// pass the old worker's status to avoid kicking it back to Pending.
+    /// Unset, health-checked workers start `Pending` and `disable_health_check` workers start
+    /// `Ready`; a caller replacing a worker passes the old status to avoid kicking it back to
+    /// Pending.
     initial_status: Option<WorkerStatus>,
-    /// The registry's signal sender: the worker's connect signal and the
-    /// moves of its liveness veto ride it to the manager's loop.
     connect_signal_tx: Option<mpsc::UnboundedSender<WorkerSignal>>,
-    /// Gateway-level overload thresholds the spec's `overload` block resolves
-    /// against. Default empty: a spec block alone still enables protection
-    /// for this worker.
     overload_defaults: OverloadThresholds,
-    /// The labels discovery read from the engine, recorded on the worker so a
-    /// later refresh replaces exactly these; empty when none were discovered.
     discovered_labels: HashMap<String, String>,
+    discovered_models: bool,
+    /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
+    /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
+    #[cfg(feature = "workflow")]
+    pub(crate) explicit_card_fields: ExplicitCardFields,
 }
 
 impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
@@ -104,12 +87,11 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         Self::from_spec(WorkerSpec::new(url))
     }
 
-    /// Create a builder from an existing WorkerSpec, every other field at its default: no health
-    /// config and `/health` as the endpoint, the default circuit breaker and overload thresholds,
-    /// no clients, HTTP/1, no resilience, no initial status, no connect signal.
+    /// Create a builder from an existing WorkerSpec, every other setting at its default.
     pub fn from_spec(spec: WorkerSpec) -> Self {
         Self {
             spec,
+            key_check: WorkerKeyCheck::default(),
             health_config: None,
             health_endpoint: "/health".to_string(),
             zmq_startup_timeout: None,
@@ -121,22 +103,40 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             engine_connector: None,
             default_connector: PhantomData,
             http_client: None,
+            http_client_policy_guard: None,
+            http_request_base_url: None,
             http2: false,
             resilience: None,
             initial_status: None,
             connect_signal_tx: None,
             overload_defaults: OverloadThresholds::default(),
             discovered_labels: HashMap::new(),
+            discovered_models: false,
+            #[cfg(feature = "workflow")]
+            explicit_card_fields: ExplicitCardFields::empty(),
         }
     }
 
-    /// A builder over a live worker's resolved state: the spec, HTTP/2, the
-    /// discovered labels, the health config and endpoint, the resilience,
-    /// the breaker config, the connector, the ZMQ bounds, the overload block, a
-    /// materialized HTTP client and the current status, so a rebuild keeps
-    /// what registration resolved. The caller applies its own changes, the
-    /// gateway's overload defaults and the connect signal, then shares the
-    /// KV engine state with the worker it replaces.
+    /// Check whether `key` may be the API key of a rebuild of `worker`, against its URLs and the
+    /// discovery address it was found at; the error says why the key is refused.
+    pub fn check_replacement_key(worker: &dyn Worker, key: &str) -> Result<(), &'static str> {
+        let default = WorkerKeyCheck::default();
+        let previous = worker.as_any().downcast_ref::<BasicWorker>();
+        let policy = previous.map_or(&default, |worker| &worker.key_check);
+        let supports_tls = worker
+            .engine_connector()
+            .or_else(D::default_connector)
+            .is_some_and(|connector| connector.supports_tls());
+        policy.check_with_tls(
+            &worker.metadata().spec,
+            *worker.connection_mode(),
+            key,
+            supports_tls,
+        )
+    }
+
+    /// A builder holding a live worker's spec, resolved settings, HTTP client and current status,
+    /// so a rebuild keeps what registration resolved.
     pub fn carrying(worker: &Arc<dyn Worker>) -> Self {
         let metadata = worker.metadata();
         let mut builder = Self::from_spec((*metadata.spec).clone())
@@ -145,29 +145,38 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             .health_config(metadata.health_config.clone())
             .health_endpoint(metadata.health_endpoint.clone())
             .resilience(worker.resilience().clone())
-            // The resolved thresholds stand as the defaults the spec's block
-            // re-resolves against, so a rebuild without the gateway config at
-            // hand keeps the effective thresholds.
+            // The resolved thresholds stand as the defaults the spec's block re-resolves against,
+            // so a rebuild without the gateway config keeps the effective thresholds.
             .overload(metadata.spec.overload)
             .overload_defaults(metadata.overload)
             .zmq_startup_timeout(metadata.zmq_startup_timeout)
             .status(worker.status());
-        // `from_spec` starts on the built-in breaker config; with the live one
-        // the registry's replacement adopts the live breaker and its state.
+        builder.discovered_models = metadata.has_discovered_models();
         if let Some(previous) = worker.as_any().downcast_ref::<BasicWorker>() {
+            builder.key_check = previous.key_check.clone();
             builder = builder.circuit_breaker_config(previous.circuit_breaker_config());
             builder.zmq_rank_discovery = previous.zmq_rank_discovery.clone();
+            #[cfg(feature = "workflow")]
+            {
+                builder.explicit_card_fields = previous.explicit_card_fields;
+            }
+            builder
+                .http_request_base_url
+                .clone_from(&previous.http_request_base_url);
+            // The policy guard is carried independently so replacing the client via
+            // `.http_client(...)` on the carried builder still carries the guard.
+            builder.http_client_policy_guard = previous.http_client_policy_guard().cloned();
+            if previous.http_client.is_initialized() {
+                builder = builder.http_client_slot(Arc::clone(&previous.http_client));
+            }
+        } else if let Some(client) = worker.http_client_handle_if_initialized() {
+            builder = builder.http_client(client);
         }
-        // The rebuild connects the way the live worker does.
         if let Some(connector) = worker.engine_connector() {
             builder = builder.engine_connector(connector);
         }
         if let Some(timeout) = metadata.zmq_request_timeout {
             builder = builder.zmq_request_timeout(timeout);
-        }
-        // A never-HTTP worker keeps a deferred client slot.
-        if let Some(client) = worker.http_client_handle_if_initialized() {
-            builder = builder.http_client(client);
         }
         builder
     }
@@ -178,10 +187,15 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set the API key
     pub fn api_key(mut self, api_key: impl Into<String>) -> Self {
         self.spec.api_key = Some(api_key.into());
         self
+    }
+
+    /// Detection can add a scheme to a bare address. Only the original can authorize the key.
+    pub fn discovery_api_key(mut self, original: &str, key: &str) -> Self {
+        self.key_check = WorkerKeyCheck::discovered_at(original);
+        self.api_key(key)
     }
 
     /// Set the worker type (Regular, Prefill, or Decode)
@@ -190,13 +204,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set the connection mode (HTTP or gRPC)
+    /// Set the connection mode (HTTP, gRPC or ZMQ)
     pub fn connection_mode(mut self, mode: ConnectionMode) -> Self {
         self.spec.connection_mode = mode;
         self
     }
 
-    /// Set the runtime type
     pub fn runtime_type(mut self, runtime_type: RuntimeType) -> Self {
         self.spec.runtime_type = runtime_type;
         self
@@ -209,43 +222,32 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set labels for worker identification
+    /// Set labels for worker identification.
     pub fn labels(mut self, labels: HashMap<String, String>) -> Self {
         self.spec.labels = labels;
         self
     }
 
-    /// Record the labels discovery read from the engine for this worker
-    /// (before the operator's labels were merged over them). A later refresh
-    /// replaces exactly these; `labels` stays the merged set the worker shows.
+    /// Record the labels discovery read from the engine for this worker (before the operator's
+    /// labels were merged over them).
     pub fn discovered_labels(mut self, labels: HashMap<String, String>) -> Self {
         self.discovered_labels = labels;
         self
     }
 
-    /// Add a single label
+    /// Add a single label.
     pub fn label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.spec.labels.insert(key.into(), value.into());
         self
     }
 
     /// Set the resolved health check configuration.
-    ///
-    /// This is the fully-resolved config (router defaults + per-worker overrides)
-    /// stored on `WorkerMetadata` for runtime use.
     pub fn health_config(mut self, config: HealthCheckConfig) -> Self {
         self.health_config = Some(config);
         self
     }
 
     /// Override the initial lifecycle status.
-    ///
-    /// By default, `build()` chooses `Pending` for health-checked workers and
-    /// `Ready` for workers with `disable_health_check == true`. Callers that
-    /// replace an existing worker (e.g. metadata-only updates via
-    /// `register_or_replace`) should pass the old worker's status here to
-    /// avoid kicking a healthy worker back to Pending and causing avoidable
-    /// 503s while it re-proves itself.
     pub fn status(mut self, status: WorkerStatus) -> Self {
         self.initial_status = Some(status);
         self
@@ -257,80 +259,85 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set the longest any one stage of a ZMQ engine's startup handshake may
-    /// stay silent (internal-only, from router config): it alone covers the
-    /// engine's init between its HELLO and its READY.
+    /// Set the longest any one stage of a ZMQ engine's startup handshake may stay silent; it alone
+    /// covers the engine's init between its HELLO and its READY.
     pub fn zmq_startup_timeout(mut self, timeout: Duration) -> Self {
         self.zmq_startup_timeout = Some(timeout);
         self
     }
 
-    /// Set the bound on a request over the worker's ZMQ link, from its
-    /// dispatch to its last message (internal-only: the registration step
-    /// resolves it as the HTTP worker client resolves its per-request
-    /// timeout, the worker's own `http_pool.timeout_secs` else the router's
-    /// `--request-timeout-secs`): a stream the engine leaves silent ends at
-    /// it with the gateway's timeout and the engine request is aborted. Unset
-    /// leaves the link's streams open for as long as the client reads them.
+    /// Set the bound on a request over the worker's ZMQ link, from dispatch to last message: a
+    /// stream the engine leaves silent ends at it and the engine request is aborted.
     pub fn zmq_request_timeout(mut self, timeout: Duration) -> Self {
         self.zmq_request_timeout = Some(timeout);
         self
     }
 
-    /// Set circuit breaker configuration
     pub fn circuit_breaker_config(mut self, config: CircuitBreakerConfig) -> Self {
         self.circuit_breaker_config = config;
         self
     }
 
-    /// Hand the worker an engine connection that is already made (gRPC or
-    /// ZMQ), so its first use needs no connect.
+    /// Hand the worker an engine connection that is already made (gRPC or ZMQ), so its first use
+    /// needs no connect.
     pub fn engine_connection(mut self, connection: impl EngineConnection) -> Self {
         self.engine_connection = Some(Arc::new(connection));
         self
     }
 
-    /// Registration's decision to expose a connected group as rank workers.
     #[cfg(feature = "workflow")]
     pub(crate) fn zmq_rank_discovery(mut self, discovery: ZmqRankDiscovery) -> Self {
         self.zmq_rank_discovery = discovery;
         self
     }
 
-    /// Share one connection slot with the other rank workers of a ZMQ engine
-    /// group: the group's engines dial one socket set, so its rank workers
-    /// run one handshake between them and follow its reconnects together.
     #[cfg(any(feature = "workflow", test))]
     pub(crate) fn shared_engine_connection(mut self, slot: Arc<EngineConnectionCache>) -> Self {
         self.shared_engine_connection = Some(slot);
         self
     }
 
-    /// Set what makes the worker's engine connection, in place of the default
-    /// `D` names. A gRPC or ZMQ worker with neither refuses its connect.
+    /// A gRPC or ZMQ worker with neither this nor a default connector refuses its connect.
     pub fn engine_connector(mut self, connector: Arc<dyn EngineConnector>) -> Self {
         self.engine_connector = Some(connector);
         self
     }
 
-    /// Wire the signal sender (from the registry). The worker says two
-    /// things on it to the manager's loop. Its connection completed: a ZMQ
-    /// worker is promoted the instant its handshake lands, and a demoted
-    /// worker is probed at its first contact. And its liveness veto moved,
-    /// which the loop tells the health sink.
+    /// Set the sender on which the worker tells the manager's loop that its connection completed or
+    /// its liveness veto moved.
     pub fn connect_signal_tx(mut self, tx: mpsc::UnboundedSender<WorkerSignal>) -> Self {
         self.connect_signal_tx = Some(tx);
         self
     }
 
-    /// Set a pre-built worker-directed HTTP client. The strong handle keeps
-    /// the client's shared cache entry alive for the worker's lifetime.
+    /// The strong handle keeps the client's shared cache entry alive for the worker's lifetime.
     pub fn http_client(mut self, client: Arc<reqwest::Client>) -> Self {
-        self.http_client = Some(client);
+        self.http_client = Some(Arc::new(LazyHttpClient::ready(client)));
         self
     }
 
-    /// Record that the worker's HTTP client speaks HTTP/2 prior knowledge.
+    /// Set a worker-directed HTTP client slot directly (for example a cache-backed hot-reloadable
+    /// slot from [`crate::connection::http_client::WorkerHttpClientCache::slot`]).
+    pub fn http_client_slot(mut self, slot: Arc<LazyHttpClient>) -> Self {
+        self.http_client = Some(slot);
+        self
+    }
+
+    /// Attach a live [`PoolTlsPolicyGuard`] so the worker's HTTP calls fail closed as soon as the
+    /// pool's `BackendTLSPolicy` rotates or is removed.
+    pub fn http_client_policy_guard(mut self, guard: PoolTlsPolicyGuard) -> Self {
+        self.http_client_policy_guard = Some(guard);
+        self
+    }
+
+    /// Set the base URL the worker's health, admin, metrics and label-refresh HTTP calls go to,
+    /// leaving [`Worker::base_url`] unchanged.
+    pub fn http_request_base_url(mut self, url: impl Into<String>) -> Self {
+        self.http_request_base_url = Some(url.into());
+        self
+    }
+
+    /// Set whether the worker's HTTP client speaks HTTP/2 with prior knowledge.
     pub fn http2(mut self, http2: bool) -> Self {
         self.http2 = http2;
         self
@@ -342,15 +349,15 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set per-worker overload threshold overrides (carried on the spec so
-    /// they survive replacement and show up in `GET /workers`).
+    /// Set per-worker overload threshold overrides (carried on the spec so they survive replacement
+    /// and show up in `GET /workers`).
     pub fn overload(mut self, overrides: OverloadUpdate) -> Self {
         self.spec.overload = overrides;
         self
     }
 
-    /// Set the gateway-level overload thresholds the spec overrides resolve
-    /// against (per signal: worker override, else this default).
+    /// Set the gateway-level overload thresholds the spec overrides resolve against (per signal:
+    /// worker override, else this default).
     pub fn overload_defaults(mut self, defaults: OverloadThresholds) -> Self {
         self.overload_defaults = defaults;
         self
@@ -374,9 +381,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set when the gateway hands this worker's engine a grammar: on every turn,
-    /// or only when the request asks ([`ConstrainedDecoding`]). Unset, the
-    /// worker's `constrained_decoding` label decides.
+    /// Set when the gateway hands this worker's engine a grammar: on every turn, or only when the
+    /// request asks ([`ConstrainedDecoding`]).
     pub fn constrained_decoding(mut self, policy: ConstrainedDecoding) -> Self {
         self.spec.constrained_decoding = Some(policy);
         self
@@ -394,20 +400,39 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Set models this worker can serve
+    /// Set models this worker can serve. A change of model id or shape clears
+    /// `explicit_card_fields`, so callers must set `explicit_card_fields` after `.models(...)`.
+    /// A change of the cards also clears `discovered_models`.
     pub fn models(mut self, models: impl Into<WorkerModels>) -> Self {
-        self.spec.models = models.into();
+        let models = models.into();
+        #[cfg(feature = "workflow")]
+        if !matches!(
+            (&self.spec.models, &models),
+            (WorkerModels::Single(prev), WorkerModels::Single(next)) if prev.id == next.id
+        ) {
+            self.explicit_card_fields = ExplicitCardFields::empty();
+        }
+        if self.spec.models.all() != models.all() {
+            self.discovered_models = false;
+        }
+        self.spec.models = models;
         self
     }
 
-    /// Set a single model this worker can serve
-    pub fn model(mut self, model: ModelCard) -> Self {
-        self.spec.models = WorkerModels::Single(Box::new(model));
+    /// Set a single model this worker can serve. Delegates to [`Self::models`], so a change of
+    /// model id or shape clears `explicit_card_fields`; set `explicit_card_fields` after
+    /// `.model(...)`.
+    pub fn model(self, model: ModelCard) -> Self {
+        self.models(WorkerModels::Single(Box::new(model)))
+    }
+
+    /// Mark the spec's models as upstream-discovered so refresh skips restoring dated variants.
+    pub fn discovered_models(mut self, discovered: bool) -> Self {
+        self.discovered_models = discovered;
         self
     }
 
-    /// Configure data-parallel routing.
-    /// Captures the current URL as the base URL, then formats it as `{base}@{rank}`.
+    /// Make the worker data-parallel rank `rank` of `size`, its URL becoming that rank's URL.
     pub fn dp_config(mut self, rank: usize, size: usize) -> Self {
         let base_url = self.spec.url.clone();
         self.spec.url = rank_url(&base_url, rank);
@@ -417,47 +442,47 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// Configure a grouped ZMQ DP worker: one worker and one socket set that
-    /// `size` engines dial into. Sets `dp_size` without a rank — the URL is
-    /// untouched and the worker is not rank-pinned; the connector balances
-    /// across the group's engines internally.
+    /// Configure a grouped ZMQ DP worker: one worker and one socket set that `size` engines dial
+    /// into.
     pub fn zmq_engine_group(mut self, size: usize) -> Self {
         self.spec.dp_size = Some(size);
         self
     }
 
-    /// Build the BasicWorker instance.
-    ///
-    /// Building writes no metric series: a worker publishes its own where it
-    /// enters a registry ([`Worker::publish_series`]). A worker that is built
-    /// and never enters leaves the series of its address as they stood.
     pub fn build(mut self) -> BasicWorker {
         use std::sync::atomic::AtomicBool;
 
         use tokio::sync::OnceCell;
 
-        // bootstrap_host is a PD/TCP-disaggregation concept (a host:port peer),
-        // so derive it only for transports that carry a host. An ipc:// ZMQ
-        // worker has no host; leave bootstrap_host empty rather than forcing the
-        // URL through host:port parsing (which would warn and default to
-        // localhost).
+        let candidate_connector = self.engine_connector.or_else(D::default_connector);
+        let supports_tls = candidate_connector
+            .as_deref()
+            .is_some_and(EngineConnector::supports_tls);
+        self.key_check
+            .validate_with_tls(&mut self.spec, supports_tls);
+
+        // An ipc:// ZMQ worker has no host, so bootstrap_host is not derived for it; host:port
+        // parsing would warn and default to localhost.
         if self.spec.connection_mode != ConnectionMode::Zmq {
             self.spec.bootstrap_host = bootstrap_host(&self.spec);
         }
 
-        // Resolve health config: use explicit config if set, otherwise
-        // apply per-worker overrides from spec.health to defaults.
         let health_config = self
             .health_config
             .unwrap_or_else(|| self.spec.health.apply_to(&HealthCheckConfig::default()));
 
-        let metadata = WorkerMetadata {
+        let redacted_url = self.spec.redacted_url();
+        let mut metadata = WorkerMetadata {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
-            redacted_url: self.spec.redacted_url(),
+            running_window: running_window(&self.spec.labels, &redacted_url),
+            peer_prefix: PeerPrefix::of(&self.spec),
+            media_ref_schemes: MediaRefSchemes::of(&self.spec),
+            bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),
+            redacted_url,
             decoding: DecodingLabels::of(&self.spec),
-            running_window: running_window(&self.spec.labels),
             spec: Arc::new(self.spec),
+            spec_card_index: SpecCardIndex::default(),
             health_config,
             health_endpoint: self.health_endpoint,
             zmq_startup_timeout: self
@@ -467,25 +492,27 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             http2: self.http2,
             discovered_labels: Arc::new(self.discovered_labels),
         };
+        metadata.spec_card_index =
+            SpecCardIndex::for_spec(&metadata.spec).with_discovered(self.discovered_models);
 
-        // OnceCell for lock-free client access after initialization; ArcSwap so
-        // the ZMQ health probe can evict a dead client (see BasicWorker docs).
+        let engine_connector = if self.key_check.result().is_ok() {
+            candidate_connector
+        } else {
+            self.engine_connection = None;
+            self.shared_engine_connection = None;
+            None
+        };
+
         let engine_connection = if let Some(slot) = self.shared_engine_connection {
             slot
         } else {
             let cell = OnceCell::new();
             if let Some(connection) = self.engine_connection {
-                // Pre-set the connection if provided (set on a fresh cell cannot fail)
                 cell.set(connection).ok();
             }
             Arc::new(EngineConnectionCache::new(cell))
         };
 
-        // Caller can override the initial status (e.g. when replacing an
-        // existing worker, to preserve its prior status). Otherwise:
-        // - workers with health checks disabled start Ready (routable)
-        // - workers with health checks enabled start Pending (not routable
-        //   until the health checker promotes them after success_threshold)
         let initial_status =
             self.initial_status
                 .unwrap_or(if metadata.health_config.disable_health_check {
@@ -494,60 +521,93 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                     WorkerStatus::Pending
                 });
 
-        let http_client = Arc::new(match self.http_client {
-            Some(client) => LazyHttpClient::ready(client),
-            None => LazyHttpClient::deferred(),
-        });
+        let http_client = match (self.http_client, self.http_client_policy_guard) {
+            (Some(slot), Some(guard)) => match Arc::try_unwrap(slot) {
+                Ok(mut owned) => {
+                    owned.set_policy_guard(guard);
+                    Arc::new(owned)
+                }
+                Err(shared) => Arc::new(shared.with_policy_guard(guard)),
+            },
+            (Some(slot), None) => slot,
+            (None, Some(guard)) => Arc::new(LazyHttpClient::deferred_with_policy_guard(guard)),
+            (None, None) => Arc::new(LazyHttpClient::deferred()),
+        };
 
         let resilience = self.resilience.unwrap_or_default();
 
         let metric_handles = Arc::new(WorkerHandles::new(metadata.spec.url.as_str()));
+        let card_index = Arc::new(CardIndex::from_spec(metadata.spec.models.all()));
+
+        let runtime = Arc::new(WorkerRuntime::new(&metadata.spec.url, initial_status));
+        let engine_activity = ArcSwap::from(runtime.engine_activity());
+        let load_key = runtime.load_key().clone();
+        let native_realtime_capabilities = if metadata.spec.connection_mode == ConnectionMode::Grpc
+        {
+            metadata
+                .spec
+                .labels
+                .get(crate::realtime::REALTIME_NATIVE_CAPABILITIES_LABEL)
+                .and_then(|raw| {
+                    match crate::realtime::NativeRealtimeCapabilities::decode_label(raw) {
+                        Ok(caps) => Some(Arc::new(caps)),
+                        Err(error) => {
+                            tracing::warn!(
+                                url = %metadata.redacted_url,
+                                %error,
+                                "Ignoring invalid native realtime capabilities label"
+                            );
+                            None
+                        }
+                    }
+                })
+        } else {
+            None
+        };
 
         BasicWorker {
+            grpc_dial: Default::default(),
+            key_check: self.key_check,
             zmq_rank_discovery: self.zmq_rank_discovery,
             kv_engine_id: Arc::new(ArcSwapOption::new(
                 metadata.spec.kv_engine_id.clone().map(Arc::new),
             )),
             kv_engine_id_unconfirmed: Arc::new(AtomicBool::new(false)),
-            runtime: ArcSwap::from_pointee(WorkerRuntime::new(&metadata.spec.url, initial_status)),
+            runtime: ArcSwap::from(runtime),
+            engine_activity,
             circuit_breaker: ArcSwap::from_pointee(CircuitBreaker::with_config_and_label(
                 self.circuit_breaker_config,
                 metadata.spec.url.clone(),
             )),
             prepared_input: PreparedInputCapability::of(&metadata.spec.labels).map(Arc::new),
+            native_realtime_capabilities,
             metadata,
             engine_connection,
-            engine_connector: self.engine_connector.or_else(D::default_connector),
+            engine_connector,
             load_source: Arc::new(OnceCell::new()),
             zmq_connect_started: Arc::new(AtomicBool::new(false)),
             zmq_connect_abort: Arc::new(ArcSwapOption::empty()),
             superseded: AtomicBool::new(false),
+            liveness_retired: Arc::new(AtomicBool::new(false)),
+            reported_window: Default::default(),
             connect_signal_tx: self.connect_signal_tx,
-            models_override: Arc::new(ArcSwap::from_pointee(WorkerModels::Wildcard)),
+            card_index,
             http_client,
+            http_request_base_url: self.http_request_base_url,
             status_tables: StatusTables::of(&resilience),
             resilience,
             completion_sink: Arc::new(std::sync::RwLock::new(None)),
             metric_handles,
+            load_key,
+            #[cfg(feature = "workflow")]
+            explicit_card_fields: self.explicit_card_fields,
         }
     }
 }
 
-/// The host a worker's partners reach it at for the bootstrap handshake:
-/// the host of the address requests dial, as a client reads it, falling
-/// back to "localhost" for an address no client reads.
-///
-/// The address requests dial is [`WorkerMetadata::base_url`]'s, and the
-/// rule is read there: the base a spec holds, which the registration keeps
-/// beside the address it writes as `{base}@{rank}`, and the address as
-/// written for a spec that holds none. In an address as written an `@` and
-/// digits at the end are a userinfo and a host, and no rank to strip.
-/// Stripped as one, they leave what stands before them as the host, and
-/// that may be a token: `http://token@8080` is a userinfo and the host
-/// `0.0.31.144`, the number `8080` as a client reads an HTTP host.
+/// In an address with no base, a trailing `@` and digits are a userinfo and a host, not a rank:
+/// `http://token@8080` has host `0.0.31.144`.
 fn bootstrap_host(spec: &WorkerSpec) -> String {
-    // The address requests dial (`WorkerMetadata::base_url`): a spec's base
-    // where it holds one, its address as written where it holds none.
     let dialled = spec.dp_base_url.as_deref().unwrap_or(spec.url.as_str());
     let host_of = |address: &str| {
         url::Url::parse(address)
@@ -562,10 +622,8 @@ fn bootstrap_host(spec: &WorkerSpec) -> String {
             .flatten()
     });
     host.unwrap_or_else(|| {
-        // Named as it was read, with no rank read out of it. The mask a log
-        // line names a worker by reads digits behind the last `@` as a rank
-        // and writes what stands before them as the host: a token, where
-        // the digits are a host no client reads.
+        // Named with no rank read out of it: the log mask reads digits behind the last `@` as a
+        // rank and would write a token before them as the host.
         let shown = Endpoint::parse(dialled).map_or_else(
             |_| "<unparsable address>".to_string(),
             |address| address.redacted(),
@@ -582,11 +640,125 @@ mod tests {
     use super::*;
     use crate::{connection::client_factory::http_client, identity::basic::Worker};
 
-    /// The builder without a default connector, as this module has it.
     type BasicWorkerBuilder = super::BasicWorkerBuilder;
 
-    /// `new(url)` is `from_spec` of the default spec for `url`: the two constructors give the same
-    /// worker, every default written once.
+    #[test]
+    fn a_rebuild_checks_the_new_key_against_the_original_address() {
+        use crate::test_support::NoEngine;
+
+        let grpc = "grpc://worker:50051";
+        let bare = "worker:50051";
+        for (original, first, next, allowed) in [
+            (Some(grpc), "bad ", "valid", true),
+            (None, "bad ", "valid", true),
+            (None, "bad ", "", true),
+            (None, "valid", "bad ", false),
+            (Some(bare), "bad ", "valid", false),
+            (Some(bare), "first", "valid", false),
+            (Some(bare), "", "valid", false),
+            (Some(bare), "first", "", true),
+        ] {
+            let builder = BasicWorkerBuilder::new(grpc).connection_mode(ConnectionMode::Grpc);
+            let initial = match original {
+                Some(address) => builder.discovery_api_key(address, first),
+                None => builder.api_key(first),
+            };
+            let worker: Arc<dyn Worker> = Arc::new(initial.build());
+            assert_eq!(
+                BasicWorkerBuilder::check_replacement_key(worker.as_ref(), next).is_ok(),
+                allowed,
+                "{original:?}, {first:?} -> {next:?}"
+            );
+            let corrected: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::carrying(&worker)
+                    .api_key(next)
+                    .engine_connection(NoEngine)
+                    .build(),
+            );
+            let carried = BasicWorkerBuilder::carrying(&corrected)
+                .engine_connection(NoEngine)
+                .build();
+            for held in [corrected.as_ref(), &carried] {
+                assert_eq!(
+                    held.engine_connection_if_initialized().is_some(),
+                    allowed,
+                    "{original:?}, {first:?} -> {next:?}"
+                );
+                if allowed && !next.is_empty() {
+                    assert_eq!(held.api_key().map(String::as_str), Some(next));
+                } else if original.is_some() || next.is_empty() {
+                    assert!(held.api_key().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn discovery_checks_the_original_scheme_in_either_builder_order() {
+        use crate::{test_support::NoEngine, worker::EngineDial};
+
+        let grpc = "grpc://worker:50051";
+        for (original, key, allowed) in [
+            (grpc, "key", true),
+            ("worker:50051", "key", false),
+            (grpc, "bad ", false),
+            ("worker:50051", "", true),
+        ] {
+            let builder = || BasicWorkerBuilder::new(grpc).engine_connection(NoEngine);
+            for worker in [
+                builder()
+                    .discovery_api_key(original, key)
+                    .connection_mode(ConnectionMode::Grpc),
+                builder()
+                    .connection_mode(ConnectionMode::Grpc)
+                    .discovery_api_key(original, key),
+            ] {
+                let worker: Arc<dyn Worker> = Arc::new(worker.build());
+                let rebuilt = BasicWorkerBuilder::carrying(&worker)
+                    .engine_connection(NoEngine)
+                    .build();
+                for held in [worker.as_ref(), &rebuilt] {
+                    assert_eq!(EngineDial::for_worker(held).is_ok(), allowed, "{original}");
+                    assert_eq!(
+                        held.api_key().is_some(),
+                        allowed && !key.is_empty(),
+                        "{original}"
+                    );
+                    assert_eq!(
+                        held.engine_connection_if_initialized().is_some(),
+                        allowed,
+                        "{original}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_keyed_grpc_worker_with_an_http_url_cannot_reuse_a_connection() {
+        use crate::test_support::{CountingConnector, NoEngine};
+
+        let builder =
+            || BasicWorkerBuilder::new("http://worker:50051").connection_mode(ConnectionMode::Grpc);
+        let plain = builder().engine_connection(NoEngine).build();
+        assert!(plain.engine_connection_if_initialized().is_some());
+        let connector = Arc::new(CountingConnector::default());
+        let keyed = builder()
+            .api_key("worker-key")
+            .engine_connection(NoEngine)
+            .engine_connector(connector.clone())
+            .build();
+        assert!(keyed.engine_connection_if_initialized().is_none());
+        assert!(keyed.inherit_shared_state_from(&plain));
+        assert!(keyed.engine_connection_if_initialized().is_none());
+        let error = keyed.engine_connection().await.err().expect("refused");
+        assert!(
+            error.to_string().contains("explicit grpc:// URL"),
+            "{error}"
+        );
+        assert_eq!(connector.connects(), 0);
+    }
+
     #[test]
     fn a_builder_from_a_url_is_the_builder_from_its_default_spec() {
         let from_url = BasicWorkerBuilder::new("http://w:1").build();
@@ -608,9 +780,6 @@ mod tests {
         assert_eq!(from_url.is_healthy(), from_spec.is_healthy());
     }
 
-    /// The rendered URL is computed once at build: a URL without userinfo is
-    /// the URL byte for byte (its spelling kept), one with userinfo masks it
-    /// whole and keeps the DP rank.
     #[test]
     fn the_rendered_url_masks_a_userinfo_and_keeps_a_plain_url_byte_for_byte() {
         let plain = BasicWorkerBuilder::new("http://Worker:8080/").build();
@@ -622,10 +791,6 @@ mod tests {
         assert_eq!(with_secret.redacted_url(), "http://***@worker:8080@2");
     }
 
-    /// A rank is read out of an address by its spec's own fields alone. An
-    /// address that ends in an `@` and digits beside no base, or beside a
-    /// base it is not built from, is a userinfo before a host: it is
-    /// rendered with the userinfo masked, never raw.
     #[test]
     fn the_rendered_url_reads_no_rank_out_of_an_address_its_spec_does_not_rank() {
         let alone = BasicWorkerBuilder::new("http://pebble@2130706433").build();
@@ -636,9 +801,6 @@ mod tests {
         assert_eq!(beside.redacted_url(), "http://***@2130706433");
     }
 
-    /// An IPC address holds no userinfo: an `@` and digits at its end are
-    /// bytes of its path. A socket its spec does not rank renders as it
-    /// stands, so two such sockets render apart.
     #[test]
     fn the_rendered_url_keeps_a_socket_path_that_ends_like_a_rank() {
         for url in ["ipc:///tmp/w", "ipc:///tmp/w@0", "ipc:///tmp/w@00"] {
@@ -649,7 +811,6 @@ mod tests {
             let beside = BasicWorkerBuilder::from_spec(spec).build();
             assert_eq!(beside.redacted_url(), url);
         }
-        // A socket's rank still renders with its base.
         let mut spec = WorkerSpec::new("ipc:///tmp/g@1");
         spec.dp_base_url = Some("ipc:///tmp/g".to_string());
         let ranked = BasicWorkerBuilder::from_spec(spec).build();
@@ -675,8 +836,6 @@ mod tests {
 
     #[test]
     fn zmq_engine_group_sets_size_without_rank_or_url_rewrite() {
-        // A grouped ZMQ worker is one worker awaiting N engines: dp_size set,
-        // no rank, URL untouched — the opposite of dp_config's rank expansion.
         let worker = BasicWorkerBuilder::new("ipc:///tmp/w.ipc")
             .connection_mode(ConnectionMode::Zmq)
             .zmq_engine_group(4)
@@ -689,8 +848,6 @@ mod tests {
 
     #[test]
     fn ungrouped_worker_awaits_the_engines_it_is_dialed_by() {
-        // No count: the handshake awaits the group the first engine declares
-        // (one engine for an engine that declares none).
         let worker = BasicWorkerBuilder::new("ipc:///tmp/w.ipc")
             .connection_mode(ConnectionMode::Zmq)
             .build();
@@ -699,9 +856,6 @@ mod tests {
 
     #[test]
     fn http_client_is_deferred_until_first_use_and_shared_across_clones() {
-        // A ZMQ worker never issues an HTTP request, so nothing is built at
-        // construction; asking for it materializes one usable client, and a
-        // clone keeps pointing at the same lazy slot.
         let worker = BasicWorkerBuilder::new("ipc:///tmp/w.ipc")
             .connection_mode(ConnectionMode::Zmq)
             .build();
@@ -709,7 +863,7 @@ mod tests {
         let clone = worker.clone();
         let client = worker.http_client();
         assert!(!worker.http_client.cell_is_empty());
-        assert!(std::ptr::eq(client, clone.http_client()));
+        assert!(Arc::ptr_eq(&client, &clone.http_client()));
     }
 
     #[test]
@@ -718,6 +872,51 @@ mod tests {
             .http_client(Arc::new(http_client()))
             .build();
         assert!(!worker.http_client.cell_is_empty());
+    }
+
+    #[test]
+    fn carrying_preserves_pool_tls_policy_guard_when_http_client_is_replaced() {
+        use crate::{
+            connection::{
+                backend_tls::{BackendTlsPolicyConfig, PoolBackendTlsRegistry, PoolTlsPolicyGuard},
+                http_client::STALE_POOL_TLS_POLICY,
+            },
+            identity::basic::{is_tls_policy_current, try_http_client},
+            inference_pool::InferencePoolKey,
+        };
+
+        let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
+        let pool = InferencePoolKey::new("ml", "llama").unwrap();
+        let policy = Arc::new(BackendTlsPolicyConfig {
+            ca_certificates: vec![b"ca-v1".to_vec()],
+            sni_hostname: Some("llama.ml.svc".to_string()),
+            ..BackendTlsPolicyConfig::default()
+        });
+        tls_registry.replace(HashMap::from([(pool.clone(), Arc::clone(&policy))]));
+        let guard = PoolTlsPolicyGuard::new(Arc::clone(&tls_registry), pool, policy.digest());
+
+        let original: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("https://10.0.0.1:8443")
+                .http_client(Arc::new(http_client()))
+                .http_client_policy_guard(guard)
+                .build(),
+        );
+        let replacement = Arc::new(http_client());
+        let rebuilt = BasicWorkerBuilder::carrying(&original)
+            .http_client(Arc::clone(&replacement))
+            .build();
+
+        assert!(Arc::ptr_eq(&rebuilt.http_client(), &replacement));
+        assert!(rebuilt.http_client_policy_guard().is_some());
+        assert!(is_tls_policy_current(&rebuilt));
+        assert!(try_http_client(&rebuilt).is_ok());
+
+        tls_registry.replace(HashMap::new());
+        assert!(!is_tls_policy_current(&rebuilt));
+        assert_eq!(
+            try_http_client(&rebuilt).unwrap_err(),
+            STALE_POOL_TLS_POLICY
+        );
     }
 
     #[test]
@@ -732,7 +931,6 @@ mod tests {
                 token_usage: Some(0.9),
             })
             .build();
-        // Worker override wins its signal; the other keeps the gateway value.
         assert_eq!(
             worker.metadata().overload,
             OverloadThresholds {
@@ -740,8 +938,6 @@ mod tests {
                 token_usage: Some(0.5),
             }
         );
-        // The block itself rides the spec, so it survives spec-based rebuilds
-        // and appears in `GET /workers`.
         assert_eq!(worker.metadata().spec.overload.token_usage, Some(0.5));
     }
 
@@ -753,15 +949,12 @@ mod tests {
         assert!(worker.metadata().overload.is_enabled());
         assert_eq!(worker.metadata().overload.waiting_requests, Some(4));
 
-        // No block, no defaults: protection stays off for this worker.
         let plain = BasicWorkerBuilder::new("http://w:2").build();
         assert!(!plain.metadata().overload.is_enabled());
     }
 
     #[test]
     fn zmq_handshake_address_reaches_the_built_spec() {
-        // The connect path reads the override from the built worker's spec, so
-        // dropping it here would silently fall back to the derived address.
         let worker = BasicWorkerBuilder::new("ipc:///tmp/w.ipc")
             .connection_mode(ConnectionMode::Zmq)
             .zmq_handshake_address("tcp://127.0.0.1:30500")
@@ -772,8 +965,6 @@ mod tests {
         );
     }
 
-    /// The connect driver reads the request bound from the built worker's
-    /// metadata; a builder that sets none leaves the link's streams unbounded.
     #[test]
     fn zmq_request_timeout_reaches_the_built_metadata() {
         let bounded = BasicWorkerBuilder::new("ipc:///tmp/w.ipc")
@@ -797,7 +988,6 @@ mod tests {
         assert_eq!(worker.url(), "http://localhost:8080");
         assert_eq!(worker.worker_type(), &WorkerType::Regular);
         assert_eq!(worker.connection_mode(), &ConnectionMode::Http);
-        // Health-checked workers start Pending (not routable until health checker promotes)
         assert!(!worker.is_healthy());
         assert_eq!(worker.status(), WorkerStatus::Pending);
     }
@@ -814,8 +1004,6 @@ mod tests {
         assert!(!worker.is_healthy());
     }
 
-    /// The built worker's health check reads back `health_config`'s timeout,
-    /// interval and thresholds.
     fn assert_health_config(worker: &BasicWorker, health_config: &HealthCheckConfig) {
         assert_eq!(
             worker.metadata().health_config.timeout_secs,
@@ -957,7 +1145,6 @@ mod tests {
         );
     }
 
-    /// The bootstrap host of a worker built from `url` alone, with no rank.
     fn bootstrap_host_of(url: &str) -> String {
         let worker = BasicWorkerBuilder::new(url).build();
         worker.metadata().spec.bootstrap_host.clone()
@@ -970,8 +1157,6 @@ mod tests {
         assert_eq!(bootstrap_host_of("grpc://cluster.local"), "cluster.local");
     }
 
-    /// A rank-expanded worker's bootstrap host is the host of its base: the
-    /// rank the registration appended is no part of it.
     #[test]
     fn test_parse_bootstrap_host_dp_aware_url() {
         let rank_of = |base: &str, rank: usize| {
@@ -989,11 +1174,6 @@ mod tests {
         assert_eq!(bootstrap_host_of("localhost"), "localhost");
     }
 
-    /// A worker the registration did not expand has no rank to strip: an
-    /// `@` and digits at the end of its address are a userinfo and a host,
-    /// and its bootstrap host is that host, as a client dials it. Stripped
-    /// as a rank, they left the userinfo as the host: a token, written in
-    /// the registration probe's line and handed to the worker's partners.
     #[test]
     fn the_bootstrap_host_of_a_worker_with_no_rank_is_the_host_a_client_dials() {
         for (url, host) in [
@@ -1009,12 +1189,6 @@ mod tests {
         }
     }
 
-    /// An address no client reads falls back to "localhost", and the
-    /// fallback's warning names it with no rank read out of it. The digits
-    /// are a host here: read as a rank, they left the token before them to
-    /// be written whole, as the host. An address the address type reads
-    /// with no rank is named as before, its userinfo masked: the third
-    /// spelling, whose digits fit no rank, and a socket path.
     #[test]
     #[tracing_test::traced_test]
     fn the_bootstrap_host_of_an_address_no_client_reads_is_localhost() {
@@ -1039,11 +1213,6 @@ mod tests {
         ));
     }
 
-    /// The bootstrap host is the host of the address requests dial
-    /// (`base_url`), whatever a spec holds of a base and a rank. The
-    /// registration writes both. A spec a peer hands over may hold a base
-    /// and no rank, or a base that is not its address less the rank, and
-    /// requests dial that base.
     #[test]
     fn the_bootstrap_host_is_the_host_of_the_address_requests_dial() {
         let base = "http://prefill1:8080";
@@ -1075,13 +1244,9 @@ mod tests {
             .worker_type(WorkerType::Prefill)
             .build();
 
-        // bootstrap_host should be "prefill1", not "3"
         assert_eq!(worker.metadata().spec.bootstrap_host, "prefill1");
     }
 
-    /// A URL registered with a trailing slash keeps it as the registry's key
-    /// (`url()`), and every join reads one slash: the base URL carries none,
-    /// for the worker and for a data-parallel rank of it.
     #[test]
     fn a_trailing_slash_on_the_registered_url_is_not_in_the_join_base() {
         let worker = BasicWorkerBuilder::new("http://h:8000/").build();
@@ -1106,10 +1271,8 @@ mod tests {
         );
     }
 
-    /// A socket address is not a base routes join to: the ZMQ adapter hashes
-    /// the exact path for its handshake port and socket files, so a trailing
-    /// slash on an `ipc://` or `tcp://` registration stays in `base_url()`,
-    /// for the worker and for a data-parallel rank of it.
+    /// The ZMQ adapter hashes the exact socket path for its handshake port and socket files, so a
+    /// trailing slash stays in `base_url()`.
     #[test]
     fn a_trailing_slash_on_a_socket_address_stays_in_the_base() {
         let ipc = BasicWorkerBuilder::new("ipc:///tmp/engine/")
@@ -1128,5 +1291,38 @@ mod tests {
             .connection_mode(ConnectionMode::Zmq)
             .build();
         assert_eq!(tcp.base_url(), "tcp://127.0.0.1:5555/");
+    }
+
+    #[test]
+    fn carrying_models_preserves_discovered_models_only_when_cards_unchanged() {
+        let cards = vec![
+            ModelCard::new("gpt-4o").with_alias("gpt-4o-2024-08-06"),
+            ModelCard::new("gpt-4o-mini"),
+        ];
+        let discovered: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://external-discovered:8000")
+                .runtime_type(RuntimeType::External)
+                .models(cards.clone())
+                .discovered_models(true)
+                .build(),
+        );
+        assert!(discovered.metadata().has_discovered_models());
+
+        let unchanged = BasicWorkerBuilder::carrying(&discovered)
+            .priority(20)
+            .models(cards)
+            .build();
+        assert!(
+            unchanged.metadata().has_discovered_models(),
+            "rebuilding with identical cards must preserve discovered_models"
+        );
+
+        let changed = BasicWorkerBuilder::carrying(&discovered)
+            .models(vec![ModelCard::new("gpt-4o")])
+            .build();
+        assert!(
+            !changed.metadata().has_discovered_models(),
+            "replacing cards must clear discovered_models"
+        );
     }
 }

@@ -1,0 +1,50 @@
+shows: An HTTP gateway following a controller streams open-body requests and sheds overloaded ones on the streamed path instead of buffering with model_selection.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # Wait past the 5 ms default so a busy machine does not fall back to the
+  # gateway's own engine.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  # 64 decode passes of 250 ms keep the open send in flight while the second request sheds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Open send disables retries on the gateway so bodies stream unread.
+  - send:
+      as: first
+      open: true
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send: { as: over }
+
+expect:
+  - answers:
+      of: over
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: { min: 1 } }
+  - received: { a: 1 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 1
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: streamed, reason: pure_forward }
+      is: 2
+  - metric:
+      name: smg_router_request_body_path_total
+      is: 2

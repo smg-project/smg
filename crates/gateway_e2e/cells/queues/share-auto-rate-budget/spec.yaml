@@ -1,0 +1,17 @@
+# One admission's rate budget of 8 requests a minute, with the host's share
+# written `auto`: a gateway that states no other hosts takes the whole share.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    share: auto
+    rate_limits:
+      - by: admission
+        requests_per_minute: 8
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm

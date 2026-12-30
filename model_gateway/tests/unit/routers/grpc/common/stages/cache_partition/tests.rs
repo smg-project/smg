@@ -3,7 +3,10 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use serde_json::json;
 use smg_grpc_client::{sglang_proto as sglang, tokenspeed_proto as tokenspeed, vllm_proto as vllm};
-use smg_worker::identity::basic::{RuntimeType, Worker};
+use smg_worker::{
+    identity::basic::{RuntimeType, Worker},
+    labels::{cache_partition_fields, CACHE_PARTITION_FIELDS_LABEL},
+};
 
 use super::*;
 use crate::routers::grpc::{
@@ -24,7 +27,6 @@ fn embedding(mut body: Value) -> RequestType {
     RequestType::Embedding(Arc::new(serde_json::from_value(body).unwrap()))
 }
 
-/// An SGLang worker: its wire carries both fields, so only the label decides.
 fn worker(label: Option<&str>) -> impl Worker {
     let builder =
         BasicWorkerBuilder::new("grpc://127.0.0.1:9000").runtime_type(RuntimeType::Sglang);
@@ -161,8 +163,6 @@ fn a_worker_meets_the_demand_when_its_label_lists_each_field() {
     }
 }
 
-/// A label counts only for a field that the gateway's wire for the worker's
-/// runtime carries. An operator label cannot open a wire without the field.
 #[test]
 fn a_label_counts_only_for_a_field_that_the_wire_carries() {
     let salt = CachePartitionDemand::of(&CachePartition {
@@ -206,8 +206,6 @@ async fn the_refusal_names_the_fields() {
     );
 }
 
-/// Each of the four demands takes a number of its own: what the gateway's
-/// value of a generation keeps a demand is kept apart from the others'.
 #[test]
 fn the_four_demands_take_four_numbers() {
     let number = |(cache_salt, extra_key)| {
@@ -215,6 +213,11 @@ fn the_four_demands_take_four_numbers() {
             cache_salt,
             extra_key,
         };
+        let stated = demand.demands();
+        assert_eq!(
+            (stated.cache_salt, stated.extra_key),
+            (cache_salt, extra_key)
+        );
         demand.number()
     };
     let demands = [(false, false), (true, false), (false, true), (true, true)];
@@ -229,7 +232,6 @@ fn sglang_request() -> ProtoGenerateRequest {
     ProtoGenerateRequest::Sglang(Box::default())
 }
 
-/// The salt and the extra key of each generate request, as its wire holds them.
 fn stamped(plan: &mut ExecutionPlan) -> Vec<(Option<String>, Option<String>)> {
     plan.generate_requests_mut()
         .map(|request| match request {
@@ -282,7 +284,6 @@ fn the_stamp_reaches_every_generate_request_of_the_plan() {
         assert_eq!(stamped(&mut plan), expected);
     }
 
-    // A wire without the fields keeps its request as it was built.
     let mut token_speed = ExecutionPlan::Single(ProtoRequest::Generate(
         ProtoGenerateRequest::TokenSpeed(Box::default()),
     ));
@@ -295,8 +296,6 @@ fn the_stamp_reaches_every_generate_request_of_the_plan() {
     assert_eq!(**req, tokenspeed::GenerateRequest::default());
 }
 
-/// The fields that the gate counts for a runtime are the fields that the
-/// stamp writes on the wire of that runtime.
 #[test]
 fn the_gate_counts_the_fields_that_the_stamp_writes() {
     let both = CachePartition {
@@ -324,11 +323,7 @@ fn the_gate_counts_the_fields_that_the_stamp_writes() {
             .into_iter()
             .filter_map(|(field, set)| set.then_some(field))
             .collect();
-        assert_eq!(
-            written,
-            ProtoGenerateRequest::cache_partition_fields(runtime),
-            "{runtime:?}"
-        );
+        assert_eq!(written, cache_partition_fields(runtime), "{runtime:?}");
     }
 }
 

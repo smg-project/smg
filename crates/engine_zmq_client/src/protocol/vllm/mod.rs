@@ -1,13 +1,7 @@
-//! vLLM EngineCore wire protocol.
-//!
-//! Clean-room port of vLLM's Apache-2.0 `vllm-engine-core-client`
-//! (vllm-project/vllm, `rust/src/engine-core-client/src/protocol`). Struct
-//! shapes, field order, and `array_like` positional-tuple encoding are the wire
-//! contract with Python `EngineCoreProc` — do not reorder fields.
-//!
-//! Text generation, structured outputs (guided decoding), multimodal features
-//! and pooling (embedding) requests are typed fully. Prompt embeds are carried
-//! as [`crate::codec::OpaqueValue`] — they serialize as `nil` on supported paths.
+//! vLLM EngineCore wire protocol, a clean-room port of vLLM's Apache-2.0 `vllm-engine-core-client`
+//! (vllm-project/vllm, `rust/src/engine-core-client/src/protocol`). Struct shapes, field order and
+//! `array_like` positional-tuple encoding are the wire contract with Python `EngineCoreProc`: do
+//! not reorder fields.
 
 pub mod logprobs;
 pub mod lora;
@@ -31,7 +25,8 @@ use crate::{
         handshake::EngineCoreReadyResponse,
         vllm::{
             output::{
-                decode_engine_core_outputs, DpControlMessage, EngineCoreOutput, EngineCoreOutputs,
+                decode_engine_core_outputs, decode_packed_engine_core_outputs, DpControlMessage,
+                EngineCoreFinishReason, EngineCoreOutput, EngineCoreOutputs,
             },
             request::{EngineCoreRequest, EngineCoreRequestType, UtilityCall},
             stats::SchedulerStats,
@@ -40,9 +35,7 @@ use crate::{
     },
 };
 
-/// Map vLLM's piggybacked scheduler stats onto the engine-neutral load signal.
 impl From<SchedulerStats> for EngineLoad {
-    /// Count both runnable and deferred queues, saturating the waiting total.
     fn from(stats: SchedulerStats) -> Self {
         Self {
             num_running: stats.num_running_reqs,
@@ -71,33 +64,43 @@ impl EngineOutput for EngineCoreOutput {
     fn finished(&self) -> bool {
         EngineCoreOutput::finished(self)
     }
+
+    fn completed_normally(&self) -> bool {
+        match self.finish_reason {
+            Some(
+                EngineCoreFinishReason::Stop
+                | EngineCoreFinishReason::Length
+                | EngineCoreFinishReason::Repetition,
+            ) => true,
+            Some(EngineCoreFinishReason::Abort | EngineCoreFinishReason::Error) | None => false,
+        }
+    }
+
+    fn generated_tokens(&self) -> bool {
+        !self.new_token_ids.is_empty()
+    }
+
+    fn retains_kv_on_finish(&self) -> bool {
+        self.kv_transfer_params.is_some()
+    }
 }
 
-/// How the engine of a connection reads the prompt token ids of an
-/// add-request, told by the release its ready response reports
-/// ([`EngineCoreReadyResponse::vllm_version`]). The add-request of 0.31 to
-/// 0.34 was read against the engine's source, where nothing else this client
-/// writes differs but a filled adapter request (see [`lora::LoraRequest`]);
-/// an older release, and a version that names none, keep the list every
-/// engine has been sent so far. A release above 0.34 is sent the array of
-/// 0.34, and warned about as its engine connects.
+/// The engine's positional layouts, told by the release its ready response reports: how it reads
+/// prompt token ids, and where it puts sample logprobs. A version naming no release keeps the list,
+/// and one above 0.36 is served as 0.36.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum VllmLayout {
-    /// A list of integers: every release before 0.34.
     #[default]
     TokenList,
-    /// An `int32` array in the engine's `(dtype, shape, data)` form: 0.34
-    /// and every release above it.
     TokenArray,
+    /// The array, and each batch's logprobs in its one `packed_logprobs`.
+    PackedLogprobs,
 }
 
 impl VllmLayout {
-    /// The newest release whose add-request this client was read against.
-    const NEWEST_READ: (u32, u32) = (0, 34);
+    const NEWEST_READ: (u32, u32) = (0, 36);
 
-    /// The release `version` names by its first two parts between dots, each
-    /// a number (`0.34.0rc1` names 0.34). `None` for a version that names no
-    /// release (a source tree reports `dev`).
+    /// `None` for a version that names no release (a source tree reports `dev`).
     fn release(version: &str) -> Option<(u32, u32)> {
         let mut parts = version.split('.').map(str::parse::<u32>);
         match (parts.next(), parts.next()) {
@@ -106,20 +109,29 @@ impl VllmLayout {
         }
     }
 
-    /// The layout of the release `version` names: the array from 0.34 on,
-    /// the list before it. A version that names no release connects as it
-    /// always has, and is sent the list.
     fn of_release(version: &str) -> Self {
         match Self::release(version) {
+            Some(release) if release >= (0, 36) => Self::PackedLogprobs,
             Some(release) if release >= (0, 34) => Self::TokenArray,
             _ => Self::TokenList,
         }
     }
 }
 
-/// The vLLM EngineCore protocol: drives [`EngineCoreRequest`] over the shared ZMQ
-/// transport and decodes [`EngineCoreOutputs`] back.
+/// The vLLM EngineCore protocol: drives [`EngineCoreRequest`] over the shared ZMQ transport and
+/// decodes [`EngineCoreOutputs`] back.
 pub struct VllmProtocol;
+
+fn transfer_flag(request: &EngineCoreRequest, key: &str) -> bool {
+    request
+        .sampling_params
+        .as_ref()
+        .and_then(|params| params.extra_args.as_ref())
+        .and_then(|args| args.get("kv_transfer_params"))
+        .and_then(|params| params.get(key))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
 
 impl EngineProtocol for VllmProtocol {
     type Request = EngineCoreRequest;
@@ -147,6 +159,10 @@ impl EngineProtocol for VllmProtocol {
         true
     }
 
+    fn retry_id_mut(request: &mut Self::Request) -> Option<&mut String> {
+        Some(&mut request.request_id)
+    }
+
     fn request_id(request: &Self::Request) -> &str {
         &request.request_id
     }
@@ -155,14 +171,18 @@ impl EngineProtocol for VllmProtocol {
         request.data_parallel_rank
     }
 
+    fn retains_kv_on_finish(request: &Self::Request) -> bool {
+        transfer_flag(request, "do_remote_decode")
+    }
+
+    fn retains_kv_on_abort(request: &Self::Request) -> bool {
+        !request.abort_immediately && transfer_flag(request, "do_remote_prefill")
+    }
+
     fn validate(request: &Self::Request) -> Result<()> {
         request.validate()
     }
 
-    /// Encode the request with its large typed tensors as auxiliary frames
-    /// ([`encode_with_aux_frames`]); raw features keep the encoding their
-    /// producer gave them, and the text path its one allocation: the payload's
-    /// buffer is sized from the prompt before the write.
     fn encode_add(request: &Self::Request, layout: &VllmLayout) -> Result<(Vec<u8>, Vec<Bytes>)> {
         let prompt_tokens = request.prompt_token_ids.as_ref().map_or(0, Vec::len);
         encode_with_aux_frames(
@@ -171,11 +191,6 @@ impl EngineProtocol for VllmProtocol {
         )
     }
 
-    /// The layout of the engine's release. A release above the newest this
-    /// client was read against is sent the add-request of that one and warned
-    /// about here, once for each engine as it connects: the engine decodes an
-    /// add-request outside any handler, so one it cannot decode ends its
-    /// input thread and every later request with it.
     fn read_layout(ready: &EngineCoreReadyResponse) -> VllmLayout {
         let version = ready.vllm_version.as_str();
         if VllmLayout::release(version).is_some_and(|release| release > VllmLayout::NEWEST_READ) {
@@ -183,10 +198,11 @@ impl EngineProtocol for VllmProtocol {
             warn!(
                 vllm_version = version,
                 "the engine's vLLM release is above {major}.{minor}, the newest whose \
-                 add-request this client was read against, and is sent the add-request of \
-                 {major}.{minor}: if the release changed it, the first request the engine \
-                 cannot decode ends its input thread and every later request fails; serve it \
-                 with a servicer release that knows it"
+                 add-request and outputs this client was read against, and is served in the \
+                 form of {major}.{minor}: if the release changed the add-request, the first \
+                 request the engine cannot decode ends its input thread and every later request \
+                 fails; if it moved an output field, no reply is read; serve it with a servicer \
+                 release that knows it"
             );
         }
         VllmLayout::of_release(version)
@@ -197,10 +213,8 @@ impl EngineProtocol for VllmProtocol {
     }
 
     fn encode_start_wave(wave: u64) -> Result<Option<(Bytes, Vec<u8>)>> {
-        // Python decodes this with the generic msgpack decoder and unpacks it
-        // positionally as `new_wave, exclude_eng_index`. `nil` excludes no
-        // rank — the same encoding vLLM's own DP coordinator emits — so every
-        // rank adopts `wave`.
+        // Python unpacks this positionally as `new_wave, exclude_eng_index`; `nil` excludes no
+        // rank, as vLLM's own DP coordinator sends.
         const NO_EXCLUDED_RANK: Option<u32> = None;
         Ok(Some((
             EngineCoreRequestType::StartDpWave.to_frame(),
@@ -213,9 +227,8 @@ impl EngineProtocol for VllmProtocol {
         method: &str,
         args: &[OpaqueValue],
     ) -> Result<Option<(Bytes, Vec<u8>)>> {
-        // Framed `[engine, UTILITY, (client_index, call_id, method, args)]`,
-        // as vLLM's `AsyncMPClient._call_utility_async` sends it; this client
-        // has one output socket, so `client_index` is 0.
+        // Framed as vLLM's `AsyncMPClient._call_utility_async` sends it; this client has one output
+        // socket, so `client_index` is 0.
         Ok(Some((
             EngineCoreRequestType::Utility.to_frame(),
             encode_msgpack(&UtilityCall {
@@ -227,11 +240,12 @@ impl EngineProtocol for VllmProtocol {
         )))
     }
 
-    /// Decode the batch and retain its engine timestamp on each local output.
-    fn decode_batch(frames: &[Bytes], _layout: &VllmLayout) -> Result<EngineBatch<Self::Output>> {
-        // vLLM multiplexes request batches, utility replies, and DP control on
-        // one wire struct; each lands in its own slot of the batch.
-        match decode_engine_core_outputs(frames)? {
+    fn decode_batch(frames: &[Bytes], layout: &VllmLayout) -> Result<EngineBatch<Self::Output>> {
+        let decoded = match layout {
+            VllmLayout::PackedLogprobs => decode_packed_engine_core_outputs(frames)?,
+            VllmLayout::TokenList | VllmLayout::TokenArray => decode_engine_core_outputs(frames)?,
+        };
+        match decoded {
             EngineCoreOutputs::RequestBatch(batch) => Ok(EngineBatch {
                 engine_index: batch.engine_index,
                 outputs: batch
@@ -248,6 +262,7 @@ impl EngineProtocol for VllmProtocol {
                     .unwrap_or_default(),
                 load: batch.scheduler_stats.map(EngineLoad::from),
                 kv_transfer: batch.kv_transfer,
+                cache_hits: batch.cache_hits,
                 wave: None,
                 utility: None,
             }),
@@ -285,7 +300,6 @@ mod tests {
         protocol::vllm::request::MmFeaturesPayload,
     };
 
-    /// Build nested large and small tensors plus an embedding mask.
     fn media_request() -> EngineCoreRequest {
         use std::collections::BTreeMap;
 
@@ -333,7 +347,6 @@ mod tests {
         }
     }
 
-    /// Preserve values and share large tensor allocations across encoded frames.
     #[test]
     fn typed_media_aux_frames_preserve_nested_tensors_and_masks_without_copying() {
         use crate::codec::{decode_msgpack, tensor::resolve_array_bytes};
@@ -369,7 +382,6 @@ mod tests {
         assert_eq!(decoded, request);
     }
 
-    /// Requests containing only small tensors stay byte-identical and inline.
     #[test]
     fn small_tensors_stay_inline() {
         use crate::codec::tensor::WireTensor;
@@ -395,7 +407,6 @@ mod tests {
         }
     }
 
-    /// Keep externally supplied auxiliary frame addressing unchanged.
     #[test]
     fn existing_aux_indices_and_raw_features_are_not_rebased() {
         let mut request = media_request();
@@ -413,7 +424,6 @@ mod tests {
         assert_eq!(payload, encode_msgpack(&request).unwrap());
     }
 
-    /// Keep text-only requests byte-for-byte identical.
     #[test]
     fn text_request_wire_is_unchanged() {
         let request = EngineCoreRequest::default();
@@ -422,7 +432,6 @@ mod tests {
         assert!(frames.is_empty());
     }
 
-    /// Waiting load includes deferred work and saturates instead of wrapping.
     #[test]
     fn scheduler_load_includes_deferred_waiting() {
         for (runnable, deferred, total) in [
@@ -444,9 +453,6 @@ mod tests {
         }
     }
 
-    /// The engine core reports every request it stepped on every step
-    /// (streaming is the frontend's affair and not on the request), so every
-    /// request counts toward the silence, and its prompt as pending prefill.
     #[test]
     fn every_request_is_reported_every_step() {
         let request = EngineCoreRequest {
@@ -475,10 +481,8 @@ mod tests {
         }
     }
 
-    /// The bytes the engine's own encoder writes for a three-token prompt on
-    /// 0.34 (`MsgpackEncoder._encode_ndarray` over the `int32` array its
-    /// frontend packs): the dtype, the shape, and the data inline as a raw
-    /// view. Behind the array header and the empty request id.
+    /// The bytes the engine's own encoder writes for a three-token prompt on 0.34, behind the array
+    /// header and the empty request id.
     #[test]
     fn a_0_34_engine_is_sent_its_prompt_as_an_int32_array() {
         let request = EngineCoreRequest {
@@ -492,8 +496,6 @@ mod tests {
         assert!(frames.is_empty());
     }
 
-    /// A release above the newest this client was read against is not
-    /// refused: its engine connects and is sent the bytes of 0.34.
     #[test]
     fn a_release_above_0_34_connects_and_is_sent_the_array_of_0_34() {
         let request = EngineCoreRequest {
@@ -512,7 +514,6 @@ mod tests {
             assert_eq!(payload, sent_0_34, "{version} is sent the bytes of 0.34");
             assert!(frames.is_empty(), "{version}: a short prompt goes inline");
         }
-        // What each kind of version text is served.
         for (version, served) in [
             ("0.31.0", VllmLayout::TokenList),
             ("0.33.2", VllmLayout::TokenList),
@@ -520,7 +521,8 @@ mod tests {
             ("0.34.0rc1", VllmLayout::TokenArray),
             ("0.34.0.dev12+gabc", VllmLayout::TokenArray),
             ("0.35.0", VllmLayout::TokenArray),
-            ("1.0.0", VllmLayout::TokenArray),
+            ("0.36.0rc1.dev845+g22b45754a", VllmLayout::PackedLogprobs),
+            ("1.0.0", VllmLayout::PackedLogprobs),
             ("dev", VllmLayout::TokenList),
             ("tokenspeed-0.1.1", VllmLayout::TokenList),
             ("trtllm-1.4.0", VllmLayout::TokenList),

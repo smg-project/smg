@@ -1,8 +1,5 @@
-//! The leases slice: each side in flight, its bounds in rows and bytes, and its turn of a file.
-
 use super::*;
 
-/// A pick of one target on `worker` at `rank`, as a record keeps it.
 fn ranked(worker: WorkerId, rank: u16) -> PickRecord {
     let mut targets = Targets::new();
     targets.push(Target {
@@ -13,13 +10,6 @@ fn ranked(worker: WorkerId, rank: u16) -> PickRecord {
     PickRecord::of(&targets)
 }
 
-/// The leases slice tells each side in flight, the longest on file first:
-/// a single's lease as one row, a pair's as two rows of one id. A row
-/// names its gateway by the subject the presence table holds, and a
-/// gateway with no row there by its fingerprint, in a form no name takes.
-/// It names its request by the fingerprint's eight bytes. A side that
-/// waits tells what is left of its dispatch deadline, and a dispatched
-/// side says so. The leases of every model read no worker row.
 #[test]
 fn the_leases_slice_tells_each_side_in_flight() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -42,8 +32,6 @@ fn the_leases_slice_tells_each_side_in_flight() {
         ..lease_on(present, 0, WorkerId(7), t0)
     };
     store.issue(single).expect("filed");
-    // A pair of a gateway with no session, a second later: its decode side
-    // is dispatched.
     let (nameless, pair) = (GatewayId(0xc), LeaseId(2 << 32 | 6));
     let mut prefill = lease_on(nameless, pair.0, WorkerId(8), t0 + SECOND);
     prefill.lease.side = Side::Prefill;
@@ -121,9 +109,6 @@ fn the_leases_slice_tells_each_side_in_flight() {
     assert_eq!(answer.leases, rows);
 }
 
-/// A limit bounds the leases to the longest on file and says what it left
-/// out. No limit keeps the answer's own bound of rows, and says so too. An
-/// answer that holds every side in flight says nothing.
 #[test]
 fn a_limit_bounds_the_leases_and_no_limit_keeps_the_answers_own_bound() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -170,14 +155,6 @@ fn a_limit_bounds_the_leases_and_no_limit_keeps_the_answers_own_bound() {
     assert!(!whole.truncated, "every side in flight is told");
 }
 
-/// A lease row at its largest measures 346 bytes in the answer: a name of
-/// 253 bytes and every number at its widest. The answer's bound of rows
-/// holds that many under the leases' bytes. Every served slice asked
-/// together stays under a frame, and so does a page of worker rows alone
-/// beside the leases. The leases are as wide as a file holds them, and
-/// the table of gateways is at its ceiling, each row at its largest. The
-/// plugins are asked of a catalog that holds none: the answer stays under
-/// a frame with the whole of their bytes' bound added.
 #[test]
 fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
     const FRAME: usize = 4 * 1024 * 1024;
@@ -188,7 +165,6 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
     let _seat = gateways
         .welcome(gateway, &"g".repeat(253), 1, t0)
         .expect("the table takes the Hello");
-    // The table at its ceiling: each gateway with the widest name and zone.
     let zone = "z".repeat(256);
     let seats: Vec<_> = (1_u64..1_024)
         .map(|n| {
@@ -220,7 +196,6 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
     assert_eq!(message::encoded_len(8, &row), WIDEST);
     const { assert!(LEASE_ROWS * WIDEST <= LEASES_BYTES) };
 
-    // More sides than the answer holds, each as wide as a filed one gets.
     for n in (1_u64..).take(LEASE_ROWS + 8) {
         let worker = WorkerId(u64::MAX - n);
         let record = LeaseRecord {
@@ -238,7 +213,6 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
         };
         store.issue(record).expect("filed");
     }
-    // Worker rows past a page's bytes, each with its health and its load.
     let objects = holder();
     let wide = |n: usize| format!("grpc://{n}.{}:8000", "u".repeat(8_000));
     for n in 0..100 {
@@ -320,9 +294,6 @@ fn the_leases_fit_a_frame_beside_a_page_of_worker_rows() {
     assert_eq!(seats.len(), 1_023);
 }
 
-/// A name longer than any a caller states stops the leases short of their
-/// bytes, and the answer says a side was left out. The bound holds
-/// whatever a name measures.
 #[test]
 fn a_name_past_a_callers_bound_stops_the_leases_at_their_bytes() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -371,14 +342,6 @@ fn a_name_past_a_callers_bound_stops_the_leases_at_their_bytes() {
     );
 }
 
-/// A take that reads no lease takes the turn of no file of leases: a
-/// take of every served slice but the leases and the gateways, and a take
-/// of the gateways where the table holds no gateway. The case holds the
-/// turn of every file while it takes the two. The witness is the
-/// product's own assertion: where debug assertions are on, a take of a
-/// turn by its holder panics. A build without them holds no turn, and
-/// reads the two answers alone. The leases, the gateways and both are
-/// read by their answers behind it.
 #[test]
 fn a_take_that_reads_no_lease_takes_no_turn_of_a_file() {
     let (_elector, store, gateways, t0) = leading(GRACE);
@@ -425,7 +388,6 @@ fn a_take_that_reads_no_lease_takes_no_turn_of_a_file() {
         (1, 1, 1)
     );
     assert!(answer.spec.is_some() && answer.leases.is_empty());
-    // A table that holds no gateway: no count to read.
     assert!(take(&every, &NO_GATEWAY).gateways.is_empty());
     drop(held);
 

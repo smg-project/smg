@@ -1,8 +1,5 @@
-//! The translation of one `HTTPRoute` rule's matches, filters and timeouts
-//! into their compiled form.
-//!
-//! Every function here is pure and fails closed: a value the gateway cannot
-//! honor exactly is an error, never a best effort.
+//! Every function here is pure and fails closed: a value the gateway cannot honor exactly is an
+//! error, never a best effort.
 
 use std::time::Duration;
 
@@ -32,31 +29,24 @@ const REGEX_SIZE_LIMIT: usize = 1 << 20;
 /// Why a rule cannot be compiled.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum RuleError {
-    /// A regular expression does not compile.
     #[error("invalid regular expression {pattern:?}: {reason}")]
     InvalidRegex {
-        /// The pattern.
         pattern: String,
         /// Why it does not compile.
         reason: String,
     },
-    /// A value the gateway does not support.
     #[error("unsupported {what}: {value}")]
     Unsupported {
-        /// What the value is.
         what: &'static str,
         /// The value.
         value: String,
     },
-    /// A value that is not valid.
     #[error("invalid {what}: {value}")]
     Invalid {
-        /// What the value is.
         what: &'static str,
         /// The value.
         value: String,
     },
-    /// Filters that cannot be combined in one rule.
     #[error("incompatible filters: {0}")]
     IncompatibleFilters(String),
 }
@@ -85,7 +75,6 @@ fn invalid(what: &'static str, value: impl Into<String>) -> RuleError {
     }
 }
 
-/// Compile a pattern that must match the whole input.
 fn full_match_regex(pattern: &str) -> Result<Regex, RuleError> {
     let build = |source: &str| {
         RegexBuilder::new(source)
@@ -110,8 +99,6 @@ fn value_matcher(type_: Option<StringMatchType>, value: &str) -> Result<ValueMat
     }
 }
 
-/// Compile the matches of a rule. A rule without matches matches every
-/// request, as a prefix match on `/`.
 pub fn compile_matches(
     matches: Option<&[HTTPRouteMatch]>,
 ) -> Result<Vec<RequestMatcher>, RuleError> {
@@ -126,8 +113,7 @@ pub fn compile_matches(
     }
 }
 
-/// A `PathPrefix` value without its trailing `/`, which the Gateway API
-/// ignores: `/v2/` matches `/v2` and `/v2/foo` as `/v2` does.
+/// The Gateway API ignores a trailing `/` in `PathPrefix`: `/v2/` matches as `/v2` does.
 fn normalize_prefix(value: &str) -> &str {
     match value.trim_end_matches('/') {
         "" => "/",
@@ -135,8 +121,7 @@ fn normalize_prefix(value: &str) -> &str {
     }
 }
 
-/// Compile one match. Of header (or query parameter) matches with
-/// equivalent names only the first counts, as the Gateway API asks.
+/// Of header or query matches with equivalent names only the first counts, as the Gateway API asks.
 pub fn compile_match(m: &HTTPRouteMatch) -> Result<RequestMatcher, RuleError> {
     let path_type = m.path.as_ref().and_then(|p| p.type_).unwrap_or_default();
     let value = m
@@ -301,18 +286,16 @@ fn compile_filter(filter: &HTTPRouteFilter) -> Result<RouteFilter, RuleError> {
                 path: rewrite.path.as_ref().map(path_modifier).transpose()?,
             }))
         }
-        // Serving a request without the CORS policy or the external
-        // authorization a route asks for would bypass it, so both refuse the
-        // rule.
+        // Serving without the requested CORS policy or external authorization would bypass it, so
+        // both refuse the rule.
         HTTPRouteFilterType::Cors => Err(unsupported("filter", "CORS")),
         HTTPRouteFilterType::ExternalAuth => Err(unsupported("filter", "ExternalAuth")),
         other => Err(unsupported("filter", format!("{other:?}"))),
     }
 }
 
-/// Compile a `RequestMirror` ratio (`percent` or `fraction`, defaulting to
-/// 100% when neither is set). Rejects mutually exclusive or out-of-range
-/// ratios fail-closed.
+/// Compile a `RequestMirror` ratio from `percent` or `fraction` (100% when neither is set);
+/// setting both is an error.
 pub fn compile_mirror_fraction(
     percent: Option<i32>,
     fraction: Option<Fraction>,
@@ -368,11 +351,8 @@ fn validate_filter_combinations(filters: &[HTTPRouteFilter]) -> Result<(), RuleE
     Ok(())
 }
 
-/// Compile the filters of a rule without resolving backends. A
-/// `RequestMirror` filter is refused as unsupported here; mirrors compile
-/// only through [`compile_rule_filters`]. A redirect cannot be combined with
-/// a rewrite, and no filter kind may appear twice. An unsupported filter is
-/// reported before either conflict.
+/// A `RequestMirror` filter is refused here; mirrors compile only through [`compile_rule_filters`].
+/// An unsupported filter is reported before any conflict.
 pub fn compile_filters(filters: Option<&[HTTPRouteFilter]>) -> Result<Vec<RouteFilter>, RuleError> {
     let filters = filters.unwrap_or_default();
     let compiled = filters
@@ -383,9 +363,7 @@ pub fn compile_filters(filters: Option<&[HTTPRouteFilter]>) -> Result<Vec<RouteF
     Ok(compiled)
 }
 
-/// Compile the filters of a rule, resolving `RequestMirror` backends via
-/// `resolve_mirror`. Returning `None` from `resolve_mirror` omits an
-/// unresolved or unauthorized mirror fail-closed.
+/// Returning `None` from `resolve_mirror` omits an unresolved or unauthorized mirror.
 pub fn compile_rule_filters(
     filters: Option<&[HTTPRouteFilter]>,
     mut resolve_mirror: impl FnMut(&HTTPRequestMirrorFilter) -> Option<BackendTarget>,
@@ -429,8 +407,7 @@ pub fn compile_backend_filters(
     compile_filters(filters)
 }
 
-/// A `ReplacePrefixMatch` path change needs every match of its rule to be a
-/// prefix match.
+/// A `ReplacePrefixMatch` path change needs every match of its rule to be a prefix match.
 pub fn check_prefix_replacement(
     matchers: &[RequestMatcher],
     filters: &[RouteFilter],
@@ -494,10 +471,7 @@ pub fn parse_duration(input: &str) -> Result<Duration, RuleError> {
     Ok(total)
 }
 
-/// Compile the timeouts of a rule.
-///
-/// Per GEP-2257, when `request` is non-zero, `backendRequest` must not exceed
-/// `request`.
+/// Per GEP-2257, when `request` is non-zero, `backendRequest` must not exceed it.
 pub fn compile_timeouts(timeouts: Option<&HTTPRouteTimeouts>) -> Result<RouteTimeouts, RuleError> {
     let Some(timeouts) = timeouts else {
         return Ok(RouteTimeouts::default());
@@ -526,11 +500,8 @@ pub fn compile_timeouts(timeouts: Option<&HTTPRouteTimeouts>) -> Result<RouteTim
     })
 }
 
-/// Compile the GEP-1731 retry policy of a rule, validating HTTP status codes
-/// (`400..=599`, upstream `HTTPRouteRetryStatusCode`), the attempt limit
-/// (`0..=u32::MAX`) and parsing `backoff` via GEP-2257 duration syntax. The
-/// CRD fields keep the upstream wire types so an out-of-range value rejects
-/// only this route instead of failing to decode the whole route list.
+/// The CRD fields keep the upstream wire types so an out-of-range value rejects only this route
+/// instead of failing to decode the whole route list.
 pub fn compile_retry(retry: Option<&HTTPRouteRetry>) -> Result<Option<RouteRetry>, RuleError> {
     let Some(retry) = retry else {
         return Ok(None);

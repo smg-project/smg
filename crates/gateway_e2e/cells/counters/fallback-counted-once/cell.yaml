@@ -1,0 +1,37 @@
+shows: Each request that finds every worker overloaded under a guarded profile is counted as one fallback beside its one selection, and no other request is.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  - until:
+      report_read: { worker: b, waiting: 8 }
+  - send: { as: guarded, count: 6, headers: { x-pin: guarded } }
+  # No filter of overload here, so nothing falls back.
+  - send: { as: plain, count: 4 }
+
+expect:
+  - answers: { of: guarded, status: 200, worker: { a: 3, b: 3 } }
+  - answers: { of: plain, status: 200, worker: { a: 2, b: 2 } }
+  - received: { a: 5, b: 5 }
+  - metric:
+      name: smg_worker_overload_fallback_total
+      labels: { stage: selection }
+      is: 6
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 0
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: guarded }
+      is: 6
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: plain }
+      is: 4

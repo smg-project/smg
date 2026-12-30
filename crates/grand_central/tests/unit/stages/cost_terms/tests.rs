@@ -1,5 +1,3 @@
-//! What the scorers' cases read of a cost term.
-
 use super::{CostTerm, LoadField};
 use crate::engine::view::LoadRow;
 
@@ -8,7 +6,6 @@ impl CostTerm {
         match self {
             Self::Load(field) => field.read(load?),
             Self::InFlight => Some(f64::from(in_flight)),
-            // The walk leaves the sends to the pass behind it.
             Self::SentRequests | Self::SentTokens => Some(0.0),
         }
     }

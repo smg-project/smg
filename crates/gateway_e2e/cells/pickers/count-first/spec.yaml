@@ -1,0 +1,7 @@
+# One profile and no bindings: its picker takes the workers with the
+# fewest requests in flight, and the shortest expected wait among them.
+apiVersion: smg.policy/v1
+profiles:
+  fewest:
+    score: [least-load]
+    pick: count-first

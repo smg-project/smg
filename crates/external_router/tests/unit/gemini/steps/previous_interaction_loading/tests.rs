@@ -8,12 +8,11 @@ use super::previous_interaction_loading;
 use crate::{
     gemini::context::{RequestContext, SharedComponents},
     tenant::{TenantKey, TenantRequestMeta},
-    test_support::{http_client, StubWorkers},
+    test_support::StubWorkers,
 };
 
-/// A request that links a prior interaction is answered 501 in either
-/// spelling of the key: the camelCase one fills the typed field this step
-/// reads, so it cannot ride past the step to the upstream.
+/// The camelCase spelling fills the typed field this step reads, so it cannot ride past the step to
+/// the upstream.
 #[tokio::test]
 async fn a_previous_interaction_in_either_spelling_is_not_implemented() {
     for key in ["previous_interaction_id", "previousInteractionId"] {
@@ -21,7 +20,6 @@ async fn a_previous_interaction_in_either_spelling_is_not_implemented() {
         body[key] = json!("int_1");
         let request: InteractionsRequest = serde_json::from_value(body).expect("a request");
         let components = SharedComponents {
-            client: http_client(),
             workers: Arc::new(StubWorkers::default()),
             request_timeout: Duration::from_secs(5),
         };

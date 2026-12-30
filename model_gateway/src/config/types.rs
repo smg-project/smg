@@ -5,19 +5,21 @@ pub use llm_multimodal::jpeg_turbo::TurboJpegPolicy;
 use openai_protocol::worker::HealthCheckConfig as ProtocolHealthCheckConfig;
 pub use openai_protocol::worker::{MmProcessingMode, TransportMode};
 use serde::{de, Deserialize, Deserializer, Serialize};
-// Re-export storage config types from data_connector
 pub use smg_data_connector::{
     HistoryBackend, MemoryConfig, OracleConfig, PostgresConfig, RedisConfig, SchemaConfig,
 };
-use smg_grand_central::document::PolicySpec;
+use smg_grand_central::document::{IndexKind, PolicySpec};
 use smg_service_discovery::Roles;
 pub use smg_service_discovery::{
     deserialize_discovery, ConsulDiscoveryConfig, DiscoveryConfig, FileDiscoveryConfig,
     KubernetesDiscoveryConfig, SlurmDiscoveryConfig, DEFAULT_DISCOVERY_CHECK_INTERVAL_SECS,
 };
-// The worker's settings vocabulary lives in the worker crate.
 pub use smg_worker::settings::{
-    PdPairingMode, RetryConfig, UnhealthyRemovalScope, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
+    PdPairingMode, RetryConfig, UnhealthyRemovalScope, DEFAULT_CB_FAILURE_THRESHOLD,
+    DEFAULT_CB_SUCCESS_THRESHOLD, DEFAULT_CB_TIMEOUT_DURATION_SECS,
+    DEFAULT_CB_WINDOW_DURATION_SECS, DEFAULT_DRAIN_SETTLE_SECS, DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
+    DEFAULT_HEALTH_CHECK_TIMEOUT_SECS, DEFAULT_HEALTH_FAILURE_THRESHOLD,
+    DEFAULT_HEALTH_SUCCESS_THRESHOLD, DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
 };
 use smg_worker::{
     health::overload::{DEFAULT_TOKEN_USAGE_CEILING, DEFAULT_WAITING_REQUESTS},
@@ -27,7 +29,7 @@ use smg_worker::{
     },
 };
 
-use super::{validation::ConfigValidator, ConfigResult};
+use super::{bounds, validation::ConfigValidator, ConfigError, ConfigResult};
 use crate::{
     routers::common::pd_admission::DEFAULT_PD_ADMISSION_WAIT_SECS,
     tenant::DEFAULT_TENANT_HEADER_NAME,
@@ -169,6 +171,9 @@ pub struct RouterConfig {
     /// connections until the client closes them.
     #[serde(default = "default_idle_connection_timeout_secs")]
     pub idle_connection_timeout_secs: u64,
+    /// HTTP/2 receive credit shared by all streams on a data connection. Omit for Hyper's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_connection_window_bytes: Option<u32>,
     /// Most client connections the data listener holds open at once, counted
     /// from accept to close (idle keep-alive connections, connections inside
     /// a TLS handshake and upgraded connections included). A connection
@@ -519,6 +524,7 @@ pub struct RouterConfig {
     pub queue_timeout_secs: u64,
     /// Maximum in-flight Prefill requests per worker in PD or EPD mode.
     /// A non-positive value disables the limit.
+    /// Refused beside a supplied `policy_spec`, with the two queue settings below.
     #[serde(default = "default_disabled_limit")]
     pub prefill_max_inflight_requests_per_worker: i32,
     /// Maximum number of PD requests waiting for Prefill admission.
@@ -540,7 +546,10 @@ pub struct RouterConfig {
     pub max_background_responses: usize,
     /// Enable the priority-aware admission scheduler. When false (default),
     /// the legacy concurrency-limit middleware stays wired — zero behavior
-    /// change for existing deployments.
+    /// change for existing deployments. Refused where Grand Central places
+    /// this gateway's requests by the document of its own flags (no spec is
+    /// supplied and no controller is followed) and those flags make a pair
+    /// wait (`ConfigValidator::validate_scheduler_beside_a_waiting_pair`).
     #[serde(default)]
     pub priority_scheduler_enabled: bool,
     /// Max priority class applied to tenants not listed in the scheduler
@@ -631,7 +640,7 @@ pub struct RouterConfig {
     /// the most stored responses and conversation items it keeps and how long
     /// it keeps a record; unset = the defaults (10,000 responses, 100,000
     /// items, one day). The Messages route's thread store, in memory under
-    /// every backend, keeps at most `max_responses` turns for the same
+    /// every backend but `none`, keeps at most `max_responses` turns for the same
     /// retention.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryConfig>,
@@ -644,20 +653,32 @@ pub struct RouterConfig {
     /// Server TLS certificate (PEM)
     #[serde(skip)]
     pub server_cert: Option<Vec<u8>>,
+    /// Path the server TLS certificate was read from, used by
+    /// `--secrets-auto-reload` to watch and reload the certificate in place
+    #[serde(skip)]
+    pub server_cert_path: Option<Box<str>>,
     /// Server TLS private key (PEM)
     #[serde(skip)]
     pub server_key: Option<Vec<u8>>,
     /// Path the server TLS private key was read from: the start-up check of
-    /// who else can read that file names it (the key itself is `server_key`)
+    /// who else can read that file names it (the key itself is `server_key`),
+    /// and `--secrets-auto-reload` watches it for rotation
     #[serde(skip)]
     pub server_key_path: Option<String>,
-    /// Path the mTLS client private key was read from, for the same check
-    /// (the key itself is in `client_identity`)
-    #[serde(skip)]
-    pub client_key_path: Option<String>,
+    /// Inbound client certificate authentication (mTLS) configuration for the
+    /// server HTTPS listener, boxed to keep `RouterConfig` compact inside
+    /// startup futures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_client_tls: Option<Box<ServerClientTlsConfig>>,
     /// Combined certificate + key in PEM format, loaded from client_cert_path and client_key_path during config creation
     #[serde(skip)]
     pub client_identity: Option<Vec<u8>>,
+    /// Source paths for outbound worker TLS files (`--client-cert-path`,
+    /// `--client-key-path`, `--ca-cert-paths`) used for file-permission checks
+    /// and hot reload under `--secrets-auto-reload`. Boxed to keep
+    /// `RouterConfig` compact when worker TLS files are unset.
+    #[serde(skip)]
+    pub worker_tls_source_paths: Option<Box<WorkerTlsSourcePaths>>,
     /// PEM format, loaded from ca_cert_paths during config creation
     #[serde(default)]
     pub ca_certificates: Vec<Vec<u8>>,
@@ -679,36 +700,79 @@ pub struct RouterConfig {
     /// When set, wraps all storage backends with hook-based interceptors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_hook_wasm_path: Option<String>,
-    /// Select Grand Central for this process. The classic policies
-    /// are the default. Written where it is on.
+    /// Use Grand Central instead of the default classic policies. Written only when enabled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grand_central: bool,
-    /// Path to the policy document the controller runs in place of the one
-    /// the routing settings mean. Requires Grand Central.
+    /// Policy file in place of the routing settings. Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_spec_path: Option<String>,
-    /// The policy document the controller runs. The builder loads it from
-    /// `policy_spec_path`; a host may set it directly. Requires Grand
-    /// Central.
+    /// Policy from `policy_spec_path` or the host. Requires Grand Central.
     #[serde(skip)]
     pub policy_spec: Option<PolicySpec>,
-    /// The Grand Central controller this gateway is under: the address of
-    /// the controller's gateway listener, as `host:port`. The gateway
+    /// The controller's gateway listeners as a comma-separated list of
+    /// `host:port` addresses in the order to try them. The gateway
     /// follows the controller's worker list in place of workers of its own.
     /// Requires Grand Central.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_address: Option<String>,
-    /// The PEM file of the root that proves that controller's certificate.
-    /// With it the gateway dials its controller under TLS and trusts that
-    /// root alone. With none the dial is plain. Requires
-    /// `grand_central_address`.
+    /// Milliseconds per controller answer, from 1 to 50. Defaults to 5.
+    #[serde(default = "bounds::default_answer_wait_ms")]
+    #[serde(deserialize_with = "bounds::read_answer_wait_ms")]
+    pub grand_central_answer_wait_ms: i64,
+    /// PEM file with the sole TLS root. Requires `grand_central_address`. Omit for plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grand_central_ca_cert_path: Option<String>,
+    /// Client certificate (PEM) for controller mTLS. Requires key and CA paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_client_cert_path: Option<String>,
+    /// Client private key (PEM) for controller mTLS. Requires cert and CA paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grand_central_client_key_path: Option<String>,
     /// Native Kubernetes Gateway API & GAIE InferencePool gateway mode
     /// configuration (opt-in behind the `gateway-api` Cargo feature).
     #[cfg(feature = "gateway-api")]
     #[serde(default)]
     pub gateway_api: crate::gateway_api::GatewayApiConfig,
+}
+
+/// A file-backed CA bundle tracked for hot reload together with the BLAKE3
+/// digest of the PEM bytes loaded from it at config construction time.
+///
+/// Requiring the load-time digest on every file-backed CA source preserves
+/// provenance across path renames, symlink aliases, `ca_certificates`
+/// reordering, post-build registrations, and startup-time file rotations
+/// without parallel-vector drift or filesystem re-reads during reloader setup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerTlsCaSource {
+    /// Filesystem path watched and re-read on `--secrets-auto-reload`.
+    pub path: String,
+    /// BLAKE3 digest of the PEM bytes loaded from `path` into
+    /// `RouterConfig::ca_certificates`.
+    pub loaded_digest: [u8; 32],
+}
+
+impl WorkerTlsCaSource {
+    /// Record a file-backed CA source together with the PEM bytes loaded from
+    /// it.
+    pub fn new(path: impl Into<String>, loaded_pem: &[u8]) -> Self {
+        Self {
+            path: path.into(),
+            loaded_digest: *blake3::hash(loaded_pem).as_bytes(),
+        }
+    }
+}
+
+/// Source paths for outbound worker TLS files (`--client-cert-path`,
+/// `--client-key-path`, `--ca-cert-paths`) loaded by
+/// [`crate::config::RouterConfigBuilder`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerTlsSourcePaths {
+    /// Path the mTLS client certificate was read from.
+    pub client_cert_path: Option<String>,
+    /// Path the mTLS client private key was read from.
+    pub client_key_path: Option<String>,
+    /// File-backed CA certificate sources (`path` + required load-time digest).
+    pub ca_certs: Vec<WorkerTlsCaSource>,
 }
 
 /// Capacity threshold for one PD role.
@@ -990,6 +1054,7 @@ const fn default_max_background_responses() -> usize {
     1024
 }
 
+pub(crate) const DEFAULT_GRAND_CENTRAL_ANSWER_WAIT_MS: i64 = 5;
 pub const DEFAULT_PREFILL_QUEUE_SIZE: usize = 100;
 pub const DEFAULT_PREFILL_QUEUE_TIMEOUT_SECS: u64 = 60;
 
@@ -1243,6 +1308,45 @@ impl RoutingMode {
         }
     }
 
+    pub fn urls(&self) -> impl Iterator<Item = &str> {
+        let (first, second, third) = match self {
+            RoutingMode::Regular { worker_urls }
+            | RoutingMode::OpenAI { worker_urls }
+            | RoutingMode::Anthropic { worker_urls }
+            | RoutingMode::Gemini { worker_urls } => (&[][..], &[][..], worker_urls.as_slice()),
+            RoutingMode::PrefillDecode {
+                prefill_urls,
+                decode_urls,
+                ..
+            } => (&[][..], prefill_urls.as_slice(), decode_urls.as_slice()),
+            RoutingMode::EncodePrefillDecode {
+                encode_urls,
+                prefill_urls,
+                decode_urls,
+                ..
+            } => (
+                encode_urls.as_slice(),
+                prefill_urls.as_slice(),
+                decode_urls.as_slice(),
+            ),
+        };
+        first
+            .iter()
+            .chain(second)
+            .map(|(url, _)| url.as_str())
+            .chain(third.iter().map(String::as_str))
+    }
+
+    /// The first URL declaring gRPC or ZMQ, in `urls` order, picks the transport; HTTP otherwise.
+    pub fn connection_mode(&self) -> ConnectionMode {
+        self.urls()
+            .find_map(|url| match ConnectionMode::from_url(url) {
+                mode @ (Some(ConnectionMode::Zmq) | Some(ConnectionMode::Grpc)) => mode,
+                _ => None,
+            })
+            .unwrap_or(ConnectionMode::Http)
+    }
+
     /// Get the effective prefill policy for PD mode
     /// Falls back to the main policy if no specific prefill policy is set
     pub fn get_prefill_policy<'a>(&'a self, main_policy: &'a PolicyConfig) -> &'a PolicyConfig {
@@ -1429,6 +1533,17 @@ pub enum CacheIndexKind {
     Hash,
 }
 
+impl CacheIndexKind {
+    /// The `cache_ttl_secs` of a policy that states none.
+    pub fn default_ttl_secs(self) -> u64 {
+        let kind = match self {
+            Self::Tree => IndexKind::Tree,
+            Self::Hash => IndexKind::Hash,
+        };
+        u64::from(kind.default_ttl_seconds())
+    }
+}
+
 /// What `power_of_two` compares its candidates by.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1550,10 +1665,10 @@ pub enum PolicyConfig {
         /// placement map over `cache_boundaries` heads).
         #[serde(default)]
         cache_index: CacheIndexKind,
-        /// Seconds a cache-affinity placement stays routable; should
-        /// approximate serving-engine cache retention.
-        #[serde(default = "default_cache_ttl_secs")]
-        cache_ttl_secs: u64,
+        /// Seconds an unused placement, or a prompt prefix in the trees, stays
+        /// routable; `None` takes [`CacheIndexKind::default_ttl_secs`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_ttl_secs: Option<u64>,
         /// Boundary token positions for the hash index (copied from the
         /// shared `cache_boundaries` config).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1594,8 +1709,10 @@ pub enum PolicyConfig {
         /// when a request's token count is unknown at routing time.
         #[serde(default = "default_least_load_mean_prefill")]
         mean_prefill_tokens: u32,
-        /// Throughput (tokens/s) for prefill workers, and fallback for other
-        /// workers when no candidate reports a live `gen_throughput`. Set to per-replica input
+        /// Throughput (tokens/s) used for decode workers, and fallback for
+        /// prefill and regular workers when no candidate in the pool reports a
+        /// usable live rate (measured input capacity for prefill; live
+        /// `gen_throughput` for regular workers). Set to per-replica input
         /// tokens/s for prefill, output tokens/s otherwise; co-tunes with
         /// `kv_pressure_weight`. The CLI shares one value across roles; use
         /// programmatically constructed `prefill_policy` / `decode_policy` for
@@ -1692,10 +1809,6 @@ fn default_overlap_decay() -> f32 {
 
 fn default_selection_temperature() -> f32 {
     0.0
-}
-
-fn default_cache_ttl_secs() -> u64 {
-    180
 }
 
 fn default_prefix_token_count() -> usize {
@@ -1821,7 +1934,7 @@ impl PolicyConfig {
             overlap_decay: default_overlap_decay(),
             selection_temperature: default_selection_temperature(),
             cache_index: CacheIndexKind::default(),
-            cache_ttl_secs: default_cache_ttl_secs(),
+            cache_ttl_secs: None,
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,
@@ -1879,7 +1992,7 @@ pub struct HealthCheckConfig {
 }
 
 fn default_drain_settle_secs() -> u64 {
-    5
+    DEFAULT_DRAIN_SETTLE_SECS
 }
 
 /// Resolve `--worker-auto-recovery` into the removal scope. An explicit
@@ -1906,10 +2019,10 @@ pub fn resolve_worker_auto_recovery(
 impl Default for HealthCheckConfig {
     fn default() -> Self {
         Self {
-            failure_threshold: 3,
-            success_threshold: 2,
-            timeout_secs: 5,
-            check_interval_secs: 60,
+            failure_threshold: DEFAULT_HEALTH_FAILURE_THRESHOLD,
+            success_threshold: DEFAULT_HEALTH_SUCCESS_THRESHOLD,
+            timeout_secs: DEFAULT_HEALTH_CHECK_TIMEOUT_SECS,
+            check_interval_secs: DEFAULT_HEALTH_CHECK_INTERVAL_SECS,
             endpoint: "/health".to_string(),
             disable_health_check: false,
             remove_unhealthy_workers: None,
@@ -1944,10 +2057,10 @@ pub struct CircuitBreakerConfig {
 impl Default for CircuitBreakerConfig {
     fn default() -> Self {
         Self {
-            failure_threshold: 10,
-            success_threshold: 3,
-            timeout_duration_secs: 60,
-            window_duration_secs: 120,
+            failure_threshold: DEFAULT_CB_FAILURE_THRESHOLD,
+            success_threshold: DEFAULT_CB_SUCCESS_THRESHOLD,
+            timeout_duration_secs: DEFAULT_CB_TIMEOUT_DURATION_SECS,
+            window_duration_secs: DEFAULT_CB_WINDOW_DURATION_SECS,
         }
     }
 }
@@ -2026,6 +2139,7 @@ impl Default for RouterConfig {
             stream_body_stall_timeout_secs: default_stream_body_stall_timeout_secs(),
             header_read_timeout_secs: default_header_read_timeout_secs(),
             idle_connection_timeout_secs: default_idle_connection_timeout_secs(),
+            http2_connection_window_bytes: None,
             max_connections: 0,
             enable_responses_websocket: false,
             admin_max_connections: 0,
@@ -2149,18 +2263,99 @@ impl Default for RouterConfig {
             policy_spec_path: None,
             policy_spec: None,
             grand_central_address: None,
+            grand_central_answer_wait_ms: bounds::default_answer_wait_ms(),
             grand_central_ca_cert_path: None,
+            grand_central_client_cert_path: None,
+            grand_central_client_key_path: None,
             #[cfg(feature = "gateway-api")]
             gateway_api: crate::gateway_api::GatewayApiConfig::default(),
             server_cert: None,
+            server_cert_path: None,
             server_key: None,
             server_key_path: None,
-            client_key_path: None,
+            server_client_tls: None,
+            worker_tls_source_paths: None,
+        }
+    }
+}
+
+/// Inbound client certificate authentication (mTLS) configuration for the
+/// server HTTPS listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerClientTlsConfig {
+    /// Paths to CA certificate bundles (PEM) for verifying inbound client TLS
+    /// certificates, watched under `--secrets-auto-reload`.
+    #[serde(skip)]
+    pub ca_paths: Vec<String>,
+    /// Inbound client CA certificates (PEM), loaded from `--tls-client-ca-paths`.
+    #[serde(default)]
+    pub ca_certs: Vec<Vec<u8>>,
+    /// Inbound client certificate verification mode when `ca_certs` is
+    /// non-empty (`required` by default when client CAs are configured).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<TlsClientAuthMode>,
+}
+
+/// Client certificate verification mode for inbound HTTPS listeners (mTLS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TlsClientAuthMode {
+    /// Require every client to present a certificate chain verified against
+    /// the configured client CA bundle (`--tls-client-ca-paths`).
+    Required,
+    /// Verify a client certificate if presented, and allow connections
+    /// without a client certificate. A certificate that fails verification
+    /// is still rejected.
+    Optional,
+}
+
+impl TlsClientAuthMode {
+    /// Canonical lowercase CLI/config spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+        }
+    }
+}
+
+impl std::fmt::Display for TlsClientAuthMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for TlsClientAuthMode {
+    type Err = ConfigError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "required" => Ok(Self::Required),
+            "optional" => Ok(Self::Optional),
+            other => Err(ConfigError::invalid_value(
+                "tls_client_auth",
+                other,
+                "expected 'required' or 'optional'",
+            )),
         }
     }
 }
 
 impl RouterConfig {
+    /// Path the outbound mTLS client private key was read from, if configured.
+    pub fn client_key_path(&self) -> Option<&str> {
+        self.worker_tls_source_paths
+            .as_deref()
+            .and_then(|s| s.client_key_path.as_deref())
+    }
+
+    /// The gateway's own key, handed to a worker it starts with or discovers. A `grpc://` address
+    /// is handed none; at a bare address the registration withholds it if gRPC answers.
+    pub fn worker_key_for(&self, url: &str) -> Option<String> {
+        let grpc = ConnectionMode::from_url(url) == Some(ConnectionMode::Grpc);
+        self.api_key.clone().filter(|_| !grpc)
+    }
+
     /// SGLang's explicit EPD routing mode selects the managed protocol, without a second switch.
     pub fn is_sglang_epd(&self) -> bool {
         matches!(self.mode, RoutingMode::EncodePrefillDecode { .. })
@@ -2179,6 +2374,33 @@ impl RouterConfig {
     /// Validate the configuration
     pub fn validate(&self) -> ConfigResult<()> {
         ConfigValidator::validate(self)
+    }
+
+    /// Effective inbound client certificate verification mode: `None` when no
+    /// client CAs are configured, otherwise the explicit mode or
+    /// [`TlsClientAuthMode::Required`] by default.
+    pub fn effective_server_client_auth(&self) -> Option<TlsClientAuthMode> {
+        let client_tls = self.server_client_tls.as_deref()?;
+        if client_tls.ca_certs.is_empty() {
+            None
+        } else {
+            Some(client_tls.auth_mode.unwrap_or(TlsClientAuthMode::Required))
+        }
+    }
+
+    /// Configured inbound client CA PEM bundles (empty when mTLS is off).
+    pub fn server_client_ca_certs(&self) -> &[Vec<u8>] {
+        self.server_client_tls
+            .as_deref()
+            .map_or(&[], |tls| tls.ca_certs.as_slice())
+    }
+
+    /// Configured inbound client CA file paths (empty when mTLS is off or
+    /// configured in-memory).
+    pub fn server_client_ca_paths(&self) -> &[String] {
+        self.server_client_tls
+            .as_deref()
+            .map_or(&[], |tls| tls.ca_paths.as_slice())
     }
 
     /// The load monitor's interval: `load_monitor_interval_ms` where it is
@@ -2483,7 +2705,6 @@ mod tests {
         assert_eq!(back.worker_overload_waiting_requests, None);
         assert_eq!(back.worker_overload_token_usage, None);
 
-        // A document that does not mention the signals still gets the defaults.
         let mut without = value;
         without
             .as_object_mut()
@@ -2511,8 +2732,6 @@ mod tests {
 
     #[test]
     fn test_health_check_port_serde_roundtrip_and_backward_compat() {
-        // Default: dedicated probe listener off, and `skip_serializing_if`
-        // keeps the key out of serialized output entirely.
         let config = RouterConfig::default();
         assert_eq!(config.health_check_port, None);
         let json = serde_json::to_string(&config).unwrap();
@@ -2526,7 +2745,6 @@ mod tests {
         let without: RouterConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(without.health_check_port, None);
 
-        // When set, the value round-trips.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .health_check_port(Some(8081))
@@ -2575,7 +2793,6 @@ mod tests {
 
     #[test]
     fn test_admin_listener_serde_roundtrip_and_backward_compat() {
-        // Default: no admin listener, and neither key is serialized.
         let config = RouterConfig::default();
         assert_eq!(
             (config.admin_port, config.admin_host.as_deref()),
@@ -2584,11 +2801,9 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         assert!(!json.contains("admin_port") && !json.contains("admin_host"));
 
-        // Config files predating the fields deserialize to the default.
         let without: RouterConfig = serde_json::from_str(&json).unwrap();
         assert_eq!((without.admin_port, without.admin_host), (None, None));
 
-        // When set, both round-trip.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .admin_port(Some(9001))
@@ -2603,7 +2818,6 @@ mod tests {
     #[test]
     /// Old configs preserve defaults and explicit media settings round-trip.
     fn test_multimodal_settings_serde_roundtrip_and_backward_compat() {
-        // Unset by default, and the optional ones stay out of serialized output.
         let config = RouterConfig::default();
         let json = serde_json::to_string(&config).unwrap();
         for key in [
@@ -2622,7 +2836,6 @@ mod tests {
             assert!(!json.contains(key), "unset {key} must be omitted");
         }
 
-        // Config files predating the fields deserialize to the defaults.
         let mut without: serde_json::Value = serde_json::from_str(&json).unwrap();
         let object = without.as_object_mut().unwrap();
         object.remove("mm_pixel_rdma").unwrap();
@@ -2644,7 +2857,6 @@ mod tests {
         assert_eq!(without.rdma_slot_ttl_s, None);
         assert!(!without.log_mm_timing);
 
-        // When set, every value round-trips, the mode as its lowercase name.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .mm_processing(Some(MmProcessingMode::Worker))
@@ -2687,7 +2899,6 @@ mod tests {
 
     #[test]
     fn test_max_buffered_request_bytes_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to the 1MiB default.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -2707,7 +2918,6 @@ mod tests {
 
     #[test]
     fn test_job_queue_sizing_serde_default_and_roundtrip() {
-        // Config files predating the fields deserialize to today's values.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         let obj = json.as_object_mut().unwrap();
         obj.remove("job_queue_capacity").unwrap();
@@ -2716,7 +2926,6 @@ mod tests {
         assert_eq!(without.job_queue_capacity, 1000);
         assert_eq!(without.job_queue_concurrency, 200);
 
-        // When set, the values round-trip.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .job_queue_capacity(20_000)
@@ -2730,9 +2939,8 @@ mod tests {
 
     #[test]
     fn test_job_queue_sizing_rejects_zero() {
-        // Config-file values bypass the CLI parsers, so validation is the
-        // backstop against a zero-capacity channel panic at startup and
-        // mirrors the CLI upper bounds.
+        // Config-file values bypass the CLI parsers, so validation guards against a zero-capacity
+        // channel panic and mirrors the CLI upper bounds.
         for (capacity, concurrency) in [(0, 200), (1000, 0), (1_000_001, 200), (1000, 100_001)] {
             let config = RouterConfig::builder()
                 .regular_mode(vec![])
@@ -2745,7 +2953,6 @@ mod tests {
 
     #[test]
     fn test_connection_timeouts_serde_default_and_roundtrip() {
-        // Config files predating the fields deserialize to the defaults.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         let object = json.as_object_mut().unwrap();
         object.remove("header_read_timeout_secs").unwrap();
@@ -2754,7 +2961,6 @@ mod tests {
         assert_eq!(without.header_read_timeout_secs, 30);
         assert_eq!(without.idle_connection_timeout_secs, 90);
 
-        // The disabling zero round-trips instead of reverting to the default.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .header_read_timeout_secs(0)
@@ -2766,9 +2972,32 @@ mod tests {
         assert_eq!(with.idle_connection_timeout_secs, 0);
     }
 
+    /// Older configurations inherit the default. Both protocol limits are inclusive.
+    #[test]
+    fn http2_connection_window_defaults_and_bounds() {
+        let json = serde_json::to_value(RouterConfig::default()).unwrap();
+        assert!(json.get("http2_connection_window_bytes").is_none());
+        let config: RouterConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(config.http2_connection_window_bytes, None);
+        for bytes in [65_535, 2_147_483_647] {
+            RouterConfig::builder()
+                .regular_mode(vec![])
+                .http2_connection_window_bytes(Some(bytes))
+                .build()
+                .unwrap();
+        }
+        for bytes in [65_534, 2_147_483_648] {
+            let err = RouterConfig::builder()
+                .regular_mode(vec![])
+                .http2_connection_window_bytes(Some(bytes))
+                .build()
+                .unwrap_err();
+            assert!(err.to_string().contains("http2_connection_window_bytes"));
+        }
+    }
+
     #[test]
     fn test_max_connections_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to no bound.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -2788,7 +3017,6 @@ mod tests {
 
     #[test]
     fn test_admin_max_connections_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to no bound.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -2808,7 +3036,6 @@ mod tests {
 
     #[test]
     fn test_sse_keepalive_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to the 15 s default.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -2817,7 +3044,6 @@ mod tests {
         let without: RouterConfig = serde_json::from_value(json).unwrap();
         assert_eq!(without.sse_keepalive_secs, 15);
 
-        // The disabling zero round-trips instead of reverting to the default.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .sse_keepalive_secs(0)
@@ -2829,7 +3055,6 @@ mod tests {
 
     #[test]
     fn test_stream_body_stall_timeout_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to the 300s default.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -2838,7 +3063,6 @@ mod tests {
         let without: RouterConfig = serde_json::from_value(json).unwrap();
         assert_eq!(without.stream_body_stall_timeout_secs, 300);
 
-        // The disabling zero round-trips instead of reverting to the default.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .stream_body_stall_timeout_secs(0)
@@ -2850,7 +3074,6 @@ mod tests {
 
     #[test]
     fn test_pd_admission_wait_serde_default_and_roundtrip() {
-        // Config files predating the field deserialize to the 30s default.
         let mut json: serde_json::Value = serde_json::to_value(RouterConfig::default()).unwrap();
         json.as_object_mut()
             .unwrap()
@@ -2859,7 +3082,6 @@ mod tests {
         let without: RouterConfig = serde_json::from_value(json).unwrap();
         assert_eq!(without.pd_admission_wait_secs, 30);
 
-        // The shed-immediately zero round-trips instead of reverting.
         let config = RouterConfig::builder()
             .regular_mode(vec![])
             .pd_admission_wait_secs(0)
@@ -2897,7 +3119,6 @@ mod tests {
         assert_eq!(scope(Some(false), true), Disabled);
         assert_eq!(scope(Some(false), false), Disabled);
 
-        // A configuration file that leaves it out keeps it unset.
         let mut json = serde_json::to_value(RouterConfig::default()).unwrap();
         json["health_check"]
             .as_object_mut()
@@ -2909,8 +3130,6 @@ mod tests {
 
     #[test]
     fn alias_field_spellings_deserialize_and_serialize_canonically() {
-        // Config files may use the intent-revealing spellings; alias in,
-        // canonical out.
         let mut json = serde_json::to_value(RouterConfig::default()).unwrap();
         let obj = json.as_object_mut().unwrap();
         let v = obj.remove("routing_key_override").unwrap();
@@ -2979,7 +3198,6 @@ mod tests {
 
     #[test]
     fn test_routing_key_override_serde_default_and_roundtrip() {
-        // Config files with only `enabled` deserialize to the defaults.
         let json: serde_json::Value = serde_json::json!({ "enabled": true });
         let cfg: RoutingKeyOverrideConfig = serde_json::from_value(json).unwrap();
         assert!(cfg.enabled);
@@ -3020,8 +3238,6 @@ mod tests {
 
     #[test]
     fn assignment_mode_defaults_split_by_context() {
-        // Manual policy standalone keeps random; the override sticky map
-        // defaults to delegate. Both are operator-visible defaults.
         assert_eq!(
             ManualAssignmentMode::default(),
             ManualAssignmentMode::Random
@@ -3034,15 +3250,12 @@ mod tests {
 
     #[test]
     fn grouped_dp_sticky_is_off_unless_configured_and_spelled_as_the_flag() {
-        // A configuration file that leaves the key out pins nothing.
         let mut json = serde_json::to_value(RouterConfig::default()).unwrap();
         assert_eq!(json["grouped_dp_sticky"], "off");
         json.as_object_mut().unwrap().remove("grouped_dp_sticky");
         let read: RouterConfig = serde_json::from_value(json).unwrap();
         assert_eq!(read.grouped_dp_sticky, GroupedDpSticky::Off);
 
-        // One spelling everywhere: the flag's values are the file's, and a
-        // parse outside clap takes them as the flag does, exactly.
         let flag_values: Vec<String> = GroupedDpSticky::value_variants()
             .iter()
             .filter_map(GroupedDpSticky::to_possible_value)
@@ -3110,6 +3323,37 @@ mod tests {
             worker_urls: vec![],
         };
         assert_eq!(empty_regular.worker_count(), 0);
+    }
+
+    #[test]
+    fn test_routing_mode_connection_mode() {
+        let http_regular = RoutingMode::Regular {
+            worker_urls: vec!["http://worker1:8000".to_string()],
+        };
+        assert_eq!(http_regular.connection_mode(), ConnectionMode::Http);
+
+        let grpc_then_zmq = RoutingMode::EncodePrefillDecode {
+            encode_urls: vec![("grpc://encode:50051".to_string(), None)],
+            prefill_urls: vec![("ipc:///tmp/prefill.ipc".to_string(), None)],
+            decode_urls: vec!["http://decode:8001".to_string()],
+            encode_policy: None,
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        assert_eq!(grpc_then_zmq.connection_mode(), ConnectionMode::Grpc);
+
+        let zmq_pd = RoutingMode::PrefillDecode {
+            prefill_urls: vec![("http://prefill:8000".to_string(), None)],
+            decode_urls: vec!["tcp://127.0.0.1:5555".to_string()],
+            prefill_policy: None,
+            decode_policy: None,
+        };
+        assert_eq!(zmq_pd.connection_mode(), ConnectionMode::Zmq);
+
+        let provider_http = RoutingMode::OpenAI {
+            worker_urls: vec!["https://provider.example".to_string()],
+        };
+        assert_eq!(provider_http.connection_mode(), ConnectionMode::Http);
     }
 
     #[test]
@@ -3212,8 +3456,6 @@ mod tests {
 
     #[test]
     fn test_cache_aware_pressure_knobs_default_off_when_absent() {
-        // Config files written before the knobs existed must keep parsing,
-        // with both knobs off (behavior-preserving defaults).
         let json = r#"{
             "type": "cache_aware",
             "cache_threshold": 0.5,
@@ -3238,8 +3480,6 @@ mod tests {
 
     #[test]
     fn test_cache_aware_prefix_margin_defaults_to_unpriced_and_round_trips() {
-        // Config files written before the key existed leave held prefixes
-        // unpriced, as before; a set value survives a round trip.
         let json = r#"{
             "type": "cache_aware",
             "cache_threshold": 0.5,
@@ -3316,8 +3556,6 @@ mod tests {
 
     #[test]
     fn test_cache_aware_index_fields_default_when_absent() {
-        // Config files written before the hash index existed must keep
-        // parsing as tree mode with the default TTL and no boundaries.
         let json = r#"{
             "type": "cache_aware",
             "cache_threshold": 0.5,
@@ -3335,7 +3573,9 @@ mod tests {
                 ..
             } => {
                 assert_eq!(cache_index, CacheIndexKind::Tree);
-                assert_eq!(cache_ttl_secs, 180);
+                assert_eq!(cache_ttl_secs, None);
+                assert_eq!(CacheIndexKind::Tree.default_ttl_secs(), 86_400);
+                assert_eq!(CacheIndexKind::Hash.default_ttl_secs(), 180);
                 assert!(cache_boundaries.is_empty());
             }
             _ => panic!("Expected CacheAware"),
@@ -3368,7 +3608,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(cache_index, CacheIndexKind::Hash);
-                assert_eq!(cache_ttl_secs, 90);
+                assert_eq!(cache_ttl_secs, Some(90));
                 assert_eq!(cache_boundaries, vec![2048, 8192]);
             }
             _ => panic!("Expected CacheAware"),
@@ -3377,7 +3617,6 @@ mod tests {
 
     #[test]
     fn test_router_config_cache_boundaries_default_and_skip() {
-        // Absent in old configs → empty; empty is skipped on serialize.
         let config = RouterConfig::default();
         assert!(config.cache_boundaries.is_empty());
         let json = serde_json::to_string(&config).unwrap();

@@ -1,0 +1,27 @@
+# Four bindings from narrow to broad: a gold header and a long prompt, a
+# gold header, a long prompt, and every request. Each profile is named for
+# its binding's place.
+apiVersion: smg.policy/v1
+view:
+  headers: [x-tier]
+profiles:
+  first:
+    pick: round-robin
+  second:
+    pick: round-robin
+  third:
+    pick: round-robin
+  fourth:
+    pick: round-robin
+bindings:
+  - match:
+      model: "*"
+      header: { name: x-tier, values: [gold] }
+      prompt_tokens: { min: 500 }
+    profile: first
+  - match: { model: "*", header: { name: x-tier, values: [gold] } }
+    profile: second
+  - match: { model: "*", prompt_tokens: { min: 500 } }
+    profile: third
+  - match: { model: "*" }
+    profile: fourth

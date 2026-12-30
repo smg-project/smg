@@ -1,0 +1,65 @@
+shows: On the Messages route, a tokens budget charges each answer's usage, streamed and not, and refuses the next request with 429 policy_rate_limit_exceeded and a Retry-After.
+
+workers:
+  # Each answer states a prompt of 1 token and 40 output tokens.
+  - name: a
+    args: [--output-tokens, "40"]
+
+script:
+  # 39 words: each request is charged 51 tokens, 1.3 a word rounded up,
+  # then trued up at its end to the 41 its answer states.
+  - send:
+      as: plain
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: &prompt "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word" }] }
+  # 59 left: it passes. Had the first kept its estimate of the prompt, 9
+  # would be left and it would be refused.
+  - send:
+      as: streamed
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: *prompt }], stream: true }
+  - send:
+      as: over
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: *prompt }] }
+  - send:
+      as: streamed-over
+      path: /v1/messages
+      body: { model: mock-model, max_tokens: 64, messages: [{ role: user, content: *prompt }], stream: true }
+
+expect:
+  # The two answers leave 100 - 82 = 18, so a third's 51 lack 33: 20
+  # seconds of refill, less the time gone. Had either answer's output gone
+  # unread, 58 or more would be left and the third would pass.
+  - answers:
+      of: plain
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: streamed
+      status: 200
+      worker: { a: 1 }
+      headers:
+        content-type: "text/event-stream"
+  # The code is read from its header, which the gateway sets on every route.
+  - answers:
+      of: over
+      status: 429
+      headers:
+        x-smg-error-code: "policy_rate_limit_exceeded"
+        retry-after: { min: 17, max: 20 }
+  - answers:
+      of: streamed-over
+      status: 429
+      headers:
+        x-smg-error-code: "policy_rate_limit_exceeded"
+        retry-after: { min: 17, max: 20 }
+  - received: { a: 2 }
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: tokens, result: passed }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: tokens, result: refused, amount: tokens }
+      is: 2

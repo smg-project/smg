@@ -9,7 +9,6 @@ use smg_worker::{
 
 use super::*;
 
-/// A worker of `worker_type` on `runtime`.
 fn on(url: &str, worker_type: WorkerType, runtime: RuntimeType) -> Arc<dyn Worker> {
     let built = <BasicWorkerBuilder>::new(url)
         .model(ModelCard::new("m"))
@@ -29,7 +28,6 @@ fn decode(url: &str, runtime: RuntimeType) -> Arc<dyn Worker> {
     on(url, WorkerType::Decode, runtime)
 }
 
-/// Three decodes of one runtime, as a pool.
 fn three_decodes() -> Workers {
     Arc::from([
         decode("grpc://d:0", RuntimeType::Vllm),
@@ -38,8 +36,6 @@ fn three_decodes() -> Workers {
     ])
 }
 
-/// The pairs the classes say, as (prefill place, decode place), under a
-/// table the engine honours whole.
 fn pairs(classes: &PartnerClasses) -> Vec<(usize, usize)> {
     assert_eq!(classes.table().validate(), Ok(()));
     let (prefills, decodes) = (classes.prefills().len(), classes.decodes().len());
@@ -49,7 +45,6 @@ fn pairs(classes: &PartnerClasses) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The pairs the classes make first, as (prefill place, decode place).
 fn first(classes: &PartnerClasses) -> Vec<(usize, usize)> {
     assert_eq!(classes.first().within(&classes.table()), Ok(()));
     let (prefills, decodes) = (classes.prefills().len(), classes.decodes().len());
@@ -59,8 +54,6 @@ fn first(classes: &PartnerClasses) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// A partner list reads as its workers' places in the pool: a part of the
-/// pool, the pool itself by its handle, and an empty list.
 #[test]
 fn a_partner_list_reads_as_places_in_the_decode_pool() {
     let pool = three_decodes();
@@ -70,9 +63,6 @@ fn a_partner_list_reads_as_places_in_the_decode_pool() {
     assert_eq!(places(&pool, &Arc::from([])), [0u32; 0]);
 }
 
-/// A list that is not in its pool's order is read up to its first worker
-/// out of that order: the last decode is taken, and the first one behind
-/// it is left out. A build with debug assertions stops at the list.
 #[test]
 #[cfg_attr(
     debug_assertions,
@@ -84,10 +74,6 @@ fn a_list_out_of_its_pools_order_is_read_up_to_the_first_worker_out_of_order() {
     assert_eq!(places(&pool, &list), [2]);
 }
 
-/// Two prefills that pair with the same two decodes, one of a known
-/// runtime and one of none. Where the caller says so, the known one is
-/// paired first with its partner on its runtime, and the two are two
-/// classes. Where it does not, they are one class and no pair goes first.
 #[test]
 fn a_known_runtimes_partners_go_first_where_the_caller_says_so() {
     let prefills: Workers = Arc::from([
@@ -113,8 +99,6 @@ fn a_known_runtimes_partners_go_first_where_the_caller_says_so() {
     assert!(first(&plain).is_empty());
 }
 
-/// A prefill of the pool that the paired prefills leave out is class zero
-/// at its place, and the others pair by their own lists.
 #[test]
 fn a_prefill_the_lists_leave_out_pairs_with_nobody() {
     let prefills: Workers = Arc::from([
@@ -134,9 +118,6 @@ fn a_prefill_the_lists_leave_out_pairs_with_nobody() {
     assert_eq!(pairs(&classes), [(0, 0), (2, 1)]);
 }
 
-/// A paired prefill that is not of the prefill pool ends the pairs, in
-/// every build: it and the pool's prefill behind it pair with nobody, and
-/// the prefill ahead of it keeps its list.
 #[test]
 fn a_paired_prefill_that_is_not_of_the_pool_ends_the_pairs() {
     let prefills: Workers = Arc::from([

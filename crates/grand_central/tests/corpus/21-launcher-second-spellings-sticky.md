@@ -17,6 +17,9 @@ apiVersion: smg.policy/v1
 generation: 1
 view:
   headers: [x-smg-routing-key]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 index:
   "*": { sweep_s: 90 }
 profiles:
@@ -32,15 +35,15 @@ profiles:
       - least-load
     pick:
       best: { sample: 16 }
+sessions:
+  sticky:
+    ttl_s: 600
+    sweep_s: 90
+    assignment: delegate
+    inflight_cap: 2
+    issue_session_id: false
 bindings:
   - match: { model: "*" }
     profile: cache_aware
-    sessions:
-      sticky_header: x-smg-routing-key
-      headers: [x-smg-routing-key]
-      ttl_s: 600
-      sweep_s: 90
-      assignment: delegate
-      inflight_cap: 2
-      issue_session_id: false
+    sessions: sticky
 ```

@@ -52,7 +52,6 @@ use smg_gateway_api::{
     snapshot_channel, ObjectKey,
 };
 use smg_service_discovery::{EndpointSliceStore, SERVICE_NAME_LABEL};
-use smg_worker::inference_pool::InferencePoolKey;
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -245,7 +244,6 @@ async fn proxies_service_verbatim_and_returns_503_when_endpoints_empty() {
         None,
     );
 
-    // 1. With ready endpoint: streams raw binary payload verbatim.
     let slice = make_endpoint_slice("default", "backend-svc", upstream);
     let dispatcher = build_dispatcher(state_with_entries(vec![entry.clone()]), &[slice], None);
     let payload = Bytes::from_static(&[0x00, 0xFF, 0x13, 0x37]);
@@ -262,7 +260,6 @@ async fn proxies_service_verbatim_and_returns_503_when_endpoints_empty() {
         payload
     );
 
-    // 2. Empty EndpointSliceStore -> 503 Service Unavailable.
     let empty_dispatcher = build_dispatcher(state_with_entries(vec![entry]), &[], None);
     let req = Request::builder()
         .method(Method::POST)
@@ -281,13 +278,13 @@ async fn dispatches_inference_pool_with_pool_key_extension_and_response_filters(
     let inference_router = Router::new().route(
         "/v1/chat/completions",
         post(
-            |Extension(pool): Extension<InferencePoolKey>, headers: HeaderMap| async move {
+            |Extension(scope): Extension<Arc<InferencePoolScope>>, headers: HeaderMap| async move {
                 let tag = headers
                     .get("x-backend-tag")
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_owned();
-                format!("{pool}|{tag}")
+                format!("{}|{tag}|tls={}", scope.key(), scope.tls().is_some())
             },
         ),
     );
@@ -333,7 +330,7 @@ async fn dispatches_inference_pool_with_pool_key_extension_and_response_filters(
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get("x-gw-resp").unwrap(), "applied");
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(body.as_ref(), b"ml/llama-pool|canary");
+    assert_eq!(body.as_ref(), b"ml/llama-pool|canary|tls=false");
 }
 
 #[tokio::test]
@@ -415,7 +412,6 @@ async fn applies_redirect_url_rewrite_and_header_filters() {
         None,
     );
 
-    // 1. Redirect rule.
     let req = Request::builder()
         .uri("/old/page?a=1")
         .header(HOST, "api.example.com:8080")
@@ -428,7 +424,6 @@ async fn applies_redirect_url_rewrite_and_header_filters() {
         "https://new.example.com/landing?a=1"
     );
 
-    // 2. Rewrite + request/response header modifiers.
     let req = Request::builder()
         .uri("/v1/items")
         .header(HOST, "api.example.com")
@@ -538,14 +533,12 @@ async fn fails_closed_on_invalid_backend_tls_unresolved_backend_and_unmatched_ro
 
     let dispatcher = build_dispatcher(state, &[bad_ca_slice], Some(Router::new()));
 
-    // Unmatched route -> 404.
     let req = Request::builder().uri("/nope").body(Body::empty()).unwrap();
     assert_eq!(
         dispatcher.dispatch(8080, req).await.status(),
         StatusCode::NOT_FOUND
     );
 
-    // BackendSelection::Invalid -> 500.
     let req = Request::builder()
         .uri("/broken")
         .body(Body::empty())
@@ -565,7 +558,6 @@ async fn fails_closed_on_invalid_backend_tls_unresolved_backend_and_unmatched_ro
         StatusCode::BAD_GATEWAY
     );
 
-    // InferencePool BackendTlsResolution::Invalid -> 502 (never downgrades mTLS/TLS).
     let req = Request::builder()
         .uri("/pool-tls-invalid")
         .body(Body::empty())
@@ -575,7 +567,6 @@ async fn fails_closed_on_invalid_backend_tls_unresolved_backend_and_unmatched_ro
         StatusCode::BAD_GATEWAY
     );
 
-    // Configured TLS policy with corrupt CA PEM -> 502 from client cache.
     let req = Request::builder()
         .uri("/tls-bad-ca")
         .body(Body::empty())
@@ -692,7 +683,6 @@ async fn retries_configured_status_codes_and_fires_async_request_mirror() {
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 
-    // Primary backend sees both rule-level and primary backendRef headers.
     let primary_headers = primary_hdr_rx.recv().await.unwrap();
     assert_eq!(primary_headers.get("x-rule-shared").unwrap(), "yes");
     assert_eq!(
@@ -700,8 +690,7 @@ async fn retries_configured_status_codes_and_fires_async_request_mirror() {
         "backend-secret"
     );
 
-    // Async mirror receives the identical payload and rule header, but NEVER
-    // the primary backendRef's scoped header.
+    // The async mirror must never receive the primary backendRef's scoped header.
     let (mirror_headers, mirrored) = timeout(Duration::from_secs(2), mirror_rx.recv())
         .await
         .expect("timed out waiting for async mirror")
@@ -716,7 +705,6 @@ async fn retries_configured_status_codes_and_fires_async_request_mirror() {
 
 #[tokio::test]
 async fn resolves_multi_port_service_ports_through_service_spec_and_fails_closed_otherwise() {
-    // Service `multi`: `http` 80 -> targetPort A, `metrics` 9090 -> targetPort B.
     let http_addr = spawn_tagged_service("http").await;
     let metrics_addr = spawn_tagged_service("metrics").await;
     let slices = [
@@ -788,11 +776,9 @@ async fn resolves_multi_port_service_ports_through_service_spec_and_fails_closed
         assert_eq!(body.as_ref(), b"http");
     }
 
-    // A port the Service does not declare fails closed.
     let (status, _) = get_body(&resolved, "/undeclared").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
 
-    // Forgetting the Service fails closed with UnknownService (503).
     ports.remove("default", "multi");
     assert_eq!(
         ports.resolve("default", "multi", 80),
@@ -808,11 +794,9 @@ async fn resolves_multi_port_service_ports_through_service_spec_and_fails_closed
 
 #[tokio::test]
 async fn unknown_service_with_port_store_fails_closed_even_for_single_named_port() {
-    // A multi-port Service whose pods currently expose only one named
-    // targetPort has EndpointSlices with a single `port_name`. When a
-    // ServicePortStore is configured and the Service has not synced into it
-    // yet, the dispatcher must fail closed with 503 rather than inferring that
-    // the sole EndpointSlice port matches the backendRef port.
+    // When a ServicePortStore is configured and the Service has not synced yet, the dispatcher must
+    // fail closed with 503 rather than infer that the sole EndpointSlice port matches the
+    // backendRef port.
     let metrics_addr = spawn_tagged_service("metrics").await;
     let slices = vec![make_named_endpoint_slice(
         "default",
@@ -849,9 +833,6 @@ async fn unknown_service_with_port_store_fails_closed_even_for_single_named_port
 
 #[tokio::test]
 async fn distributes_weighted_backends_and_endpoints_independently() {
-    // Backend `a` has two endpoints (two slices of the same unnamed port);
-    // backend `b` has one. A 1:1 split must reach both backends, and `a`'s
-    // traffic must reach both of its endpoints.
     let a1 = spawn_tagged_service("a1").await;
     let a2 = spawn_tagged_service("a2").await;
     let b1 = spawn_tagged_service("b1").await;
@@ -990,8 +971,6 @@ async fn bounds_mirrors_and_skips_them_for_oversized_bodies() {
         make_endpoint_slice("default", "mirror", mirror),
     ];
 
-    // A declared body larger than the replay buffer streams to the primary
-    // (no 413) and skips the mirror.
     let small_buffer = Arc::new(build_dispatcher_with(
         state_with_entries(vec![entry.clone()]),
         synced_store(&slices),
@@ -1019,7 +998,6 @@ async fn bounds_mirrors_and_skips_them_for_oversized_bodies() {
         b"16"
     );
 
-    // With no mirror permits, mirrors are dropped while the primary succeeds.
     let no_permits = Arc::new(build_dispatcher_with(
         state_with_entries(vec![entry]),
         synced_store(&slices),
@@ -1259,13 +1237,12 @@ async fn tls_service_presents_wire_sni_for_ip_endpoint_and_never_follows_redirec
     let slice = make_endpoint_slice("default", "tls-svc", addr);
     let dispatcher = build_dispatcher(state, &[slice], None);
 
-    // 1. Dials physical loopback IP while sending BackendTLSPolicy.hostname as wire SNI.
     let (status, body) = get_body(&dispatcher, "/ok").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body.as_ref(), b"tls-ok");
     assert_eq!(observed_sni.lock().as_deref(), Some("backend.internal"));
 
-    // 2. Upstream 302 with an http:// Location is returned verbatim, never followed.
+    // Upstream 302 with an http:// Location is returned verbatim, never followed.
     let req = Request::builder()
         .uri("/redirect")
         .header(HOST, "api.example.com")
@@ -1353,7 +1330,6 @@ async fn body_read_error_returns_400_and_chunked_overflow_returns_413() {
         },
     ));
 
-    // 1. Unsized streaming body exceeding max_buffered_body_bytes -> 413.
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(2);
     tx.send(Ok(Bytes::from_static(b"12345678"))).await.unwrap();
     drop(tx);
@@ -1367,7 +1343,6 @@ async fn body_read_error_returns_400_and_chunked_overflow_returns_413() {
         StatusCode::PAYLOAD_TOO_LARGE
     );
 
-    // 2. Mid-body I/O read error -> 400 (not 413).
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(2);
     tx.send(Err(io::Error::new(
         io::ErrorKind::UnexpectedEof,
@@ -1413,10 +1388,8 @@ async fn route_timeout_bounds_delayed_response_body_on_tls_and_plaintext() {
         )
     };
 
-    // Plaintext streaming server.
     let plain_addr = spawn_mock_service(make_streaming_app()).await;
 
-    // TLS streaming server.
     let mut server_tls = ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(RecordingResolver {
@@ -1523,29 +1496,125 @@ fn tls_client_cache_promotes_unchanged_policies_across_snapshot_bumps() {
     {
         let guard = dispatcher.tls_clients.read();
         assert_eq!(guard.version, 1);
-        assert_eq!(guard.clients.len(), 2);
+        assert_eq!(guard.entries.len(), 2);
         assert!(guard.previous.is_empty());
     }
 
-    // Snapshot bumps to v2: policy_a is promoted from `previous` into `clients`
-    // while policy_b stays in `previous`.
     dispatcher.tls_client_for(2, &policy_a).unwrap();
     {
         let guard = dispatcher.tls_clients.read();
         assert_eq!(guard.version, 2);
-        assert!(guard.clients.contains_key(&policy_a.digest));
+        assert!(guard.entries.contains_key(&policy_a.digest));
         assert!(!guard.previous.contains_key(&policy_a.digest));
         assert!(guard.previous.contains_key(&policy_b.digest));
     }
 
-    // Snapshot bumps to v3: policy_a survives again; unused policy_b is evicted.
     dispatcher.tls_client_for(3, &policy_a).unwrap();
     {
         let guard = dispatcher.tls_clients.read();
         assert_eq!(guard.version, 3);
-        assert!(guard.clients.contains_key(&policy_a.digest));
+        assert!(guard.entries.contains_key(&policy_a.digest));
         assert!(guard.previous.is_empty());
     }
+}
+
+#[tokio::test]
+async fn inference_pool_dispatcher_reuses_pool_tls_context_across_requests_and_snapshot_bumps() {
+    install_crypto_provider();
+    let (ca_pem, _, _) = generate_self_signed_backend_cert("pool.internal");
+
+    let seen_ctx: Arc<Mutex<Vec<Arc<PoolTlsContext>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_ref = Arc::clone(&seen_ctx);
+    let inference_router = Router::new().route(
+        "/v1/chat/completions",
+        post(
+            move |Extension(scope): Extension<Arc<InferencePoolScope>>| {
+                let seen = Arc::clone(&seen_ref);
+                async move {
+                    if let Some(tls) = scope.tls() {
+                        seen.lock().push(Arc::clone(tls));
+                    }
+                    format!("{}", scope.key())
+                }
+            },
+        ),
+    );
+
+    let entry = make_rule(
+        "/v1/chat",
+        vec![],
+        vec![WeightedBackend {
+            weight: 1,
+            target: Some(BackendTarget::InferencePool {
+                namespace: "ml".to_owned(),
+                name: "tls-pool".to_owned(),
+                app_protocol: AppProtocol::Http,
+                filters: Arc::from([]),
+            }),
+        }],
+        RouteTimeouts::default(),
+        None,
+    );
+    let make_state = || {
+        let mut state = state_with_entries(vec![entry.clone()]);
+        state.backend_tls.insert(
+            BackendTlsTargetKey::inference_pool("ml", "tls-pool", None),
+            Ok(Arc::new(CompiledBackendTls::new(
+                vec![ca_pem.clone()],
+                false,
+                "pool.internal".to_owned(),
+                vec![],
+                None,
+            ))),
+        );
+        state
+    };
+
+    let (publisher, handle) = snapshot_channel();
+    publisher.publish(make_state());
+    let store = Arc::new(EndpointSliceStore::new());
+    store.replace_all(&[]);
+    let dispatcher = Arc::new(GatewayApiDispatcher::new(
+        handle,
+        store,
+        ServiceProxy::new(ServiceProxyConfig::default()).unwrap(),
+        Some(inference_router),
+        GatewayApiDispatcherConfig::default(),
+    ));
+
+    for _ in 0..2 {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(HOST, "llm.example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            dispatcher.dispatch(8080, req).await.status(),
+            StatusCode::OK
+        );
+    }
+
+    publisher.publish(make_state());
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header(HOST, "llm.example.com")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        dispatcher.dispatch(8080, req).await.status(),
+        StatusCode::OK
+    );
+
+    let contexts = seen_ctx.lock();
+    assert_eq!(contexts.len(), 3);
+    assert!(Arc::ptr_eq(&contexts[0], &contexts[1]));
+    assert!(Arc::ptr_eq(&contexts[1], &contexts[2]));
+    assert_eq!(
+        contexts[0].policy().sni_hostname.as_deref(),
+        Some("pool.internal")
+    );
 }
 
 #[tokio::test]
@@ -1594,7 +1663,6 @@ async fn mirror_byte_budget_drops_oversized_inflight_mirrors() {
         },
     ));
 
-    // 16-byte body fits replay buffer (64) but exceeds mirror byte budget (8) -> dropped.
     let req = Request::builder()
         .method(Method::POST)
         .uri("/")
@@ -1607,7 +1675,6 @@ async fn mirror_byte_budget_drops_oversized_inflight_mirrors() {
     sleep(Duration::from_millis(150)).await;
     assert_eq!(mirror_calls.load(Ordering::SeqCst), 0);
 
-    // 4-byte body fits mirror byte budget (8) -> mirrored.
     let req = Request::builder()
         .method(Method::POST)
         .uri("/")
@@ -1626,10 +1693,124 @@ async fn mirror_byte_budget_drops_oversized_inflight_mirrors() {
     .expect("small mirror within byte budget was not delivered");
 }
 
+/// A dispatcher whose one rule mirrors every request to a server that runs `mirror`.
+async fn mirroring(
+    mirror: Router,
+    config: GatewayApiDispatcherConfig,
+) -> Arc<GatewayApiDispatcher> {
+    let primary = spawn_tagged_service("ok").await;
+    let mirror = spawn_mock_service(mirror).await;
+    let entry = make_rule(
+        "/",
+        vec![RouteFilter::RequestMirror(RequestMirror {
+            target: BackendTarget::Service {
+                namespace: "default".to_owned(),
+                name: "mirror".to_owned(),
+                port: mirror.port(),
+                filters: Arc::from([]),
+            },
+            fraction: MirrorFraction::ALL,
+        })],
+        vec![service_backend("primary", primary.port())],
+        RouteTimeouts::default(),
+        None,
+    );
+    Arc::new(build_dispatcher_with(
+        state_with_entries(vec![entry]),
+        synced_store(&[
+            make_endpoint_slice("default", "primary", primary),
+            make_endpoint_slice("default", "mirror", mirror),
+        ]),
+        None,
+        config,
+    ))
+}
+
+/// Mirrors one request to a server that streams `CHUNKS` chunks and stops when its client leaves,
+/// as a model server does. Returns how many it wrote.
+async fn chunks_a_streaming_mirror_writes(config: GatewayApiDispatcherConfig) -> usize {
+    let (written_tx, mut written_rx) = mpsc::channel::<usize>(1);
+    let mirror = Router::new().fallback(any(move || {
+        let written_tx = written_tx.clone();
+        async move {
+            let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the mock server writes its reply while the test waits for the count"
+            )]
+            tokio::spawn(async move {
+                let mut written = 0;
+                while written < CHUNKS && chunk_tx.send(Ok(Bytes::from("data"))).await.is_ok() {
+                    written += 1;
+                    sleep(Duration::from_millis(20)).await;
+                }
+                let _ = written_tx.send(written).await;
+            });
+            Body::from_stream(ReceiverStream::new(chunk_rx))
+        }
+    }));
+    let dispatcher = mirroring(mirror, config).await;
+    assert_eq!(get_body(&dispatcher, "/").await.0, StatusCode::OK);
+    timeout(Duration::from_secs(5), written_rx.recv())
+        .await
+        .expect("the mirror never stopped writing")
+        .unwrap()
+}
+
+const CHUNKS: usize = 25;
+
+#[tokio::test]
+async fn a_mirrored_reply_is_read_to_its_end_within_the_mirror_timeout() {
+    let whole = chunks_a_streaming_mirror_writes(GatewayApiDispatcherConfig::default()).await;
+    assert_eq!(whole, CHUNKS);
+
+    let cut = chunks_a_streaming_mirror_writes(GatewayApiDispatcherConfig {
+        mirror_timeout: Duration::from_millis(250),
+        ..GatewayApiDispatcherConfig::default()
+    })
+    .await;
+    assert!(cut < CHUNKS, "the timeout did not end the mirrored reply");
+}
+
+#[tokio::test]
+async fn a_mirror_whose_reply_is_open_holds_none_of_the_byte_budget() {
+    // A reply stays open for as long as the test holds its sender.
+    let (open_tx, mut open_rx) = mpsc::unbounded_channel();
+    let mirror = Router::new().fallback(any(move || {
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
+        let _ = open_tx.send(chunk_tx);
+        async move { Body::from_stream(ReceiverStream::new(chunk_rx)) }
+    }));
+    let config = GatewayApiDispatcherConfig {
+        max_inflight_mirror_bytes: 4,
+        ..GatewayApiDispatcherConfig::default()
+    };
+    let dispatcher = mirroring(mirror, config).await;
+    let mut open = Vec::new();
+    // The budget holds one body, and a mirror that finds none is dropped: requests go on until
+    // two mirrors have arrived.
+    timeout(Duration::from_secs(5), async {
+        while open.len() < 2 {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/")
+                .body(Body::from(vec![b'a'; 4]))
+                .unwrap();
+            assert_eq!(
+                dispatcher.dispatch(8080, req).await.status(),
+                StatusCode::OK
+            );
+            if let Ok(reply) = timeout(Duration::from_millis(50), open_rx.recv()).await {
+                open.push(reply);
+            }
+        }
+    })
+    .await
+    .expect("no second mirror while the first one's reply was open");
+}
+
 #[tokio::test]
 async fn deadline_body_aborts_always_ready_streams_and_preserves_proxy_error_bodies() {
-    // 1. An already-expired deadline cuts off an always-ready chunked body
-    // and drops the inner stream immediately.
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(2);
     tx.send(Ok(Bytes::from_static(b"chunk-1"))).await.unwrap();
     let past = Instant::now();
@@ -1650,8 +1831,6 @@ async fn deadline_body_aborts_always_ready_streams_and_preserves_proxy_error_bod
         "inner stream must be dropped immediately upon timeout"
     );
 
-    // 2. A locally-generated ServiceProxy 504 returned right at the route
-    // deadline keeps its error body intact.
     let slow_upstream = spawn_mock_service(Router::new().fallback(any(|| async {
         sleep(Duration::from_secs(5)).await;
         "never"
@@ -1730,7 +1909,6 @@ async fn dispatch_with_scheme_rejects_transport_mismatch() {
             .unwrap()
     };
 
-    // Plaintext socket arriving on an HTTPS listener -> 421 Misdirected Request.
     assert_eq!(
         dispatcher
             .dispatch_with_scheme(8443, Some(ListenerScheme::Http), req("/"))
@@ -1738,7 +1916,6 @@ async fn dispatch_with_scheme_rejects_transport_mismatch() {
             .status(),
         StatusCode::MISDIRECTED_REQUEST
     );
-    // HTTPS socket arriving on an HTTP listener -> 421 Misdirected Request.
     assert_eq!(
         dispatcher
             .dispatch_with_scheme(8080, Some(ListenerScheme::Https), req("/"))
@@ -1746,7 +1923,6 @@ async fn dispatch_with_scheme_rejects_transport_mismatch() {
             .status(),
         StatusCode::MISDIRECTED_REQUEST
     );
-    // Matching transport -> 200 OK.
     assert_eq!(
         dispatcher
             .dispatch_with_scheme(8443, Some(ListenerScheme::Https), req("/"))
@@ -1761,4 +1937,268 @@ async fn dispatch_with_scheme_rejects_transport_mismatch() {
             .status(),
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn client_cert_identity_forwarded_to_inference_router_and_not_leaked_upstream() {
+    let identity = ClientCertIdentity {
+        subject: "CN=caller.example.com".to_owned(),
+        uri_sans: vec!["spiffe://cluster.local/ns/ml/sa/caller".to_owned()],
+        dns_sans: vec!["caller.example.com".to_owned()],
+        sha256: [0xab; 32],
+    };
+
+    let (mirror_tx, mut mirror_rx) = mpsc::unbounded_channel::<Option<ClientCertIdentity>>();
+    let inference_router = Router::new()
+        .route(
+            "/v1/chat",
+            post(|id: Option<Extension<ClientCertIdentity>>| async move {
+                match id {
+                    Some(Extension(id)) => {
+                        format!("{}|{}", id.subject, id.spiffe_uri().unwrap_or(""))
+                    }
+                    None => "missing".to_owned(),
+                }
+            }),
+        )
+        .route(
+            "/v1/mirrored",
+            post(move |id: Option<Extension<ClientCertIdentity>>| {
+                let mirror_tx = mirror_tx.clone();
+                async move {
+                    let _ = mirror_tx.send(id.map(|Extension(id)| id));
+                    "ok"
+                }
+            }),
+        );
+
+    let mirror_target = BackendTarget::InferencePool {
+        namespace: "default".to_owned(),
+        name: "shadow-pool".to_owned(),
+        app_protocol: AppProtocol::Http,
+        filters: Arc::from([]),
+    };
+    let streaming_entry = make_rule(
+        "/v1/chat",
+        vec![],
+        vec![WeightedBackend {
+            weight: 1,
+            target: Some(BackendTarget::InferencePool {
+                namespace: "default".to_owned(),
+                name: "llama-pool".to_owned(),
+                app_protocol: AppProtocol::Http,
+                filters: Arc::from([]),
+            }),
+        }],
+        RouteTimeouts::default(),
+        None,
+    );
+    let mirrored_entry = make_rule(
+        "/v1/mirrored",
+        vec![RouteFilter::RequestMirror(RequestMirror {
+            target: mirror_target,
+            fraction: MirrorFraction {
+                numerator: 1,
+                denominator: 1,
+            },
+        })],
+        vec![WeightedBackend {
+            weight: 1,
+            target: Some(BackendTarget::InferencePool {
+                namespace: "default".to_owned(),
+                name: "llama-pool".to_owned(),
+                app_protocol: AppProtocol::Http,
+                filters: Arc::from([]),
+            }),
+        }],
+        RouteTimeouts::default(),
+        None,
+    );
+
+    let captured_headers: Arc<Mutex<HeaderMap>> = Arc::new(Mutex::new(HeaderMap::new()));
+    let svc_headers = Arc::clone(&captured_headers);
+    let upstream = spawn_mock_service(Router::new().route(
+        "/svc",
+        get(move |headers: HeaderMap| {
+            let svc_headers = Arc::clone(&svc_headers);
+            async move {
+                *svc_headers.lock() = headers;
+                "svc-ok"
+            }
+        }),
+    ))
+    .await;
+    let svc_entry = make_rule(
+        "/svc",
+        vec![],
+        vec![service_backend("echo", upstream.port())],
+        RouteTimeouts::default(),
+        None,
+    );
+
+    let dispatcher = build_dispatcher(
+        state_with_entries(vec![streaming_entry, mirrored_entry, svc_entry]),
+        &[make_endpoint_slice("default", "echo", upstream)],
+        Some(inference_router),
+    );
+
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat")
+        .header(HOST, "api.example.com")
+        .body(Body::from("hello"))
+        .unwrap();
+    req.extensions_mut().insert(identity.clone());
+    let resp = dispatcher.dispatch(8080, req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        body.as_ref(),
+        b"CN=caller.example.com|spiffe://cluster.local/ns/ml/sa/caller"
+    );
+
+    let mut mirrored_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/mirrored")
+        .header(HOST, "api.example.com")
+        .body(Body::from("payload"))
+        .unwrap();
+    mirrored_req.extensions_mut().insert(identity.clone());
+    let resp = dispatcher.dispatch(8080, mirrored_req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let first = timeout(Duration::from_secs(2), mirror_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = timeout(Duration::from_secs(2), mirror_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, Some(identity.clone()));
+    assert_eq!(second, Some(identity.clone()));
+
+    let mut svc_req = Request::builder()
+        .method(Method::GET)
+        .uri("/svc")
+        .header(HOST, "api.example.com")
+        .body(Body::empty())
+        .unwrap();
+    svc_req.extensions_mut().insert(identity);
+    let resp = dispatcher.dispatch(8080, svc_req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let seen = captured_headers.lock().clone();
+    for name in seen.keys() {
+        let lower = name.as_str();
+        assert!(
+            !lower.contains("client-cert") && !lower.contains("xfcc"),
+            "unexpected client-cert header forwarded upstream: {lower}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn inference_pool_section_scoped_backend_tls_fails_closed_even_with_registered_http_worker() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    let inference_router = Router::new().route(
+        "/v1/completions",
+        post(move || {
+            let counter = Arc::clone(&counter);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::OK, "plaintext-worker-reached")
+            }
+        }),
+    );
+
+    let section_entry = make_rule(
+        "/v1/completions",
+        vec![],
+        vec![WeightedBackend {
+            weight: 1,
+            target: Some(BackendTarget::InferencePool {
+                namespace: "ml".to_owned(),
+                name: "section-pool".to_owned(),
+                app_protocol: AppProtocol::Http,
+                filters: Arc::from([]),
+            }),
+        }],
+        RouteTimeouts::default(),
+        None,
+    );
+    let plain_entry = RouteEntry {
+        rule: Arc::new(CompiledRule {
+            route: ObjectKey::new("default", "plain-pool-route"),
+            route_created: None,
+            rule_index: 0,
+            rule_name: None,
+            filters: vec![],
+            backends: WeightedBackends::new(vec![WeightedBackend {
+                weight: 1,
+                target: Some(BackendTarget::InferencePool {
+                    namespace: "ml".to_owned(),
+                    name: "plain-pool".to_owned(),
+                    app_protocol: AppProtocol::Http,
+                    filters: Arc::from([]),
+                }),
+            }]),
+            timeouts: RouteTimeouts::default(),
+            retry: None,
+        }),
+        match_index: 0,
+        matcher: RequestMatcher {
+            path: PathMatcher::Exact("/v1/completions".to_owned()),
+            headers: vec![],
+            query_params: vec![],
+            method: None,
+        },
+        hostnames: vec!["plain.example.com".to_owned()],
+    };
+
+    let valid_tls = Arc::new(CompiledBackendTls::new(
+        vec![b"ca-pem".to_vec()],
+        false,
+        "backend.ml.svc".to_owned(),
+        vec![],
+        None,
+    ));
+    let mut state = state_with_entries(vec![section_entry, plain_entry]);
+    // Section-scoped policy only on `ml/section-pool`: dispatcher must fail closed (502)
+    // instead of falling back to plaintext against an already-registered HTTP worker.
+    state.backend_tls.insert(
+        BackendTlsTargetKey::inference_pool("ml", "section-pool", Some("8000".to_owned())),
+        Ok(Arc::clone(&valid_tls)),
+    );
+    // Section-scoped policy on a Service sharing the name `ml/plain-pool` must NOT
+    // block the InferencePool `ml/plain-pool`.
+    state.backend_tls.insert(
+        BackendTlsTargetKey::service("ml", "plain-pool", Some("8000".to_owned())),
+        Ok(valid_tls),
+    );
+
+    let dispatcher = build_dispatcher(state, &[], Some(inference_router));
+
+    let blocked_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/completions")
+        .header(HOST, "api.example.com")
+        .body(Body::from("{}"))
+        .unwrap();
+    let blocked_resp = dispatcher.dispatch(8080, blocked_req).await;
+    assert_eq!(blocked_resp.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "sectionName BackendTLSPolicy on InferencePool must fail closed before forwarding"
+    );
+
+    let allowed_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/completions")
+        .header(HOST, "plain.example.com")
+        .body(Body::from("{}"))
+        .unwrap();
+    let allowed_resp = dispatcher.dispatch(8080, allowed_req).await;
+    assert_eq!(allowed_resp.status(), StatusCode::OK);
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
 }

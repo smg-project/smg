@@ -10,6 +10,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
+import yaml
 
 BED = Path(__file__).resolve().parents[1] / "bench" / "grpc_stress"
 SCRIPT = BED / "report.py"
@@ -119,6 +120,25 @@ def test_the_nightly_passes_the_bounds_and_run_all_reads_the_verdict():
     assert '3) log "report: a cell is outside its bounds' in text
     assert '2) log "report: the bounds file is not usable' in text
     assert "BOUNDS: scripts/bench/grpc_stress/bounds.toml" in NIGHTLY.read_text()
+
+
+def test_nightly_grpc_stress_avoids_fat_lto_oom_and_cache_bloat():
+    """The nightly hosted build stays within 16 GiB RAM and leaves the repo cache alone."""
+    doc = yaml.safe_load(NIGHTLY.read_text())
+    steps = doc["jobs"]["stress"]["steps"]
+    setup_rust = next(s for s in steps if s.get("name") == "Setup Rust")
+    assert setup_rust.get("with") == {"cache": "false"}
+
+    build = next(s for s in steps if str(s.get("name", "")).startswith("Build the bed"))
+    env = build.get("env", {})
+    assert "CARGO_PROFILE_RELEASE_DEBUG" not in env
+    rustflags = env.get("RUSTFLAGS", "")
+    assert "-C llvm-args=-enable-machine-outliner=never" in rustflags
+    assert "-C force-frame-pointers=yes" in rustflags
+
+    run_lines = [line.strip() for line in build["run"].splitlines() if line.strip()]
+    assert "cargo build --release -p smg --bin smg" in run_lines
+    assert "cargo build --release -p mock-worker --bin mock-worker --bin stress_load" in run_lines
 
 
 def test_a_bounds_key_no_figure_answers_to_is_a_setup_error(mod, tmp_path):

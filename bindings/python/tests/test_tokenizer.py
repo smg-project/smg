@@ -445,6 +445,19 @@ def test_an_openai_model_name_loads_with_tiktoken(
     assert restored.encode("hello world") == ids
 
 
+def test_token_bytes_of_a_tiktoken_vocabulary(tmp_path: Path) -> None:
+    # "a", then the first two bytes of a three-byte character: no token string.
+    (tmp_path / "tiktoken.model").write_text("YQ== 0\n5L0= 1\n")
+    (tmp_path / "tokenizer_config.json").write_text(
+        json.dumps({"added_tokens_decoder": {"2": {"content": "<|im_end|>", "special": True}}})
+    )
+    tokenizer = Tokenizer(tmp_path)
+    assert tokenizer.token_bytes(0) == b"a"
+    assert (tokenizer.token_bytes(1), tokenizer.id_to_token(1)) == (b"\xe4\xbd", None)
+    assert (tokenizer.token_bytes(2), tokenizer.id_to_token(2)) == (None, "<|im_end|>")
+    assert tokenizer.token_bytes(10**6) is None
+
+
 def test_load_errors(checkpoint: Path, tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="chat template file not found: /no/such.jinja"):
         Tokenizer(checkpoint, chat_template="/no/such.jinja")

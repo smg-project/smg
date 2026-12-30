@@ -1,7 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{Mutex, OnceLock},
+    sync::{mpsc as sync_mpsc, Mutex, OnceLock},
 };
+
+use dashmap::{mapref::one::Ref, try_result::TryResult};
 
 use super::*;
 use crate::{
@@ -13,6 +15,10 @@ use crate::{
 enum Work {
     Other(&'static str),
     Removal(&'static str),
+    /// A removal that tells each time the queue asks whether it is one. The queue asks when it
+    /// keeps the job, right after it has refused the job's claim, and when `submit_or_defer` takes
+    /// it back out to submit it.
+    Told(&'static str, sync_mpsc::Sender<()>),
 }
 
 impl QueueJob for Work {
@@ -21,7 +27,7 @@ impl QueueJob for Work {
     fn job_type(&self) -> &'static str {
         match self {
             Self::Other(_) => "Other",
-            Self::Removal(_) => "Removal",
+            Self::Removal(_) | Self::Told(..) => "Removal",
         }
     }
 
@@ -34,7 +40,10 @@ impl QueueJob for Work {
     }
 
     fn is_removal(&self) -> bool {
-        matches!(self, Self::Removal(_))
+        if let Self::Told(_, asks) = self {
+            let _ = asks.send(());
+        }
+        matches!(self, Self::Removal(_) | Self::Told(..))
     }
 
     fn merge_removals(held: Self, newer: Self) -> Result<Self, (Self, Self)> {
@@ -115,7 +124,7 @@ impl<J: QueueJob> ScriptQueue<J> {
 }
 
 async fn next<J>(started: &mut mpsc::UnboundedReceiver<J>) -> J {
-    tokio::time::timeout(Duration::from_secs(1), started.recv())
+    tokio::time::timeout(Duration::from_secs(10), started.recv())
         .await
         .expect("the job starts")
         .expect("the host sent a job")
@@ -264,9 +273,6 @@ async fn a_claim_dropped_before_its_slot_leaves_no_pending_record() {
     drop(held);
 }
 
-/// A job kept behind a claimed submission was told it will run. When that
-/// submission's caller leaves before its slot, no job ends under the key, so
-/// the kept job starts from there.
 #[tokio::test(start_paused = true)]
 async fn a_job_kept_behind_a_claim_runs_when_the_claimant_leaves_before_its_slot() {
     let mut script = ScriptQueue::new(false);
@@ -288,8 +294,6 @@ async fn a_job_kept_behind_a_claim_runs_when_the_claimant_leaves_before_its_slot
     assert_eq!(name, "second");
 }
 
-/// A refused submission starts no turn: the queue that refuses it is closed,
-/// and the job kept behind its claim stays kept.
 #[tokio::test(start_paused = true)]
 async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     let mut script = ScriptQueue::new(false);
@@ -309,6 +313,7 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     held.send(Queued {
         job: Work::Other("last"),
         waiter: None,
+        held: uncounted(),
     });
     assert!(first.await.is_err());
     assert!(queue.get_status("one-key").is_none());
@@ -320,9 +325,6 @@ async fn a_job_kept_behind_a_refused_claim_stays_kept() {
     assert!(queue.kept.contains_key("one-key"));
 }
 
-/// The queue calls of a worker's create and of its removal, with the worker
-/// jobs: the create waits with its claim for a slot, the removal is kept
-/// behind it and answered so, and the create's caller leaves.
 #[tokio::test(start_paused = true)]
 async fn a_removal_kept_behind_a_create_runs_when_the_create_leaves_before_its_slot() {
     let mut script = ScriptQueue::<WorkerJob>::new(false);
@@ -333,6 +335,7 @@ async fn a_removal_kept_behind_a_create_runs_when_the_create_leaves_before_its_s
         spec: Box::new(WorkerSpec::new(url)),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Api,
+        expected_pool_tls_digest: None,
     };
     assert!(queue.claim_if_idle(&add));
     let mut create = Box::pin(queue.submit_claimed(add));
@@ -353,11 +356,6 @@ async fn a_removal_kept_behind_a_create_runs_when_the_create_leaves_before_its_s
     ));
 }
 
-/// A job that can run a hook while it is placed among the kept jobs:
-/// between its caller's refused claim and that caller's take of the next
-/// kept job, where only another thread could otherwise act. A job that is
-/// no removal is of another kind: its end leaves a removal's claim alone.
-/// Two removals of one name merge into one kept job.
 #[derive(Clone)]
 struct Hooked {
     name: &'static str,
@@ -366,7 +364,7 @@ struct Hooked {
 }
 
 impl QueueJob for Hooked {
-    const REGISTRATION_TYPE: &'static str = "Other";
+    const REGISTRATION_TYPE: &'static str = "Registration";
 
     fn job_type(&self) -> &'static str {
         if self.removal {
@@ -399,10 +397,6 @@ impl QueueJob for Hooked {
     }
 }
 
-/// A holder of another kind in flight and the removal `x` kept behind it.
-/// Returns the removal `y`, whose placing removes the key's status entry as
-/// the holder's end write would: the caller that submits `y` then takes `x`,
-/// the first job kept.
 async fn kept_x_and_hooked_y(
     queue: &JobQueue<Script<Hooked>>,
     started: &mut mpsc::UnboundedReceiver<Hooked>,
@@ -456,15 +450,11 @@ async fn a_kept_job_goes_back_when_the_caller_that_took_it_leaves_before_its_slo
             .is_err(),
         "x ran beside the job that holds its key"
     );
-    // The holder ends: its end runs what is kept, x at the front.
     release.send(()).unwrap();
     assert_eq!(next(&mut started).await.name, "x", "x was answered kept");
     assert_eq!(next(&mut started).await.name, "y");
 }
 
-/// The caller took the only job kept, so none is kept while it waits for a
-/// slot. Put back before the submission's claim goes, the job is the one
-/// whose turn that claim starts.
 #[tokio::test(start_paused = true)]
 async fn a_kept_job_taken_alone_runs_when_its_taker_leaves_before_its_slot() {
     let ScriptQueue {
@@ -474,8 +464,6 @@ async fn a_kept_job_taken_alone_runs_when_its_taker_leaves_before_its_slot() {
         release: _release,
     } = ScriptQueue::<Hooked>::new(false);
     let y = kept_x_and_hooked_y(&queue, &mut started).await;
-    // Named as the removal kept, the two merge into the one job its caller
-    // takes.
     let x = Hooked { name: "x", ..y };
     let held = queue.tx.reserve().await.unwrap();
     let mut leaves = Box::pin(queue.submit_or_defer(x));
@@ -502,8 +490,6 @@ async fn a_kept_job_runs_when_the_job_in_flight_ended_before_its_taker_left() {
     assert!(tokio::time::timeout(Duration::from_millis(1), &mut leaves)
         .await
         .is_err());
-    // The holder ends while the caller waits for a slot: its end finds the
-    // key claimed and runs none of the kept jobs.
     release.send(()).unwrap();
     assert!(
         tokio::time::timeout(Duration::from_millis(1), started.recv())
@@ -512,7 +498,6 @@ async fn a_kept_job_runs_when_the_job_in_flight_ended_before_its_taker_left() {
         "the holder's end ran a kept job past the claim"
     );
     drop(leaves);
-    // No job is left to run what is kept: the put-back starts their turn.
     assert_eq!(next(&mut started).await.name, "x", "x was answered kept");
     assert_eq!(next(&mut started).await.name, "y");
     drop(held);
@@ -614,13 +599,11 @@ async fn a_mark_takes_the_failure_kept_under_its_id() {
     let queue = ScriptQueue::<Work>::new(false).queue;
     let marks = &queue.cancelled_before_start;
     let id = WorkerId::new();
-    // A mark set before the job's end: no failure is kept.
     queue.set_cancel_mark(&id);
     Queue::keep_own_failure(&statuses, marks, &id, false, "Other", "one-key", "refused");
     assert!(statuses.is_empty());
-    // A mark set after the failure was kept, by a `DELETE` answered while
-    // the job ends: the job's end takes the failure with the mark. A second
-    // `DELETE` beside it that takes its own mark back leaves the first one's.
+    // A mark set after the failure was kept, by a `DELETE` answered while the job ends, makes the
+    // job's end take the failure with the mark.
     queue.clear_cancel_mark(&id);
     Queue::keep_own_failure(&statuses, marks, &id, false, "Other", "one-key", "refused");
     assert!(statuses.contains_key(id.as_str()));
@@ -629,9 +612,86 @@ async fn a_mark_takes_the_failure_kept_under_its_id() {
     queue.clear_cancel_mark(&id);
     Queue::end_mark(&statuses, marks, &id);
     assert!(statuses.is_empty() && marks.is_empty());
-    // The count of a mark that is gone goes when the next mark is set.
     queue.set_cancel_mark(&WorkerId::new());
     assert_eq!(queue.mark_holders.len(), 1);
+}
+
+#[tokio::test]
+async fn a_take_back_tells_whether_its_mark_still_stood() {
+    type Queue = JobQueue<Script<Work>>;
+    let queue = ScriptQueue::<Work>::new(false).queue;
+    let marks = &queue.cancelled_before_start;
+    let id = WorkerId::new();
+
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, false), "the mark stood");
+    assert!(marks.is_empty() && queue.mark_holders.is_empty());
+
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, false));
+    assert!(marks.contains(&id));
+    Queue::end_mark(&DashMap::new(), marks, &id);
+    assert!(
+        !queue.take_back_cancel_mark(&id, false),
+        "the mark was taken"
+    );
+    assert!(queue.mark_holders.is_empty());
+    assert!(!queue.take_back_cancel_mark(&id, false), "no hold is left");
+
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    Queue::end_mark(&DashMap::new(), marks, &id);
+    assert!(
+        !queue.take_back_cancel_mark(&id, false),
+        "the first of two holders learns that the mark was taken"
+    );
+    assert!(
+        !queue.take_back_cancel_mark(&id, false),
+        "and so does the second"
+    );
+    assert!(queue.mark_holders.is_empty());
+
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, false));
+    assert!(
+        queue.take_back_cancel_mark(&id, false),
+        "the last holder takes back a mark that stood"
+    );
+    assert!(marks.is_empty() && queue.mark_holders.is_empty());
+}
+
+#[tokio::test]
+async fn a_mark_taken_back_takes_the_failure_along_if_one_holder_was_accepted() {
+    type Queue = JobQueue<Script<Work>>;
+    let queue = ScriptQueue::<Work>::new(false).queue;
+    let (statuses, marks) = (&queue.status_map, &queue.cancelled_before_start);
+    let id = WorkerId::new();
+    for (first, last) in [(true, false), (false, true), (true, true), (false, false)] {
+        Queue::keep_own_failure(statuses, marks, &id, false, "Other", "one-key", "refused");
+        queue.set_cancel_mark(&id);
+        queue.set_cancel_mark(&id);
+        assert!(queue.take_back_cancel_mark(&id, first));
+        assert!(
+            statuses.contains_key(id.as_str()),
+            "another `DELETE` still holds the mark"
+        );
+        assert!(queue.take_back_cancel_mark(&id, last));
+        let kept = statuses.remove(id.as_str()).is_some();
+        assert_eq!(kept, !first && !last, "accepted: {first}, then {last}");
+        assert!(marks.is_empty() && queue.mark_holders.is_empty());
+    }
+
+    // A holder joins after an accepted take-back: the last holder still takes the failure along.
+    Queue::keep_own_failure(statuses, marks, &id, false, "Other", "one-key", "refused");
+    queue.set_cancel_mark(&id);
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, true));
+    queue.set_cancel_mark(&id);
+    assert!(queue.take_back_cancel_mark(&id, false));
+    assert!(queue.take_back_cancel_mark(&id, false));
+    assert!(statuses.is_empty() && marks.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
@@ -689,6 +749,7 @@ async fn the_port_states_the_callers_asker_on_the_job() {
         spec: Box::new(WorkerSpec::new(remove_many)),
         mode: WorkerRegistrationMode::Upsert,
         asker: WorkerJobAsker::Discovery,
+        expected_pool_tls_digest: None,
     }));
     jobs.remove_workers_at(
         remove_many.to_string(),
@@ -711,6 +772,7 @@ fn worker_jobs_keep_their_status_names_and_address_keys() {
             spec: Box::new(WorkerSpec::new(url)),
             mode: WorkerRegistrationMode::Upsert,
             asker: WorkerJobAsker::Api,
+            expected_pool_tls_digest: None,
         },
         WorkerJob::Update {
             url: url.to_string(),
@@ -756,8 +818,7 @@ fn a_merged_removal_pins_the_later_revision_of_a_worker_both_pin() {
         }
     }
 
-    // The held job's pins, the newer job's, the merged job's. A revision
-    // only grows, so the earlier pin of a replaced worker matches nothing.
+    // A revision only grows, so the earlier pin of a replaced worker matches nothing.
     let rows: [(Pins<'_>, Pins<'_>, Pins<'_>); 4] = [
         (
             &[("one", Some(7))],
@@ -795,7 +856,6 @@ async fn a_dropped_queue_ends_its_status_cleanup() {
     let ScriptQueue { queue, .. } = ScriptQueue::<Work>::new(false);
     let statuses = Arc::downgrade(&queue.status_map);
     drop(queue);
-    // The cleanup wakes once a minute: two of its rounds pass.
     tokio::time::sleep(Duration::from_secs(121)).await;
     assert_eq!(
         metrics.num_alive_tasks(),
@@ -805,5 +865,1375 @@ async fn a_dropped_queue_ends_its_status_cleanup() {
     assert!(
         statuses.upgrade().is_none(),
         "the status cleanup of a dropped queue keeps its statuses"
+    );
+}
+
+#[tokio::test]
+async fn failed_job_passes_start_mark_id_so_late_release_keeps_retry_reservation() {
+    use crate::test_support::WorkerRegistry;
+
+    struct ReservationHost {
+        registry: Arc<WorkerRegistry>,
+        retry_id: Mutex<Option<WorkerId>>,
+        seen: Mutex<Vec<Option<WorkerId>>>,
+    }
+
+    #[async_trait]
+    impl JobHost for ReservationHost {
+        type Job = Work;
+        const NAME: &'static str = "ReservationHost";
+
+        fn mark_id(&self, job: &Work) -> Option<WorkerId> {
+            self.registry.get_id_by_url_or_reservation(job.key())
+        }
+
+        async fn execute(
+            self: &Arc<Self>,
+            job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            self.registry.release_reservation(job.key());
+            let retry = self.registry.reserve_id_for_url(job.key());
+            *self.retry_id.lock().unwrap() = Some(retry);
+            Err("create failed after removal".to_string())
+        }
+
+        fn failed_with_id(&self, job: &Work, own_id: Option<&WorkerId>) {
+            self.seen.lock().unwrap().push(own_id.cloned());
+            if let Some(id) = own_id {
+                self.registry.release_reservation_if_id(job.key(), id);
+            }
+        }
+    }
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let host = Arc::new(ReservationHost {
+        registry: Arc::clone(&registry),
+        retry_id: Mutex::new(None),
+        seen: Mutex::new(Vec::new()),
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    let url = Work::Other("first").key();
+    let old_id = registry.reserve_id_for_url(url);
+
+    let outcome = queue
+        .submit_and_wait(Work::Other("first"), Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        outcome,
+        Err(JobOutcomeError::Failed(
+            "create failed after removal".to_string()
+        ))
+    );
+
+    let retry_id = host
+        .retry_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("execute reserved retry id");
+    assert_ne!(retry_id, old_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(retry_id.clone()),
+        "failed_with_id must pass the start mark_id so the retry reservation survives"
+    );
+
+    let kept = DashMap::new();
+    let mut slot = Kept::default();
+    slot.place(Work::Other("kept"), true);
+    kept.insert(url.to_string(), slot);
+    let mut none = uncounted();
+    JobQueue::run_kept(
+        url,
+        &host,
+        &queue.status_map,
+        &queue.active_registrations,
+        &kept,
+        &queue.cancelled_before_start,
+        &mut none,
+    )
+    .await;
+    let kept_retry = host
+        .retry_id
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("run_kept reserved next retry id");
+    assert_ne!(kept_retry, retry_id);
+    assert_eq!(
+        registry.get_id_by_url_or_reservation(url),
+        Some(kept_retry),
+        "run_kept must also pass the start mark_id to failed_with_id"
+    );
+    assert_eq!(
+        *host.seen.lock().unwrap(),
+        vec![Some(old_id), Some(retry_id)],
+        "both process_job and run_kept must forward the start mark_id to failed_with_id"
+    );
+}
+
+#[tokio::test]
+async fn a_counted_registration_keeps_its_url_after_another_job_takes_its_entry() {
+    let ScriptQueue {
+        host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<Work>::new(false);
+    let url = Work::Other("held").key();
+    queue.submit(Work::Other("held")).await.unwrap();
+    assert!(matches!(next(&mut started).await, Work::Other("held")));
+
+    // A plain submission writes its own entry over the registration's and takes it out at its end:
+    // a second registration, whose end leaves the first counted, then a job of another type.
+    for job in [Work::Other("second"), Work::Removal("late")] {
+        let late = queue.submit_and_wait(job, Duration::from_secs(5));
+        late.await.expect("the plain submission ended");
+        next(&mut started).await;
+        assert!(queue.get_status(url).is_none());
+    }
+
+    let other = JobStatus::processing("Update", url);
+    for (entry, status) in [("another job's", Some(other)), ("no", None)] {
+        queue.status_map.remove(url);
+        if let Some(status) = status {
+            queue.status_map.insert(url.to_string(), status);
+        }
+        assert!(
+            !queue.claim_if_idle(&Work::Other("third")),
+            "another registration yields to the counted one under {entry} entry"
+        );
+        assert_eq!(
+            queue
+                .submit_unless_registering(Work::Removal("update"))
+                .await,
+            Ok(false),
+            "a job that yields to registrations yields to the counted one under {entry} entry"
+        );
+    }
+    assert_eq!(
+        queue.submit_unless_in_flight(Work::Removal("idle")).await,
+        Ok(false),
+        "a job that yields to any job yields to the counted registration"
+    );
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("kept")).await,
+        Ok(false),
+        "a deferred job is kept behind the counted registration"
+    );
+
+    // The kept job has its turn when the registration ends.
+    release.send(()).unwrap();
+    assert!(matches!(next(&mut started).await, Work::Removal("kept")));
+    drop(host);
+}
+
+#[tokio::test]
+async fn a_counted_registration_is_a_job_in_flight_without_a_status_entry() {
+    let ScriptQueue {
+        host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<WorkerJob>::new(false);
+    let jobs: &dyn WorkerJobs = &*queue;
+    let url = "http://worker:8000";
+    let spec = WorkerSpec::new(url);
+    let mode = WorkerRegistrationMode::CreateOnly;
+    assert_eq!(
+        jobs.add_worker(spec, mode, WorkerJobAsker::Api).await,
+        Ok(true)
+    );
+    next(&mut started).await;
+    queue.status_map.remove(url);
+
+    assert!(
+        jobs.job_in_flight(url),
+        "the counted registration is a job in flight"
+    );
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while jobs.job_in_flight(url) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the registration ended");
+    drop(host);
+}
+
+#[tokio::test]
+async fn job_in_flight_reads_the_count_while_it_holds_the_entry() {
+    let ScriptQueue {
+        host: _host, queue, ..
+    } = ScriptQueue::<WorkerJob>::new(false);
+    let url = "http://worker:8000";
+    assert!(!queue.job_in_flight(url));
+    assert!(queue.status_map.is_empty(), "the read leaves no entry");
+
+    // Read apart in any order, the two maps can both miss a registration that takes its slot
+    // while another job's entry goes.
+    let counted = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    let failed = JobStatus::failed("UpdateWorker", url, "refused".to_string());
+    queue.status_map.insert(url.to_string(), failed);
+    let count = queue.active_registrations.get_mut(url).expect("counted");
+    let (locked, seen) = std::thread::scope(|scope| {
+        let read = scope.spawn(|| queue.job_in_flight(url));
+        let locked = wait_for_locked_status(&queue.status_map, url, &["failed"]);
+        drop(count);
+        (locked, read.join().unwrap())
+    });
+    assert!(locked.is_ok(), "the count is read apart: {locked:?}");
+    assert!(seen, "the counted registration is a job in flight");
+    drop(counted);
+    assert!(!queue.job_in_flight(url));
+}
+
+#[tokio::test]
+async fn a_registration_whose_job_panics_is_no_longer_counted() {
+    use futures::FutureExt;
+
+    struct Panics;
+    #[async_trait]
+    impl JobHost for Panics {
+        type Job = Work;
+        const NAME: &'static str = "Panics";
+
+        async fn execute(
+            self: &Arc<Self>,
+            _job: &Work,
+            _run: &JobRun<'_>,
+        ) -> Result<String, String> {
+            panic!("planted");
+        }
+    }
+
+    for kept_turn in [false, true] {
+        let host = Arc::new(Panics);
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+        let url = Work::Other("panics").key();
+        if kept_turn {
+            JobQueue::<Panics>::keep(&queue.kept, url, Work::Other("panics"));
+            let (counts, marks) = (&queue.active_registrations, &queue.cancelled_before_start);
+            let mut none = uncounted();
+            let turn = JobQueue::run_kept(
+                url,
+                &host,
+                &queue.status_map,
+                counts,
+                &queue.kept,
+                marks,
+                &mut none,
+            );
+            let ended = std::panic::AssertUnwindSafe(turn).catch_unwind().await;
+            assert!(ended.is_err(), "the panic leaves the kept turn");
+        } else {
+            queue.submit(Work::Other("panics")).await.unwrap();
+            assert!(queue.has_registration_in_flight(url));
+        }
+        let gone = async {
+            while queue.has_registration_in_flight(url) {
+                tokio::task::yield_now().await;
+            }
+        };
+        let gone = tokio::time::timeout(Duration::from_secs(5), gone).await;
+        assert!(gone.is_ok(), "still counted (kept turn: {kept_turn})");
+
+        // Its own entry blocks the URL still; under a late PATCH there is none.
+        assert!(!queue.claim_if_idle(&Work::Other("retry")));
+        queue.status_map.remove(url);
+        assert!(queue.claim_if_idle(&Work::Other("retry")));
+    }
+}
+
+fn uncounted<H: JobHost>() -> HeldCount<H> {
+    HeldCount {
+        queue: Weak::new(),
+        count: None,
+    }
+}
+
+/// Its "panics" job waits for its release and panics, "post" registers a worker, and "delete" takes
+/// out the worker under the id it is pinned to.
+struct PanicHost {
+    registry: crate::test_support::WorkerRegistry,
+    pinned: WorkerId,
+    release: Mutex<Option<oneshot::Receiver<()>>>,
+    queue: OnceLock<Weak<JobQueue<Self>>>,
+    panicked: AtomicBool,
+    /// Each job, and whether a registration is counted for its URL: "panics" when it starts, the
+    /// others when their work is done.
+    ran: mpsc::UnboundedSender<(&'static str, bool)>,
+}
+
+#[async_trait]
+impl JobHost for PanicHost {
+    type Job = Work;
+    const NAME: &'static str = "PanicHost";
+
+    async fn execute(self: &Arc<Self>, job: &Work, _run: &JobRun<'_>) -> Result<String, String> {
+        let (Work::Other(name) | Work::Removal(name) | Work::Told(name, _)) = job;
+        let queue = self.queue.get().and_then(Weak::upgrade).expect("the queue");
+        let ran = (*name, queue.has_registration_in_flight(job.key()));
+        match *name {
+            "panics" => {
+                self.ran.send(ran).unwrap();
+                let release = self.release.lock().unwrap().take();
+                release.expect("one job waits").await.unwrap();
+                self.panicked.store(true, Ordering::Relaxed);
+                panic!("planted");
+            }
+            "post" => {
+                let worker = crate::test_support::BasicWorkerBuilder::new(job.key()).build();
+                self.registry.register(Arc::new(worker));
+            }
+            "delete" => {
+                self.registry.remove(&self.pinned);
+            }
+            _ => {}
+        }
+        self.ran.send(ran).unwrap();
+        Ok("done".to_string())
+    }
+}
+
+struct PanicQueue {
+    host: Arc<PanicHost>,
+    queue: Arc<JobQueue<PanicHost>>,
+    started: mpsc::UnboundedReceiver<(&'static str, bool)>,
+    release: oneshot::Sender<()>,
+}
+
+impl PanicQueue {
+    /// A registration runs, as a job of its own or as a kept one, a late plain job has taken its
+    /// entry and ended, and its count alone keeps a removal back.
+    async fn with_a_removal_kept_by_the_count(kept_turn: bool) -> Self {
+        let (events, mut started) = mpsc::unbounded_channel();
+        let (release, released) = oneshot::channel();
+        let registry = crate::test_support::WorkerRegistry::new();
+        let url = Work::Other("panics").key();
+        let host = Arc::new(PanicHost {
+            pinned: registry.reserve_id_for_url(url),
+            registry,
+            release: Mutex::new(Some(released)),
+            queue: OnceLock::new(),
+            panicked: AtomicBool::new(false),
+            ran: events,
+        });
+        let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+        assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
+        if kept_turn {
+            JobQueue::<PanicHost>::keep(&queue.kept, url, Work::Other("panics"));
+            queue.start_kept_turn("Removal", url, None);
+        } else {
+            queue.submit(Work::Other("panics")).await.unwrap();
+        }
+        assert_eq!(next(&mut started).await, ("panics", true));
+        let late = queue.submit_and_wait(Work::Removal("late"), Duration::from_secs(5));
+        late.await.expect("the plain job ended");
+        assert_eq!(next(&mut started).await, ("late", true));
+        assert!(queue.get_status(url).is_none());
+        // Its task has looked at the kept jobs too: the registration's task alone holds the host.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while Arc::strong_count(&host) > 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the plain job's task ended");
+        assert_eq!(
+            queue.submit_or_defer(Work::Removal("delete")).await,
+            Ok(false)
+        );
+        Self {
+            host,
+            queue,
+            started,
+            release,
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_kept_by_the_count_alone_runs_when_the_registration_panics() {
+    for kept_turn in [false, true] {
+        let PanicQueue {
+            host: _host,
+            queue,
+            mut started,
+            release,
+        } = PanicQueue::with_a_removal_kept_by_the_count(kept_turn).await;
+        release.send(()).unwrap();
+        let ran = tokio::time::timeout(Duration::from_secs(5), started.recv()).await;
+        assert_eq!(
+            ran,
+            Ok(Some(("delete", true))),
+            "the kept removal has its turn, with the count still held (the registration a kept job: {kept_turn})"
+        );
+        assert!(queue.kept.is_empty());
+    }
+}
+
+/// On one thread, tasks run in the order they are woken: the `POST` tries right after the panic,
+/// before the task of the kept removal has run.
+#[tokio::test]
+async fn a_post_right_after_a_registrations_panic_keeps_its_worker() {
+    for kept_turn in [false, true] {
+        let PanicQueue {
+            host,
+            queue,
+            started: _started,
+            release,
+        } = PanicQueue::with_a_removal_kept_by_the_count(kept_turn).await;
+        let url = Work::Other("post").key();
+        release.send(()).unwrap();
+        let (posting, registry) = (Arc::clone(&queue), Arc::clone(&host));
+        let posted = Handle::current().spawn(async move {
+            let mut refused_after_the_panic = false;
+            while !posting.claim_if_idle(&Work::Other("post")) {
+                refused_after_the_panic |= registry.panicked.load(Ordering::Relaxed);
+                tokio::task::yield_now().await;
+            }
+            let id = registry.registry.reserve_id_for_url(url);
+            posting.submit_claimed(Work::Other("post")).await.unwrap();
+            (id, refused_after_the_panic)
+        });
+        let ended = async {
+            let posted = posted.await.unwrap();
+            while !queue.kept.is_empty() || queue.any_in_flight(url) {
+                tokio::task::yield_now().await;
+            }
+            posted
+        };
+        let (id, refused_after_the_panic) = tokio::time::timeout(Duration::from_secs(5), ended)
+            .await
+            .expect("the POST is admitted and its job ends");
+        assert_eq!(id, host.pinned, "it adopts the id that the panic left");
+        assert!(
+            host.registry.get(&id).is_some(),
+            "the removal kept before the POST took its worker out (the registration a kept job: {kept_turn})"
+        );
+        assert!(refused_after_the_panic, "the POST tried too late");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_panic_the_count_goes_when_the_jobs_kept_so_far_have_run() {
+    let PanicQueue {
+        host: _host,
+        queue,
+        mut started,
+        release,
+    } = PanicQueue::with_a_removal_kept_by_the_count(false).await;
+    let url = Work::Other("panics").key();
+    JobQueue::<PanicHost>::keep(&queue.kept, url, Work::Removal("another"));
+    release.send(()).unwrap();
+    assert_eq!(next(&mut started).await, ("delete", true));
+    assert_eq!(next(&mut started).await, ("another", true));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue.has_registration_in_flight(url) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the count goes with the last of them");
+    assert!(queue.claim_if_idle(&Work::Other("post")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_panic_a_removal_still_waits_for_another_counted_registration() {
+    let PanicQueue {
+        host: _host,
+        queue,
+        started: _started,
+        release,
+    } = PanicQueue::with_a_removal_kept_by_the_count(false).await;
+    let url = Work::Other("panics").key();
+    let _other = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    release.send(()).unwrap();
+    let count = || queue.active_registrations.get(url).map(|count| *count);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while count() != Some(1) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the panicked registration's own count goes");
+    assert!(queue.kept.contains_key(url), "it ran beside a registration");
+}
+
+/// Whether the kept jobs come to stay locked. Seen open once, the wait starts over.
+fn kept_jobs_stay_locked(queue: &JobQueue<PanicHost>, url: &str) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut since = None;
+    while std::time::Instant::now() < deadline {
+        if !queue.kept.try_get(url).is_locked() {
+            since = None;
+            std::thread::yield_now();
+        } else if since.get_or_insert_with(std::time::Instant::now).elapsed()
+            >= Duration::from_millis(20)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_panic_no_delete_is_kept_between_the_last_look_and_the_end_of_the_count() {
+    let PanicQueue {
+        host,
+        queue,
+        mut started,
+        release,
+    } = PanicQueue::with_a_removal_kept_by_the_count(false).await;
+    let url = Work::Other("panics").key();
+    let post_gets_in = || queue.claim_if_idle(&Work::Other("post"));
+    queue.kept.remove(url);
+
+    // The turn finds nothing kept, and its count cannot go while the test reads it.
+    let count = queue.active_registrations.get(url).expect("counted");
+    release.send(()).unwrap();
+    assert!(
+        kept_jobs_stay_locked(&queue, url),
+        "a DELETE can be kept and answered after the last look"
+    );
+    assert!(!post_gets_in(), "the count stands");
+
+    // The count refuses the claim of a DELETE, which then waits for the kept jobs.
+    let (asks, asked) = sync_mpsc::channel();
+    let deleting = Arc::clone(&queue);
+    let delete = Handle::current()
+        .spawn(async move { deleting.submit_or_defer(Work::Told("delete", asks)).await });
+    let refused = asked.recv_timeout(Duration::from_secs(10));
+    refused.expect("the first claim of the DELETE is refused");
+    assert!(!post_gets_in(), "the count stands while the DELETE waits");
+    assert!(!delete.is_finished(), "the DELETE has no answer yet");
+
+    // The count goes. The DELETE has the URL itself, so its removal does not wait for a POST that
+    // comes with the answer.
+    drop(count);
+    let answer = tokio::time::timeout(Duration::from_secs(10), delete).await;
+    assert_eq!(answer.expect("answered").unwrap(), Ok(true));
+    assert!(queue.kept.is_empty(), "no job and no empty entry is left");
+    assert!(post_gets_in(), "a POST yields to registrations alone");
+    let id = host.registry.reserve_id_for_url(url);
+    assert_eq!(next(&mut started).await.0, "delete");
+    queue.submit_claimed(Work::Other("post")).await.unwrap();
+    assert_eq!(next(&mut started).await, ("post", true));
+    assert!(host.registry.get(&id).is_some(), "the POST has its worker");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn after_a_panic_a_removal_behind_another_job_runs_at_that_jobs_end() {
+    let PanicQueue {
+        host: _host,
+        queue,
+        mut started,
+        release,
+    } = PanicQueue::with_a_removal_kept_by_the_count(false).await;
+    let url = Work::Other("panics").key();
+    let (asks, asked) = sync_mpsc::channel();
+    queue.kept.remove(url);
+    JobQueue::<PanicHost>::keep(&queue.kept, url, Work::Told("delete", asks));
+    asked.recv().expect("asked when it is kept");
+    let update = JobStatus::processing("Update", url);
+    queue.status_map.insert(url.to_string(), update);
+
+    // The update refuses the turn, and the turn's count cannot go while the test reads it.
+    let count = queue.active_registrations.get(url).expect("counted");
+    release.send(()).unwrap();
+    let refused = asked.recv_timeout(Duration::from_secs(10));
+    refused.expect("the turn puts the refused removal back");
+    assert!(
+        kept_jobs_stay_locked(&queue, url),
+        "the update's end can look at the kept jobs while the count still stands"
+    );
+
+    // The update ends. Its look waits for the kept jobs, and the count is gone by then.
+    queue.status_map.remove(url);
+    drop(count);
+    queue.start_kept_turn("Update", url, None);
+    assert_eq!(next(&mut started).await, ("delete", false));
+}
+
+/// On one thread the turn's task has not run when `start_kept_turn` returns.
+#[tokio::test]
+async fn after_a_panic_a_turn_holds_the_count_with_nothing_kept_yet() {
+    let PanicQueue {
+        host: _host,
+        queue,
+        mut started,
+        release: _release,
+    } = PanicQueue::with_a_removal_kept_by_the_count(false).await;
+    let url = Work::Other("panics").key();
+    queue.kept.remove(url);
+    queue.active_registrations.remove(url);
+    let count = ActiveRegGuard::acquire(&queue.active_registrations, url);
+    queue.start_kept_turn("Other", url, Some(count));
+    assert!(queue.has_registration_in_flight(url), "the turn has it");
+    JobQueue::<PanicHost>::keep(&queue.kept, url, Work::Removal("kept late"));
+    assert_eq!(next(&mut started).await, ("kept late", true));
+}
+
+#[test]
+fn a_panic_that_takes_the_runtime_down_keeps_the_removal_and_frees_the_url() {
+    let mut held = None;
+    let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            held = Some(PanicQueue::with_a_removal_kept_by_the_count(false).await);
+            panic!("the runtime goes down with this panic");
+        });
+    }));
+    assert!(ended.is_err());
+    let queue = held.expect("the queue outlives its runtime").queue;
+    let url = Work::Other("panics").key();
+    let left = |case: &str| {
+        assert!(!queue.has_registration_in_flight(url), "{case}");
+        assert!(queue.kept.contains_key(url), "{case}: the removal is kept");
+        assert!(queue.get_status(url).is_none(), "{case}: the URL is free");
+    };
+    left("the runtime shut down");
+
+    let held = HeldCount {
+        queue: Arc::downgrade(&queue),
+        count: Some(ActiveRegGuard::acquire(&queue.active_registrations, url)),
+    };
+    let panicked = std::thread::spawn(move || {
+        let _held = held;
+        panic!("no runtime is entered");
+    });
+    assert!(panicked.join().is_err());
+    left("no runtime entered");
+}
+
+struct CountAtFailure {
+    queue: OnceLock<Weak<JobQueue<Self>>>,
+    counted: mpsc::UnboundedSender<bool>,
+}
+
+#[async_trait]
+impl JobHost for CountAtFailure {
+    type Job = Work;
+    const NAME: &'static str = "CountAtFailure";
+
+    async fn execute(self: &Arc<Self>, _job: &Work, _run: &JobRun<'_>) -> Result<String, String> {
+        Err("job refused".to_string())
+    }
+
+    fn failed(&self, job: &Work) {
+        let queue = self.queue.get().and_then(Weak::upgrade).expect("the queue");
+        let counted = queue.has_registration_in_flight(job.key());
+        self.counted.send(counted).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_registrations_count_stands_while_its_failure_is_told() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let host = Arc::new(CountAtFailure {
+        queue: OnceLock::new(),
+        counted: tx,
+    });
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&host));
+    assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
+    let add = Work::Other("fails");
+    let url = add.key().to_string();
+
+    // Through the dispatcher.
+    queue.submit(add.clone()).await.unwrap();
+    let dispatched = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("the dispatched job failed")
+        .expect("the host recorded the count");
+
+    // As a kept turn.
+    JobQueue::<CountAtFailure>::keep(&queue.kept, &url, add);
+    let mut none = uncounted();
+    JobQueue::run_kept(
+        &url,
+        &host,
+        &queue.status_map,
+        &queue.active_registrations,
+        &queue.kept,
+        &queue.cancelled_before_start,
+        &mut none,
+    )
+    .await;
+    let kept = rx.try_recv().expect("the kept job recorded the count");
+
+    assert_eq!(
+        [dispatched, kept],
+        [true, true],
+        "the count stands while the host is told and releases the id: a retry is still refused"
+    );
+}
+
+#[tokio::test]
+async fn a_registration_counts_from_its_claim_or_its_slot_to_its_end() {
+    for claimed in [true, false] {
+        let ScriptQueue {
+            host,
+            queue,
+            mut started,
+            release,
+        } = ScriptQueue::<Work>::new(false);
+        let add = Work::Other("counted");
+        let url = Work::Other("counted").key();
+        if claimed {
+            assert!(queue.claim_if_idle(&add));
+            assert!(
+                queue.has_registration_in_flight(url),
+                "the claimed registration counts"
+            );
+            queue.submit_claimed(add).await.unwrap();
+        } else {
+            queue.submit(add).await.unwrap();
+        }
+        assert!(
+            queue.has_registration_in_flight(url),
+            "the queued registration counts (claimed: {claimed})"
+        );
+        assert!(matches!(next(&mut started).await, Work::Other("counted")));
+        assert!(
+            queue.has_registration_in_flight(url),
+            "the running registration counts (claimed: {claimed})"
+        );
+
+        // A deferred removal runs only after `process_job` finishes and drops the count.
+        assert_eq!(
+            queue.submit_or_defer(Work::Removal("after")).await,
+            Ok(false)
+        );
+        release.send(()).unwrap();
+        assert!(matches!(next(&mut started).await, Work::Removal("after")));
+        assert!(
+            !queue.has_registration_in_flight(url),
+            "the count goes with the job's end (claimed: {claimed})"
+        );
+        drop(host);
+    }
+}
+
+/// Its registrations own the id that their URL names. Each job tells that id and whether its cancel
+/// mark stands when it starts; a registration that failed tells its id and whether it still counts.
+struct IdHost {
+    registry: crate::test_support::WorkerRegistry,
+    queue: OnceLock<Weak<JobQueue<Self>>>,
+    started: mpsc::UnboundedSender<(&'static str, Option<WorkerId>, bool)>,
+    failed: Mutex<Vec<(Option<WorkerId>, bool)>>,
+}
+
+#[async_trait]
+impl JobHost for IdHost {
+    type Job = Work;
+    const NAME: &'static str = "IdHost";
+
+    async fn execute(self: &Arc<Self>, job: &Work, run: &JobRun<'_>) -> Result<String, String> {
+        let (Work::Other(name) | Work::Removal(name) | Work::Told(name, _)) = job;
+        let id = self.registry.get_id_by_url_or_reservation(job.key());
+        let marked = id
+            .as_ref()
+            .is_some_and(|id| run.cancelled_before_start.contains(id));
+        self.started.send((*name, id, marked)).unwrap();
+        Ok("done".to_string())
+    }
+
+    fn mark_id(&self, job: &Work) -> Option<WorkerId> {
+        matches!(job, Work::Other(_))
+            .then(|| self.registry.get_id_by_url_or_reservation(job.key()))
+            .flatten()
+    }
+
+    fn failed_with_id(&self, job: &Work, own_id: Option<&WorkerId>) {
+        let queue = self.queue.get().and_then(Weak::upgrade).expect("the queue");
+        let counted = queue.has_registration_in_flight(job.key());
+        self.failed.lock().unwrap().push((own_id.cloned(), counted));
+        if let Some(id) = own_id {
+            self.registry.release_reservation_if_id(job.key(), id);
+        }
+    }
+}
+
+type IdStarted = mpsc::UnboundedReceiver<(&'static str, Option<WorkerId>, bool)>;
+
+fn id_queue() -> (Arc<IdHost>, Arc<JobQueue<IdHost>>, IdStarted) {
+    let (events, started) = mpsc::unbounded_channel();
+    let host = Arc::new(IdHost {
+        registry: crate::test_support::WorkerRegistry::new(),
+        queue: OnceLock::new(),
+        started: events,
+        failed: Mutex::default(),
+    });
+    let config = JobQueueConfig {
+        queue_capacity: 1,
+        max_concurrent_jobs: 1,
+    };
+    let queue = JobQueue::new(config, Arc::downgrade(&host));
+    assert!(host.queue.set(Arc::downgrade(&queue)).is_ok());
+    (host, queue, started)
+}
+
+async fn polled_once<F: std::future::Future + Unpin>(future: &mut F) -> bool {
+    std::future::poll_fn(|cx| std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx)))
+        .await
+        .is_pending()
+}
+
+#[tokio::test]
+async fn a_claimed_registration_that_waits_for_its_slot_counts_and_gives_back_its_id_when_dropped()
+{
+    let (host, queue, mut started) = id_queue();
+    let url = Work::Other("post").key();
+    let slot = queue.tx.reserve().await.unwrap();
+
+    assert!(queue.claim_if_idle(&Work::Other("post")));
+    let id = host.registry.reserve_id_for_url(url);
+    let mut post = Box::pin(queue.submit_claimed(Work::Other("post")));
+    assert!(polled_once(&mut post).await, "it waits for its slot");
+
+    // A late job wrote its own entry over the registration's, and ended.
+    queue.status_map.remove(url);
+    assert!(!queue.claim_if_idle(&Work::Other("second")));
+    let update = queue.submit_unless_registering(Work::Removal("update"));
+    assert_eq!(update.await, Ok(false));
+    assert!(queue.any_in_flight(url));
+    assert_eq!(
+        queue.submit_or_defer(Work::Removal("kept")).await,
+        Ok(false)
+    );
+    queue.set_cancel_mark(&id);
+
+    drop(post);
+    assert_eq!(
+        *host.failed.lock().unwrap(),
+        [(Some(id.clone()), true)],
+        "the host takes the id back while the URL is still held"
+    );
+    assert!(queue.cancelled_before_start.is_empty(), "the mark is gone");
+    assert!(!queue.has_registration_in_flight(url));
+    drop(slot);
+    assert_eq!(
+        next(&mut started).await,
+        ("kept", None, false),
+        "the job kept behind it has its turn, and the id names nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_claimed_registration_that_the_queue_refuses_gives_back_its_id() {
+    let (host, queue, _started) = id_queue();
+    let url = Work::Other("post").key();
+    // The dispatcher stops at its next job.
+    queue.concurrency_limit.close();
+    queue.submit(Work::Removal("last")).await.unwrap();
+    queue.tx.closed().await;
+
+    assert!(queue.claim_if_idle(&Work::Other("post")));
+    let id = host.registry.reserve_id_for_url(url);
+    assert!(queue.submit_claimed(Work::Other("post")).await.is_err());
+    assert_eq!(
+        *host.failed.lock().unwrap(),
+        [(Some(id), false)],
+        "the host takes the id back once the refused claim has freed the URL"
+    );
+    assert_eq!(host.registry.get_id_by_url_or_reservation(url), None);
+    assert!(!queue.has_registration_in_flight(url));
+}
+
+#[tokio::test]
+async fn a_dropped_registration_gives_back_the_id_it_had_and_not_a_later_one() {
+    let (host, queue, _started) = id_queue();
+    let url = Work::Other("post").key();
+    let _slot = queue.tx.reserve().await.unwrap();
+    assert!(queue.claim_if_idle(&Work::Other("post")));
+    let id = host.registry.reserve_id_for_url(url);
+    let mut post = Box::pin(queue.submit_claimed(Work::Other("post")));
+    assert!(polled_once(&mut post).await, "it waits for its slot");
+    queue.set_cancel_mark(&id);
+
+    // The URL is bound to another id during the wait.
+    host.registry.release_reservation_if_id(url, &id);
+    let later = host.registry.reserve_id_for_url(url);
+    drop(post);
+    assert_eq!(*host.failed.lock().unwrap(), [(Some(id), true)]);
+    assert_eq!(
+        host.registry.get_id_by_url_or_reservation(url),
+        Some(later),
+        "the later id is another registration's"
+    );
+    assert!(
+        queue.cancelled_before_start.is_empty(),
+        "its own mark is gone"
+    );
+}
+
+#[tokio::test]
+async fn a_mark_cancels_the_registration_it_was_set_for_and_no_later_one() {
+    let (host, queue, mut started) = id_queue();
+    let url = Work::Other("post").key();
+    let id = host.registry.reserve_id_for_url(url);
+    for (name, marks_it) in [
+        ("marked before its claim", false),
+        ("marked after its claim", true),
+        ("marked in its wait", true),
+    ] {
+        if name == "marked before its claim" {
+            queue.set_cancel_mark(&id);
+        }
+        let slot = queue.tx.reserve().await.unwrap();
+        assert!(queue.claim_if_idle(&Work::Other(name)));
+        if name == "marked after its claim" {
+            queue.set_cancel_mark(&id);
+        }
+        let mut post = Box::pin(queue.submit_claimed(Work::Other(name)));
+        assert!(polled_once(&mut post).await, "it waits for its slot");
+        if name == "marked in its wait" {
+            queue.set_cancel_mark(&id);
+        }
+        assert!(!queue.claim_if_idle(&Work::Other("refused")));
+        drop(slot);
+        post.await.unwrap();
+        assert_eq!(next(&mut started).await, (name, Some(id.clone()), marks_it));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while queue.any_in_flight(url) || !queue.cancelled_before_start.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the job ends");
+    }
+}
+
+#[tokio::test]
+async fn an_old_mark_goes_before_the_claim_can_be_seen() {
+    let (host, queue, _started) = id_queue();
+    let url = Work::Other("post").key();
+    let id = host.registry.reserve_id_for_url(url);
+    queue.set_cancel_mark(&id);
+    let ended = JobStatus::failed("Other", url, "ended".to_string());
+    queue.status_map.insert(url.to_string(), ended);
+
+    // The mark cannot go while the test reads it, and a `DELETE` cannot read the entry meanwhile.
+    let mark = queue.cancelled_before_start.get(&id).expect("the mark");
+    let (locked, claimed) = std::thread::scope(|scope| {
+        let claim = scope.spawn(|| queue.claim_if_idle(&Work::Other("post")));
+        let locked = wait_for_locked_status(&queue.status_map, url, &["failed"]);
+        drop(mark);
+        (locked, claim.join().unwrap())
+    });
+    assert!(claimed);
+    assert_eq!(
+        locked,
+        Ok(()),
+        "the claim shows before the old mark is gone"
+    );
+    assert!(queue.cancelled_before_start.is_empty());
+}
+
+#[tokio::test]
+async fn a_kept_registration_counts_while_its_turn_runs() {
+    let ScriptQueue {
+        host,
+        queue,
+        mut started,
+        release,
+    } = ScriptQueue::<Work>::new(false);
+    let url = Work::Other("kept").key();
+    JobQueue::<Script<Work>>::keep(&queue.kept, url, Work::Other("kept"));
+    let mut none = uncounted();
+    let turn = JobQueue::run_kept(
+        url,
+        &host,
+        &queue.status_map,
+        &queue.active_registrations,
+        &queue.kept,
+        &queue.cancelled_before_start,
+        &mut none,
+    );
+    tokio::pin!(turn);
+    tokio::select! {
+        biased;
+        () = &mut turn => panic!("the host holds the kept job"),
+        job = next(&mut started) => assert!(matches!(job, Work::Other("kept"))),
+    }
+    assert!(
+        queue.has_registration_in_flight(url),
+        "a kept registration counts while it runs"
+    );
+
+    release.send(()).unwrap();
+    turn.await;
+    assert!(
+        !queue.has_registration_in_flight(url),
+        "its count goes at its end"
+    );
+}
+
+fn wait_for_locked_status(
+    status_map: &DashMap<String, JobStatus>,
+    url: &str,
+    allowed_before: &[&str],
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut locked_since: Option<std::time::Instant> = None;
+    loop {
+        match status_map.try_get(url) {
+            TryResult::Locked => {
+                let start = *locked_since.get_or_insert_with(std::time::Instant::now);
+                if start.elapsed() >= Duration::from_millis(20) {
+                    return Ok(());
+                }
+            }
+            TryResult::Absent => {
+                return Err(
+                    "status entry was removed while registration count still stood".to_string(),
+                );
+            }
+            TryResult::Present(status) => {
+                locked_since = None;
+                let current = status.status.clone();
+                let current_type = status.job_type.clone();
+                drop(status);
+                if !allowed_before.contains(&current.as_str()) {
+                    return Err(format!(
+                        "status changed to {current_type}/{current} while registration count still stood"
+                    ));
+                }
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(
+                "registration count drop blocked before acquiring status entry lock".to_string(),
+            );
+        }
+        std::thread::yield_now();
+    }
+}
+
+fn race_retry_while_status_locked(
+    queue: &JobQueue<Script<Work>>,
+    url: &str,
+    pin_count: Ref<'_, String, usize>,
+) {
+    let lock_result = wait_for_locked_status(&queue.status_map, url, &["failed"]);
+    assert!(
+        lock_result.is_ok(),
+        "retirement after late PATCH must hold status lock while dropping count: {lock_result:?}"
+    );
+    let retry = Work::Other("retry");
+    let retry_status = std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = sync_mpsc::channel();
+        let retry_handle = scope.spawn(move || {
+            ready_tx.send(()).unwrap();
+            assert!(
+                queue.claim_if_idle(&retry),
+                "retry claims URL once old retirement releases status lock"
+            );
+            queue.get_status(url)
+        });
+        ready_rx.recv().unwrap();
+        drop(pin_count);
+        let status = retry_handle.join().unwrap();
+        (status, queue.get_status(url))
+    });
+    assert_eq!(
+        retry_status.0.map(|s| (s.job_type, s.status)),
+        Some(("Other".to_string(), "pending".to_string())),
+        "competing retry must keep its pending status"
+    );
+    assert_eq!(
+        retry_status.1.map(|s| (s.job_type, s.status)),
+        Some(("Other".to_string(), "pending".to_string())),
+        "old retirement must not erase or overwrite the retry's pending status"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_on_success_drops_count_under_status_lock() {
+    for late_patch in [false, true] {
+        // Through the dispatcher (`process_job`).
+        let ScriptQueue {
+            host,
+            queue,
+            mut started,
+            release,
+        } = ScriptQueue::<Work>::new(false);
+        let add = Work::Other("ok-dispatched");
+        let url = add.key().to_string();
+        queue.submit(add).await.unwrap();
+        assert!(matches!(
+            next(&mut started).await,
+            Work::Other("ok-dispatched")
+        ));
+        if late_patch {
+            queue.status_map.insert(
+                url.clone(),
+                JobStatus::failed("Update", &url, "stale".to_string()),
+            );
+        }
+        let queue_clone = Arc::clone(&queue);
+        let url_clone = url.clone();
+        tokio::task::spawn_blocking(move || {
+            let pin_count = queue_clone
+                .active_registrations
+                .get(&url_clone)
+                .expect("counted");
+            release.send(()).unwrap();
+            if late_patch {
+                race_retry_while_status_locked(&queue_clone, &url_clone, pin_count);
+            } else {
+                let locked =
+                    wait_for_locked_status(&queue_clone.status_map, &url_clone, &["processing"]);
+                drop(pin_count);
+                assert!(locked.is_ok(), "process_job success: {locked:?}");
+            }
+        })
+        .await
+        .unwrap();
+        drop(host);
+
+        // As a kept turn (`run_kept`).
+        let ScriptQueue {
+            host,
+            queue,
+            mut started,
+            release,
+        } = ScriptQueue::<Work>::new(false);
+        let add = Work::Other("ok-kept");
+        let url = add.key().to_string();
+        JobQueue::<Script<Work>>::keep(&queue.kept, &url, add);
+        let mut none = uncounted();
+        tokio::join!(
+            JobQueue::run_kept(
+                &url,
+                &host,
+                &queue.status_map,
+                &queue.active_registrations,
+                &queue.kept,
+                &queue.cancelled_before_start,
+                &mut none,
+            ),
+            async {
+                assert!(matches!(next(&mut started).await, Work::Other("ok-kept")));
+                if late_patch {
+                    queue.status_map.insert(
+                        url.clone(),
+                        JobStatus::failed("Update", &url, "stale".to_string()),
+                    );
+                }
+                let queue_clone = Arc::clone(&queue);
+                let url_clone = url.clone();
+                tokio::task::spawn_blocking(move || {
+                    let pin_count = queue_clone
+                        .active_registrations
+                        .get(&url_clone)
+                        .expect("counted");
+                    release.send(()).unwrap();
+                    if late_patch {
+                        race_retry_while_status_locked(&queue_clone, &url_clone, pin_count);
+                    } else {
+                        let locked = wait_for_locked_status(
+                            &queue_clone.status_map,
+                            &url_clone,
+                            &["processing"],
+                        );
+                        drop(pin_count);
+                        assert!(locked.is_ok(), "run_kept success: {locked:?}");
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        );
+        // The retry's claim counts.
+        assert_eq!(queue.has_registration_in_flight(&url), late_patch);
+        if !late_patch {
+            assert!(queue.get_status(&url).is_none());
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_on_failure_drops_count_under_status_lock() {
+    for late_patch in [false, true] {
+        // Through the dispatcher (`process_job`).
+        let ScriptQueue {
+            host,
+            queue,
+            mut started,
+            release,
+        } = ScriptQueue::<Work>::new(true);
+        let add = Work::Other("err-dispatched");
+        let url = add.key().to_string();
+        queue.submit(add).await.unwrap();
+        assert!(matches!(
+            next(&mut started).await,
+            Work::Other("err-dispatched")
+        ));
+        if late_patch {
+            queue.status_map.insert(
+                url.clone(),
+                JobStatus::failed("Update", &url, "stale".to_string()),
+            );
+        }
+        let queue_clone = Arc::clone(&queue);
+        let url_clone = url.clone();
+        tokio::task::spawn_blocking(move || {
+            let pin_count = queue_clone
+                .active_registrations
+                .get(&url_clone)
+                .expect("counted");
+            release.send(()).unwrap();
+            if late_patch {
+                race_retry_while_status_locked(&queue_clone, &url_clone, pin_count);
+            } else {
+                let locked =
+                    wait_for_locked_status(&queue_clone.status_map, &url_clone, &["processing"]);
+                drop(pin_count);
+                assert!(locked.is_ok(), "process_job failure: {locked:?}");
+            }
+        })
+        .await
+        .unwrap();
+        drop(host);
+
+        // As a kept turn (`run_kept`).
+        let ScriptQueue {
+            host,
+            queue,
+            mut started,
+            release,
+        } = ScriptQueue::<Work>::new(true);
+        let add = Work::Other("err-kept");
+        let url = add.key().to_string();
+        JobQueue::<Script<Work>>::keep(&queue.kept, &url, add);
+        let mut none = uncounted();
+        tokio::join!(
+            JobQueue::run_kept(
+                &url,
+                &host,
+                &queue.status_map,
+                &queue.active_registrations,
+                &queue.kept,
+                &queue.cancelled_before_start,
+                &mut none,
+            ),
+            async {
+                assert!(matches!(next(&mut started).await, Work::Other("err-kept")));
+                if late_patch {
+                    queue.status_map.insert(
+                        url.clone(),
+                        JobStatus::failed("Update", &url, "stale".to_string()),
+                    );
+                }
+                let queue_clone = Arc::clone(&queue);
+                let url_clone = url.clone();
+                tokio::task::spawn_blocking(move || {
+                    let pin_count = queue_clone
+                        .active_registrations
+                        .get(&url_clone)
+                        .expect("counted");
+                    release.send(()).unwrap();
+                    if late_patch {
+                        race_retry_while_status_locked(&queue_clone, &url_clone, pin_count);
+                    } else {
+                        let locked = wait_for_locked_status(
+                            &queue_clone.status_map,
+                            &url_clone,
+                            &["processing"],
+                        );
+                        drop(pin_count);
+                        assert!(locked.is_ok(), "run_kept failure: {locked:?}");
+                    }
+                })
+                .await
+                .unwrap();
+            }
+        );
+        // The retry's claim counts.
+        assert_eq!(queue.has_registration_in_flight(&url), late_patch);
+        if !late_patch {
+            assert_eq!(
+                queue.get_status(&url).map(|s| s.status),
+                Some("failed".to_string())
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_when_host_dropped_drops_count_under_status_lock() {
+    let (events, _started) = mpsc::unbounded_channel::<Work>();
+    let (_release, hold) = oneshot::channel();
+    let host = Arc::new(Script {
+        started: events,
+        hold: Mutex::new(Some(hold)),
+        fail: false,
+        failures: Mutex::default(),
+        queue: OnceLock::new(),
+    });
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: 1,
+            max_concurrent_jobs: 1,
+        },
+        Arc::downgrade(&host),
+    );
+    let permit = Arc::clone(&queue.concurrency_limit)
+        .acquire_owned()
+        .await
+        .unwrap();
+    let add = Work::Other("host-dropped");
+    let url = add.key().to_string();
+    queue.submit(add).await.unwrap();
+
+    // Wait until the dispatcher pulls the job from the channel and parks on the semaphore.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while queue.get_load_info().0 > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "dispatcher did not pull queued job"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    drop(host);
+    let queue_clone = Arc::clone(&queue);
+    let url_clone = url.clone();
+    let locked = tokio::task::spawn_blocking(move || {
+        let pin_count = queue_clone
+            .active_registrations
+            .get(&url_clone)
+            .expect("counted");
+        drop(permit);
+        let result = wait_for_locked_status(
+            &queue_clone.status_map,
+            &url_clone,
+            &["pending", "processing"],
+        );
+        drop(pin_count);
+        result
+    })
+    .await
+    .unwrap();
+    assert!(locked.is_ok(), "host-dropped arm: {locked:?}");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while queue.has_registration_in_flight(&url) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "host-dropped arm did not clear active_registrations"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        queue.get_status(&url).map(|s| s.status),
+        Some("failed".to_string())
     );
 }

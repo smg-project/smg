@@ -1,13 +1,3 @@
-//! The configuration's special tokens on request. An encode with
-//! `add_special_tokens` carries the BOS and EOS `tokenizer_config.json`
-//! prescribes (`add_bos_token` / `add_eos_token`), through the post-processor
-//! the `transformers` Llama-style fast classes install at load, even where
-//! `tokenizer.json` alone has a plain `ByteLevel` post-processor and adds
-//! none; without the flag the ids are the file's alone. So a cross-check
-//! against the `tokenizers` crate compares with the same pipeline
-//! ([`HuggingFaceTokenizer::tokenizers_pipeline`]) or with the flag off,
-//! and the configured BOS does not read as one extra leading id.
-
 #![expect(clippy::expect_used, reason = "a test that stops on a broken setup")]
 
 use llm_tokenizer::{traits::Encoder, HuggingFaceTokenizer};
@@ -19,8 +9,6 @@ use crate::{common, common::FEW_MERGES};
 const BOS: &str = "<|startoftext|>";
 const EOS: &str = "<|endoftext|>";
 
-/// A `tokenizer_config.json` shape: none, or its `add_bos_token` and
-/// `add_eos_token`, each `None` when the key is left out.
 type ConfigFlags = Option<(Option<bool>, Option<bool>)>;
 
 const TEXTS: &[&str] = &[
@@ -30,17 +18,10 @@ const TEXTS: &[&str] = &[
     "",
 ];
 
-/// A byte-level BPE of the common shape with a few merges, a BOS and an EOS
-/// in the added vocabulary, and the byte-level post-processor, which adds no
-/// token: the shape of the checkpoints whose configuration alone asks for
-/// the BOS.
 fn byte_level_bpe() -> Tokenizer {
     common::byte_level_bpe(&FEW_MERGES, &[BOS, EOS])
 }
 
-/// A checkpoint directory: the tokenizer above as `tokenizer.json` and, when
-/// the flags are given, a `tokenizer_config.json` naming the BOS and EOS with
-/// `add_bos_token` / `add_eos_token` as given (a `None` leaves the key out).
 fn checkpoint(flags: ConfigFlags) -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().expect("a directory");
     let path = dir.path().join("tokenizer.json");
@@ -82,17 +63,12 @@ fn the_file_alone_adds_no_token_on_request() {
     }
 }
 
-/// Every configuration shape, with the ids a request for special tokens
-/// adds around the file's own: the configured BOS and EOS when the flags
-/// say so, nothing unless one of them is an explicit `true`.
 #[test]
 fn the_configured_bos_and_eos_are_added_on_request_where_the_file_adds_none() {
     let shapes: &[(ConfigFlags, bool, bool)] = &[
         (Some((Some(true), None)), true, false),
         (Some((Some(true), Some(false))), true, false),
         (Some((Some(true), Some(true))), true, true),
-        // With the BOS unset, the file's post-processor decides it: this one
-        // adds nothing, so only the configured EOS comes.
         (Some((None, Some(true))), false, true),
         (Some((Some(false), Some(false))), false, false),
         (Some((None, None)), false, false),
@@ -128,10 +104,6 @@ fn the_configured_bos_and_eos_are_added_on_request_where_the_file_adds_none() {
     }
 }
 
-/// The alignment a cross-check against the `tokenizers` crate needs: the
-/// crate's pipeline carries the configured post-processor, so comparing with
-/// it agrees with every flag, while the file read alone differs by the
-/// configured BOS exactly when special tokens are requested.
 #[test]
 fn a_cross_check_compares_with_the_same_pipeline_or_with_the_flag_off() {
     let (_dir, path) = checkpoint(Some((Some(true), None)));

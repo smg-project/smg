@@ -1,0 +1,18 @@
+# One budget of 8 requests a minute for the whole admission, enforced, with
+# the host's share written `auto`. A gateway with no mesh, no router selector
+# and no controller states no count of hosts, so it takes the whole budget.
+apiVersion: smg.policy/v1
+profiles:
+  default:
+    pick: round-robin
+admissions:
+  rpm:
+    share: auto
+    rate_limits:
+      - shared: true
+        requests_per_minute: 8
+        mode: enforce
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: rpm

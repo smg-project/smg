@@ -1,0 +1,32 @@
+shows: Under a round-robin profile the gateway sends requests to eight workers in turn, so each serves three of twenty-four.
+
+workers:
+  - name: a
+  - name: b
+  - name: c
+  - name: d
+  - name: e
+  - name: f
+  - name: g
+  - name: h
+
+script:
+  # One after the other, so each pick is the next in turn: three rounds.
+  - send: { as: turns, count: 24 }
+
+expect:
+  - answers:
+      of: turns
+      status: 200
+      worker: { a: 3, b: 3, c: 3, d: 3, e: 3, f: 3, g: 3, h: 3 }
+      in_turn: true
+  - received: { a: 3, b: 3, c: 3, d: 3, e: 3, f: 3, g: 3, h: 3 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rr }
+      is: 24
+  # No request to the gateway stays open, so it reads every body whole.
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 24

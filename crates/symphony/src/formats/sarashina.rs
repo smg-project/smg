@@ -1,13 +1,8 @@
-//! Sarashina: the calls of a turn are one Python list of dict literals,
-//! `[{'name': 'NAME', 'arguments': {…}}, …]`, or the output is content. The model writes its
-//! call marker, `<|tool_calls|>`, before the list; the decoder usually leaves the token out, so
-//! the list alone is the common form. The table has one state, an arguments state the output
-//! starts in, and the dicts' assembler (`pythonic::dicts`) decides at the first byte that is
-//! not whitespace and reads the marker wherever the prose writes it.
+//! Sarashina: a turn's calls are one Python list of dict literals; the decoder usually drops the
+//! `<|tool_calls|>` marker, so the list alone is the common form.
 
 use crate::format::{CallSyntax, Emits, Format};
 
-/// The Sarashina table.
 pub fn sarashina() -> Format {
     Format::new("sarashina")
         .state("calls", Emits::Arguments)
@@ -28,9 +23,6 @@ mod tests {
         Declared,
     };
 
-    /// What the output leaves as, fed in `pieces`: the text a chat surface shows (content and
-    /// malformed text) and the calls, the name and the arguments' text of each, their indexes
-    /// counted from zero with no gap.
     fn written(pieces: &[&str]) -> (String, Vec<(String, String)>) {
         let mut parser = Engine::new(sarashina(), Declared::default());
         let mut out = Events::new();
@@ -83,7 +75,6 @@ mod tests {
         (text, calls)
     }
 
-    /// [`written`], the calls as `[name, arguments]` each, the arguments read as JSON.
     fn read(pieces: &[&str]) -> (String, Value) {
         let (text, calls) = written(pieces);
         let calls = calls
@@ -96,7 +87,6 @@ mod tests {
         (text, calls)
     }
 
-    /// Every row reads as it says in the pieces given, as one piece and by the character.
     fn reads(rows: &[(&str, &[&str], &str, Value)]) {
         for (row, pieces, text, calls) in rows {
             let whole = pieces.concat();
@@ -108,10 +98,6 @@ mod tests {
         }
     }
 
-    /// The fourteen cases of the gateway's older `sarashina` parser, one row each in its order
-    /// (its marker test is the two rows after the list that is no call). One row shows other
-    /// text than that parser did: of a list the output's end cut, the `[` is the template's
-    /// wrapping.
     #[test]
     fn the_older_parsers_cases_read_the_same() {
         reads(&[
@@ -232,9 +218,8 @@ mod tests {
         );
     }
 
-    /// The arguments nest as deep as the crate's JSON reader lets a call's arguments nest, their
-    /// own object the first container, as on every other table: the dict around them takes none
-    /// of those levels. One container deeper, the dict is no call and leaves as text.
+    /// The arguments' own object is the first container toward the JSON reader's depth bound; the
+    /// dict around them takes none of those levels.
     #[test]
     fn the_arguments_nest_to_the_json_readers_bound_counted_from_their_own_object() {
         let deepest = PartialJson::DEFAULT_MAX_DEPTH;
@@ -263,11 +248,6 @@ mod tests {
         ]);
     }
 
-    /// A dict that is no call says why by its reason, and leaves whole as one malformed text
-    /// either way. One that names its call and whose arguments nest past the bound was refused
-    /// for its arguments, the reason every table gives arguments that did not parse; a dict with
-    /// no name is a call without a name, its arguments as deep or not, and so is a dict that is
-    /// no literal.
     #[test]
     fn a_dict_that_is_no_call_says_why_by_its_reason() {
         let lists = PartialJson::DEFAULT_MAX_DEPTH;
@@ -329,7 +309,6 @@ mod tests {
         assert_eq!(read, expected);
     }
 
-    /// What the reader decides beyond those cases, one row each.
     #[test]
     fn a_dict_alone_text_around_the_calls_and_a_dict_of_no_call_read_as_the_reader_says() {
         reads(&[
@@ -427,12 +406,6 @@ mod tests {
         ]);
     }
 
-    /// A value the grammar writes as JSON is read as JSON has it. In a double-quoted string that
-    /// is a JSON string, a character past the basic plane written as two escapes is that one
-    /// character and an escaped slash is the slash: in arguments written whole as JSON and in
-    /// one value among Python's. A single-quoted string is Python's own, where the two escapes
-    /// are the one character too and an escaped slash keeps its backslash, as it does in a
-    /// double-quoted string that is no JSON string (it holds an escape Python alone has).
     #[test]
     fn a_json_written_value_is_read_as_json_has_it() {
         let b = '\\';
@@ -480,7 +453,6 @@ mod tests {
                 "{row}: {calls:?}"
             );
         }
-        // The JSON string leaves in the bytes it came in: the pair is still two escapes.
         let call = format!(r#"[{{'name': 'now', 'arguments': {{"s":"{pair}"}}}}]"#);
         let (_, calls) = written(&[call.as_str()]);
         assert!(

@@ -1,4 +1,3 @@
-// TLS-enabled mock worker for mTLS integration tests
 #![allow(dead_code, clippy::allow_attributes)]
 
 use std::{
@@ -20,7 +19,6 @@ use rustls::{crypto::ring::default_provider, server::WebPkiClientVerifier, RootC
 use serde_json::json;
 use tokio::sync::{oneshot, RwLock};
 
-// Ensure crypto provider is installed exactly once
 static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
 fn ensure_crypto_provider() {
@@ -29,15 +27,11 @@ fn ensure_crypto_provider() {
     });
 }
 
-/// Configuration for TLS mock worker behavior
 #[derive(Clone)]
 pub struct TlsMockWorkerConfig {
     pub port: u16,
-    /// Require client certificate (mTLS) or just server TLS
     pub require_client_cert: bool,
-    /// Response delay in milliseconds
     pub response_delay_ms: u64,
-    /// Fail rate (0.0 - 1.0)
     pub fail_rate: f32,
 }
 
@@ -52,7 +46,6 @@ impl Default for TlsMockWorkerConfig {
     }
 }
 
-/// TLS-enabled mock worker server for mTLS testing
 pub struct TlsMockWorker {
     config: Arc<RwLock<TlsMockWorkerConfig>>,
     shutdown_handle: Option<tokio::task::JoinHandle<()>>,
@@ -68,12 +61,6 @@ impl TlsMockWorker {
         }
     }
 
-    /// Start the TLS mock worker server
-    ///
-    /// # Arguments
-    /// * `server_cert_path` - Path to server certificate PEM file
-    /// * `server_key_path` - Path to server private key PEM file
-    /// * `ca_cert_path` - Path to CA certificate for client verification (optional for TLS-only mode)
     #[expect(
         clippy::disallowed_methods,
         clippy::print_stderr,
@@ -85,16 +72,14 @@ impl TlsMockWorker {
         server_key_path: &Path,
         ca_cert_path: Option<&Path>,
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        // Ensure crypto provider is installed before using rustls
         ensure_crypto_provider();
 
         let config = self.config.clone();
         let configured_port = config.read().await.port;
         let require_client_cert = config.read().await.require_client_cert;
 
-        // Bound here and handed to the server below: a port of the system's
-        // choice (the config left it 0) is never released between the two,
-        // so no other test of the binary can be given it.
+        // Bound here and handed to the server below, so a system-chosen port (config left it 0) is
+        // never released in between and no other test can be given it.
         let listener =
             std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], configured_port)))?;
         let port = listener.local_addr()?.port();
@@ -114,19 +99,15 @@ impl TlsMockWorker {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         self.shutdown_tx = Some(shutdown_tx);
 
-        // Build TLS configuration
         let rustls_config = if require_client_cert {
-            // mTLS: require client certificate
             let ca_cert_path = ca_cert_path.ok_or("CA cert path required for mTLS")?;
             build_mtls_config(server_cert_path, server_key_path, ca_cert_path)?
         } else {
-            // TLS only: no client cert required
             build_tls_config(server_cert_path, server_key_path).await?
         };
 
         let server = axum_server::from_tcp_rustls(listener, rustls_config)?;
 
-        // Spawn the server in a separate task
         let handle = tokio::spawn(async move {
             let server = server.serve(app.into_make_service());
 
@@ -137,21 +118,18 @@ impl TlsMockWorker {
                     }
                 }
                 _ = &mut shutdown_rx => {
-                    // Graceful shutdown
                 }
             }
         });
 
         self.shutdown_handle = Some(handle);
 
-        // Wait for the server to start
         tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
 
         let url = format!("https://127.0.0.1:{port}");
         Ok(url)
     }
 
-    /// Stop the TLS mock worker server
     pub async fn stop(&mut self) {
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
             let _ = shutdown_tx.send(());
@@ -171,7 +149,6 @@ impl Drop for TlsMockWorker {
     }
 }
 
-/// Build TLS config for server-only TLS (no client cert required)
 async fn build_tls_config(
     cert_path: &Path,
     key_path: &Path,
@@ -180,7 +157,6 @@ async fn build_tls_config(
     Ok(config)
 }
 
-/// Build mTLS config requiring client certificate
 fn build_mtls_config_sync(
     cert_path: &Path,
     key_path: &Path,
@@ -188,31 +164,25 @@ fn build_mtls_config_sync(
 ) -> Result<RustlsConfig, Box<dyn std::error::Error + Send + Sync>> {
     use rustls::pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer};
 
-    // Read server certificate
     let cert_chain: Vec<_> = CertificateDer::pem_file_iter(cert_path)?
         .filter_map(|r| r.ok())
         .collect();
 
-    // Read server private key
     let private_key = PrivatePkcs8KeyDer::from_pem_file(key_path)?;
 
-    // Read CA certificate for client verification
     let ca_certs: Vec<_> = CertificateDer::pem_file_iter(ca_cert_path)?
         .filter_map(|r| r.ok())
         .collect();
 
-    // Build root certificate store for client verification
     let mut root_store = RootCertStore::empty();
     for cert in ca_certs {
         root_store.add(cert)?;
     }
 
-    // Create client certificate verifier
     let client_verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
         .build()
         .map_err(|e| format!("Failed to build client verifier: {e}"))?;
 
-    // Build server config with client verification
     let server_config = rustls::ServerConfig::builder()
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(cert_chain, private_key.into())
@@ -221,7 +191,6 @@ fn build_mtls_config_sync(
     Ok(RustlsConfig::from_config(Arc::new(server_config)))
 }
 
-/// Build mTLS config requiring client certificate (wrapper)
 fn build_mtls_config(
     cert_path: &Path,
     key_path: &Path,
@@ -229,8 +198,6 @@ fn build_mtls_config(
 ) -> Result<RustlsConfig, Box<dyn std::error::Error + Send + Sync>> {
     build_mtls_config_sync(cert_path, key_path, ca_cert_path)
 }
-
-// Handler implementations (simplified versions of mock_worker handlers)
 
 fn should_fail(config: &TlsMockWorkerConfig) -> bool {
     rand::random::<f32>() < config.fail_rate

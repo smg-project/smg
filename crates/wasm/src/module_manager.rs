@@ -1,5 +1,3 @@
-//! WASM Module Manager
-
 use std::{
     collections::HashMap,
     sync::{
@@ -20,9 +18,7 @@ use crate::{
     types::{WasmComponentInput, WasmComponentOutput},
 };
 
-/// A registered module beside the two counters an execution bumps. The
-/// counters are atomics, so an execution touches them under the table's read
-/// lock it already holds for the hash and the bytes; the table's write lock
+/// The counters are atomics, so an execution bumps them under the table's read lock; the write lock
 /// belongs to registration and removal alone.
 struct ModuleEntry {
     module: WasmModule,
@@ -41,8 +37,6 @@ impl ModuleEntry {
         }
     }
 
-    /// The module as its readers see it: the record with the counters'
-    /// current values on its metadata.
     fn snapshot(&self) -> WasmModule {
         let mut module = self.module.clone();
         module.module_meta.last_accessed_at = self.last_accessed_at.load(Ordering::Relaxed);
@@ -50,17 +44,14 @@ impl ModuleEntry {
         module
     }
 
-    /// One execution at `now` (nanoseconds since the epoch). The stamp only
-    /// moves forward: two executions that sampled the clock in one order may
-    /// store in the other, and the later stamp stays.
+    /// The stamp only moves forward: two executions may store in the other order than they sampled
+    /// the clock, and the later stamp stays.
     fn touch(&self, now: u64) {
         self.last_accessed_at.fetch_max(now, Ordering::Relaxed);
         self.access_count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// The clock an execution stamps its module with: nanoseconds since the
-/// epoch, zero when the clock reads before it.
 fn now_nanos() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -68,7 +59,6 @@ fn now_nanos() -> u64 {
         .as_nanos() as u64
 }
 
-/// A poisoned lock of the module table, as the manager's error.
 fn lock_failed(poisoned: impl ToString) -> WasmError {
     WasmManagerError::LockFailed(poisoned.to_string()).into()
 }
@@ -76,7 +66,6 @@ fn lock_failed(poisoned: impl ToString) -> WasmError {
 pub struct WasmModuleManager {
     modules: Arc<RwLock<HashMap<Uuid, ModuleEntry>>>,
     runtime: Arc<WasmRuntime>,
-    // Metrics
     total_executions: AtomicU64,
     successful_executions: AtomicU64,
     failed_executions: AtomicU64,
@@ -102,14 +91,14 @@ impl WasmModuleManager {
         Self::new(WasmRuntimeConfig::default())
     }
 
-    /// Register a module (for workflow steps)
+    /// Adds `module`, replacing any module with the same UUID.
     pub fn register_module_internal(&self, module: WasmModule) -> Result<()> {
         let mut modules = self.modules.write().map_err(lock_failed)?;
         modules.insert(module.module_uuid, ModuleEntry::new(module));
         Ok(())
     }
 
-    /// Remove a module (for workflow steps)
+    /// Removes the module with `module_uuid`; errors with `ModuleNotFound` when there is none.
     pub fn remove_module_internal(&self, module_uuid: Uuid) -> Result<()> {
         let mut modules = self.modules.write().map_err(lock_failed)?;
         if !modules.contains_key(&module_uuid) {
@@ -140,7 +129,6 @@ impl WasmModuleManager {
         Ok(modules.values().map(ModuleEntry::snapshot).collect())
     }
 
-    /// get modules by attach point
     pub fn get_modules_by_attach_point(
         &self,
         attach_point: WasmModuleAttachPoint,
@@ -159,12 +147,13 @@ impl WasmModuleManager {
             .collect())
     }
 
-    /// Get the configured maximum body size for HTTP request/response processing
+    /// Get the configured maximum body size for HTTP request/response processing.
     pub fn get_max_body_size(&self) -> usize {
         self.runtime.get_config().max_body_size
     }
 
-    /// Execute WASM module using WebAssembly component model based on attach_point
+    /// Runs the module with `module_uuid` at `attach_point` on `input` and counts the run in the
+    /// manager's metrics; errors with `ModuleNotFound` when there is no such module.
     pub async fn execute_module_interface(
         &self,
         module_uuid: Uuid,
@@ -173,8 +162,6 @@ impl WasmModuleManager {
     ) -> Result<WasmComponentOutput> {
         let start_time = Instant::now();
 
-        // The SHA256 hash, the Arc-wrapped WASM bytes and the access counters'
-        // bump, all under one read lock: an execution excludes no reader.
         let (sha256_hash, wasm_bytes) = {
             let modules = self.modules.read().map_err(lock_failed)?;
             let entry = modules
@@ -198,8 +185,6 @@ impl WasmModuleManager {
         result
     }
 
-    /// Count one execution that took `elapsed_ms` and ended `ok` or not:
-    /// the totals, the running maximum, and the outcome's counter.
     fn record_execution(&self, elapsed_ms: u64, ok: bool) {
         self.total_executions.fetch_add(1, Ordering::Relaxed);
         self.total_execution_time_ms
@@ -213,7 +198,6 @@ impl WasmModuleManager {
         }
     }
 
-    /// Get current metrics
     pub fn get_metrics(&self) -> (u64, u64, u64, u64, u64) {
         (
             self.total_executions.load(Ordering::Relaxed),
@@ -224,8 +208,7 @@ impl WasmModuleManager {
         )
     }
 
-    /// Execute a WASM module for a given attach point
-    /// Returns the Action if successful, or None if execution failed
+    /// Returns None if execution failed.
     pub async fn execute_module_for_attach_point(
         &self,
         module: &WasmModule,

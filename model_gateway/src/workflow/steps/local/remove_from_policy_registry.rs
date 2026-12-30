@@ -1,5 +1,3 @@
-//! Step to remove workers from policy registry.
-
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -21,15 +19,10 @@ use crate::{
     workflow::data::{require_app_context, WorkerRemovalWorkflowData},
 };
 
-/// Bound CPU-heavy radix-tree purges during a fleet-wide scale-down. The
-/// worker has already left the routing registry before any task waits here.
+/// The worker has already left the routing registry before any task waits here.
 const MAX_CONCURRENT_CACHE_REMOVALS: usize = 4;
 static CACHE_REMOVAL_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_CACHE_REMOVALS);
 
-/// Step to remove workers from the policy registry.
-///
-/// Removes each worker from cache-aware policies and drops the policy of a
-/// model that no worker of this node serves any more.
 pub struct RemoveFromPolicyRegistryStep;
 
 impl RemoveFromPolicyRegistryStep {
@@ -57,10 +50,7 @@ impl RemoveFromPolicyRegistryStep {
         }
     }
 
-    /// Closes the encode connections pooled to `url` unless a worker stands
-    /// under it. The pool is keyed by the URL alone: a URL a worker stands
-    /// under again when a removal's close runs keeps its pool, the
-    /// connections dialled before the removal included.
+    /// The exact lookup misses ranks registered under `url@rank`.
     pub(crate) fn forget_encode_pool_if_unserved(registry: &WorkerRegistry, url: &str) {
         if registry.get_by_url(url).is_none() {
             TokenSpeedEncoderClient::forget_cached(url);
@@ -97,7 +87,7 @@ impl StepExecutor<WorkerRemovalWorkflowData> for RemoveFromPolicyRegistryStep {
 }
 
 impl RemoveFromPolicyRegistryStep {
-    /// Remove the per-URL policy state of workers that left the registry.
+    /// Run after registry removal so departing workers no longer count as serving the model.
     pub(super) async fn forget(
         app_context: &AppContext,
         workers_to_remove: &[Arc<dyn Worker>],
@@ -108,8 +98,6 @@ impl RemoveFromPolicyRegistryStep {
             workers_to_remove.len()
         );
 
-        // The batch's KV cleanups start together: the monitor's own bound on
-        // index purges decides how many run at once.
         join_all(
             workers_to_remove
                 .iter()
@@ -118,22 +106,15 @@ impl RemoveFromPolicyRegistryStep {
         .await;
 
         for worker in workers_to_remove {
-            // Drop the state the policies keep on the worker (a load-aware
-            // policy's dispatch tally) so it does not leak under churn.
             app_context
                 .policy_registry
                 .remove_worker_from_policies(worker.url());
-            // Its pooled encode connections go too: the pool is keyed by
-            // this URL and outlived the worker otherwise. A worker
-            // registered under the URL while the cleanups above ran keeps
-            // the pool.
-            Self::forget_encode_pool_if_unserved(&app_context.worker_registry, worker.url());
+            // Ranks share the pool at the dial URL.
+            Self::forget_encode_pool_if_unserved(&app_context.worker_registry, worker.base_url());
         }
 
-        // The removed workers' URLs leave their models' trees too, those of
-        // the models they were registered with as well as the ones they list
-        // now: a same-URL replacement during the drain is the one removed,
-        // and its models can differ from the found worker's.
+        // A same-URL replacement during drain may serve different models, so clean up the models of
+        // both the worker found and the one removed.
         let mut cache_removals: HashMap<String, HashSet<String>> = HashMap::new();
         for worker in workers_to_remove.iter().chain(removed_workers) {
             for model_id in WorkerRegistry::policy_model_ids(worker) {
@@ -145,16 +126,6 @@ impl RemoveFromPolicyRegistryStep {
         }
         Self::remove_cache_state(Arc::clone(&app_context.policy_registry), cache_removals).await;
 
-        // The workers have left the worker registry: a model none of this
-        // node's workers serves any more loses its policy. Asked of the
-        // registry rather than counted, so a worker registered again, or a
-        // mesh import removed here, cannot keep a policy alive or end it
-        // early. Every model a worker was registered with or lists now is
-        // asked after, not its primary alone: a worker listing several
-        // models can be the last to serve one whose own workers left first.
-        // The workers the registry step removed count as well as the ones
-        // found, since a same-URL replacement during the drain is the one
-        // removed.
         let models: HashSet<String> = workers_to_remove
             .iter()
             .chain(removed_workers)

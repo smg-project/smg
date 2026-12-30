@@ -55,10 +55,6 @@ const MAGIC: &[u8; 8] = b"SMGMCK01";
 const EMPTY_OPERATION_ID: u32 = u32::MAX;
 const WARMUP_QUERIES: usize = 128;
 
-// ---------------------------------------------------------------------------------------------
-// Corpus
-// ---------------------------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, Default)]
 struct Totals {
     requests: u64,
@@ -275,7 +271,6 @@ fn load_corpus(path: &str) -> anyhow::Result<Corpus> {
         });
     }
     anyhow::ensure!(c.at == bytes.len(), "trailing bytes in corpus");
-    // The ids are the sorted positions; verify the invariants the replay relies on.
     for (expected, op) in ops.iter().enumerate() {
         anyhow::ensure!(op.id as usize == expected, "operation ids are not dense");
     }
@@ -321,10 +316,6 @@ fn load_corpus(path: &str) -> anyhow::Result<Corpus> {
         ops,
     })
 }
-
-// ---------------------------------------------------------------------------------------------
-// Backends
-// ---------------------------------------------------------------------------------------------
 
 /// What a backend must offer the replay. `Lane` is the per-event-lane state (SMG keeps a block
 /// map per worker in the lane that owns the worker, like the gateway's event monitor). Workers
@@ -427,8 +418,6 @@ impl Chain {
         }
         match cpus {
             [cpu] => self.shard_of_cpu.get(cpu).copied().unwrap_or(0),
-            // A floating lane has no socket: shards by lane index, exact but without the
-            // placement the split exists for.
             _ => lane * shards / self.event_lanes.max(1),
         }
     }
@@ -687,10 +676,6 @@ impl ReplayBackend for Null {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Lanes
-// ---------------------------------------------------------------------------------------------
-
 struct QueryLane {
     slots: Box<[AtomicU32]>,
     published: AtomicUsize,
@@ -829,7 +814,6 @@ fn query_lane_worker<B: ReplayBackend>(
             match &lookup {
                 LaneLookup::AllShards => {
                     if mirror {
-                        // The adapter's copy into this crate's hash type, inside the timed lookup.
                         let owned: Vec<ContentHash> = hashes.to_vec();
                         black_box(backend.lookup(&owned));
                     } else {
@@ -860,7 +844,6 @@ fn query_lane_worker<B: ReplayBackend>(
                     let mut parked = slot.parked.lock().unwrap_or_else(|e| e.into_inner());
                     match parked.as_mut() {
                         Some(earlier) if earlier.finished + 1 == *fan => {
-                            // Last to finish: merge the answers and complete the lookup.
                             let mut merged = std::mem::take(&mut earlier.scores);
                             let started_ns = started_ns.min(earlier.started_ns);
                             *parked = None;
@@ -881,8 +864,6 @@ fn query_lane_worker<B: ReplayBackend>(
                             earlier.scores.extend_from_slice(&partial);
                         }
                         None => {
-                            // First to finish: hand the partial answer over (one small vector
-                            // allocated on this lane's socket, freed by the merging lane).
                             *parked = Some(FanPartial {
                                 started_ns,
                                 scores: partial.clone(),
@@ -1015,8 +996,6 @@ fn apply_event<B: ReplayBackend>(
         let worker = (op.worker, op.dp_rank());
         match (&op.kind, payload) {
             (&OpKind::Stored { parent, .. }, Payload::Stored(wire)) => {
-                // The adapter's copy, wire records into this crate's blocks; the payload is
-                // freed after the apply, as a lane frees the event it was handed.
                 let owned: Vec<StoredBlock> = wire
                     .iter()
                     .map(|block| StoredBlock {
@@ -1169,7 +1148,6 @@ impl<B: ReplayBackend> LaneHooks<B::Lane, EventMsg> for PoolLane<'_, B> {
     fn wait(&mut self) -> Control {
         let stealable = self.pool.has_stealable();
         if stealable {
-            // Nothing was ready or stealable for this lane this turn, yet some lane is flagged.
             self.stealable_idle_turns += 1;
         }
         let timeout = if stealable {
@@ -1259,10 +1237,6 @@ fn event_lane_worker_pooled<B: ReplayBackend>(
         minor_faults: thread_minor_faults().saturating_sub(faults_started),
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Issuers
-// ---------------------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Default)]
 struct IssueRecord {
@@ -1622,10 +1596,6 @@ fn issue_events(
     (thread_cpu_time_ns().saturating_sub(cpu_started), failure)
 }
 
-// ---------------------------------------------------------------------------------------------
-// Chain
-// ---------------------------------------------------------------------------------------------
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 enum LaneMemory {
     /// The process policy, whatever the launcher set.
@@ -1937,7 +1907,6 @@ fn run<B: ReplayBackend>(
             "issuer CPUs {overlap:?} overlap the backend CPU set; give lanes their own cores"
         );
     }
-    // The layout, first line of every run log, so the provenance shows it at a glance.
     println!(
         "layout: event issuers {} on {:?}, query issuers {} on {:?}, lanes {} event + {} query on {:?} ({} cores), shards {}, lane memory {:?}, event lanes {}, queries {:?}, lookups {:?}, payload home {:?}, lane scheduling {:?} (steal after {})",
         issuer_threads,
@@ -1963,10 +1932,7 @@ fn run<B: ReplayBackend>(
             op.deadline_ns = ((op.deadline_ns as u128 * window_ns as u128) / reference) as u64;
         }
     }
-    // Lane assignment and deadline groups.
     let mirror = args.owned_payloads;
-    // Lanes per lookup: one, or one per shard under `--lookups per-shard` (query lane
-    // `group * fan + shard` walks `shard` for lookup group `group`).
     let fan = match args.lookups {
         Lookups::AllShards => 1,
         Lookups::PerShard => backend.lookup_shards().max(1),
@@ -1980,7 +1946,6 @@ fn run<B: ReplayBackend>(
     let mut lane_capacities = vec![0usize; args.query_lanes];
     let mut deadline_query_counts: Vec<u32> = Vec::new();
     let mut previous_deadline = None;
-    // A worker's slot is its rank of first appearance; its lane is the slot modulo the lane count.
     let mut event_lane_of: FxHashMap<(u64, u32), u32> = FxHashMap::default();
     let mut event_lane_expected = vec![0usize; args.event_lanes];
     let mut query_dispatch: Vec<Vec<(u32, u32, u16)>> = vec![Vec::new(); query_issuers];
@@ -2018,8 +1983,6 @@ fn run<B: ReplayBackend>(
             } else {
                 event_issuer_for(op.worker, corpus.logical_workers, issuer_threads)
             };
-            // Under --owned-payloads the payload is built here, before the trial, or by the
-            // issuer itself under --payload-home issuer.
             let payload = if mirror && args.payload_home == PayloadHome::Main {
                 payload_for(&corpus, op)
             } else {
@@ -2040,7 +2003,6 @@ fn run<B: ReplayBackend>(
         .collect::<Vec<_>>()
         .into_boxed_slice();
 
-    // Quiescence: return preparation pages and let the allocator settle.
     // SAFETY: malloc_trim takes an integer pad and has no other preconditions.
     unsafe {
         libc::malloc_trim(0);
@@ -2049,7 +2011,6 @@ fn run<B: ReplayBackend>(
         thread::sleep(Duration::from_millis(args.pre_run_quiescence_ms));
     }
     let corpus = Arc::new(corpus);
-    // Page-touch the corpus once.
     let mut checksum = 0u64;
     for hash in &*corpus.hashes {
         checksum ^= hash.0;
@@ -2065,7 +2026,6 @@ fn run<B: ReplayBackend>(
     pin_current_thread(&backend_cpus)?;
     let clock = Clock::new(args.issuer_spin_us.saturating_mul(1_000))?;
     let epoch = clock.epoch;
-    // Fixed lookup warm-up.
     for op in corpus
         .ops
         .iter()
@@ -2083,13 +2043,10 @@ fn run<B: ReplayBackend>(
         }
     }
 
-    // Lanes.
     let lanes: Vec<Arc<QueryLane>> = lane_capacities
         .iter()
         .map(|&capacity| Arc::new(QueryLane::new(capacity)))
         .collect();
-    // Under `--lookups per-shard`, the hand-over slots of every lookup group, one per published
-    // position (every member lane of a group receives the same ids in the same order).
     let fan_slots: Vec<Arc<[FanSlot]>> = (0..lookup_groups)
         .map(|group| {
             let slots = if fan > 1 {
@@ -2124,7 +2081,6 @@ fn run<B: ReplayBackend>(
             query_lane_worker(backend, lane, corpus, epoch, cpus, mirror, lookup)
         }));
     }
-    // Wait until every query lane has registered its parker.
     for lane in &lanes {
         while lane
             .consumer
@@ -2144,9 +2100,6 @@ fn run<B: ReplayBackend>(
             }
         })
         .collect();
-    // Under `--lane-scheduling stealing` the event lanes of each shard are the lanes of one
-    // pool, so a worker is only ever applied by a lane of its own shard; the pool index of a lane
-    // is its rank among its shard's lanes.
     let stealing = args.lane_scheduling == LaneScheduling::Stealing;
     let lane_shard: Vec<usize> = (0..args.event_lanes)
         .map(|idx| backend.lane_shard(idx, &lane_cpus[idx]))
@@ -2257,7 +2210,6 @@ fn run<B: ReplayBackend>(
                     shared_ref.peer_failed.store(true, Ordering::Release);
                 }
                 if issuer_payloads {
-                    // Built here, pinned: the payloads take this thread's arena and NUMA node.
                     for entry in &mut dispatch {
                         entry.payload = payload_for(corpus_ref, &corpus_ref.ops[entry.id as usize]);
                     }
@@ -2312,7 +2264,6 @@ fn run<B: ReplayBackend>(
     let event_results: Vec<Vec<EventCompletion>> =
         outcomes.into_iter().map(|o| o.completions).collect();
 
-    // Merge issue records.
     let n = corpus.ops.len();
     let mut records = vec![IssueRecord::default(); n];
     let mut issuer_cpu_ns = 0u64;
@@ -2328,7 +2279,6 @@ fn run<B: ReplayBackend>(
             records[id as usize] = record;
         }
     }
-    // Completions by id, with order checks.
     let mut query_done: Vec<Option<QueryCompletion>> = vec![None; n];
     for (lane_idx, completions) in query_results.iter().enumerate() {
         let group = lane_idx / fan;
@@ -2342,7 +2292,6 @@ fn run<B: ReplayBackend>(
         let in_order = if fan == 1 {
             expected == actual
         } else {
-            // A member lane completes the lookups it merged, in publish order: a subsequence.
             let mut remaining = expected.iter();
             actual.iter().all(|id| remaining.any(|e| e == id))
         };
@@ -2356,9 +2305,8 @@ fn run<B: ReplayBackend>(
         }
     }
     let mut event_done: Vec<Option<EventCompletion>> = vec![None; n];
-    // A worker's events in the order they were applied: by finish time, since under
-    // `--lane-scheduling stealing` a worker's events are applied by more than one lane (one at
-    // a time, so finish order is apply order) and its completions sit in several lanes' lists.
+    // A worker's events are ordered by finish time, since under `--lane-scheduling stealing` more
+    // than one lane applies them, one at a time, so finish order is apply order.
     let mut actual_by_worker: BTreeMap<(u64, u32), Vec<(u64, u32)>> = BTreeMap::new();
     let mut failed_events = 0usize;
     for completions in &event_results {
@@ -2412,7 +2360,6 @@ fn run<B: ReplayBackend>(
     let (mut queued_queries_at_stop, mut outstanding_updates_at_stop) = (0usize, 0usize);
     for (id, record) in records.iter().enumerate() {
         if !record.accepted {
-            // Under `--queries off` the lookups are left out of the dispatch on purpose.
             if args.queries == Queries::On || !corpus.ops[id].is_query() {
                 unissued += 1;
             }
@@ -2488,8 +2435,6 @@ fn run<B: ReplayBackend>(
     let generator_valid = failure_reasons.is_empty() && issue_span_valid;
     let kept_up = generator_valid && elapsed <= window_ns.saturating_mul(110) / 100;
 
-    // Per-lane diagnostics: CPU time, event count and the time of the
-    // last completion of each event lane, which tell scheduler starvation from slower work.
     let event_lane_cpu_ms: Vec<f64> = event_lane_cpu_ns
         .iter()
         .map(|&ns| ns as f64 / 1e6)

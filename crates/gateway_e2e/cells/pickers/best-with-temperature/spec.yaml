@@ -1,0 +1,8 @@
+# One profile and no bindings: its picker draws a worker by its score
+# under a temperature, so a worse score is drawn less often, not never.
+apiVersion: smg.policy/v1
+profiles:
+  tempered:
+    score: [least-load]
+    pick:
+      best-with-temperature: { temperature: 1 }

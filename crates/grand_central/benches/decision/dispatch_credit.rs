@@ -1,13 +1,3 @@
-//! The cost of scoring with a profile's send tally over a whole pool. Each
-//! cell reads rows with no sends, a send held per row, or a send per row
-//! that reaches its time limit at the decision. The `policy_sent` cells read
-//! the requests and the stated tokens from a registered scorer, the
-//! `policy_sent_whole` cells all three numbers, the
-//! `engine/least_cost_sent` cells through `least-cost` terms. The
-//! `policy_sent/dispatch` cells read
-//! what 64 dispatch reports cost a profile of `least-load`, alone and
-//! beside a registered scorer that reads the same sends.
-
 #![expect(
     clippy::expect_used,
     reason = "the benchmark requires a valid policy to measure a decision"
@@ -55,8 +45,6 @@ impl Scorer for SentScore {
     }
 }
 
-/// A registered scorer that prices a send of no stated size too: it reads
-/// all three numbers.
 #[derive(Debug)]
 struct SentWhole(Arc<DispatchCredit>);
 
@@ -84,7 +72,6 @@ impl Scorer for SentWhole {
     }
 }
 
-/// A profile of the registered scorer `name` alone, under the time limit.
 fn registered(name: &str) -> Engine {
     let mut catalog = StageRegistry::builtin();
     catalog
@@ -143,8 +130,6 @@ fn fill(engine: &Engine, rows: &[Candidate]) {
     }
 }
 
-/// The three cells of one group. The rows' counts in flight repeat every
-/// `in_flight_cycle` rows: a cycle of one leaves every row at zero.
 fn cells(c: &mut Criterion, group: &str, engine: fn() -> Engine, in_flight_cycle: u32) {
     let mut group = c.benchmark_group(group);
     for n in [8, 64, 512] {
@@ -173,8 +158,7 @@ fn cells(c: &mut Criterion, group: &str, engine: fn() -> Engine, in_flight_cycle
         });
 
         facts.now_micros = SENT_AT + u64::from(TTL_MS) * 1000;
-        // The cutoff empties each row, so put the send back before timing
-        // the next decision.
+        // The cutoff empties each row, so put the send back before timing the next decision.
         let _ = engine.decide(&facts, &pool, &rows, &constraints, &mut scratch);
         group.bench_function(BenchmarkId::new("expired_sends", n), |b| {
             b.iter_batched(
@@ -187,8 +171,6 @@ fn cells(c: &mut Criterion, group: &str, engine: fn() -> Engine, in_flight_cycle
     group.finish();
 }
 
-/// A profile of `least-load`, with the registered reader beside it where
-/// `reader` says so.
 fn least_load(reader: bool) -> Engine {
     let mut catalog = StageRegistry::builtin();
     catalog
@@ -209,8 +191,7 @@ fn least_load(reader: bool) -> Engine {
     document.validate_in(&catalog, &[]).expect("validates")
 }
 
-/// One dispatch report to each target. Out of line, so a count by
-/// function can name the timed part.
+/// Out of line, so a count by function can name the timed part.
 #[inline(never)]
 fn tell_each(engine: &Engine, lease: &Lease, targets: &[Target]) {
     for target in targets {
@@ -218,9 +199,6 @@ fn tell_each(engine: &Engine, lease: &Lease, targets: &[Target]) {
     }
 }
 
-/// A timed pass tells 64 dispatch reports, one a rank. Its engine is new
-/// and heard one report a rank ahead of the pass, so no timed report
-/// enters a rank and each rank holds two sends at the pass's end.
 fn dispatch(c: &mut Criterion) {
     let mut group = c.benchmark_group("policy_sent/dispatch");
     let mut lease = Lease::default();

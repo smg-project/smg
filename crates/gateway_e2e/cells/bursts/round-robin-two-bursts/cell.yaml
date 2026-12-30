@@ -1,0 +1,28 @@
+shows: Under a round-robin profile two bursts of five over two workers split five and five, as the second burst takes the cursor where the first left it.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: first, count: 5, at_once: true }
+  - send: { as: second, count: 5, at_once: true }
+
+expect:
+  # Five turns over two workers give one of them three. Which one leads
+  # the cursor is the gateway's own order.
+  - answers:
+      of: first
+      status: 200
+      worker: { a: { min: 2, max: 3 }, b: { min: 2, max: 3 } }
+  - answers:
+      of: second
+      status: 200
+      worker: { a: { min: 2, max: 3 }, b: { min: 2, max: 3 } }
+  # Ten turns in a row: five each. A cursor that started again at each
+  # burst would give the leading worker six.
+  - received: { a: 5, b: 5 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: rr }
+      is: 10

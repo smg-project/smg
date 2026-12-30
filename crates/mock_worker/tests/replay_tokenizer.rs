@@ -1,8 +1,3 @@
-//! The tokenizer fetch of a replay on each wire: the chunks the info file of
-//! its record holds, handed back as the engine sent them, unless the replay
-//! was started with a tokenizer path of its own. A test binary of its own:
-//! the recorded answers stand in the store of the process.
-
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -17,13 +12,9 @@ use smg_grpc_client::{
 };
 use tokio::net::TcpListener;
 
-/// The tokenizer path the recorded engine states.
 const ENGINE: &str = "/engine/tokenizer";
-/// The data of the two chunks of the recorded fetch.
 const DATA: [&[u8]; 2] = [b"the first chunk of a tokenizer, ", b"the last chunk"];
-/// The fingerprint of the last chunk: the SHA-256 of the data of both.
 const SHA256: &str = "18012ae635f6231e0768caf4067c540382348cec0ff101234f9a90d114c83d56";
-/// Each wire with the service its calls are named by.
 const WIRES: [(SchedulerWire, &str); 3] = [
     (SchedulerWire::Vllm, "/vllm.grpc.engine.VllmEngine"),
     (
@@ -36,7 +27,6 @@ const WIRES: [(SchedulerWire, &str); 3] = [
     ),
 ];
 
-/// The model info answer of the recorded engine on `wire`.
 fn model_info(wire: SchedulerWire) -> Vec<u8> {
     let tokenizer_path = ENGINE.to_string();
     match wire {
@@ -55,14 +45,11 @@ fn model_info(wire: SchedulerWire) -> Vec<u8> {
             ..Default::default()
         }
         .encode_to_vec(),
-        // The model info of this wire states no tokenizer path: no case here
-        // records it.
+        // The model info of this wire states no tokenizer path.
         SchedulerWire::Trtllm => trtllm_proto::GetModelInfoResponse::default().encode_to_vec(),
     }
 }
 
-/// The answer of a tokenizer fetch as a recorder keeps it: the chunks one
-/// behind the other, each behind its length.
 fn fetch() -> anyhow::Result<Vec<u8>> {
     let mut kept = Vec::new();
     for (data, sha256) in [(DATA[0], ""), (DATA[1], SHA256)] {
@@ -77,7 +64,6 @@ fn fetch() -> anyhow::Result<Vec<u8>> {
     Ok(kept)
 }
 
-/// Serve `cfg` as a gRPC worker of `wire` on a free port: its address.
 async fn start(wire: SchedulerWire, cfg: Config) -> anyhow::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -95,11 +81,8 @@ async fn start(wire: SchedulerWire, cfg: Config) -> anyhow::Result<String> {
     Ok(format!("http://127.0.0.1:{port}"))
 }
 
-/// What a tokenizer fetch gave: the data of its chunks with the fingerprint,
-/// or the failure as its client words it.
 type Fetched = Result<(Vec<u8>, String), String>;
 
-/// The tokenizer path of the model info and the tokenizer fetch of a client.
 macro_rules! asked {
     ($client:ty, $address:expr) => {{
         let client = <$client>::connect($address)
@@ -110,14 +93,12 @@ macro_rules! asked {
         let fetched: Fetched = client
             .get_tokenizer()
             .await
-            .map(|bundle| (bundle.compressed_data, bundle.sha256))
+            .and_then(|bundle| Ok((bundle.read_bytes()?, bundle.sha256)))
             .map_err(|e| e.to_string());
         (info.tokenizer_path, fetched)
     }};
 }
 
-/// The tokenizer path the worker of `wire` at `address` states in its model
-/// info, and what its tokenizer fetch gives.
 async fn asked(wire: SchedulerWire, address: &str) -> anyhow::Result<(String, Fetched)> {
     Ok(match wire {
         SchedulerWire::Vllm => asked!(VllmEngineClient, address),

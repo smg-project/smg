@@ -1,10 +1,3 @@
-//! Anthropic API router implementation
-//!
-//! This router handles Anthropic-specific APIs including:
-//! - Messages API (/v1/messages) with SSE streaming
-//! - Tool use and MCP integration
-//! - Extended thinking and prompt caching
-
 use std::{any::Any, collections::HashMap, fmt};
 
 use async_trait::async_trait;
@@ -21,14 +14,7 @@ use crate::{
     worker::SelectWorkerRequest, ExternalContext, ExternalRouter,
 };
 
-/// Router for Anthropic-specific APIs
-///
-/// Handles Anthropic's Messages API with support for:
-/// - Streaming and non-streaming responses
-/// - Tool use via MCP
-/// - Extended thinking
-/// - Prompt caching
-/// - Citations
+/// Router for Anthropic-specific APIs.
 pub struct AnthropicRouter {
     router_ctx: RouterContext,
 }
@@ -46,16 +32,11 @@ impl AnthropicRouter {
         let router_ctx = RouterContext {
             mcp_orchestrator: ctx.mcp_orchestrator("Anthropic")?,
             mcp_format_registry: ctx.mcp_formats.clone(),
-            http_client: ctx.client.clone(),
             workers: ctx.workers.clone(),
             request_timeout: ctx.request_timeout,
         };
 
         Ok(Self { router_ctx })
-    }
-
-    pub fn http_client(&self) -> &reqwest::Client {
-        &self.router_ctx.http_client
     }
 }
 
@@ -77,7 +58,6 @@ impl ExternalRouter for AnthropicRouter {
 
         let mcp_servers = if header_utils::is_smg_mcp_enabled(headers) && request.has_mcp_toolset()
         {
-            // Build per-server allowed tools from McpToolset entries in tools array.
             let toolset_allowed = mcp::collect_allowed_tools_per_server(request.tools.as_ref());
 
             let inputs: Vec<mcp_utils::McpServerInput> = request

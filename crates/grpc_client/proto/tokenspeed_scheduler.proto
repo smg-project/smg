@@ -136,6 +136,22 @@ message GenerateRequest {
   // the prefill KV source. Older engines without PD pin support ignore this
   // field in disaggregation mode and dispatch by the room residue instead.
   optional int32 data_parallel_rank = 12;
+
+  // The replica to read this prompt's cached prefix from. Advice: the engine
+  // asks the holder what it has and computes whatever it does not get, and an
+  // engine that does not read from peers ignores it. A decode side takes none.
+  optional PeerPrefixHint peer_prefix_hint = 13;
+}
+
+// A cached prefix that another replica holds more of than the worker chosen.
+message PeerPrefixHint {
+  // The holder's peer endpoint exactly as the holder names itself, by which the
+  // reader matches its answers: `host:port` for attention-DP rank zero,
+  // `host:port/r` for rank `r`.
+  string holder = 1;
+  // Tokens the gateway expects the read to add past the worker's own cached
+  // prefix. The engine reports how far the tokens it used fell from this.
+  uint64 expected_tokens = 2;
 }
 
 // EPD encode->prefill pairing handed to a prefill worker. Each multimodal item
@@ -390,6 +406,9 @@ message GetLoadsResponse {
   int32 dp_rank_count = 3;
   repeated SchedulerLoad loads = 4;
   AggregateMetrics aggregate = 5;
+  // True when `dp_rank_count` states the servicer's managed rank width over
+  // real snapshots rather than a legacy `len(loads)` or placeholder rows.
+  bool dp_rank_count_verified = 6;
 }
 
 message SchedulerLoad {
@@ -435,6 +454,12 @@ message SchedulerLoad {
   // about that value. A value's age_ms is its sample's age as the answer is
   // made. An old worker's answer has no list and states no value.
   repeated smg.grpc.common.NamedValue values = 24;
+  // True only for a rank the servicer zero-filled before its first snapshot.
+  // Older servicers omit this field. An idle reading alone implies nothing.
+  bool is_placeholder = 25;
+  // Running prefill token-work and its decay rate, at this sample.
+  optional double estimated_running_prefill_tokens = 26;
+  optional double estimated_prefill_token_rate = 27;
 }
 
 message MemoryMetrics {

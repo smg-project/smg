@@ -1,0 +1,33 @@
+shows: A gateway under the controller serves every request over two gRPC workers, which the controller's round-robin takes in turn.
+
+controller: { replicas: [lead] }
+
+gateway:
+  # The gateway places a request by itself, with its own turn, when the
+  # controller's answer takes longer than this wait (5 ms unwritten). A busy
+  # machine can outlast 5 ms, so the cell waits the most the flag allows.
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+
+script:
+  # One after the other, so each pick is the next in turn.
+  - send: { as: turns, count: 10 }
+
+expect:
+  - answers:
+      of: turns
+      status: 200
+      worker: { a: 5, b: 5 }
+      in_turn: true
+  - received: { a: 5, b: 5 }
+  # A gRPC placement the controller answered counts under `controller`; one
+  # the gateway made by itself would count under the profile `rr`.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: controller, connection_mode: grpc }
+      is: 10

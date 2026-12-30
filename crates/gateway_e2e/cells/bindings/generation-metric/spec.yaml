@@ -1,0 +1,10 @@
+# The operator writes the spec's generation; the engine running the spec
+# states it on the gateway's metrics page.
+apiVersion: smg.policy/v1
+generation: 7
+profiles:
+  default:
+    pick: round-robin
+bindings:
+  - match: { model: "*" }
+    profile: default
