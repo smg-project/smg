@@ -1,3 +1,4 @@
+use llm_tokenizer::{TiktokenModel, TiktokenTokenizer};
 use openai_protocol::{
     chat::ChatCompletionMessage,
     common::{StreamOptions, StringOrArray},
@@ -8,8 +9,11 @@ use openai_protocol::{
 use super::*;
 use crate::{
     observability::logging::test_support::traced_lines_assert,
-    routers::grpc::common::responses::utils::{
-        assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+    routers::grpc::{
+        common::responses::utils::{
+            assert_responses_api_usage, namespace_test_request, responses_api_test_usage,
+        },
+        utils::process_chat_messages,
     },
 };
 
@@ -389,9 +393,9 @@ fn a_streamed_mixed_client_and_mcp_turn_replays_as_one_assistant_generation() {
         ] {
             assert_eq!(chat.messages.len(), 5, "{model}: {:?}", chat.messages);
             assert_eq!(issued_call_ids(&chat, 1), ["call_c", "mcp_a", "mcp_b"]);
-            assert_eq!(answered_call_id(&chat, 2), "mcp_a");
-            assert_eq!(answered_call_id(&chat, 3), "mcp_b");
-            assert_eq!(answered_call_id(&chat, 4), "call_c");
+            assert_eq!(answered_call_id(&chat, 2), "call_c");
+            assert_eq!(answered_call_id(&chat, 3), "mcp_a");
+            assert_eq!(answered_call_id(&chat, 4), "mcp_b");
         }
         for bad_call_id in ["call_unknown", "mcp_a", "mcp_b"] {
             let bad_req = items_request(model, history(bad_call_id));
@@ -520,9 +524,9 @@ fn assistant_text_between_client_call_and_mcp_calls_keeps_turn_open() {
                     } if text == "Checking."
                 ));
                 assert_eq!(issued_call_ids(&chat, 1), ["call_c", "mcp_a", "mcp_b"]);
-                assert_eq!(answered_call_id(&chat, 2), "mcp_a");
-                assert_eq!(answered_call_id(&chat, 3), "mcp_b");
-                assert_eq!(answered_call_id(&chat, 4), "call_c");
+                assert_eq!(answered_call_id(&chat, 2), "call_c");
+                assert_eq!(answered_call_id(&chat, 3), "mcp_a");
+                assert_eq!(answered_call_id(&chat, 4), "mcp_b");
             }
             for dup_call_id in ["mcp_a", "mcp_b"] {
                 let dup_req = items_request(
@@ -665,9 +669,9 @@ fn reasoning_between_client_call_and_mcp_calls_keeps_turn_open() {
                 } if text == "Thinking."
             ));
             assert_eq!(issued_call_ids(&chat, 1), ["call_c", "mcp_a", "mcp_b"]);
-            assert_eq!(answered_call_id(&chat, 2), "mcp_a");
-            assert_eq!(answered_call_id(&chat, 3), "mcp_b");
-            assert_eq!(answered_call_id(&chat, 4), "call_c");
+            assert_eq!(answered_call_id(&chat, 2), "call_c");
+            assert_eq!(answered_call_id(&chat, 3), "mcp_a");
+            assert_eq!(answered_call_id(&chat, 4), "mcp_b");
         }
         let dup_req = items_request(model, reasoning_after_client_call("mcp_a"));
         for err in [
@@ -833,16 +837,302 @@ fn mcp_calls_after_an_open_client_call_join_only_that_generation() {
         assert_eq!(issued_call_ids(&chat, 1), ["mcp_a"]);
         assert_eq!(answered_call_id(&chat, 2), "mcp_a");
         assert_eq!(issued_call_ids(&chat, 3), ["call_c", "mcp_b"]);
-        assert_eq!(answered_call_id(&chat, 4), "mcp_b");
-        assert_eq!(answered_call_id(&chat, 5), "call_c");
+        assert_eq!(answered_call_id(&chat, 4), "call_c");
+        assert_eq!(answered_call_id(&chat, 5), "mcp_b");
 
         let custom = responses_to_chat(&items_request(model, custom_then_mcp.clone()))
             .expect("custom + MCP mixed turn converts");
         assert_eq!(custom.messages.len(), 5, "{model}: {:?}", custom.messages);
         assert_eq!(issued_call_ids(&custom, 1), ["call_c", "mcp_a", "mcp_b"]);
-        assert_eq!(answered_call_id(&custom, 2), "mcp_a");
-        assert_eq!(answered_call_id(&custom, 3), "mcp_b");
-        assert_eq!(answered_call_id(&custom, 4), "call_c");
+        assert_eq!(answered_call_id(&custom, 2), "call_c");
+        assert_eq!(answered_call_id(&custom, 3), "mcp_a");
+        assert_eq!(answered_call_id(&custom, 4), "mcp_b");
+    }
+}
+
+fn describe_turn_messages(messages: &[ChatMessage]) -> Vec<String> {
+    messages[1..]
+        .iter()
+        .map(|message| match message {
+            ChatMessage::Assistant { tool_calls, .. } => {
+                let ids: Vec<_> = tool_calls.iter().flatten().map(|call| &*call.id).collect();
+                format!("calls {}", ids.join(","))
+            }
+            ChatMessage::Tool { tool_call_id, .. } => tool_call_id.clone(),
+            _ => "other".to_string(),
+        })
+        .collect()
+}
+
+fn tool_id_and_text(messages: &[ChatMessage]) -> Vec<(&str, &str)> {
+    messages
+        .iter()
+        .filter_map(|message| match message {
+            ChatMessage::Tool {
+                tool_call_id,
+                content: MessageContent::Text(text),
+            } => Some((tool_call_id.as_str(), text.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
+    let call = |id: &str| serde_json::json!({"type": "function_call", "call_id": id, "name": "user_tool", "arguments": "{}"});
+    let output =
+        |id: &str| serde_json::json!({"type": "function_call_output", "call_id": id, "output": id});
+    let mcp = |id: &str| serde_json::json!({"type": "mcp_call", "id": id, "name": "search", "server_label": "wiki", "arguments": "{}", "output": id, "status": "completed"});
+    let listed = serde_json::json!({"type": "mcp_list_tools", "id": "mcpl_2", "server_label": "wiki", "tools": []});
+    let text = serde_json::json!({"type": "message", "id": "msg_2", "role": "assistant", "content": [{"type": "output_text", "text": "Next.", "annotations": []}]});
+    let without_call_id =
+        serde_json::json!({"type": "function_call_output", "name": "user_tool", "output": "stray"});
+    let mixed = [
+        serde_json::json!({"type": "message", "role": "user", "content": "Hi"}),
+        call("c1"),
+        call("c2"),
+        mcp("a"),
+    ];
+    let answered = ["calls c1,c2,a", "c1", "c2", "a"];
+    for (rest, later) in [
+        (vec![output("c1"), listed.clone(), output("c2")], vec![]),
+        (
+            vec![output("c1"), output("c2"), listed, mcp("b"), mcp("d")],
+            vec!["calls b", "b", "calls d", "d"],
+        ),
+        (
+            vec![output("c1"), output("c2"), text, mcp("b"), mcp("d")],
+            vec!["calls b", "b", "calls d", "d"],
+        ),
+        (
+            vec![output("c1"), output("c2"), call("c3"), mcp("b")],
+            vec!["calls c3,b", "b"],
+        ),
+        (
+            vec![output("c1"), output("c2"), without_call_id],
+            vec!["other"],
+        ),
+    ] {
+        let input: Vec<_> = mixed.iter().cloned().chain(rest).collect();
+        let chat = responses_to_chat(&items_request("gpt-4o", serde_json::json!(input)))
+            .expect("the history converts");
+        assert_eq!(
+            describe_turn_messages(&chat.messages),
+            [answered.to_vec(), later].concat()
+        );
+    }
+
+    // On a template that prints no call ids, each result now stands behind its own call.
+    let idless = "{% for m in messages %}{% if m.tool_calls %}\
+        {% for c in m.tool_calls %}<call>{{ c.function.name }}</call>{% endfor %}\
+        {% elif m.role == 'tool' %}<tool_output>{{ m.content }}</tool_output>\
+        {% else %}<{{ m.role }}>{{ m.content }}{% endif %}{% endfor %}";
+    let mut idless_tok = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
+    idless_tok.set_chat_template(idless.to_string()).unwrap();
+    let full_chat = responses_to_chat(&items_request(
+        "gpt-4o",
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "c1", "name": "first", "arguments": "{}"},
+            {"type": "function_call", "call_id": "c2", "name": "second", "arguments": "{}"},
+            mcp("a"),
+            output("c1"),
+            output("c2")
+        ]),
+    ))
+    .expect("full mixed turn converts");
+    assert_eq!(
+        process_chat_messages(&full_chat, &idless_tok, None)
+            .unwrap()
+            .text,
+        "<user>Hi<call>first</call><call>second</call><call>search</call>\
+         <tool_output>c1</tool_output><tool_output>c2</tool_output><tool_output>a</tool_output>"
+    );
+
+    // One-call template (#14932): text/user-image replay splits, client output image stays 400.
+    let one_call = "{% for m in messages %}{% if m.tool_calls %}\
+        {% if m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\
+        <call>{{ m.tool_calls[0].function.name }}{% else %}<{{ m.role }}>{{ m.content }}{% endif %}\
+        {% endfor %}";
+    let mut tokenizer = TiktokenTokenizer::new(TiktokenModel::Cl100kBase).unwrap();
+    tokenizer.set_chat_template(one_call.to_string()).unwrap();
+    let render_one_call = |input: serde_json::Value| {
+        let chat = responses_to_chat(&items_request("llama-3.1", input)).expect("converts");
+        process_chat_messages(&chat, &tokenizer, Some("<image>")).map(|processed| processed.text)
+    };
+    let user_img = serde_json::json!({
+        "type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "Hi"},
+            {"type": "input_image", "image_url": "https://a/i.png"}
+        ]
+    });
+    assert_eq!(
+        render_one_call(serde_json::json!([
+            user_img,
+            call("c1"),
+            mcp("a"),
+            mcp("b"),
+            output("c1")
+        ]))
+        .unwrap(),
+        "<user><image>\nHi<call>user_tool<tool>c1<call>search<tool>a<call>search<tool>b"
+    );
+    let img_output = serde_json::json!({
+        "type": "function_call_output", "call_id": "c1",
+        "output": [{"type": "input_image", "image_url": "https://a/i.png"}]
+    });
+    let refusal = render_one_call(serde_json::json!([
+        user_img,
+        call("c1"),
+        mcp("a"),
+        mcp("b"),
+        img_output
+    ]))
+    .unwrap_err()
+    .to_string();
+    assert!(refusal.contains("single tool-calls at once"), "{refusal}");
+}
+
+#[test]
+fn shared_hosted_and_client_id_forms_stay_equal_to_main() {
+    let dup_output = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Hi"},
+        {"type": "function_call", "call_id": "dup", "name": "price", "arguments": "{}"},
+        {"type": "mcp_call", "id": "dup", "name": "mcp_search", "server_label": "wiki",
+         "arguments": "{}", "output": "from_mcp", "status": "completed"},
+        {"type": "function_call", "call_id": "c2", "name": "weather", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "dup", "output": "from_client"}
+    ]);
+    for model in ["gpt-4o", "deepseek-flash"] {
+        let err = responses_to_chat(&items_request(model, dup_output.clone()))
+            .expect_err("colliding client/hosted call id with duplicate result must be refused")
+            .to_string();
+        assert_eq!(
+            err, "No tool call found for function call output with call_id 'dup'",
+            "{model}"
+        );
+    }
+    let generic_dup = responses_to_chat(&items_request("deepseek-v3.2", dup_output))
+        .expect("generic profile keeps colliding turn unsplit");
+    assert_eq!(
+        describe_turn_messages(&generic_dup.messages),
+        ["calls dup,dup,c2", "dup", "dup"]
+    );
+
+    let single_result = serde_json::json!([
+        {"type": "message", "role": "user", "content": "Hi"},
+        {"type": "function_call", "call_id": "a", "name": "first", "arguments": "{}"},
+        {"type": "function_call", "call_id": "b", "name": "second", "arguments": "{}"},
+        {"type": "mcp_call", "id": "dup", "name": "mcp_search", "server_label": "wiki",
+         "arguments": "{}", "output": "from_mcp", "status": "completed"},
+        {"type": "function_call", "call_id": "dup", "name": "price", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "a", "output": "from_a"}
+    ]);
+    for model in ["gpt-4o", "deepseek-flash", "deepseek-v3.2"] {
+        let chat = responses_to_chat(&items_request(model, single_result.clone()))
+            .expect("shared id with single result stays unsplit without dropping calls");
+        let names: Vec<&str> = match &chat.messages[1] {
+            ChatMessage::Assistant {
+                tool_calls: Some(calls),
+                ..
+            } => calls
+                .iter()
+                .map(|call| call.function.name.as_str())
+                .collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(names, ["first", "second", "mcp_search", "price"], "{model}");
+        let mut results = tool_id_and_text(&chat.messages);
+        results.sort_unstable();
+        assert_eq!(results, [("a", "from_a"), ("dup", "from_mcp")], "{model}");
+    }
+}
+
+#[test]
+fn repeated_call_ids_keep_supplied_order() {
+    let repeated = responses_to_chat(&items_request(
+        "glm-5.3",
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "x", "name": "price", "arguments": "{}"},
+            {"type": "function_call", "call_id": "y", "name": "weather", "arguments": "{}"},
+            {"type": "function_call", "call_id": "x", "name": "stock", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "x", "output": "r1"},
+            {"type": "function_call_output", "call_id": "y", "output": "r2"},
+            {"type": "function_call_output", "call_id": "x", "output": "r3"}
+        ]),
+    ))
+    .expect("repeated call ids convert");
+    assert_eq!(
+        tool_id_and_text(&repeated.messages),
+        [("x", "r1"), ("y", "r2"), ("x", "r3")]
+    );
+}
+
+#[test]
+fn unknown_result_id_keeps_supplied_order() {
+    let unknown = responses_to_chat(&items_request(
+        "kimi-k3",
+        serde_json::json!([
+            {"type": "message", "role": "user", "content": "Hi"},
+            {"type": "function_call", "call_id": "a", "name": "price", "arguments": "{}"},
+            {"type": "function_call", "call_id": "b", "name": "weather", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "stale", "output": "r_stale"},
+            {"type": "function_call_output", "call_id": "b", "output": "r_b"}
+        ]),
+    ))
+    .expect("unknown result id under kimi converts unchanged");
+    assert_eq!(
+        tool_id_and_text(&unknown.messages),
+        [("stale", "r_stale"), ("b", "r_b")]
+    );
+}
+
+#[test]
+fn empty_reasoning_items_after_completed_tool_run_stay_linear() {
+    let build = |empty_reasoning_count: usize| {
+        let mut items =
+            vec![serde_json::json!({"type": "message", "role": "user", "content": "Hi"})];
+        for index in 0..200 {
+            items.push(serde_json::json!({
+                "type": "function_call", "call_id": format!("c{index}"), "name": "f", "arguments": "{}"
+            }));
+        }
+        for index in 0..200 {
+            items.push(serde_json::json!({
+                "type": "function_call_output", "call_id": format!("c{index}"), "output": "ok"
+            }));
+        }
+        for index in 0..empty_reasoning_count {
+            items.push(serde_json::json!({
+                "type": "reasoning", "id": format!("rs_{index}"), "summary": [], "content": []
+            }));
+        }
+        items_request("deepseek-v3.2", serde_json::Value::Array(items))
+    };
+    let baseline_req = build(0);
+    let padded_req = build(200);
+    let baseline_chat = responses_to_chat(&baseline_req).expect("baseline converts");
+    let padded_chat = responses_to_chat(&padded_req).expect("padded converts");
+    assert_eq!(baseline_chat.messages.len(), padded_chat.messages.len());
+
+    #[cfg(all(
+        not(target_os = "macos"),
+        not(target_os = "windows"),
+        not(target_env = "musl")
+    ))]
+    {
+        use crate::routers::grpc::testing::bytes_allocated_during;
+        let baseline_bytes = bytes_allocated_during(|| {
+            drop(responses_to_chat(&baseline_req).expect("baseline"));
+        });
+        let padded_bytes = bytes_allocated_during(|| {
+            drop(responses_to_chat(&padded_req).expect("padded"));
+        });
+        assert!(
+            padded_bytes <= baseline_bytes + 4096,
+            "empty reasoning items must not re-allocate per run: baseline={baseline_bytes} padded={padded_bytes}"
+        );
     }
 }
 

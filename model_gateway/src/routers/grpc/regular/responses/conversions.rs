@@ -301,7 +301,8 @@ fn chat_request_over(
 }
 
 /// Defer `McpCall` results while an unanswered client call is open in the
-/// current assistant turn; flush them before tool outputs or later turns.
+/// current assistant turn; flush them behind the client's outputs so results
+/// stand in call order on templates that print no call id.
 fn fold_items(
     messages: &mut Vec<ChatMessage>,
     input_indices: &mut Vec<Option<usize>>,
@@ -317,11 +318,12 @@ fn fold_items(
             .get(start_index + offset)
             .copied()
             .flatten();
-        if !keeps_pending_results(item) {
+        let answered = matches!(messages.last(), Some(ChatMessage::Tool { .. }));
+        if !keeps_pending_results(item, answered) {
             let flushed = !pending_results.is_empty();
             messages.append(&mut pending_results);
             input_indices.append(&mut pending_indices);
-            if flushed || !continues_assistant_turn(item) {
+            if flushed || answered || !continues_assistant_turn(item) {
                 client_call_open = false;
             }
         }
@@ -340,7 +342,19 @@ fn fold_items(
     Ok(())
 }
 
-fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
+fn named_call(call_id: Option<&str>) -> Option<&str> {
+    call_id.filter(|id| !id.is_empty())
+}
+
+/// `answered`: an output of the turn stands behind its calls, so a further call is a later turn's.
+fn keeps_pending_results(item: &ResponseInputOutputItem, answered: bool) -> bool {
+    use ResponseInputOutputItem as I;
+    match item {
+        I::FunctionCallOutput { call_id, .. } => return named_call(call_id.as_deref()).is_some(),
+        I::McpCall { .. } | I::CustomToolCall { .. } if answered => return false,
+        I::FunctionToolCall { output: None, .. } if answered => return false,
+        _ => {}
+    }
     matches!(
         item,
         ResponseInputOutputItem::AdditionalTools { .. }
@@ -349,6 +363,7 @@ fn keeps_pending_results(item: &ResponseInputOutputItem) -> bool {
             | ResponseInputOutputItem::WebSearchCall { .. }
             | ResponseInputOutputItem::McpListTools { .. }
             | ResponseInputOutputItem::McpApprovalRequest { .. }
+            | ResponseInputOutputItem::CustomToolCallOutput { .. }
             | ResponseInputOutputItem::McpCall { .. }
             | ResponseInputOutputItem::FunctionToolCall { output: None, .. }
             | ResponseInputOutputItem::CustomToolCall { .. }
@@ -447,7 +462,7 @@ fn push_item(
             output,
             ..
         } => {
-            if let Some(call_id) = call_id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(call_id) = named_call(call_id.as_deref()) {
                 // Text parts join into one string; a part without text, such as an image,
                 // keeps the parts, which a chat tool message carries.
                 let content = match output {
