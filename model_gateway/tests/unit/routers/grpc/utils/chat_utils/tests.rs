@@ -2027,9 +2027,7 @@ fn thinking_enabled_beats_reasoning_effort_none() {
     assert_eq!(resolved_template_thinking(&request), Some(false));
 }
 
-#[test]
-fn qwen4_chat_translates_bare_efforts_and_keeps_explicit_thinking_toggle() {
-    const QWEN4: &str = "\
+pub(crate) const QWEN4_TEMPLATE: &str = "\
 {%- set enable_thinking = enable_thinking | default(none) -%}\
 {%- set reasoning_effort = reasoning_effort | default(none) -%}\
 {%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
@@ -2044,9 +2042,15 @@ fn qwen4_chat_translates_bare_efforts_and_keeps_explicit_thinking_toggle() {
 {%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
 {%- set effort = 'off' -%}\
 {%- endif -%}effort={{ effort }}:<think>{% if effort == 'off' %}</think>{% endif %}";
+
+#[test]
+fn qwen4_chat_translates_bare_efforts_and_keeps_explicit_thinking_toggle() {
+    use crate::routers::grpc::utils::chat_reasoning_starts_in_rendered_prefill;
     let mut tokenizer =
         llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
-    tokenizer.set_chat_template(QWEN4.to_string()).unwrap();
+    tokenizer
+        .set_chat_template(QWEN4_TEMPLATE.to_string())
+        .unwrap();
 
     for (body, expected) in [
         (
@@ -2073,7 +2077,14 @@ fn qwen4_chat_translates_bare_efforts_and_keeps_explicit_thinking_toggle() {
         let req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
         let res = process_chat_messages(&req, &tokenizer, None);
         match expected {
-            Some(want) => assert_eq!(res.unwrap().text, want),
+            Some(want) => {
+                assert_eq!(res.unwrap().text, want);
+                assert_eq!(
+                    chat_reasoning_starts_in_rendered_prefill(&req, true, false, &tokenizer),
+                    !want.ends_with("</think>"),
+                    "{want}"
+                );
+            }
             None => assert!(res.is_err(), "{res:?}"),
         }
     }

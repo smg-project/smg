@@ -978,7 +978,7 @@ fn clamped_effort(effort: &str) -> Option<&'static str> {
     Some(tier.as_str())
 }
 
-/// The thinking preference the prompt is rendered with: the typed toggle,
+/// The thinking preference when no native off effort words apply: the typed toggle,
 /// else the effective effort as the request's provider profile reads it
 /// (`ChatCompletionRequest::template_thinking_for`, with the profile the
 /// preparation stage derived once for the request).
@@ -2735,6 +2735,7 @@ fn prepare_chat_template(
         tools,
         forced_calls: forced_calls.flatten(),
         kwargs,
+        // Render-side twin of `native_effort_thinking`: native off words own the effort switch.
         thinking: if tokenizer.native_reasoning_effort_off_values().is_empty() {
             resolve_template_thinking(request, provider)
         } else {
@@ -2949,6 +2950,8 @@ pub(crate) fn parse_finish_reason(
     }
 }
 
+#[cfg(test)]
+pub(crate) use tests::QWEN4_TEMPLATE;
 #[cfg(test)]
 pub(crate) use tests::{prompt_ids, tekken_with_string_template, ONE_CALL_TEMPLATE, PERMIT_CASES};
 

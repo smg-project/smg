@@ -1674,23 +1674,25 @@ fn jinja(template: &str) -> llm_tokenizer::TiktokenTokenizer {
 
 #[test]
 fn qwen4_messages_preserves_explicit_between_tools_and_disabled_toggles() {
-    const QWEN4: &str = "\
-{%- set enable_thinking = enable_thinking | default(none) -%}\
-{%- set reasoning_effort = reasoning_effort | default(none) -%}\
-{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
-{{- raise_exception('bad effort ' ~ reasoning_effort) -}}\
-{%- endif -%}\
-{%- if enable_thinking is none -%}\
-{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
-{%- elif enable_thinking -%}\
-{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
-{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
-{%- else -%}\
-{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
-{%- set effort = 'off' -%}\
-{%- endif -%}effort={{ effort }}:<think>{% if effort == 'off' %}</think>{% endif %}";
-    let tokenizer = jinja(QWEN4);
+    use crate::routers::grpc::utils::messages_reasoning_starts_in_prefill;
+    let tokenizer = jinja(chat_utils::QWEN4_TEMPLATE);
     for (body, expected) in [
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "minimal"}
+            }),
+            Some("effort=low:<think>"),
+        ),
+        (
+            json!({
+                "model": "qwen4", "max_tokens": 16,
+                "messages": [{"role": "user", "content": "hi"}],
+                "output_config": {"effort": "none"}
+            }),
+            Some("effort=off:<think></think>"),
+        ),
         (
             json!({
                 "model": "qwen4", "max_tokens": 16,
@@ -1737,7 +1739,14 @@ fn qwen4_messages_preserves_explicit_between_tools_and_disabled_toggles() {
             ProviderProfile::Generic,
         );
         match expected {
-            Some(want) => assert_eq!(res.unwrap().0.text, want),
+            Some(want) => {
+                assert_eq!(res.unwrap().0.text, want);
+                assert_eq!(
+                    messages_reasoning_starts_in_prefill(&req, true, false, &tokenizer),
+                    !want.ends_with("</think>"),
+                    "{want}"
+                );
+            }
             None => assert!(res.is_err(), "{res:?}"),
         }
     }
