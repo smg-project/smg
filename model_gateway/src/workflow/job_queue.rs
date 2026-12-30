@@ -257,8 +257,8 @@ enum CleanupRemoval {
     Behind,
 }
 
-/// Returns how many registrations the `DELETE` ended. Two cases count as one: a mark left for a
-/// job that has not saved its state yet, and a mark that is gone when the second listing finds
+/// Returns how many registrations the `DELETE` ended (non-`POST` jobs leave marks to removal).
+/// Counts one for a mark left for an unstarted job, or a mark gone when the second listing finds
 /// that the id no longer names the URL. `None` when a listing finds that and no job took this
 /// `DELETE`'s mark: the id was released while the `DELETE` waited, and the registrations at the
 /// URL now are another id's.
@@ -280,7 +280,7 @@ pub(crate) async fn cancel_registration(
         return Ok(Some(cancelled));
     }
     // The job may have saved its state since the listing above: a second listing catches that, and
-    // the job's own read after its save catches the rest.
+    // a POST's own read after its save catches the rest; non-POST jobs leave it to removal.
     queue.set_cancel_mark(worker_id);
     cancel_registration_marked(queue, &context, worker_url, worker_id).await
 }
@@ -293,7 +293,7 @@ async fn cancel_registration_marked(
     worker_id: &WorkerId,
 ) -> Result<Option<usize>, String> {
     let found = cancel_registration_states(context, worker_url, worker_id).await;
-    // The mark stays for the job when this listing ended nothing and the job is still to start.
+    // The mark stays while AddWorker holds the URL; a non-POST ignores it and removal clears it.
     if matches!(found, Ok(Some(0))) && add_worker_in_flight(queue, worker_url) {
         return Ok(Some(1));
     }
@@ -345,6 +345,9 @@ async fn cancel_registration_states(
         if state.context.data.config.url != worker_url {
             continue;
         }
+        if state.context.data.asker != WorkerJobAsker::Api {
+            continue;
+        }
         if !matches!(
             state.context.data.registration_mode,
             WorkerRegistrationMode::CreateOnly
@@ -380,6 +383,7 @@ fn own_mark_id(job: &Job, registry: &WorkerRegistry) -> Option<WorkerId> {
         Job::AddWorker {
             config,
             registration_mode: WorkerRegistrationMode::CreateOnly,
+            asker: WorkerJobAsker::Api,
             ..
         } => registry.get_id_by_url_or_reservation(&config.url),
         _ => None,
@@ -535,6 +539,7 @@ impl JobHost for AppContext {
         if let Job::AddWorker {
             config,
             registration_mode: WorkerRegistrationMode::CreateOnly,
+            asker: WorkerJobAsker::Api,
             ..
         } = job
         {
@@ -684,12 +689,8 @@ impl JobHost for AppContext {
                                 failure
                             }
                         } else {
-                            let asker = if state.status == WorkflowStatus::Cancelled {
-                                WorkerJobAsker::Api
-                            } else {
-                                asker.clone()
-                            };
-                            match queue_removal(context, &config.url, entries, asker).await {
+                            match queue_removal(context, &config.url, entries, asker.clone()).await
+                            {
                                 Ok(CleanupRemoval::Queued) => format!(
                                     "{failure}; its workers were registered and leave through \
                                     a queued removal"
@@ -785,14 +786,17 @@ impl JobHost for AppContext {
                     .worker_removal
                     .wait_for_completion(instance_id, &Job::workflow_label(url), removal_wait())
                     .await;
-                // The registrations that it waited for have ended. A mark of an id that is still
-                // bound goes alone: a failure is kept only as its id goes back. With no worker left
-                // at the URL, the id names nothing.
+                // The registrations it waited for have ended, so each None-pinned mark goes, bound
+                // or not. With no worker left at the URL, the id names nothing.
                 let registry = &context.worker_registry;
+                let marks = run.cancelled_before_start;
+                let pins = expected_revisions.as_ref().filter(|_| !marks.is_empty());
+                for (id, _) in pins.into_iter().flatten().filter(|(_, r)| r.is_none()) {
+                    marks.remove(&WorkerId::from_string(id.clone()));
+                }
                 let pin = |id: &WorkerId| expected_revisions.as_ref()?.get(id.as_str()).copied();
                 let named = registry.get_id_by_url_or_reservation(url);
                 if let Some(id) = named.filter(|id| pin(id) == Some(None)) {
-                    run.cancelled_before_start.remove(&id);
                     if find_workers_by_url(registry, url).is_empty() {
                         registry.release_reservation_if_id(url, &id);
                     }

@@ -1955,6 +1955,40 @@ fn external_readiness_generation_tracks_external_readiness_edges_only() {
 }
 
 #[test]
+fn a_proxy_that_names_no_provider_moves_the_readiness_of_its_declared_cards_provider() {
+    let of = |provider: Option<ProviderType>| {
+        ExternalReadinessScope::new(None, None, false, |p| p == provider.as_ref(), false)
+    };
+    let declared = || {
+        let card = ModelCard::new("claude-x").with_provider(ProviderType::Anthropic);
+        crate::test_support::BasicWorkerBuilder::new("http://proxy:8000")
+            .runtime_type(RuntimeType::External)
+            .label("realtime", "true")
+            .model(card)
+            .health_config(crate::test_support::no_health_check())
+    };
+    let cards = declared().build().metadata().spec.models.clone();
+    let discovered = declared().discovered_models(true);
+    let both = declared().discovered_models(true).declared_models(&cards);
+    let moved = [declared(), discovered, both].map(|proxy| {
+        let registry = WorkerRegistry::<RoutingSnapshot>::new();
+        let proxy = Arc::new(proxy.build());
+        let id = registry.register(proxy).expect("registered");
+        registry.transition_status(&id, WorkerStatus::NotReady);
+        [
+            of(None),
+            of(None).by_registered_provider(),
+            of(Some(ProviderType::Anthropic)),
+            of(Some(ProviderType::Gemini)),
+        ]
+        .map(|scope| registry.external_readiness_generation(scope))
+    });
+    let by_its_cards = [Some(1), Some(0), Some(1), Some(0)];
+    let by_none = [Some(1), Some(1), Some(0), Some(0)];
+    assert_eq!(moved, [by_its_cards, by_none, by_its_cards]);
+}
+
+#[test]
 fn cross_runtime_replacement_demoting_external_worker_bumps_token_before_publish() {
     use std::time::Duration;
 
