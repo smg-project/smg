@@ -275,6 +275,24 @@ impl Clone for NodeTenants {
     }
 }
 
+/// [`NodeTenants::tenants_of_hit`] for many: the walks have no registers left for its loops.
+#[inline(never)]
+fn holders_of_hit(
+    map: &HashMap<TenantKey, AtomicU64, TenantHashBuilder>,
+    named: &mut TenantKey,
+) -> Vec<TenantId> {
+    let before = named.clone();
+    let mut listed = [&before; MATCHED_TENANTS_CAP];
+    for (slot, key) in listed.iter_mut().zip(map.keys()) {
+        *slot = key;
+    }
+    let listed = &listed[..map.len().min(MATCHED_TENANTS_CAP)];
+    if !listed.contains(&&before) && !map.contains_key(&before) {
+        named.clone_from(listed[0]);
+    }
+    listed.iter().map(|key| Arc::clone(key)).collect()
+}
+
 impl NodeTenants {
     pub(super) fn new() -> Self {
         Self {
@@ -484,6 +502,20 @@ impl NodeTenants {
                 .take(MATCHED_TENANTS_CAP)
                 .map(|key| Arc::clone(key))
                 .collect(),
+        }
+    }
+
+    /// The tenants a hit lists and, by `named`, the one it names, as of one moment: `named` changes
+    /// where it does not hold the node and another tenant does. Empty where nobody is left.
+    #[inline(always)]
+    pub(super) fn tenants_of_hit(&self, named: &mut TenantKey) -> Vec<TenantId> {
+        match &*self.entries.read() {
+            TenantEntries::Inline(None) => Vec::new(),
+            TenantEntries::Inline(Some(entry)) => {
+                *named = entry.key.clone();
+                vec![Arc::clone(&entry.key)]
+            }
+            TenantEntries::Many(map) => holders_of_hit(map, named),
         }
     }
 
@@ -958,6 +990,8 @@ pub trait MatchResult {
 /// Candidate cap for a match result's `matched_tenants`: enough for pressure selection to
 /// discriminate, small enough to bound the per-match allocation.
 pub const MATCHED_TENANTS_CAP: usize = 8;
+
+pub(super) const MAX_HIT_RETRIES: usize = 64;
 
 #[cfg(test)]
 #[path = "../tests/unit/common/tests.rs"]

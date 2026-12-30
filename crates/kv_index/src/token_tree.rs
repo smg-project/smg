@@ -22,7 +22,7 @@ use super::{
     common::{
         acquire_leaf_state, ensure_root_rows, intern_tenant, EvictGuard, MatchResult, NodeTenants,
         SizeKey, SizeMap, TenantBitset, TenantEntry, TenantHashBuilder, TenantId, TenantKey,
-        FIRST_STAMP,
+        FIRST_STAMP, MAX_HIT_RETRIES,
     },
     RadixTree,
 };
@@ -745,6 +745,7 @@ pub struct PrefixMatchResult {
     pub tenant: TenantId,
     pub matched_token_count: usize,
     pub input_token_count: usize,
+    /// At most `MATCHED_TENANTS_CAP` that hold the matched prefix. Empty when nothing matched.
     pub matched_tenants: Vec<TenantId>,
 }
 
@@ -879,8 +880,11 @@ impl Node {
         Some(tenant)
     }
 
-    fn matched_tenants(&self) -> Vec<TenantId> {
-        self.tenant_last_access_time.matched_tenants()
+    #[inline(always)]
+    fn matched_tenants(&self, named: &mut TenantKey) -> Vec<TenantId> {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
+        self.tenant_last_access_time.tenants_of_hit(named)
     }
 
     #[inline(never)]
@@ -919,6 +923,8 @@ impl Node {
 
     /// For a match that ends inside this edge: no stamp, as the unused rest would share it.
     fn tenant_of_part(&self, track_lfu: bool) -> Option<TenantKey> {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
         let tenant = self.get_any_tenant()?;
         if track_lfu {
             self.hit_count.fetch_add(1, Ordering::Relaxed);
@@ -929,7 +935,10 @@ impl Node {
     /// A returned tenant is always one this call stamped, picked and stamped under the same
     /// `NodeTenants` read guard; `None` when unowned, and a match never re-attaches an evicted
     /// tenant.
+    #[inline(always)]
     fn touch_any_tenant(&self, ts: u64, track_lfu: bool) -> Option<TenantKey> {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
         let cached = self.last_tenant.read().clone();
         let mut missed = false;
         let tenant = cached
@@ -1126,7 +1135,7 @@ impl TokenTree {
         path_hash: u64,
         stamp: Option<u64>,
     ) {
-        self.insert_tokens_stamped(tokens, tenant, Naming::UnlessNamed(path_hash), stamp);
+        self.insert_tokens_stamped(tokens, tenant, Naming::UnlessNamed(path_hash), stamp, || {});
     }
 
     /// `false` when no live node carries the hash (evicted or never held); the caller then asks a
@@ -1244,7 +1253,7 @@ impl TokenTree {
     }
 
     fn insert_tokens_hashed(&self, tokens: &[TokenId], tenant: &str, naming: Naming) {
-        self.insert_tokens_stamped(tokens, tenant, naming, None);
+        self.insert_tokens_stamped(tokens, tenant, naming, None, || {});
     }
 
     fn insert_tokens_stamped(
@@ -1253,6 +1262,7 @@ impl TokenTree {
         tenant: &str,
         naming: Naming,
         stamp: Option<u64>,
+        before_record: impl FnOnce(),
     ) {
         let page_size = self.page_size;
         let aligned_len = align_to_page(tokens.len(), page_size);
@@ -1281,6 +1291,7 @@ impl TokenTree {
             page_size,
         );
 
+        before_record();
         if let Some(end) = ends_at {
             self.record(&end, naming);
         }
@@ -1622,14 +1633,45 @@ impl TokenTree {
             };
         }
         let tokens = &tokens[..aligned_len];
+        let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
+        self.match_prefix_once(tokens, input_token_count, track_lfu)
+            .unwrap_or_else(|| self.match_prefix_retry(tokens, input_token_count))
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn match_prefix_retry(
+        &self,
+        tokens: &[TokenId],
+        input_token_count: usize,
+    ) -> PrefixMatchResult {
+        for _ in 0..MAX_HIT_RETRIES {
+            if let Some(result) = self.match_prefix_once(tokens, input_token_count, false) {
+                return result;
+            }
+            std::hint::spin_loop();
+        }
+        PrefixMatchResult {
+            tenant: intern_tenant("empty").into(),
+            matched_token_count: 0,
+            input_token_count,
+            matched_tenants: Vec::new(),
+        }
+    }
+
+    fn match_prefix_once(
+        &self,
+        tokens: &[TokenId],
+        input_token_count: usize,
+        track_lfu: bool,
+    ) -> Option<PrefixMatchResult> {
+        let page_size = self.page_size;
         let mut matched_tokens = 0;
         let mut last_tenant: Option<TenantKey> = None;
         let mut last_match_node: Option<NodeRef> = None;
+        let mut last_partial = false;
         let mut remaining = tokens;
         let mut current = Arc::clone(&self.root);
-
-        let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
 
         enum MatchStep {
             Done,
@@ -1711,6 +1753,7 @@ impl TokenTree {
                     if let Some(t) = tenant {
                         last_tenant = Some(t);
                         last_match_node = Some(node);
+                        last_partial = true;
                     }
                     break;
                 }
@@ -1730,14 +1773,23 @@ impl TokenTree {
             }
         }
 
-        PrefixMatchResult {
+        let mut matched_tenants = Vec::new();
+        if let (Some(node), Some(named)) = (last_match_node, &mut last_tenant) {
+            let walked = named.clone();
+            matched_tenants = node.matched_tenants(named);
+            if matched_tenants.is_empty() {
+                return None;
+            }
+            if !last_partial && *named != walked {
+                node.touch_existing_tenant(named, next_timestamp(), false);
+            }
+        }
+        Some(PrefixMatchResult {
             tenant: last_tenant.unwrap_or_else(|| intern_tenant("empty")).into(),
             matched_token_count: matched_tokens,
             input_token_count,
-            matched_tenants: last_match_node
-                .map(|node| node.matched_tenants())
-                .unwrap_or_default(),
-        }
+            matched_tenants,
+        })
     }
 
     /// Matches `tokens` and inserts them for `tenant` in one walk down the tree.
@@ -1835,9 +1887,9 @@ impl TokenTree {
         let mut remaining = tokens;
         let mut path: Vec<ReplayStep> = Vec::with_capacity(16);
         let mut current: Option<usize> = None;
-        let mut last_full: Option<usize> = None;
+        // How many steps of the path, from its start, have a tenant.
+        let mut held = 0usize;
         let mut partial: Option<(NodeRef, TenantKey)> = None;
-        let mut match_frozen = false;
 
         enum MatchStep {
             Stop,
@@ -1882,29 +1934,20 @@ impl TokenTree {
                         drop(child_tokens);
                         MatchStep::Stop
                     } else if match_len < child_tokens.len() {
+                        // Under the guard: a split must not come between the match and its tenant.
+                        let tenant = (held == path.len()).then(|| child.tenant_of_part(track_lfu));
                         drop(child_tokens);
-                        if !match_frozen {
-                            if let Some(t) = child.tenant_of_part(track_lfu) {
-                                matched_tokens += match_len;
-                                partial = Some((child, t));
-                            }
-                            match_frozen = true;
+                        if let Some(t) = tenant.flatten() {
+                            matched_tokens += match_len;
+                            partial = Some((child, t));
                         }
                         MatchStep::Stop
                     } else {
-                        drop(child_tokens);
                         let mut tenant = None;
-                        if !match_frozen {
-                            match child.touch_any_tenant(ts, track_lfu) {
-                                None => {
-                                    match_frozen = true;
-                                }
-                                Some(t) => {
-                                    matched_tokens += match_len;
-                                    tenant = Some(t);
-                                }
-                            }
+                        if held == path.len() {
+                            tenant = child.touch_any_tenant(ts, track_lfu);
                         }
+                        drop(child_tokens);
                         MatchStep::Continue {
                             next: child,
                             advance: match_len,
@@ -1923,7 +1966,8 @@ impl TokenTree {
                     tenant,
                 } => {
                     if tenant.is_some() {
-                        last_full = Some(path.len());
+                        matched_tokens += advance;
+                        held = path.len() + 1;
                     }
                     path.push(ReplayStep {
                         node: next,
@@ -1936,11 +1980,31 @@ impl TokenTree {
             }
         }
 
-        let (matched_key, matched_tenants) = match (&partial, last_full) {
-            (Some((node, t)), _) => (Some(TenantKey::clone(t)), node.matched_tenants()),
-            (None, Some(i)) => (path[i].stamped.clone(), path[i].node.matched_tenants()),
-            (None, None) => (None, Vec::new()),
+        let mut matched_key = None;
+        let mut matched_tenants = Vec::new();
+        let last = match &partial {
+            Some((node, t)) => Some((node, t)),
+            None => path[..held]
+                .last()
+                .and_then(|step| Some((&step.node, step.stamped.as_ref()?))),
         };
+        if let Some((node, t)) = last {
+            let mut named = t.clone();
+            matched_tenants = node.matched_tenants(&mut named);
+            if matched_tenants.is_empty() {
+                return self.retry_match_and_insert(
+                    tokens,
+                    input_token_count,
+                    path_hash,
+                    select,
+                    before_record,
+                );
+            }
+            if partial.is_none() && named != *t {
+                node.touch_existing_tenant(&named, ts, false);
+            }
+            matched_key = Some(named);
+        }
         let tenant = match &matched_key {
             Some(k) => Arc::clone(k),
             None => intern_tenant("empty").into(),
@@ -2054,6 +2118,24 @@ impl TokenTree {
             self.record_hash(end, path_hash);
         }
 
+        result
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retry_match_and_insert<'t>(
+        &self,
+        tokens: &[TokenId],
+        input_token_count: usize,
+        path_hash: Option<u64>,
+        select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
+        before_record: impl FnOnce(),
+    ) -> PrefixMatchResult {
+        let result = self.match_prefix_retry(tokens, input_token_count);
+        if let Some(tenant) = select(&result) {
+            let naming = path_hash.map_or(Naming::None, Naming::Newest);
+            self.insert_tokens_stamped(tokens, tenant, naming, None, before_record);
+        }
         result
     }
 

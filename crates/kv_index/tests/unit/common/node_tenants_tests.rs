@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use super::super::{intern_tenant, NodeTenants, TenantHashBuilder, TenantId, TENANT_ROW_WRITES};
+use super::super::{
+    intern_tenant, NodeTenants, TenantHashBuilder, TenantId, MATCHED_TENANTS_CAP, TENANT_ROW_WRITES,
+};
 
 #[test]
 fn node_tenants_finds_a_key_by_handle_and_by_name() {
@@ -315,6 +317,24 @@ fn promotion_demotion_preserves_stamps_and_single_visibility() {
     assert!(reader_checks.load(Ordering::Acquire) >= min_work);
     assert!(upserter_checks.load(Ordering::Acquire) >= min_work);
     assert!(map.get(&t0).expect("t0 final") >= rounds);
+}
+
+#[test]
+fn a_hit_names_the_tenant_it_came_with_while_that_one_holds_the_node() {
+    let key = |i: usize| intern_tenant(&format!("nt-of-hit-{i}"));
+    for count in [1, 2, MATCHED_TENANTS_CAP, 3 * MATCHED_TENANTS_CAP] {
+        let map = NodeTenants::new();
+        for i in 0..count {
+            map.insert(key(i), 1);
+        }
+        for i in 0..=count {
+            let mut named = key(i);
+            let listed = map.tenants_of_hit(&mut named);
+            assert_eq!(listed.len(), count.min(MATCHED_TENANTS_CAP));
+            assert!(map.contains_key(&named), "{named} of {count}");
+            assert!(i == count || named == key(i), "{named} for {i} of {count}");
+        }
+    }
 }
 
 #[test]
