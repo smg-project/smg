@@ -623,11 +623,24 @@ It is read from the engine at each scrape.
 
 ### Copies of a shadow
 
-`smg_mirror_dropped_total{binding,reason}` counts requests whose copy a gateway did not send, or whose copy ended early, under a binding's [`shadow`](policy-spec.md#a-shadow).
-A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
+Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow) on streamed requests, by `model`, `binding` and `side` (`live` or `shadow`).
+Both sides are recorded only for streamed requests whose copy was sent.
+`binding` is the binding's position in the policy spec from 0, and `15` stands for every binding from the sixteenth on.
 
-`binding` is the binding's position in the policy spec from 0.
-`15` stands for every binding from the sixteenth on.
+| Series | What it holds |
+|---|---|
+| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for copied streamed requests, where `outcome` is `ok`, `error` or `cut`. |
+| `smg_mirror_first_token_seconds{model,binding,side}` | Time to first token of clean streamed answers, on the fine first-token buckets. |
+| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean streamed answers, from each side's send. |
+
+When the live client leaves before its first send ends, the copy is cut too, and both sides count `cut` with no time.
+That holds even where the copy finished first.
+A copy cut by a worker change counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
+Non-streamed (collected) requests are still copied and cut with the client, but are not recorded in these three series (#15050).
+
+`smg_mirror_dropped_total{binding,reason}` counts copies the gateway did not send or ended early from a worker error or replacement.
+Client disconnects are not counted here: one after a streamed copy was sent counts `cut` above, and any other is not counted.
+A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
 
 | `reason` | What happened |
 |---|---|

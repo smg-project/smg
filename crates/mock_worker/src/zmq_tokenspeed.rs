@@ -30,8 +30,8 @@ use crate::{
     drain::InFlight,
     kv_zmq,
     zmq::{
-        close_kv, output_counts, register_live_rank, retire_live_rank, wait_dead, OutputCounts,
-        DIAL_ROUNDS, OUTPUT_LINGER,
+        close_kv, register_live_rank, register_output_counts, retire_live_rank, wait_dead,
+        OutputCounts, DIAL_ROUNDS, OUTPUT_LINGER,
     },
 };
 
@@ -235,7 +235,7 @@ async fn serve_connected(
     mut shutdown: Pin<&mut impl Future<Output = ()>>,
 ) {
     let (mut input, mut output) = mock.split();
-    let counts = output_counts(name);
+    let counts = register_output_counts(name);
     let (out_tx, mut out_rx) = mpsc::channel::<(u64, BatchTokenIDOutSlim)>(OUTPUT_CHANNEL_CAPACITY);
     let (mut stopped, mut next_seq, mut dead, mut closed) = (false, 0u64, false, false);
     let (mut forwarders, mut inflight) = (JoinSet::new(), HashMap::<String, AbortHandle>::new());
