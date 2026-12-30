@@ -2117,11 +2117,20 @@ fn an_image_is_harmless_where_the_body_holds_all_of_them() {
             "messages",
             turn(json!([{ "type": "image", "source": source }])),
         ),
-        ("chat", turn(json!([picture(held), picture(held)]))),
+        (
+            "chat",
+            turn(json!([picture(held), picture("DATA:image;base64,AA==")])),
+        ),
     ];
     assert_second_sends(SecondSend::Harmless, both_held);
-    let one_held = turn(json!([picture(held), picture(remote)]));
-    assert_second_sends(SecondSend::Unjudged, [("chat", one_held)]);
+    let source = |kind: &str| json!([{ "type": "image", "source": { "type": "base64", "media_type": kind, "data": "AA==" } }]);
+    let not_held = [
+        ("chat", turn(json!([picture(held), picture(remote)]))),
+        ("chat", turn(json!([picture("data:video/mp4;base64,AA==")]))),
+        ("messages", turn(source("application/pdf"))),
+        ("generate", json!({ "image_data": held })),
+    ];
+    assert_second_sends(SecondSend::Unjudged, not_held);
 }
 
 #[test]

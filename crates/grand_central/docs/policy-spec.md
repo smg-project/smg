@@ -2789,7 +2789,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 - **Text:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
 
-- **Images that the body holds:** as base64, or as a `data:` URL.
+- **Images that the body holds, in chat and `/v1/messages`:** as base64 with an `image/` type, or as a `data:image/` URL.
   Many are larger than `--max-buffered-request-bytes` lets a copied body be, 1 MiB by default: raise it for them.
 
 - **Tools that the client runs:** a chat tool of the type `function`, and a tool of `/v1/messages` that is `custom` or has no type.
@@ -2800,7 +2800,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - **Nothing else is copied**, and each such request counts as `unjudged` in [`smg_mirror_dropped_total`](metrics.md#copies-of-a-shadow).
   Read that counter first: it says how much of the traffic the second set does not see.
 
-- Requests with other media get no copy yet: an image named by any other URL or by an id, and any clip or document.
+- Requests with other media get no copy yet: an image named by any other URL or by an id, an image of `/generate`, and any clip or document.
   The second server would fetch a URL once more, and may not hold the file behind an id.
 
 - **An agent that uses the server's own tools is not mirrored.**
