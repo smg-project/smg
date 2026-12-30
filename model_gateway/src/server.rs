@@ -1782,31 +1782,44 @@ fn attach_edge_layers<S>(
 where
     S: Clone + Send + Sync + 'static,
 {
-    app.fallback(sink_handler)
-        .method_not_allowed_fallback(method_not_allowed_handler)
-        // The Messages envelope sits outside the body-size limit so an over-limit refusal still
-        // leaves in it; the shutdown notice sits inside the envelope and the log.
-        .layer(
+    let inner = tower::ServiceBuilder::new()
+        .layer(middleware::RequestIdLayer::new(request_id_headers))
+        .layer(middleware::HttpMetricsLayer::new(Arc::clone(
+            &inflight_tracker,
+        )))
+        .layer(tower::util::MapResponseLayer::new(
+            middleware::debug_headers(debug_headers),
+        ))
+        .layer(middleware::create_logging_layer(access_log_fields))
+        .layer(tower::util::MapResponseLayer::new(
+            middleware::trace_context_on_response,
+        ))
+        .layer(middleware::MessagesErrorEnvelopeLayer)
+        .layer(middleware::shutdown_notice::ShutdownNoticeLayer::new(
+            Arc::clone(&inflight_tracker),
+        ))
+        .layer(middleware::RequestBodyLimitLayer::new(max_payload_size))
+        .layer(axum::extract::DefaultBodyLimit::max(max_payload_size));
+    let close_on_drain = middleware::shutdown_notice::CloseOnDrainLayer::new(inflight_tracker);
+    // The Messages envelope sits outside the body-size limit so an over-limit refusal still
+    // leaves in it; the shutdown notice sits inside the envelope and the log, while the
+    // connection-close rule sits outside CORS so draining preflights close too.
+    let app = app
+        .fallback(sink_handler)
+        .method_not_allowed_fallback(method_not_allowed_handler);
+    match create_cors_layer(cors_allowed_origins) {
+        Some(cors) => app.layer(
             tower::ServiceBuilder::new()
-                .layer(middleware::RequestIdLayer::new(request_id_headers))
-                .layer(middleware::HttpMetricsLayer::new(Arc::clone(
-                    &inflight_tracker,
-                )))
-                .layer(tower::util::MapResponseLayer::new(
-                    middleware::debug_headers(debug_headers),
-                ))
-                .layer(middleware::create_logging_layer(access_log_fields))
-                .layer(tower::util::MapResponseLayer::new(
-                    middleware::trace_context_on_response,
-                ))
-                .layer(middleware::MessagesErrorEnvelopeLayer)
-                .layer(middleware::shutdown_notice::ShutdownNoticeLayer::new(
-                    inflight_tracker,
-                ))
-                .layer(middleware::RequestBodyLimitLayer::new(max_payload_size))
-                .layer(axum::extract::DefaultBodyLimit::max(max_payload_size)),
-        )
-        .layer_if_some(create_cors_layer(cors_allowed_origins))
+                .layer(close_on_drain)
+                .layer(cors)
+                .layer(inner),
+        ),
+        None => app.layer(
+            tower::ServiceBuilder::new()
+                .layer(close_on_drain)
+                .layer(inner),
+        ),
+    }
 }
 
 /// Dropping a bare `AbortHandle` does not stop its task; the guard aborts on drop so an early
@@ -3752,6 +3765,14 @@ mod graceful_shutdown_tests {
         );
         let response = response.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(http::header::CONNECTION)
+                .map(http::HeaderValue::as_bytes),
+            Some(b"close".as_slice()),
+            "an HTTP/1 shutdown 503 closes the connection"
+        );
         let body = axum::body::to_bytes(response.into_body(), 1024)
             .await
             .unwrap();
@@ -3791,6 +3812,14 @@ mod graceful_shutdown_tests {
         assert_eq!(
             response
                 .headers()
+                .get(http::header::CONNECTION)
+                .map(http::HeaderValue::as_bytes),
+            Some(b"close".as_slice()),
+            "an HTTP/1 shutdown 503 closes the connection"
+        );
+        assert_eq!(
+            response
+                .headers()
                 .get("x-smg-error-code")
                 .map(http::HeaderValue::as_bytes),
             Some(SERVER_SHUTTING_DOWN_CODE.as_bytes()),
@@ -3802,6 +3831,72 @@ mod graceful_shutdown_tests {
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["error"]["type"], "overloaded_error", "{body}");
         assert!(body["error"].get("code").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_draining_cors_preflight_closes_its_http1_connection() {
+        use axum::{body::Body, http::StatusCode, routing::post, Router};
+        use tower::ServiceExt;
+
+        use crate::middleware;
+
+        let tracker = InFlightRequestTracker::new();
+        let app = super::attach_edge_layers(
+            Router::new().route("/v1/chat/completions", post(|| async { StatusCode::OK })),
+            1024,
+            Arc::clone(&tracker),
+            vec![],
+            vec!["https://client.example".into()],
+            middleware::AccessLogFields::NONE,
+            false,
+        );
+        let preflight = |version: http::Version| {
+            http::Request::builder()
+                .version(version)
+                .method(http::Method::OPTIONS)
+                .uri("/v1/chat/completions")
+                .header(http::header::ORIGIN, "https://client.example")
+                .header(http::header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let before = app
+            .clone()
+            .oneshot(preflight(http::Version::HTTP_11))
+            .await
+            .unwrap();
+        assert!(before.status().is_success());
+        assert_eq!(
+            before
+                .headers()
+                .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&http::HeaderValue::from_static("https://client.example"))
+        );
+        assert_eq!(before.headers().get(http::header::CONNECTION), None);
+
+        tracker.begin_drain();
+
+        let during_h1 = app
+            .clone()
+            .oneshot(preflight(http::Version::HTTP_11))
+            .await
+            .unwrap();
+        assert!(during_h1.status().is_success());
+        assert_eq!(
+            during_h1
+                .headers()
+                .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(&http::HeaderValue::from_static("https://client.example"))
+        );
+        assert_eq!(
+            during_h1.headers().get(http::header::CONNECTION),
+            Some(&http::HeaderValue::from_static("close"))
+        );
+
+        let during_h2 = app.oneshot(preflight(http::Version::HTTP_2)).await.unwrap();
+        assert!(during_h2.status().is_success());
+        assert_eq!(during_h2.headers().get(http::header::CONNECTION), None);
     }
 
     #[tokio::test(start_paused = true)]
