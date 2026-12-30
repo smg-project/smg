@@ -2231,6 +2231,31 @@ async fn prepare_mesh_server(
     Ok(Some(prepared))
 }
 
+/// Builds the multi-threaded Tokio runtime, sizing its worker threads from `worker_threads` or
+/// Tokio's container-aware default when unset.
+pub fn build_runtime(worker_threads: Option<usize>) -> Result<tokio::runtime::Runtime, String> {
+    if worker_threads == Some(0) {
+        return Err("runtime_worker_threads must be at least 1".to_string());
+    }
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if let Some(n) = worker_threads {
+        builder.worker_threads(n);
+    }
+    builder.enable_all().build().map_err(|err| {
+        let sizing = worker_threads.map_or(String::new(), |n| format!(" with {n} worker threads"));
+        let hint = matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory
+        )
+        .then_some(
+            "; set --runtime-worker-threads (or --router-runtime-worker-threads for smg serve) \
+             lower or raise the host's thread limit",
+        )
+        .unwrap_or("");
+        format!("failed to start the async runtime{sizing}: {err}{hint}")
+    })
+}
+
 /// Run the gateway on `runtime` with no extension of a host.
 pub fn run(
     runtime: &tokio::runtime::Runtime,
