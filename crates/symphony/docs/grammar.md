@@ -224,12 +224,13 @@ the grammar cannot start with it, cannot do so when the tag begins with the newl
 checkpoint's tokenizer joins the close to the line breaks after it (Ripple's `</think>\n\n` encodes
 as `</`, `think`, `>\n\n`), an engine whose reasoning parser ends the thought on that token starts
 the grammar behind the line breaks; for such a table (`Format::thought_close_joins_after`), that
-text is optional on `AfterReasoning`, `Unknown` and `Either`, and stays required on `FirstToken`.
-Where the prompt leaves the thought closed and the engine starts the grammar at the first token, or
-does not
-say where (the grammar may then start at the turn's own start, where nothing stands after a close),
-such a table's tag is still the calls at once (the thought is not admitted before them: the shape
-MiniMax M3's bare-close row gives is the one that would). Where the prompt closed the thought itself
+text is optional on `AfterReasoning` and for owed calls on `Unknown` and `Either`, `auto` on
+`Unknown` and `Either` drops the free-text prefix so a call opener cannot split across an empty
+seam, and `FirstToken` stays required. Where the prompt leaves the thought closed and the engine
+starts the grammar at the first token, or does not say where (the grammar may then start at the
+turn's own start, where nothing stands after a close), such a table's tag is still the calls at
+once (the thought is not admitted before them: the shape MiniMax M3's bare-close row gives is the
+one that would). Where the prompt closed the thought itself
 and wrote the template's text after it (a request with thinking switched off: Qwen3's
 `<think>\n\n</think>\n\n`), the tag owes that text on no start, or it would write the newlines a
 second time; the gateway reads it from the rendered prompt as it reads `reasoning_open`

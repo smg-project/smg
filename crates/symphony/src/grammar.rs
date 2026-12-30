@@ -943,7 +943,7 @@ impl Format {
             && !options.at_least_one
             && options.reasoning_open
             && matches!(options.start, GrammarStart::Unknown | GrammarStart::Either)
-            && after.is_empty()
+            && (after.is_empty() || self.joins_thought_close_with_after())
         {
             let closes = |ways: &[WayIn<'_>]| ways.iter().any(|way| way.close.is_some());
             match block_ways.as_deref() {
@@ -2564,7 +2564,6 @@ mod tests {
                         "longcat",
                         "qwen3",
                         "qwen3_tagged",
-                        "ripple",
                         "seed_oss",
                         "zaya",
                     ],
@@ -4246,6 +4245,25 @@ mod tests {
         assert_eq!(
             gated["format"]["elements"][2],
             unknown["format"]["elements"][1]
+        );
+        let joined_gated = left
+            .clone()
+            .thought_close_joins_after()
+            .grammar_for(
+                &tools,
+                Options {
+                    at_least_one: true,
+                    reasoning_open: false,
+                    thought_closed: false,
+                    one_call: true,
+                    start: GrammarStart::AfterReasoning,
+                },
+            )
+            .expect("a tag")
+            .payload();
+        assert_eq!(
+            joined_gated["format"]["elements"][1],
+            value!({"type": "optional", "content": newline})
         );
         for start in [
             GrammarStart::Unknown,

@@ -955,6 +955,7 @@ impl Format {
             }
         }
         self.thinks_first = false;
+        self.thought_close_joins_after = false;
         self.layout = None;
         self
     }
@@ -999,6 +1000,7 @@ impl Format {
             }
         }
         self.calls = None;
+        self.thought_close_joins_after = false;
         self.layout = None;
         self
     }
@@ -1105,6 +1107,7 @@ impl Format {
             ForcedCall::List => CallSyntax::ForcedList,
         });
         self.call_id = CallId::Minted;
+        self.thought_close_joins_after = false;
         self.layout = None;
         self
     }

@@ -156,6 +156,7 @@ mod tests {
         let opt = json!({"type": "optional", "content": blank});
         for (at_least_one, one_call, passed) in [
             (false, false, &tools[..]),
+            (false, true, &tools[..]),
             (true, false, &tools[..]),
             (true, true, &tools[..1]),
         ] {
@@ -184,8 +185,12 @@ mod tests {
             for start in [GrammarStart::Unknown, GrammarStart::Either] {
                 for opening in [false, true] {
                     let prefix = tag(true, false, start, opening);
-                    let elems = prefix["elements"].as_array().expect("sequence");
-                    assert_eq!(&elems[elems.len() - 2..], &[opt.clone(), calls.clone()]);
+                    if at_least_one {
+                        let elems = prefix["elements"].as_array().expect("sequence");
+                        assert_eq!(&elems[elems.len() - 2..], &[opt.clone(), calls.clone()]);
+                    } else {
+                        assert_eq!(prefix, calls, "{start:?}");
+                    }
                 }
             }
             for opening in [false, true] {
@@ -197,6 +202,22 @@ mod tests {
             }
             assert_eq!(tag(false, true, GrammarStart::AfterReasoning, false), calls);
         }
+        assert!(!format
+            .clone()
+            .without_reasoning()
+            .joins_thought_close_with_after());
+        assert!(!format
+            .clone()
+            .without_calls()
+            .joins_thought_close_with_after());
+        assert!(!format
+            .clone()
+            .without_calls_as_written()
+            .joins_thought_close_with_after());
+        assert!(!format
+            .clone()
+            .with_forced_call(crate::ForcedCall::Arguments)
+            .joins_thought_close_with_after());
         let call = concat!(
             "<tool_call>\n",
             r#"{"name": "get_weather", "arguments": {"city": "Paris"}}"#,
