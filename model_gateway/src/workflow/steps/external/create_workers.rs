@@ -169,7 +169,8 @@ impl StepExecutor<WorkerWorkflowData> for CreateExternalWorkersStep {
         let kept_mark = standing
             .as_deref()
             .filter(|w| config.models.all() == w.metadata().spec.models.all())
-            .and_then(|w| w.metadata().spec.labels.get(DECLARED_PROVIDER_LABEL));
+            .and_then(|w| w.metadata().spec.labels.get(DECLARED_PROVIDER_LABEL))
+            .filter(|&mark| config.labels.get(DECLARED_PROVIDER_LABEL) == Some(mark));
         let provider = provider_support::provider_of(config)
             .or_else(|| openai_protocol::worker::ProviderType::from_url(&normalized_url));
 

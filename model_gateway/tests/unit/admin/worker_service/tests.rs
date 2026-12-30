@@ -1214,7 +1214,7 @@ async fn the_labels_a_read_of_a_discovered_proxy_shows_are_taken_by_put_and_patc
     use openai_protocol::worker::{ProviderType, WorkerModels};
     use smg_worker::{identity::basic::RuntimeType, labels::DECLARED_PROVIDER_LABEL};
 
-    let (_context, queue, registry, service) = service_with_live_queue(10);
+    let (_context, queue, registry, service) = service_with_live_queue(16);
     let claude = ModelCard::new("claude-x").with_provider(ProviderType::Anthropic);
     let gpt = ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI);
     let declared = WorkerModels::from(vec![claude.clone()]);
@@ -1233,12 +1233,18 @@ async fn the_labels_a_read_of_a_discovered_proxy_shows_are_taken_by_put_and_patc
     let (r0, rev0) = register("http://10.0.0.20:8000", mixed.clone(), &declared);
     let (r1, rev1) = register("http://10.0.0.21:8000", mixed.clone(), &declared);
     let (r2, rev2) = register("http://10.0.0.22:8000", mixed.clone(), &declared);
-    let (r3, rev3) = register("http://10.0.0.23:8000", mixed, &declared);
+    let (r3, rev3) = register("http://10.0.0.23:8000", mixed.clone(), &declared);
     let (r4, rev4) = register(
         "http://10.0.0.24:8000",
+        vec![claude.clone()],
+        &WorkerModels::Wildcard,
+    );
+    let (r5, rev5) = register(
+        "http://10.0.0.26:8000",
         vec![claude],
         &WorkerModels::Wildcard,
     );
+    let (r6, rev6) = register("http://10.0.0.27:8000", mixed, &declared);
     assert_eq!(
         r0.spec
             .labels
@@ -1246,38 +1252,50 @@ async fn the_labels_a_read_of_a_discovered_proxy_shows_are_taken_by_put_and_patc
             .map(String::as_str),
         Some("anthropic")
     );
+    assert_eq!(
+        r4.spec
+            .labels
+            .get(DECLARED_PROVIDER_LABEL)
+            .map(String::as_str),
+        Some("")
+    );
 
     let mut echo_put = (*r0.spec).clone();
     echo_put.priority = 25;
     let mut changed_put = (*r1.spec).clone();
     changed_put.priority = 25;
     changed_put.models = WorkerModels::from(vec![gpt]);
-    let mut forged_put = (*r4.spec).clone();
-    forged_put.priority = 25;
-    forged_put
+    let mut echo_empty_put = (*r4.spec).clone();
+    echo_empty_put.priority = 25;
+    let mut label_free_put = (*r5.spec).clone();
+    label_free_put.priority = 25;
+    label_free_put.labels.clear();
+    let mut other_mark_put = (*r6.spec).clone();
+    other_mark_put.priority = 25;
+    other_mark_put
         .labels
-        .insert(DECLARED_PROVIDER_LABEL.to_owned(), "anthropic".to_owned());
+        .insert(DECLARED_PROVIDER_LABEL.to_owned(), "openai".to_owned());
     let patch = |labels| {
         serde_json::from_value(json!({ "priority": 25, "labels": labels })).expect("an update")
     };
 
     let jobs = [
         (
-            "GET then PUT echoing mixed discovered models",
+            "PUT echoing read with standing mark",
             &r0,
             rev0,
             service.replace_worker(&r0.id, echo_put).await,
             Some(ProviderType::Anthropic),
         ),
         (
-            "GET then PUT with changed models declares anew",
+            "PUT with changed models declares anew",
             &r1,
             rev1,
             service.replace_worker(&r1.id, changed_put).await,
             Some(ProviderType::OpenAI),
         ),
         (
-            "GET then PATCH sending back read labels",
+            "PATCH sending back read labels",
             &r2,
             rev2,
             service
@@ -1295,13 +1313,28 @@ async fn the_labels_a_read_of_a_discovered_proxy_shows_are_taken_by_put_and_patc
             Some(ProviderType::Anthropic),
         ),
         (
-            "PUT on undeclared proxy echoing discovered models ignores forged mark",
+            "PUT echoing read with standing empty mark",
             &r4,
             rev4,
-            service.replace_worker(&r4.id, forged_put).await,
+            service.replace_worker(&r4.id, echo_empty_put).await,
+            None,
+        ),
+        (
+            "PUT without mark declares matching cards anew",
+            &r5,
+            rev5,
+            service.replace_worker(&r5.id, label_free_put).await,
+            Some(ProviderType::Anthropic),
+        ),
+        (
+            "PUT with another mark ignores it and declares anew",
+            &r6,
+            rev6,
+            service.replace_worker(&r6.id, other_mark_put).await,
             None,
         ),
     ];
+    let mut wrong = Vec::new();
     for (case, info, rev, answer, expected) in jobs {
         assert!(
             answer.is_ok(),
@@ -1310,8 +1343,11 @@ async fn the_labels_a_read_of_a_discovered_proxy_shows_are_taken_by_put_and_patc
         );
         let rebuilt = wait_for_rebuild(&registry, &queue, &info.spec.url, rev).await;
         assert_eq!(rebuilt.priority(), 25, "{case}");
-        assert_eq!(rebuilt.registered_provider(), expected.as_ref(), "{case}");
+        if rebuilt.registered_provider() != expected.as_ref() {
+            wrong.push((case, rebuilt.registered_provider().cloned(), expected));
+        }
     }
+    assert_eq!(wrong, []);
 }
 
 #[tokio::test]
