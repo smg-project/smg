@@ -21,8 +21,10 @@ dependencies = [
   # infra.worker imports yaml at module level (the TRT-LLM config dump)
   "pyyaml",
   "requests",
-  # fixtures.mock_answers encodes a scripted answer with the model's tokenizer.json
-  "tokenizers",
+  # fixtures.mock_answers encodes a scripted answer with the model's tokenizer.json.
+  # No lower bound: the GPU jobs install this file into the engine's environment
+  # (scripts/ci_install_e2e_deps.sh), where SGLang pins tokenizers==0.22.2.
+  "tokenizers<2",
   "tqdm",
   "uvicorn>=0.30",
   "websockets",

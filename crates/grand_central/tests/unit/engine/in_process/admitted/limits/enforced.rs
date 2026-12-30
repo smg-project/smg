@@ -1,7 +1,3 @@
-//! At the first decision, an enforced rate limit sheds over-budget requests before any load
-//! judgement. Such a refusal spends no budget. For a known budget the hint gives seconds
-//! until there is room, or zero when no retry helps.
-
 use std::num::NonZeroU32;
 
 use super::*;
@@ -50,8 +46,6 @@ fn a_limits_shed_says_its_name_and_the_hint_it_is_handed() {
     }
 }
 
-/// On refusal a `count-only` limit here records `would-refuse` if it too lacks room. With
-/// room it records no pass and creates no counter for a new tenant.
 #[test]
 fn a_request_over_a_budget_in_enforce_is_shed_under_the_limits_name() {
     let limits = json!([
@@ -71,7 +65,6 @@ fn a_request_over_a_budget_in_enforce_is_shed_under_the_limits_name() {
         limits_of(engine),
         [([2, 0, 0, 0, 0], 1), ([2, 0, 0, 0, 0], 2)]
     );
-    // At two requests per minute, the next refill takes up to 30 seconds.
     let Err(Unplaced::Shed {
         reason,
         emptied_by,
@@ -121,8 +114,6 @@ fn a_request_over_a_whole_budget_is_shed_with_no_retry_under_each_stock_profile(
     }
 }
 
-/// A full bucket holds `burst_s` seconds of budget. A larger request can incur debt if it
-/// fits the minute's budget. Beyond that budget, no retry helps regardless of burst size.
 #[test]
 fn a_request_is_judged_by_the_bucket_of_its_limits_seconds_of_burst() {
     let placing = |limit: Value| {
@@ -149,8 +140,6 @@ fn a_request_is_judged_by_the_bucket_of_its_limits_seconds_of_burst() {
     assert_eq!(place(), (Err(shed(0)), vec![([0, 1, 0, 0, 0], 1)]));
 }
 
-/// Here even a check inside a decision can refuse before building the request. The ask
-/// marked `asked_again` skips the limit and takes the next turn in the rotation.
 #[test]
 fn a_request_that_a_limit_refuses_ahead_of_its_pick_takes_no_turn() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2, "mode": "enforce" }]);
@@ -198,7 +187,7 @@ fn refused_ahead(document: &PolicySpec, first: SingleFirst) {
 fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
     let limits = json!([
         { "by": "admission", "requests_per_minute": 2, "mode": "enforce" },
-        { "by": "tenant", "tokens_per_minute": 3, "mode": "enforce" },
+        { "by": "tenant", "tokens_per_minute": 8, "mode": "enforce" },
     ]);
     let presets = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     let engine = hosted(&limiting(presets, 1, limits));
@@ -206,7 +195,7 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
     let decodes = side("decode", WorkerType::Decode, 2);
     let published = [&prefills, &decodes].map(|list| PublishedList::new(Arc::clone(list)));
     let classes = PartnerClasses::number(2, [&[0_u32, 1][..], &[0, 1][..]]);
-    let place = |tenant: Option<&'static str>, attempt: u8| {
+    let place_sized = |tenant: Option<&'static str>, attempt: u8, body_tokens: u32| {
         let lists = PairLists {
             prefill: published[0].lent(),
             decode: published[1].lent(),
@@ -219,15 +208,17 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
             decode_stalled: &[],
             decode_held: &[],
         };
-        let request = asked(tenant, attempt, WorkerLists::Pair(lists));
+        let mut request = asked(tenant, attempt, WorkerLists::Pair(lists));
+        request.body_tokens = body_tokens;
         engine.place(&request).map(drop)
     };
+    let place = |tenant, attempt| place_sized(tenant, attempt, 4);
     assert_eq!(place(None, 0), Ok(()));
     assert_eq!(place(None, 0), Ok(()));
     assert_eq!(
         limits_of(engine),
         [([2, 0, 0, 0, 0], 1), ([0, 0, 0, 2, 0], 0)],
-        "one charge a pair, and no tenant to count it under"
+        "one charge a pair, counted on the shared no-tenant fallback budget"
     );
     let Err(Unplaced::Shed {
         reason,
@@ -246,18 +237,16 @@ fn a_pair_over_a_budget_in_enforce_is_shed_ahead_of_its_two_sides() {
         (1..=30).contains(&retry_after_secs),
         "{retry_after_secs} seconds"
     );
-    // A tenant's pair asks more than its whole budget: no retry helps.
-    assert_eq!(place(Some("a"), 0), Err(shed(0)));
+    assert_eq!(place_sized(Some("a"), 0, 9), Err(shed(0)));
     assert_eq!(
         limits_of(engine),
-        [([2, 2, 0, 0, 0], 1), ([0, 1, 0, 2, 0], 0)],
+        [([2, 2, 0, 0, 0], 1), ([0, 2, 0, 2, 0], 0)],
         "refused pairs charge nothing, and a refused tenant keeps no counter"
     );
-    // The retry still takes a whole decision. Refusals must leave the thread's rows intact.
     assert_eq!(place(Some("a"), 1), Ok(()));
     assert_eq!(
         limits_of(engine),
-        [([2, 2, 0, 0, 0], 1), ([0, 1, 0, 2, 0], 0)]
+        [([2, 2, 0, 0, 0], 1), ([0, 2, 0, 2, 0], 0)]
     );
 }
 
@@ -296,7 +285,6 @@ fn a_request_that_a_rate_limit_refuses_is_not_judged_against_the_load_limits() {
     );
 }
 
-/// With admission name, position and key unchanged, enabling enforcement preserves spending.
 #[test]
 fn a_limit_that_a_pushed_document_turns_to_enforce_refuses_at_once() {
     let by_admission =
@@ -376,8 +364,6 @@ fn a_pair_that_took_the_last_unit_is_placed_when_its_prefill_has_room() {
     );
 }
 
-/// With `share: auto`, the next sweep applies the host count without resetting spending.
-/// Until the first count takes effect, this limit sheds with a one-second retry hint.
 #[test]
 fn a_budget_under_auto_follows_the_count_of_hosts_at_the_upkeeps_pass() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 4, "mode": "enforce" }]);
@@ -421,11 +407,9 @@ fn a_budget_under_auto_follows_the_count_of_hosts_at_the_upkeeps_pass() {
     assert_eq!(place(), Ok(()));
     assert_eq!(place(), Ok(()));
     assert!(shed(place()), "the whole four, with two spent");
-    // Two refusals precede the first effective host count. Three more hit a spent budget.
     assert_eq!(limits_of(engine), [([4, 5, 0, 0, 0], 1)]);
 }
 
-/// A replacement spec under `auto` uses the existing host count from its first request.
 #[test]
 fn a_later_document_under_auto_keeps_what_the_standing_one_spent() {
     let following = |number: u64| {

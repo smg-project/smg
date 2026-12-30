@@ -1,18 +1,5 @@
-//! Process-local threads for the Messages route (beta).
-//! Send the whole conversation with `thread.type` set to `create`. For `continue`, set
-//! `thread.previous_message_id` to the ID of the answer to continue from, repeat the
-//! [`fixed_fields`] and send only the messages since that answer.
-//! This route allows forks from the same answer without a `thread_already_continued` error.
-//!
-//! [`MessageThreads::resolve`] builds a plain request before routing. If it returns
-//! a turn, pass it and the response to [`MessageThreads::stored`] after routing.
-//! Each turn fits the Responses history schema in one [`StoredResponse`] keyed by
-//! answer ID and linked to its parent by `previous_response_id`.
-//!
-//! Storage is best effort, as in the public API. An error, unreadable answer,
-//! refused write, stream cut before `message_stop` or eviction can leave a turn unavailable.
-//! On 404 `thread_not_found`, replay the whole conversation as a new `create`,
-//! as the public SDKs' thread helper does automatically.
+//! Process-local threads for the Messages route (beta); storage is best effort, and on 404
+//! `thread_not_found` the client replays the whole conversation as a new `create`.
 
 use std::{
     pin::Pin,
@@ -54,8 +41,6 @@ use crate::{
 /// Byte cap for buffered answers and retained stream content, well above the route's own replies.
 const ANSWER_LIMIT: usize = 64 << 20;
 
-/// A stored turn's `input` holds only the messages it adds, plus `system`, `tools` and
-/// fixed fields on the create turn. The answer goes in `raw_response`.
 #[derive(Deserialize)]
 struct TurnInput {
     #[serde(default)]
@@ -82,9 +67,8 @@ impl TurnInput {
     }
 }
 
-/// Continuations must match the create turn's fixed fields by name and JSON value.
-/// Compare all of `other` (including beta fields) and skip top-level nulls. Sampling fields,
-/// `max_tokens`, `stop_sequences`, `metadata`, `stream`, `service_tier` and `rid` may vary.
+/// Continuations must match the create turn's fixed fields by name and JSON value; top-level nulls
+/// are skipped.
 fn fixed_fields(request: &CreateMessageRequest) -> Map<String, Value> {
     let mut fixed = Map::new();
     let mut keep = |name: &str, value: Value| {
@@ -120,8 +104,6 @@ fn differing(stored: &Map<String, Value>, sent: &Map<String, Value>) -> Vec<Stri
     names.into_iter().cloned().collect()
 }
 
-/// Text, `tool_use`, thinking and server-tool blocks share their wire format
-/// with assistant input blocks.
 fn answer_message(answer: &Value) -> Result<InputMessage, Refusal> {
     let content = answer
         .get("content")
@@ -138,7 +120,6 @@ fn answer_message(answer: &Value) -> Result<InputMessage, Refusal> {
 enum Refusal {
     /// Only the log gets the reason. The public API's 404 omits it.
     NotFound(String),
-    /// Sorted names of the fixed fields the request changed.
     Mismatch(Vec<String>),
 }
 
@@ -176,8 +157,12 @@ impl Refusal {
     }
 }
 
+fn refuse_continue(refusal: Refusal, previous_message_id: &str) -> Response {
+    Metrics::record_message_thread_turn("continue", refusal.outcome());
+    refusal.into_response(previous_message_id)
+}
+
 /// Keep `details.error_code` in sync with the header and metric label from `create_error`.
-/// The envelope layer fills in the request ID.
 fn refused(status: StatusCode, code: &str, message: String) -> Response {
     let mut response = route_error::create_error(status, code, message.as_str());
     let error = ErrorResponse {
@@ -195,12 +180,10 @@ fn refused(status: StatusCode, code: &str, message: String) -> Response {
 
 enum Written {
     Kept,
-    /// Serialized answer with the fresh ID used after a collision.
     Reissued(Bytes),
     Refused,
 }
 
-/// A fresh message id, as the request-id layer mints them.
 fn fresh_message_id() -> String {
     format!(
         "msg_{}",
@@ -218,13 +201,12 @@ fn fresh_thread_token() -> String {
 pub(crate) struct ThreadTurn {
     op: &'static str,
     trace: Option<String>,
-    record: TurnRecord,
+    /// `None` when the gateway keeps no turns.
+    record: Option<TurnRecord>,
     streamed: bool,
 }
 
 impl ThreadTurn {
-    /// The client's original `rid`, if supplied, for tracing and deriving a routing key
-    /// from its lineage when the routing-key override applies.
     pub(crate) fn trace(&self) -> Option<&str> {
         self.trace.as_deref()
     }
@@ -265,29 +247,34 @@ impl TurnRecord {
 
 pub(crate) struct MessageThreads {
     store: MemoryResponseStorage,
+    keeps_turns: bool,
     max_turns: usize,
     answer_limit: usize,
 }
 
 impl MessageThreads {
-    /// [`MemoryConfig::default`] allows 10,000 turns with one day of retention per turn.
     pub(crate) fn new() -> Self {
         Self::from_config(&MemoryConfig::default())
     }
 
-    /// On each write, evict oldest first to meet the `memory` limits. Use the turn limit
-    /// (`max_responses`) as the read depth to avoid cutting off an intact thread's root.
-    /// `retention_secs` counts from each turn's write. Setting it to 3,600 stays within
-    /// the public API's limit of one hour after the thread's last use.
+    /// Use the turn limit as the read depth to avoid cutting off an intact thread's root.
     pub(crate) fn from_config(config: &MemoryConfig) -> Self {
         Self {
             store: MemoryResponseStorage::with_config(config),
+            keeps_turns: true,
             max_turns: config.max_responses,
             answer_limit: ANSWER_LIMIT,
         }
     }
 
-    /// Keep the default retention when limiting the store to `max_turns`.
+    /// Each turn is answered and none is stored, so a continuation gets 404 `thread_not_found`.
+    pub(crate) fn keeping_none() -> Self {
+        Self {
+            keeps_turns: false,
+            ..Self::new()
+        }
+    }
+
     #[cfg(test)]
     fn bounded(max_turns: usize) -> Self {
         Self::from_config(&MemoryConfig {
@@ -305,20 +292,12 @@ impl MessageThreads {
         })
     }
 
-    /// The threads with answers bounded at `answer_limit` bytes.
     #[cfg(test)]
     fn limited(mut self, answer_limit: usize) -> Self {
         self.answer_limit = answer_limit;
         self
     }
 
-    /// Strip `thread` if present. Continuations use the create turn's `system` and `tools`,
-    /// each stored turn's messages and answer in order, then the new messages.
-    /// Before running the model, return 404 `thread_not_found` if a turn is missing, evicted,
-    /// unreadable or belongs to another tenant. Check fixed fields after reading the root input
-    /// but before decoding answers. A 400 `thread_fingerprint_mismatch` lists any changes.
-    /// A rebuilt request that breaks a rule gets the same 404 because the public API has
-    /// no specific code for it. Replaying as `create` exposes the rule in a 400.
     pub(crate) async fn resolve(
         &self,
         mut request: CreateMessageRequest,
@@ -329,18 +308,17 @@ impl MessageThreads {
         };
         let streamed = request.is_stream();
         let model = request.model.clone();
-        // Regular gRPC uses the request ID as the message ID. Mint a fresh `msg_` ID so
-        // a repeated client `rid` cannot name a stored turn. The provider adapter clears `rid`.
+        // Mint a fresh `msg_` ID so a repeated client `rid` cannot name a stored turn.
         let trace = request.rid.replace(fresh_message_id());
         match thread {
             MessageThread::Create => {
-                let record = TurnRecord {
+                let record = self.keeps_turns.then(|| TurnRecord {
                     previous: None,
                     input: TurnInput::record(&request, true),
                     model,
                     tenant,
                     thread: fresh_thread_token(),
-                };
+                });
                 Ok((
                     request,
                     Some(ThreadTurn {
@@ -354,6 +332,10 @@ impl MessageThreads {
             MessageThread::Continue {
                 previous_message_id,
             } => {
+                if !self.keeps_turns {
+                    let refusal = Refusal::NotFound("the history backend is none".to_string());
+                    return Err(refuse_continue(refusal, &previous_message_id));
+                }
                 let input = TurnInput::record(&request, false);
                 match self
                     .continue_from(&previous_message_id, tenant.as_deref(), &mut request)
@@ -372,21 +354,17 @@ impl MessageThreads {
                             Some(ThreadTurn {
                                 op: "continue",
                                 trace,
-                                record,
+                                record: Some(record),
                                 streamed,
                             }),
                         ))
                     }
-                    Err(refusal) => {
-                        Metrics::record_message_thread_turn("continue", refusal.outcome());
-                        Err(refusal.into_response(&previous_message_id))
-                    }
+                    Err(refusal) => Err(refuse_continue(refusal, &previous_message_id)),
                 }
             }
         }
     }
 
-    /// Return the create turn's token for the new record.
     async fn continue_from(
         &self,
         id: &str,
@@ -456,16 +434,12 @@ impl MessageThreads {
         }
     }
 
-    /// Only 200 responses qualify for storage. If the answer ID is taken, try a fresh ID
-    /// in both the reply and the record to avoid continuing another conversation.
-    /// [`StreamedTurn`] does this as the client reads. For buffered responses, a read failure
-    /// returns an error. Invalid JSON, a missing or invalid ID, or a failed reissue leaves
-    /// the original body intact and the turn unstored.
+    /// If the answer ID is taken, use a fresh ID in both the reply and the record to avoid
+    /// continuing another conversation.
     pub(crate) async fn stored(&self, turn: ThreadTurn, response: Response) -> Response {
         let mut response = response;
-        // Echo the client's `rid` for SDKs only if it meets the inbound rule (1–128 visible
-        // ASCII bytes) and the route set no `request-id`. The request ID layer preserves the
-        // route's header because upstream support may need it.
+        // Echo the client's `rid` only if it meets the inbound rule and the route set no
+        // `request-id`.
         if let Some(value) = turn
             .trace
             .as_deref()
@@ -475,17 +449,17 @@ impl MessageThreads {
             response.headers_mut().entry(&REQUEST_ID).or_insert(value);
         }
         let op = turn.op;
-        if response.status() != StatusCode::OK {
+        let record = turn.record.filter(|_| response.status() == StatusCode::OK);
+        let Some(record) = record else {
             Metrics::record_message_thread_turn(op, "unstored");
             return response;
-        }
+        };
         if turn.streamed {
             let (parts, body) = response.into_parts();
             let streamed =
-                StreamedTurn::new(body, turn.record, op, self.store.clone(), self.answer_limit);
+                StreamedTurn::new(body, record, op, self.store.clone(), self.answer_limit);
             return Response::from_parts(parts, Body::new(streamed));
         }
-        let turn = turn.record;
         let (mut parts, body) = response.into_parts();
         let bytes = match to_bytes(body, self.answer_limit).await {
             Ok(bytes) => bytes,
@@ -499,7 +473,7 @@ impl MessageThreads {
             }
         };
         let (outcome, bytes) = match serde_json::from_slice::<Value>(&bytes) {
-            Ok(answer) => match self.store(turn, answer) {
+            Ok(answer) => match self.store(record, answer) {
                 Written::Kept => ("stored", bytes),
                 Written::Reissued(reissued) => {
                     parts.headers.remove(header::CONTENT_LENGTH);
@@ -555,28 +529,21 @@ impl MessageThreads {
     }
 }
 
-/// Try to reserve the ID before forwarding `message_start`. Only a reissued
-/// `message_start` changes the router's bytes.
-/// At `message_stop`, try to replace the reservation with the whole answer, including
-/// content blocks and the final `message_delta`. Release the reservation without storing a
-/// partial answer on an unreadable event, error, early end or dropped body.
+/// Release the reservation without storing a partial answer on an unreadable event, error, early
+/// end or dropped body.
 struct StreamedTurn {
     inner: Body,
     store: MemoryResponseStorage,
     turn: Option<TurnRecord>,
     op: &'static str,
-    /// Buffer incomplete events in case `message_start` needs rewriting. Empty while passing.
     held: Vec<u8>,
-    /// After `message_start`, keep partial events for parsing without delaying forwarding.
     carry: Vec<u8>,
     held_scanned: usize,
     carry_scanned: usize,
-    /// Forward immediately after `message_start`, an opening error or exceeding [`EVENT_LIMIT`].
     passing: bool,
     place: Option<Place>,
     answer: Option<Assembled>,
     limit: usize,
-    /// Count once even if the body is dropped after completion.
     outcome: Option<&'static str>,
     ended: bool,
 }
@@ -588,8 +555,6 @@ struct Place {
     reissued: bool,
 }
 
-/// `retained` counts block start bytes plus the text, thinking, signature and tool input
-/// appended by deltas. `blocks` and `partial_json` share block indices.
 struct Assembled {
     message: Message,
     blocks: Vec<ContentBlock>,
@@ -654,7 +619,6 @@ impl StreamedTurn {
                     out.append(&mut self.held);
                     break;
                 }
-                // Before `message_start`, even unreadable events pass through unrecorded.
                 _ => out.extend(self.held.drain(..end)),
             }
         }
@@ -718,7 +682,6 @@ impl StreamedTurn {
             return;
         }
         self.carry.extend_from_slice(data);
-        // Drain once so each event doesn't shift all subsequent bytes.
         let mut read = 0;
         while let Some(end) = event_end(&self.carry[read..], self.carry_scanned) {
             self.carry_scanned = 0;
@@ -748,7 +711,6 @@ impl StreamedTurn {
         }
     }
 
-    /// `event` folded into the answer; `size` is the bytes it arrived in.
     fn apply(&mut self, event: MessageStreamEvent, size: usize) {
         let Some(answer) = &mut self.answer else {
             return;
@@ -848,7 +810,6 @@ impl HttpBody for StreamedTurn {
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        // `Body` is `Unpin`, and so is everything else held here.
         let this = self.get_mut();
         loop {
             if this.ended {
@@ -894,8 +855,7 @@ impl HttpBody for StreamedTurn {
 }
 
 impl Assembled {
-    /// Count the entire `size` in bytes, even for replacements. A start event may contain
-    /// a whole block, including a server tool result or a block the gateway cannot interpret.
+    /// Count the entire `size`, even for replacements: a start event may contain a whole block.
     fn start_block(
         &mut self,
         index: u32,
@@ -963,7 +923,6 @@ impl Assembled {
         }
     }
 
-    /// At block close, nonempty tool input deltas must form valid JSON or the answer is unreadable.
     fn stop_block(&mut self, index: u32) -> Result<(), Unreadable> {
         let Some(index) = slot(index) else {
             return Ok(());
@@ -989,7 +948,6 @@ impl Assembled {
         Ok(())
     }
 
-    /// The final `message_delta`: the stop and the usage of the whole answer.
     fn message_delta(&mut self, delta: MessageDelta, usage: MessageDeltaUsage) {
         let message = &mut self.message;
         if delta.stop_reason.is_some() {
@@ -1029,9 +987,7 @@ fn slot(index: u32) -> Option<usize> {
         .filter(|&index| index < MAX_BLOCKS)
 }
 
-/// Return the byte offset after the first complete event's blank line, if any, in all
-/// three relay framings. Resume just before the previous scan end (`scanned`) to catch
-/// a four-byte delimiter split across frames without rescanning the entire event.
+/// Resume just before the previous scan end to catch a four-byte delimiter split across frames.
 fn event_end(buffer: &[u8], scanned: usize) -> Option<usize> {
     let from = scanned.saturating_sub(DELIMITER_OVERLAP);
     let end = find_frame_end(buffer, from);
@@ -1045,8 +1001,6 @@ fn event_end(buffer: &[u8], scanned: usize) -> Option<usize> {
 
 struct Unreadable;
 
-/// A comment or keep-alive without data yields `Ok(None)`. Invalid UTF-8 or unknown event
-/// data yields `Err`. Borrow the single data line in the common per-token case.
 fn parse_event(block: &[u8]) -> Result<Option<MessageStreamEvent>, Unreadable> {
     let text = std::str::from_utf8(block).map_err(|_| Unreadable)?;
     let mut lines = text

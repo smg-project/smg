@@ -1,14 +1,7 @@
 //! Per-tenant LLM token/request rate limiting.
-//!
-//! Config schema, policy compilation, the reserve/settle engine, and an
-//! in-memory backend. The gRPC router's typed routes reserve once per
-//! logical request in the ingress stage (`RateLimitReserveStage`), and each
-//! iteration of a gRPC Responses request reserves on its own; the regular
-//! and the disaggregated HTTP routers' typed routes and the external
-//! routers' gateway side reserve once per logical request before dispatch
-//! (`routers/http/tenant_rate_limit.rs`).
 
 mod backend;
+mod backend_in_use;
 mod bucket;
 mod config;
 mod document;

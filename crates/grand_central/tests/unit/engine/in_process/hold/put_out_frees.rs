@@ -1,6 +1,3 @@
-//! What a request put out frees of its worker's load, against what the look for a request to
-//! put out credited it with: the same, for each metric a look reads.
-
 use super::{put_out::putting_out, *};
 
 #[tokio::test]
@@ -15,12 +12,15 @@ async fn a_listed_pair_frees_the_tokens_of_its_decode_call_as_soon_as_they_count
         document.plans.pd_pair.decode = DecodePick::AfterPrefill;
         if kept {
             document.view.headers = vec!["x-talk".to_owned()];
-            let rule = serde_json::from_str(r#"{"sticky_header":"x-talk","rule_placed":"untold"}"#);
+            document.view.routing_key = Some(
+                serde_json::from_str(r#"{"sources":[{"header":"x-talk"}]}"#)
+                    .expect("a routing key"),
+            );
+            let rule = serde_json::from_str(r#"{"rule_placed":"untold"}"#);
             document.set_rule(0, Some(rule.expect("a sessions rule")));
         }
         let engine = hosted(&document);
         let sides = Sides::two();
-        // One decode: a load limit judges each worker by itself.
         sides.published[1].workers()[1].set_status(WorkerStatus::NotReady);
         let headers = [("x-talk", "talk-1")];
         let initial = PlaceRequest {
@@ -73,13 +73,6 @@ async fn a_listed_pair_frees_the_tokens_of_its_decode_call_as_soon_as_they_count
     }
 }
 
-/// One worker under one load limit of `metric` at `limit`, which has room again under the
-/// limit itself. A listed request of the band -100 with `victim` tokens, sent or not, and an
-/// unlisted one with `filler` tokens stand on it. An arrival of the band -5 takes a ticket.
-/// Where it puts the listed request out, that request's end hands the arrival its turn, which
-/// puts nothing on the worker: its load behind the turn is what the end left there.
-///
-/// Answers whether the arrival put the request out, and the worker's load behind its turn.
 async fn put_out_by(metric: &str, limit: u32, sent: bool, sizes: [usize; 2]) -> (bool, f64) {
     let [victim, filler] = sizes;
     let load_limits = json!({ "single": [{

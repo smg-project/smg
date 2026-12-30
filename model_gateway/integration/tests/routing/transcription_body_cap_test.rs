@@ -1,6 +1,3 @@
-//! Like typed routes, buffered transcription applies the ingress payload cap to the worker
-//! response and the request timeout to the body read.
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -71,9 +68,6 @@ async fn serve(app: AxumRouter) -> String {
     format!("http://{addr}")
 }
 
-/// `total` is in bytes. Space writes 1 ms apart so the worker can notice a disconnect within
-/// a write or two. The counter tracks bytes offered to the connection. The receiver signals
-/// when the server drops the body, indicating the gateway closed the connection.
 #[expect(
     clippy::unwrap_used,
     reason = "test infrastructure - panicking on failure is intentional"
@@ -141,8 +135,6 @@ async fn spawn_answering_worker() -> String {
     serve(AxumRouter::new().route(ROUTE, post(handler))).await
 }
 
-/// The router runs directly, so the configured port stays unbound. Supply `client` to set
-/// a separate request timeout.
 #[expect(
     clippy::unwrap_used,
     reason = "test infrastructure - panicking on failure is intentional"
@@ -178,7 +170,6 @@ fn tenant_meta() -> smg::middleware::TenantRequestMeta {
     RouteRequestMeta::new(TenantKey::from("test-tenant"))
 }
 
-/// A buffered (non-streaming) transcription of a few bytes of audio.
 async fn transcribe(router: &HttpRouter) -> axum::response::Response {
     let request = TranscriptionRequest {
         model: "mock-model".to_string(),
@@ -194,7 +185,6 @@ async fn transcribe(router: &HttpRouter) -> axum::response::Response {
         .await
 }
 
-/// An oversized response counts against the worker's breaker, as on typed routes.
 #[tokio::test]
 async fn an_answer_above_the_cap_is_a_502_and_the_body_is_not_kept() {
     let cap = MIB;
@@ -240,7 +230,6 @@ async fn an_answer_above_the_cap_is_a_502_and_the_body_is_not_kept() {
     assert_eq!(worker.circuit_breaker_state(), CircuitState::Open);
 }
 
-/// A request timeout during the read is terminal for retries just as it is before headers.
 #[tokio::test]
 async fn a_request_timeout_while_the_body_is_read_ends_the_request_as_a_504() {
     let upstream_url = spawn_stalled_worker().await;

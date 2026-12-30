@@ -1,12 +1,5 @@
-//! Cases of the least-load scorer over the dispatch credit: the count it
-//! reads and shares, a send it prices at its mean, its profile's limit
-//! and report delay, a later document or profile name, and where
-//! presence is asked.
-
 use super::*;
 
-/// A profile of `least-load` under `name`, with the registered reader
-/// beside it where `reader` says so.
 fn load_document(name: &str, limit: Option<u32>, reader: bool) -> PolicySpec {
     let score = if reader {
         json!(["least-load", "avoid-sent"])
@@ -27,7 +20,6 @@ fn load_engine(name: &str, limit: Option<u32>) -> Engine {
         .expect("the profile validates")
 }
 
-/// The scores of `rows` in a decision at `now_micros`, in the rows' order.
 fn scores(engine: &Engine, rows: &[Candidate; 2], now_micros: u64) -> [f32; 2] {
     let pool = PoolFacts {
         pool_size: 2,
@@ -109,9 +101,6 @@ fn least_load_prices_a_send_of_no_stated_size_at_its_mean() {
     assert!(stated < unsized_send, "{stated} against {unsized_send}");
 }
 
-/// A send of text alone states no size to `least-load` either. The stage
-/// prices it at its mean prefill and adds nothing for the text's bytes,
-/// which the count keeps apart for the documents' terms.
 #[test]
 fn least_load_prices_a_send_of_text_alone_at_its_mean() {
     let mut document = load_document(POOL, None, false);
@@ -155,7 +144,6 @@ fn the_profiles_limit_ends_least_loads_credit() {
     assert!(sent_to < other, "{sent_to} against {other}");
     let [sent_to, other] = scores(&limited, &rows, ends);
     assert_eq!(sent_to, other);
-    // With no limit the credit stands until a report reflects the send.
     let [sent_to, other] = scores(&unlimited, &rows, ends + 7_300_000);
     assert!(sent_to < other, "{sent_to} against {other}");
     let reflected = rows.map(|row| Candidate {
@@ -166,7 +154,6 @@ fn the_profiles_limit_ends_least_loads_credit() {
     assert_eq!(sent_to, other);
 }
 
-/// [`load_engine`] under the report delay and the time limit `limit`.
 fn delayed_load_engine(limit: Option<u32>) -> Engine {
     let mut document = load_document(POOL, limit, false);
     document
@@ -186,13 +173,10 @@ fn the_profiles_report_delay_keeps_least_loads_credit_past_a_report_sampled_soon
         send(engine, &rows[0], START, TOKENS);
     }
     let now = START + u64::from(DELAY) + 9_000;
-    // A report three milliseconds behind the send reflects it where the
-    // profile sets no delay, and leaves the credit under a delay of five.
     let [sent_to, other] = scores(&plain, &sampled(3_000), now);
     assert_eq!(sent_to, other);
     let [sent_to, other] = scores(&delayed, &sampled(3_000), now);
     assert!(sent_to < other, "{sent_to} against {other}");
-    // A report five behind it ends the credit.
     let [sent_to, other] = scores(&delayed, &sampled(REPORT_DELAY), now);
     assert_eq!(sent_to, other);
 }
@@ -202,11 +186,8 @@ fn least_load_under_a_limit_and_a_delay_follows_both() {
     let engine = delayed_load_engine(Some(20));
     send(&engine, &reporting()[0], START, TOKENS);
     let sent_at = START + u64::from(DELAY);
-    // A report three milliseconds behind the send: the delay keeps the
-    // credit.
     let [sent_to, other] = scores(&engine, &sampled(3_000), sent_at + 4_000);
     assert!(sent_to < other, "{sent_to} against {other}");
-    // The limit ends it at twenty, under the same report.
     let [sent_to, other] = scores(&engine, &sampled(3_000), sent_at + 19_999);
     assert!(sent_to < other, "{sent_to} against {other}");
     let [sent_to, other] = scores(&engine, &sampled(3_000), sent_at + 20_000);
@@ -244,12 +225,9 @@ fn presence_is_asked_only_where_a_send_enters_a_rank() {
         tokens: TOKENS,
         ..Lease::default()
     };
-    // A rank the count does not know is asked for, and a row that left
-    // enters none.
     engine.dispatched_sent(&lease, &target(&a), Side::Single, DELAY, || false);
     assert!(!sent.credits().tally.load().contains_key(&(a.id, a.dp_rank)));
     engine.dispatched_sent(&lease, &target(&a), Side::Single, DELAY, || true);
-    // A rank it knows takes the send unasked.
     engine.dispatched_sent(&lease, &target(&a), Side::Single, DELAY, || {
         panic!("a known rank was asked for")
     });

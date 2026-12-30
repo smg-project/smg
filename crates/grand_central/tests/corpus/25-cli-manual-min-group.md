@@ -16,6 +16,9 @@ apiVersion: smg.policy/v1
 generation: 1
 view:
   headers: [x-smg-routing-key]
+  routing_key:
+    sources:
+      - header: x-smg-routing-key
 profiles:
   manual:
     filter: [healthy, not-overloaded, not-tried]
@@ -23,7 +26,6 @@ profiles:
     pick: manual
 sessions:
   manual:
-    sticky_header: x-smg-routing-key
     ttl_s: 3600
     sweep_s: 30
     assignment: min_group

@@ -1,13 +1,8 @@
-//! The session table's bounds as an engine sets them: how long a worker
-//! that left keeps its pins, and the room a forgotten worker gives back.
-
 use super::*;
 use crate::engine::sticky_sessions::Claim;
 
 const HOUR: u64 = 3_600_000_000;
 
-/// The absence time of an engine with one binding a rule, each rule of
-/// the idle time given, or one binding with no rule where none is given.
 fn absence_of(idle_times: &[Option<u64>]) -> u64 {
     let binding = |at: usize, sessions: Option<SessionRule>| Binding {
         model: format!("m{at}"),

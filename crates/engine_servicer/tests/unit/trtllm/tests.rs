@@ -1,7 +1,3 @@
-//! The Rust TensorRT-LLM servicer against a mock shim on the msgpack wire:
-//! the mock decodes the `TrtllmGenerateReqInput` frames the servicer sends
-//! and answers with the slim records, as the shim beside the engine does.
-
 use std::{
     collections::BTreeMap,
     sync::Arc,
@@ -11,10 +7,7 @@ use std::{
 use bytes::Bytes;
 use engine_zmq_client::{
     codec::{decode_msgpack, encode_msgpack},
-    mock_engine::{
-        connect_to_frontend, default_ready_response, MockEngineInput, MockEngineOutput,
-        MOCK_DEADLINE,
-    },
+    mock_engine::{connect_to_frontend, default_ready_response, MockEngineInput, MockEngineOutput},
     protocol::{
         handshake::EngineCoreReadyResponse,
         sglang::output::{BatchTokenIDSlimOutput, MatchedStop},
@@ -35,7 +28,7 @@ use tonic::{transport::Channel, Code};
 use super::*;
 use crate::{
     kv_events,
-    testing::{handshake_address, servicer_config, Bounded},
+    testing::{grpc_channel, handshake_address, servicer_config, Bounded},
 };
 
 fn model_info() -> TrtllmModelInfo {
@@ -66,8 +59,6 @@ fn config(dir: &std::path::Path, handshake: &str, model: TrtllmModelInfo) -> Trt
     }
 }
 
-/// The layouts the shim declares at its handshake: the field order of the
-/// two structs it decodes (what the capability read compares against).
 fn declared_layouts() -> BTreeMap<String, Vec<String>> {
     let names = |fields: &[&str]| fields.iter().map(|f| f.to_string()).collect::<Vec<_>>();
     BTreeMap::from([
@@ -96,18 +87,6 @@ async fn wait_until(mut condition: impl FnMut() -> bool) {
     panic!("condition not met within 10s");
 }
 
-/// A channel to the servicer whose every request fails after [`MOCK_DEADLINE`]
-/// instead of waiting on a servicer that never answers.
-async fn grpc_channel(address: impl std::fmt::Display) -> Channel {
-    Channel::from_shared(format!("http://{address}"))
-        .expect("grpc address")
-        .timeout(MOCK_DEADLINE)
-        .connect()
-        .await
-        .expect("grpc client")
-}
-
-/// A bound servicer, a handshaken mock shim, and a gRPC client.
 struct Harness {
     server: TrtllmServicerServer,
     engine_in: MockEngineInput,
@@ -140,8 +119,6 @@ async fn harness(model: TrtllmModelInfo) -> Harness {
     harness_with(model, ready_response()).await
 }
 
-/// One engine step for `rid`: `tokens` generated, finished with `finish`
-/// (`None` = still running) and the matched stop when there is one.
 fn batch(
     rid: &str,
     tokens: Vec<u32>,
@@ -177,7 +154,6 @@ async fn send(engine_out: &mut MockEngineOutput, batch: &BatchTokenIDSlimOutput)
         .unwrap();
 }
 
-/// The next ADD the shim receives: the request and the frames behind it.
 async fn recv_add(engine: &mut MockEngineInput) -> (TrtllmGenerateReqInput, Vec<Bytes>) {
     let mut frames = engine.recv_frames().await.unwrap();
     assert_eq!(
@@ -235,7 +211,6 @@ fn complete(response: trt::GenerateResponse) -> trt::GenerateComplete {
     }
 }
 
-/// Nothing reaches a mock shim that was only handshaken.
 async fn assert_engine_idle(engine_in: &mut MockEngineInput) {
     assert!(
         tokio::time::timeout(Duration::from_millis(200), engine_in.recv())
@@ -245,11 +220,6 @@ async fn assert_engine_idle(engine_in: &mut MockEngineInput) {
     );
 }
 
-/// A streaming request: every engine step is a chunk, the finish is the
-/// `Complete` with the cumulative ids and the matched stop, under the
-/// request's id; the engine is asked to stream whatever the client asked,
-/// with the Python servicer's safety defaults filled in; a drain refuses new
-/// requests and leaves the one in flight.
 #[tokio::test]
 async fn streaming_generate_maps_steps_to_chunks_and_a_complete() {
     let mut h = harness(model_info()).await;
@@ -318,8 +288,6 @@ async fn streaming_generate_maps_steps_to_chunks_and_a_complete() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Non-streaming delivers exactly the terminal `Complete`; the engine is
-/// still asked to stream (one engine path).
 #[tokio::test]
 async fn non_streaming_generate_delivers_only_the_complete() {
     let mut h = harness(model_info()).await;
@@ -348,7 +316,6 @@ async fn non_streaming_generate_delivers_only_the_complete() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Images ride behind the payload, one frame each, counted by the array.
 #[tokio::test]
 async fn images_ride_as_frames_behind_the_request() {
     let mut h = harness(model_info()).await;
@@ -366,9 +333,6 @@ async fn images_ride_as_frames_behind_the_request() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `Abort` ends the stream as the Python servicer ends it (a terminal
-/// `abort` completion with the output so far), sends ABORT on the wire, and
-/// reports an unknown id as not found.
 #[tokio::test]
 async fn abort_rpc_cancels_an_in_flight_stream() {
     let mut h = harness(model_info()).await;
@@ -413,9 +377,6 @@ async fn abort_rpc_cancels_an_in_flight_stream() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A fan-out's open choices end on an `Abort` RPC with their own indexes: the
-/// terminal the servicer builds for the second choice carries index 1, as the
-/// engine's own completes do.
 #[tokio::test]
 async fn an_abort_ends_each_choice_of_a_fan_out_with_its_own_index() {
     let mut h = harness(model_info()).await;
@@ -490,9 +451,6 @@ async fn duplicate_in_flight_request_ids_are_refused() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `num_return_sequences > 1` fans out to one engine request per sample under
-/// the parent's id, each with its own derived seed; every response carries
-/// the parent id and its `sequence_index`.
 #[tokio::test]
 async fn choices_fan_out_under_the_parent_id() {
     let mut h = harness(model_info()).await;
@@ -536,10 +494,6 @@ async fn choices_fan_out_under_the_parent_id() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A shutdown with a stream still open is the engine side going away under
-/// the request, not an abort the caller asked for: the stream ends with
-/// `UNAVAILABLE` (the status the Router counts and logs as the worker's
-/// failure), never with a `Complete` whose finish reason is `abort`.
 #[tokio::test]
 async fn a_shutdown_ends_an_open_stream_with_unavailable_not_an_abort_completion() {
     let mut h = harness(model_info()).await;
@@ -570,10 +524,6 @@ async fn a_shutdown_ends_an_open_stream_with_unavailable_not_an_abort_completion
     assert!(!h.server.running());
 }
 
-/// A request the engine finished on the tick before the shutdown keeps its
-/// completion: the finish tick's chunk went out and its `Complete` was
-/// parked for the next poll when `stop()` landed, so the stream ends with
-/// that `Complete` and no status (nothing was cut), never with `UNAVAILABLE`.
 #[tokio::test]
 async fn a_shutdown_keeps_the_completion_of_a_choice_the_engine_had_finished() {
     let mut h = harness(model_info()).await;
@@ -608,12 +558,9 @@ async fn a_shutdown_keeps_the_completion_of_a_choice_the_engine_had_finished() {
     assert!(!h.server.running());
 }
 
-/// The engine's own `Complete` went out and the shutdown lands before the
-/// poll that would have ended the stream (the gap h2 backpressure opens):
-/// the choice has ended and is not open, so the stream ends cleanly, never
-/// with `UNAVAILABLE` after a completion. Driven poll by poll with no
-/// transport in between, so nothing races; without the choice dropping its
-/// engine stream as the `Complete` goes out, this ends with a status.
+/// Driven poll by poll with no transport, so the shutdown lands between the `Complete` and the
+/// poll that ends the stream; without the choice dropping its engine stream as the `Complete`
+/// goes out, this ends with a status.
 #[tokio::test]
 async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     let mut h = harness(model_info()).await;
@@ -633,8 +580,6 @@ async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     let done = complete(stream.next().bounded().await.unwrap().unwrap());
     assert_eq!(done.finish_reason, "length");
     assert_eq!(done.output_token_ids, vec![10]);
-    // The shutdown lands between the completion and the poll that ends the
-    // stream: `cancel_all` is what `stop()` fires first.
     h.server
         .state
         .shared
@@ -648,8 +593,6 @@ async fn a_shutdown_after_the_engines_completion_ends_the_stream_cleanly() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// String stops ride the request to the engine, which keeps its tokenizer
-/// and reports the matched string back.
 #[tokio::test]
 async fn string_stops_reach_the_engine_and_its_match_comes_back() {
     let mut h = harness(model_info()).await;
@@ -685,8 +628,6 @@ async fn string_stops_reach_the_engine_and_its_match_comes_back() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// `HealthCheck.status` is the Python servicer's `OK` while serving, and the
-/// shared message otherwise.
 #[tokio::test]
 async fn health_reports_ok_while_serving_and_the_drain_after() {
     let mut h = harness(model_info()).await;
@@ -710,8 +651,6 @@ async fn health_reports_ok_while_serving_and_the_drain_after() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The info RPCs report the launcher's facts, and the handshake's figures
-/// where the launcher reported none.
 #[tokio::test]
 async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
     let mut h = harness(model_info()).await;
@@ -737,16 +676,10 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
     assert_eq!(info.pipeline_parallel_size, 1);
     assert_eq!(info.context_parallel_size, 1);
     assert_eq!(info.world_size, 2);
-    // The vocabulary of structural-tag nodes the launcher read off the
-    // engine's xgrammar rides along for the router's label.
     assert_eq!(info.structural_tag_vocabulary, "older");
-    // Under a backend that compiles grammars the servicer also says where
-    // the engine starts one.
     assert_eq!(info.constrained_decoding_start, "first_token");
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 
-    // A launcher that reported no bounds and no sizes: the handshake's; one
-    // that said nothing of the structural-tag vocabulary advertises nothing.
     let bare = TrtllmModelInfo {
         max_input_len: 0,
         max_seq_len: 0,
@@ -792,8 +725,6 @@ async fn info_rpcs_report_the_launcher_facts_and_the_handshake() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// What neither servicer serves says why: `Embed`, the KV-event relay
-/// without a publisher, the tokenizer bundle without a directory.
 #[tokio::test]
 async fn the_unimplemented_rpcs_say_why() {
     let mut h = harness(model_info()).await;
@@ -811,9 +742,6 @@ async fn the_unimplemented_rpcs_say_why() {
         .expect_err("no publisher");
     assert_eq!(events.code(), Code::Unimplemented);
     assert_eq!(events.message(), kv_events::TRTLLM_DISABLED_MESSAGE);
-    // The refusal says what is served and what is not: the load records
-    // (served since the records-only stream) and the KV events, with the
-    // reason, never that the RPC is unimplemented.
     assert!(
         events.message().contains("loads_only")
             && events.message().contains("no publisher endpoint")
@@ -829,10 +757,6 @@ async fn the_unimplemented_rpcs_say_why() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The record of a connected rank before any batch has carried a load tail
-/// is zero-filled (an idle scheduler, as on the other wires), what the
-/// records-only stream reads for it from its first tick; a rank past the
-/// connected ones has none.
 #[tokio::test]
 async fn a_connected_ranks_record_is_zero_filled_before_its_first_load_tail() {
     let h = harness(model_info()).await;
@@ -854,12 +778,6 @@ async fn a_connected_ranks_record_is_zero_filled_before_its_first_load_tail() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// Two connected shims, one of which has reported a load tail: the record
-/// of the other stays zero-filled (an idle scheduler, not a gone one), never
-/// the sibling's figures; a rank past the connected ones has none. `GetLoads`
-/// answers the same figures for every connected rank, the named rank alone
-/// when the request names one, and the record pushed for a rank is that
-/// rank's poll entry.
 #[tokio::test]
 async fn an_idle_shims_record_stays_zero_filled_once_a_sibling_reports() {
     let dir = tempfile::tempdir().unwrap();
@@ -869,8 +787,6 @@ async fn an_idle_shims_record_stays_zero_filled_once_a_sibling_reports() {
     let mut config = config(dir.path(), &handshake, model);
     config.servicer.engine_count = 2;
     let server = TrtllmServicerServer::start(config).expect("servicer starts");
-    // A KV capacity on the handshake, so the token figures below are real
-    // counts (the shim's batch reports 10 of 100 KV tokens), not zeros.
     let ready = |rank: u32| EngineCoreReadyResponse {
         data_parallel_rank: rank,
         kv_cache_size_tokens: Some(100),
@@ -885,8 +801,6 @@ async fn an_idle_shims_record_stays_zero_filled_once_a_sibling_reports() {
     wait_until(|| server.engine_ready()).await;
     let mut client = TrtllmServiceClient::new(grpc_channel(server.address()).await);
 
-    // The servicer places the request on either shim; that shim answers with
-    // a load tail (one running request) and the other stays silent.
     let mut stream = client
         .generate(generate_request("r0", true))
         .await
@@ -951,8 +865,6 @@ async fn an_idle_shims_record_stays_zero_filled_once_a_sibling_reports() {
         .loads
         .iter()
         .all(|load| load.prefill_throughput.is_none()));
-    // The served rank's entry carries the shim's real counts over the
-    // handshake's capacity; the idle rank reads the capacity and no use.
     assert_eq!(
         loads
             .loads
@@ -968,10 +880,6 @@ async fn an_idle_shims_record_stays_zero_filled_once_a_sibling_reports() {
             (1, if served == 1 { 10 } else { 0 }, 100)
         ]
     );
-    // The record the relay pushes for a rank is the poll's entry for it: one
-    // field set on both wires, the token counts and the KV capacity included,
-    // so a gateway's load report for the worker reads the same from a push as
-    // from a poll.
     for load in &loads.loads {
         let pushed = kv_events::LoadSource::load(&source, Some(load.dp_rank))
             .expect("the rank's pushed record");
@@ -1011,9 +919,6 @@ async fn an_idle_shims_record_stays_zero_filled_once_a_sibling_reports() {
     server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// An `abort` from the engine side (the shim refused the request while it
-/// built the engine's parameters) is the caller's error with the status its
-/// HTTP code means.
 #[tokio::test]
 async fn an_engine_abort_is_the_callers_error() {
     let mut h = harness(model_info()).await;
@@ -1038,9 +943,6 @@ async fn an_engine_abort_is_the_callers_error() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// What the wire does not carry is refused before the engine sees anything:
-/// beam search, and a constraint the engine's backend does not enforce (the
-/// launcher said `none`).
 #[tokio::test]
 async fn beam_search_and_an_unenforceable_constraint_are_refused_before_the_engine() {
     let mut h = harness(model_info()).await;
@@ -1124,8 +1026,6 @@ fn structured_outputs_support_follows_the_launcher_facts() {
         support("xgrammar"),
         StructuredOutputsBackendConfig::Pinned(StructuredOutputBackend::Xgrammar).into()
     );
-    // llguidance has no matcher for a structural tag: the kind is refused
-    // before the engine instead of failing there at compile.
     assert_eq!(
         support("llguidance"),
         StructuredOutputsSupport::new(
@@ -1144,9 +1044,6 @@ fn structured_outputs_support_follows_the_launcher_facts() {
     let _ = Arc::new(());
 }
 
-/// Where a grammar starts follows the same fact: the first generated token
-/// under the two backends that compile one, nothing under `none` or under a
-/// backend the launcher could not name.
 #[test]
 fn constrained_decoding_start_follows_the_launcher_facts() {
     let start = |backend: &str| {
@@ -1162,11 +1059,6 @@ fn constrained_decoding_start_follows_the_launcher_facts() {
     assert_eq!(start("another"), "");
 }
 
-/// After the shim's first output for a request (one of its three prompt
-/// tokens cached) and four streamed tokens, with a second request the shim
-/// holds waiting, `GetLoads` and the pushed record both carry the rank's hit
-/// rate, a throughput and the waiting request's queued token-work, the
-/// servicer's own estimate as on every wire; the two readers agree.
 #[tokio::test]
 async fn the_loads_and_the_record_carry_the_servicers_estimate_of_queued_work_rate_and_hit_rate() {
     let mut h = harness(model_info()).await;
@@ -1236,19 +1128,10 @@ async fn the_loads_and_the_record_carry_the_servicers_estimate_of_queued_work_ra
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The production path on this wire, which carries no engine timing: two
-/// requests that met no queue on the shim, each answered after its prefill,
-/// calibrate the rank's input capacity on the servicer's clock, and
-/// `GetLoads` and the pushed record carry it with the figures the load tail
-/// does not (queued work, hit rate, generation rate). A request handed over
-/// behind one still in flight samples too: its wait is the other's prefill,
-/// which the union counts once.
 #[tokio::test]
 async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
     let mut h = harness(model_info()).await;
     let loads = &h.server.state.shared.loads;
-    // Two idle arrivals, each prefilled alone: 3 prompt tokens, the second
-    // with one of them cached, each answered 20 ms or more after the submit.
     for (id, cached) in [("c1", 0), ("c2", 1)] {
         let mut stream = h
             .client
@@ -1275,7 +1158,6 @@ async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
     let rate = rank0
         .prefill_throughput
         .expect("two samples calibrate the rank");
-    // 5 computed tokens over two prefills of 20 ms or more each.
     assert!(rate > 0.0 && rate <= 125.0, "{rate} tokens per second");
     assert!((rank0.cache_hit_rate - 1.0 / 6.0).abs() < 1e-9);
     assert_eq!(rank0.num_waiting_uncached_tokens, 0);
@@ -1285,9 +1167,6 @@ async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
     assert_eq!(record.waiting_uncached_tokens, Some(0));
     assert_eq!(record.cache_hit_rate, Some(rank0.cache_hit_rate));
 
-    // `q1` and `q2` are handed over together: `q2` counts as queued work
-    // until it starts, and both sample, `q2` from a submit that waited
-    // behind `q1`.
     let mut first = h
         .client
         .generate(generate_request("q1", true))
@@ -1317,7 +1196,6 @@ async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
         .await
         .unwrap()
         .into_inner();
-    // q2's 3 prompt tokens, discounted by the rank's 1-in-9 hit rate.
     assert_eq!(busy.loads[0].num_waiting_uncached_tokens, 3);
     let mut step = batch("q2", vec![11], 1, None, None);
     step.num_running = 2;
@@ -1338,13 +1216,6 @@ async fn prefill_capacity_is_measured_on_the_servicers_clock_and_published() {
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// A burst of 256 requests handed over together and answered together after
-/// one prefill batch reads the capacity of the whole batch: every one of
-/// them is a sample, merged into one busy period as they overlap, so 256 x 3
-/// computed tokens over the batch time (50 ms or more: at most 15,360 tokens
-/// per second), never below the run's own tokens over its wall time. A rule
-/// that sampled the burst's first arrival alone read one 256th; a ring of 64
-/// per-request samples read the newest 64 over the seconds of all.
 #[tokio::test]
 async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch() {
     let mut h = harness(model_info()).await;
@@ -1372,7 +1243,6 @@ async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch()
     }
     assert_eq!(loads.pending(), 256);
     tokio::time::sleep(batch_time).await;
-    // The batch ends: every request's first (and last) output together.
     for id in &ids {
         let mut done = batch(id, vec![10], 1, Some("length"), None);
         done.num_running = 256;
@@ -1397,8 +1267,6 @@ async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch()
         samples, 256,
         "every request of the burst is a sample ({rate} tokens per second)"
     );
-    // 256 x 3 computed tokens: over a batch of 50 ms or more at most, over
-    // the run's whole wall time at least (the union never exceeds it).
     let floor = 768.0 / wall;
     assert!(
         rate <= 15_360.0 && rate >= floor,
@@ -1407,11 +1275,6 @@ async fn a_burst_of_overlapping_prefills_reads_the_capacity_of_the_whole_batch()
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
-/// The record the relay attaches to a batch for a rank is the `GetLoads`
-/// entry of that rank, read alone (here before any load tail: the
-/// zero-filled entry with the capacity figures and the servicer's own
-/// estimate); `None` names rank 0; a rank past the connected ones has no
-/// record.
 #[tokio::test]
 async fn the_relays_rank_record_is_the_get_loads_entry_of_the_rank() {
     let mut h = harness(model_info()).await;
@@ -1464,4 +1327,194 @@ async fn a_leftover_handshake_endpoint_does_not_fail_the_link() {
         std::fs::metadata(&endpoint).is_err(),
         "the handshake endpoint file outlived stop"
     );
+}
+
+#[tokio::test]
+async fn pushed_load_age_tracks_staleness_and_idle_stays_fresh() {
+    let mut h = harness(model_info()).await;
+    let source = kv_events::LoadFromState(Arc::downgrade(&h.server.state));
+    let cold = kv_events::LoadSource::load(&source, Some(0)).expect("cold placeholder");
+    assert_eq!(
+        (cold.running_requests, cold.age_ms, cold.dp_rank_count),
+        (0, 0, Some(0))
+    );
+
+    let mut stream = h
+        .client
+        .generate(generate_request("trt-age", true))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let cold_pending = kv_events::LoadSource::load(&source, Some(0)).expect("cold pending");
+    assert_eq!(
+        (cold_pending.age_ms, cold_pending.dp_rank_count),
+        (0, Some(0))
+    );
+    assert!(cold_pending.waiting_uncached_tokens.unwrap_or(0) > 0);
+
+    let before_busy = Instant::now();
+    send(
+        &mut h.engine_out,
+        &batch("trt-age", vec![10], 1, None, None),
+    )
+    .await;
+    stream.message().bounded().await.unwrap().unwrap();
+    let fresh_busy = kv_events::LoadSource::load(&source, Some(0)).expect("fresh busy");
+    assert_eq!(fresh_busy.running_requests, 1);
+    let ceiling = u32::try_from(before_busy.elapsed().as_millis()).unwrap() + 5;
+    assert!(
+        fresh_busy.age_ms <= ceiling,
+        "fresh batch must reset age: got {} > {ceiling}",
+        fresh_busy.age_ms
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let stale_busy = kv_events::LoadSource::load(&source, Some(0)).expect("stale busy");
+    assert!(
+        stale_busy.age_ms >= 100,
+        "cached busy TRT-LLM snapshot must age between batches: {stale_busy:?}"
+    );
+
+    send(
+        &mut h.engine_out,
+        &batch("trt-age", vec![11], 2, Some("stop"), None),
+    )
+    .await;
+    while stream.message().bounded().await.unwrap().is_some() {}
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let idle = kv_events::LoadSource::load(&source, Some(0)).expect("confirmed idle");
+    assert_eq!(
+        (idle.running_requests, idle.age_ms),
+        (0, 0),
+        "confirmed idle TRT-LLM rank must stay fresh: {idle:?}"
+    );
+
+    let _wave2 = h
+        .client
+        .generate(generate_request("trt-age-2", true))
+        .await
+        .expect("wave 2")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let post_idle = kv_events::LoadSource::load(&source, Some(0)).expect("wave 2 cached idle");
+    assert_eq!(post_idle.running_requests, 0);
+    assert!(
+        post_idle.age_ms >= 100,
+        "cached running=0 snapshot during wave 2 must report real age: {post_idle:?}"
+    );
+
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn open_loads_only_stream_terminates_and_rank_load_clears_on_engine_death() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    use crate::testing::next_batch;
+
+    let mut h = harness(model_info()).await;
+    let mut gen = h
+        .client
+        .generate(generate_request("trt-dead", true))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    send(
+        &mut h.engine_out,
+        &batch("trt-dead", vec![10], 1, None, None),
+    )
+    .await;
+    gen.message().bounded().await.unwrap().unwrap();
+
+    let mut stream = h
+        .client
+        .subscribe_kv_events(common::SubscribeKvEventsRequest {
+            loads_only: true,
+            ..Default::default()
+        })
+        .await
+        .expect("loads_only subscribes")
+        .into_inner();
+    let initial = next_batch(&mut stream).await;
+    assert_eq!(initial.load.as_ref().map(|l| l.running_requests), Some(1));
+
+    h.engine_out
+        .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        .await
+        .expect("send dead sentinel");
+    wait_until(|| {
+        !h.server
+            .state
+            .shared
+            .engine()
+            .expect("engine set")
+            .is_alive()
+    })
+    .await;
+
+    let next = tokio::time::timeout(Duration::from_secs(3), stream.message())
+        .await
+        .expect("trtllm loads_only resolves after terminal disconnect");
+    match next {
+        Err(status) => {
+            assert_eq!(status.code(), Code::Unavailable);
+            assert_eq!(status.message(), "engine is not alive");
+        }
+        other => panic!("trtllm loads_only must terminate with Unavailable, got {other:?}"),
+    }
+    assert!(h.server.state.rank_load_with_status(Some(0)).is_none());
+
+    drop(gen);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
+}
+
+#[tokio::test]
+async fn get_loads_returns_unavailable_when_engine_disconnects_mid_collection() {
+    use engine_zmq_client::ENGINE_CORE_DEAD_SENTINEL;
+
+    let mut h = harness(model_info()).await;
+    let mut gen = h
+        .client
+        .generate(generate_request("trt-mid-loads", true))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    send(
+        &mut h.engine_out,
+        &batch("trt-mid-loads", vec![10], 1, None, None),
+    )
+    .await;
+    gen.message().bounded().await.unwrap().unwrap();
+
+    let state = Arc::clone(&h.server.state);
+    let err = crate::testing::get_loads_across_disconnect(
+        move || info::loads(&state, None),
+        || async {
+            h.engine_out
+                .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+                .await
+                .expect("send dead sentinel");
+            wait_until(|| {
+                !h.server
+                    .state
+                    .shared
+                    .engine()
+                    .expect("engine set")
+                    .is_alive()
+            })
+            .await;
+        },
+    )
+    .await
+    .expect_err("mid-GetLoads disconnect must return Unavailable instead of placeholders");
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "engine is not alive");
+
+    drop(gen);
+    h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }

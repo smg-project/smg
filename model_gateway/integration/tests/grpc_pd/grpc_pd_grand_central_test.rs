@@ -1,9 +1,5 @@
-//! On the sequential gRPC route, `Hears` and the mock engines share one event log (`Heard`).
-//! The gateway reports dispatch at send, before the engine takes the call. A dispatched
-//! decode lease ends with the request.
-//!
-//! A move after prefill requires a client the gateway already holds. To make B eligible,
-//! first send a request that picks B at the initial decision.
+//! The gateway reports dispatch at send, before the engine takes the call. A move after prefill
+//! requires a client the gateway already holds.
 
 use std::{
     fmt,
@@ -42,14 +38,11 @@ use crate::common;
 
 const MODEL: &str = "pd-grand-central-engine-test-model";
 const STAGE: &str = "hears";
-/// The mock tokenizer knows token IDs 1 through 3.
 const OUTPUT_TOKENS: u32 = 3;
-/// Leave time to record events while prefill is in flight.
 const PREFILL_HOLD: Duration = Duration::from_millis(50);
 
 type Heard = Arc<Mutex<Vec<String>>>;
 
-/// The decode the test's stage ranks first, where a case names one.
 type Preferred = Arc<Mutex<Option<WorkerId>>>;
 
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
@@ -62,8 +55,6 @@ fn prefer(preferred: &Preferred, decode: Option<WorkerId>) {
     *preferred.lock().expect("the preference") = decode;
 }
 
-/// Without a preferred decode all candidates tie. Although only the decode profile uses
-/// this scorer, it hears lease events for both sides.
 #[derive(Debug)]
 struct Hears {
     heard: Heard,
@@ -118,7 +109,6 @@ impl Scorer for Hears {
     }
 }
 
-/// When set, `then` takes effect just before prefill answers, between the two decode picks.
 #[derive(Clone)]
 struct Prefill {
     heard: Heard,
@@ -145,8 +135,6 @@ impl VllmAnswers for Prefill {
 
 type Again = Arc<Mutex<Option<(Arc<AppContext>, Arc<dyn Worker>)>>>;
 
-/// When armed, replace the prefill worker at the same address during the call, before
-/// the hold and answer.
 #[derive(Clone)]
 struct RegisteredAgain {
     prefill: Prefill,
@@ -171,7 +159,6 @@ impl VllmAnswers for RegisteredAgain {
 
 const DECODE_STANDS: &str = "A pair's decode stands as first decided";
 
-/// Match the gateway's `DECODE_STANDS` message before accepting an `unplaced` field.
 #[derive(Clone, Default)]
 struct Refusals(Arc<Mutex<Vec<String>>>);
 
@@ -235,9 +222,6 @@ fn stages_hearing(heard: &Heard, preferred: &Preferred) -> StageRegistry {
     stages
 }
 
-/// The default `WithPrefill` books both sides, so the gateway skips a second decode decision.
-/// `AfterPrefill` names a decode but books only prefill at first. Once prefill answers,
-/// the gateway asks Grand Central to pick decode again.
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
 fn pair_config(decode_pick: DecodePick) -> RouterConfig {
     let document = PolicySpec::pair_presets("round_robin", "round_robin");
@@ -248,7 +232,6 @@ fn pair_config(decode_pick: DecodePick) -> RouterConfig {
     decode.score = vec![STAGE.into()];
     decode.pick = "best".into();
     document.plans.pd_pair.decode = decode_pick;
-    // Startup rejects routing settings that imply a different policy spec.
     let mut config = grpc_router_config()
         .prefill_decode_mode(vec![], vec![])
         .random_policy()
@@ -263,7 +246,6 @@ fn worker(port: u16, worker_type: WorkerType) -> Arc<dyn Worker> {
     Arc::new(grpc_worker(port, worker_type, RuntimeType::Vllm, card).build())
 }
 
-/// This route rejects the unsupported KV connector before sending either side.
 fn unspoken_worker(port: u16, worker_type: WorkerType) -> Arc<dyn Worker> {
     let card = ModelCard::new(MODEL);
     let worker = grpc_worker(port, worker_type, RuntimeType::Vllm, card);
@@ -339,7 +321,6 @@ async fn one_pair_through_the_sequential_route(decode_pick: DecodePick) -> Vec<S
     said.clone()
 }
 
-/// With `AfterPrefill`, issuing decode lets the stage see prefill end before decode dispatch.
 #[tokio::test]
 async fn a_sequential_pair_asks_its_decode_again_and_tells_the_engine_each_side() {
     let said = one_pair_through_the_sequential_route(DecodePick::AfterPrefill).await;
@@ -420,13 +401,10 @@ async fn a_sequential_pair_whose_decode_moves_is_served_by_the_decode_it_moved_t
     assert_eq!((decode_a.load(), decode_b.load()), (0, 0));
 }
 
-/// After replacement the second pick issues no decode lease. Grand Central books A when
-/// the gateway reports dispatch. Only then can the prefill lease end.
 #[tokio::test]
 async fn a_sequential_pair_whose_prefill_was_registered_again_is_served_by_its_first_decode() {
-    // With only the local capture, a callsite first reached on another test thread can
-    // cache that thread's lack of interest. Try to add a silent global subscriber without
-    // changing the process logger.
+    // With only the local capture, a callsite first reached on another test thread can cache that
+    // thread's lack of interest, so a silent global subscriber is added.
     let quiet = tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::OFF);
     let _ = tracing::subscriber::set_global_default(quiet);
     let refusals = Refusals::default();
@@ -497,8 +475,6 @@ async fn a_sequential_pair_whose_prefill_was_registered_again_is_served_by_its_f
     assert_eq!((first.load(), registered.load()), (0, 0));
 }
 
-/// When choosing again, `power_of_two` must discount the request still counted on A.
-/// Otherwise A ties with B, which holds one other request.
 #[tokio::test]
 async fn a_decode_asked_again_is_not_counted_against_itself() {
     let heard = Heard::default();
@@ -541,8 +517,6 @@ async fn a_decode_asked_again_is_not_counted_against_itself() {
     assert_eq!(moved.count(), 0, "{said:?}");
 }
 
-/// The slot claimed before prefill counts as free only on A. With one slot taken on B and a
-/// batch waiting for both, `has-room` must exclude B even though a direct try would succeed.
 #[tokio::test]
 async fn a_decode_asked_again_has_the_room_its_request_holds() {
     let (heard, preferred) = (Heard::default(), Preferred::default());
@@ -633,7 +607,6 @@ async fn a_pair_whose_decode_moved_states_the_weight_version_of_its_decode() {
     );
 }
 
-/// Selection already counts prefill. Refusal before send must release every booked side.
 #[tokio::test]
 async fn a_pair_refused_ahead_of_its_prefills_send_is_heard_as_a_release() {
     for (decode_pick, told) in [

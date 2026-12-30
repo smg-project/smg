@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use openai_protocol::model_card::ModelCard;
 use serde_json::json;
 use smg_worker::{
-    identity::basic::{BasicWorker, ConnectionMode, RuntimeType, WorkerType},
+    identity::basic::{BasicWorker, ConnectionMode, RuntimeType, Worker as _, WorkerType},
     inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL},
     labels::DISCOVERY_PROVIDER_LABEL,
     test_support::no_health_check,
@@ -32,7 +32,6 @@ fn grpc_worker(port: usize, card: ModelCard, pool: Option<&str>) -> BasicWorker 
     builder.build()
 }
 
-/// The scoped worker stands last, behind the model's unscoped ones.
 #[cfg(feature = "gateway-api")]
 #[tokio::test]
 async fn an_inference_pool_check_reads_no_worker_at_any_fleet_size() {
@@ -62,12 +61,93 @@ async fn an_inference_pool_check_reads_no_worker_at_any_fleet_size() {
         let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
         reads.store(0, Ordering::Relaxed);
         assert!(router
-            .check_inference_pool_scope(&scoped("pool-a"), "m")
+            .pipeline
+            .check_inference_pool_scope(Some(&scoped("pool-a")), "m")
             .is_ok());
         assert!(router
-            .check_inference_pool_scope(&scoped("pool-empty"), "m")
+            .pipeline
+            .check_inference_pool_scope(Some(&scoped("pool-empty")), "m")
             .is_err());
         assert_eq!(reads.load(Ordering::Relaxed), 0, "{unscoped} unscoped");
+    }
+}
+
+fn generate_body() -> GenerateRequest {
+    serde_json::from_value(json!({"input_ids": [1, 2, 3]})).expect("generate request")
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[tokio::test]
+async fn a_model_less_generate_copies_no_more_names_at_512_models_than_at_8() {
+    use futures::FutureExt;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let mut allocated = Vec::new();
+    for models in [8, 512] {
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        for at in 0..models {
+            let card = ModelCard::new(format!("model-{at:04}"));
+            ctx.worker_registry
+                .register(Arc::new(grpc_worker(9000 + at, card, None)))
+                .expect("register");
+        }
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+        let meta = TenantRequestMeta::new(TenantKey::new("tenant-a"));
+        let refused = || {
+            let answer = router.route_generate(None, &meta, generate_body(), UNKNOWN_MODEL_ID);
+            let answer = answer.now_or_never().expect("a refusal waits for nothing");
+            assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+        };
+        // The first refusals fill what the process keeps.
+        refused();
+        refused();
+        allocated.push(bytes_allocated_during(refused));
+    }
+    // A name takes 10 bytes and its `String` 24, so 504 more of them take over 17,000.
+    assert!(
+        allocated[1] < allocated[0] + 1_000,
+        "{allocated:?} bytes at 8 and at 512 models"
+    );
+}
+
+#[tokio::test]
+async fn a_model_less_generate_goes_to_the_one_model_served() {
+    let (model, other, untagged) = ("model-a", "model-b", UNKNOWN_MODEL_ID);
+    // A model that is served answers for its tokenizer, which no case loads.
+    let (served_model, unserved) = ("tokenizer_not_ready", "model_not_found");
+    for (served, named, code) in [
+        (vec![model], model, served_model),
+        (vec![model, untagged], model, served_model),
+        (vec![untagged], untagged, served_model),
+        (vec![model, other], untagged, unserved),
+        (vec![model, other, untagged], untagged, served_model),
+    ] {
+        let ctx = grpc_ctx(regular_routing_mode()).await;
+        for (at, id) in served.iter().enumerate() {
+            let worker = grpc_worker(9000 + at, ModelCard::new(*id), None);
+            worker.set_status(openai_protocol::worker::WorkerStatus::NotReady);
+            ctx.worker_registry
+                .register(Arc::new(worker))
+                .expect("register");
+        }
+        let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
+        let meta = TenantRequestMeta::new(TenantKey::new("tenant-a"));
+        let answer = router
+            .route_generate(None, &meta, generate_body(), UNKNOWN_MODEL_ID)
+            .await;
+        let answered = error::extract_error_code_from_response(&answer).to_owned();
+        assert_eq!(answered, code, "{served:?}");
+        let body = axum::body::to_bytes(answer.into_body(), usize::MAX).await;
+        let body = String::from_utf8(body.expect("a body").to_vec()).expect("text");
+        assert!(
+            body.contains(&format!("'{named}'")),
+            "{served:?} answers for '{named}': {body}"
+        );
     }
 }
 
@@ -87,7 +167,6 @@ async fn a_count_by_an_alias_keeps_the_models_labels_under_its_canonical_id() {
         .expect("register");
     let router = GrpcRouter::new(&ctx, Mode::Regular).expect("regular router");
 
-    // A tool with no description asks the model's labels.
     let body = serde_json::from_value(json!({
         "model": "m-alias",
         "messages": [{"role": "user", "content": "hi"}],

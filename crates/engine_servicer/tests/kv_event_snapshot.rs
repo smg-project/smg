@@ -1,17 +1,3 @@
-//! The relay's state snapshot against generated publisher streams in the
-//! engines' own hashes: the live set the snapshot emits equals a reference
-//! replay of the normalized stream, copies and tiers included; a live parent
-//! always precedes its children; the emitted chains re-verify under the
-//! engine's own hash, which needs every parent's digest before its child and
-//! so fails on any ordering slip; and the chunks are stamped the way the
-//! gateway's cursor needs them.
-//!
-//! The streams come from a seeded generator, not from recordings: two DP
-//! ranks storing chains block by block after live parents, second physical
-//! copies, removals of live blocks, host-tier copies and their evictions,
-//! and one clear of a rank midway, every hash computed the way the engine
-//! computes it so the relay's hash check verifies the whole stream.
-
 #![allow(
     clippy::expect_used,
     clippy::unwrap_used,
@@ -33,17 +19,11 @@ use smg_grpc_client::common_proto::{
     kv_block_extra_key, kv_cache_event, KvBlocksStored, KvEventBatch,
 };
 
-/// `(rank, tier, hash)` with its physical copies.
 type LiveSet = BTreeMap<(Option<i32>, i32, i64), u32>;
 
 const BLOCK_SIZE: usize = 16;
 const RANKS: usize = 2;
 
-// ---------------------------------------------------------------------------
-// The generated publisher
-// ---------------------------------------------------------------------------
-
-/// xorshift64*: deterministic and dependency-free.
 struct Rng(u64);
 
 impl Rng {
@@ -65,8 +45,6 @@ impl Rng {
     }
 }
 
-/// A block the publisher has stored: what a child chains on, what a second
-/// copy or a host backup repeats, and how many physical copies it has.
 #[derive(Clone)]
 struct Published {
     hash: i64,
@@ -78,17 +56,13 @@ struct Published {
 
 #[derive(Default)]
 struct RankModel {
-    /// Device blocks with their record intact at the relay (stored, never
-    /// removed since): parents, repeats and host backups come from here.
     live: Vec<Published>,
     /// Blocks a copy of which was removed: no longer parents at the relay,
     /// still holding copies the engine frees one at a time.
     fading: Vec<Published>,
-    /// Blocks backed up to the host tier and not yet evicted there.
     host: Vec<Published>,
-    /// Children holding copies, per block: only a block without any is
-    /// freed, as the engines free the tail of a chain first, so a live child
-    /// always has its parent in the state.
+    /// Only a block with no children holding copies is freed, as the engines free the tail of a
+    /// chain first, so a live child always has its parent in the state.
     children: BTreeMap<i64, u32>,
 }
 
@@ -97,7 +71,6 @@ impl RankModel {
         *self.children.entry(hash).or_default() += 1;
     }
 
-    /// The last copy of a block with `parent` went.
     fn released(&mut self, parent: Option<i64>) {
         if let Some(parent) = parent {
             if let Some(count) = self.children.get_mut(&parent) {
@@ -119,11 +92,9 @@ struct Generator {
     engine: EngineHash,
     next_token: u32,
     ranks: Vec<RankModel>,
-    /// The batch that clears rank 0.
     clear_at: usize,
 }
 
-/// One block's digest and published integer in `engine`'s algorithm.
 fn block(engine: EngineHash, prior: Option<&Digest32>, tokens: &[u32]) -> (Digest32, i64) {
     match engine {
         EngineHash::Sglang => {
@@ -148,8 +119,6 @@ impl Generator {
         }
     }
 
-    /// Tokens no earlier block had, so every new block is a new hash and the
-    /// only repeated hashes are the deliberate second copies.
     fn fresh_tokens(&mut self) -> Vec<u32> {
         (0..BLOCK_SIZE)
             .map(|_| {
@@ -170,9 +139,9 @@ impl Generator {
     fn tail(&self, host: bool) -> EventTail {
         let vllm = self.engine == EngineHash::VllmSha256Cbor;
         EventTail {
-            medium: Some(self.medium(host).to_string()),
+            medium: Some(self.medium(host).into()),
             group_idx: vllm.then_some(0),
-            kv_cache_spec_kind: vllm.then(|| "full_attention".to_string()),
+            kv_cache_spec_kind: vllm.then(|| "full_attention".into()),
             ..EventTail::default()
         }
     }
@@ -204,7 +173,6 @@ impl Generator {
         })
     }
 
-    /// A chain of one to three new blocks after a live parent, or a new root.
     fn chain(&mut self, rank: usize) -> WireEvent {
         let parent = {
             let live = &self.ranks[rank].live;
@@ -258,8 +226,6 @@ impl Generator {
         Some(self.stored(vec![hash], parent, tokens, false))
     }
 
-    /// One copy of a leaf freed: a never-removed block moves to `fading`, a
-    /// fading block loses one more copy, the last copy releases its parent.
     fn free_leaf(&mut self, rank: usize) -> Option<i64> {
         let model = &self.ranks[rank];
         let mut candidates: Vec<(bool, usize)> = (0..model.live.len())
@@ -293,8 +259,6 @@ impl Generator {
         Some(hash)
     }
 
-    /// One event of `rank`: a chain, a second copy, a removal of one or two
-    /// leaf copies, a host backup of a live root, or a host eviction.
     fn event(&mut self, rank: usize) -> WireEvent {
         let roll = self.rng.below(100);
         if roll < 55 || self.ranks[rank].live.is_empty() {
@@ -362,8 +326,6 @@ impl Generator {
     }
 }
 
-/// `batches` publisher batches of `engine`'s stream, normalized with the
-/// engine-hash check on, as the relay forwards them.
 fn generated(engine: EngineHash, seed: u64, batches: usize) -> (Vec<KvEventBatch>, Counts) {
     let mut generator = Generator::new(engine, seed, batches);
     let mut normalizer = Normalizer::with_hash_check(engine);
@@ -377,13 +339,6 @@ fn generated(engine: EngineHash, seed: u64, batches: usize) -> (Vec<KvEventBatch
     (stream, normalizer.counts().clone())
 }
 
-// ---------------------------------------------------------------------------
-// The reference and the snapshot's reading
-// ---------------------------------------------------------------------------
-
-/// One batch into the live set a naive replay of the normalized stream
-/// leaves: stores add a copy (capped like the gateway counts them), removals
-/// take one, a clear empties the rank.
 fn replay(live: &mut LiveSet, batch: &KvEventBatch) {
     for event in &batch.events {
         match &event.data {
@@ -426,7 +381,6 @@ fn reference(batches: &[KvEventBatch]) -> LiveSet {
     live
 }
 
-/// Every stored event of the chunks with the rank it came under.
 fn stores(chunks: &[KvEventBatch]) -> Vec<(Option<i32>, &KvBlocksStored)> {
     chunks
         .iter()
@@ -454,8 +408,6 @@ fn emitted(chunks: &[KvEventBatch]) -> LiveSet {
     live
 }
 
-/// A snapshot store as the publisher would have sent it, so the relay's
-/// hash check can rehash the emitted chain.
 fn wire_stored(stored: &KvBlocksStored) -> WireEvent {
     let first = &stored.blocks[0];
     WireEvent::BlockStored(WireStored {
@@ -500,9 +452,9 @@ fn wire_stored(stored: &KvBlocksStored) -> WireEvent {
                 .collect(),
         ),
         tail: EventTail {
-            medium: stored.medium.clone(),
+            medium: stored.medium.clone().map(Into::into),
             group_idx: stored.group_idx,
-            kv_cache_spec_kind: stored.kv_cache_spec_kind.clone(),
+            kv_cache_spec_kind: stored.kv_cache_spec_kind.clone().map(Into::into),
             kv_cache_spec_sliding_window: stored.kv_cache_spec_sliding_window,
             locality: None,
             ownership: stored.ownership.clone(),
@@ -512,7 +464,6 @@ fn wire_stored(stored: &KvBlocksStored) -> WireEvent {
     })
 }
 
-/// Rehash the emitted stores in order with `engine`'s algorithm.
 fn rehash(chunks: &[KvEventBatch], engine: EngineHash) -> Counts {
     let mut checker = Normalizer::with_hash_check(engine);
     let mut event_id = 0;
@@ -544,7 +495,6 @@ const CASES: &[Case] = &[
     },
 ];
 
-/// Enough batches for the live set to span several chunks.
 const BATCHES: usize = 4_000;
 
 #[test]
@@ -552,7 +502,6 @@ fn snapshots_of_the_generated_streams_equal_their_live_sets() {
     for case in CASES {
         let name = case.name;
         let (batches, stream_counts) = generated(case.engine, case.seed, BATCHES);
-        // The generator speaks the engine's hash: everything verified.
         assert!(stream_counts.hash_checked > 0, "{name}: blocks checked");
         assert_eq!(
             (stream_counts.hash_mismatch, stream_counts.hash_unverifiable),
@@ -586,8 +535,6 @@ fn snapshots_of_the_generated_streams_equal_their_live_sets() {
         );
         assert!(chunks.len() > 1, "{name}: the live set spans chunks");
 
-        // Framing: the clear first, every chunk marked, each rank's chunks
-        // stamped consecutively up to its cut (`through` for every rank here).
         assert!(matches!(
             chunks[0].events[0].data,
             Some(kv_cache_event::Data::Cleared(_))
@@ -627,7 +574,6 @@ fn snapshots_of_the_generated_streams_equal_their_live_sets() {
             );
         }
 
-        // Order: a live parent precedes its children, per rank.
         let live_hashes: HashSet<(Option<i32>, i64)> =
             want.keys().map(|(rank, _, hash)| (*rank, *hash)).collect();
         let mut seen: HashSet<(Option<i32>, i64)> = HashSet::new();
@@ -644,8 +590,6 @@ fn snapshots_of_the_generated_streams_equal_their_live_sets() {
             }
         }
 
-        // The engine's own hash over the emitted chains: every block checked
-        // with a known parent, every digest reproduced.
         let counts = rehash(&chunks, case.engine);
         let blocks: u64 = got.values().map(|&copies| u64::from(copies)).sum();
         assert_eq!(counts.hash_checked, blocks, "{name}: every block rehashed");
@@ -666,8 +610,6 @@ fn snapshots_of_the_generated_streams_equal_their_live_sets() {
     }
 }
 
-/// Cutting the stream anywhere and snapshotting there equals the reference
-/// at that point: the state follows removals and clears, not just stores.
 #[test]
 fn snapshots_at_every_cut_of_a_stream_follow_the_reference() {
     let case = &CASES[0];

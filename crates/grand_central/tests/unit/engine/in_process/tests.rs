@@ -10,11 +10,11 @@ use smg_worker::{
 
 use super::*;
 use crate::{
-    document::spec::{Needs, PolicySpec},
+    document::spec::{BindingSpec, Needs, PolicySpec},
     engine::{
         decision::Targets,
         framework::{InTheWay, TieBand},
-        in_process::lists::PublishedList,
+        in_process::{lists::PublishedList, request::PlaceRequest},
         view::RequestFacts,
     },
     policies::random::Random,
@@ -22,10 +22,27 @@ use crate::{
 };
 
 impl InProcess {
-    /// Each new pool value advances the epoch, so tests can count cell fills.
     pub(super) fn values_made(&self) -> u64 {
         self.epochs.load(Ordering::Relaxed)
     }
+}
+
+thread_local! {
+    static KEEPING_ADMITTED: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn lookups() -> u32 {
+    booked::tests::lookups()
+}
+
+pub(super) fn run_keeping_admitted() {
+    if let Some(step) = KEEPING_ADMITTED.with(RefCell::take) {
+        step();
+    }
+}
+
+pub(super) fn keeping_admitted(step: impl FnOnce() + 'static) {
+    KEEPING_ADMITTED.with(|kept| *kept.borrow_mut() = Some(Box::new(step)));
 }
 
 const MODEL: &str = "model-a";
@@ -63,7 +80,6 @@ fn round_robin_with(filter: &str) -> InProcess {
     engine_of(&document)
 }
 
-/// The host supplies facts once per worker in list order at construction. Vision defaults to false.
 #[test]
 fn a_lists_records_take_the_image_bit_its_host_says() {
     let engine = preset("round_robin");
@@ -88,7 +104,6 @@ fn a_lists_records_take_the_image_bit_its_host_says() {
     assert_eq!(sees(&engine.pool_members(&list)), [false; 4]);
 }
 
-/// `pool_members` reads no worker state, even for an unready pool.
 #[test]
 fn the_members_hold_the_shared_list() {
     let engine = preset("round_robin");
@@ -107,8 +122,6 @@ fn the_members_hold_the_shared_list() {
     );
 }
 
-/// Bindings match by model and phase regardless of profile name. The empty ID means all models,
-/// so a spec that binds only some models leaves it unbound.
 #[test]
 fn a_place_is_found_by_its_model_and_phase() {
     let mut document = PolicySpec::preset("round_robin").expect("a built-in preset");
@@ -140,8 +153,6 @@ fn a_place_is_found_by_its_model_and_phase() {
     ));
 }
 
-/// These single picks need both health checks and no row ordering. The `bucket` scorer orders
-/// only prefill rows, leaving its picker to draw among ties here.
 #[test]
 fn a_place_is_picked_alone_where_its_picker_decides_by_itself() {
     for name in ["round_robin", "random", "passthrough", "bucket"] {
@@ -186,8 +197,6 @@ fn a_place_is_picked_alone_where_its_picker_decides_by_itself() {
     ));
 }
 
-/// The gateway pass checks window slots only at prefill and room only at decode. Elsewhere the
-/// corresponding filter prevents the picker from deciding alone.
 #[test]
 fn a_pairs_side_is_picked_alone_at_its_own_place_only() {
     let mut document =
@@ -234,7 +243,6 @@ fn a_pairs_side_is_picked_alone_at_its_own_place_only() {
     }
 }
 
-/// For `single_and_fed`, round robin needs no feed. `random` and `passthrough` need only records.
 #[test]
 fn a_document_is_decided_whole_where_each_place_is_picked_alone_or_fed() {
     let whole = |engine: &InProcess, fed: Needs| engine.spec().engine().single_and_fed(fed);
@@ -262,7 +270,6 @@ fn a_document_is_decided_whole_where_each_place_is_picked_alone_or_fed() {
         ..declared
     };
     assert!(!whole(&default, unfed), "its load stages read reports");
-    // The default feed lacks a ring. `single_and_fed` also excludes sessions and pairs.
     for name in ["consistent_hashing", "prefix_hash", "manual"] {
         assert!(!whole(&preset(name), declared), "{name}");
     }
@@ -272,7 +279,6 @@ fn a_document_is_decided_whole_where_each_place_is_picked_alone_or_fed() {
     assert!(!whole(&engine_of(&pair), declared));
 }
 
-/// Picking alone would silently restore either omitted health check.
 #[test]
 fn a_profile_without_a_health_test_is_not_picked_alone() {
     for (at, left_out) in [(0, "healthy"), (1, "not-overloaded")] {
@@ -321,7 +327,6 @@ fn a_pick_turns_the_pools_own_rotation() {
     }
 }
 
-/// The caller handles an empty result. No whole decision follows `pick` to take another turn.
 #[test]
 fn a_pick_that_keeps_nobody_keeps_its_turn() {
     let engine = preset("round_robin");
@@ -376,7 +381,6 @@ fn a_random_pick_is_one_draw_over_the_ready_workers() {
     }
 }
 
-/// Keep the profile's original spec handle across a reload.
 #[test]
 fn a_pick_runs_under_the_handle_its_profile_was_asked_of() {
     let engine = preset("round_robin");
@@ -454,8 +458,6 @@ fn each_pool_turns_its_own_word() {
     }
 }
 
-/// Match the classic router at every pool size. When a turn lands on an unready worker, the ready
-/// set's rotation takes that turn so the next worker gets no extra share.
 #[test]
 fn a_pick_keeps_exact_shares_past_workers_not_ready() {
     let engine = preset("round_robin");
@@ -512,7 +514,6 @@ fn a_pick_keeps_exact_shares_past_workers_not_ready() {
     }
 }
 
-/// Ignoring overload still excludes unready or stalled workers and those with open breakers.
 #[test]
 fn a_pick_tests_a_worker_as_the_worker_tests_itself() {
     let engine = preset("round_robin");
@@ -583,7 +584,6 @@ fn a_pick_tests_a_worker_as_the_worker_tests_itself() {
     );
 }
 
-/// Here a missed round-robin turn needs a pass. Passthrough has already checked every worker.
 #[test]
 fn a_pick_that_asked_every_worker_is_not_followed_by_a_pass() {
     for workers in [1, 2, 8, 64] {
@@ -610,7 +610,6 @@ fn a_pick_that_asked_every_worker_is_not_followed_by_a_pass() {
     }
 }
 
-/// `pick_among` scans once. Any returned position indexes the caller's narrowed list.
 #[test]
 fn a_pick_among_a_list_turns_the_rotation_of_the_workers_that_pass() {
     let engine = preset("round_robin");
@@ -644,7 +643,6 @@ impl Names {
     }
 }
 
-/// The default `pick_alone` returns `None`, forcing a pass to compare with `RoundRobin::set_key`.
 #[derive(Debug)]
 struct NamesSets(Arc<Names>);
 
@@ -669,7 +667,6 @@ impl Picker for NamesSets {
         Random.pick(facts, candidates, kept, scores, band, out);
     }
 
-    // It refuses no request: a picker that may is not picked alone.
     fn refuses_by_reports(&self) -> bool {
         false
     }
@@ -699,7 +696,6 @@ fn naming_sets() -> (InProcess, Arc<Names>) {
     (engine, names)
 }
 
-/// Listing an absent worker as tried forces a whole decision without excluding a member.
 fn named_on_both_roads(engine: &InProcess, names: &Names, members: &PublishedList) -> (u64, u64) {
     use super::single::tests::{request, Asks};
 
@@ -726,8 +722,6 @@ fn named_on_both_roads(engine: &InProcess, names: &Names, members: &PublishedLis
     (pass, Names::one(&names.decisions))
 }
 
-/// For the same set, a pass and a whole decision must share a rotation. Both keys use recorded
-/// IDs and DP ranks. Host-supplied IDs take precedence over worker addresses.
 #[test]
 fn a_pass_names_a_set_as_a_whole_decision_names_the_rows_it_kept() {
     let (engine, names) = naming_sets();
@@ -749,7 +743,6 @@ fn a_pass_names_a_set_as_a_whole_decision_names_the_rows_it_kept() {
     assert_ne!(own_pass, pass, "the stated ids name the set");
 }
 
-/// These ranks share an address and a default ID, so their rank distinguishes their rows.
 #[test]
 fn a_pass_names_a_rank_of_an_engine_as_a_whole_decision_names_its_row() {
     let (engine, names) = naming_sets();
@@ -773,8 +766,6 @@ fn a_pass_names_a_rank_of_an_engine_as_a_whole_decision_names_its_row() {
     assert_ne!(named_less(0), named_less(1), "the rank is in the name");
 }
 
-/// `pick_among` keeps no list records, so its key uses worker handles. Replacing workers at the
-/// same addresses here changes only that key because the published rows retain their IDs and ranks.
 #[test]
 fn a_callers_own_list_keeps_a_rotation_of_its_own() {
     let (engine, names) = naming_sets();
@@ -799,8 +790,6 @@ fn a_callers_own_list_keeps_a_rotation_of_its_own() {
     assert_eq!(lent(&again), lent(&first), "the same rows");
 }
 
-/// A pass cannot name a set without records, even if workers qualify. For a bare internal pool,
-/// the following whole decision creates them.
 #[test]
 fn a_list_made_with_no_records_is_not_passed_over() {
     let (engine, names) = naming_sets();
@@ -868,4 +857,68 @@ fn a_request_is_made_from_the_document_its_decision_is_made_under() {
     let generation = maker.generation.get().expect("the maker ran");
     assert_eq!(generation, document.generation);
     assert_eq!(pick.trace.generation, generation);
+}
+
+fn two_model_engine(first: &str, second: &str) -> &'static InProcess {
+    let mut doc = PolicySpec::preset("round_robin").expect("round_robin preset");
+    let pass = PolicySpec::preset("passthrough").expect("passthrough preset");
+    doc.profiles
+        .insert("second".to_owned(), pass.profiles["passthrough"].clone());
+    doc.bindings[0].matcher.model = first.to_owned();
+    let mut other = BindingSpec::default();
+    other.matcher.model = second.to_owned();
+    other.profile = Some("second".into());
+    doc.bindings.push(other);
+    Box::leak(Box::new(engine_of(&doc)))
+}
+
+#[test]
+fn another_model_takes_its_own_path_on_the_same_list() {
+    let workers = pool(4);
+    let pairs = [
+        ("a", "b"),
+        ("ab", "ac"),
+        ("abc", "axc"),
+        ("m-04", "m-05"),
+        ("model-7", "modxl-7"),
+        ("model-08", "modxl-08"),
+        ("bench-model", "bench-modex"),
+        ("bench-model", "bexch-model"),
+        ("model-len-16-aaa", "model-len-16-aab"),
+        ("model-len-17-aaaa", "model-len-17-aaab"),
+        ("model-len-17-aaaa", "model-lxn-17-aaaa"),
+        (
+            "meta-llama/Llama-3.1-8B-Instruct",
+            "meta-llama/Llama-3.1-8B-Instrucx",
+        ),
+        (
+            "deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
+            "deepseek-ai/DeepSeek-R1-Distill-Llama-70X",
+        ),
+        (
+            "a-very-long-model-name-over-sixty-four-bytes-for-fallback-coverage-a",
+            "a-very-long-model-name-over-sixty-four-bytes-for-fallback-coverage-b",
+        ),
+        ("bench-model", "bench-model-2"),
+    ];
+    for (first, second) in pairs {
+        let engine = two_model_engine(first, second);
+        let list = PublishedList::new(Arc::clone(&workers));
+        let lent = list.lent();
+        let req_a = PlaceRequest::of(first, WorkerLists::Single(lent));
+        let placed_a = engine.place(&req_a).expect("first model places");
+        assert_eq!(placed_a.profile, "round_robin", "{first} vs {second}");
+
+        let req_b = PlaceRequest::of(second, WorkerLists::Single(lent));
+        let placed_b = engine.place(&req_b).expect("second model places");
+        assert_eq!(placed_b.profile, "second", "{first} vs {second}");
+        assert_eq!(
+            engine
+                .in_force()
+                .spec
+                .engine()
+                .binding_position(second, Phase::Single),
+            Some(1)
+        );
+    }
 }

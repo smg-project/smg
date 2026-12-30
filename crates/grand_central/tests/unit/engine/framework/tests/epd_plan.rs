@@ -1,8 +1,5 @@
 use super::*;
 
-/// The assignment's path is the single plan's alone: under `epd` an
-/// encode item of a `manual` profile is not placed by it, so the picker
-/// is asked and declines by its name, as on a side of a pair.
 #[test]
 fn the_manual_picker_declines_an_encode_item_under_the_epd_plan() {
     let engine = Engine::new(
@@ -53,9 +50,6 @@ fn epd_engine() -> Engine {
     )
 }
 
-/// A single or encode request passes over a pair binding. With no other
-/// binding, the engine declines it. The sides covered by each plan resolve
-/// to their profiles.
 #[test]
 fn a_single_or_encode_request_under_the_pair_plan_is_declined_by_the_binding() {
     let pair = Engine::new(
@@ -99,9 +93,6 @@ fn a_single_or_encode_request_under_the_pair_plan_is_declined_by_the_binding() {
     assert_eq!(side(Phase::Decode), Some((0, "strict".to_string())));
 }
 
-/// The `epd` plan reads the rows' compatibility and vision bits before
-/// the encode profile's own stages, and a pool they empty names them; a
-/// single-plan binding never reads the bits.
 #[test]
 fn the_epd_plan_filters_encoders_by_ec_compatibility_and_vision_and_names_the_stage() {
     let epd = epd_engine();
@@ -175,13 +166,6 @@ fn the_epd_plan_filters_encoders_by_ec_compatibility_and_vision_and_names_the_st
     );
 }
 
-/// A video asks vision as an image does: a request of the encode phase
-/// whose media is video alone takes the vision encoder alone, and a
-/// pool with none is shed under the rule's stage. Audio alone asks
-/// none. The classic router asks vision for any pixel item, an image
-/// or a video (`is_pixel_modality` and `request_needs_vision`,
-/// `model_gateway/src/routers/grpc/multimodal/capability.rs:325-344`
-/// on main d6517a4fe).
 #[test]
 fn a_video_alone_takes_the_vision_encoder_under_the_epd_plan() {
     let epd = epd_engine();

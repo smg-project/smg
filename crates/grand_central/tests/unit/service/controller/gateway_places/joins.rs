@@ -1,5 +1,3 @@
-//! `asked` checks each cached gateway veto join against a fresh join at the same instant.
-
 use std::{ptr, sync::Weak};
 
 use smg_worker::{registry::Generation, test_support::ready_worker};
@@ -29,7 +27,6 @@ fn fleet(count: usize) -> (MemoryStore, Vec<WorkerId>) {
     (store, ids)
 }
 
-/// IDs are sorted for the join but retain their original positions.
 struct List {
     of: Arc<Members>,
     ids: Vec<(WorkerId, u32)>,
@@ -102,7 +99,6 @@ fn names_hold(table: &Joins) {
     }
 }
 
-/// Cache the veto and hold deadlines per run and list. Test both at each decision's instant.
 #[test]
 fn a_join_is_made_once_and_read_at_each_decisions_instant() {
     let (store, ids) = fleet(6);
@@ -130,7 +126,6 @@ fn a_join_is_made_once_and_read_at_each_decisions_instant() {
     assert_eq!(asked(&mut table, &world, ASKER, &first, at(61)), whole());
     assert_eq!(asked(&mut table, &world, ASKER, &second, at(61)), whole());
     assert_eq!(table.made, 2);
-    // A veto whose hold ends ahead of it: held, then doubted alone.
     let written = store.gateway_veto_noted(ASKER, ids[2], Some(at(60)), Some(at(10)), false, t0);
     assert_eq!(written, VetoWrite::Written);
     let world = store.snapshot();
@@ -144,7 +139,6 @@ fn a_join_is_made_once_and_read_at_each_decisions_instant() {
         held(None, &[1, 2], &[1])
     );
     assert_eq!(table.made, 3);
-    // A gateway without vetoes skips the table. The second list's join retains the earlier run.
     assert_eq!(asked(&mut table, &world, OTHER, &first, t0), whole());
     assert_eq!((table.made, table.runs.len()), (3, 2));
 }
@@ -269,7 +263,6 @@ fn a_list_of_a_later_membership_is_read_under_the_decisions_own_run() {
         asked(&mut table, &newer, ASKER, &after, t0),
         held(None, &all, &all)
     );
-    // The earlier world lacks the new worker's veto.
     let two = stalled(&listed_after, &[first, second]);
     assert_eq!(
         asked(&mut table, &older, ASKER, &after, t0),
@@ -357,7 +350,6 @@ fn a_dropped_generation_keeps_no_worker_alive_through_the_table() {
     assert!(generation.upgrade().is_none());
 }
 
-/// A leave prunes expired vetoes but must preserve unaffected runs by address for join reuse.
 #[test]
 fn a_veto_that_ends_leaves_the_other_gateways_runs_and_joins_as_they_stood() {
     let (store, ids) = fleet(4);
@@ -438,8 +430,6 @@ fn at_its_bound_the_table_reads_every_join_and_one_more_lets_one_go() {
     names_hold(&table);
 }
 
-/// A run and its join always fit alone under the normal bound (at most 8,192 vetoes combined).
-/// With a smaller bound, an ask may have to use the join without caching it.
 #[test]
 fn past_its_vetoes_the_table_lets_a_join_go_or_keeps_none() {
     let (store, ids) = fleet(12);
@@ -487,7 +477,6 @@ fn past_its_vetoes_the_table_lets_a_join_go_or_keeps_none() {
     assert_eq!(counts(&table), (0, 0));
 }
 
-/// Keep the old run until its last join is replaced.
 #[test]
 fn a_new_run_takes_the_place_of_the_old_under_each_name() {
     let (store, ids) = fleet(6);
@@ -532,12 +521,171 @@ fn a_new_run_takes_the_place_of_the_old_under_each_name() {
 fn an_entry_and_a_fallen_generation_weigh_what_the_bound_states() {
     let (hold, join) = (size_of::<(usize, Hold)>(), size_of::<(Named, Join)>());
     assert!(hold <= 40 && join <= 48, "{hold} and {join}");
-    // Allow two slots per entry, one extra byte per slot and at most one run per join.
     let entries = 2 * JOINS * (hold + 1 + join + 1) + JOINS * size_of::<Named>();
     assert!(entries < 1 << 20, "the entries: {entries}");
-    // Each weak reference can retain a separate allocation for two counts and a dropped `Members`.
-    // With follower support, allow two words per role for list places and two for the ring cell.
     let fallen = JOINS * (2 * size_of::<usize>() + size_of::<Members>());
     let bound = (3 << 20) + (64 << 10);
     assert!(fallen <= bound, "the fallen generations: {fallen}");
+}
+
+#[test]
+fn warm_mixed_wire_veto_join_skips_per_request_reach_takes() {
+    let (store, ids) = fleet(4);
+    let t0 = Instant::now();
+    let at = |seconds: u64| t0 + Duration::from_secs(seconds);
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, ids[0], Some(at(60)), Some(at(10)), false, t0),
+        VetoWrite::Written
+    );
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, ids[1], Some(at(60)), None, false, t0),
+        VetoWrite::Written
+    );
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, ids[2], Some(at(30)), None, false, t0),
+        VetoWrite::Written
+    );
+    assert_eq!(
+        store.gateway_veto_noted(ASKER, ids[3], Some(at(60)), Some(at(60)), false, t0),
+        VetoWrite::Written
+    );
+    let mut list = List::of(&ids);
+    list.reach = ListReach::new([any(HTTP), any(GRPC), any(HTTP), any(GRPC)]);
+    let world = store.snapshot();
+    let vetoes = world.gateway_vetoes(ASKER);
+    let mut table = Joins::default();
+    let mut buffers = GatewayPlaces::default();
+
+    let http_cold = buffers.taken_under(
+        &mut table,
+        &list.reach,
+        stating(ASKER, HTTP),
+        vetoes,
+        list.listed(),
+        t0,
+    );
+    assert_eq!(Answer::from(http_cold), held(Some(&[0, 2]), &[0, 2], &[0]));
+    let grpc_cold = buffers.taken_under(
+        &mut table,
+        &list.reach,
+        stating(ASKER, GRPC),
+        vetoes,
+        list.listed(),
+        t0,
+    );
+    assert_eq!(Answer::from(grpc_cold), held(Some(&[1, 3]), &[1, 3], &[3]));
+    let plain_cold = buffers.taken_under(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        vetoes,
+        list.listed(),
+        t0,
+    );
+    assert_eq!(Answer::from(plain_cold), held(None, &[0, 1, 2, 3], &[0, 3]));
+    counts_hold(&table);
+
+    let takes_after_warm = list.reach.takes_calls();
+    for _ in 0..25 {
+        let http = buffers.taken_under(
+            &mut table,
+            &list.reach,
+            stating(ASKER, HTTP),
+            vetoes,
+            list.listed(),
+            at(11),
+        );
+        assert_eq!(Answer::from(http), held(Some(&[0, 2]), &[0, 2], &[]));
+
+        let grpc = buffers.taken_under(
+            &mut table,
+            &list.reach,
+            stating(ASKER, GRPC),
+            vetoes,
+            list.listed(),
+            at(11),
+        );
+        assert_eq!(Answer::from(grpc), held(Some(&[1, 3]), &[1, 3], &[3]));
+    }
+    let http_expired = buffers.taken_under(
+        &mut table,
+        &list.reach,
+        stating(ASKER, HTTP),
+        vetoes,
+        list.listed(),
+        at(31),
+    );
+    assert_eq!(Answer::from(http_expired), held(Some(&[0, 2]), &[0], &[]));
+    assert_eq!(
+        list.reach.takes_calls(),
+        takes_after_warm,
+        "warm mixed-wire veto joins must evaluate only expiry without re-checking ListReach::takes"
+    );
+
+    // Emptied wire masks and subset_hint=0 return before touching Joins.
+    let made_before = table.made;
+    assert_eq!(
+        Answer::from(buffers.taken_under(
+            &mut table,
+            &list.reach,
+            stating(ASKER, WireModes::NONE),
+            vetoes,
+            list.listed(),
+            t0,
+        )),
+        Answer::Emptied(WIRES)
+    );
+    assert_eq!(
+        Answer::from(buffers.taken_under(
+            &mut table,
+            &list.reach,
+            none_of(plain(ASKER)),
+            vetoes,
+            list.listed(),
+            t0,
+        )),
+        Answer::Emptied(SUBSET_HINT)
+    );
+    assert_eq!(table.made, made_before);
+    assert_eq!(list.reach.takes_calls(), takes_after_warm);
+    counts_hold(&table);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "a held join equals one made now")]
+fn held_debug_assert_catches_mismatched_join_places() {
+    let (store, ids) = fleet(4);
+    let t0 = Instant::now();
+    let until = Some(t0 + Duration::from_secs(60));
+    for &id in &ids {
+        assert_eq!(
+            store.gateway_veto_noted(ASKER, id, until, None, false, t0),
+            VetoWrite::Written
+        );
+    }
+    let mut list = List::of(&ids);
+    list.reach = ListReach::new([any(HTTP), any(GRPC), any(HTTP), any(GRPC)]);
+    let world = store.snapshot();
+    let vetoes = world.gateway_vetoes(ASKER);
+    let mut table = Joins::default();
+    let mut buffers = GatewayPlaces::default();
+    assert_eq!(
+        Answer::from(buffers.taken_under(
+            &mut table,
+            &list.reach,
+            stating(ASKER, HTTP),
+            vetoes,
+            list.listed(),
+            t0,
+        )),
+        held(Some(&[0, 2]), &[0, 2], &[])
+    );
+    let _ = table.held(
+        ASKER,
+        usize::from(HTTP.bits()),
+        Some(&[1, 3]),
+        vetoes,
+        list.listed(),
+    );
 }

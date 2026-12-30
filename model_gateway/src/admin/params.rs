@@ -1,9 +1,5 @@
-//! The query-string and path-segment extractors of the control-plane
-//! management endpoints (the worker and tokenizer routes): a value the type
-//! does not take is refused in the control plane's own error envelope
-//! (`{"error": ..., "code": ...}`, the shape [`super::json::AdminJson`]
-//! answers for a body), not with the framework's plain-text 400, so a client
-//! reads one shape from these endpoints whatever went wrong.
+//! Extractors that refuse a bad query or path in the control plane's `{"error": ..., "code": ...}`
+//! envelope, not the framework's plain-text 400.
 
 use axum::{
     extract::{
@@ -17,7 +13,6 @@ use serde::de::DeserializeOwned;
 
 use super::json::refusal;
 
-/// A query string of the control-plane management endpoints.
 pub(crate) struct AdminQuery<T>(pub T);
 
 impl<S, T> FromRequestParts<S> for AdminQuery<T>
@@ -35,7 +30,6 @@ where
     }
 }
 
-/// A path segment of the control-plane management endpoints.
 pub(crate) struct AdminPath<T>(pub T);
 
 impl<S, T> FromRequestParts<S> for AdminPath<T>
@@ -53,16 +47,12 @@ where
     }
 }
 
-/// A query string the type does not take: 400 in the envelope with the
-/// framework's reason.
 fn refuse_query(err: &QueryRejection) -> Response {
     refusal(StatusCode::BAD_REQUEST, "BAD_REQUEST", err.body_text())
 }
 
-/// A path segment that is not UTF-8 or does not parse as the type: 400 in
-/// the envelope with the framework's reason. A rejection the route itself
-/// causes (no such parameter, a shape the extractor cannot fill) keeps the
-/// framework's answer: a 500 of the route's making, never a client's.
+/// A path rejection that is not a 400 comes from the route itself, not the client, so it keeps the
+/// framework's answer (a 500).
 fn refuse_path(err: PathRejection) -> Response {
     if err.status() == StatusCode::BAD_REQUEST {
         refusal(StatusCode::BAD_REQUEST, "BAD_REQUEST", err.body_text())

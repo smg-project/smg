@@ -1,0 +1,62 @@
+shows: When every decode worker is at its load limit, a pair request is held once in the spec's queue and placed once the in-flight pair finishes.
+
+workers:
+  - name: p1
+    role: prefill
+  - name: d1
+    role: decode
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate, role: decode }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, role: decode }
+        is: 0
+  # 23 decode passes of 250 ms after prefill: this pair occupies d1 for about 5.75 s.
+  - send:
+      as: ahead
+      open: true
+      body: { model: mock-model, max_tokens: 24, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: d1, running: 1 }
+  # Held in the spec's queue until `ahead` frees d1, then placed once.
+  - send:
+      as: behind
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+      worker: { d1: 1 }
+      attempts: 2
+  - answers:
+      of: behind
+      status: 200
+      worker: { d1: 1 }
+      ended_after: ahead
+      attempts: 2
+  - received: { p1: 3, d1: 3 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: passed }
+      is: 1
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1
+  - metric:
+      name: smg_policy_admission_tickets_total
+      labels: { admission: gate, band: "0", end: turn }
+      is: 1

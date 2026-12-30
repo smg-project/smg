@@ -35,7 +35,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Arc, OnceLock,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -45,28 +45,20 @@ use axum::{
     routing::get,
     Router,
 };
+use engine_zmq_client::protocol::cache_hits::{CacheHitSource, CacheHits};
 use futures::FutureExt;
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Label, Level, Metadata, Recorder};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use smg_grpc_client::{vllm_proto as vllm, WorkerMediaFault};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::Instant};
 use tonic::{Code, Status};
 use tracing::{info, warn};
 
-use crate::{ServerThread, ServicerError, Shutdown};
+use crate::{realtime::RealtimeAccountingSnapshot, ServerThread, ServicerError, Shutdown};
 
-/// The exposition content type, as the gateway answers it.
 const CONTENT_TYPE_PROMETHEUS: &str = "text/plain; version=0.0.4; charset=utf-8";
-/// How often the listener's thread drains pending histogram samples into
-/// the rendered distributions (and resets the pressure sampler) between
-/// scrapes.
 pub(crate) const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
-/// Pending inter-token observations above which the sampler drops the next
-/// one and counts it: about 8 MB at the measured cost per pending sample,
-/// reached only by a servicer nobody scrapes for minutes at tens of thousands
-/// of tokens per second, or whose listener thread died.
 pub(crate) const ITL_PENDING_BOUND: u32 = 512 * 1024;
-/// The least a stop gives the listener to close, however spent the budget.
 const METRICS_STOP_FLOOR: Duration = Duration::from_millis(500);
 
 /// vLLM's time-to-first-token buckets (seconds): the same edges, so a
@@ -86,17 +78,12 @@ pub(crate) const REQUEST_LATENCY_BUCKETS: &[f64] = &[
     0.3, 0.5, 0.8, 1.0, 1.5, 2.0, 2.5, 5.0, 10.0, 15.0, 20.0, 30.0, 40.0, 50.0, 60.0, 120.0, 240.0,
     480.0, 960.0, 1920.0, 7680.0,
 ];
-/// Buckets of the `n` parameter.
 pub(crate) const PARAMS_N_BUCKETS: &[f64] = &[1.0, 2.0, 5.0, 10.0, 20.0];
-/// Buckets of the media references a request carries, per modality.
 pub(crate) const MEDIA_ITEMS_BUCKETS: &[f64] =
     &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 16.0, 32.0, 64.0];
-/// The token-count buckets' ceiling when the model's context length is not
-/// known.
 const DEFAULT_MAX_MODEL_LEN: u32 = 32_768;
 
-/// A 1-2-5 series of bucket edges up to `max_value` (vLLM's
-/// `build_1_2_5_buckets`): the token-count histograms' edges.
+/// A 1-2-5 series of bucket edges up to `max_value`, as vLLM's `build_1_2_5_buckets`.
 pub(crate) fn one_two_five_buckets(max_value: u32) -> Vec<f64> {
     let max_value = f64::from(max_value.max(1));
     let mut buckets = Vec::new();
@@ -113,23 +100,15 @@ pub(crate) fn one_two_five_buckets(max_value: u32) -> Vec<f64> {
     }
 }
 
-/// How a request ended, as `smg_servicer_requests_total` splits it. A
-/// fan-out (`n > 1`) is one request: its reason is that of the last choice
-/// to end, with an abort winning over the rest.
+/// A fan-out (`n > 1`) is one request: its reason is that of the last choice to end, with an abort
+/// winning over the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum FinishReason {
-    /// The engine's stop (EOS, a stop id, or a stop string this servicer
-    /// matched itself).
     Stop = 0,
-    /// The token budget ran out.
     Length = 1,
-    /// The caller's abort (the `Abort` RPC or a dropped stream), or the
-    /// engine's own.
     Abort = 2,
-    /// The engine or the wire failed the request.
     Error = 3,
-    /// A shutdown cut the request while it was still open.
     Cut = 4,
 }
 
@@ -141,7 +120,6 @@ impl FinishReason {
         Self::Error,
         Self::Cut,
     ];
-    /// No choice has ended yet.
     const NONE: u8 = u8::MAX;
 
     const fn label(self) -> &'static str {
@@ -154,9 +132,8 @@ impl FinishReason {
         }
     }
 
-    /// The reason a terminal `Complete` carries on every wire (`stop`,
-    /// `length`, `abort`, `error`); anything else counts as a stop, the way
-    /// the adapters normalize an unknown wire value.
+    /// Anything other than `length`, `abort` or `error` counts as a stop, the way the adapters
+    /// normalize an unknown wire value.
     pub(crate) fn from_wire(finish_reason: &str) -> Self {
         match finish_reason {
             "length" => Self::Length,
@@ -171,17 +148,11 @@ impl FinishReason {
     }
 }
 
-/// Why a request was refused before it reached the engine
-/// (`smg_servicer_requests_refused_total`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Refusal {
-    /// The id names a request still in flight.
     DuplicateId = 0,
-    /// The servicer is draining.
     Draining = 1,
-    /// The request itself was invalid.
     InvalidArgument = 2,
-    /// The request's media could not be processed.
     Media = 3,
 }
 
@@ -203,25 +174,15 @@ impl Refusal {
     }
 }
 
-/// The message of the `UNAVAILABLE` status a draining servicer refuses new
-/// requests with (the registry's), the one refusal told apart by its text.
+/// The one refusal told apart by its text: must match the registry's draining message.
 pub(crate) const DRAINING_MESSAGE: &str = "servicer is draining";
 
-/// The lifecycle state a scrape reports as `smg_servicer_state`, one-hot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ServicerState {
-    /// The engine has not completed its handshake.
     Starting = 0,
-    /// The engine is connected and alive, admission is open and readiness
-    /// is reported.
     Serving = 1,
-    /// The lifecycle owner announced a drain: admission is closed.
     Draining = 2,
-    /// The engine connection failed or the engine is no longer alive.
     EngineDown = 3,
-    /// The engine is connected and alive and admission is open, but the
-    /// lifecycle owner holds readiness back (a planned warm-up before
-    /// SERVING).
     WarmingUp = 4,
 }
 
@@ -245,34 +206,28 @@ impl ServicerState {
     }
 }
 
-/// What a scrape reads off the servicer's state: the gauges that are
-/// derived rather than counted.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Snapshot {
-    /// Admitted requests still preprocessing, streaming, or unwinding.
     pub(crate) active: usize,
     pub(crate) state: Option<ServicerState>,
+    pub(crate) realtime: Option<RealtimeAccountingSnapshot>,
 }
 
-/// The facts a servicer's metrics carry on every series: fixed for the life
-/// of the process.
 pub(crate) struct Identity {
-    /// The served model name (`model` label).
     pub(crate) model: String,
-    /// The wire's name (`wire` label): the per-engine module's constant.
     pub(crate) wire: &'static str,
-    /// The engines that dial in: one handle set per rank (`rank` label).
     pub(crate) ranks: usize,
-    /// The model's context length, the token-count histograms' ceiling.
     pub(crate) max_model_len: u32,
-    /// Whether this servicer matches string stops itself (vLLM and
-    /// TokenSpeed; SGLang's scheduler matches its own): the string-stop
-    /// family is registered only then.
     pub(crate) matches_string_stops: bool,
     /// Whether this servicer processes media itself (the worker-side media
     /// path): the three media families are registered only then, so a wire
     /// that measures no media exports no media series.
     pub(crate) processes_media: bool,
+    /// Whether the engine reports cached prompt tokens by source, which registers that family.
+    pub(crate) reports_cache_hits: bool,
+    /// Whether a native realtime session backend is mounted: realtime families are registered only
+    /// then so unary-only servicers export no realtime series.
+    pub(crate) serves_realtime: bool,
 }
 
 /// The handles of one data-parallel rank.
@@ -280,6 +235,8 @@ struct RankHandles {
     requests_total: [Counter; FinishReason::ALL.len()],
     prompt_tokens: Counter,
     prompt_tokens_cached: Counter,
+    /// Indexed by [`CacheHitSource`] discriminant.
+    prompt_tokens_cached_by_source: Option<[Counter; CacheHitSource::ALL.len()]>,
     generation_tokens: Counter,
     string_stops: Option<Counter>,
     time_to_first_token: Histogram,
@@ -292,9 +249,7 @@ struct RankHandles {
     request_params_n: Histogram,
 }
 
-/// The plain atomics the request path adds to; mapped onto the rank's
-/// counters at scrape (`Counter::absolute`). They exist whether or not a
-/// listener does: the periodic stats line reads the token totals.
+/// These exist whether or not a listener does: the periodic stats line reads the token totals.
 #[derive(Default)]
 struct RankTotals {
     prompt_tokens: AtomicU64,
@@ -303,19 +258,12 @@ struct RankTotals {
     string_stops: AtomicU64,
 }
 
-/// What exists only with a listener: the recorder and every handle on it.
 struct Recorded {
     handle: PrometheusHandle,
     ranks: Vec<RankHandles>,
-    /// The handles of a rank beyond the configured width (an engine that
-    /// dialed in under an index the launcher did not announce), built on
-    /// first use under `rank="other"`.
     other_rank: OnceLock<RankHandles>,
     registrar: Registrar,
     refused: [Counter; Refusal::ALL.len()],
-    /// One counter per gRPC code, registered on the first error of that
-    /// code (an error is a cold path; a code that never happens renders no
-    /// series).
     errors: Vec<OnceLock<Counter>>,
     active: Gauge,
     state: [Gauge; ServicerState::ALL.len()],
@@ -323,15 +271,12 @@ struct Recorded {
     scrape_seconds: Gauge,
     scrapes_ok: Counter,
     scrapes_failed: Counter,
-    /// Worker-side media: the references per request by modality (image,
-    /// video, audio), the time per stage, the requests by outcome; `None` on
-    /// a wire that processes no media itself.
     media_items: Option<[Histogram; MEDIA_MODALITIES.len()]>,
     media_stages: Option<[Histogram; MediaStage::ALL.len()]>,
     media_outcomes: Option<[Counter; MediaOutcome::ALL.len()]>,
+    realtime: Option<RealtimeHandles>,
 }
 
-/// Registers handles on this servicer's own recorder with its fixed labels.
 struct Registrar {
     recorder: metrics_exporter_prometheus::PrometheusRecorder,
     model: String,
@@ -383,7 +328,7 @@ impl Registrar {
             .describe_histogram(KeyName::from_const_str(name), None, help.into());
     }
 
-    fn rank(&self, rank: &str, string_stops: bool) -> RankHandles {
+    fn rank(&self, rank: &str, string_stops: bool, cache_hits: bool) -> RankHandles {
         let labels: &[(&'static str, &str)] = &[("rank", rank)];
         RankHandles {
             requests_total: FinishReason::ALL.map(|reason| {
@@ -394,6 +339,14 @@ impl Registrar {
             }),
             prompt_tokens: self.counter(names::PROMPT_TOKENS_TOTAL, labels),
             prompt_tokens_cached: self.counter(names::PROMPT_TOKENS_CACHED_TOTAL, labels),
+            prompt_tokens_cached_by_source: cache_hits.then(|| {
+                CacheHitSource::ALL.map(|source| {
+                    self.counter(
+                        names::PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL,
+                        &[("rank", rank), ("source", source.label())],
+                    )
+                })
+            }),
             generation_tokens: self.counter(names::GENERATION_TOKENS_TOTAL, labels),
             string_stops: string_stops.then(|| self.counter(names::STRING_STOPS_TOTAL, labels)),
             time_to_first_token: self.histogram(names::TIME_TO_FIRST_TOKEN_SECONDS, labels),
@@ -409,7 +362,6 @@ impl Registrar {
     }
 }
 
-/// The family names, each with the prefix.
 pub(crate) mod names {
     pub(crate) const REQUESTS_TOTAL: &str = "smg_servicer_requests_total";
     pub(crate) const REQUESTS_REFUSED_TOTAL: &str = "smg_servicer_requests_refused_total";
@@ -417,6 +369,8 @@ pub(crate) mod names {
     pub(crate) const REQUEST_ERRORS_TOTAL: &str = "smg_servicer_request_errors_total";
     pub(crate) const PROMPT_TOKENS_TOTAL: &str = "smg_servicer_prompt_tokens_total";
     pub(crate) const PROMPT_TOKENS_CACHED_TOTAL: &str = "smg_servicer_prompt_tokens_cached_total";
+    pub(crate) const PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL: &str =
+        "smg_servicer_prompt_tokens_cached_by_source_total";
     pub(crate) const GENERATION_TOKENS_TOTAL: &str = "smg_servicer_generation_tokens_total";
     pub(crate) const STRING_STOPS_TOTAL: &str = "smg_servicer_string_stops_total";
     pub(crate) const TIME_TO_FIRST_TOKEN_SECONDS: &str = "smg_servicer_time_to_first_token_seconds";
@@ -436,10 +390,238 @@ pub(crate) mod names {
     pub(crate) const MEDIA_ITEMS_PER_REQUEST: &str = "smg_servicer_media_items_per_request";
     pub(crate) const MEDIA_PROCESSING_SECONDS: &str = "smg_servicer_media_processing_seconds";
     pub(crate) const MEDIA_REQUESTS_TOTAL: &str = "smg_servicer_media_requests_total";
+    pub(crate) const REALTIME_OPEN_SLOTS: &str = "smg_servicer_realtime_open_slots";
+    pub(crate) const REALTIME_PENDING_OPENS: &str = "smg_servicer_realtime_pending_opens";
+    pub(crate) const REALTIME_PROCESSING_UTTERANCES: &str =
+        "smg_servicer_realtime_processing_utterances";
+    pub(crate) const REALTIME_BACKLOG_SECONDS: &str = "smg_servicer_realtime_backlog_seconds";
+    pub(crate) const REALTIME_BUFFERED_BYTES: &str = "smg_servicer_realtime_buffered_bytes";
+    pub(crate) const REALTIME_MAX_SESSIONS: &str = "smg_servicer_realtime_max_sessions";
+    pub(crate) const REALTIME_SESSIONS_OPENED_TOTAL: &str =
+        "smg_servicer_realtime_sessions_opened_total";
+    pub(crate) const REALTIME_SESSIONS_REJECTED_TOTAL: &str =
+        "smg_servicer_realtime_sessions_rejected_total";
+    pub(crate) const REALTIME_SESSIONS_CLOSED_TOTAL: &str =
+        "smg_servicer_realtime_sessions_closed_total";
+    pub(crate) const REALTIME_UTTERANCES_TOTAL: &str = "smg_servicer_realtime_utterances_total";
+    pub(crate) const REALTIME_AUDIO_BYTES_TOTAL: &str = "smg_servicer_realtime_audio_bytes_total";
+    pub(crate) const REALTIME_STALE_EVENTS_DROPPED_TOTAL: &str =
+        "smg_servicer_realtime_stale_events_dropped_total";
+    pub(crate) const REALTIME_UTTERANCE_DURATION_SECONDS: &str =
+        "smg_servicer_realtime_utterance_duration_seconds";
+    pub(crate) const REALTIME_SESSION_DURATION_SECONDS: &str =
+        "smg_servicer_realtime_session_duration_seconds";
+    pub(crate) const REALTIME_PREPROCESS_DURATION_SECONDS: &str =
+        "smg_servicer_realtime_preprocess_duration_seconds";
 }
 
-/// A media request's stage, for its time: the wait for a processing slot
-/// and the processing itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RealtimeRejectReason {
+    CapacityExhausted = 0,
+    Draining = 1,
+    WarmingUp = 2,
+    NotReady = 3,
+    UnsupportedVersion = 4,
+    UnsupportedModel = 5,
+    UnsupportedOperation = 6,
+    UnsupportedAudioFormat = 7,
+    RankUnavailable = 8,
+    DuplicateOpen = 9,
+    InvalidFrame = 10,
+    EnginePaused = 11,
+    EngineFailure = 12,
+    Internal = 13,
+}
+
+impl RealtimeRejectReason {
+    const ALL: [Self; 14] = [
+        Self::CapacityExhausted,
+        Self::Draining,
+        Self::WarmingUp,
+        Self::NotReady,
+        Self::UnsupportedVersion,
+        Self::UnsupportedModel,
+        Self::UnsupportedOperation,
+        Self::UnsupportedAudioFormat,
+        Self::RankUnavailable,
+        Self::DuplicateOpen,
+        Self::InvalidFrame,
+        Self::EnginePaused,
+        Self::EngineFailure,
+        Self::Internal,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::CapacityExhausted => "capacity_exhausted",
+            Self::Draining => "draining",
+            Self::WarmingUp => "warming_up",
+            Self::NotReady => "not_ready",
+            Self::UnsupportedVersion => "unsupported_version",
+            Self::UnsupportedModel => "unsupported_model",
+            Self::UnsupportedOperation => "unsupported_operation",
+            Self::UnsupportedAudioFormat => "unsupported_audio_format",
+            Self::RankUnavailable => "rank_unavailable",
+            Self::DuplicateOpen => "duplicate_open",
+            Self::InvalidFrame => "invalid_frame",
+            Self::EnginePaused => "engine_paused",
+            Self::EngineFailure => "engine_failure",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RealtimeCloseLabel {
+    Unspecified = 0,
+    ClientRequested = 1,
+    ClientHalfClose = 2,
+    ServerShutdown = 3,
+    Draining = 4,
+    IdleTimeout = 5,
+    SetupTimeout = 6,
+    ProtocolError = 7,
+    SessionLimitExceeded = 8,
+    EngineError = 9,
+    Cancelled = 10,
+    ClientDisconnected = 11,
+}
+
+impl RealtimeCloseLabel {
+    const ALL: [Self; 12] = [
+        Self::Unspecified,
+        Self::ClientRequested,
+        Self::ClientHalfClose,
+        Self::ServerShutdown,
+        Self::Draining,
+        Self::IdleTimeout,
+        Self::SetupTimeout,
+        Self::ProtocolError,
+        Self::SessionLimitExceeded,
+        Self::EngineError,
+        Self::Cancelled,
+        Self::ClientDisconnected,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::ClientRequested => "client_requested",
+            Self::ClientHalfClose => "client_half_close",
+            Self::ServerShutdown => "server_shutdown",
+            Self::Draining => "draining",
+            Self::IdleTimeout => "idle_timeout",
+            Self::SetupTimeout => "setup_timeout",
+            Self::ProtocolError => "protocol_error",
+            Self::SessionLimitExceeded => "session_limit_exceeded",
+            Self::EngineError => "engine_error",
+            Self::Cancelled => "cancelled",
+            Self::ClientDisconnected => "client_disconnected",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RealtimeUtteranceOutcome {
+    Completed = 0,
+    Cleared = 1,
+    Cancelled = 2,
+    EmptyCommit = 3,
+    Error = 4,
+    Aborted = 5,
+}
+
+impl RealtimeUtteranceOutcome {
+    const ALL: [Self; 6] = [
+        Self::Completed,
+        Self::Cleared,
+        Self::Cancelled,
+        Self::EmptyCommit,
+        Self::Error,
+        Self::Aborted,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Cleared => "cleared",
+            Self::Cancelled => "cancelled",
+            Self::EmptyCommit => "empty_commit",
+            Self::Error => "error",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
+struct RealtimeHandles {
+    open_slots: Gauge,
+    pending_opens: Gauge,
+    processing_utterances: Gauge,
+    backlog_seconds: Gauge,
+    buffered_bytes: Gauge,
+    max_sessions: Gauge,
+    sessions_opened: Counter,
+    sessions_rejected: [Counter; RealtimeRejectReason::ALL.len()],
+    sessions_closed: [Counter; RealtimeCloseLabel::ALL.len()],
+    utterances: [Counter; RealtimeUtteranceOutcome::ALL.len()],
+    audio_bytes: Counter,
+    stale_events_dropped: Counter,
+    utterance_duration: Histogram,
+    session_duration: Histogram,
+    preprocess_duration: Histogram,
+}
+
+impl RealtimeHandles {
+    fn new(registrar: &Registrar) -> Self {
+        Self {
+            open_slots: registrar.gauge(names::REALTIME_OPEN_SLOTS, &[]),
+            pending_opens: registrar.gauge(names::REALTIME_PENDING_OPENS, &[]),
+            processing_utterances: registrar.gauge(names::REALTIME_PROCESSING_UTTERANCES, &[]),
+            backlog_seconds: registrar.gauge(names::REALTIME_BACKLOG_SECONDS, &[]),
+            buffered_bytes: registrar.gauge(names::REALTIME_BUFFERED_BYTES, &[]),
+            max_sessions: registrar.gauge(names::REALTIME_MAX_SESSIONS, &[]),
+            sessions_opened: registrar.counter(names::REALTIME_SESSIONS_OPENED_TOTAL, &[]),
+            sessions_rejected: RealtimeRejectReason::ALL.map(|reason| {
+                registrar.counter(
+                    names::REALTIME_SESSIONS_REJECTED_TOTAL,
+                    &[("reason", reason.label())],
+                )
+            }),
+            sessions_closed: RealtimeCloseLabel::ALL.map(|reason| {
+                registrar.counter(
+                    names::REALTIME_SESSIONS_CLOSED_TOTAL,
+                    &[("reason", reason.label())],
+                )
+            }),
+            utterances: RealtimeUtteranceOutcome::ALL.map(|outcome| {
+                registrar.counter(
+                    names::REALTIME_UTTERANCES_TOTAL,
+                    &[("outcome", outcome.label())],
+                )
+            }),
+            audio_bytes: registrar.counter(names::REALTIME_AUDIO_BYTES_TOTAL, &[]),
+            stale_events_dropped: registrar
+                .counter(names::REALTIME_STALE_EVENTS_DROPPED_TOTAL, &[]),
+            utterance_duration: registrar
+                .histogram(names::REALTIME_UTTERANCE_DURATION_SECONDS, &[]),
+            session_duration: registrar.histogram(names::REALTIME_SESSION_DURATION_SECONDS, &[]),
+            preprocess_duration: registrar
+                .histogram(names::REALTIME_PREPROCESS_DURATION_SECONDS, &[]),
+        }
+    }
+
+    fn set_snapshot(&self, snapshot: RealtimeAccountingSnapshot) {
+        self.open_slots.set(f64::from(snapshot.open_slots));
+        self.pending_opens.set(f64::from(snapshot.pending_opens));
+        self.processing_utterances
+            .set(f64::from(snapshot.processing_utterances));
+        self.backlog_seconds
+            .set(snapshot.backlog_ms as f64 / 1_000.0);
+        self.buffered_bytes.set(snapshot.buffered_bytes as f64);
+        self.max_sessions.set(f64::from(snapshot.max_sessions));
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaStage {
     Wait = 0,
@@ -457,11 +639,6 @@ impl MediaStage {
     }
 }
 
-/// How a request's worker-side media processing ended: processed, refused
-/// (before processing: references this worker does not take, a missing
-/// processor, no slot; or by the processor: a spent budget), or the
-/// processor's verdict (the caller's media, a transient failure, an invalid
-/// request, an unavailable or a failed processor).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MediaOutcome {
     Ok = 0,
@@ -497,25 +674,18 @@ impl MediaOutcome {
     }
 }
 
-/// The media modalities a request's references are counted under.
 const MEDIA_MODALITIES: [&str; 3] = ["image", "video", "audio"];
 
-/// A servicer's metrics: the totals the request path adds to, and, with a
-/// listener, the recorder and the handles the scrape renders.
 pub(crate) struct ServicerMetrics {
     totals: Vec<RankTotals>,
     other_totals: RankTotals,
     recorded: Option<Recorded>,
-    /// Pending inter-token observations since the last drain (the pressure
-    /// sampler's count) and the observations it dropped.
     inter_token_pending: AtomicU32,
     inter_token_dropped: AtomicU64,
 }
 
 impl ServicerMetrics {
-    /// The metrics of a servicer that exposes them (`enabled`), or the bare
-    /// token totals of one that does not: without a listener nothing is
-    /// recorded, because nothing would ever drain it.
+    /// Without a listener nothing is recorded, because nothing would ever drain it.
     pub(crate) fn new(identity: &Identity, enabled: bool) -> Result<Arc<Self>, ServicerError> {
         let ranks = identity.ranks.max(1);
         let recorded = enabled
@@ -530,19 +700,16 @@ impl ServicerMetrics {
         }))
     }
 
-    /// Whether observations are recorded (a listener exists).
     pub(crate) fn enabled(&self) -> bool {
         self.recorded.is_some()
     }
 
-    /// Prompt tokens counted so far, over every rank: the stats line's figure.
     pub(crate) fn prompt_tokens_total(&self) -> u64 {
         self.totals()
             .map(|totals| totals.prompt_tokens.load(Ordering::Relaxed))
             .sum()
     }
 
-    /// Generation tokens counted so far, over every rank.
     pub(crate) fn generation_tokens_total(&self) -> u64 {
         self.totals()
             .map(|totals| totals.generation_tokens.load(Ordering::Relaxed))
@@ -555,8 +722,6 @@ impl ServicerMetrics {
             .chain(std::iter::once(&self.other_totals))
     }
 
-    /// The slot of a rank: its index, or the catch-all past the configured
-    /// width for an index the launcher did not announce (or none).
     fn slot(&self, rank: Option<u32>) -> usize {
         rank.and_then(|rank| usize::try_from(rank).ok())
             .filter(|rank| *rank < self.totals.len())
@@ -571,20 +736,21 @@ impl ServicerMetrics {
         let recorded = self.recorded.as_ref()?;
         Some(recorded.ranks.get(slot).unwrap_or_else(|| {
             recorded.other_rank.get_or_init(|| {
-                recorded
-                    .registrar
-                    .rank("other", recorded.ranks[0].string_stops.is_some())
+                let first = &recorded.ranks[0];
+                recorded.registrar.rank(
+                    "other",
+                    first.string_stops.is_some(),
+                    first.prompt_tokens_cached_by_source.is_some(),
+                )
             })
         }))
     }
 
-    /// A request was admitted and its choices submitted: the observation
-    /// its stream and choices record into, ending when the last of them
-    /// drops. `prompt_tokens` is the servicer's own count of the prompt
-    /// (the engine's report replaces it at the first output).
+    /// `prompt_tokens` is the servicer's own count of the prompt; the engine's report replaces it
+    /// at the first output.
     pub(crate) fn request(
         self: &Arc<Self>,
-        arrival: Instant,
+        arrival: impl Into<Instant>,
         rank: Option<u32>,
         prompt_tokens: u32,
         max_tokens: Option<u32>,
@@ -597,14 +763,9 @@ impl ServicerMetrics {
             }
             handles.request_params_n.record(n.max(1));
         }
-        self.observation(slot, arrival, prompt_tokens, true)
+        self.observation(slot, arrival.into(), prompt_tokens, true)
     }
 
-    /// A request of the servicer's own (its health probe of the scheduler):
-    /// an observation that records nothing, so the probe's one token every
-    /// probe interval never reads as a client's request in the counters, the
-    /// token totals or the latencies. The stream and its choices record into
-    /// it as into any.
     pub(crate) fn uncounted(self: &Arc<Self>) -> Arc<RequestMetrics> {
         self.observation(self.slot(None), Instant::now(), 0, false)
     }
@@ -633,9 +794,8 @@ impl ServicerMetrics {
         })
     }
 
-    /// The media references a request carried, per modality, counted before
-    /// they are checked (a refused request's included); a modality with none
-    /// is not an observation.
+    /// Counted before the references are checked, a refused request's included; a modality with
+    /// none is not an observation.
     pub(crate) fn media_items(&self, image: usize, video: usize, audio: usize) {
         let Some(handles) = self
             .recorded
@@ -651,7 +811,6 @@ impl ServicerMetrics {
         }
     }
 
-    /// A media request's time in `stage`.
     pub(crate) fn media_stage(&self, stage: MediaStage, took: Duration) {
         if let Some(handles) = self
             .recorded
@@ -662,7 +821,6 @@ impl ServicerMetrics {
         }
     }
 
-    /// How a request's worker-side media processing ended.
     pub(crate) fn media_outcome(&self, outcome: MediaOutcome) {
         if let Some(handles) = self
             .recorded
@@ -670,6 +828,19 @@ impl ServicerMetrics {
             .and_then(|recorded| recorded.media_outcomes.as_ref())
         {
             handles[outcome as usize].increment(1);
+        }
+    }
+
+    /// Adds a rank's cached prompt tokens by source; a scrape calls it, off the request path.
+    pub(crate) fn cache_hits(&self, engine_index: u32, hits: &CacheHits) {
+        let Some(counters) = self
+            .rank_handles(self.slot(Some(engine_index)))
+            .and_then(|handles| handles.prompt_tokens_cached_by_source.as_ref())
+        else {
+            return;
+        };
+        for (source, tokens) in hits.iter() {
+            counters[source as usize].increment(tokens);
         }
     }
 
@@ -684,10 +855,90 @@ impl ServicerMetrics {
         }
     }
 
-    /// A request ended before its stream existed: the status `Generate`
-    /// answered with. A refusal of the servicer's own (a duplicate id, a
-    /// drain, an invalid request, media that could not be processed) counts
-    /// under its reason; anything else is an error under its gRPC code.
+    pub(crate) fn realtime_session_opened(&self) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.sessions_opened.increment(1);
+        }
+    }
+
+    pub(crate) fn realtime_session_rejected(&self, reason: RealtimeRejectReason) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.sessions_rejected[reason as usize].increment(1);
+        }
+    }
+
+    pub(crate) fn realtime_session_closed(
+        &self,
+        reason: RealtimeCloseLabel,
+        duration: Option<Duration>,
+    ) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.sessions_closed[reason as usize].increment(1);
+            if let Some(duration) = duration {
+                handles.session_duration.record(duration);
+            }
+        }
+    }
+
+    pub(crate) fn realtime_utterance(
+        &self,
+        outcome: RealtimeUtteranceOutcome,
+        duration: Option<Duration>,
+    ) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.utterances[outcome as usize].increment(1);
+            if let Some(duration) = duration {
+                handles.utterance_duration.record(duration);
+            }
+        }
+    }
+
+    pub(crate) fn realtime_audio_bytes(&self, bytes: u64) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.audio_bytes.increment(bytes);
+        }
+    }
+
+    pub(crate) fn realtime_stale_event_dropped(&self) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.stale_events_dropped.increment(1);
+        }
+    }
+
+    pub(crate) fn realtime_preprocess(&self, duration: Duration) {
+        if let Some(handles) = self
+            .recorded
+            .as_ref()
+            .and_then(|recorded| recorded.realtime.as_ref())
+        {
+            handles.preprocess_duration.record(duration);
+        }
+    }
+
     pub(crate) fn request_not_started(&self, status: &Status) {
         let Some(recorded) = &self.recorded else {
             return;
@@ -710,8 +961,6 @@ impl ServicerMetrics {
         }
     }
 
-    /// One inter-token observation, under the pressure sampler: above the
-    /// bound of pending samples the observation is dropped and counted.
     fn inter_token(&self, slot: usize, latency: Duration) {
         let Some(handles) = self.rank_handles(slot) else {
             return;
@@ -725,9 +974,6 @@ impl ServicerMetrics {
         handles.inter_token_latency.record(latency);
     }
 
-    /// Drain pending histogram samples into the rendered distributions and
-    /// reset the pressure sampler: the listener's periodic upkeep, and the
-    /// first step of every scrape.
     fn upkeep(&self) {
         if let Some(recorded) = &self.recorded {
             recorded.handle.run_upkeep();
@@ -735,8 +981,6 @@ impl ServicerMetrics {
         self.inter_token_pending.store(0, Ordering::Relaxed);
     }
 
-    /// Set the derived gauges and map the totals onto their counters, then
-    /// render the exposition. Only a listener calls it; a test may too.
     pub(crate) fn render(&self, snapshot: Snapshot) -> String {
         let Some(recorded) = &self.recorded else {
             return String::new();
@@ -747,6 +991,9 @@ impl ServicerMetrics {
             .set(u32::try_from(snapshot.active).unwrap_or(u32::MAX));
         for state in ServicerState::ALL {
             recorded.state[state as usize].set(u8::from(snapshot.state == Some(state)));
+        }
+        if let (Some(handles), Some(realtime)) = (&recorded.realtime, snapshot.realtime) {
+            handles.set_snapshot(realtime);
         }
         for (slot, totals) in self.totals.iter().enumerate() {
             if let Some(handles) = recorded.ranks.get(slot) {
@@ -762,9 +1009,6 @@ impl ServicerMetrics {
         recorded.handle.render()
     }
 
-    /// The scrape as the listener serves it: the body and its status; a
-    /// failure inside the render (a panic) is one 500, counted, and the
-    /// next scrape renders again.
     fn scrape(&self, snapshot: impl FnOnce() -> Snapshot) -> (StatusCode, String) {
         let Some(recorded) = &self.recorded else {
             return (StatusCode::NOT_FOUND, String::new());
@@ -810,7 +1054,7 @@ impl Recorded {
             identity.max_model_len
         };
         let token_buckets = one_two_five_buckets(max_model_len);
-        let buckets: [(&str, &[f64]); 10] = [
+        let buckets: [(&str, &[f64]); 13] = [
             (names::MEDIA_ITEMS_PER_REQUEST, MEDIA_ITEMS_BUCKETS),
             (names::MEDIA_PROCESSING_SECONDS, TTFT_BUCKETS),
             (names::TIME_TO_FIRST_TOKEN_SECONDS, TTFT_BUCKETS),
@@ -824,6 +1068,15 @@ impl Recorded {
             (names::REQUEST_GENERATION_TOKENS, &token_buckets),
             (names::REQUEST_PARAMS_MAX_TOKENS, &token_buckets),
             (names::REQUEST_PARAMS_N, PARAMS_N_BUCKETS),
+            (
+                names::REALTIME_UTTERANCE_DURATION_SECONDS,
+                REQUEST_LATENCY_BUCKETS,
+            ),
+            (
+                names::REALTIME_SESSION_DURATION_SECONDS,
+                REQUEST_LATENCY_BUCKETS,
+            ),
+            (names::REALTIME_PREPROCESS_DURATION_SECONDS, TTFT_BUCKETS),
         ];
         let mut builder = PrometheusBuilder::new().upkeep_timeout(UPKEEP_INTERVAL);
         for (name, edges) in buckets {
@@ -842,7 +1095,13 @@ impl Recorded {
         };
         describe(&registrar);
         let ranks = (0..ranks)
-            .map(|rank| registrar.rank(&rank.to_string(), identity.matches_string_stops))
+            .map(|rank| {
+                registrar.rank(
+                    &rank.to_string(),
+                    identity.matches_string_stops,
+                    identity.reports_cache_hits,
+                )
+            })
             .collect();
         let refused = Refusal::ALL.map(|refusal| {
             registrar.counter(
@@ -889,11 +1148,13 @@ impl Recorded {
                     registrar.counter(names::MEDIA_REQUESTS_TOTAL, &[("outcome", outcome.label())])
                 })
             }),
+            realtime: identity
+                .serves_realtime
+                .then(|| RealtimeHandles::new(&registrar)),
             registrar,
         })
     }
 
-    /// The error counter of a gRPC code, registered on first use.
     fn error(&self, code: Code) -> &Counter {
         let index = usize::try_from(i32::from(code))
             .ok()
@@ -909,7 +1170,6 @@ impl Recorded {
 /// The largest gRPC status code (`UNAUTHENTICATED`).
 const GRPC_CODES: usize = 16;
 
-/// A gRPC code as the `code` label spells it.
 fn code_label(code: Code) -> &'static str {
     match code {
         Code::Ok => "ok",
@@ -957,6 +1217,13 @@ fn describe(registrar: &Registrar) {
     registrar.describe_counter(
         names::PROMPT_TOKENS_CACHED_TOTAL,
         "Prompt tokens the engine served from its prefix cache.",
+    );
+    registrar.describe_counter(
+        names::PROMPT_TOKENS_CACHED_BY_SOURCE_TOTAL,
+        "Prompt tokens found cached at admission, by the cache tier that supplied them, as \
+         vLLM's vllm:prompt_tokens_cached_by_source: device, host, disk, p2p or \
+         external_unspecified (no tier named, one this servicer does not know, or a vLLM \
+         before 0.32).",
     );
     registrar.describe_counter(
         names::GENERATION_TOKENS_TOTAL,
@@ -1029,27 +1296,80 @@ fn describe(registrar: &Registrar) {
         names::METRICS_SCRAPES_TOTAL,
         "Scrapes answered, by HTTP status code.",
     );
+    registrar.describe_gauge(
+        names::REALTIME_OPEN_SLOTS,
+        "Currently admitted native realtime sessions holding a local slot (sampled at scrape).",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_PENDING_OPENS,
+        "Native realtime streams waiting to finish initial OpenSession admission (sampled at scrape).",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_PROCESSING_UTTERANCES,
+        "Committed native realtime utterances currently executing in the backend (sampled at scrape).",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_BACKLOG_SECONDS,
+        "Queued and in-flight native realtime audio duration in seconds across open sessions (sampled at scrape).",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_BUFFERED_BYTES,
+        "Aggregate bytes reserved for queued native realtime PCM audio across open sessions (sampled at scrape).",
+    );
+    registrar.describe_gauge(
+        names::REALTIME_MAX_SESSIONS,
+        "Configured local slot cap for concurrent native realtime sessions.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_SESSIONS_OPENED_TOTAL,
+        "Native realtime sessions that completed atomic admission.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_SESSIONS_REJECTED_TOTAL,
+        "Native realtime session opens rejected before OpenAck, by reason.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_SESSIONS_CLOSED_TOTAL,
+        "Native realtime sessions that ended, by close reason.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_UTTERANCES_TOTAL,
+        "Native realtime utterances settled, by outcome.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_AUDIO_BYTES_TOTAL,
+        "Accepted inbound raw PCM audio bytes across native realtime sessions.",
+    );
+    registrar.describe_counter(
+        names::REALTIME_STALE_EVENTS_DROPPED_TOTAL,
+        "Late backend realtime events dropped because their utterance generation was fenced.",
+    );
+    registrar.describe_histogram(
+        names::REALTIME_UTTERANCE_DURATION_SECONDS,
+        "Seconds from CommitUtterance to terminal completion, cancellation, or error.",
+    );
+    registrar.describe_histogram(
+        names::REALTIME_SESSION_DURATION_SECONDS,
+        "Seconds from OpenAck to session termination.",
+    );
+    registrar.describe_histogram(
+        names::REALTIME_PREPROCESS_DURATION_SECONDS,
+        "Seconds spent executing offloaded blocking realtime PCM preprocessing.",
+    );
 }
 
-/// One request's observation, shared by its stream and its choices; the
-/// request-level families are recorded when the last holder drops.
 pub(crate) struct RequestMetrics {
     metrics: Arc<ServicerMetrics>,
     slot: usize,
     arrival: Instant,
-    /// Whether the request is a client's, recorded as one; the servicer's
-    /// own health probe is not ([`ServicerMetrics::uncounted`]).
     counted: bool,
     first_output: OnceLock<Instant>,
     /// Nanoseconds from arrival to the last output chunk; 0 before any.
     last_output_ns: AtomicU64,
-    /// Whether the engine's prompt figures went into the totals (at the
-    /// first output that reports a non-zero prompt, once per request).
     prompt_counted: AtomicBool,
     prompt_tokens: AtomicU32,
     generation_tokens: AtomicU32,
-    /// The reason of the last choice to end ([`FinishReason`] as `u8`;
-    /// [`FinishReason::NONE`] while none has).
+    /// [`FinishReason`] as `u8`; [`FinishReason::NONE`] while no choice has ended.
     last_finish: AtomicU8,
     aborted: AtomicBool,
     cut: AtomicBool,
@@ -1057,7 +1377,6 @@ pub(crate) struct RequestMetrics {
 }
 
 impl RequestMetrics {
-    /// The observation of one choice of this request.
     pub(crate) fn choice(self: &Arc<Self>) -> ChoiceMetrics {
         ChoiceMetrics {
             request: Arc::clone(self),
@@ -1065,12 +1384,10 @@ impl RequestMetrics {
         }
     }
 
-    /// A shutdown cut the request while a choice was still open.
     pub(crate) fn cut(&self) {
         self.cut.store(true, Ordering::Relaxed);
     }
 
-    /// The stream ended with a gRPC status.
     pub(crate) fn failed(&self, code: Code) {
         if !self.counted {
             return;
@@ -1084,11 +1401,6 @@ impl RequestMetrics {
             .store(FinishReason::Error as u8, Ordering::Relaxed);
     }
 
-    /// An output (a chunk or the terminal) reached the servicer, with the
-    /// engine's prompt figures: the first non-zero prompt report goes into
-    /// the totals once per request, whether or not a listener exists (the
-    /// stats line reads them); `now` is the instant a listener read, and the
-    /// first one is the request's first output.
     fn output(&self, now: Option<Instant>, prompt_tokens: u32, cached_tokens: u32) {
         if !self.counted {
             return;
@@ -1137,8 +1449,6 @@ impl RequestMetrics {
 }
 
 impl Drop for RequestMetrics {
-    /// The stream and every choice are gone: the request's end (of a
-    /// client's request; the servicer's own probe is none of the counters').
     fn drop(&mut self) {
         if !self.counted {
             return;
@@ -1172,18 +1482,13 @@ impl Drop for RequestMetrics {
     }
 }
 
-/// The observation of one choice: the per-choice inter-token clock over the
-/// request's shared observation.
 pub(crate) struct ChoiceMetrics {
     request: Arc<RequestMetrics>,
     last_chunk: Option<Instant>,
 }
 
 impl ChoiceMetrics {
-    /// An output chunk of `tokens` new tokens reached the servicer, with
-    /// the engine's prompt figures on it. Returns the instant it read, for
-    /// a caller that needs one too; `None` without a listener (nothing read)
-    /// and for an uncounted request (nothing recorded).
+    /// Returns the instant it read; `None` without a listener and for an uncounted request.
     pub(crate) fn chunk(
         &mut self,
         tokens: u32,
@@ -1223,7 +1528,6 @@ impl ChoiceMetrics {
         Some(now)
     }
 
-    /// The engine's terminal for this choice, with the reason it carries.
     pub(crate) fn complete(&mut self, finish_reason: &str, prompt_tokens: u32, cached_tokens: u32) {
         self.request.output(
             self.request.metrics.enabled().then(Instant::now),
@@ -1234,7 +1538,6 @@ impl ChoiceMetrics {
             .choice_ended(FinishReason::from_wire(finish_reason));
     }
 
-    /// This servicer ended the choice on a stop string it matched.
     pub(crate) fn string_stop(&mut self) {
         if !self.request.counted {
             return;
@@ -1247,21 +1550,16 @@ impl ChoiceMetrics {
         self.request.choice_ended(FinishReason::Stop);
     }
 
-    /// The choice ended on a completion this servicer synthesized (an
-    /// abort), or the engine's held one, with `finish_reason`.
     pub(crate) fn ended(&mut self, finish_reason: &str) {
         self.request
             .choice_ended(FinishReason::from_wire(finish_reason));
     }
 
-    /// The choice's stream failed with a gRPC status.
     pub(crate) fn failed(&mut self, code: Code) {
         self.request.failed(code);
     }
 }
 
-/// The finish reason of a terminal response in the vLLM proto shape every
-/// wire's intermediate carries, for the per-wire modules' bookkeeping.
 pub(crate) fn complete_finish_reason(response: &vllm::GenerateResponse) -> Option<&str> {
     match response.response.as_ref()? {
         vllm::generate_response::Response::Complete(complete) => {
@@ -1271,7 +1569,6 @@ pub(crate) fn complete_finish_reason(response: &vllm::GenerateResponse) -> Optio
     }
 }
 
-/// What a scrape reads off the servicer at that moment.
 pub(crate) type Probe = Arc<dyn Fn() -> Snapshot + Send + Sync>;
 
 struct ListenerState {
@@ -1285,15 +1582,11 @@ async fn serve_scrape(AxumState(state): AxumState<Arc<ListenerState>>) -> impl I
     (status, [(CONTENT_TYPE, CONTENT_TYPE_PROMETHEUS)], body)
 }
 
-/// The `GET /metrics` listener on its own thread and runtime.
 pub(crate) struct MetricsListener {
     thread: ServerThread,
 }
 
 impl MetricsListener {
-    /// Bind `bind_address` (`host:port`; port 0 for an ephemeral one) and
-    /// serve `metrics` from a dedicated thread. A bind failure is a startup
-    /// error: the operator asked for the port.
     pub(crate) fn start(
         bind_address: &str,
         metrics: Arc<ServicerMetrics>,
@@ -1338,13 +1631,10 @@ impl MetricsListener {
         Ok(Self { thread })
     }
 
-    /// The bound address.
     pub(crate) fn address(&self) -> SocketAddr {
         self.thread.address()
     }
 
-    /// Close the listener and join its thread, within what is left of a
-    /// stop budget (never less than a floor: closing takes no drain).
     pub(crate) fn stop(&self, remaining: Duration) -> Result<(), ServicerError> {
         self.thread.stop(remaining.max(METRICS_STOP_FLOOR))
     }

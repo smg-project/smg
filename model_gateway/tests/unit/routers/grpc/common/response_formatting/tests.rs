@@ -2,7 +2,6 @@ use smg_grpc_client::{tokenspeed_proto as tokenspeed, vllm_proto as vllm};
 
 use super::*;
 
-/// The usage the counters of `responses` make.
 fn build_usage(responses: &[ProtoGenerateComplete]) -> Usage {
     TokenCounts::of(responses).usage()
 }
@@ -235,7 +234,6 @@ fn completion_token_tracker_follows_chunk_semantics() {
         "delta stream keeps the accumulated count"
     );
 
-    // Cumulative stream: chunks are not accumulated, Complete is the count.
     let mut tracker = CompletionTokenTracker::new();
     tracker.record_chunk(&ProtoGenerateStreamChunk::TokenSpeed(
         tokenspeed::GenerateStreamChunk {
@@ -253,8 +251,6 @@ fn completion_token_tracker_follows_chunk_semantics() {
 
 #[test]
 fn delivered_tokens_follow_a_stream_that_ends_before_complete() {
-    // Cumulative stream: a chunk carries the running count; the total is
-    // unknown until Complete, the delivered count is not.
     let mut tracker = CompletionTokenTracker::new();
     tracker.record_chunk(&ProtoGenerateStreamChunk::TokenSpeed(
         tokenspeed::GenerateStreamChunk {
@@ -272,7 +268,6 @@ fn delivered_tokens_follow_a_stream_that_ends_before_complete() {
     tracker.record_complete(&complete(0, 0, 42));
     assert_eq!((tracker.total(), tracker.delivered()), (42, 42));
 
-    // Delta stream: the accumulated chunks are both.
     let mut tracker = CompletionTokenTracker::new();
     tracker.record_chunk(&ProtoGenerateStreamChunk::Vllm(vllm::GenerateStreamChunk {
         token_ids: vec![1, 2, 3],
@@ -293,13 +288,8 @@ fn engine_reported_version_beats_dispatch_which_beats_default() {
     );
 }
 
-/// A choice the gateway's own stop ended is settled as its Complete would
-/// have settled it: a delta stream keeps what it accumulated, a cumulative
-/// stream takes the running count its latest chunk reported; the count is
-/// through the step the stop matched in, never the engine's tail.
 #[test]
 fn a_local_stop_settles_the_count_the_stream_had_reached() {
-    // Cumulative stream: the running count of the latest chunk.
     let mut tracker = CompletionTokenTracker::new();
     tracker.record_chunk(&ProtoGenerateStreamChunk::TokenSpeed(
         tokenspeed::GenerateStreamChunk {
@@ -312,7 +302,6 @@ fn a_local_stop_settles_the_count_the_stream_had_reached() {
     tracker.record_local_stop(0, None);
     assert_eq!((tracker.total(), tracker.delivered()), (41, 41));
 
-    // Delta stream: the accumulated chunks.
     let mut tracker = CompletionTokenTracker::new();
     tracker.record_chunk(&ProtoGenerateStreamChunk::Vllm(vllm::GenerateStreamChunk {
         token_ids: vec![1, 2, 3],
@@ -321,7 +310,6 @@ fn a_local_stop_settles_the_count_the_stream_had_reached() {
     tracker.record_local_stop(0, None);
     assert_eq!((tracker.total(), tracker.delivered()), (3, 3));
 
-    // A stop only the gateway matched leaves out the chunks read after its own.
     for cumulative in [false, true] {
         let chunk = |token_ids: Vec<u32>, completion_tokens| {
             if cumulative {
@@ -345,13 +333,10 @@ fn a_local_stop_settles_the_count_the_stream_had_reached() {
         assert_eq!(counts, (3, 3), "cumulative {cumulative}");
     }
 
-    // A choice that stopped before any chunk settled at zero.
     let mut tracker = CompletionTokenTracker::new();
     tracker.record_local_stop(2, None);
     assert_eq!((tracker.total(), tracker.delivered()), (0, 0));
 
-    // The Complete of an engine that ended the choice on the stop's step
-    // is recorded as usual: the engine's own count of that step.
     let mut tracker = CompletionTokenTracker::new();
     tracker.record_chunk(&ProtoGenerateStreamChunk::TokenSpeed(
         tokenspeed::GenerateStreamChunk {

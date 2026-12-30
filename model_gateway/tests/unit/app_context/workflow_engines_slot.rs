@@ -1,7 +1,3 @@
-//! Unit tests for [`WorkflowEnginesSlot`]: single-init `OnceLock` semantics,
-//! rejected-value recovery on duplicate `set`, concurrent racing `set`, and
-//! `Send`/`Sync`/`Unpin` auto-trait bounds.
-
 use std::sync::Arc;
 
 use super::{AppContext, RouterConfig, WorkflowEngines, WorkflowEnginesSlot};

@@ -15,9 +15,6 @@ fn message_request(body: serde_json::Value) -> CreateMessageRequest {
     serde_json::from_value(body).expect("a well-formed request")
 }
 
-/// A request without `anthropic-version` is served (this gateway's own
-/// SDK clients send none); a version that is not a real calendar date of
-/// 2023 or later is refused, as the public API refuses it.
 #[test]
 fn messages_requests_take_a_missing_version_and_refuse_a_malformed_one() {
     assert!(MessagesHeaders::parse(&HeaderMap::new()).is_ok());
@@ -50,8 +47,6 @@ fn messages_requests_take_a_missing_version_and_refuse_a_malformed_one() {
     }
 }
 
-/// The message of the 400 that refuses `value` as a version, read from
-/// the refusal's body.
 async fn refusal_message(value: HeaderValue) -> String {
     let mut headers = HeaderMap::new();
     headers.insert("anthropic-version", value);
@@ -67,10 +62,6 @@ async fn refusal_message(value: HeaderValue) -> String {
         .to_string()
 }
 
-/// The refusal echoes the client's value only up to the header echo
-/// bound and marks the cut (the value is the client's text, and only the
-/// server's header limit bounds it), and a value that is not ASCII is
-/// echoed as text, not as an empty value.
 #[tokio::test]
 async fn the_version_refusal_echoes_a_bounded_value() {
     let long = "9".repeat(8000);
@@ -91,7 +82,6 @@ async fn the_version_refusal_echoes_a_bounded_value() {
             "2023-06-01\u{fffd}".to_string(),
         ),
     ];
-    // Counts can agree while a character is wrong, so a failure line shows each text's end.
     let tail = |text: &str| -> String {
         let skip = text.chars().count().saturating_sub(16);
         text.chars().skip(skip).collect()
@@ -117,9 +107,6 @@ async fn the_version_refusal_echoes_a_bounded_value() {
     assert!(misread.is_empty(), "{}", misread.join("\n"));
 }
 
-/// A thinking budget at or above `max_tokens` is refused as the public
-/// API refuses it, except under the interleaved-thinking beta, where the
-/// public API takes it.
 #[test]
 fn thinking_budget_must_stay_under_max_tokens_unless_interleaved() {
     let request = |max_tokens: u32, budget: u32| {
@@ -147,8 +134,6 @@ fn thinking_budget_must_stay_under_max_tokens_unless_interleaved() {
     assert!(interleaved.validate(&request(1024, 8192)).is_ok());
 }
 
-/// A `thread` field needs the message-threads beta header, as the public
-/// API requires; a request without `thread` needs no header.
 #[test]
 fn a_thread_field_needs_the_message_threads_beta_header() {
     let request = |thread: bool| {

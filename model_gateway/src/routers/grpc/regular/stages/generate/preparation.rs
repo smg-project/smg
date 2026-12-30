@@ -1,11 +1,8 @@
-//! Generate preparation stage: Resolve input, tokenize, create stop decoder
-
 use std::sync::Arc;
 
 use axum::response::Response;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{common::InputIds, generate::GenerateRequest};
-use tracing::{error, warn};
 
 use crate::routers::{
     common::snapshot::WorkerRegistry,
@@ -19,10 +16,6 @@ use crate::routers::{
     },
 };
 
-/// Generate preparation stage
-///
-/// Extracts generate-specific preparation logic from the old unified PreparationStage.
-/// This is a direct extraction without architectural changes.
 pub(crate) struct GeneratePreparationStage;
 
 const FUNCTION: &str = "GeneratePreparationStage::prepare_generate";
@@ -44,6 +37,24 @@ impl GeneratePreparationStage {
         ctx: &mut RequestContext,
         request: &GenerateRequest,
     ) -> Result<(), Response> {
+        // A null is no request for the rows, as an absent key is none.
+        if request
+            .other
+            .get("token_ids_logprob_rows")
+            .is_some_and(|rows| !rows.is_null())
+        {
+            return Err(error::bad_request(
+                "token_ids_logprob_rows_not_supported",
+                "token_ids_logprob_rows is not supported yet.",
+            ));
+        }
+        if request.return_prompt_token_ids && request.stream {
+            return Err(error::bad_request(
+                "return_prompt_token_ids_not_supported_with_stream",
+                "return_prompt_token_ids requires stream=false.",
+            ));
+        }
+
         // The route declares media fields, and the paths that forward the
         // body as given carry them to the engine; this pipeline sends text
         // and token ids only. A request that names media is refused as the
@@ -85,15 +96,10 @@ impl GeneratePreparationStage {
         {
             Ok(res) => res,
             Err(e) => {
-                // As in the chat preparation: one WARN and the mark only for
-                // a refusal typed as the request's own; a text the tokenizer
-                // could not encode keeps ERROR and stays unmarked.
+                // Only a refusal typed as the request's own gets WARN and the mark; a tokenizer
+                // failure keeps ERROR and stays unmarked.
                 let refused = e.is_refusal();
-                if refused {
-                    warn!(function = FUNCTION, error = %e, "Failed to resolve generate input");
-                } else {
-                    error!(function = FUNCTION, error = %e, "Failed to resolve generate input");
-                }
+                e.log(FUNCTION, "Failed to resolve generate input");
                 let answer = error::bad_request("resolve_input_failed", String::from(e));
                 return Err(if refused {
                     utils::reported(answer)
@@ -103,7 +109,6 @@ impl GeneratePreparationStage {
             }
         };
 
-        // Create stop sequence decoder for generate requests
         let params = request.sampling_params.as_ref();
         let stop_decoder = utils::create_stop_decoder(
             &tokenizer,
@@ -119,7 +124,6 @@ impl GeneratePreparationStage {
             token_ids,
         });
 
-        // Store stop decoder
         ctx.state.response.stop_decoder = Some(stop_decoder);
 
         Ok(())
@@ -132,10 +136,8 @@ impl GeneratePreparationStage {
         worker_registry: &WorkerRegistry,
         model_id: &str,
     ) -> Result<(Option<String>, Vec<u32>), PromptError> {
-        // The engine's order: the ids before the text, so a body that carries
-        // both is served from the ids as the engine serves it (the text rode
-        // along for the client's own reading); a text-first read dropped the
-        // ids without a word.
+        // The engine's order: ids before text, so a body carrying both is served from the ids as
+        // the engine serves it.
         if let Some(input_ids) = &request.input_ids {
             return match input_ids {
                 InputIds::Single(ids) => {
@@ -176,8 +178,6 @@ impl GeneratePreparationStage {
         tokenizer: &Arc<dyn Tokenizer>,
         text: &str,
     ) -> Result<(String, Vec<u32>), String> {
-        // The original this returns is the one copy made of the text: an
-        // encode that goes to the blocking pool is lent it.
         let mut original = text.to_string();
         // Don't add special tokens - raw text generation uses text as-is
         let encoding = utils::encode_blocking(tokenizer.clone(), &mut original, false)

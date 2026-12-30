@@ -1,28 +1,7 @@
-//! Placement asks the registry once per role, among prefills with open partners and then
-//! among the pick's open partners. `PolicyRegistry::sticky_for` skips the override for
-//! `consistent_hashing` and `manual` because those policies handle keys themselves.
-//!
-//! A valid `x-smg-routing-key` takes precedence over the caller's ID-derived key.
-//! Turn and retry suffixes drop from header keys (`conv_t2_r1` becomes `conv`).
-//! Without a key, each policy picks without setting a pin.
-//!
-//! The map separates pins by model and role. The cap uses each worker's in-flight
-//! count for the key text alone. Below two requests a pin among candidates bypasses the policy.
-//! At or above the cap, placement picks again for that role. Even a pick at the cap
-//! takes the request, but the pin moves only to a different worker below the cap.
-//!
-//! With no usable pin, `delegate` puts the policy's pick ahead of older pins. Other
-//! modes let the map choose without consulting the policy and append the new worker
-//! behind earlier pins, so a returning worker can lead again.
-//!
-//! Both sticky recorders use a fresh map per run and skip eviction since rows are short.
-//! Taking 100 times as many draws as replay cuts the standard deviation of recorded
-//! shares to a tenth of replay's, reducing chance failures.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib classic_pair_select_rows::classic_pair_sticky_rows -- --ignored --nocapture
-//! ```
+//! Placement asks the registry once per role; `PolicyRegistry::sticky_for` skips the override for
+//! `consistent_hashing` and `manual`, which handle keys themselves. Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! classic_pair_select_rows::classic_pair_sticky_rows -- --ignored --nocapture`.
 
 use axum::http::HeaderMap;
 use openai_protocol::worker::WorkerStatus;
@@ -61,9 +40,7 @@ enum Step {
     },
     Down(Side, usize),
     Up(Side, usize),
-    /// Replace the in-flight request counts in pool order for subsequent steps.
     Loads(Side, Vec<u32>),
-    /// Set the cap's per-worker counts for this key and side for subsequent steps.
     Held {
         key: &'static str,
         side: Side,
@@ -74,9 +51,7 @@ enum Step {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
-    /// The answer to each `Pick` step, in order.
     Sequence(Vec<Answer>),
-    /// Nonzero (prefill index, decode index, count) triples for the last request.
     Counts {
         draws: u32,
         pairs: Vec<(usize, usize, u32)>,
@@ -88,7 +63,6 @@ struct Row {
     name: &'static str,
     prefill_policy: &'static str,
     decode_policy: &'static str,
-    /// The sticky map's assignment mode, in its configuration spelling.
     assignment: &'static str,
     prefills: Vec<Member>,
     decodes: Vec<Member>,
@@ -292,7 +266,6 @@ fn open(
     }
 }
 
-/// Same partners as [`super::fleet`], with `delegate` on both sides.
 fn two_transports(
     name: &'static str,
     prefills: [u32; 2],
@@ -480,7 +453,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // `min_group` prefers the fewest distinct keys in flight even on a busier worker.
         open(
             "sticky-pair-min-group-a-new-key-takes-each-sides-fewest-keys",
             DRAWS,
@@ -609,8 +581,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // When the replacement goes down, `delegate` reuses the role's earlier pin
-        // despite its higher load.
         open(
             "sticky-pair-delegate-a-prefill-down-again-goes-back-to-the-one-before",
             COUNTS,
@@ -720,7 +690,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // Each side avoids the failed engine while an untried candidate remains.
         open(
             "sticky-pair-delegate-a-retry-steps-off-its-pair-and-moves-both-pins",
             COUNTS,

@@ -1,5 +1,3 @@
-//! A standby takes the fleet when its leader stops.
-
 #[path = "../../common/loopback_alias.rs"]
 mod loopback_alias;
 
@@ -14,15 +12,6 @@ use crate::{
     given_up, kept, keyed, nth, picked, replicas, ASKS, CASE, FLEET, HELD, MODEL,
 };
 
-/// A pair's case in this harness: a standby takes the fleet when its leader
-/// stops. Two controllers stand over one lease. The fleet registers at the
-/// leader, and the standby holds every rank ready and no load report, under
-/// the id the leader gave it, by the leader's log alone. The leader stops
-/// and the standby leads under a higher term. A gateway that turns to it
-/// is answered over the same rows: each routing key is back on the worker
-/// it had, a request in flight at the stop is given up at no cost and
-/// booked nowhere twice, and the promoted controller's own load monitor
-/// reads the engines.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_standby_takes_the_fleet_when_its_leader_stops() {
     if !loopback_alias::answers_or_skip(STANDBY, "a_standby_takes_the_fleet_when_its_leader_stops")
@@ -36,7 +25,6 @@ async fn a_standby_takes_the_fleet_when_its_leader_stops() {
             .expect("a leader and its standby start");
         let led = harness.term_floor();
 
-        // The fleet registers at the leader and turns ready there.
         let shapes = &FLEET[..3];
         let engines = harness.register(shapes).await.expect("the fleet registers");
         let busy = engines[1];
@@ -54,16 +42,12 @@ async fn a_standby_takes_the_fleet_when_its_leader_stops() {
         .await
         .expect("the fleet turns ready");
 
-        // The standby follows: the leader's log alone brings it every rank,
-        // ready, under the id the leader gave it, and no load report.
         within("the standby holds every rank of the fleet", ROOM, || {
             harness.followed(&standby) == Ok(ranks)
         })
         .await
         .expect("the standby follows its leader");
 
-        // A routing key has its worker under the ring preset, and one
-        // request is in flight: its lease is kept and dispatched.
         harness
             .apply("consistent_hashing")
             .expect("a preset of this build applies");
@@ -78,9 +62,6 @@ async fn a_standby_takes_the_fleet_when_its_leader_stops() {
             .await
             .expect("a pick answers an ask over a ready fleet");
 
-        // The leader stops, the planned stop. The standby takes the lease
-        // and leads under a term of its own, and the gateway that turns to
-        // it is welcomed there.
         harness
             .hand_over(standby)
             .await
@@ -96,9 +77,7 @@ async fn a_standby_takes_the_fleet_when_its_leader_stops() {
             "a promoted standby holds its leader's rows, each ready: {pool:?}"
         );
 
-        // No document crossed with the log: the case applies the one its
-        // leader held, as it did there. Each routing key is back on the
-        // worker it had, named by the id the leader gave the row.
+        // No document crossed with the log, so the case applies the one its leader held.
         harness
             .apply("consistent_hashing")
             .expect("a preset of this build applies");
@@ -112,11 +91,6 @@ async fn a_standby_takes_the_fleet_when_its_leader_stops() {
             );
         }
 
-        // The request in flight at the stop is booked nowhere twice. Its
-        // lease was the stopped leader's: the promoted controller holds no
-        // lease of the gateway, takes the release with no error, and by
-        // the fewest requests a round of asks, each kept, names every row
-        // once.
         assert_eq!(
             harness.leases(GATEWAY),
             0,

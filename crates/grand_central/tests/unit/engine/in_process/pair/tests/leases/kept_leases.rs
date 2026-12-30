@@ -1,9 +1,5 @@
-//! If a stage or send count consumes even one kind of lease event, every pair needs a lease.
-//! A later decode also requires a lease so the guard can hold the first decision.
-
 use super::*;
 
-/// Picks like `hearing` with no lease listener, send count or session table.
 fn deaf() -> (AppliedSpec, Arc<Mutex<Vec<Word>>>) {
     let mut document =
         PolicySpec::pair_presets("round_robin", "round_robin").expect("the pair presets");
@@ -69,7 +65,6 @@ fn a_pair_that_states_a_later_decode_keeps_its_lease_where_no_word_is_taken() {
     assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 0));
 }
 
-/// With `manual` and the stock rule, only the session table listens, and only for keyed pairs.
 #[test]
 fn a_pair_the_session_table_is_told_nothing_of_holds_no_lease() {
     let pair = PolicySpec::pair_presets("manual", "manual");
@@ -96,7 +91,6 @@ fn a_pair_the_session_table_is_told_nothing_of_holds_no_lease() {
     assert_eq!((host.engine.faults(), host.engine.unheard()), (0, 0));
 }
 
-/// When a stage or count needs the lease, the engine skips the session table's lease check.
 #[test]
 fn a_keyless_pair_keeps_its_lease_where_a_stage_or_a_count_takes_its_word() {
     let counting = PolicySpec::pair_presets("least_load", "least_load");
@@ -112,7 +106,6 @@ fn a_keyless_pair_keeps_its_lease_where_a_stage_or_a_count_takes_its_word() {
     }
 }
 
-/// The table claims only the covered side's key, which suffices for the pair.
 #[test]
 fn a_keyed_pair_keeps_its_lease_whichever_side_its_rule_covers() {
     use crate::document::spec::Assignment;

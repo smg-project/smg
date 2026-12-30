@@ -1,5 +1,9 @@
 shows: The least-cost scorer needs queue depth, total KV usage and requests in flight to pick b for every probe.
 
+not_under:
+  - file: not-under-kv-only.yaml
+    why: A KV-only cost picks c, which reports the lowest KV usage.
+
 workers:
   - name: a
   - name: b

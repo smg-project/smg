@@ -1,0 +1,39 @@
+shows: Before a gRPC worker one tenant over its own budget of 2 a minute is refused with 429, while another tenant is served its two.
+
+gateway:
+  # The tenant is the value of the `x-smg-tenant-id` header.
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+    wire: grpc
+
+script:
+  - send: { as: first, count: 4, headers: { x-smg-tenant-id: first } }
+  - send: { as: second, count: 2, headers: { x-smg-tenant-id: second } }
+
+expect:
+  - answers: { of: first, status: { 200: 2, 429: 2 }, worker: { a: 2 } }
+  # Two a minute frees one request each 30 seconds; at 4 a minute it would be 15.
+  - answers:
+      of: first
+      only: 429
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 20, max: 30 }
+  - answers: { of: second, status: 200, worker: { a: 2 } }
+  - received: { a: 4 }
+  # Each tenant has its own counter: one for all would refuse all of `second`.
+  - metric:
+      name: smg_policy_admission_rate_limit_counters
+      labels: { admission: rpm }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: passed }
+      is: 4
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: rpm, result: refused }
+      is: 2

@@ -1,19 +1,3 @@
-//! Encode cost per prompt token, per tokenizer and prompt length, with the
-//! allocations and peak heap of one encode, and a breakdown of the Hugging
-//! Face pipeline (normalizer, pre-tokenizer, model).
-//!
-//! Plain timing loops, no criterion: the numbers are read as a table.
-//!
-//! Env:
-//! - `ENCODE_BENCH_TOKENIZERS`: `name=<dir>[@<prompt set>],...`; each dir is
-//!   what the gateway's `--tokenizer` takes (tokenizer.json or tiktoken.model
-//!   beside tokenizer_config.json). The prompt set defaults to `name`.
-//! - `ENCODE_BENCH_PROMPTS`: a root with `<prompt set>/<N>.txt` (the prompt)
-//!   and, optionally, `<N>.ids` (reference ids, one per line) to check.
-//! - `ENCODE_BENCH_MAX_TOKENS`: skip prompts above this many reference tokens.
-//! - `ENCODE_BENCH_BREAKDOWN=1`: also time the HF stages separately.
-//! - `ENCODE_BENCH_THREADS=n`: encode the same prompt on n threads at once
-//!   and report the per-thread µs/token (contention check).
 #![expect(
     unsafe_code,
     reason = "a counting global allocator needs the unsafe GlobalAlloc trait"
@@ -45,7 +29,6 @@ struct Counting;
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
-/// Heap size when the measured encode started; the peak is reported against it.
 static BASELINE: AtomicUsize = AtomicUsize::new(0);
 
 fn note_alloc(size: usize) {
@@ -90,8 +73,6 @@ fn reset_counters() {
     PEAK.store(current, Ordering::Relaxed);
 }
 
-/// Allocations since the reset, and the peak heap growth over the heap size
-/// at the reset (so the result buffer and anything the encode kept count).
 fn counters() -> (usize, usize) {
     (
         ALLOCS.load(Ordering::Relaxed),
@@ -140,8 +121,6 @@ fn load_prompts(root: &str, set: &str, max_tokens: usize) -> Vec<Prompt> {
     prompts
 }
 
-/// The reference ids of a prompt, one per line: a line that is not an id is
-/// an error (a silently dropped line could make a truncated reference "exact").
 fn reference_ids(path: &std::path::Path, contents: &str) -> Vec<u32> {
     contents
         .lines()
@@ -193,9 +172,8 @@ fn main() {
             None
         };
         for prompt in load_prompts(&root, set, max_tokens) {
-            // Exactness against the reference ids, and the token count. This
-            // first encode also times the cold path: nothing of this prompt is
-            // in any word or piece cache yet.
+            // The first encode of a prompt is its cold time: no earlier encode of it has filled the
+            // word or piece caches, though an earlier prompt's words may be there.
             let t0 = Instant::now();
             let encoding = tok.encode(&prompt.text, false).expect("encode");
             let cold = t0.elapsed().as_secs_f64();
@@ -220,12 +198,10 @@ fn main() {
                 None => "no-ref",
             };
             drop(encoding);
-            // Allocations and peak heap of one encode.
             reset_counters();
             let encoding = tok.encode(&prompt.text, false).expect("encode");
             let (allocs, peak) = counters();
             drop(encoding);
-            // Timing.
             let reps = repetitions(tokens);
             let mut best = f64::MAX;
             let mut total = 0.0;
@@ -252,9 +228,6 @@ fn main() {
             );
             if threads > 1 {
                 let text = Arc::new(prompt.text.clone());
-                // Every worker starts its timed loop at the same moment, so
-                // the per-thread time is measured under `threads`-way
-                // contention from the first encode to the last.
                 let start = Arc::new(std::sync::Barrier::new(threads));
                 let t0 = Instant::now();
                 let handles: Vec<_> = (0..threads)
@@ -303,7 +276,6 @@ fn stage_breakdown(hf: &HfTokenizer, text: &str, tokens: usize) {
         }
         t0.elapsed().as_secs_f64() / reps as f64 * 1e6 / tokens as f64
     };
-    // 1. normalizer (NormalizedString build + normalize)
     let normalizer = hf.get_normalizer();
     let t_norm = time(&mut || {
         let mut n = NormalizedString::from(text);
@@ -312,7 +284,6 @@ fn stage_breakdown(hf: &HfTokenizer, text: &str, tokens: usize) {
         }
         std::hint::black_box(n.get().len());
     });
-    // 2. pre-tokenizer on the normalized string
     let mut normalized = NormalizedString::from(text);
     if let Some(norm) = normalizer {
         norm.normalize(&mut normalized).expect("normalize");
@@ -331,7 +302,6 @@ fn stage_breakdown(hf: &HfTokenizer, text: &str, tokens: usize) {
     let t_clone = time(&mut || {
         std::hint::black_box(normalized.clone().get().len());
     });
-    // 3. model on each split
     let mut p = PreTokenizedString::from(normalized.clone());
     if let Some(pre) = pre {
         pre.pre_tokenize(&mut p).expect("pre_tokenize");
@@ -349,7 +319,6 @@ fn stage_breakdown(hf: &HfTokenizer, text: &str, tokens: usize) {
         }
         std::hint::black_box(n);
     });
-    // 4. the whole encode, and encode_fast (no offsets)
     let t_full = time(&mut || {
         std::hint::black_box(hf.encode(text, false).expect("encode").get_ids().len());
     });

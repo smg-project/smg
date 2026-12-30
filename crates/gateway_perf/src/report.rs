@@ -1,8 +1,6 @@
-//! The `## Numbers` table of a pull request from a run's results.
-
 use std::collections::BTreeMap;
 
-use crate::{cells::Results, median, SIDES};
+use crate::{median, results::Results, SIDES};
 
 /// (max - min) / |median| of a sample; None for an empty sample or a zero median.
 pub fn spread(values: &[f64]) -> Option<f64> {
@@ -15,20 +13,13 @@ pub fn spread(values: &[f64]) -> Option<f64> {
     Some((max - min) / med.abs())
 }
 
-/// How a metric's value prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
-    /// `0.362 M`
     Millions,
-    /// `1,062`
     Count,
-    /// `122.7`
     OneDecimal,
-    /// `531 us`
     Micros,
-    /// `61.0 MB`
     Megabytes,
-    /// `+0.76 MB`
     SignedMegabytes,
 }
 
@@ -45,8 +36,6 @@ impl Format {
     }
 }
 
-/// A metric row: its key in the results, its title, its format, and whether the change
-/// prints as a percentage (else as an absolute difference).
 pub struct MetricRow {
     pub key: &'static str,
     pub title: &'static str,
@@ -141,8 +130,6 @@ pub const METRIC_ROWS: [MetricRow; 14] = [
     },
 ];
 
-/// A number with `decimals` decimals and thousands separators in its integer part, the
-/// sign always shown when `signed` (Python's `{:,.Nf}` / `{:+,.Nf}`).
 pub fn thousands(value: f64, decimals: usize, signed: bool) -> String {
     let text = if signed {
         format!("{value:+.decimals$}")
@@ -170,7 +157,6 @@ pub fn thousands(value: f64, decimals: usize, signed: bool) -> String {
     }
 }
 
-/// The values of every id per side, in run order.
 pub fn per_side(results: &Results) -> BTreeMap<&'static str, BTreeMap<String, Vec<f64>>> {
     let mut out: BTreeMap<&'static str, BTreeMap<String, Vec<f64>>> = BTreeMap::new();
     for side in SIDES {
@@ -184,9 +170,6 @@ pub fn per_side(results: &Results) -> BTreeMap<&'static str, BTreeMap<String, Ve
     out
 }
 
-/// The `## Numbers` table of a pull request: metric, before, after, setup; medians
-/// over the repeats, the change in the after column, the base's spread in the setup
-/// column (the floor under which a change is not a change).
 pub fn numbers_table(results: &Results, setup: &str) -> String {
     let sides = per_side(results);
     let empty = BTreeMap::new();

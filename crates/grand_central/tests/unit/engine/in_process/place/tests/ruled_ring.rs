@@ -1,14 +1,10 @@
-//! For single requests, match the gateway's bounded ring. The route rule limits both
-//! key ownership and the workers in the mean, which includes the incoming request.
-//! For these loads the preset's bound is the mean plus ten requests.
+//! For single requests, match the gateway's bounded ring: the route rule limits both key ownership
+//! and the workers in the mean, which includes the incoming request.
 
 use super::*;
 
-/// Requests in flight, excluded worker and expected pick, all in ring order
-/// starting at the key's original owner.
 type Ruled = ([usize; 3], Option<usize>, usize);
 
-/// Excluding the idle owner leaves the next worker over the bound. The third gets the key.
 #[test]
 fn a_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
     const STATES: [Ruled; 4] = [
@@ -19,8 +15,6 @@ fn a_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
     ];
     let engine = hosted(preset("prefix_hash"));
     let order = [2, 0, 1];
-    // Return the pick's distance around the ring and the original owner's list index.
-    // `alone` applies the route rule to the list before placement, as the gateway does.
     let asked = |key: &str, (held, refused, _): Ruled, alone: bool| {
         let list = pool(3);
         let ring = Lent(order.iter().map(|&at| list[at].url().to_owned()).collect());
@@ -75,7 +69,6 @@ fn a_bounded_ring_reads_its_bound_over_the_workers_a_routes_rule_takes() {
     assert!(owners.len() > 1, "every place has one owner");
 }
 
-/// The bounded ring checks the list in order, then its pick. The plain ring checks just its pick.
 #[test]
 fn a_bounded_ring_asks_a_routes_rule_of_its_whole_list_ahead() {
     let list = pool(4);

@@ -1,0 +1,63 @@
+shows: Under an encode load limit with not-overloaded, an encode worker stating eight waiting requests is skipped so every image request uses the idle encoder.
+
+not_under:
+  - file: not-under-no-not-overloaded.yaml
+    why: Without `not-overloaded` on the encode profile, round-robin sends half the burst to the overloaded encoder.
+
+workers:
+  - name: e1
+    wire: grpc
+    role: encode
+    args: [--supports-vision, "true"]
+  - name: e2
+    wire: grpc
+    role: encode
+    args: [--supports-vision, "true"]
+  - name: p1
+    wire: grpc
+    role: prefill
+  - name: d1
+    wire: grpc
+    role: decode
+
+script:
+  # Until the encode load limit counts both encode workers: see the README (#11676).
+  - send:
+      as: prime
+      count: 2
+      headers: { x-setup: "on" }
+      body:
+        model: mock-model
+        max_tokens: 4
+        messages:
+          - role: user
+            content:
+              - { type: text, text: hello }
+              - type: image_url
+                image_url:
+                  url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=="
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load, role: encode }, is: 2 }
+  - state_load: { worker: e2, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: e2, waiting: 8 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load, role: encode }, is: 0.5 }
+  - send:
+      as: burst
+      count: 6
+      body:
+        model: mock-model
+        max_tokens: 4
+        messages:
+          - role: user
+            content:
+              - { type: text, text: hello }
+              - type: image_url
+                image_url:
+                  url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAKElEQVR4nO3NsQ0AAAzCMP5/un0CNkuZ41wybXsHAAAAAAAAAAAAxR4yw/wuPL6QkAAAAABJRU5ErkJggg=="
+
+expect:
+  - answers: { of: prime, status: 200, worker: { d1: 2 }, attempts: 2 }
+  - answers: { of: burst, status: 200, worker: { d1: 6 }, attempts: 2 }
+  - received: { e1: 7, e2: 1, p1: 8, d1: 8 }

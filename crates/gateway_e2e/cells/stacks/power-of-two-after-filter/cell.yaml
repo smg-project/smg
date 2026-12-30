@@ -8,7 +8,7 @@ workers:
 script:
   # Queues of one and two million tokens for `a` and `c`. A send no report
   # shows yet counts 1,024 tokens, so `a` keeps the better score for the
-  # whole cell. `b`'s eight waiting reach the default overload threshold.
+  # whole cell. `b`'s eight waiting reach the spec's load limit.
   - state_load: { worker: a, load: { num_running_reqs: 0, num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }

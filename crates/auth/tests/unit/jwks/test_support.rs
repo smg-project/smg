@@ -2,10 +2,6 @@ use axum::{routing::get, Json, Router};
 use serde_json::json;
 use tokio::net::TcpListener;
 
-/// An OIDC discovery endpoint over loopback. Returns the server's origin,
-/// the issuer a document served there is requested for; the document names
-/// `document_issuer(origin)` as its issuer and the origin's `/jwks.json` as
-/// its key set.
 #[expect(
     clippy::disallowed_methods,
     reason = "the server lives exactly as long as the test"

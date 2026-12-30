@@ -21,7 +21,7 @@ script:
       gateway_reads: { worker: b, waiting: 8 }
   - send: { as: hold, count: 1, open: true }
   # Then `a` reports a short queue and `b` a long one, both under the
-  # thresholds. `slow` reports no queue, the shortest wait.
+  # load limit. `slow` reports no queue, the shortest wait.
   - state_load: { worker: a, load: { num_waiting_reqs: 1, num_waiting_uncached_tokens: 1000000 } }
   - state_load: { worker: b, load: { num_waiting_reqs: 2, num_waiting_uncached_tokens: 2000000 } }
   - until:

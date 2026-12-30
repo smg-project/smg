@@ -1,11 +1,5 @@
-//! The README's two tables are held to the crate: the feature table to
-//! `Cargo.toml`, the module map to `src/lib.rs`, each both ways. A feature or
-//! a module that one side alone names fails its case, and so does a row whose
-//! features differ. The page's Rust blocks are doc tests of the library: the
-//! last item of `src/lib.rs` includes the page.
-//!
-//! The manifest is read through `cargo metadata`, so the cases read the same
-//! in the checkout and in a published copy of the package.
+//! The manifest is read through `cargo metadata`, so the cases read the same in the checkout and in
+//! a published copy of the package.
 
 mod common;
 
@@ -17,21 +11,15 @@ use serde_json::{json, Value};
 const README: &str = include_str!("../README.md");
 const LIBRARY: &str = include_str!("../src/lib.rs");
 
-/// How the header row of the feature table starts, and the module map's.
 const FEATURE_TABLE: &str = "| Feature |";
 const MODULE_MAP: &str = "| Module |";
 
-/// The feature table's name for what a build gets with no feature asked.
 const NO_FEATURE: &str = "none";
 
-/// What a table says, one sentence a fact, so that a difference reads as the
-/// sentence one side is missing.
 type Facts = BTreeSet<String>;
 
-/// Two tables that say the same.
 const NO_DIFFERENCE: [Vec<String>; 2] = [Vec::new(), Vec::new()];
 
-/// What the page alone says, then what its source alone says.
 fn differences(page: &Facts, source: &Facts) -> [Vec<String>; 2] {
     [
         page.difference(source).cloned().collect(),
@@ -39,8 +27,6 @@ fn differences(page: &Facts, source: &Facts) -> [Vec<String>; 2] {
     ]
 }
 
-/// The cells of each row of the page's table whose header row starts with
-/// `header`.
 fn rows<'a>(page: &'a str, header: &str) -> Vec<Vec<&'a str>> {
     page.lines()
         .skip_while(|line| !line.starts_with(header))
@@ -53,12 +39,10 @@ fn rows<'a>(page: &'a str, header: &str) -> Vec<Vec<&'a str>> {
         .collect()
 }
 
-/// The names a cell spells as code.
 fn code_spans(cell: &str) -> impl Iterator<Item = &str> {
     cell.split('`').skip(1).step_by(2)
 }
 
-/// The feature table as the page has it: its first, third and fourth columns.
 fn features_on_the_page(page: &str) -> Facts {
     let mut facts = Facts::new();
     for cells in rows(page, FEATURE_TABLE) {
@@ -71,10 +55,6 @@ fn features_on_the_page(page: &str) -> Facts {
     facts
 }
 
-/// The feature table as the manifest has it. A feature's `dep:` entries are
-/// the crates it pulls in, and its other entries the features it turns on.
-/// With no feature asked a build gets what `default` names and the crates
-/// that are not optional.
 fn features_in_the_manifest(package: &Value) -> Facts {
     let mut facts = Facts::from([format!("{NO_FEATURE} is a row")]);
     for (name, entries) in package["features"].as_object().into_iter().flatten() {
@@ -101,7 +81,6 @@ fn features_in_the_manifest(package: &Value) -> Facts {
     facts
 }
 
-/// The module map as the page has it: its first and second columns.
 fn modules_on_the_page(page: &str) -> Facts {
     let mut facts = Facts::new();
     for cells in rows(page, MODULE_MAP) {
@@ -113,8 +92,6 @@ fn modules_on_the_page(page: &str) -> Facts {
     facts
 }
 
-/// The module map as the library has it: every `pub mod` of `lib.rs`, with
-/// the features the `cfg` on the line above it names.
 fn modules_in_the_library(library: &str) -> Facts {
     let mut facts = Facts::new();
     let mut above = "";
@@ -156,9 +133,6 @@ fn the_module_map_says_what_the_library_declares() {
     );
 }
 
-/// The comparison on a table and a manifest made in code: a feature, a
-/// feature it turns on or a crate it pulls in that one side alone names is
-/// reported on that side.
 #[test]
 fn a_feature_one_side_alone_names_is_reported_on_that_side() {
     let page = "\
@@ -211,9 +185,6 @@ fn a_feature_one_side_alone_names_is_reported_on_that_side() {
     );
 }
 
-/// The comparison on a map and a library made in code: a private module and
-/// a module inside another are no rows, and a module or a feature that one
-/// side alone names is reported on that side.
 #[test]
 fn a_module_one_side_alone_names_is_reported_on_that_side() {
     let library = "\

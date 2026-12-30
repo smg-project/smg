@@ -1,11 +1,10 @@
 //! How a spec answers a request that it refuses: the `refusal` block.
 //!
-//! Two places of an admission refuse a request, and each may write the
-//! block: a rate limit, for a request over a budget, and the scheduler,
-//! for a request that a full queue refuses or that waited its queue's
-//! longest wait. The block states the answer's status and the headers
-//! added to it. A place that writes none answers by its own status
-//! ([`RefusalSpec::RATE_LIMIT_STATUS`], [`RefusalSpec::SCHEDULER_STATUS`])
+//! Three places may write the block: an admission's rate limit, its
+//! scheduler, and a profile's `has-capacity` filter. The block states the
+//! answer's status and the headers added to it. A place that writes none
+//! answers by its own status ([`RefusalSpec::RATE_LIMIT_STATUS`],
+//! [`RefusalSpec::SCHEDULER_STATUS`], [`RefusalSpec::OVERLOAD_STATUS`])
 //! and adds no header.
 //!
 //! The retry hint of a refusal is no part of the block: the engine counts
@@ -18,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{MAX_KEY_BYTES, MAX_LABELS};
 
-/// The `refusal` block of a rate limit or of a scheduler: the status of
+/// The `refusal` block of a rate limit, scheduler, or `has-capacity`: the status of
 /// the answer to a request that the place refuses, and the headers added
 /// to that answer. The validator holds its shape.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -27,7 +26,7 @@ use super::{MAX_KEY_BYTES, MAX_LABELS};
 pub struct RefusalSpec {
     /// The answer's status: a client's error or a server's, from 400 to
     /// 599. Left out, it is the place's own: 429 for a rate limit and
-    /// for a scheduler.
+    /// for a scheduler, 503 for `has-capacity`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("minimum" = RefusalSpec::LEAST_STATUS, "maximum" = RefusalSpec::MOST_STATUS))]
     pub status: Option<u16>,
@@ -77,6 +76,9 @@ impl RefusalSpec {
     )]
     pub(crate) const SCHEDULER_STATUS: u16 = 429;
 
+    /// The status of an overload refusal whose block states none.
+    pub(crate) const OVERLOAD_STATUS: u16 = 503;
+
     /// The header names that no block states, because the answer's host
     /// writes each itself: the retry hint, which the engine counts at the
     /// refusal, the headers of the answer's own body, and those of its
@@ -95,8 +97,30 @@ impl RefusalSpec {
         "upgrade",
     ];
 
+    /// Whether `name` is reserved by the gateway and disallowed on refusal blocks.
+    pub fn is_gateway_reserved(name: &str) -> bool {
+        const NAMED: &[&str] = &["x-request-id", "request-id", "traceparent", "tracestate"];
+        NAMED.contains(&name)
+            || name
+                .get(..6)
+                .is_some_and(|h| h.eq_ignore_ascii_case("x-smg-"))
+            || name.starts_with("access-control-")
+    }
+
     /// The status the block answers by at a place whose own is `unstated`.
     pub(crate) fn status_or(&self, unstated: u16) -> u16 {
         self.status.unwrap_or(unstated)
+    }
+
+    pub(crate) fn is_header_name(name: &str) -> bool {
+        let t =
+            |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b);
+        !name.is_empty() && name.bytes().all(t)
+    }
+
+    pub(crate) fn is_header_value(text: &str) -> bool {
+        text.bytes().all(|b| (b' '..=b'~').contains(&b))
+            && !text.starts_with(' ')
+            && !text.ends_with(' ')
     }
 }

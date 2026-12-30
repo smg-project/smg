@@ -1,10 +1,3 @@
-//! Models can use different ring rules. With one rule per model, its profiles share one
-//! set of positions per request. With two rules, the matched binding selects the positions.
-//! An allowed override gets its own positions from the spec held for the named profile.
-//! When a spec matches on request facts, validation rejects a canary with a different ring
-//! rule. A shadow whose rule differs from the live ring's gets no lent ring and uses its own.
-//! See `InProcess::shadow_kinds` for counter order.
-
 use super::{
     super::{
         lent_ring_shadows::Walked,
@@ -16,7 +9,6 @@ use super::{
 
 const BY_HEADER: &str = "x-canary";
 
-/// At a depth of 256 tokens, `zone` and `ring` share a ring rule despite different filters.
 fn two_rings(depth: u32, bindings: &str) -> PolicySpec {
     let text = format!(
         r#"{{"apiVersion":"smg.policy/v1","generation":1,
@@ -58,7 +50,6 @@ fn asking<'a>(
     }
 }
 
-/// Alternating models checks that the previous model's head length cannot affect the next walk.
 #[test]
 fn two_models_each_read_the_lent_ring_by_the_rule_of_their_own_profile() {
     let bindings = r#"{"match":{"model":"short"},"profile":"zone"},
@@ -133,7 +124,7 @@ fn a_canary_a_shadow_and_a_named_profile_of_the_models_rule_read_its_places() {
     let left = asking(MODEL, &ids, &none, &ring, &members);
     assert_eq!(went(&list, engine.place(&left)), (0, "ring"));
     assert_eq!(engine.faults(), 0, "no fault under a canary");
-    let shadow = r#""profile":"ring","shadow":"zone""#;
+    let shadow = r#""profile":"ring","compare":"zone""#;
     let engine = hosted(engine_of(&two_rings(256, &by_size(shadow, "idle"))));
     let asked = asking(MODEL, &ids, &none, &ring, &members);
     assert_eq!(went(&list, engine.place(&asked)), (0, "ring"));
@@ -183,7 +174,6 @@ fn one_models_two_bindings_each_read_the_lent_ring_by_their_own_rule() {
     assert_eq!(engine.faults(), 0, "no fault");
 }
 
-/// The call estimates uncached tokens before building the request with the chosen profile's head.
 #[test]
 fn two_bindings_the_estimate_chooses_between_each_read_the_lent_ring_by_their_own_rule() {
     let bindings = r#"{"match":{"model":"*","uncached_tokens":{"min":512}},"profile":"ring"},
@@ -249,7 +239,6 @@ fn a_named_profile_of_another_rule_reads_the_lent_ring_by_its_own() {
     assert_eq!(engine.faults(), 0, "no fault");
 }
 
-/// The head length in tokens sets the starting position. Walks wrap in list order.
 #[derive(Debug)]
 struct ByLength(Lent, AtomicU32);
 
@@ -271,7 +260,6 @@ impl LentRing for ByLength {
     }
 }
 
-/// Without `healthy`, four unready targets force a retry. `not-tried` then skips them.
 #[test]
 fn a_decision_made_again_in_one_call_states_its_own_bindings_place_again() {
     let bindings = by_size(r#""profile":"ring""#, "zone");
@@ -315,7 +303,7 @@ fn a_shadow_of_another_rule_is_lent_no_ring_beside_a_request_match() {
     let members = PublishedList::new(Arc::clone(&list));
     let ids: Vec<u32> = (0..1024).collect();
     let none: [(&str, &str); 0] = [];
-    let shadowed = r#""profile":"ring","shadow":"zone""#;
+    let shadowed = r#""profile":"ring","compare":"zone""#;
     let asked = |depth: u32| {
         let engine = hosted(engine_of(&two_rings(depth, &by_size(shadowed, "idle"))));
         let ring = owned_by(&list[0]);

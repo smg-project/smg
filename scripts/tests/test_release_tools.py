@@ -28,7 +28,6 @@ TOOL = "scripts/release/release.sh"
 SYNC = "scripts/release/sync_versions.py"
 VERSION_FILES = (
     "model_gateway/Cargo.toml",
-    "bindings/golang/Cargo.toml",
     "bindings/python/Cargo.toml",
     "bindings/python/pyproject.toml",
     "bindings/python/src/smg/version.py",
@@ -302,11 +301,11 @@ class Sandbox:
         env.update(extra)
         return env
 
-    def git(self, *args: str, cwd: Path | None = None, check: bool = True) -> str:
+    def git(self, *args: str, cwd: Path | None = None, check: bool = True, **env: str) -> str:
         done = subprocess.run(
             ["git", *args],
             cwd=cwd or self.work,
-            env=self.env(),
+            env=self.env(**env),
             check=check,
             capture_output=True,
             text=True,
@@ -384,8 +383,6 @@ class Sandbox:
             '[project]\nname = "smg-grpc-servicer"\nversion = "0.14.0"\n',
         )
         self.put("grpc_servicer/servicer.py", "x = 1\n")
-        self.put("bindings/golang/Cargo.toml", versioned("smg-golang", "1.13.0"))
-        self.put("bindings/golang/go.mod", f"module {GO_MODULE}\n\ngo 1.24.0\n")
         self.put("bindings/python/Cargo.toml", versioned("smg-python", "1.13.0"))
         self.put("bindings/python/pyproject.toml", '[project]\nname = "smg"\nversion = "1.13.0"\n')
         self.put("bindings/python/src/smg/version.py", '__version__ = "1.13.0"\n')
@@ -2207,9 +2204,6 @@ def test_notes_refresh_reads_every_body_again_and_a_cut_cache_file_is_read_again
 # --- publish-plan ----------------------------------------------------------------------------
 
 
-GO_MODULE = "github.com/smg-project/smg/bindings/golang"  # what bindings/golang/go.mod declares
-
-
 def plan_items(out: str) -> list[int]:
     """The numbers of a publishing plan's items, in the order printed."""
     return [int(line.split(".", 1)[0]) for line in out.splitlines() if re.match(r"\d+\. ", line)]
@@ -2229,7 +2223,6 @@ def test_publish_plan_prints_the_dispatches_and_runs_nothing(repo: Sandbox) -> N
     ):
         assert f"gh workflow run {workflow} --ref v1.14.0" in out
     assert "gh workflow run release-engine-docker.yml --ref v1.14.0 -f engine=vllm" in out
-    assert "gh workflow run release-go.yml --ref v1.14.0 -f version=1.14.0" in out
     assert "smg==1.14.0," in out and "and latest" in out
     assert "-ol9 appended = the Oracle Linux 9 router for linux/amd64" in out
     assert "     smg 1.14.0\n" in out and "     smg-symphony 0.6.0\n" in out
@@ -2240,48 +2233,46 @@ def test_publish_plan_prints_the_dispatches_and_runs_nothing(repo: Sandbox) -> N
         "a crate with publish = [] is never published either: not in the plan"
     )
     assert "publish = false or publish = [] is never published and not listed" in out
-    assert plan_items(out) == [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    assert plan_items(out) == [1, 2, 3, 4, 5, 6, 7]
 
 
 def test_publish_plan_leaves_pypi_and_crates_io_out_of_a_candidate(repo: Sandbox) -> None:
     """A candidate is never published to PyPI or crates.io: its plan carries the images, the chart, the engine
-    images, the Go module tag and the GitHub pre-release, says once why the three registry dispatches are not
-    there, reads no registry, and numbers its items without a gap."""
+    images and the GitHub pre-release, says once why the three registry dispatches are not there, reads no
+    registry, and numbers its items without a gap."""
     finished_release(repo)
     out = repo.tool("publish-plan", "1.14.0-rc.1").stdout
     for workflow in ("release-docker.yml", "release-helm.yml"):
         assert f"gh workflow run {workflow} --ref v1.14.0-rc.1" in out
     assert "gh workflow run release-engine-docker.yml --ref v1.14.0-rc.1 -f engine=vllm" in out
-    assert "gh workflow run release-go.yml --ref v1.14.0-rc.1 -f version=1.14.0-rc.1" in out
     assert "latest does not move" in out
     for workflow in ("release-pypi.yml", "release-crates.yml", "release-grpc.yml"):
         assert f"gh workflow run {workflow}" not in out, workflow
     assert "A candidate is never published to PyPI or crates.io" in out
     assert "smg==" not in out and "smg-symphony" not in out
     assert repo.curl_calls() == [], "no registry is read for a plan that publishes to none"
-    assert plan_items(out) == [1, 2, 3, 4, 5, 6]
+    assert plan_items(out) == [1, 2, 3, 4]
 
 
-def test_publish_plan_leaves_the_bindings_tag_out_where_the_module_path_is_old(
-    repo: Sandbox,
+@pytest.mark.parametrize("version", ["1.14.1-rc.1", "1.14.1"])
+def test_publish_plan_of_an_older_line_dispatches_only_workflows_this_branch_holds(
+    repo: Sandbox, version: str
 ) -> None:
-    """A patch of a line whose bindings/golang/go.mod still declares another module path: the plan prints no
-    `bindings/golang/v<version>` tag item (the tag would name a go.mod that go get refuses) and says why; the
-    other items count without a gap."""
+    """A line cut before the Go modules were removed gets no Go item, as a candidate and as a final."""
     finished_release(repo)
-    repo.tool("bump", "1.14.1")
-    repo.put("bindings/golang/go.mod", "module github.com/lightseek/smg/go-grpc-sdk\n\ngo 1.24.0\n")
-    repo.git("add", "-A")
-    repo.git("commit", "--quiet", "-m", "chore: the older line keeps its module path")
-    repo.land_on_release()
-    out = repo.tool("publish-plan", "1.14.1").stdout
-    assert "git tag bindings/golang/v1.14.1" not in out
-    assert (
-        "no Go bindings module tag: bindings/golang/go.mod at origin/release/1.14 does not declare "
-        f"{GO_MODULE}, so a tag there would not resolve" in out
+    repo.tool("bump", version)
+    repo.put(".github/workflows/release-go.yml", "name: Release Go\n")
+    repo.put(
+        "bindings/golang/go.mod", "module github.com/smg-project/smg/bindings/golang\n\ngo 1.24.0\n"
     )
-    assert "gh workflow run release-go.yml --ref v1.14.1 -f version=1.14.1" in out
-    assert plan_items(out) == [1, 2, 3, 4, 5, 6, 7, 8]
+    repo.git("add", "-A")
+    repo.git("commit", "--quiet", "-m", "chore: the older line keeps its Go modules")
+    repo.land_on_release()
+    out = repo.tool("publish-plan", version).stdout
+    dispatched = set(re.findall(r"gh workflow run (\S+)", out))
+    held = {path.name for path in (ROOT / ".github" / "workflows").iterdir()}
+    assert dispatched and dispatched <= held, sorted(dispatched - held)
+    assert "Go module" not in out and "bindings/golang" not in out
 
 
 def test_publish_plan_prints_one_engine_dispatch_per_release_base(repo: Sandbox) -> None:
@@ -2342,7 +2333,7 @@ def test_check_reports_that_a_candidate_never_reaches_the_registries(repo: Sandb
     assert (
         "[note] publish: a candidate is never published to PyPI or crates.io (release-pypi,"
         " release-crates and release-grpc refuse a ref named -rc.; release.sh publish-plan 1.14.0-rc.1"
-        " leaves them out): its artifacts are the images, the chart, the two Go module tags and the GitHub"
+        " leaves them out): its artifacts are the images, the chart and the GitHub"
         " pre-release" in out
     )
     repo.tool("bump", "1.14.0")
@@ -2703,19 +2694,227 @@ def test_the_registry_ignores_only_version_changes_in_a_lock(repo: Sandbox) -> N
     missed = "1 commit(s) after its bump; the registry gave no publish time"
     assert f"smg-symphony 0.6.0 ({missed})" in moved.stdout
 
+    # a merge whose lock neither parent has: its combined diff carries the change
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.git("switch", "--quiet", "-c", "side")
+    repo.put("docs/side.md", "a side change\n")
+    repo.git("add", "docs/side.md")
+    repo.git("commit", "--quiet", "-m", "docs: a side change")
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.git("merge", "--quiet", "--no-ff", "--no-commit", "side")
+    serde_json = '\n[[package]]\nname = "serde_json"\nversion = "1.0.0"\n'
+    repo.put(lock, repo.read(lock) + serde_json + registry)
+    repo.git("commit", "--quiet", "-am", "Merge side: the bench takes serde_json")
+    repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    merged = repo.tool("check", "1.14.0-rc.1", check=False, CRATES_STUB="smg-symphony=0.6.0")
+    missed = "2 commit(s) after its bump; the registry gave no publish time"
+    assert f"smg-symphony 0.6.0 ({missed})" in merged.stdout
+
+
+SYMPHONY_MANIFEST = "crates/symphony/Cargo.toml"
+SYMPHONY_README = "crates/symphony/README.md"
+SYMPHONY_LIB = "crates/symphony/src/lib.rs"
+
 
 @pytest.mark.parametrize(
-    "tool,pattern,status",
+    "tag,changes,published,held,missed",
     [
-        ("git", "log -1 * -- crates/symphony/Cargo.toml", 128),
-        ("git", "rev-list *:(exclude,glob)crates/symphony/*", 128),
-        ("git", "rev-list *:(glob)crates/symphony/*", 128),
-        ("git", "show *:(glob)crates/symphony/*", 128),
-        ("awk", "*version*", 1),
-        ("awk", "*version*", 2),
+        # the version line and the README's install line move away and back: the files are the tag's again
+        (
+            "1.14.0",
+            [
+                {SYMPHONY_MANIFEST: "0.7.0", SYMPHONY_README: 'smg-symphony = "0.7"\n'},
+                {SYMPHONY_MANIFEST: "0.6.0", SYMPHONY_README: 'smg-symphony = "0.6"\n'},
+            ],
+            0,
+            "0.6.0",
+            None,
+        ),
+        # a source change after the tag stays when a later commit puts the version line back
+        (
+            "1.14.0",
+            [
+                {SYMPHONY_MANIFEST: "0.7.0", SYMPHONY_LIB: "pub fn later() {}\n"},
+                {SYMPHONY_MANIFEST: "0.6.0"},
+            ],
+            0,
+            "0.6.0",
+            "1 file(s) changed since v1.14.0, whose dispatch published it",
+        ),
+        # no tag reads the held version: the commits after its publish time
+        (
+            "1.14.0",
+            [
+                {SYMPHONY_MANIFEST: "0.6.1", SYMPHONY_LIB: "pub fn later() {}\n"},
+                {SYMPHONY_LIB: "pub fn latest() {}\n"},
+            ],
+            1,
+            "0.6.1",
+            "1 commit(s) after it was published ({published})",
+        ),
+        # a candidate's tag publishes nothing: a change and its revert after it still count
+        (
+            "1.14.0-rc.1",
+            [{SYMPHONY_LIB: "pub fn later() {}\n"}, {SYMPHONY_LIB: None}],
+            0,
+            "0.6.0",
+            "2 commit(s) after it was published ({published})",
+        ),
+        # published before the tag was committed (on main, the older way): the tag's dispatch skipped it
+        (
+            "1.14.0",
+            [],
+            "2000-01-01T00:00:00Z",
+            "0.6.0",
+            "{since} commit(s) after it was published ({published})",
+        ),
+        # a tag that is not a release's, on the published head, is no baseline
+        (
+            "1.14.0",
+            [{SYMPHONY_LIB: "pub fn later() {}\n"}, "v1"],
+            2,
+            "0.6.0",
+            "1 file(s) changed since v1.14.0, whose dispatch published it",
+        ),
+        # an older line's patch that reads the version but was committed after its publish time published nothing
+        (
+            "1.14.0",
+            [{SYMPHONY_README: 'smg-symphony = "0.6" # later\n'}, "v1.13.1"],
+            0,
+            "0.6.0",
+            "1 file(s) changed since v1.14.0, whose dispatch published it",
+        ),
+        # an older line's tag carries the version only as a dependency's requirement: it published another version
+        (
+            "1.14.0",
+            [
+                {
+                    SYMPHONY_MANIFEST: '[package]\nname = "smg-symphony"\n'
+                    'version = "0.5.0" # older\n\n[dependencies.serde]\nversion = "0.6.0"\n'
+                },
+                "v1.13.1",
+                {SYMPHONY_MANIFEST: None},
+            ],
+            3,
+            "0.6.0",
+            None,
+        ),
+        # an older line's crate takes the workspace's version, which the version checker reads as no version at all
+        (
+            "1.14.0",
+            [
+                {
+                    SYMPHONY_MANIFEST: '[package]\nname = "smg-symphony"\n'
+                    'version.workspace = true\n\n[dependencies.serde]\nversion = "0.6.0"\n'
+                },
+                "v1.13.1",
+                {SYMPHONY_MANIFEST: None},
+            ],
+            3,
+            "0.6.0",
+            None,
+        ),
+    ],
+    ids=[
+        "back-to-the-tag",
+        "source-then-version-back",
+        "no-tag",
+        "candidate-tag",
+        "published-before-the-tag",
+        "alias-tag",
+        "older-line-tagged-after-publishing",
+        "dependency-requirement-on-an-older-tag",
+        "workspace-version-on-an-older-tag",
     ],
 )
-def test_history_errors_block_dispatch(repo: Sandbox, tool: str, pattern: str, status: int) -> None:
+def test_a_version_a_final_tag_published_is_compared_with_that_tag(
+    repo: Sandbox,
+    tag: str,
+    changes: list[dict[str, str | None] | str],
+    published: int | str,
+    held: str,
+    missed: str | None,
+) -> None:
+    """A manifest value is a version (a whole text when it holds a newline), other values a file's text, None the file
+    as tagged; a str tags the branch head; an int publishes the held version after that many steps."""
+    repo.cut()  # smg-symphony 0.6.0
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.put(SYMPHONY_README, 'smg-symphony = "0.6"\n')
+    repo.git("add", SYMPHONY_README)
+    repo.git("commit", "--quiet", "-m", "docs(symphony): install line")
+    repo.land_on_release()
+    if tag == "1.14.0":
+        repo.tool("bump", tag)
+        repo.land_on_release()
+    repo.tool("tag", tag, PUSH="1")
+    tagged = {path: repo.read(path) for path in (SYMPHONY_MANIFEST, SYMPHONY_README, SYMPHONY_LIB)}
+    later: dict[str, str] = {}
+    for count, change in enumerate([*changes, None]):
+        if count == published:
+            published = utc_second_after(
+                repo.git("log", "-1", "--format=%cI", "origin/release/1.14")
+            )
+            # `--before` takes a commit dated at the publish time, so every later commit is dated after it
+            stamp = utc_second_after(published)
+            later = {"GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
+        if change is None:
+            break
+        if isinstance(change, str):
+            repo.git("tag", change, "origin/release/1.14")
+            continue
+        repo.git("switch", "--quiet", "release/1.14")
+        repo.git("pull", "--quiet", "--ff-only", "origin", "release/1.14")
+        for path, value in change.items():
+            if value is None:
+                value = tagged[path]
+            elif path == SYMPHONY_MANIFEST and "\n" not in value:
+                value = re.sub(
+                    r'^version = ".*"$', f'version = "{value}"', tagged[path], count=1, flags=re.M
+                )
+            repo.put(path, value)
+        repo.git("commit", "--quiet", "-am", f"chore(symphony): change {count + 1}", **later)
+        repo.land_on_release()
+    repo.git("switch", "--quiet", "main")
+    done = repo.tool("check", tag, check=False, CRATES_STUB=f"smg-symphony={held}@{published}")
+    if missed is None:
+        assert "[ok]   registry:" in done.stdout
+        assert f"smg-symphony {held}" in done.stdout.split("[note] registry:")[-1]
+    else:
+        window = (f"--after={published}", "origin/release/1.14", "--", "crates/symphony")
+        since = repo.git("rev-list", "--count", *window)
+        after = missed.format(published=published, since=since)
+        assert f"smg-symphony {held} ({after})" in done.stdout
+
+
+HISTORY_UNREAD = "the commits on crates/symphony could not be read"
+TAGS_UNREAD = "the release tags could not be read"
+TAG_UNCOMPARED = "crates/symphony could not be compared with v1.14.0"
+
+
+@pytest.mark.parametrize(
+    "tool,pattern,status,error",
+    [
+        ("git", "log -1 * -- crates/symphony/Cargo.toml", 128, HISTORY_UNREAD),
+        ("git", "rev-list *:(exclude,glob)crates/symphony/*", 128, HISTORY_UNREAD),
+        ("git", "rev-list *:(glob)crates/symphony/*", 128, HISTORY_UNREAD),
+        ("git", "show *:(glob)crates/symphony/*", 128, HISTORY_UNREAD),
+        ("awk", "*version*", 1, HISTORY_UNREAD),
+        ("awk", "*version*", 2, HISTORY_UNREAD),
+        ("git", "tag --list *--sort=version:refname", 128, TAGS_UNREAD),
+        ("git", "rev-list --no-walk --before=* v1.14.0", 128, TAGS_UNREAD),
+        ("git", "ls-tree --name-only v1.14.0 -- crates/symphony/Cargo.toml", 128, TAGS_UNREAD),
+        ("git", "cat-file blob v1.14.0:crates/symphony/Cargo.toml", 128, TAGS_UNREAD),
+        ("python3", "- crate crates/symphony/Cargo.toml 0.6.0 *", 1, TAGS_UNREAD),
+        ("git", "diff --name-only * v1.14.0 *", 128, TAG_UNCOMPARED),
+        ("git", "diff * -U0 v1.14.0 *", 128, TAG_UNCOMPARED),
+        ("awk", "*version*", 2, TAG_UNCOMPARED),
+    ],
+)
+def test_history_errors_block_dispatch(
+    repo: Sandbox, tool: str, pattern: str, status: int, error: str
+) -> None:
+    """Without a publish time the commits after the bump are read; with one, the tag that published it."""
     repo.cut("1.14.0")
     repo.git("switch", "--quiet", "release/1.14")
     repo.put("crates/symphony/bench/Cargo.lock", harness_lock("0.6.0"))
@@ -2727,11 +2926,13 @@ def test_history_errors_block_dispatch(repo: Sandbox, tool: str, pattern: str, s
     stub.write_text(
         "#!/usr/bin/env bash\n"
         f'[[ "$*" == $FAIL_ARGS ]] && exit {status}\n'
-        f'exec {shutil.which(tool)} "$@"\n'
+        f'exec {sys.executable if tool == "python3" else shutil.which(tool)} "$@"\n'
     )
     stub.chmod(0o755)
-    env = {"FAIL_ARGS": pattern, "CRATES_STUB": "smg-symphony=0.6.0"}
-    error = "the commits on crates/symphony could not be read"
+    held = "smg-symphony=0.6.0"
+    if error != HISTORY_UNREAD:
+        held += "@" + utc_second_after(repo.git("log", "-1", "--format=%cI", "v1.14.0"))
+    env = {"FAIL_ARGS": pattern, "CRATES_STUB": held}
     gate = repo.tool("check", "1.14.0", check=False, **env)
     assert gate.returncode == 1 and error in gate.stderr
     assert "[FAIL] registry:" in gate.stdout and "the report is short" in gate.stdout
@@ -2794,6 +2995,18 @@ def test_publish_plan_marks_the_versions_the_registries_hold(repo: Sandbox) -> N
         "     smg-symphony 0.6.0\n" in plain
         and "(the registries were not read: REGISTRY=0)" in plain
     )
+    # the next patch's plan, read at the branch head before its tag: v1.14.0's dispatch published 0.6.0
+    tagged = repo.git("log", "-1", "--format=%cI", "v1.14.0")
+    held = f"smg-symphony=0.6.0@{utc_second_after(tagged)}"
+    repo.git("switch", "--quiet", "release/1.14")
+    repo.git("pull", "--quiet", "--ff-only", "origin", "release/1.14")
+    repo.put("model_gateway/Cargo.toml", versioned("smg", "1.14.1"))
+    repo.put(SYMPHONY_LIB, "pub fn later() {}\n")
+    repo.git("commit", "--quiet", "-am", "fix(symphony): later")
+    repo.land_on_release()
+    patch = repo.tool("publish-plan", "1.14.1", CRATES_STUB=held).stdout
+    mark = "(on crates.io already: the dispatch skips it; 1 file(s) changed since v1.14.0)"
+    assert f"     smg-symphony 0.6.0 {mark}\n" in patch
 
 
 def test_check_without_gh_names_the_branch_page(repo: Sandbox) -> None:
@@ -2820,7 +3033,6 @@ CANDIDATE_DISPATCHES = [
     " -f base_image_ref=vllm/vllm-openai:v0.27.1",
     "gh workflow run release-engine-docker.yml --ref v1.14.0-rc.2 -f engine=sglang",
     "gh workflow run release-engine-docker.yml --ref v1.14.0-rc.2 -f engine=tokenspeed",
-    "gh workflow run release-go.yml --ref v1.14.0-rc.2 -f version=1.14.0-rc.2",
 ]
 TITLE = "# Shepherd Model Gateway v1.14.0-rc.2"  # the template's first line for the candidate
 
@@ -2886,7 +3098,6 @@ def test_ship_dry_run_lists_every_step_and_writes_nothing(repo: Sandbox) -> None
     assert final[0].startswith("v1.14.0, the final on release/1.14 at ")
     release = [line for line in final if line.startswith("would create the GitHub release: ")]
     assert len(release) == 1 and " --latest " in release[0] and "--prerelease" not in release[0]
-    assert "would dispatch: gh workflow run release-go.yml --ref v1.14.0 -f version=1.14.0" in final
     assert "would dispatch: gh workflow run release-pypi.yml --ref v1.14.0" in final, (
         "the final's plan carries the registry dispatches a candidate's leaves out"
     )
@@ -2979,10 +3190,10 @@ def test_ship_takes_a_candidate_from_the_bump_to_the_dispatches_and_a_rerun_chan
         f" --notes-file {notes}" in calls
     )
     assert [call for call in calls if call.startswith("gh workflow run ")] == CANDIDATE_DISPATCHES
-    assert "publish: 7 dispatched, 0 there already, 0 failed" in out
+    assert "publish: 6 dispatched, 0 there already, 0 failed" in out
     assert "the runs on v1.14.0-rc.2 (gh run list --branch v1.14.0-rc.2):" in out
     assert out.rstrip().endswith(
-        "7 new dispatch(es) (0 were there already); a run that fails is dispatched again by"
+        "6 new dispatch(es) (0 were there already); a run that fails is dispatched again by"
         " 'release.sh ship 1.14.0-rc.2 --from publish'"
     )
     # the rerun: the branch, the tag, the release and the runs are there; a failed or cancelled run is
@@ -3003,7 +3214,6 @@ def test_ship_takes_a_candidate_from_the_bump_to_the_dispatches_and_a_rerun_chan
             "release-engine-docker.yml;8;"
             + ENGINE_RUN.format(engine="tokenspeed", base="engine default")
             + ";queued;",
-            "release-go.yml;10;Release gRPC goLang packages;completed;success",
         ]
     )
     before = len(repo.gh_calls())
@@ -3043,7 +3253,7 @@ def test_ship_takes_a_candidate_from_the_bump_to_the_dispatches_and_a_rerun_chan
     assert not [
         call for call in new_calls if call.split()[1:3] in (["release", "create"], ["pr", "create"])
     ]
-    assert "publish: 2 dispatched, 5 there already, 0 failed" in again
+    assert "publish: 2 dispatched, 4 there already, 0 failed" in again
     assert repo.origin_ref("refs/heads/release/1.14") == head
     assert "  4            release-helm.yml                     completed success" in again
 
@@ -3206,7 +3416,7 @@ def test_ship_from_resumes_at_a_step_and_publishes_the_authored_notes(repo: Sand
         "gh release create v1.14.0-rc.2 --verify-tag --prerelease --title v1.14.0-rc.2"
         f" --notes-file {authored}" in repo.gh_calls()
     )
-    assert "publish: 7 dispatched, 0 there already, 0 failed" in lines
+    assert "publish: 6 dispatched, 0 there already, 0 failed" in lines
     wrong = repo.base / "wrong.md"
     wrong.write_text("# notes\n")
     stopped = repo.tool("ship", "1.14.0-rc.2", "--from", "notes", NOTES=str(wrong), check=False)
@@ -3258,7 +3468,7 @@ def test_ship_rerun_stands_down_at_the_notes_once_the_release_exists(repo: Sandb
     ) in ship_lines(out)
     assert not notes.exists(), "nothing is rendered"
     assert "release: done, https://example.invalid/releases/v1.14.0-rc.2 (prerelease: true)" in out
-    assert "publish: 7 dispatched, 0 there already, 0 failed" in out
+    assert "publish: 6 dispatched, 0 there already, 0 failed" in out
     assert not [call for call in repo.gh_calls() if call.startswith("gh release create")]
     half = repo.base / "half.md"
     half.write_text(f"{TITLE}\n\n<!-- AUTHOR: the opening paragraph -->\n")
@@ -3674,50 +3884,6 @@ def grpc_selection(tmp_path: Path, pypi: str, packages: str = "auto") -> dict[st
     done, output = grpc_detect(tmp_path, pypi, packages)
     assert done.returncode == 0, done.stderr
     return dict(line.split("=", 1) for line in output.read_text().splitlines())
-
-
-def go_guard(
-    ref_type: str, ref_name: str, version: str = "1.14.0"
-) -> subprocess.CompletedProcess[str]:
-    """The first step of release-go.yml, run as the workflow runs it: dispatched with the version input, on a ref
-    of the given type and name."""
-    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release-go.yml").read_text())
-    step = workflow["jobs"]["release"]["steps"][0]
-    assert step["env"] == {"VERSION": "${{ inputs.version }}"}, (
-        "the input reaches the step through env"
-    )
-    return subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", step["run"]],
-        env={
-            "PATH": os.pathsep.join(["/usr/bin", "/bin"]),
-            "GITHUB_REF_TYPE": ref_type,
-            "GITHUB_REF_NAME": ref_name,
-            "VERSION": version,
-        },
-        capture_output=True,
-        text=True,
-    )
-
-
-def test_the_go_module_tag_is_made_on_a_dispatch_against_a_tag_only() -> None:
-    """release-go.yml publishes a Go module tag: no push or pull request runs it (the job used to be skipped by its
-    `if`, after a run that did nothing), and its first step refuses a dispatch whose ref is not the tag of the version
-    it publishes: a branch moves between a dispatch and a retry, and another release's tag would give the module tag
-    that release's code (the proxies keep what they fetched first)."""
-    workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release-go.yml").read_text())
-    assert list(workflow[True]) == ["workflow_dispatch"], "the yaml key `on` reads as True"
-    job = workflow["jobs"]["release"]
-    assert "if" not in job, "nothing to skip once the dispatch is the only trigger"
-    assert "tag" in job["steps"][0]["name"]
-    header = (ROOT / ".github" / "workflows" / "release-go.yml").read_text().splitlines()[2]
-    assert header.startswith("# Published only on a maintainer's dispatch against a release tag")
-    assert go_guard("tag", "v1.14.0").returncode == 0
-    branch = go_guard("branch", "release/1.14")
-    assert branch.returncode == 1
-    assert "release tag" in branch.stderr and "release/1.14 is a branch" in branch.stderr
-    other = go_guard("tag", "v1.14.0", version="1.15.0")
-    assert other.returncode == 1
-    assert "against v1.15.0" in other.stderr and "v1.14.0 is another tag" in other.stderr
 
 
 def test_the_grpc_release_refuses_a_dispatch_against_a_branch(tmp_path: Path) -> None:

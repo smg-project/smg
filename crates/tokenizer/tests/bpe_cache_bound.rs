@@ -1,9 +1,3 @@
-//! The `tokenizers` BPE model remembers the words it merged in a cache per
-//! thread, and the gateway encodes on every runtime and blocking thread it
-//! has: left at the crate's default, those caches grew with the thread count
-//! (a few MB per thread) and never settled. The wrapper bounds them, so a
-//! thread that encodes many distinct words keeps a few hundred KB.
-
 #![expect(clippy::expect_used, reason = "a test that stops on a broken setup")]
 
 mod common;
@@ -17,9 +11,6 @@ use tokenizers::Tokenizer;
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// A BPE over the lower-case letters with no merges, split on whitespace:
-/// every word is one symbol per letter, and each distinct word the model
-/// sees is one entry of its per-thread cache.
 fn letters_bpe() -> Tokenizer {
     let vocab: Vec<String> = ('a'..='z')
         .enumerate()
@@ -39,7 +30,6 @@ fn letters_bpe() -> Tokenizer {
     Tokenizer::from_bytes(json.as_bytes()).expect("a letters-only BPE tokenizer")
 }
 
-/// The `i`-th of the twelve-letter words, all distinct.
 fn word(mut i: usize) -> String {
     let mut word = String::with_capacity(12);
     for _ in 0..12 {
@@ -49,15 +39,10 @@ fn word(mut i: usize) -> String {
     word
 }
 
-/// The tests of this binary read one allocator count, so they run one at a
-/// time.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-/// Encodes 20,000 distinct words on this thread and checks what the thread's
-/// BPE word cache kept of them.
 fn keeps_a_bounded_cache(tokenizer: &HuggingFaceTokenizer) {
     let _one_at_a_time = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
-    // The first encode on a thread sets up its tables; measure from there.
     tokenizer
         .encode(&word(usize::MAX / 7), false)
         .expect("the warm-up encode");
@@ -79,8 +64,6 @@ fn a_thread_that_encodes_many_distinct_words_keeps_a_bounded_cache() {
     keeps_a_bounded_cache(&HuggingFaceTokenizer::from_tokenizer(letters_bpe()));
 }
 
-/// The file loader sets the bound on the model it reads, in place: the same
-/// tokenizer written out as a `tokenizer.json` and read back.
 #[test]
 fn the_file_loader_bounds_the_cache_of_the_model_it_reads() {
     let dir = tempfile::tempdir().expect("a temp dir");

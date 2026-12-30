@@ -1,16 +1,7 @@
-//! The cases of the one placing call where its host holds no answer
-//! ([`InProcess::place_by`] with `None`): it is the engine's own call
-//! ([`InProcess::place`]) over the same request, placed and refused, and
-//! it says no word. Every build of the engine in process runs them: where
-//! no client of a controller is built, the answer's type has no value. The
-//! cases of an answer held stand with the asked call's.
-
 use smg_worker::registry::Generation;
 
 use super::*;
 
-/// A host's value of a generation of workers: the answer's type is named
-/// over it. No case here holds an answer, and none makes such a value.
 #[derive(Debug)]
 struct Lists(Arc<[Arc<dyn Worker>]>);
 
@@ -24,8 +15,6 @@ impl Generation for Lists {
     }
 }
 
-/// `request` placed by the one call of a host that holds no answer for it.
-/// A `None` written by hand names the answer's type.
 fn by_none<'a>(
     engine: &'static InProcess,
     request: &PlaceRequest<'a>,
@@ -33,11 +22,6 @@ fn by_none<'a>(
     engine.place_by(request, None::<Asked<'_, Lists>>)
 }
 
-/// With no answer held, the one call places as the engine's own call does.
-/// The two calls are made by turns over one list, and each takes one turn
-/// of it: every call is answered the worker behind the one before. Each
-/// placement names the profile that picked and owes nothing, and the one
-/// call says no word.
 #[test]
 fn with_no_answer_the_one_call_places_as_the_engines_own_call() {
     let engine = hosted(preset("round_robin"));
@@ -68,10 +52,6 @@ fn with_no_answer_the_one_call_places_as_the_engines_own_call() {
     }
 }
 
-/// With no answer held, the one call refuses as the engine's own call
-/// does, and says no word: a request over no list, one whose demand no
-/// worker of its list meets, one that states items over a single list,
-/// and one over a list none of whose workers is ready.
 #[test]
 fn with_no_answer_the_one_call_refuses_as_the_engines_own_call() {
     let engine = hosted(preset("round_robin"));

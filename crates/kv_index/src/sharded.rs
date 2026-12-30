@@ -1,15 +1,15 @@
 //! The chain index split into shards: each shard is a complete [`ChainIndex`] holding the workers
 //! assigned to it, a lookup walks every shard and unions the scores.
 //!
-//! Why: with lanes on both sockets of a host, a single index has every run's version, length,
-//! coverage words and child table, the arena's bump pointer and free lists, and the run slab
-//! written from both sockets; the replay's duplicated corpus turns that into true sharing, and
-//! the lane CPU per event doubles to triples against one socket. One shard per socket, each
-//! written only by the lanes of that socket, removes every such line: no run state is shared
-//! between shards, and the lookup, which writes nothing, reads them all.
+//! Why: with lanes on both sockets, a single index has every run's version, length, coverage
+//! words and child table, the arena's bump pointer and free lists, and the run slab written from
+//! both sockets; the replay's duplicated corpus turns that into true sharing, and the lane CPU
+//! per event doubles to triples against one socket. One shard per socket, written only by that
+//! socket's lanes, removes every such line except the shared non-empty root count (updated only
+//! on root 0<->1 flips); the lookup, which writes nothing, reads them all.
 //!
 //! Exactness does not depend on the assignment: a shard is exact for its own workers whatever
-//! the caller's affinity, the worker sets of the shards are disjoint, so the union of their
+//! the caller's affinity, and the shards' worker sets are disjoint, so the union of their
 //! scores is the single index's answer. A caller with no control over which thread applies
 //! which worker (the gateway's runtime workers on both sockets) is exact and merely pays the
 //! sharing it did not avoid. `shards = 1` is the chain index itself behind one indirection:
@@ -22,17 +22,19 @@
 
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use crate::{
     block::{ApplyError, ContentHash, OverlapScores, SequenceHash, StoredBlock, WorkerIdExhausted},
-    chain_index::{ChainIndex, ChainIndexStats},
+    chain_index::{ChainIndex, ChainIndexStats, SharedNonempty, DEFAULT_MAX_WORKERS},
     lane_map::ChainBlockMap,
 };
 
-/// Bits of a worker id below the shard number; a shard holds at most `1 << SHARD_SHIFT` worker
-/// slots (the chain index allows 1,024).
+/// A shard holds at most `1 << SHARD_SHIFT` worker slots (the chain index allows 1,024).
 pub const SHARD_SHIFT: u32 = 16;
 
 const LOCAL_MASK: u32 = (1 << SHARD_SHIFT) - 1;
@@ -40,7 +42,7 @@ const LOCAL_MASK: u32 = (1 << SHARD_SHIFT) - 1;
 /// A chain index per shard; see the module documentation.
 pub struct ShardedChainIndex {
     shards: Box<[ChainIndex]>,
-    /// Where the next worker interned without a shard goes (round robin).
+    nonempty_roots: Arc<SharedNonempty>,
     next_shard: AtomicUsize,
 }
 
@@ -53,21 +55,19 @@ impl ShardedChainIndex {
             "at most {} shards",
             1 << (32 - SHARD_SHIFT)
         );
+        let nonempty = Arc::new(SharedNonempty::new(AtomicUsize::new(0)));
         Self {
             shards: (0..shards)
-                .map(|_| ChainIndex::with_max_workers(max_workers))
+                .map(|_| ChainIndex::with_nonempty(max_workers, Some(Arc::clone(&nonempty))))
                 .collect(),
+            nonempty_roots: nonempty,
             next_shard: AtomicUsize::new(0),
         }
     }
 
     /// `shards` chain indexes with the chain index's default worker slots.
     pub fn with_shards(shards: usize) -> Self {
-        let shards = shards.max(1);
-        Self {
-            shards: (0..shards).map(|_| ChainIndex::new()).collect(),
-            next_shard: AtomicUsize::new(0),
-        }
+        Self::new(shards, DEFAULT_MAX_WORKERS)
     }
 
     pub fn shards(&self) -> usize {
@@ -79,7 +79,6 @@ impl ShardedChainIndex {
         &self.shards[shard]
     }
 
-    /// Lowers every shard's arena cap so a test reaches the caps in a few stores.
     #[cfg(test)]
     pub(crate) fn lower_arena_cap(&mut self, words: usize) {
         for shard in &mut self.shards {
@@ -124,8 +123,8 @@ impl ShardedChainIndex {
             .map(|local| Self::global(shard, local))
     }
 
-    /// Intern `name`, in the shard it already has or else the next one round robin: for a
-    /// caller without a placement of its own (exact whatever the shard, see the module notes).
+    /// Intern `name`, in the shard it already has or else the next one round robin: for a caller
+    /// without a placement of its own.
     pub fn intern_worker(&self, name: &str) -> Result<u32, WorkerIdExhausted> {
         if let Some(id) = self.worker_id(name) {
             return Ok(id);
@@ -138,7 +137,6 @@ impl ShardedChainIndex {
         self.intern_worker_in(shard, name)
     }
 
-    /// The id of an interned worker.
     pub fn worker_id(&self, name: &str) -> Option<u32> {
         self.shards.iter().enumerate().find_map(|(shard, index)| {
             index
@@ -182,15 +180,14 @@ impl ShardedChainIndex {
         self.index_of(worker).is_held(map, key)
     }
 
-    /// Blocks `worker` holds.
     pub fn worker_block_count(&self, worker: u32) -> usize {
         self.index_of(worker)
             .worker_block_count(Self::local_id(worker))
     }
 
-    /// Whether no worker of any shard holds a block (O(shards), each under its root's version).
+    /// Whether no worker holds a block (O(1) count; Acquire pairs with Release on weak memory).
     pub fn is_empty(&self) -> bool {
-        self.shards.iter().all(ChainIndex::is_empty)
+        self.nonempty_roots.load(Ordering::Acquire) == 0
     }
 
     /// Blocks held across all workers (a block two workers hold counts twice).
@@ -198,14 +195,12 @@ impl ShardedChainIndex {
         self.shards.iter().map(ChainIndex::current_size).sum()
     }
 
-    /// Distinct blocks held, per shard and summed: content held on two shards counts twice,
-    /// which is exactly the memory the split costs.
+    /// Distinct blocks held, per shard and summed: content held on two shards counts twice.
     pub fn entry_count(&self) -> usize {
         self.shards.iter().map(ChainIndex::entry_count).sum()
     }
 
-    /// Score every worker by how many leading blocks of the request it holds; the union over
-    /// the shards. With `early_exit`, the workers holding the first block, each scored 1.
+    /// With `early_exit`, only the workers holding the first block are scored, each scored 1.
     pub fn find_matches(&self, content_hashes: &[ContentHash], early_exit: bool) -> OverlapScores {
         if let [only] = &*self.shards {
             return only.find_matches(content_hashes, early_exit);
@@ -222,9 +217,9 @@ impl ShardedChainIndex {
         out
     }
 
-    /// The lookup behind [`find_matches`](Self::find_matches) for callers with their own hash
-    /// type and result shape, over every shard: `report` receives `(worker, score)` once per
-    /// worker with a non-empty prefix. Returns the runs walked, summed over the shards.
+    /// The lookup behind [`find_matches`](Self::find_matches) for callers with their own hash type
+    /// and result shape, over every shard: `report` receives `(worker, score)` once per worker with
+    /// a non-empty prefix.
     pub fn score_into<T>(
         &self,
         content_hashes: &[T],
@@ -241,8 +236,6 @@ impl ShardedChainIndex {
         let first = hash_of(first);
         let mut walked = 0;
         for (shard, index) in self.shards.iter().enumerate() {
-            // A shard whose root has no run starting with the request's first block holds
-            // nothing of it: one probe of its root table and the shard is passed over.
             let Some(entry) = index.head_entry(first) else {
                 continue;
             };
@@ -259,12 +252,8 @@ impl ShardedChainIndex {
         walked
     }
 
-    /// The lookup over one shard alone, for a caller that fans a lookup out to one thread per
-    /// shard (one per socket) and merges: the call walks only that shard's memory, and `report`
-    /// receives `(worker, score)` with the worker's global id, exactly the pairs
-    /// [`score_into`](Self::score_into) would report for the shard. Worker sets are disjoint
-    /// across shards, so the concatenation of every shard's reports is `score_into`'s answer.
-    /// Returns the runs walked on the shard.
+    /// Worker sets are disjoint, so the concatenation of every shard's reports is `score_into`'s
+    /// answer.
     pub fn score_shard_into<T>(
         &self,
         shard: usize,
@@ -332,8 +321,8 @@ impl ShardedChainIndex {
         self.shards.iter().map(ChainIndex::stats).collect()
     }
 
-    /// Every block every worker holds, as `(worker, position, content hash, prefix hash)`,
-    /// with the workers' ids as the caller knows them.
+    /// Every block every worker holds, as `(worker, position, content hash, prefix hash)`, with the
+    /// workers' ids as the caller knows them.
     pub fn debug_blocks(&self) -> BTreeSet<(u32, usize, ContentHash, SequenceHash)> {
         self.shards
             .iter()

@@ -1,23 +1,14 @@
-//! Builder for ChatCompletionStreamResponse
-//!
-//! Provides an ergonomic fluent API for constructing streaming chat completion responses.
-
 use super::response::now_unix_seconds;
 use crate::{
     chat::*,
     common::{ChatLogProbs, FunctionCallDelta, ToolCallDelta, Usage},
 };
 
-/// Builder for ChatCompletionStreamResponse
-///
-/// Provides a fluent interface for constructing streaming chat completion chunks with sensible defaults.
 #[must_use = "Builder does nothing until .build() is called"]
 #[derive(Clone, Debug)]
 pub struct ChatCompletionStreamResponseBuilder {
     id: String,
     object: String,
-    /// `None` until set: the wall clock is read at `build()` then, not for
-    /// a caller that sets the request's own stamp.
     created: Option<u64>,
     model: String,
     choices: Vec<ChatStreamChoice>,
@@ -26,11 +17,6 @@ pub struct ChatCompletionStreamResponseBuilder {
 }
 
 impl ChatCompletionStreamResponseBuilder {
-    /// Create a new builder with required fields
-    ///
-    /// # Arguments
-    /// - `id`: Completion ID (e.g., "chatcmpl_abc123")
-    /// - `model`: Model name used for generation
     pub fn new(id: impl Into<String>, model: impl Into<String>) -> Self {
         Self {
             id: id.into(),
@@ -43,45 +29,36 @@ impl ChatCompletionStreamResponseBuilder {
         }
     }
 
-    /// Copy common fields from a ChatCompletionRequest
-    ///
-    /// This populates the model field from the request.
     pub fn copy_from_request(mut self, request: &ChatCompletionRequest) -> Self {
         self.model.clone_from(&request.model);
         self
     }
 
-    /// Set the object type (default: "chat.completion.chunk")
     pub fn object(mut self, object: impl Into<String>) -> Self {
         self.object = object.into();
         self
     }
 
-    /// Set the creation timestamp (default: the time of `build()`)
     pub fn created(mut self, timestamp: u64) -> Self {
         self.created = Some(timestamp);
         self
     }
 
-    /// Set the choices
     pub fn choices(mut self, choices: Vec<ChatStreamChoice>) -> Self {
         self.choices = choices;
         self
     }
 
-    /// Add a single choice (delta)
     pub fn add_choice(mut self, choice: ChatStreamChoice) -> Self {
         self.choices.push(choice);
         self
     }
 
-    /// Set usage information (typically sent in final chunk)
     pub fn usage(mut self, usage: Usage) -> Self {
         self.usage = Some(usage);
         self
     }
 
-    /// Set system fingerprint if provided (handles Option)
     pub fn maybe_system_fingerprint(mut self, fingerprint: Option<impl Into<String>>) -> Self {
         if let Some(fp) = fingerprint {
             self.system_fingerprint = Some(fp.into());
@@ -89,7 +66,6 @@ impl ChatCompletionStreamResponseBuilder {
         self
     }
 
-    /// Set usage if provided (handles Option)
     pub fn maybe_usage(mut self, usage: Option<Usage>) -> Self {
         if let Some(u) = usage {
             self.usage = Some(u);
@@ -97,9 +73,8 @@ impl ChatCompletionStreamResponseBuilder {
         self
     }
 
-    /// Add a choice delta that sets `role` and `content`: a stream's first
-    /// chunk only, since the role is sent once; the content chunks after it
-    /// go through `add_choice_content_with_logprobs`, which sets no role.
+    /// For a stream's first chunk only, since the role is sent once; later content chunks go
+    /// through `add_choice_content_with_logprobs`, which sets no role.
     pub fn add_choice_content(
         mut self,
         index: u32,
@@ -121,8 +96,6 @@ impl ChatCompletionStreamResponseBuilder {
         self
     }
 
-    /// Add a choice delta that sets `content` and `logprobs` without a `role`
-    /// (the role is sent once, in the first chunk of the stream)
     pub fn add_choice_content_with_logprobs(
         mut self,
         index: u32,
@@ -144,7 +117,6 @@ impl ChatCompletionStreamResponseBuilder {
         self
     }
 
-    /// Add a choice delta that only sets `role`
     pub fn add_choice_role(mut self, index: u32, role: impl Into<String>) -> Self {
         self.choices.push(ChatStreamChoice {
             index,
@@ -161,7 +133,6 @@ impl ChatCompletionStreamResponseBuilder {
         self
     }
 
-    /// Add a choice delta for tool call with function name and ID
     pub fn add_choice_tool_name(
         mut self,
         index: u32,
@@ -191,8 +162,6 @@ impl ChatCompletionStreamResponseBuilder {
         self
     }
 
-    /// Add a choice delta with a pre-constructed ToolCallDelta
-    /// Useful when you already have a ToolCallDelta object to emit
     pub fn add_choice_tool_call_delta(
         mut self,
         index: u32,
@@ -213,8 +182,6 @@ impl ChatCompletionStreamResponseBuilder {
         self
     }
 
-    /// Add a choice with finish_reason (final chunk)
-    /// This is used for the last chunk in a stream to signal completion
     pub fn add_choice_finish_reason(
         mut self,
         index: u32,
@@ -236,7 +203,6 @@ impl ChatCompletionStreamResponseBuilder {
         self
     }
 
-    /// Build the ChatCompletionStreamResponse
     pub fn build(self) -> ChatCompletionStreamResponse {
         ChatCompletionStreamResponse {
             id: self.id,
@@ -250,10 +216,6 @@ impl ChatCompletionStreamResponseBuilder {
         }
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -318,8 +280,6 @@ mod tests {
         assert_eq!(chunk.choices.len(), 4); // role + 2 content + finish
     }
 
-    /// `created` is the time of the build unless the caller set the
-    /// request's own stamp: the clock is read only when nobody did.
     #[test]
     fn created_is_the_build_time_unless_set() {
         let before = now_unix_seconds();
