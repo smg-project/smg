@@ -299,6 +299,7 @@ fn dispatch_context(
             created: 0,
             weight_version: None,
             selection: None,
+            span: tracing::Span::none(),
         }),
         load_guards: None,
         multimodal_inflight: None,

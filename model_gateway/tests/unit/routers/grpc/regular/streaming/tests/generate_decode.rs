@@ -80,6 +80,7 @@ async fn generated_texts(
         expected_choices: 1,
         dispatch_wait: None,
         selection: None,
+        span: Span::none(),
     };
     let (tx, rx) = sse_channel();
     let result = if with_logprobs {
@@ -181,6 +182,7 @@ async fn stream_with_failing_decode(
         expected_choices: 1,
         dispatch_wait: None,
         selection: None,
+        span: Span::none(),
     };
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(FailingTokenizer {
         special_tokens: llm_tokenizer::SpecialTokens::default(),
@@ -201,6 +203,7 @@ async fn stream_with_failing_decode(
             created: 1,
             weight_version: None,
             selection: None,
+            span: Span::none(),
         };
         let source = StreamSource::new(None, &dispatch, metrics_labels::ENDPOINT_GENERATE);
         utils::send_stream_failure(&tx, failure, &source).await;

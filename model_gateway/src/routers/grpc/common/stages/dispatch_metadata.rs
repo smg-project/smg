@@ -1,6 +1,8 @@
 //! Dispatch metadata: per-attempt response metadata derived from the stamped
 //! plan and the attempt's worker selection.
 
+use tracing::Span;
+
 use crate::{
     observability::selection_tag,
     routers::grpc::context::{DispatchMetadata, ExecutionPlan, WorkerSelection},
@@ -20,6 +22,7 @@ pub(crate) fn prepare_dispatch_metadata(
         created,
         weight_version: Some(weight_version),
         selection: selection_of(workers),
+        span: Span::current(),
     }
 }
 

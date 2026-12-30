@@ -530,6 +530,7 @@ impl StreamBench {
             expected_choices: 1,
             dispatch_wait: None,
             selection: None,
+            span: tracing::Span::none(),
         };
         let (tx, rx) = sse_channel();
         let driven = async {
@@ -613,6 +614,7 @@ fn dispatch(request_id: &str) -> DispatchMetadata {
         created: 1_700_000_000,
         weight_version: None,
         selection: None,
+        span: tracing::Span::none(),
     }
 }
 

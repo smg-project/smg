@@ -60,6 +60,7 @@ fn streamed_scrape(with_logprobs: bool) -> String {
                 expected_choices: 2,
                 dispatch_wait: None,
                 selection: None,
+                span: Span::none(),
             };
             let tokenizer: Arc<dyn Tokenizer> = Arc::new(CharacterTokenizer::default());
             let (tx, rx) = sse_channel();
@@ -121,6 +122,7 @@ fn a_collected_generate_answer_counts_its_prompt_and_cache_hit_once_per_request(
                 created: 1,
                 weight_version: None,
                 selection: None,
+                span: Span::none(),
             };
             let responses = ResponseProcessor::new()
                 .process_non_streaming_generate_response(

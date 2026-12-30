@@ -4,7 +4,10 @@ use smg_worker::identity::basic::{RuntimeType, Worker};
 
 use super::*;
 use crate::{
-    observability::selection_tag::{PickClass, DEEPEST_HOLDER, NOT_DEEPEST},
+    observability::{
+        logging::test_support::test_subscriber,
+        selection_tag::{PickClass, DEEPEST_HOLDER, NOT_DEEPEST},
+    },
     routers::grpc::{
         backend_client::BasicWorkerBuilder, context::ExecutionPlanKind,
         proto_wrapper::ProtoGenerateRequest,
@@ -86,4 +89,17 @@ async fn a_pairs_attempt_carries_the_class_of_its_prefills_pick() {
     })
     .await;
     assert_eq!(read, (None, Some(class(NOT_DEEPEST))));
+}
+
+#[test]
+fn an_attempt_keeps_the_span_of_its_request() {
+    let _subscriber = test_subscriber(tracing_subscriber::fmt::layer().with_writer(std::io::sink));
+    let plan = ExecutionPlan::generate(
+        ExecutionPlanKind::Single,
+        ProtoGenerateRequest::Vllm(Box::default()),
+    );
+    let request = tracing::info_span!("http_request");
+    let kept = request.in_scope(|| prepare_dispatch_metadata(&plan, "m", None, 0).span);
+    assert!(request.id().is_some());
+    assert_eq!(kept.id(), request.id());
 }

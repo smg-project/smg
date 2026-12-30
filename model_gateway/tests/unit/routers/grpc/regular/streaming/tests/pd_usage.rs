@@ -28,6 +28,7 @@ fn dispatch() -> context::DispatchMetadata {
         created: 1,
         weight_version: None,
         selection: None,
+        span: Span::none(),
     }
 }
 

@@ -29,6 +29,7 @@ fn ctx(return_logprob: bool) -> GenerateStreamContext {
         expected_choices: 1,
         dispatch_wait: None,
         selection: None,
+        span: Span::none(),
     }
 }
 
