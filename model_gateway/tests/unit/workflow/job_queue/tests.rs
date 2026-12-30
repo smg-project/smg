@@ -9,7 +9,7 @@ use smg_worker::{
         WorkerJobs,
     },
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 use super::*;
 use crate::{
@@ -442,9 +442,24 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
     let engine = Arc::clone(&engines.worker_registration);
     context.workflow_engines.set(engines).unwrap();
 
-    for (url, cancelled, expected) in [
-        ("http://cancelled:8000", true, WorkerJobAsker::Api),
-        ("http://failed:8000", false, WorkerJobAsker::Discovery),
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Cancel {
+        Delete,
+        Workflow,
+        None,
+    }
+    for (url, cancel, expected) in [
+        ("http://cancelled:8000", Cancel::Delete, WorkerJobAsker::Api),
+        (
+            "http://failed:8000",
+            Cancel::None,
+            WorkerJobAsker::Discovery,
+        ),
+        (
+            "http://timed-out:8000",
+            Cancel::Workflow,
+            WorkerJobAsker::Discovery,
+        ),
     ] {
         let id = context.worker_registry.reserve_id_for_url(url);
         let worker: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new(url).build());
@@ -478,7 +493,7 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
         let job = Job::AddWorker {
             config: Box::new(WorkerSpec::new(url)),
             registration_mode: WorkerRegistrationMode::CreateOnly,
-            asker: WorkerJobAsker::Discovery,
+            asker: expected.clone(),
             expected_pool_tls_digest: None,
         };
         let marks = DashSet::new();
@@ -486,12 +501,23 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
             tokio::time::timeout(Duration::from_secs(5), reached.notified())
                 .await
                 .unwrap();
-            if cancelled {
-                context
-                    .worker_service
-                    .delete_worker(id.as_str())
-                    .await
-                    .unwrap();
+            match cancel {
+                Cancel::Delete => {
+                    context
+                        .worker_service
+                        .delete_worker(id.as_str())
+                        .await
+                        .unwrap();
+                }
+                Cancel::Workflow => {
+                    let states = engine.state_store().list_all().await.unwrap();
+                    let active = states
+                        .into_iter()
+                        .find(|s| s.context.data.config.url == url)
+                        .expect("workflow state");
+                    engine.cancel_workflow(active.instance_id).await.unwrap();
+                }
+                Cancel::None => {}
             }
             release.notify_one();
         };
@@ -500,7 +526,7 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
         let failure = result.unwrap_err();
         assert!(failure.contains("leave through a"), "{failure}");
         let mut cleanup = next_job();
-        if cancelled {
+        if cancel == Cancel::Delete {
             // The DELETE's own removal is the first; the job's cleanup waits behind it.
             let queue = context.worker_job_queue.get().unwrap();
             let kept = QueueTest::state(queue).kept.get(url).unwrap();
@@ -508,10 +534,10 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
         }
         assert!(
             matches!(
-                cleanup,
-                Job::RemoveWorker { asker, expected_revisions: Some(_), .. } if asker == expected
+                &cleanup,
+                Job::RemoveWorker { asker, expected_revisions: Some(_), .. } if *asker == expected
             ),
-            "{url}"
+            "{url}: {cleanup:?}"
         );
     }
 }
@@ -1131,6 +1157,169 @@ async fn a_delete_of_a_released_id_ends_no_registration_at_its_address() {
         released_then_standing,
     );
     assert!(result.is_err(), "the cancelled registration fails");
+}
+
+/// Registers a posted two-rank group at `base` and queues an InferencePool `CreateOnly` pass over
+/// it.
+async fn pool_registration_over_a_group(context: &AppContext, base: &str) -> WorkerId {
+    let id = context.worker_registry.reserve_id_for_url(base);
+    register_two_ranks(context, base);
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let (spec, mode) = (WorkerSpec::new(base), WorkerRegistrationMode::CreateOnly);
+    let pool = queue.add_worker(spec, mode, WorkerJobAsker::Discovery);
+    assert_eq!(pool.await, Ok(true), "the pool's registration is queued");
+    id
+}
+
+#[tokio::test]
+async fn a_pool_registration_that_fails_over_a_group_leaves_the_group_its_id() {
+    use http::StatusCode;
+    use serde_json::json;
+
+    use crate::app_context::testing::live_app_context;
+    let info = || (StatusCode::OK, json!({ "dp_size": 2 }));
+    let (base, _) = engine_whose_server_info_turns(info(), info()).await;
+    let context = live_app_context();
+    let id = pool_registration_over_a_group(&context, &base).await;
+    wait_for_the_jobs_at(&context, &base).await;
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let status = queue.get_status(&base).expect("the pool's failed status");
+    assert_eq!(status.status, "failed");
+    assert!(
+        status
+            .message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("already exists")),
+        "{status:?}"
+    );
+    assert_eq!(
+        context.worker_registry.get_url_by_id(&id).as_deref(),
+        Some(base.as_str()),
+        "the group keeps its id"
+    );
+    assert!(
+        queue.get_status(id.as_str()).is_none(),
+        "no failure is kept under the group's id"
+    );
+    let deleted = context.worker_service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+    wait_for_the_jobs_at(&context, &base).await;
+    assert_eq!(standing_at(&context, &base), Vec::<String>::new());
+}
+
+async fn held_engine(server_info: serde_json::Value) -> (String, Arc<Notify>, watch::Sender<bool>) {
+    use axum::{routing::get, Json};
+    use http::StatusCode;
+    use serde_json::json;
+
+    use crate::workflow::steps::local::test_support::{json_router, serve_router};
+    let reached = Arc::new(Notify::new());
+    let (release_tx, release_rx) = watch::channel(false);
+    let hold_server_info = {
+        let reached = Arc::clone(&reached);
+        move || {
+            let reached = Arc::clone(&reached);
+            let mut rx = release_rx.clone();
+            let server_info = server_info.clone();
+            async move {
+                reached.notify_one();
+                let _ = rx.wait_for(|&go| go).await;
+                (StatusCode::OK, Json(server_info))
+            }
+        }
+    };
+    let router = json_router(vec![
+        ("/health", StatusCode::OK, json!({"status": "ok"})),
+        (
+            "/v1/models",
+            StatusCode::OK,
+            json!({"data": [{"id": "m", "owned_by": "sglang"}]}),
+        ),
+        (
+            "/model_info",
+            StatusCode::OK,
+            json!({"model_path": "m", "is_generation": true}),
+        ),
+    ])
+    .route("/server_info", get(hold_server_info));
+    (serve_router(router).await, reached, release_tx)
+}
+
+#[tokio::test]
+async fn a_delete_of_a_group_during_a_pool_registration_removes_the_group_and_not_that_run() {
+    use serde_json::json;
+
+    use crate::app_context::testing::live_app_context;
+    let (base, reached, release_tx) = held_engine(json!({ "dp_size": 2 })).await;
+    let context = live_app_context();
+    let id = pool_registration_over_a_group(&context, &base).await;
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the pool's registration reaches metadata discovery");
+    let deleted = context.worker_service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+    let still = registrations_running(&context).await;
+    assert_eq!(still, 1, "the pool's registration is not cancelled");
+    let _ = release_tx.send(true);
+    wait_for_the_jobs_at(&context, &base).await;
+    assert_eq!(standing_at(&context, &base), Vec::<String>::new());
+    assert_eq!(context.worker_registry.get_url_by_id(&id), None);
+    let queue = context.worker_job_queue.get().expect("the queue");
+    assert!(!QueueTest::state(queue).cancelled_before_start.contains(&id));
+}
+
+#[tokio::test]
+async fn a_delete_during_discovery_registering_a_plain_worker_under_a_leftover_id_clears_its_mark()
+{
+    use serde_json::json;
+    use smg_worker::registry::event::WorkerEvent;
+
+    use crate::app_context::testing::live_app_context;
+    let (base, reached, release_tx) = held_engine(json!({})).await;
+    let context = live_app_context();
+    let id = context.worker_registry.reserve_id_for_url(&base);
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let pool = queue.add_worker(
+        WorkerSpec::new(&base),
+        WorkerRegistrationMode::CreateOnly,
+        WorkerJobAsker::Discovery,
+    );
+    assert_eq!(pool.await, Ok(true), "discovery registration is queued");
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("discovery reaches metadata discovery");
+    let deleted = context.worker_service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+    assert!(
+        QueueTest::state(queue).cancelled_before_start.contains(&id),
+        "the mark was set while discovery ran"
+    );
+    let mut events = context.worker_registry.subscribe_events();
+    let _ = release_tx.send(true);
+    wait_for_the_jobs_at(&context, &base).await;
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WorkerEvent::Registered { worker_id, .. } if worker_id == id => {
+                seen.push("registered");
+            }
+            WorkerEvent::Removed { worker_id, .. } if worker_id == id => {
+                seen.push("removed");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["registered", "removed"],
+        "discovery registered the plain worker under the reserved id before removal deleted it"
+    );
+    assert_eq!(standing_at(&context, &base), Vec::<String>::new());
+    assert_eq!(context.worker_registry.get_url_by_id(&id), None);
+    assert!(
+        !QueueTest::state(queue).cancelled_before_start.contains(&id),
+        "removing the plain worker clears the pinned mark"
+    );
 }
 
 #[tokio::test]
@@ -2328,7 +2517,7 @@ async fn a_registrations_cleanup_removal_is_queued_once_per_url() {
     );
     context.worker_job_queue.set(queue).ok();
     let url = "http://w:8000";
-    let entries = || HashMap::from([("worker-id".to_string(), 1u64)]);
+    let entries = || HashMap::from([("worker-id".to_string(), Some(1u64))]);
     assert_eq!(
         queue_removal(&context, url, entries(), WorkerJobAsker::Api).await,
         Ok(CleanupRemoval::Queued)
@@ -2380,7 +2569,7 @@ async fn a_cleanup_behind_a_removal_of_other_workers_keeps_its_own_pins() {
     );
     context.worker_job_queue.set(queue).ok();
     let url = "http://w:8000";
-    let one = |id: &str, revision: u64| HashMap::from([(id.to_string(), revision)]);
+    let one = |id: &str, revision: u64| HashMap::from([(id.to_string(), Some(revision))]);
     assert_eq!(
         queue_removal(&context, url, one("old", 1), WorkerJobAsker::Api).await,
         Ok(CleanupRemoval::Queued)
@@ -2415,6 +2604,541 @@ async fn a_cleanup_behind_a_removal_of_other_workers_keeps_its_own_pins() {
         ]),
         "both cleanups' entries, none of the in-flight removal's"
     );
+}
+
+#[tokio::test]
+async fn a_rebuilt_rank_leaves_with_its_cancelled_or_failed_group_registration() {
+    use smg_worker::workflow::{
+        single_attempt, FindWorkersToRemoveStep, RemoveFromWorkerRegistryStep,
+    };
+    use tokio::sync::Notify;
+    use wfaas::{FunctionStep, StepDefinition, StepResult, WorkflowContext, WorkflowDefinition};
+
+    use crate::{
+        app_context::testing::live_app_context,
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::{RegisterWorkersStep, WorkerRemovalWorkflowData, WorkerWorkflowData},
+    };
+
+    for (case, cancel, rebuild_before_entries) in [
+        ("cancelled, rank 0 rebuilt before removal", true, false),
+        ("failed, rank 0 rebuilt before removal", false, false),
+        ("cancelled, both ranks rebuilt before entries", true, true),
+        ("failed, both ranks rebuilt before entries", false, true),
+    ] {
+        let context = live_app_context();
+        let queue = context.worker_job_queue.get().expect("the queue");
+        let registry = &context.worker_registry;
+        let engines = workflow_engines(&context).expect("the engines");
+        let base = "http://10.0.0.23:8000";
+        let make_rank = |rank| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new("http://10.0.0.23:8000")
+                    .dp_config(rank, 2)
+                    .build(),
+            )
+        };
+
+        let registered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let prepare_step =
+            FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+                run.data.actual_workers = Some(vec![make_rank(0), make_rank(1)]);
+                Box::pin(async { Ok(StepResult::Success) })
+            });
+        let wait_step = {
+            let registered = Arc::clone(&registered);
+            let release = Arc::clone(&release);
+            FunctionStep::new(move |_run: &mut WorkflowContext<WorkerWorkflowData>| {
+                let registered = Arc::clone(&registered);
+                let release = Arc::clone(&release);
+                Box::pin(async move {
+                    registered.notify_one();
+                    release.notified().await;
+                    Ok(StepResult::Failure)
+                })
+            })
+        };
+        engines
+            .worker_registration
+            .register_workflow(
+                WorkflowDefinition::new("worker_registration", "Register ranks then pause")
+                    .add_step(
+                        StepDefinition::new(
+                            "prepare_workers",
+                            "Prepare ranks",
+                            Arc::new(prepare_step),
+                        )
+                        .with_retry(single_attempt()),
+                    )
+                    .add_step(
+                        StepDefinition::new(
+                            "register_workers",
+                            "Register ranks",
+                            Arc::new(RegisterWorkersStep),
+                        )
+                        .with_retry(single_attempt())
+                        .depends_on(&["prepare_workers"]),
+                    )
+                    .add_step(
+                        StepDefinition::new(
+                            "after_register",
+                            "Pause after register",
+                            Arc::new(wait_step),
+                        )
+                        .with_retry(single_attempt())
+                        .depends_on(&["register_workers"]),
+                    ),
+            )
+            .unwrap();
+
+        let attempted = Arc::new(AtomicBool::new(false));
+        let replaced_ok = Arc::new(AtomicBool::new(false));
+        if !rebuild_before_entries {
+            let rebuild_step = {
+                let registry = Arc::clone(registry);
+                let attempted = Arc::clone(&attempted);
+                let replaced_ok = Arc::clone(&replaced_ok);
+                FunctionStep::new(
+                    move |_run: &mut WorkflowContext<WorkerRemovalWorkflowData>| {
+                        if !attempted.swap(true, Ordering::Relaxed) {
+                            let rank0 = format!("{base}@0");
+                            if let Some(r0) = registry.get_id_by_url(&rank0) {
+                                if registry.replace_claiming_local(&r0, make_rank(0), 0) {
+                                    replaced_ok.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Box::pin(async { Ok(StepResult::Success) })
+                    },
+                )
+            };
+            engines
+                .worker_removal
+                .register_workflow(
+                    WorkflowDefinition::new("worker_removal", "Rebuild rank 0 before removal")
+                        .add_step(
+                            StepDefinition::new(
+                                "rebuild_rank",
+                                "Rebuild rank 0",
+                                Arc::new(rebuild_step),
+                            )
+                            .with_retry(single_attempt()),
+                        )
+                        .add_step(
+                            StepDefinition::new(
+                                "find_workers_to_remove",
+                                "Find workers to remove",
+                                Arc::new(FindWorkersToRemoveStep),
+                            )
+                            .with_retry(single_attempt())
+                            .depends_on(&["rebuild_rank"]),
+                        )
+                        .add_step(
+                            StepDefinition::new(
+                                "remove_from_worker_registry",
+                                "Remove workers from registry",
+                                Arc::new(RemoveFromWorkerRegistryStep),
+                            )
+                            .with_retry(single_attempt())
+                            .depends_on(&["find_workers_to_remove"]),
+                        ),
+                )
+                .unwrap();
+        }
+
+        let post = add_worker(base, WorkerRegistrationMode::CreateOnly);
+        assert!(queue.claim_if_idle(&post), "{case}");
+        let id = registry.reserve_id_for_url(base);
+        queue.submit_claimed(post).await.expect("POST submitted");
+        tokio::time::timeout(Duration::from_secs(30), registered.notified())
+            .await
+            .expect("ranks are registered");
+        if rebuild_before_entries {
+            for rank in 0..2 {
+                let rank_url = format!("{base}@{rank}");
+                let rank_id = registry.get_id_by_url(&rank_url).expect("rank stands");
+                assert!(
+                    registry.replace_claiming_local(&rank_id, make_rank(rank), 0),
+                    "{case}: rank {rank} rebuilds to revision 1"
+                );
+            }
+        }
+        if cancel {
+            let deleted = context.worker_service.delete_worker(id.as_str()).await;
+            assert!(deleted.is_ok(), "{case}: {deleted:?}");
+        }
+        release.notify_one();
+        wait_for_the_jobs_at(&context, base).await;
+        if !rebuild_before_entries {
+            assert!(
+                replaced_ok.load(Ordering::Relaxed),
+                "{case}: rank 0 rebuilt to revision 1"
+            );
+        }
+        assert_eq!(
+            standing_at(&context, base),
+            Vec::<String>::new(),
+            "{case}: rebuilt rank stays behind"
+        );
+        assert_eq!(
+            registry.get_url_by_id(&id),
+            None,
+            "{case}: group id is given back"
+        );
+        let kept_status = queue.get_status(id.as_str()).map(|s| s.status);
+        assert_eq!(
+            kept_status.as_deref(),
+            (!cancel).then_some("failed"),
+            "{case}: status under group id"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_partial_group_registration_removes_only_its_acquired_rank_and_keeps_failure_visible() {
+    use smg_worker::workflow::{
+        single_attempt, FindWorkersToRemoveStep, RemoveFromWorkerRegistryStep,
+    };
+    use tokio::sync::Notify;
+    use wfaas::{FunctionStep, StepDefinition, StepResult, WorkflowContext, WorkflowDefinition};
+
+    use crate::{
+        admin::worker_service::WorkerServiceError,
+        app_context::testing::live_app_context,
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::{
+            steps::shared::registration_hold, RegisterWorkersStep, WorkerRemovalWorkflowData,
+            WorkerWorkflowData,
+        },
+    };
+
+    for cancel in [true, false] {
+        let context = live_app_context();
+        let queue = context.worker_job_queue.get().expect("the queue");
+        let registry = &context.worker_registry;
+        let engines = workflow_engines(&context).expect("the engines");
+        let base = "http://10.0.0.24:8000";
+        let make_rank = |rank| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new("http://10.0.0.24:8000")
+                    .dp_config(rank, 2)
+                    .build(),
+            )
+        };
+
+        // Two-rank batch: another owner (e.g. mesh import) claims rank 1 right after rank 0 lands
+        // inside write_batch, so RegisterWorkersStep fails mid-batch on rank 1.
+        let prepare_step =
+            FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+                run.data.actual_workers = Some(vec![make_rank(0), make_rank(1)]);
+                Box::pin(async { Ok(StepResult::Success) })
+            });
+        engines
+            .worker_registration
+            .register_workflow(
+                WorkflowDefinition::new("worker_registration", "Two-rank partial batch failure")
+                    .add_step(
+                        StepDefinition::new(
+                            "prepare_workers",
+                            "Prepare two ranks",
+                            Arc::new(prepare_step),
+                        )
+                        .with_retry(single_attempt()),
+                    )
+                    .add_step(
+                        StepDefinition::new(
+                            "register_workers",
+                            "Register two ranks",
+                            Arc::new(RegisterWorkersStep),
+                        )
+                        .with_retry(single_attempt())
+                        .depends_on(&["prepare_workers"]),
+                    ),
+            )
+            .unwrap();
+
+        let removal_started = Arc::new(Notify::new());
+        let removal_release = Arc::new(Notify::new());
+        let paused_once = Arc::new(AtomicBool::new(false));
+        let pause_removal = {
+            let removal_started = Arc::clone(&removal_started);
+            let removal_release = Arc::clone(&removal_release);
+            let paused_once = Arc::clone(&paused_once);
+            FunctionStep::new(
+                move |_run: &mut WorkflowContext<WorkerRemovalWorkflowData>| {
+                    let removal_started = Arc::clone(&removal_started);
+                    let removal_release = Arc::clone(&removal_release);
+                    let paused_once = Arc::clone(&paused_once);
+                    Box::pin(async move {
+                        if !paused_once.swap(true, Ordering::Relaxed) {
+                            removal_started.notify_one();
+                            removal_release.notified().await;
+                        }
+                        Ok(StepResult::Success)
+                    })
+                },
+            )
+        };
+        engines
+            .worker_removal
+            .register_workflow(
+                WorkflowDefinition::new("worker_removal", "Pause during cleanup removal")
+                    .add_step(
+                        StepDefinition::new(
+                            "pause_removal",
+                            "Pause removal",
+                            Arc::new(pause_removal),
+                        )
+                        .with_retry(single_attempt()),
+                    )
+                    .add_step(
+                        StepDefinition::new(
+                            "find_workers_to_remove",
+                            "Find workers to remove",
+                            Arc::new(FindWorkersToRemoveStep),
+                        )
+                        .with_retry(single_attempt())
+                        .depends_on(&["pause_removal"]),
+                    )
+                    .add_step(
+                        StepDefinition::new(
+                            "remove_from_worker_registry",
+                            "Remove workers from registry",
+                            Arc::new(RemoveFromWorkerRegistryStep),
+                        )
+                        .with_retry(single_attempt())
+                        .depends_on(&["find_workers_to_remove"]),
+                    ),
+            )
+            .unwrap();
+
+        let hold = cancel.then(|| registration_hold::place(&format!("{base}@0")));
+        let foreign_claimed = Arc::new(AtomicBool::new(false));
+        {
+            let registry = Arc::clone(registry);
+            let foreign_claimed = Arc::clone(&foreign_claimed);
+            registration_hold::on_after_register(&format!("{base}@0"), move || {
+                registry
+                    .register(make_rank(1))
+                    .expect("foreign owner claims rank 1 after precheck");
+                foreign_claimed.store(true, Ordering::Relaxed);
+            });
+        }
+
+        let post = add_worker(base, WorkerRegistrationMode::CreateOnly);
+        assert!(queue.claim_if_idle(&post), "cancel={cancel}");
+        let id = registry.reserve_id_for_url(base);
+        queue.submit_claimed(post).await.expect("POST submitted");
+        if let Some(hold) = hold {
+            tokio::time::timeout(Duration::from_secs(30), hold.reached.notified())
+                .await
+                .expect("registration reaches hold before write_batch");
+            let deleted = context.worker_service.delete_worker(id.as_str()).await;
+            assert!(deleted.is_ok(), "{deleted:?}");
+            hold.release.notify_one();
+        }
+        tokio::time::timeout(Duration::from_secs(30), removal_started.notified())
+            .await
+            .expect("cleanup removal starts after partial batch failure");
+        assert!(
+            foreign_claimed.load(Ordering::Relaxed),
+            "cancel={cancel}: foreign owner claimed rank 1 during write_batch"
+        );
+
+        // While cleanup removal is in flight, GET /workers/{id} still reports the failed POST
+        // (and 404 when cancelled by DELETE), never RemoveWorker processing.
+        let shown = context.worker_service.get_worker(id.as_str());
+        if cancel {
+            let err = shown.err();
+            assert!(
+                matches!(err, Some(WorkerServiceError::NotFound { .. })),
+                "cancelled registration answers 404 during cleanup: {err:?}"
+            );
+        } else {
+            let status = shown
+                .expect("GET reports failed registration during cleanup")
+                .0
+                .job_status
+                .expect("failed status under id");
+            assert_eq!(status.job_type, Job::REGISTRATION_TYPE);
+            assert_eq!(status.status, "failed");
+        }
+
+        // Rebuild acquired rank 0 before FindWorkersToRemoveStep: it still leaves, rank 1 stays.
+        let r0 = registry.get_id_by_url(&format!("{base}@0")).unwrap();
+        let r1_foreign = registry.get_id_by_url(&format!("{base}@1")).unwrap();
+        assert!(registry.replace_claiming_local(&r0, make_rank(0), 0));
+
+        removal_release.notify_one();
+        wait_for_the_jobs_at(&context, base).await;
+        assert_eq!(
+            standing_at(&context, base),
+            vec![format!("{base}@1")],
+            "cancel={cancel}: unowned rank 1 stays while rebuilt acquired rank 0 leaves"
+        );
+        assert!(registry.get(&r1_foreign).is_some());
+        assert_eq!(registry.get_url_by_id(&id), None);
+    }
+}
+
+#[tokio::test]
+async fn a_discovery_create_only_cleanup_keeps_revision_guards_across_a_reclaim_retry() {
+    use openai_protocol::worker::{HealthCheckConfig, WorkerStatus};
+    use smg_worker::workflow::{
+        single_attempt, DrainWorkersStep, FindWorkersToRemoveStep, RemoveFromWorkerRegistryStep,
+    };
+    use tokio::sync::Notify;
+    use wfaas::{FunctionStep, StepDefinition, StepResult, WorkflowContext, WorkflowDefinition};
+
+    use crate::{
+        app_context::testing::live_app_context,
+        routers::grpc::backend_client::BasicWorkerBuilder,
+        workflow::{RegisterWorkersStep, WorkerRemovalWorkflowData, WorkerWorkflowData},
+    };
+
+    let context = live_app_context();
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let registry = &context.worker_registry;
+    let engines = workflow_engines(&context).expect("the engines");
+    let base = "http://10.0.0.25:8000";
+    let make_rank = |rank| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new("http://10.0.0.25:8000")
+                .dp_config(rank, 2)
+                .status(WorkerStatus::Ready)
+                .health_config(HealthCheckConfig {
+                    drain_settle_secs: 0,
+                    ..Default::default()
+                })
+                .build(),
+        )
+    };
+
+    let prepare_step = FunctionStep::new(move |run: &mut WorkflowContext<WorkerWorkflowData>| {
+        run.data.actual_workers = Some(vec![make_rank(0), make_rank(1)]);
+        Box::pin(async { Ok(StepResult::Success) })
+    });
+    let fail_step = FunctionStep::new(move |_run: &mut WorkflowContext<WorkerWorkflowData>| {
+        Box::pin(async { Ok(StepResult::Failure) })
+    });
+    engines
+        .worker_registration
+        .register_workflow(
+            WorkflowDefinition::new("worker_registration", "Discovery registers then fails")
+                .add_step(
+                    StepDefinition::new(
+                        "prepare_workers",
+                        "Prepare two ranks",
+                        Arc::new(prepare_step),
+                    )
+                    .with_retry(single_attempt()),
+                )
+                .add_step(
+                    StepDefinition::new(
+                        "register_workers",
+                        "Register two ranks",
+                        Arc::new(RegisterWorkersStep),
+                    )
+                    .with_retry(single_attempt())
+                    .depends_on(&["prepare_workers"]),
+                )
+                .add_step(
+                    StepDefinition::new("fail_after", "Fail after register", Arc::new(fail_step))
+                        .with_retry(single_attempt())
+                        .depends_on(&["register_workers"]),
+                ),
+        )
+        .unwrap();
+
+    let drained = Arc::new(Notify::new());
+    let release_remove = Arc::new(Notify::new());
+    let pause_after_drain = {
+        let drained = Arc::clone(&drained);
+        let release_remove = Arc::clone(&release_remove);
+        FunctionStep::new(
+            move |_run: &mut WorkflowContext<WorkerRemovalWorkflowData>| {
+                let drained = Arc::clone(&drained);
+                let release_remove = Arc::clone(&release_remove);
+                Box::pin(async move {
+                    drained.notify_one();
+                    release_remove.notified().await;
+                    Ok(StepResult::Success)
+                })
+            },
+        )
+    };
+    engines
+        .worker_removal
+        .register_workflow(
+            WorkflowDefinition::new("worker_removal", "Pause between drain and remove")
+                .add_step(
+                    StepDefinition::new(
+                        "find_workers_to_remove",
+                        "Find workers to remove",
+                        Arc::new(FindWorkersToRemoveStep),
+                    )
+                    .with_retry(single_attempt()),
+                )
+                .add_step(
+                    StepDefinition::new(
+                        "drain_workers",
+                        "Drain workers",
+                        Arc::new(DrainWorkersStep),
+                    )
+                    .with_retry(single_attempt())
+                    .depends_on(&["find_workers_to_remove"]),
+                )
+                .add_step(
+                    StepDefinition::new(
+                        "pause_after_drain",
+                        "Pause before removal",
+                        Arc::new(pause_after_drain),
+                    )
+                    .with_retry(single_attempt())
+                    .depends_on(&["drain_workers"]),
+                )
+                .add_step(
+                    StepDefinition::new(
+                        "remove_from_worker_registry",
+                        "Remove workers from registry",
+                        Arc::new(RemoveFromWorkerRegistryStep),
+                    )
+                    .with_retry(single_attempt())
+                    .depends_on(&["pause_after_drain"]),
+                ),
+        )
+        .unwrap();
+
+    let discovery = queue.add_worker(
+        WorkerSpec::new(base),
+        WorkerRegistrationMode::CreateOnly,
+        WorkerJobAsker::Discovery,
+    );
+    assert_eq!(discovery.await, Ok(true));
+    tokio::time::timeout(Duration::from_secs(30), drained.notified())
+        .await
+        .expect("cleanup removal drained both discovery ranks");
+
+    // Simulate a discovery reclaim retry upserting rank 0 under the same id and lifting the drain.
+    let r0 = registry.get_id_by_url(&format!("{base}@0")).unwrap();
+    assert_eq!(registry.get(&r0).unwrap().status(), WorkerStatus::Draining);
+    let retried_id = registry.register_or_replace_clearing_drain(make_rank(0));
+    assert_eq!(retried_id, r0);
+    assert_eq!(registry.get(&r0).unwrap().status(), WorkerStatus::Pending);
+    registry.transition_status(&r0, WorkerStatus::Ready);
+    assert_eq!(registry.get(&r0).unwrap().status(), WorkerStatus::Ready);
+
+    release_remove.notify_one();
+    wait_for_the_jobs_at(&context, base).await;
+    assert_eq!(
+        standing_at(&context, base),
+        vec![format!("{base}@0")],
+        "discovery cleanup preserves revision guards so the Ready retry stays"
+    );
+    let kept = registry.get(&r0).expect("retried rank 0 still stands");
+    assert_eq!(kept.status(), WorkerStatus::Ready);
+    assert_eq!(kept.revision(), 1);
 }
 
 #[tokio::test]

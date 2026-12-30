@@ -237,7 +237,8 @@ fn unlinking_one_child_keeps_a_non_empty_child_table_live_until_emptied() {
     assert_eq!(final_stats.blocks_live, 0);
     assert_eq!(
         final_stats.arena_bytes - final_stats.arena_free_bytes,
-        empty_arena_bytes
+        empty_arena_bytes + size_of::<u64>(),
+        "word 0 plus the 1-word even-alignment pad before the parent's partial table"
     );
 }
 
@@ -637,48 +638,60 @@ fn medium_append_grows_run_without_hitting_chunk_cap() {
 
 #[test]
 fn split_at_exact_partial_cutoff_leaves_no_zombie_partials() {
-    let index = ChainIndex::new();
-    let w0 = index.intern_worker("w0").unwrap();
-    let w1 = index.intern_worker("w1").unwrap();
-    let (mut map0, mut map1) = (ChainBlockMap::default(), ChainBlockMap::default());
-    let blocks = blocks_of(&chain_contents(5, 8));
+    // One holder at the cutoff stands in the run's header, two in a table.
+    for holders in [1, 2] {
+        let index = ChainIndex::new();
+        let w0 = index.intern_worker("w0").unwrap();
+        let w1 = index.intern_worker("w1").unwrap();
+        let w2 = index.intern_worker("w2").unwrap();
+        let (mut map0, mut map1) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let mut map2 = ChainBlockMap::default();
+        let blocks = blocks_of(&chain_contents(5, 8));
 
-    index.apply_stored(w0, &blocks, None, &mut map0).unwrap();
-    index
-        .apply_stored(w1, &blocks[..4], None, &mut map1)
-        .unwrap();
-    assert_eq!(index.stats().partial_entries, 1);
+        index.apply_stored(w0, &blocks, None, &mut map0).unwrap();
+        index
+            .apply_stored(w1, &blocks[..4], None, &mut map1)
+            .unwrap();
+        if holders == 2 {
+            index
+                .apply_stored(w2, &blocks[..4], None, &mut map2)
+                .unwrap();
+        }
+        assert_eq!(index.stats().partial_entries, holders);
 
-    // Removing block 3 splits the run at offset 4, matching w1's exact partial cutoff.
-    index.apply_removed(w0, &[blocks[3].seq_hash], &mut map0);
-    assert_eq!(index.stats().splits_by_hole, 1);
-    let partials_after_split = index.stats().partial_entries;
+        // Removing block 3 splits the run at offset 4, matching the holders' exact partial cutoff.
+        index.apply_removed(w0, &[blocks[3].seq_hash], &mut map0);
+        assert_eq!(index.stats().splits_by_hole, 1);
+        let partials_after_split = index.stats().partial_entries;
 
-    let query: Vec<_> = blocks.iter().map(|b| b.content_hash).collect();
-    let scores = index.find_matches(&query, false).scores;
-    assert_eq!(scores.get(&w0), Some(&3));
-    assert_eq!(scores.get(&w1), Some(&4));
+        let query: Vec<_> = blocks.iter().map(|b| b.content_hash).collect();
+        let scores = index.find_matches(&query, false).scores;
+        assert_eq!(scores.get(&w0), Some(&3));
+        assert_eq!(scores.get(&w1), Some(&4));
+        assert_eq!(scores.get(&w2), (holders == 2).then_some(&4));
 
-    let w0_rest: Vec<_> = blocks[..3]
-        .iter()
-        .chain(&blocks[4..])
-        .map(|b| b.seq_hash)
-        .collect();
-    let w1_all: Vec<_> = blocks[..4].iter().map(|b| b.seq_hash).collect();
-    index.apply_removed(w0, &w0_rest, &mut map0);
-    index.apply_removed(w1, &w1_all, &mut map1);
+        let w0_rest: Vec<_> = blocks[..3]
+            .iter()
+            .chain(&blocks[4..])
+            .map(|b| b.seq_hash)
+            .collect();
+        let w1_all: Vec<_> = blocks[..4].iter().map(|b| b.seq_hash).collect();
+        index.apply_removed(w0, &w0_rest, &mut map0);
+        index.apply_removed(w1, &w1_all, &mut map1);
+        index.apply_removed(w2, &w1_all, &mut map2);
 
-    let stats = index.stats();
-    assert!(
-        index.is_empty(),
-        "removing every block after a cutoff-aligned split must leave the index empty (runs_live={}, partial_entries={})",
-        stats.runs_live,
-        stats.partial_entries
-    );
-    assert_eq!(stats.runs_live, 0);
-    assert_eq!(stats.partial_entries, 0);
-    assert_eq!(partials_after_split, 1);
-    assert_eq!(index.entry_count(), 0);
+        let stats = index.stats();
+        assert!(
+            index.is_empty(),
+            "removing every block after a cutoff-aligned split must leave the index empty (runs_live={}, partial_entries={})",
+            stats.runs_live,
+            stats.partial_entries
+        );
+        assert_eq!(stats.runs_live, 0);
+        assert_eq!(stats.partial_entries, 0);
+        assert_eq!(partials_after_split, 1);
+        assert_eq!(index.entry_count(), 0);
+    }
 }
 
 #[test]
@@ -726,20 +739,32 @@ fn ascending_prefix_staircase_splits_at_median_cutoff() {
 fn contiguous_full_run_removal_coalesces_without_allocating_partials() {
     let index = ChainIndex::new();
     let worker = index.intern_worker("w").unwrap();
+    let holder = index.intern_worker("p").unwrap();
     let mut map = ChainBlockMap::default();
+    let mut holder_map = ChainBlockMap::default();
     let blocks = blocks_of(&chain_contents(7, 4));
 
     index.apply_stored(worker, &blocks, None, &mut map).unwrap();
-    let before = index.stats().arena_bytes;
+    // Occupy the inline slot so an unmerged partial step would have to allocate a table.
+    index
+        .apply_stored(holder, &blocks[..2], None, &mut holder_map)
+        .unwrap();
+    let before = index.stats();
+    assert_eq!(before.partial_entries, 1);
 
     let all: Vec<_> = blocks.iter().map(|b| b.seq_hash).collect();
     index.apply_removed(worker, &all, &mut map);
 
-    let stats = index.stats();
+    let mid = index.stats();
     assert_eq!(
-        stats.arena_bytes, before,
+        mid.arena_bytes, before.arena_bytes,
         "coalesced full-run removal must not allocate a partial table"
     );
+    assert_eq!(mid.arena_free_bytes, before.arena_free_bytes);
+    assert_eq!(mid.partial_entries, 1);
+
+    index.apply_removed(holder, &all[..2], &mut holder_map);
+    let stats = index.stats();
     assert!(index.is_empty());
     assert_eq!(stats.runs_live, 0);
     assert_eq!(stats.partial_entries, 0);
