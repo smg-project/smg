@@ -330,10 +330,19 @@ async fn a_prefill_read_ahead_disconnect_and_dropped_decode_handoff_disconnect_b
     use smg_worker::{
         identity::basic::{WorkerLoadGuard, WorkerType},
         model_card::ModelCard,
-        runtime::StallReason,
+        runtime::{StallReason, WorkerReadinessObserver},
     };
+    use tokio::sync::Notify;
 
     use crate::routers::common::snapshot::WorkerRegistry;
+
+    #[derive(Debug)]
+    struct ReadySignal(Arc<Notify>);
+    impl WorkerReadinessObserver for ReadySignal {
+        fn on_readiness_changed(&self) {
+            self.0.notify_one();
+        }
+    }
 
     let make = |url: &str, wt: WorkerType| -> Arc<dyn Worker> {
         Arc::new(
@@ -391,56 +400,75 @@ async fn a_prefill_read_ahead_disconnect_and_dropped_decode_handoff_disconnect_b
     assert_eq!(prefill.stall_reason(), Some(StallReason::Unreachable));
     assert!(decode.is_available(), "pending decode partner stays in");
 
-    // Case 2 (decode_handed_off): decode returns Ok(stream) and disconnects on its first frame
-    // while prefill stays silent until its bound expires and drops decode untracked.
+    // Case 2 (decode_handed_off): drive real parallel PD dispatch where prefill stays open and
+    // silent while decode disconnects on its first frame; decode must cool via production dispatch
+    // wiring before the request is dropped untracked.
     let p_silent = h2_stream_peer("silent_stream").await;
     let d_die = h2_stream_peer("head_then_die").await;
-    let mut p_c = GrpcClient::connect(&p_silent, "sglang").await.unwrap();
-    let mut d_c = GrpcClient::connect(&d_die, "sglang").await.unwrap();
+    let p_c = BackendClient::Grpc(GrpcClient::connect(&p_silent, "sglang").await.unwrap());
+    let d_c = BackendClient::Grpc(GrpcClient::connect(&d_die, "sglang").await.unwrap());
     let prefill2 = make("grpc://p-silent:30001", WorkerType::Prefill);
     let decode2 = make("grpc://d-handoff:30002", WorkerType::Decode);
-    let mut prefill_stream = cool_down_stream(
-        p_c.generate(ProtoGenerateRequest::Sglang(Box::default()))
-            .await,
-        Some(&prefill2),
-    )
-    .expect("prefill opened")
-    .tracked_prefill_side_booked(Arc::clone(&prefill2), None);
-    let mut decode_stream = cool_down_stream(
-        d_c.generate(ProtoGenerateRequest::Sglang(Box::default()))
-            .await,
-        Some(&decode2),
-    )
-    .expect("decode opened");
-    let now = Instant::now();
-    let bound = Duration::from_millis(60);
-    let wait = PrefillWait {
-        bound: Some(PrefillBound {
-            prepared: None,
-            dispatched: now,
-            deadline: now + bound,
-            bound,
-            reprieve_bound: bound,
-            partner_bound: bound,
-            backlog: Arc::new(OnceLock::new()),
-        }),
-        encode: None,
+    let cooled = Arc::new(Notify::new());
+    let _obs = decode2
+        .runtime_state()
+        .unwrap()
+        .register_readiness_observer(Arc::new(ReadySignal(Arc::clone(&cooled))));
+    let registry2 = WorkerRegistry::new();
+    registry2.register(Arc::clone(&prefill2)).unwrap();
+    registry2.register(Arc::clone(&decode2)).unwrap();
+    let mut clients2 = ClientSelection::Disaggregated {
+        prefill: p_c,
+        decode: d_c,
     };
-    let verdict = first_prefill_response_within(
-        &mut prefill_stream,
-        wait,
-        Some(&prefill2),
-        Some((&decode2, &mut decode_stream)),
-        "grpc",
-        "req-handoff",
-        16,
-    )
-    .await;
-    drop(decode_stream);
-    assert!(verdict.is_err(), "prefill timed out");
+    let workers2 = WorkerSelection::Disaggregated {
+        encode_assignments: None,
+        prefill: Arc::clone(&prefill2),
+        decode: Arc::clone(&decode2).into(),
+        runtime_type: RuntimeType::Sglang,
+    };
+    let prefill_guard2 = PrefillLoadGuard::Unbounded {
+        _guard: WorkerLoadGuard::with_key(Arc::clone(&prefill2), None),
+    };
+    let ledger2 = AttemptLedger::default();
+    {
+        let notified = cooled.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let dispatch = execute_pd_dispatch(
+            ProtoGenerateRequest::Sglang(Box::default()),
+            &mut clients2,
+            &workers2,
+            "m",
+            SubRequestLoad(prefill_guard2, CountAtSend::default(), Instant::now()),
+            &ledger2,
+            None,
+            None,
+            None,
+            None,
+            false,
+            &registry2,
+        );
+        tokio::pin!(dispatch);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                biased;
+                res = &mut dispatch => {
+                    panic!("dispatch ended before decode cooled (ok={})", res.is_ok())
+                }
+                () = &mut notified => {}
+            }
+        })
+        .await
+        .expect("decode must cool while prefill stays held open");
+        assert!(
+            !decode2.is_available(),
+            "decode cooled via production dispatch wrap while prefill stayed open"
+        );
+        assert_eq!(decode2.stall_reason(), Some(StallReason::Unreachable));
+    }
     assert!(
         !decode2.is_available(),
-        "decode cooled when decode_handed_off observed disconnect, even though dropped untracked"
+        "decode stays cooled after untracked drop"
     );
-    assert_eq!(decode2.stall_reason(), Some(StallReason::Unreachable));
 }

@@ -321,6 +321,10 @@ async fn first_item_ahead_disconnect_cools_even_if_dropped_and_does_not_recool_o
     // prefill read-ahead failure before tracking).
     for side in [WorkerType::Prefill, WorkerType::Decode] {
         let (worker, mut stream) = make_cooled(side);
+        assert!(
+            stream.has_no_layer(),
+            "{side:?}: Cooled preserves fast path"
+        );
         assert!(stream.first_item_ahead().await.is_some_and(|r| r.is_err()));
         drop(stream);
         assert!(!worker.is_available(), "{side:?}: cooled during ahead read");
@@ -338,6 +342,41 @@ async fn first_item_ahead_disconnect_cools_even_if_dropped_and_does_not_recool_o
     assert!(
         worker.is_available(),
         "replaying an ahead error through Tracked must not start a second cooldown"
+    );
+
+    // Healthy items before a mid-stream disconnect leave the one-shot worker intact until the error.
+    let worker_mid: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://mid:30000")
+            .connection_mode(ConnectionMode::Grpc)
+            .worker_type(WorkerType::Regular)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let ok_leaf = {
+        let e: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e1:30000").build());
+        let mut s = ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(e, 0, false);
+        if let ProtoStream::Tracked(t) = &mut s {
+            t.replay = Some(Some(Ok(ProtoGenerateResponse::Sglang(Box::default()))));
+        }
+        s
+    };
+    let err_leaf = {
+        let e: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e2:30000").build());
+        let mut s = ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(e, 0, false);
+        if let ProtoStream::Tracked(t) = &mut s {
+            t.replay = Some(Some(Err(lost.clone())));
+        }
+        s
+    };
+    let mut mid = ProtoStream::Fanout(FanoutStream::new(vec![ok_leaf, err_leaf]))
+        .cool_on_disconnect(Arc::clone(&worker_mid))
+        .tracked(Arc::clone(&worker_mid), 0, true);
+    assert!(mid.next().await.is_some_and(|r| r.is_ok()));
+    assert!(worker_mid.is_available(), "healthy frame keeps worker in");
+    assert!(mid.next().await.is_some_and(|r| r.is_err()));
+    assert!(
+        !worker_mid.is_available(),
+        "mid-stream disconnect after healthy frame still cools worker"
     );
 }
 

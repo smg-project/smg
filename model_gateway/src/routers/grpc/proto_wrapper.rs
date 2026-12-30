@@ -1860,6 +1860,9 @@ impl ProtoStream {
     /// A form added to the stream counts as layered until it is named here.
     #[inline]
     fn has_no_layer(&self) -> bool {
+        if let Self::Cooled(c) = self {
+            return c.0.has_no_layer();
+        }
         matches!(
             self,
             Self::Sglang(_)
@@ -2005,6 +2008,20 @@ impl ProtoStream {
     }
 
     async fn next_inner(&mut self, reject: bool) -> FanoutItem {
+        let (stream, cooled) = match self {
+            Self::Cooled(c) => (&mut c.0, Some(&mut c.1)),
+            other => (other, None),
+        };
+        let item = stream.next_uncooled(reject).await;
+        if let (Some(slot), Some(Err(s))) = (cooled, &item) {
+            if let Some((cause, w)) = s.connection_failure().and_then(|k| Some((k, slot.take()?))) {
+                liveness::on_request_transport_failure(&w, cause);
+            }
+        }
+        item
+    }
+
+    async fn next_uncooled(&mut self, reject: bool) -> FanoutItem {
         let item = match self {
             Self::Sglang(stream) => stream
                 .next()
@@ -2069,17 +2086,7 @@ impl ProtoStream {
                 reported.met(item.as_ref(), read_ahead, more_ahead);
                 return item.map(reject_engine_error);
             }
-            Self::Cooled(c) => {
-                let item = Box::pin(c.0.next_inner(reject)).await;
-                let cause = item
-                    .as_ref()
-                    .and_then(|r| r.as_ref().err())
-                    .and_then(TonicStatusExt::connection_failure);
-                if let (Some(cause), Some(w)) = (cause, cause.and_then(|_| c.1.take())) {
-                    liveness::on_request_transport_failure(&w, cause);
-                }
-                return item;
-            }
+            Self::Cooled(_) => return Box::pin(self.next_inner(reject)).await,
         };
         if reject {
             item.map(reject_engine_error)
