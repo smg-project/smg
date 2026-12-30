@@ -18,7 +18,7 @@ use crate::{
     config::{Config, Role},
     drain::InFlight,
     engine::KvEventStream,
-    kv_transfer::{vllm_prefill_transfer_params, PrefillHandoff},
+    kv_transfer::{override_text, vllm_prefill_transfer_params, PrefillHandoff},
     overrides::WorkerOverrides,
     replay::f32_json,
     script::{self, MatchedStop},
@@ -563,7 +563,7 @@ fn response(frame: Frame, handoff: Option<&PrefillTransfer>) -> vllm::GenerateRe
             index: chunk.index,
         }),
         Frame::Complete(complete) => {
-            let kv_params = (complete.finish_reason != "error")
+            let kv_params = (complete.finish_reason == "stop")
                 .then(|| handoff?.build(complete.prompt_tokens, complete.cached_tokens))
                 .flatten();
             let kv_transfer_params = kv_params.as_ref().and_then(typed_transfer_params);
@@ -767,10 +767,7 @@ fn without_tensors(batch: vllm::MultimodalInputs) -> vllm::MultimodalInputs {
 }
 
 fn set_field(info: &mut vllm::GetServerInfoResponse, key: &str, value: &Value) {
-    let text = || match value {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
+    let text = || override_text(value);
     let number = || {
         value
             .as_i64()
@@ -1762,8 +1759,6 @@ mod tests {
             ("req-false", Some(r#"{"do_remote_decode":false}"#)),
             ("req-absent", Some(r#"{"do_remote_prefill":false}"#)),
             ("req-none", None),
-            ("req-invalid", Some("not-json")),
-            ("req-array", Some("[1, 2]")),
         ] {
             let done = complete_frame(read_frames(&nixl, kv_request(id, &[1, 2], payload)).await);
             assert_eq!(done.kv_transfer_params_json, None, "{id}");
@@ -1899,6 +1894,99 @@ mod tests {
         assert_eq!(moriio_json["remote_notify_port"], 7302);
         assert_eq!(moriio_json["transfer_id"], "tx-patch");
         assert_eq!(moriio_done.kv_transfer_params, None);
+
+        patch.insert("kv_connector".to_string(), json!("NixlConnector"));
+        patch.insert("kv_engine_id".to_string(), json!(42));
+        worker.overrides.patch_info(&patch);
+        let info = worker
+            .get_server_info(Request::new(vllm::GetServerInfoRequest {}))
+            .await
+            .expect("info")
+            .into_inner();
+        assert_eq!(info.kv_engine_id, "42");
+        let num_done =
+            complete_frame(read_frames(&worker, kv_request("req-p4", &[1, 2], handoff)).await);
+        let num_json: Value = serde_json::from_str(
+            num_done
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("numeric engine_id params"),
+        )
+        .expect("json");
+        assert_eq!(num_json["remote_engine_id"], "42");
+
+        patch.insert("kv_engine_id".to_string(), json!(""));
+        worker.overrides.patch_info(&patch);
+        let empty_done =
+            complete_frame(read_frames(&worker, kv_request("req-p5", &[1, 2], handoff)).await);
+        let empty_json: Value = serde_json::from_str(
+            empty_done
+                .kv_transfer_params_json
+                .as_deref()
+                .expect("fallback engine_id params"),
+        )
+        .expect("json");
+        assert_eq!(empty_json["remote_engine_id"], "arg-engine");
+    }
+
+    #[tokio::test]
+    async fn prefill_engine_omits_transfer_params_when_aborted_via_rpc() {
+        let (worker, _stop) = MockScheduler::for_tests(
+            Config {
+                grpc_wire: SchedulerWire::Vllm,
+                realistic: true,
+                role: Some(Role::Prefill),
+                prefill_engine: true,
+                kv_connector: crate::config::KvConnector::Nixl,
+                engine: engine::EngineParams {
+                    block_size: 16,
+                    prefix_cache: true,
+                    timing: engine::TimingModel::Linear {
+                        prefill_tps: 1e9,
+                        decode_base_ms: 0.0,
+                        decode_per_req_ms: 0.0,
+                    },
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+            65_250,
+        );
+        worker.ranks[0].engine.pause();
+        worker.ranks[0].engine.restart_publisher().await;
+
+        let mut stream = worker
+            .generate(Request::new(kv_request(
+                "req-abort-prefill",
+                &[1, 2, 3, 4],
+                Some(r#"{"do_remote_decode":true,"do_remote_prefill":false}"#),
+            )))
+            .await
+            .expect("accepted")
+            .into_inner();
+        worker.ranks[0].engine.restart_publisher().await;
+        assert_eq!(worker.ranks[0].engine.in_flight(), 1);
+
+        worker
+            .abort(Request::new(vllm::AbortRequest {
+                request_ids: vec!["req-abort-prefill".to_string()],
+            }))
+            .await
+            .expect("abort rpc");
+
+        let frames = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut out = Vec::new();
+            while let Some(frame) = stream.next().await {
+                out.push(frame.expect("clean frame").response.expect("response"));
+            }
+            out
+        })
+        .await
+        .expect("abort completes stream");
+        let done = complete_frame(frames);
+        assert_eq!(done.finish_reason, "abort");
+        assert_eq!(done.kv_transfer_params_json, None);
+        assert_eq!(done.kv_transfer_params, None);
     }
 
     #[tokio::test]

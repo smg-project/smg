@@ -39,13 +39,22 @@ fn resolve_moriio_port(
         .unwrap_or(default)
 }
 
+pub(crate) fn override_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn vllm_prefill_transfer_params(input: PrefillHandoff<'_>) -> Option<Value> {
     let connector = input.cfg.effective_kv_connector(input.info_overrides)?;
-    let engine_id = input
+    let override_engine_id = input
         .info_overrides
         .get("kv_engine_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+        .map(override_text)
+        .filter(|s| !s.is_empty());
+    let engine_id = override_engine_id
+        .as_deref()
         .or_else(|| {
             input
                 .cfg

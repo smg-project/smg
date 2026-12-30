@@ -1094,8 +1094,13 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   from `POST /admin/info/{port}` passing over non-port values, then
   `--server-arg` validated at startup as a port in 1–65535 with whitespace
   trimmed, then defaults 6301/61005; omitted when the request lacks
-  `transfer_id`), omitting `kv_transfer_params` for Mooncake and under
-  `finish=error`. Known limits: the hand-off echoes the request's pinned
+  `transfer_id`), omitting `kv_transfer_params` for Mooncake and whenever the
+  prefill does not complete normally (including `finish=error` and an aborted
+  `--prefill-engine true` prefill). A `kv_engine_id` admin override is
+  converted to text on both HTTP and vLLM gRPC hand-offs the same way as gRPC
+  `GetServerInfo` (strings as-is, other JSON values via JSON text; an empty
+  string still falls back to `--server-arg`, then the worker name). Known
+  limits: the hand-off echoes the request's pinned
   `remote_dp_rank` and `remote_dp_size` (vLLM reports its own rank), uses
   stand-in `remote_block_ids: [[1]]`, answers a prefill request carrying
   `kv_transfer_params` without `do_remote_decode: true` with the plain
@@ -1105,8 +1110,10 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   prefill answers as zero-token `"stop"` (including when `kv_transfer_params`
   is also present), keeps vLLM gRPC prefill answers at 0 output tokens and
   `"stop"` (the gateway's sequential PD path ignores those fields and reads
-  `cached_tokens` and `kv_transfer_params_json`), emits MoRI-IO parameters on
-  vLLM gRPC as the engine does even though the gateway refuses MoRI-IO on gRPC
+  `cached_tokens` and `kv_transfer_params_json`), serves a malformed or
+  non-object `kv_transfer_params_json` on vLLM gRPC without parameters where
+  SMG's vLLM servicer refuses it with `INVALID_ARGUMENT`, emits MoRI-IO
+  parameters on vLLM gRPC as the engine does even though the gateway refuses MoRI-IO on gRPC
   with HTTP 501 (so no gateway gRPC test reaches it), omits NIXL push mode,
   and does not yet emit `kv_transfer_params` on ZMQ prefill ranks.
 

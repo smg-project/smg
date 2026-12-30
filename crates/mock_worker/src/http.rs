@@ -6538,6 +6538,19 @@ mod tests {
             "patch-engine"
         );
 
+        patch.insert("kv_engine_id".to_string(), json!(42));
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["remote_engine_id"], "42");
+
         patch.insert("kv_engine_id".to_string(), json!(""));
         overrides.patch_info(&patch);
         let resp = json_of(
