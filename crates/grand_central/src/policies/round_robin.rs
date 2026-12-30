@@ -79,6 +79,7 @@ impl Default for RoundRobin {
 #[cfg(test)]
 thread_local! {
     pub(crate) static SET_KEY_READS: Cell<u32> = const { Cell::new(0) };
+    pub(crate) static FORCE_COMMIT_LOSSES: Cell<u32> = const { Cell::new(0) };
 }
 
 impl RoundRobin {
@@ -224,6 +225,18 @@ impl RoundRobin {
 
     /// Advances `key`'s rotation cursor by `step` when it still stands at `expected`.
     pub(crate) fn commit_step(&self, key: u64, expected: u64, step: u64) -> bool {
+        #[cfg(test)]
+        if FORCE_COMMIT_LOSSES.with(|left| {
+            let n = left.get();
+            if n > 0 {
+                left.set(n - 1);
+                true
+            } else {
+                false
+            }
+        }) {
+            return false;
+        }
         let (index, tag) = Self::bucket_of(key);
         let expected_word = tag | (expected & POSITION_MASK);
         let next_word = tag | (expected.wrapping_add(step) & POSITION_MASK);

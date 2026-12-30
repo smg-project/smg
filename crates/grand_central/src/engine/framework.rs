@@ -4763,7 +4763,7 @@ fn hard_retry_turn_key(
 #[inline(never)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared retry cursor, key, candidates, optional places, exclusions, veto mask, probe callback, and kept buffer"
+    reason = "shared retry cursor, key, candidates, optional places, exclusions, veto mask, soft-excluded ids, probe callback, and kept buffer"
 )]
 fn draw_turns_hard(
     turns: &RoundRobin,
@@ -4772,6 +4772,7 @@ fn draw_turns_hard(
     places: Option<&[u32]>,
     hard: &HardExclusions<'_>,
     masked_cx: Option<&Constraints<'_>>,
+    excluded_ids: &[WorkerId],
     keep: &mut dyn FnMut(&Candidate) -> bool,
     kept: &mut Vec<u32>,
 ) -> bool {
@@ -4785,7 +4786,8 @@ fn draw_turns_hard(
     let row_at = |slot: usize| places.map_or(slot, |p| p[slot] as usize);
     let probes = (DRAW_BOUND as usize).min(total.saturating_sub(1));
     let mut picked = None;
-    for _ in 0..=(DRAW_BOUND as usize) {
+    let mut contended = false;
+    for _ in 0..2 {
         let cur = turns.peek(retry_key);
         let start = (cur as usize) % total;
         let mut step = 0usize;
@@ -4823,6 +4825,53 @@ fn draw_turns_hard(
         if turns.commit_step(retry_key, cur, advance as u64) {
             picked = Some((slot, row));
             break;
+        }
+        contended = true;
+    }
+    // Under heavy contention on a healthy pool, reserve a slot atomically instead of scanning.
+    if picked.is_none() && contended {
+        for _ in 0..=probes {
+            let slot = turns.advance_to(retry_key, |cur| {
+                let start = (cur as usize) % total;
+                let mut step = 0usize;
+                let mut misses = 0usize;
+                while step < total && misses <= probes {
+                    let slot = (start + step) % total;
+                    let at = row_at(slot);
+                    let Some(row) = candidates.get(at) else {
+                        step += 1;
+                        misses += 1;
+                        continue;
+                    };
+                    count_hard_candidate_read();
+                    if hard.admits(row.position, row.engine)
+                        && masked_cx.is_none_or(|cx| !cx.masks(row.position))
+                        && !excluded_ids.contains(&row.id)
+                    {
+                        return (Some(slot), (step + 1) as u64);
+                    }
+                    let skip = if !hard.engines.is_empty()
+                        && contains_sorted_u32(hard.engines, row.engine)
+                    {
+                        hard.contiguous_engine_run_from(places, row.engine, slot as u32)
+                            .clamp(1, total - step)
+                    } else {
+                        1
+                    };
+                    step += skip;
+                    misses += 1;
+                }
+                (None, step.max(1) as u64)
+            });
+            let Some(slot) = slot else {
+                break;
+            };
+            let at = row_at(slot);
+            count_hard_candidate_read();
+            if keep(&candidates[at]) {
+                picked = Some((slot, at));
+                break;
+            }
         }
     }
     let Some((pick_slot, pick_row)) = picked else {
@@ -5022,6 +5071,19 @@ fn draw_with_hard<'e>(
             Some((turns, key))
         })
         .flatten();
+    let excluded_ids = if eff_tests.map_or_else(
+        || {
+            profile
+                .filters
+                .iter()
+                .any(|f| (f.as_ref() as &dyn Any).is::<NotTried>())
+        },
+        RowTests::tests_tried,
+    ) {
+        cx.excluded
+    } else {
+        &[]
+    };
     let mut draw_by = |ask: &mut dyn FnMut(&Candidate) -> bool| {
         if engine.set_turns[at] {
             retry_turns.is_some_and(|(turns, key)| {
@@ -5032,6 +5094,7 @@ fn draw_with_hard<'e>(
                     cx.places,
                     hard,
                     masked_cx,
+                    excluded_ids,
                     ask,
                     &mut buf.kept,
                 )
@@ -5934,6 +5997,19 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
                 if HARD {
                     match cx.hard_excluded {
                         Some(hard) if engine.set_turns[at] => {
+                            let excluded_ids = if asked.map_or_else(
+                                || {
+                                    profile
+                                        .filters
+                                        .iter()
+                                        .any(|f| (f.as_ref() as &dyn Any).is::<NotTried>())
+                                },
+                                RowTests::tests_tried,
+                            ) {
+                                cx.excluded
+                            } else {
+                                &[]
+                            };
                             retry_turns.is_some_and(|(turns, key)| {
                                 draw_turns_hard(
                                     turns,
@@ -5942,6 +6018,7 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
                                     cx.places,
                                     hard,
                                     masked.then_some(cx),
+                                    excluded_ids,
                                     &mut ask,
                                     kept,
                                 )

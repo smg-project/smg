@@ -1589,6 +1589,7 @@ fn concurrent_hard_draws_synchronized_at_first_probe_receive_distinct_primaries(
                         None,
                         &hard,
                         None,
+                        &[],
                         &mut |_| {
                             if !synced {
                                 synced = true;
@@ -1623,6 +1624,7 @@ fn concurrent_hard_draws_synchronized_at_first_probe_receive_distinct_primaries(
         None,
         &hard,
         None,
+        &[],
         &mut |_| true,
         &mut third_kept,
     );

@@ -4323,6 +4323,57 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
             next_pos, replace_pos,
             "fresh key after soft-excluded replacement must advance the shared retry cursor"
         );
+
+        // Nine forced cursor commit losses on a healthy pool must reserve turns atomically
+        // without falling back to a full live-row pool scan.
+        use crate::policies::round_robin::FORCE_COMMIT_LOSSES;
+
+        FORCE_COMMIT_LOSSES.with(|n| n.set(9));
+        let mut contended_picks = Vec::new();
+        for i in 0..5 {
+            let mut f_contend = single();
+            let key_name = format!("sess-contend-{i}");
+            f_contend.session_key = Identity::plain(&key_name);
+            f_contend.now_micros = live.now_micros();
+            DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+            RECORDS_WRITTEN.with(|w| w.set(0));
+            let pos = decide(
+                latest_spec.engine(),
+                &pool,
+                &workers,
+                &live,
+                &mut f_contend,
+                &replace_cx,
+            )
+            .pick()
+            .expect("contended draw")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+            assert_eq!(
+                DRAWN_FALLBACK_SCANS.with(Cell::get),
+                0,
+                "cursor contention on draw {i} must not fall back to a full scan"
+            );
+            assert!(
+                RECORDS_WRITTEN.with(Cell::get) <= 11,
+                "contended healthy draw {i} must stay bounded, wrote {}",
+                RECORDS_WRITTEN.with(Cell::get)
+            );
+            contended_picks.push(pos);
+        }
+        assert_eq!(
+            FORCE_COMMIT_LOSSES.with(Cell::get),
+            0,
+            "all nine forced commit losses must be exercised"
+        );
+        for pair in contended_picks.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "consecutive contended draws must advance to distinct primaries: {contended_picks:?}"
+            );
+        }
     }
 
     // Part C: canary session-keyed hard retries honor implicit Healthy and session pins.

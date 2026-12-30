@@ -3218,3 +3218,150 @@ fn under_an_accounting_time_an_excluded_queued_writer_refreshes_eligible_holders
             .expect("the writer");
     });
 }
+
+#[test]
+fn under_an_accounting_time_filtered_direct_reads_match_flush_at_capacity() {
+    thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let direct_with = |bed: &Bed, asked: &PromptHashes, excl: u32, at: u64| {
+                    let list = Asked {
+                        affinity: &bed.affinity,
+                        spec: &bed.spec,
+                        workers: &bed.workers,
+                        ids: &bed.ids,
+                        model: MODEL,
+                        phase: Phase::Single,
+                        now: NOW,
+                    };
+                    let candidates = records(&bed.ids);
+                    let places = [excl];
+                    let hard = HardExclusions {
+                        places: &places,
+                        ..HardExclusions::default()
+                    };
+                    let filter = ColumnFilter {
+                        eligible: Eligible::All,
+                        excluded: Some((&hard, &candidates)),
+                    };
+                    let facts = request(asked, 7, at);
+                    bed.pool.with_table(&list, |table| {
+                        let mut col = Column::default();
+                        with_buffers(|buffers| {
+                            table.fill_direct(&facts, &filter, buffers, &mut col, bed.ids.len());
+                        });
+                        (col.deepest(), held(col.rows()))
+                    })
+                };
+
+                // Case 1: bound 2 prevents excluded B from evicting A's protected 2-block prefix.
+                {
+                    let bed = accounting_bed(Some(200));
+                    let two = prompt(1_000, 2);
+                    bed.decide(&request(&two, 7, NOW), Some(0));
+                    let record = {
+                        let records = bed.affinity.records.lock();
+                        Arc::clone(records.get(MODEL).expect("model record"))
+                    };
+                    record.bound_to(2);
+                    let queued = bed.affinity.while_held(|| {
+                        bed.decide(&request(&two, 7, NOW + 150 * MS), Some(1));
+                        direct_with(&bed, &two, 1, NOW + 250 * MS)
+                    });
+                    with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                    let flushed = direct_with(&bed, &two, 1, NOW + 250 * MS);
+                    assert_eq!(queued.0, 0, "unplaceable excluded write must not refresh A");
+                    assert_eq!(queued, flushed);
+                }
+
+                // Case 2: queue-order replay must not rewind after later evicting writes.
+                {
+                    let bed = accounting_bed(Some(200));
+                    let hashed = |ids: &[u32]| {
+                        PromptHashes::under_document(
+                            &bed.spec,
+                            Some(BLOCK),
+                            Some(ids),
+                            None,
+                            HashSeeds::PLAIN,
+                        )
+                    };
+                    let p_tok = tokens(1_000, 1);
+                    let x_tok = tokens(2_000, 1);
+                    let y_tok = tokens(3_000, 1);
+                    let q_tok = tokens(4_000, 1);
+                    let uv_tok = tokens(5_000, 2);
+                    let p = hashed(&p_tok);
+                    let px = hashed(&[&p_tok[..], &x_tok[..]].concat());
+                    let py = hashed(&[&p_tok[..], &y_tok[..]].concat());
+                    let q = hashed(&q_tok);
+                    let pxuv = hashed(&[&p_tok[..], &x_tok[..], &uv_tok[..]].concat());
+                    bed.decide(&request(&px, 7, NOW), Some(0));
+                    bed.decide(&request(&py, 7, NOW), Some(1));
+                    bed.decide(&request(&q, 7, NOW), Some(2));
+                    let record = {
+                        let records = bed.affinity.records.lock();
+                        Arc::clone(records.get(MODEL).expect("model record"))
+                    };
+                    record.bound_to(5);
+                    let queued = bed.affinity.while_held(|| {
+                        bed.decide(&request(&q, 7, NOW + 150 * MS), Some(2));
+                        bed.decide(&request(&py, 7, NOW + 150 * MS), Some(1));
+                        bed.decide(&request(&pxuv, 7, NOW + 150 * MS), Some(0));
+                        bed.decide(&request(&px, 7, NOW + 150 * MS), Some(0));
+                        direct_with(&bed, &p, 1, NOW + 250 * MS)
+                    });
+                    with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                    let flushed = direct_with(&bed, &p, 1, NOW + 250 * MS);
+                    assert_eq!(queued.0, 0, "expired p must not revive out of queue order");
+                    assert_eq!(queued, flushed);
+                }
+
+                // Case 3: replay probe must track the eligible depth's next block (X, not Q).
+                {
+                    let bed = accounting_bed(Some(200));
+                    let hashed = |ids: &[u32]| {
+                        PromptHashes::under_document(
+                            &bed.spec,
+                            Some(BLOCK),
+                            Some(ids),
+                            None,
+                            HashSeeds::PLAIN,
+                        )
+                    };
+                    for i in 0..16u32 {
+                        let u = prompt(20_000 + i * 100, 1);
+                        bed.decide(&request(&u, 7, NOW), Some(2));
+                    }
+                    let p_tok = tokens(1_000, 1);
+                    let x_tok = tokens(2_000, 1);
+                    let q_tok = tokens(3_000, 1);
+                    let p = hashed(&p_tok);
+                    let px = hashed(&[&p_tok[..], &x_tok[..]].concat());
+                    let pxq = hashed(&[&p_tok[..], &x_tok[..], &q_tok[..]].concat());
+                    let extra = prompt(90_000, 1);
+                    bed.decide(&request(&p, 7, NOW), Some(0));
+                    bed.decide(&request(&pxq, 7, NOW), Some(1));
+                    let record = {
+                        let records = bed.affinity.records.lock();
+                        Arc::clone(records.get(MODEL).expect("model record"))
+                    };
+                    record.bound_to(20);
+                    let queued = bed.affinity.while_held(|| {
+                        bed.decide(&request(&extra, 7, NOW + 150 * MS), Some(2));
+                        bed.decide(&request(&pxq, 7, NOW + 150 * MS), Some(1));
+                        direct_with(&bed, &px, 1, NOW + 250 * MS)
+                    });
+                    with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                    let flushed = direct_with(&bed, &px, 1, NOW + 250 * MS);
+                    assert_eq!(
+                        queued.0, 0,
+                        "repeat B:PXQ must not revive A:P under PX read"
+                    );
+                    assert_eq!(queued, flushed);
+                }
+            })
+            .join()
+            .expect("the writer");
+    });
+}
