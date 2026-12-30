@@ -39,7 +39,7 @@ impl RlState {
     ) -> Option<JoinHandle<()>> {
         let hook = (!keys.is_empty()).then(|| self.flush_hook.get())??;
         let worker_ids: Vec<String> = keys.iter().map(|(id, _, _)| id.clone()).collect();
-        let Some(rt) = handle.cloned().or_else(|| Handle::try_current().ok()) else {
+        let Some(rt) = Handle::try_current().ok().or_else(|| handle.cloned()) else {
             record_cache_cleanup_failure();
             warn!(target: "smg_rl", workers = ?worker_ids, "rl.cache_cleanup_no_runtime");
             return None;

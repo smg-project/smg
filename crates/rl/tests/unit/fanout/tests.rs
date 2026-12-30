@@ -341,8 +341,22 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
     );
     assert_eq!(
         seen.lock().unwrap().get(4).cloned(),
-        Some(both_ranks),
+        Some(both_ranks.clone()),
         "last duplicate flush_cache:true after non-bool must clear both DP ranks"
+    );
+
+    let lax_one = Request::post("/workers/r0/engine/update_weights_from_disk")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"flush_cache":1}"#))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(lax_one).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        seen.lock().unwrap().get(5).cloned(),
+        Some(both_ranks),
+        "non-false flush_cache:1 must clear both DP ranks"
     );
 
     let dup_false = Request::post("/workers/r0/engine/update_weights_from_disk")
@@ -355,8 +369,67 @@ async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips
     );
     assert_eq!(
         seen.lock().unwrap().len(),
-        5,
+        6,
         "last duplicate flush_cache:false must not clear cache"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mixed_ct_url = format!("http://{}", listener.local_addr().unwrap());
+    let mixed_app = axum::Router::new().route(
+        "/{*path}",
+        axum::routing::any(|| async {
+            (
+                StatusCode::OK,
+                [(http::header::CONTENT_TYPE, "Application/JSON")],
+                r#"{"success":false}"#,
+            )
+        }),
+    );
+    #[expect(clippy::disallowed_methods, reason = "test stub server")]
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mixed_app).await;
+    });
+    let mixed_seen = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let mixed_hook: crate::CacheFlushHook = {
+        let mixed_seen = Arc::clone(&mixed_seen);
+        Arc::new(move |urls| {
+            let mixed_seen = Arc::clone(&mixed_seen);
+            Box::pin(async move {
+                mixed_seen.lock().unwrap().push(urls);
+                Ok(())
+            })
+        })
+    };
+    let mixed_st = Arc::new(RlState::new(
+        Arc::new(FakeView(vec![worker(
+            "m1",
+            &mixed_ct_url,
+            RuntimeType::Sglang,
+        )])),
+        RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 2,
+        },
+    ));
+    mixed_st.set_cache_flush_hook(mixed_hook);
+    let mixed_router = router::<()>(mixed_st);
+    for uri in [
+        "/workers/m1/engine/update_weights_from_disk",
+        "/engine/update_weights_from_disk?selector=engine%3Dsglang",
+    ] {
+        let r = Request::post(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"flush_cache":true}"#))
+            .unwrap();
+        assert_eq!(
+            mixed_router.clone().oneshot(r).await.unwrap().status(),
+            StatusCode::OK
+        );
+    }
+    assert!(
+        mixed_seen.lock().unwrap().is_empty(),
+        "Application/JSON 200 with success:false must not invoke flush hook on proxy or fanout"
     );
 }
 
@@ -438,6 +511,8 @@ fn cache_flush_warning_redacts_credentials_and_drop_outside_runtime_still_cleans
     fail_st.set_cache_flush_hook(Arc::new(|_| {
         Box::pin(async { Err("controller unavailable".to_owned()) })
     }));
+    static BESIDE: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    BESIDE.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
     tracing::subscriber::with_default(Capture(Arc::clone(&logs)), || {
         rt.block_on(async {
             let resp = router::<()>(fail_st)
@@ -516,7 +591,60 @@ fn cache_flush_warning_redacts_credentials_and_drop_outside_runtime_still_cleans
             );
         }
     });
-    assert_eq!(seen.lock().unwrap()[0], vec![ok_url]);
+    assert_eq!(seen.lock().unwrap()[0], vec![ok_url.clone()]);
+
+    // Dropping inside a second live runtime while the first is idle must run on the live one.
+    let rt2 = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let slow2_started = Arc::new(Notify::new());
+    let mut slow2 = worker("slow2", "zmq://slow2:1", RuntimeType::TokenSpeed);
+    (slow2.connection_mode, slow2.control_url) = (ConnectionMode::Zmq, None);
+    slow2.control_calls = Some(Arc::new(ParkCall(Arc::clone(&slow2_started))));
+    let targets2 = vec![worker("fast2", &ok_url, RuntimeType::Sglang), slow2];
+    let st2 = RlState::new(
+        Arc::new(FakeView(targets2.clone())),
+        RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 1,
+        },
+    );
+    let (seen2, notify2) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
+    let hook2: crate::CacheFlushHook = {
+        let (seen2, notify2) = (Arc::clone(&seen2), Arc::clone(&notify2));
+        Arc::new(move |urls| {
+            let (seen2, notify2) = (Arc::clone(&seen2), Arc::clone(&notify2));
+            Box::pin(async move {
+                seen2.lock().unwrap().push(urls);
+                notify2.notify_waiters();
+                Ok(())
+            })
+        })
+    };
+    st2.set_cache_flush_hook(hook2);
+    let mut fut2 = Box::pin(run_fanout(&st2, targets2, &req));
+    rt.block_on(async {
+        tokio::select! {
+            _ = &mut fut2 => panic!("slow2 must stay parked"),
+            () = slow2_started.notified() => {}
+        }
+    });
+    rt2.block_on(async {
+        drop(fut2);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while seen2.lock().unwrap().is_empty() {
+            let notified = notify2.notified();
+            if !seen2.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::timeout_at(deadline, notified)
+                .await
+                .expect("drop inside another active runtime must schedule on current runtime");
+        }
+    });
+    assert_eq!(seen2.lock().unwrap()[0], vec![ok_url]);
 }
 
 #[tokio::test]

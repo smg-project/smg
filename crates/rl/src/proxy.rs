@@ -99,7 +99,7 @@ pub(crate) fn parse_body(
     }
     let is_json = content_type
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("json"));
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"));
     if is_json {
         if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
             return (v, false);
@@ -171,7 +171,7 @@ pub(crate) fn flushes_cache(req: &ProxyRequest) -> bool {
             && !req.path.contains('/')
             && (req.body.is_empty()
                 || serde_json::from_slice::<FlushFlag>(&req.body)
-                    .is_ok_and(|f| matches!(f.0, None | Some(Value::Null | Value::Bool(true))))))
+                    .is_ok_and(|f| f.0 != Some(Value::Bool(false)))))
 }
 
 /// Send `req` to `worker`. `Err` only for transport failures; an upstream

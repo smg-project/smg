@@ -72,8 +72,15 @@ fn http_worker(url: &str, model: &str, worker_type: WorkerType) -> Arc<dyn Worke
 }
 
 fn context_with_policy(policy_registry: Arc<PolicyRegistry>) -> Arc<AppContext> {
+    context_with_policy_rl(policy_registry, false)
+}
+
+fn context_with_policy_rl(
+    policy_registry: Arc<PolicyRegistry>,
+    rl_enabled: bool,
+) -> Arc<AppContext> {
     let mut router_config = RouterConfig::default();
-    router_config.rl.enabled = true;
+    router_config.rl.enabled = rl_enabled;
     Arc::new(
         AppContext::builder()
             .client(http_client())
@@ -947,6 +954,14 @@ fn gc_cache_aware_policy(
 }
 
 async fn gc_context(mode: RoutingMode, policy: PolicyConfig) -> Arc<AppContext> {
+    gc_context_rl(mode, policy, false).await
+}
+
+async fn gc_context_rl(
+    mode: RoutingMode,
+    policy: PolicyConfig,
+    rl_enabled: bool,
+) -> Arc<AppContext> {
     let mut config = RouterConfig {
         mode,
         policy,
@@ -954,7 +969,7 @@ async fn gc_context(mode: RoutingMode, policy: PolicyConfig) -> Arc<AppContext> 
         ..RouterConfig::default()
     };
     config.health_check.disable_health_check = true;
-    config.rl.enabled = true;
+    config.rl.enabled = rl_enabled;
     Arc::new(
         AppContext::from_config(config, 30, None, None)
             .await
@@ -1253,7 +1268,7 @@ async fn seed_gc_pair(a_url: &str, b_url: &str) -> (Arc<AppContext>, Vec<u32>) {
     let mode = RoutingMode::Regular {
         worker_urls: vec![],
     };
-    let ctx = gc_context(mode, policy).await;
+    let ctx = gc_context_rl(mode, policy, true).await;
     let (w_a, w_b) = (
         http_worker(a_url, "llama", WorkerType::Regular),
         http_worker(b_url, "llama", WorkerType::Regular),
@@ -1360,7 +1375,7 @@ async fn rl_update_weights_clears_targeted_worker_unless_flush_cache_false() {
         Vec::new(),
         0,
     )));
-    let classic = context_with_policy(Arc::clone(&reg));
+    let classic = context_with_policy_rl(Arc::clone(&reg), true);
     let (w_a, w_b) = (
         http_worker(&a_url, "llama", WorkerType::Regular),
         http_worker(&b_url, "llama", WorkerType::Regular),
@@ -1966,11 +1981,18 @@ mod remote_controller_flush {
     }
 
     async fn context_under_controller(addr: &str) -> (Arc<AppContext>, LinkKeeper) {
+        context_under_controller_rl(addr, false).await
+    }
+
+    async fn context_under_controller_rl(
+        addr: &str,
+        rl_enabled: bool,
+    ) -> (Arc<AppContext>, LinkKeeper) {
         let router_config = RouterConfig {
             grand_central: true,
             grand_central_address: Some(addr.to_owned()),
             rl: smg_rl::RlConfig {
-                enabled: true,
+                enabled: rl_enabled,
                 ..Default::default()
             },
             ..RouterConfig::default()
@@ -2042,7 +2064,7 @@ mod remote_controller_flush {
         let ok_url = spawn_rl_stub(StatusCode::OK).await;
         let fail_url = spawn_rl_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
         let (addr, recorded, server) = spawn_stub_controller(FlushOutcome::Ok).await;
-        let (context, keeper) = context_under_controller(&addr).await;
+        let (context, keeper) = context_under_controller_rl(&addr, true).await;
         context
             .worker_registry
             .register(http_worker(&ok_url, "llama", WorkerType::Regular))
@@ -2099,7 +2121,7 @@ mod remote_controller_flush {
                     "not leader",
                 ))
                 .await;
-                let (context, keeper) = context_under_controller(&addr).await;
+                let (context, keeper) = context_under_controller_rl(&addr, true).await;
                 context
                     .worker_registry
                     .register(http_worker(&ok_url, "llama", WorkerType::Regular))
@@ -2135,7 +2157,7 @@ mod remote_controller_flush {
                     "older controller",
                 ))
                 .await;
-                let (old_ctx, old_keeper) = context_under_controller(&old_addr).await;
+                let (old_ctx, old_keeper) = context_under_controller_rl(&old_addr, true).await;
                 old_ctx
                     .worker_registry
                     .register(http_worker(&ok_url, "llama", WorkerType::Regular))
