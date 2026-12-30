@@ -3,7 +3,7 @@ mod tests {
     use std::{collections::HashMap, fs};
 
     use llm_tokenizer::{
-        chat_template::{ChatTemplateParams, ChatTemplateProcessor},
+        chat_template::{ChatTemplateParams, ChatTemplateProcessor, ChatTemplateState},
         huggingface::HuggingFaceTokenizer,
         TokenizerTrait,
     };
@@ -140,6 +140,231 @@ mod tests {
         continue_final(REASONING, &messages),
         "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\nAsked about it.\n</think>\n\nThe weather"
     );
+    }
+
+    const RELOCATED_CALLS: &str = r"{%- for m in messages -%}
+{{- '<|im_start|>' + m.role + '\n' -}}
+{%- set tag = 'CONTINUE_FINAL_MESSAGE_TAG ' -%}
+{%- set moved = m.role == 'assistant' and m.tool_calls is defined and m.content.endswith(tag) -%}
+{%- if moved -%}{{- m.content[:(m.content | length) - (tag | length)] -}}
+{%- else -%}{{- m.content -}}{%- endif -%}
+{%- if m.role == 'assistant' and m.tool_calls is defined -%}
+{{- '<|call|>' -}}{%- for c in m.tool_calls -%}{{- c.function.name -}}{%- endfor -%}{{- '<|/call|>' -}}
+{%- endif -%}
+{%- if moved -%}{{- tag -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n' -}}{%- endif -%}";
+
+    #[test]
+    fn keeps_tool_calls_when_the_template_relocates_the_continuation_marker() {
+        let call = json!({"id": "c1", "type": "function",
+            "function": {"name": "get_weather", "arguments": {"city": "Paris"}}});
+        let messages = chat(json!({"content": "Checking now.", "tool_calls": [call.clone()]}));
+        let expected = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\nChecking now.<|call|>get_weather<|/call|>";
+        let params = ChatTemplateParams {
+            continue_final_message: true,
+            ..Default::default()
+        };
+        let (prompt, continued) = ChatTemplateState::new(Some(RELOCATED_CALLS.to_string()))
+            .unwrap()
+            .apply_with_continuation(&messages, params)
+            .unwrap();
+        assert!(continued, "prompt fell back: {prompt}");
+        assert_eq!(prompt, expected);
+
+        let dir = TempDir::new().unwrap();
+        let specials = ["<|im_start|>", "<|im_end|>", "<|call|>", "<|/call|>"];
+        let added: Vec<Value> = specials
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                json!({"id": i + 1, "content": t, "single_word": false, "lstrip": false,
+                       "rstrip": false, "normalized": false, "special": true})
+            })
+            .collect();
+        let mut vocab = serde_json::Map::from_iter([("a".to_string(), json!(0))]);
+        specials.iter().enumerate().for_each(|(i, t)| {
+            vocab.insert((*t).to_string(), json!(i + 1));
+        });
+        let (tok_path, tmpl_path) = (
+            dir.path().join("tokenizer.json"),
+            dir.path().join("chat_template.jinja"),
+        );
+        fs::write(
+            &tok_path,
+            json!({"version": "1.0", "added_tokens": added,
+                   "model": {"type": "BPE", "vocab": vocab, "merges": []}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(&tmpl_path, RELOCATED_CALLS).unwrap();
+        let hf = HuggingFaceTokenizer::from_file_with_chat_template(
+            tok_path.to_str().unwrap(),
+            tmpl_path.to_str(),
+        )
+        .unwrap();
+        let rendered = hf
+            .apply_chat_template_with_encoding(
+                &messages,
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(rendered.continued_final_message);
+        assert_eq!(rendered.text, expected);
+
+        let clocked = format!("{{{{- strftime_now('%s%f') -}}}}{RELOCATED_CALLS}");
+        let (prompt, continued) = ChatTemplateState::new(Some(clocked))
+            .unwrap()
+            .apply_with_continuation(
+                &messages,
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(continued, "clocked prompt fell back: {prompt}");
+        assert!(prompt.ends_with(expected), "{prompt}");
+
+        let split_at_tag = RELOCATED_CALLS.replace(
+            "m.content[:(m.content | length) - (tag | length)]",
+            "m.content.split('CONTINUE_FINAL_MESSAGE_TAG')[0]",
+        );
+        let sentinel_call = json!({"id": "c1", "type": "function",
+            "function": {"name": "91730462", "arguments": {}}});
+        for (user, text, tc, name) in [
+            ("Hi".to_string(), "Checking now.", &call, "get_weather"),
+            (
+                "Hi".to_string(),
+                "Checking now.",
+                &sentinel_call,
+                "91730462",
+            ),
+            (
+                format!("91730462{}", "0".repeat(50_000)),
+                "Checking now.",
+                &call,
+                "get_weather",
+            ),
+        ] {
+            let msgs = vec![
+                json!({"role": "user", "content": user}),
+                json!({"role": "assistant", "content": text, "tool_calls": [tc.clone()]}),
+            ];
+            let (prompt, continued) = ChatTemplateState::new(Some(split_at_tag.clone()))
+                .unwrap()
+                .apply_with_continuation(
+                    &msgs,
+                    ChatTemplateParams {
+                        continue_final_message: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(continued, "split template fell back: {prompt}");
+            assert_eq!(
+                prompt,
+                format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{text}<|call|>{name}<|/call|>")
+            );
+        }
+
+        let drops_text = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n\
+            {%- if m.tool_calls -%}<|call|>CONTINUE_FINAL_MESSAGE_TAG \
+            {%- else -%}{{ m.content }}{%- endif -%}<|im_end|>\n{%- endfor -%}\
+            {%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+        let cut_suffix = RELOCATED_CALLS.replace(
+            "m.content[:(m.content | length) - (tag | length)]",
+            "m.content.split(':')[0]",
+        );
+        let uppercased = RELOCATED_CALLS.replace(
+            "m.content[:(m.content | length) - (tag | length)]",
+            "m.content[:(m.content | length) - (tag | length)] | upper",
+        );
+        for text in ["OK", "42"] {
+            let (prompt, continued) = ChatTemplateState::new(Some(uppercased.clone()))
+                .unwrap()
+                .apply_with_continuation(
+                    &chat(json!({"content": text, "tool_calls": [call.clone()]})),
+                    ChatTemplateParams {
+                        continue_final_message: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(continued, "unchanged-case prompt fell back: {prompt}");
+            assert_eq!(
+                prompt,
+                format!("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{text}<|call|>get_weather<|/call|>")
+            );
+        }
+        let escaped = RELOCATED_CALLS.replace(
+            "m.content[:(m.content | length) - (tag | length)]",
+            "m.content[:(m.content | length) - (tag | length)] | replace('<', '&lt;')",
+        );
+        let repeated = RELOCATED_CALLS.replace(
+            "m.content[:(m.content | length) - (tag | length)]",
+            "m.content[:(m.content | length) - (tag | length)] + '|' + m.content[:(m.content | length) - (tag | length)]",
+        );
+        let moved_before = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n\
+            {%- if m.tool_calls -%}<|call|>CONTINUE_FINAL_MESSAGE_TAG {{ m.content.split('CONTINUE_FINAL_MESSAGE_TAG')[0] }}\
+            {%- else -%}{{ m.content }}{%- endif -%}<|im_end|>\n{%- endfor -%}\
+            {%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+        for (template, text) in [
+            (ANSWER_ONLY, "<think>Asked.</think>The weather"),
+            (drops_text, "Checking now."),
+            (drops_text, "<|cal"),
+            (cut_suffix.as_str(), "Checking:now."),
+            (uppercased.as_str(), "Checking now."),
+            (escaped.as_str(), "Check <now>"),
+            (repeated.as_str(), "Checking now."),
+            (moved_before, "Checking now."),
+        ] {
+            let (fallback, continued) = ChatTemplateState::new(Some(template.to_string()))
+                .unwrap()
+                .apply_with_continuation(
+                    &chat(json!({"content": text, "tool_calls": [call.clone()]})),
+                    ChatTemplateParams {
+                        continue_final_message: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(!continued, "must not continue: {fallback}");
+            assert!(fallback.ends_with(text));
+        }
+
+        let probe_refuses = "{%- for m in messages -%}<|im_start|>{{ m.role }}\n\
+            {%- if m.role == 'assistant' and not m.tool_calls -%}{{ raise_exception('tool_calls required') }}\
+            {%- elif m.role == 'assistant' and (m.content | length) > 40 -%}{{ raise_exception('probe refused') }}\
+            {%- elif m.role == 'assistant' -%}<|call|>CONTINUE_FINAL_MESSAGE_TAG \
+            {%- else -%}{{ m.content }}{%- endif -%}<|im_end|>\n{%- endfor -%}";
+        let err = ChatTemplateState::new(Some(probe_refuses.to_string()))
+            .unwrap()
+            .apply_with_continuation(
+                &chat(json!({
+                    "content": "Checking now.",
+                    "tool_calls": [call],
+                    "reasoning_content": "Asked."
+                })),
+                ChatTemplateParams {
+                    continue_final_message: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("the final message does not appear in the rendered chat")
+                && text.contains("reasoning_content")
+                && !text.contains("tool_calls required")
+                && !text.contains("probe refused"),
+            "{text}"
+        );
     }
 
     #[test]
