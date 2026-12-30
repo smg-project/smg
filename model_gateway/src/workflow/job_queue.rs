@@ -790,13 +790,12 @@ impl JobHost for AppContext {
                     .worker_removal
                     .wait_for_completion(instance_id, &Job::workflow_label(url), removal_wait())
                     .await;
-                // The registrations that it waited for have ended. A mark of an id that is still
-                // bound goes alone: a failure is kept only as its id goes back. With no worker left
+                // Waiters ended; every None-pinned mark goes (bound or not). With no worker left
                 // at the URL, the id names nothing.
                 let registry = &context.worker_registry;
                 let marks = run.cancelled_before_start;
-                let pins = expected_revisions.iter().flatten();
-                for (id, _) in pins.filter(|(_, r)| r.is_none() && !marks.is_empty()) {
+                let pins = expected_revisions.as_ref().filter(|_| !marks.is_empty());
+                for (id, _) in pins.into_iter().flatten().filter(|(_, r)| r.is_none()) {
                     marks.remove(&WorkerId::from_string(id.clone()));
                 }
                 let pin = |id: &WorkerId| expected_revisions.as_ref()?.get(id.as_str()).copied();

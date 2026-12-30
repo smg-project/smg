@@ -1272,6 +1272,7 @@ async fn a_delete_of_a_group_during_a_pool_registration_removes_the_group_and_no
 async fn a_delete_during_discovery_registering_a_plain_worker_under_a_leftover_id_clears_its_mark()
 {
     use serde_json::json;
+    use smg_worker::registry::event::WorkerEvent;
 
     use crate::app_context::testing::live_app_context;
     let (base, reached, release_tx) = held_engine(json!({})).await;
@@ -1293,8 +1294,26 @@ async fn a_delete_during_discovery_registering_a_plain_worker_under_a_leftover_i
         QueueTest::state(queue).cancelled_before_start.contains(&id),
         "the mark was set while discovery ran"
     );
+    let mut events = context.worker_registry.subscribe_events();
     let _ = release_tx.send(true);
     wait_for_the_jobs_at(&context, &base).await;
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            WorkerEvent::Registered { worker_id, .. } if worker_id == id => {
+                seen.push("registered");
+            }
+            WorkerEvent::Removed { worker_id, .. } if worker_id == id => {
+                seen.push("removed");
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen,
+        ["registered", "removed"],
+        "discovery registered the plain worker under the reserved id before removal deleted it"
+    );
     assert_eq!(standing_at(&context, &base), Vec::<String>::new());
     assert_eq!(context.worker_registry.get_url_by_id(&id), None);
     assert!(
