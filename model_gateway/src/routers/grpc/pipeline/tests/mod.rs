@@ -2092,31 +2092,172 @@ async fn a_pool_of_open_breakers_ends_the_retry_window_at_once() {
 #[test]
 fn a_failed_first_connect_is_a_503_that_charges_the_worker_and_its_error_metric() {
     use smg_worker::{
+        connection::engine::{EngineConnectError, EngineConnection, EngineConnector, ZmqLink},
         health::resilience::ResolvedResilience,
-        test_support::{without_runtime_state, RefusedAddress},
+        test_support::{without_runtime_state, NoEngine, RefusedAddress},
     };
     use WorkerType::{Decode, Prefill, Regular};
 
+    use crate::routers::grpc::backend_client::{BackendConnector, Fronting};
+
+    #[derive(Debug)]
+    struct StubFront;
+
+    #[async_trait::async_trait]
+    impl EngineConnector for StubFront {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Ok(Arc::new(NoEngine))
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct TimingOutConnector;
+
+    #[async_trait::async_trait]
+    impl EngineConnector for TimingOutConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::failed("connect timed out"))
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Override {
+        Default,
+        Cap503,
+        Retryable503,
+        Retryable502,
+        RetryableEmpty,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ConnectKind {
+        Stock,
+        Unobservable,
+        FrontedDead,
+        DialTimeout,
+    }
+
     let rt = current_thread_runtime();
-    for (mode, dead_type, role_label, live_side, wrap_unobservable, cap_503) in [
-        (Mode::Regular, Regular, "regular", None, false, false),
-        (Mode::Regular, Regular, "regular", None, true, false),
-        (Mode::Regular, Regular, "regular", None, false, true),
+    for (mode, dead_type, role_label, live_side, kind, override_kind) in [
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Stock,
+            Override::Default,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Unobservable,
+            Override::Default,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Stock,
+            Override::Cap503,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Stock,
+            Override::Retryable503,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Stock,
+            Override::Retryable502,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Stock,
+            Override::RetryableEmpty,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::FrontedDead,
+            Override::Retryable503,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::DialTimeout,
+            Override::Retryable503,
+        ),
         (
             Mode::PrefillDecode,
             Prefill,
             "prefill",
             Some(Decode),
-            false,
-            false,
+            ConnectKind::Stock,
+            Override::Default,
+        ),
+        (
+            Mode::PrefillDecode,
+            Prefill,
+            "prefill",
+            Some(Decode),
+            ConnectKind::Stock,
+            Override::Retryable503,
         ),
         (
             Mode::PrefillDecode,
             Decode,
             "decode",
             Some(Prefill),
-            false,
-            false,
+            ConnectKind::Stock,
+            Override::Default,
+        ),
+        (
+            Mode::PrefillDecode,
+            Decode,
+            "decode",
+            Some(Prefill),
+            ConnectKind::Stock,
+            Override::Retryable503,
         ),
     ] {
         let recorder = PrometheusBuilder::new().build_recorder();
@@ -2124,40 +2265,55 @@ fn a_failed_first_connect_is_a_503_that_charges_the_worker_and_its_error_metric(
             rt.block_on(async {
                 let address = RefusedAddress::reserve();
                 let registry = Arc::new(WorkerRegistry::new());
-                let dead: Arc<dyn Worker> = if wrap_unobservable || cap_503 {
-                    let mut resilience = ResolvedResilience::default();
-                    if cap_503 {
+                let mut resilience = ResolvedResilience::default();
+                match override_kind {
+                    Override::Default => {}
+                    Override::Cap503 => {
                         resilience.capacity_status_codes = [503].into_iter().collect();
                     }
-                    let inner: Arc<dyn Worker> = Arc::new(
-                        BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", address.port()))
-                            .worker_type(dead_type)
-                            .connection_mode(ConnectionMode::Grpc)
-                            .runtime_type(RuntimeType::TokenSpeed)
-                            .model(ModelCard::new(MODEL))
-                            .resilience(resilience)
-                            .circuit_breaker_config(CircuitBreakerConfig {
-                                failure_threshold: 2,
-                                success_threshold: 1,
-                                timeout_duration: Duration::from_secs(60),
-                                window_duration: Duration::from_secs(60),
-                            })
-                            .health_config(HealthCheckConfig {
-                                disable_health_check: true,
-                                ..Default::default()
-                            })
-                            .build(),
-                    );
-                    let worker = if wrap_unobservable {
-                        without_runtime_state(inner)
-                    } else {
-                        inner
-                    };
-                    registry.register(Arc::clone(&worker)).expect("register");
-                    worker
+                    Override::Retryable503 => {
+                        resilience.retryable_status_codes = [503].into_iter().collect();
+                    }
+                    Override::Retryable502 => {
+                        resilience.retryable_status_codes = [502].into_iter().collect();
+                    }
+                    Override::RetryableEmpty => {
+                        resilience.retryable_status_codes.clear();
+                    }
+                }
+                let mut builder =
+                    BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", address.port()))
+                        .worker_type(dead_type)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::TokenSpeed)
+                        .model(ModelCard::new(MODEL))
+                        .resilience(resilience)
+                        .circuit_breaker_config(CircuitBreakerConfig {
+                            failure_threshold: 2,
+                            success_threshold: 1,
+                            timeout_duration: Duration::from_secs(60),
+                            window_duration: Duration::from_secs(60),
+                        })
+                        .health_config(HealthCheckConfig {
+                            disable_health_check: true,
+                            ..Default::default()
+                        });
+                match kind {
+                    ConnectKind::FrontedDead => {
+                        builder = builder.engine_connector(Fronting::around(Arc::new(StubFront)));
+                    }
+                    ConnectKind::DialTimeout => {
+                        builder = builder.engine_connector(Arc::new(TimingOutConnector));
+                    }
+                    ConnectKind::Stock | ConnectKind::Unobservable => {}
+                }
+                let inner: Arc<dyn Worker> = Arc::new(builder.build());
+                let dead = if matches!(kind, ConnectKind::Unobservable) {
+                    without_runtime_state(inner)
                 } else {
-                    register_side_with_breaker(&registry, address.port(), dead_type, 2)
+                    inner
                 };
+                registry.register(Arc::clone(&dead)).expect("register");
                 let live = match live_side {
                     Some(side) => {
                         let port = spawn_stub(GatedScheduler::default()).await;
@@ -2211,7 +2367,7 @@ fn a_failed_first_connect_is_a_503_that_charges_the_worker_and_its_error_metric(
             .filter(|line| line.starts_with("smg_worker_errors_total{"))
             .collect();
         let [error] = errors[..] else {
-            panic!("{dead_type:?} (wrapped={wrap_unobservable}): expected one error series: {errors:?}");
+            panic!("{dead_type:?}: expected one error series: {errors:?}");
         };
         for part in [
             format!(r#"worker_type="{role_label}""#),
@@ -2350,21 +2506,15 @@ async fn a_failed_connect_behind_the_build_is_a_503_charged_once_per_request() {
 
 #[test]
 fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
-    use std::any::Any;
-
     use smg_worker::{
         connection::engine::{EngineConnectError, EngineConnection, EngineConnector, ZmqLink},
-        health::resilience::ResolvedResilience,
-        identity::{
-            basic::WorkerMetadata,
-            error::{WorkerError, WorkerResult},
-        },
+        identity::error::WorkerError,
         test_support::NoEngine,
-        worker::WorkerStatus,
     };
 
     use crate::routers::grpc::backend_client::{
-        tests::connectorless_grpc_worker, BackendConnector, Fronting,
+        tests::{connectorless_grpc_worker, FixedConnectErrorWorker},
+        BackendConnector, Fronting,
     };
 
     #[derive(Debug)]
@@ -2411,90 +2561,6 @@ fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
             .circuit_breaker_config(cb.clone())
             .health_config(no_hc.clone())
     };
-    #[derive(Debug)]
-    struct FixedConnectErrorWorker {
-        inner: Arc<dyn Worker>,
-        make_err: fn(&str) -> WorkerError,
-    }
-
-    #[async_trait::async_trait]
-    impl Worker for FixedConnectErrorWorker {
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-        fn url(&self) -> &str {
-            self.inner.url()
-        }
-        fn api_key(&self) -> Option<&String> {
-            self.inner.api_key()
-        }
-        fn worker_type(&self) -> &WorkerType {
-            self.inner.worker_type()
-        }
-        fn connection_mode(&self) -> &ConnectionMode {
-            self.inner.connection_mode()
-        }
-        fn status(&self) -> WorkerStatus {
-            self.inner.status()
-        }
-        fn set_status(&self, status: WorkerStatus) {
-            self.inner.set_status(status);
-        }
-        fn load(&self) -> usize {
-            self.inner.load()
-        }
-        fn increment_load(&self) {
-            self.inner.increment_load();
-        }
-        fn decrement_load(&self) {
-            self.inner.decrement_load();
-        }
-        fn routing_key_load(&self) -> usize {
-            self.inner.routing_key_load()
-        }
-        fn routing_key_inflight(&self, routing_key: &str) -> usize {
-            self.inner.routing_key_inflight(routing_key)
-        }
-        fn increment_routing_key_load(&self, routing_key: &str) {
-            self.inner.increment_routing_key_load(routing_key);
-        }
-        fn decrement_routing_key_load(&self, routing_key: &str) {
-            self.inner.decrement_routing_key_load(routing_key);
-        }
-        fn processed_requests(&self) -> usize {
-            self.inner.processed_requests()
-        }
-        fn increment_processed(&self) {
-            self.inner.increment_processed();
-        }
-        fn metadata(&self) -> &WorkerMetadata {
-            self.inner.metadata()
-        }
-        fn circuit_breaker_state(&self) -> CircuitState {
-            self.inner.circuit_breaker_state()
-        }
-        fn circuit_breaker_can_execute(&self) -> bool {
-            self.inner.circuit_breaker_can_execute()
-        }
-        fn record_circuit_breaker_outcome(&self, success: bool) {
-            self.inner.record_circuit_breaker_outcome(success);
-        }
-        fn resilience(&self) -> &ResolvedResilience {
-            self.inner.resilience()
-        }
-        fn http_client(&self) -> Arc<reqwest::Client> {
-            self.inner.http_client()
-        }
-        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
-            self.inner.http_client_handle_if_initialized()
-        }
-        async fn check_health_async(&self) -> WorkerResult<()> {
-            self.inner.check_health_async().await
-        }
-        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
-            Err((self.make_err)(self.inner.url()))
-        }
-    }
 
     let cases: [(&str, Arc<dyn Worker>); 8] = [
         (

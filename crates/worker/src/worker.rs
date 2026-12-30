@@ -1257,14 +1257,12 @@ impl std::fmt::Display for GrpcPolicyRefusal {
 
 impl std::error::Error for GrpcPolicyRefusal {}
 
-/// Why a gRPC engine connect did not succeed: either refused locally before any socket was opened
-/// (not the worker's fault) or failed while dialing.
+/// Why a gRPC connect failed: refused by this process, or failed dialing or awaiting the engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineConnectError {
-    /// Refused locally before any dial: invalid address, missing TLS settings, unsupported
-    /// runtime, invalid key, or a host's own pre-dial check.
+    /// Refused by this process (before a dial, or by its send policy after one); never charged.
     NotDialed(String),
-    /// A dial was attempted and failed: connection refused, timeout, TLS handshake, or transport.
+    /// Failed dialing or awaiting the engine (refused socket, timeout, TLS, transport); charged.
     Failed(String),
 }
 
@@ -1277,21 +1275,18 @@ impl EngineConnectError {
         Self::Failed(reason.to_string())
     }
 
-    /// Unwraps an [`EngineConnectError`] carried inside a boxed error, or classifies any other
-    /// error as [`Self::Failed`].
+    /// Unwraps a boxed [`EngineConnectError`], or classifies any other error as [`Self::Failed`].
     pub fn from_boxed(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
-        match error.downcast::<Self>() {
-            Ok(typed) => *typed,
-            Err(other) => Self::Failed(other.to_string()),
-        }
+        error
+            .downcast::<Self>()
+            .map_or_else(|other| Self::Failed(other.to_string()), |typed| *typed)
     }
 }
 
 impl std::fmt::Display for EngineConnectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotDialed(reason) | Self::Failed(reason) => f.write_str(reason),
-        }
+        let (Self::NotDialed(reason) | Self::Failed(reason)) = self;
+        f.write_str(reason)
     }
 }
 

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::{http::StatusCode, response::Response};
+use axum::response::Response;
 use smg_worker::identity::{
     basic::{ConnectionMode, ConnectionModeExt, Worker, WorkerTypeExt},
     error::WorkerError,
@@ -8,7 +8,7 @@ use smg_worker::identity::{
 use tracing::error;
 
 use crate::routers::{
-    common::{attempt_ledger::mark_pending_charge, overload},
+    common::{attempt_ledger::mark_pending_failure, overload},
     error,
     grpc::{
         backend_client::{get_backend_client, BackendClient},
@@ -91,7 +91,7 @@ async fn get_backend_client_from_worker(
                 metrics_labels::ERROR_BACKEND,
             );
             let mut failure = error::service_unavailable(code, "Failed to connect to the worker");
-            mark_pending_charge(&mut failure, worker, StatusCode::BAD_GATEWAY.as_u16());
+            mark_pending_failure(&mut failure, worker);
             failure
         })?
         .ok_or_else(|| {

@@ -21,9 +21,11 @@ pub enum WorkerError {
     #[error("Network error for worker {}: {error}", shown(.url))]
     NetworkError { url: String, error: String },
 
+    /// Failed on the wire; charged against the worker.
     #[error("Connection failed for worker {}: {reason}", shown(.url))]
     ConnectionFailed { url: String, reason: String },
 
+    /// Refused by this process (pre-dial, stale TLS/send policy, or non-gateway); never charged.
     #[error("Connection failed for worker {}: {reason}", shown(.url))]
     ConnectRefused { url: String, reason: String },
 
@@ -52,7 +54,7 @@ fn shown_unranked(url: &str) -> String {
 }
 
 impl WorkerError {
-    /// A connect this process refused before it dialed: not the worker's fault.
+    /// Refused by this process (pre-dial, stale TLS/send policy, or non-gateway); never charged.
     pub fn refused_connect(url: impl Into<String>, reason: impl Into<String>) -> Self {
         Self::ConnectRefused {
             url: url.into(),

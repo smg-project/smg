@@ -1173,7 +1173,7 @@ pub(crate) fn record_sglang_encode_outcome(
             );
         }
         Err(EncodeDispatchFailure::Transport(_) | EncodeDispatchFailure::Quoting { .. }) => {
-            charges.record_outcome(worker, StatusCode::BAD_GATEWAY.as_u16());
+            charges.record_failure(worker);
             Metrics::record_worker_error(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
@@ -1417,9 +1417,16 @@ pub(crate) mod tests {
         stamp_media_code, WorkerMediaFault,
     };
     use smg_worker::{
-        health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
-        identity::basic::{ConnectionMode, WorkerType},
+        health::{
+            circuit_breaker::{CircuitBreakerConfig, CircuitState},
+            resilience::ResolvedResilience,
+        },
+        identity::{
+            basic::{ConnectionMode, WorkerMetadata, WorkerType},
+            error::WorkerResult,
+        },
         test_support::{no_health_check, NoEngine, RefusedAddress},
+        worker::WorkerStatus,
     };
     use tokio::sync::oneshot;
 
@@ -1963,11 +1970,12 @@ pub(crate) mod tests {
                     .await
                     .err()
                     .expect("nothing listens");
-                assert_eq!(
-                    matches!(error, WorkerError::ConnectRefused { .. }),
-                    refused,
-                    "{case}, ask {ask}: {error:?}"
-                );
+                let expected = if refused {
+                    matches!(error, WorkerError::ConnectRefused { .. })
+                } else {
+                    matches!(error, WorkerError::ConnectionFailed { .. })
+                };
+                assert!(expected, "{case}, ask {ask}: {error:?}");
                 let text = error.to_string();
                 let shown = format!("Connection failed for worker {}: ", worker.url());
                 assert!(text.starts_with(&shown), "{case}: {text}");
@@ -1989,33 +1997,194 @@ pub(crate) mod tests {
         );
     }
 
+    #[derive(Debug)]
+    pub(crate) struct FixedConnectErrorWorker {
+        pub(crate) inner: Arc<dyn Worker>,
+        pub(crate) make_err: fn(&str) -> WorkerError,
+    }
+
+    #[async_trait]
+    impl Worker for FixedConnectErrorWorker {
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn url(&self) -> &str {
+            self.inner.url()
+        }
+        fn api_key(&self) -> Option<&String> {
+            self.inner.api_key()
+        }
+        fn worker_type(&self) -> &WorkerType {
+            self.inner.worker_type()
+        }
+        fn connection_mode(&self) -> &ConnectionMode {
+            self.inner.connection_mode()
+        }
+        fn status(&self) -> WorkerStatus {
+            self.inner.status()
+        }
+        fn set_status(&self, status: WorkerStatus) {
+            self.inner.set_status(status);
+        }
+        fn load(&self) -> usize {
+            self.inner.load()
+        }
+        fn increment_load(&self) {
+            self.inner.increment_load();
+        }
+        fn decrement_load(&self) {
+            self.inner.decrement_load();
+        }
+        fn routing_key_load(&self) -> usize {
+            self.inner.routing_key_load()
+        }
+        fn routing_key_inflight(&self, routing_key: &str) -> usize {
+            self.inner.routing_key_inflight(routing_key)
+        }
+        fn increment_routing_key_load(&self, routing_key: &str) {
+            self.inner.increment_routing_key_load(routing_key);
+        }
+        fn decrement_routing_key_load(&self, routing_key: &str) {
+            self.inner.decrement_routing_key_load(routing_key);
+        }
+        fn processed_requests(&self) -> usize {
+            self.inner.processed_requests()
+        }
+        fn increment_processed(&self) {
+            self.inner.increment_processed();
+        }
+        fn metadata(&self) -> &WorkerMetadata {
+            self.inner.metadata()
+        }
+        fn circuit_breaker_state(&self) -> CircuitState {
+            self.inner.circuit_breaker_state()
+        }
+        fn circuit_breaker_can_execute(&self) -> bool {
+            self.inner.circuit_breaker_can_execute()
+        }
+        fn record_circuit_breaker_outcome(&self, success: bool) {
+            self.inner.record_circuit_breaker_outcome(success);
+        }
+        fn resilience(&self) -> &ResolvedResilience {
+            self.inner.resilience()
+        }
+        fn http_client(&self) -> Arc<reqwest::Client> {
+            self.inner.http_client()
+        }
+        fn http_client_handle_if_initialized(&self) -> Option<Arc<reqwest::Client>> {
+            self.inner.http_client_handle_if_initialized()
+        }
+        async fn check_health_async(&self) -> WorkerResult<()> {
+            self.inner.check_health_async().await
+        }
+        async fn engine_connection(&self) -> WorkerResult<Option<Arc<dyn EngineConnection>>> {
+            Err((self.make_err)(self.inner.url()))
+        }
+    }
+
     #[test]
     fn an_encoder_is_charged_for_a_failed_connect_and_not_for_a_refused_one() {
         use smg_worker::test_support::without_runtime_state;
 
-        for (label, scheme, wrap, errors, breaker) in [
-            ("plain", "grpc", false, Some(1), CircuitState::Open),
-            ("wrapped", "grpc", true, Some(1), CircuitState::Open),
-            ("no-tls", "grpcs", false, None, CircuitState::Closed),
-        ] {
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Plain,
+            Wrapped,
+            NoTls,
+            Retryable(&'static [u16]),
+            Cap503,
+            Custom(fn(&str) -> WorkerError),
+        }
+
+        let cases: [(&str, Kind, Option<u64>, CircuitState); 9] = [
+            ("plain", Kind::Plain, Some(2), CircuitState::Open),
+            ("wrapped", Kind::Wrapped, Some(2), CircuitState::Open),
+            ("no-tls", Kind::NoTls, None, CircuitState::Closed),
+            (
+                "retryable-503",
+                Kind::Retryable(&[503]),
+                Some(2),
+                CircuitState::Open,
+            ),
+            (
+                "retryable-502",
+                Kind::Retryable(&[502]),
+                Some(2),
+                CircuitState::Open,
+            ),
+            (
+                "retryable-empty",
+                Kind::Retryable(&[]),
+                Some(2),
+                CircuitState::Open,
+            ),
+            ("cap-503", Kind::Cap503, Some(2), CircuitState::Open),
+            (
+                "operation-failed",
+                Kind::Custom(|url| WorkerError::OperationFailed {
+                    url: url.to_string(),
+                    operation: "Connection".to_string(),
+                    reason: "not a dial failure".to_string(),
+                }),
+                None,
+                CircuitState::Closed,
+            ),
+            (
+                "invalid-config",
+                Kind::Custom(|_| WorkerError::InvalidConfiguration {
+                    message: "bad encoder setup".to_string(),
+                }),
+                None,
+                CircuitState::Closed,
+            ),
+        ];
+
+        for (label, kind, errors, breaker) in cases {
             let rendered = with_encode_metrics_rt(|_| async move {
                 let closed = RefusedAddress::reserve();
+                let scheme = if matches!(kind, Kind::NoTls) {
+                    "grpcs"
+                } else {
+                    "grpc"
+                };
+                let mut resilience = ResolvedResilience::default();
+                match kind {
+                    Kind::Retryable(codes) => {
+                        resilience.retryable_status_codes = codes.iter().copied().collect();
+                    }
+                    Kind::Cap503 => {
+                        resilience.capacity_status_codes = [503].into_iter().collect();
+                    }
+                    Kind::Plain | Kind::Wrapped | Kind::NoTls | Kind::Custom(_) => {}
+                }
                 let inner: Arc<dyn Worker> = Arc::new(
                     BasicWorkerBuilder::new(format!("{scheme}://127.0.0.1:{}", closed.port()))
                         .worker_type(WorkerType::Encode)
                         .connection_mode(ConnectionMode::Grpc)
                         .runtime_type(RuntimeType::Sglang)
-                        .circuit_breaker_config(encode_cb(1, Duration::from_secs(60)))
+                        .resilience(resilience)
+                        .circuit_breaker_config(encode_cb(2, Duration::from_secs(60)))
                         .health_config(no_health_check())
                         .build(),
                 );
-                let worker = if wrap {
-                    without_runtime_state(Arc::clone(&inner))
-                } else {
-                    Arc::clone(&inner)
+                let worker: Arc<dyn Worker> = match kind {
+                    Kind::Wrapped => without_runtime_state(Arc::clone(&inner)),
+                    Kind::Custom(make_err) => Arc::new(FixedConnectErrorWorker {
+                        inner: Arc::clone(&inner),
+                        make_err,
+                    }),
+                    Kind::Plain | Kind::NoTls | Kind::Retryable(_) | Kind::Cap503 => {
+                        Arc::clone(&inner)
+                    }
                 };
                 assert!(send_encode(worker.as_ref(), "first").await.is_err());
-                assert_eq!(inner.circuit_breaker_state(), breaker, "{label}");
+                assert_eq!(
+                    inner.circuit_breaker_state(),
+                    CircuitState::Closed,
+                    "{label} #1"
+                );
+                assert!(send_encode(worker.as_ref(), "second").await.is_err());
+                assert_eq!(inner.circuit_breaker_state(), breaker, "{label} #2");
             });
             let counted = encode_error_count(&rendered, metrics_labels::ERROR_BACKEND);
             assert_eq!(counted, errors, "{label}:\n{rendered}");
@@ -2086,8 +2255,8 @@ pub(crate) mod tests {
             inference_pool::InferencePoolKey,
         };
 
-        let (url, engine) = mock_engine("m").await;
-        let url = url.replacen("http://", "grpc://", 1);
+        let closed = RefusedAddress::reserve();
+        let url = format!("grpc://127.0.0.1:{}", closed.port());
         let pool_key = InferencePoolKey::new("ml", "fronted-pool").unwrap();
         let tls_registry = Arc::new(PoolBackendTlsRegistry::new());
         tls_registry.replace_snapshot(HashMap::new(), HashSet::from([pool_key.clone()]));
@@ -2103,7 +2272,7 @@ pub(crate) mod tests {
         let fronted = connection.downcast_arc::<Fronted>().expect("fronted");
 
         // Revoke plaintext permission after the front is handed out, before `Fronted::make` runs:
-        // `made` must return `ConnectRefused` without recording a failed dial or caching `None`.
+        // `made` must return `ConnectRefused` without dialing the closed address or caching `None`.
         tls_registry.replace_snapshot(HashMap::new(), HashSet::new());
         let err = made(&worker, &fronted)
             .await
@@ -2118,7 +2287,6 @@ pub(crate) mod tests {
             panic!("expected lazy back");
         };
         assert_eq!(failed.count(), 0);
-        engine.abort();
     }
 
     #[tokio::test(start_paused = true)]
