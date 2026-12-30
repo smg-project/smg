@@ -1558,7 +1558,10 @@ impl Router {
                 let method = method.clone();
 
                 let headers = filtered_headers.clone();
-                let client_auth = client_auth.clone();
+                // The caller's credential may be another provider's: a provider gets its own key.
+                let client_auth = client_auth
+                    .clone()
+                    .filter(|_| !RoutingPool::External.matches(worker.as_ref()));
                 let api_key = worker.api_key().cloned();
 
                 async move {
@@ -1601,7 +1604,20 @@ impl Router {
             .collect();
 
         let mut stream = stream::iter(futures).buffer_unordered(32);
-        let mut last_response: Option<Response> = None;
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Rank {
+            NotFound,
+            Failure,
+            Refusal,
+        }
+        // The answers come in any order. A worker that refuses, or that could not be asked or
+        // read, may hold the call, so neither gives way to a 404 of another.
+        let mut fallback: Option<(Rank, Response)> = None;
+        let mut keep = |rank: Rank, response: Response| {
+            if fallback.as_ref().is_none_or(|&(held, _)| rank >= held) {
+                fallback = Some((rank, response));
+            }
+        };
 
         while let Some(result) = stream.next().await {
             match result {
@@ -1624,23 +1640,34 @@ impl Router {
                             *response.headers_mut() = response_headers;
                             response
                         }
-                        Err(refusal) => refusal,
+                        Err(unread) if status.is_success() => unread,
+                        Err(unread) => {
+                            keep(Rank::Failure, unread);
+                            continue;
+                        }
                     };
                     // A 2xx is from the worker that holds the call: it ends the fan-out, even when
                     // its body is over the limit, cut short or timed out.
                     if status.is_success() {
                         return answer;
                     }
-                    last_response = Some(answer);
+                    let rank = if status == StatusCode::NOT_FOUND {
+                        Rank::NotFound
+                    } else {
+                        Rank::Refusal
+                    };
+                    keep(rank, answer);
                 }
                 Err(e) => {
-                    last_response = Some(e);
+                    keep(Rank::Failure, e);
                 }
             }
         }
 
-        last_response
-            .unwrap_or_else(|| error::bad_gateway("no_worker_response", "No worker response"))
+        fallback.map_or_else(
+            || error::bad_gateway("no_worker_response", "No worker response"),
+            |(_, response)| response,
+        )
     }
 
     async fn route_multipart_transcription(
@@ -4944,6 +4971,150 @@ mod tests {
             let response = router.cancel_response(None, &tenant, id).await;
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{id}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_sends_the_callers_credential_to_no_provider_worker() {
+        use std::sync::Mutex;
+
+        use axum::http::{header::AUTHORIZATION, Uri};
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorder = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |uri: Uri, headers: HeaderMap| {
+            let recorder = Arc::clone(&recorder);
+            async move {
+                let sent = headers.get_all(AUTHORIZATION).iter();
+                let sent: Vec<_> = sent.map(|value| value.to_str().unwrap()).collect();
+                recorder.lock().unwrap().push(format!("{uri}: {sent:?}"));
+                if sent.is_empty() {
+                    return StatusCode::UNAUTHORIZED;
+                }
+                // The others say that they do not know the response after the refusal.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                StatusCode::NOT_FOUND
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let worker = |name: &str, runtime: RuntimeType| {
+            BasicWorkerBuilder::new(format!("http://{addr}/{name}"))
+                .worker_type(WorkerType::Regular)
+                .runtime_type(runtime)
+                .health_config(no_health_check())
+        };
+        let router = streaming_router(
+            PolicyConfig::RoundRobin,
+            1024,
+            vec![
+                worker("engine", RuntimeType::Sglang)
+                    .api_key("engine-key")
+                    .build(),
+                worker("keyed", RuntimeType::External)
+                    .api_key("provider-key")
+                    .build(),
+                worker("keyless", RuntimeType::External).build(),
+            ],
+        );
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let caller =
+            HeaderMap::from_iter([(AUTHORIZATION, HeaderValue::from_static("Bearer caller-key"))]);
+
+        for (headers, engine_gets) in [(Some(&caller), "caller-key"), (None, "engine-key")] {
+            let response = router.cancel_response(headers, &tenant, "resp_1").await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            let mut sent = std::mem::take(&mut *seen.lock().unwrap());
+            sent.sort();
+            assert_eq!(
+                sent,
+                [
+                    format!("/engine/v1/responses/resp_1/cancel: [\"Bearer {engine_gets}\"]"),
+                    r#"/keyed/v1/responses/resp_1/cancel: ["Bearer provider-key"]"#.to_owned(),
+                    "/keyless/v1/responses/resp_1/cancel: []".to_owned(),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_no_worker_accepts_answers_a_refusal_then_a_failure_then_a_404() {
+        use axum::http::Uri;
+
+        let refused = RefusedAddress::reserve();
+        // A worker's path says what it answers, and after how many milliseconds.
+        let app = axum::Router::new().fallback(|uri: Uri| async move {
+            let mut path = uri.path().split('/').skip(1);
+            let (answer, wait) = (path.next().unwrap(), path.next().unwrap());
+            tokio::time::sleep(Duration::from_millis(wait.parse().unwrap())).await;
+            // The head and the first byte go out before the cut.
+            let cut = stream::iter([0, 50]).then(|wait| async move {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                let first = (wait == 0).then_some(Bytes::from_static(b"{"));
+                first.ok_or_else(|| std::io::Error::other("cut"))
+            });
+            match answer {
+                "unknown" => StatusCode::NOT_FOUND.into_response(),
+                "refusal" => StatusCode::UNAUTHORIZED.into_response(),
+                "cut" => (StatusCode::NOT_FOUND, Body::from_stream(cut)).into_response(),
+                _ => std::future::pending().await,
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stub server lives for the duration of the test process"
+        )]
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let worker = |path: &str| match path {
+            "closed" => plain_worker(&format!("http://{}", refused.addr())),
+            "silent" => BasicWorkerBuilder::new(format!("http://{addr}/silent/0"))
+                .worker_type(WorkerType::Regular)
+                .health_config(no_health_check())
+                .http_client(client_with_timeout(Duration::from_millis(300)))
+                .build(),
+            _ => plain_worker(&format!("http://{addr}/{path}")),
+        };
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+
+        let mut read = Vec::new();
+        for (first, second) in [
+            ("unknown/0", "cut/200"),
+            ("cut/0", "unknown/200"),
+            ("closed", "unknown/200"),
+            ("refusal/0", "silent"),
+        ] {
+            let workers = vec![worker(first), worker(second)];
+            let router = streaming_router(PolicyConfig::RoundRobin, 1024, workers);
+            let response = router.cancel_response(None, &tenant, "resp_1").await;
+            let code = extract_error_code_from_response(&response).to_owned();
+            read.push((first, second, response.status().as_u16(), code));
+        }
+
+        let of = |first, second, status, code: &str| (first, second, status, code.to_owned());
+        assert_eq!(
+            read,
+            [
+                of("unknown/0", "cut/200", 502, "read_response_body_failed"),
+                of("cut/0", "unknown/200", 502, "read_response_body_failed"),
+                of(
+                    "closed",
+                    "unknown/200",
+                    502,
+                    "call_upstream_connection_failed"
+                ),
+                of("refusal/0", "silent", 401, ""),
+            ]
+        );
     }
 
     #[tokio::test]
