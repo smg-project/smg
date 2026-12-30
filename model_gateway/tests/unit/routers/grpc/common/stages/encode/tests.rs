@@ -833,6 +833,7 @@ mod prepared_input_plan {
             details: vec![None],
             digests: vec![vec![1; 32]],
             deadline: Instant::now() + Duration::from_secs(30),
+            request_deadline: None,
         }
     }
 
@@ -943,6 +944,7 @@ mod prepared_input_plan {
             details: media.iter().map(|(_, _, detail)| *detail).collect(),
             digests: vec![vec![1; 32]],
             deadline: Instant::now() + Duration::from_secs(30),
+            request_deadline: None,
         }
     }
 
@@ -957,12 +959,20 @@ mod prepared_input_plan {
         let mut request = base_gen_request();
         request.mm_inputs = Some(Box::default());
         request.extra_mm_inputs = vec![sglang_proto::MultimodalInputs::default()];
-        let job = prepared_over(media).job(&mut request, &workers).unwrap();
+        let mut plan = prepared_over(media);
+        let original = plan.deadline;
+        plan.limit_deadline(RequestDeadline::after(Duration::from_secs(600)));
+        assert_eq!(plan.deadline, original);
+        assert!(plan.request_deadline.is_none());
+        let limit = RequestDeadline::after(Duration::from_secs(5));
+        plan.limit_deadline(limit);
+        let job = plan.job(&mut request, &workers).unwrap();
+        assert_eq!(job.deadline(), limit.at());
         assert_eq!(request.request_id, "client");
         assert!(request.mm_inputs.is_none() && request.extra_mm_inputs.is_empty());
 
         let mut built = proto::PrefillStart::decode(request.prepared_control.as_slice()).unwrap();
-        assert!((1..=30_000).contains(&built.timeout_ms));
+        assert!((1..=5_000).contains(&built.timeout_ms));
         assert_eq!(job.timeout.as_millis() as u64, built.timeout_ms);
         built.timeout_ms = 1_500;
         let binding = built.binding.as_mut().unwrap();

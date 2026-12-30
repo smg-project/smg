@@ -13,6 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustc_hash::FxHashSet;
 use smg_worker::{identity::basic::Worker, registry::Generation};
 
 use self::{
@@ -333,6 +334,16 @@ fn decided_counted<'a, G: Generation>(
         decided_itself(engine, link, objects, &request, named)
     } else {
         own(engine, &request, named)
+    }
+}
+
+#[cold]
+const fn unplaced_given_up() -> Unplaced {
+    Unplaced::Shed {
+        reason: ShedReason::NoEndpoints,
+        emptied_by: "",
+        retry_after_secs: 0,
+        side: None,
     }
 }
 
@@ -662,13 +673,19 @@ fn tried_rows<'l, G: Generation>(
             Some(objects.standing(&object)?.row)
         })
     };
+    let mut seen: Option<FxHashSet<WorkerId>> = (tried.len() > 8)
+        .then(|| FxHashSet::with_capacity_and_hasher(tried.len(), Default::default()));
     for list in lists {
         for &id in tried {
             let Some(worker) = list.cell.worker_by_id(list.workers, id) else {
                 continue;
             };
             if let Some(row) = row_of(worker) {
-                if !rows.contains(&row) {
+                let fresh = match seen.as_mut() {
+                    Some(seen) => seen.insert(row),
+                    None => !rows.contains(&row),
+                };
+                if fresh {
                     rows.push(row);
                 }
             }
@@ -741,9 +758,45 @@ impl<G: Generation> Asked<'_, G> {
         )
     }
 
+    /// Whether this unanswered ask holds a retained in-flight controller request.
+    #[must_use]
+    pub fn has_kept(&self) -> bool {
+        matches!(&self.answer, Err((_, Some(_))))
+    }
+
+    /// File an unanswered ask into a hold ticket without executing any local fallback decision.
+    /// When the ask cannot be held, any stated ticket is released before returning `None`.
+    pub fn hold_without_fallback(self, request: &PlaceRequest<'_>) -> Option<Unplaced> {
+        let Self {
+            engine,
+            link,
+            answer,
+            asks,
+            ..
+        } = self;
+        let Err((cause, first)) = answer else {
+            return None;
+        };
+        let held = asks_again(cause.as_ref(), asks).and_then(|again| {
+            if let Some(stated) = request.ticket {
+                engine.asked_kept(stated.id, again).map(Unplaced::Held)
+            } else if engine.holds_own() {
+                engine.asked_own(link, request, again, first)
+            } else {
+                None
+            }
+        });
+        if held.is_none() {
+            if let Some(stated) = request.ticket {
+                engine.given_up(stated.id);
+            }
+        }
+        held
+    }
+
     /// Places `request` by the controller's answer, restated against the current lists.
     pub fn place<'a>(self, request: &PlaceRequest<'a>) -> Result<Placement<'a>, Unplaced> {
-        self.placed(request, &mut None)
+        self.placed::<true>(request, &mut None)
     }
 
     /// [`Self::place`], also saying why the controller's pick was given up when it was.
@@ -752,11 +805,23 @@ impl<G: Generation> Asked<'_, G> {
         request: &PlaceRequest<'a>,
     ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
         let mut gave_up = None;
-        let placed = self.placed(request, &mut gave_up);
+        let placed = self.placed::<true>(request, &mut gave_up);
         (placed, gave_up)
     }
 
-    fn placed<'a>(
+    /// Like [`Self::place_saying`], without local fallback when given up or unanswered.
+    /// Check [`Self::by_host`] first: an unanswered or skipped ask ends any stated ticket,
+    /// leaves `GivenUp` as `None`, and returns a placeholder `Unplaced::Shed`.
+    pub fn place_saying_without_fallback<'a>(
+        self,
+        request: &PlaceRequest<'a>,
+    ) -> (Result<Placement<'a>, Unplaced>, Option<GivenUp>) {
+        let mut gave_up = None;
+        let placed = self.placed::<false>(request, &mut gave_up);
+        (placed, gave_up)
+    }
+
+    fn placed<'a, const FALLBACK: bool>(
         self,
         request: &PlaceRequest<'a>,
         gave_up: &mut Option<GivenUp>,
@@ -774,6 +839,12 @@ impl<G: Generation> Asked<'_, G> {
         let (mut held, beside) = match answer {
             Ok(answered) => answered,
             Err((cause, first)) => {
+                if !FALLBACK {
+                    if let Some(stated) = request.ticket {
+                        engine.given_up(stated.id);
+                    }
+                    return Err(unplaced_given_up());
+                }
                 let engines = |stated: Ticket| tickets::engines(stated.id);
                 // The host may ask a controller without ever reading its specs.
                 engine.asks_a_controller();
@@ -817,14 +888,24 @@ impl<G: Generation> Asked<'_, G> {
         let mut counted = None;
         if let Some(stated) = request.ticket {
             if !matches!(held.decision(), Decision::Queue(_)) {
-                counted = engine.asked_decided(stated);
+                if FALLBACK {
+                    counted = engine.asked_decided(stated);
+                } else {
+                    engine.end_no_fallback_ticket(stated);
+                }
+            } else if !FALLBACK && tickets::engines(stated.id) {
+                engine.given_up(stated.id);
             }
         }
         // Use one clock read for both the deadline check and any release it dates.
         let read = held.lease().map(|leased| (leased.due, Instant::now()));
         if let Some((_, now)) = read.filter(|(due, now)| due <= now) {
             held.released(ReleaseReason::Abandoned, now);
-            let late = (true, ByHost::from(*gave_up.insert(GivenUp::PastDeadline)));
+            let why = *gave_up.insert(GivenUp::PastDeadline);
+            if !FALLBACK {
+                return Err(unplaced_given_up());
+            }
+            let late = (true, ByHost::from(why));
             return decided_behind(engine, link, objects, request, &named, counted, late);
         }
         let no_item = |taken| (taken, Encoders::default());
@@ -887,13 +968,20 @@ impl<G: Generation> Asked<'_, G> {
                 engine.asked_declined(link, request.ticket, queue);
             }
             *gave_up = picks.then_some(GivenUp::NoTargetHeld);
+            if !FALLBACK {
+                return Err(unplaced_given_up());
+            }
             let unheld = (picks, ByHost::NoTargetHeld);
             return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
         held.hosted_by(engine);
         let lifted = held.decision().trace().lifted;
         let Some(mut placement) = Placement::linked(held, index, worker, decode) else {
-            let unheld = (true, ByHost::from(*gave_up.insert(GivenUp::NoTargetHeld)));
+            let why = *gave_up.insert(GivenUp::NoTargetHeld);
+            if !FALLBACK {
+                return Err(unplaced_given_up());
+            }
+            let unheld = (true, ByHost::from(why));
             return decided_behind(engine, link, objects, request, &named, counted, unheld);
         };
         request.note_lifted(lifted);
@@ -957,7 +1045,7 @@ impl<G> fmt::Debug for DecodeAsked<'_, G> {
 
 impl<G> Drop for DecodeAsked<'_, G> {
     fn drop(&mut self) {
-        if let (Some(DecodeAnswer::Picked(_)), Some((link, lease))) = (&self.answer, &self.over) {
+        if let (Some(DecodeAnswer::Picked(..)), Some((link, lease))) = (&self.answer, &self.over) {
             let released = Said::Released(Some(Side::Decode), ReleaseReason::Abandoned);
             link.queue_frame(wire::frame(*lease, Side::Decode, released));
         }

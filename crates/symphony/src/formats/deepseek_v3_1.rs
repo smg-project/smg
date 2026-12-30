@@ -596,10 +596,10 @@ mod tests {
     fn a_forced_call_is_the_block_holding_the_name_the_separator_and_the_tools_schema() {
         // A named function on a prompt with the thought closed (chat mode), for an engine that
         // starts the grammar after its reasoning parser has seen the thought's close: the block
-        // at once, entered from the turn's own state or right after `</think>`, holding the one
-        // call as the template writes it (the call's opener, the tool's name, `<｜tool▁sep｜>`,
-        // the arguments the tool's schema accepts, the call's close), closed by the block's close,
-        // and nothing after it.
+        // at once, entered from the turn's own state alone (a second `</think>` reads as content),
+        // holding the one call as the template writes it (the call's opener, the tool's name,
+        // `<｜tool▁sep｜>`, the arguments the tool's schema accepts, the call's close), closed by
+        // the block's close, and nothing after it.
         let got = payload(
             &[forecast()],
             forced(false, true, GrammarStart::AfterReasoning),
@@ -618,11 +618,8 @@ mod tests {
             got,
             value!({"format": {
                 "type": "triggered_tags",
-                "triggers": ["<｜tool▁calls▁begin｜>", "</think>"],
-                "tags": [
-                    tag("<｜tool▁calls▁begin｜>"),
-                    tag("</think><｜tool▁calls▁begin｜>"),
-                ],
+                "triggers": ["<｜tool▁calls▁begin｜>"],
+                "tags": [tag("<｜tool▁calls▁begin｜>")],
                 "at_least_one": true,
                 "stop_after_first": true,
             }})
@@ -630,18 +627,13 @@ mod tests {
         // `required` with parallel calls allowed: one or more calls to any of the tools, nothing
         // between them, the block closed after the last, and more blocks may follow back to
         // back. The layout says what stands between two calls, so the tag takes the blocks
-        // alone: it has no trigger, and no words stand after a block. The thought's close may
-        // stand once, before the first block; a later block opens by the block's opener alone.
+        // alone: it has no trigger, and no words stand after a block.
         let got = payload(
             &[forecast(), artworks()],
             forced(false, false, GrammarStart::AfterReasoning),
         )
         .expect("a tag");
-        assert_eq!(
-            got["format"]["elements"][0],
-            value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
-        );
-        let format = &got["format"]["elements"][1];
+        let format = &got["format"];
         assert_eq!(format["type"], "tags_with_separator");
         assert_eq!(format["separator"], "");
         assert_eq!(format["at_least_one"], true);
@@ -695,21 +687,18 @@ mod tests {
     #[test]
     fn the_prompts_open_thought_leads_the_tag_by_where_the_engine_starts() {
         // Thinking mode: the prompt ends in `<think>`. After the gate of the engine's reasoning
-        // parser, which has read the thought and its close, the block comes at once, the same tag
-        // as with the thought closed; from the first token, the thought's text, which writes none
+        // parser, which has read the thought and its close, the block comes at once, by its
+        // opener or `</think>` first; from the first token, the thought's text, which writes none
         // of the table's terminals nor the separator, ends at `</think>` and the block follows;
         // where the engine does not say, free text that may close the thought comes first.
-        let closed = payload(
+        let gated = payload(
             &[forecast()],
-            forced(false, true, GrammarStart::AfterReasoning),
+            forced(true, true, GrammarStart::AfterReasoning),
         )
         .expect("a tag");
         assert_eq!(
-            payload(
-                &[forecast()],
-                forced(true, true, GrammarStart::AfterReasoning)
-            ),
-            Some(closed.clone())
+            gated["format"]["triggers"],
+            value!(["<｜tool▁calls▁begin｜>", "</think>"])
         );
         let first =
             payload(&[forecast()], forced(true, true, GrammarStart::FirstToken)).expect("a tag");
@@ -723,15 +712,20 @@ mod tests {
                 "<｜tool▁call▁begin｜>", "<｜tool▁call▁end｜>",
             ]}, "end": "</think>"})
         );
-        // The lead writes the close, so the block behind it opens from its opener alone: the way
-        // in that writes the close first gives it up there.
-        let mut block = closed["format"].clone();
+        // The lead writes the close, so the block behind it opens from its opener alone, as on a
+        // prompt with the thought closed: the way in that writes the close first gives it up there.
+        let mut block = gated["format"].clone();
         block["triggers"] = value!(["<｜tool▁calls▁begin｜>"]);
         block["tags"]
             .as_array_mut()
             .expect("the ways in")
             .truncate(1);
         assert_eq!(first["format"]["elements"][1], block);
+        let closed = payload(
+            &[forecast()],
+            forced(false, true, GrammarStart::AfterReasoning),
+        );
+        assert_eq!(closed, Some(value!({"format": block})));
         let unknown =
             payload(&[forecast()], forced(true, true, GrammarStart::Unknown)).expect("a tag");
         // The call is owed: the text cannot write the close, which follows it once or not at all.
