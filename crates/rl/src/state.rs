@@ -1,12 +1,13 @@
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
 use futures::future::BoxFuture;
-use tokio::{runtime::Handle, task::JoinHandle};
 
 use crate::{config::RlConfig, view::RlWorkerView};
 
 pub type CacheFlushHook = Arc<dyn Fn(Vec<String>) -> BoxFuture<'static, ()> + Send + Sync>;
-pub(crate) type FlushKey = (String, Option<String>);
 
 pub struct RlState {
     pub(crate) view: Arc<dyn RlWorkerView>,
@@ -29,22 +30,18 @@ impl RlState {
         self.flush_hook.set(hook).is_ok()
     }
 
-    /// Spawns on the runtime so a late caller cancel cannot skip clearing emptied caches.
-    pub(crate) fn spawn_flush(&self, keys: Vec<FlushKey>) -> Option<JoinHandle<()>> {
-        let hook = (!keys.is_empty()).then(|| self.flush_hook.get())??;
-        let (hook, view) = (Arc::clone(hook), Arc::clone(&self.view));
-        Some(Handle::try_current().ok()?.spawn(async move {
-            use std::collections::HashSet;
-            let dp: HashSet<_> = keys.iter().filter_map(|(_, b)| b.as_deref()).collect();
-            let mut urls: HashSet<_> = keys.iter().map(|(u, _)| u.clone()).collect();
-            if !dp.is_empty() {
-                urls.extend(
-                    view.list().into_iter().filter_map(|w| {
-                        (w.is_dp_aware && dp.contains(&*w.base_url)).then_some(w.url)
-                    }),
-                );
-            }
-            hook(urls.into_iter().collect()).await;
-        }))
+    pub(crate) async fn notify_flush(&self, keys: Vec<(String, Option<String>)>) {
+        let Some(hook) = (!keys.is_empty()).then(|| self.flush_hook.get()).flatten() else {
+            return;
+        };
+        let mut urls: HashSet<_> = keys.iter().map(|(u, _)| u.clone()).collect();
+        for base in keys
+            .iter()
+            .filter_map(|(_, b)| b.as_deref())
+            .collect::<HashSet<_>>()
+        {
+            urls.extend(self.view.dp_rank_urls(base));
+        }
+        hook(urls.into_iter().collect()).await;
     }
 }

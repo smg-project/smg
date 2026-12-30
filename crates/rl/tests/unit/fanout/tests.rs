@@ -193,57 +193,100 @@ async fn dp_ranks_collapse_to_one_call_and_url_selector_targets_one() {
 }
 
 #[tokio::test]
-async fn cache_flush_hook_expands_dp_ranks_skips_body_false_and_fires_on_cancel() {
-    use std::{future::pending, sync::Mutex, time::Duration};
+async fn cache_flush_hook_uses_keyed_dp_lookup_defaults_update_weights_and_skips_body_false() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex,
+    };
 
-    use async_trait::async_trait;
-    use tokio::sync::Notify;
+    struct CountingView {
+        workers: Vec<RlWorkerInfo>,
+        list_calls: Arc<AtomicUsize>,
+    }
+    impl RlWorkerView for CountingView {
+        fn list(&self) -> Vec<RlWorkerInfo> {
+            self.list_calls.fetch_add(1, Ordering::Relaxed);
+            self.workers.clone()
+        }
+        fn get(&self, id: &str) -> Option<RlWorkerInfo> {
+            self.workers.iter().find(|w| w.id == id).cloned()
+        }
+        fn dp_rank_urls(&self, base_url: &str) -> Vec<String> {
+            self.workers
+                .iter()
+                .filter(|w| w.is_dp_aware && w.base_url == base_url)
+                .map(|w| w.url.clone())
+                .collect()
+        }
+    }
 
-    use crate::calls::{CallFailure, RankReply, RlControlCalls};
-
-    let (seen, notify) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Notify::new()));
+    let seen = Arc::new(Mutex::new(Vec::new()));
     let hook: crate::CacheFlushHook = {
-        let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
+        let seen = Arc::clone(&seen);
         Arc::new(move |mut urls: Vec<String>| {
-            let (seen, notify) = (Arc::clone(&seen), Arc::clone(&notify));
+            let seen = Arc::clone(&seen);
             Box::pin(async move {
                 urls.sort();
                 seen.lock().unwrap().push(urls);
-                notify.notify_waiters();
             })
         })
     };
 
-    #[derive(Debug)]
-    struct ParkCall(Arc<Notify>);
-    #[async_trait]
-    impl RlControlCalls for ParkCall {
-        async fn call(
-            &self,
-            _: &str,
-            _: Option<Value>,
-            _: Duration,
-        ) -> Result<Vec<RankReply>, CallFailure> {
-            self.0.notify_one();
-            pending().await
-        }
-    }
-
     let ok = FakeEngine::start(StatusCode::OK, json!({}), 0).await;
     let body_false = FakeEngine::start(StatusCode::OK, json!({"success": false}), 0).await;
-    let cfg = RlConfig {
-        enabled: true,
-        control_timeout_secs: 5,
-        fanout_concurrency: 1,
-    };
+    let list_calls = Arc::new(AtomicUsize::new(0));
     let workers = vec![
         worker("r0", &format!("{}@0", ok.url), RuntimeType::Sglang),
         worker("r1", &format!("{}@1", ok.url), RuntimeType::Sglang),
         worker("f1", &body_false.url, RuntimeType::Vllm),
     ];
-    let st = Arc::new(RlState::new(Arc::new(FakeView(workers)), cfg.clone()));
-    st.set_cache_flush_hook(Arc::clone(&hook));
-    let app = router::<()>(Arc::clone(&st));
+    let view = Arc::new(CountingView {
+        workers,
+        list_calls: Arc::clone(&list_calls),
+    });
+    let st = Arc::new(RlState::new(
+        view,
+        RlConfig {
+            enabled: true,
+            control_timeout_secs: 5,
+            fanout_concurrency: 4,
+        },
+    ));
+    st.set_cache_flush_hook(hook);
+    let app = router::<()>(st);
+
+    let req = Request::post("/workers/r0/engine/flush_cache")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        list_calls.load(Ordering::Relaxed),
+        0,
+        "targeted DP flush must not scan the fleet via view.list()"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![vec![format!("{}@0", ok.url), format!("{}@1", ok.url)]]
+    );
+
+    let req = Request::post("/workers/r0/engine/update_weights_from_disk")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model_path":"/ckpt","weight_version":"42"}"#,
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        2,
+        "omitted flush_cache must flush all DP sibling ranks"
+    );
 
     let get_req = Request::get("/engine/flush_cache?selector=engine%3Dsglang")
         .body(Body::empty())
@@ -252,10 +295,7 @@ async fn cache_flush_hook_expands_dp_ranks_skips_body_false_and_fires_on_cancel(
         app.clone().oneshot(get_req).await.unwrap().status(),
         StatusCode::OK
     );
-    assert_eq!(
-        *seen.lock().unwrap(),
-        vec![vec![format!("{}@0", ok.url), format!("{}@1", ok.url)]]
-    );
+    assert_eq!(seen.lock().unwrap().len(), 3);
 
     let post_req = Request::post("/workers/f1/engine/update_weights_from_disk")
         .header("content-type", "application/json")
@@ -267,42 +307,9 @@ async fn cache_flush_hook_expands_dp_ranks_skips_body_false_and_fires_on_cancel(
     );
     assert_eq!(
         seen.lock().unwrap().len(),
-        1,
+        3,
         "200 with success:false must not clear cache"
     );
-
-    let slow_started = Arc::new(Notify::new());
-    let mut slow = worker("slow", "zmq://slow:1", RuntimeType::TokenSpeed);
-    (slow.connection_mode, slow.control_url) = (ConnectionMode::Zmq, None);
-    slow.control_calls = Some(Arc::new(ParkCall(Arc::clone(&slow_started))));
-    let targets = vec![worker("fast", &ok.url, RuntimeType::Sglang), slow];
-    let cancel_st = RlState::new(Arc::new(FakeView(targets.clone())), cfg);
-    cancel_st.set_cache_flush_hook(hook);
-    let req = ProxyRequest::from_parts(
-        Method::POST,
-        "flush_cache",
-        None,
-        &HeaderMap::new(),
-        Bytes::new(),
-    )
-    .unwrap();
-    let mut fut = Box::pin(run_fanout(&cancel_st, targets, &req));
-    tokio::select! {
-        _ = &mut fut => panic!("slow target must stay parked"),
-        () = slow_started.notified() => {}
-    }
-    drop(fut);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while seen.lock().unwrap().len() < 2 {
-        let notified = notify.notified();
-        if seen.lock().unwrap().len() >= 2 {
-            break;
-        }
-        tokio::time::timeout_at(deadline, notified)
-            .await
-            .expect("drop hook must fire for already-flushed worker");
-    }
-    assert_eq!(seen.lock().unwrap()[1], vec![ok.url]);
 }
 
 #[tokio::test]

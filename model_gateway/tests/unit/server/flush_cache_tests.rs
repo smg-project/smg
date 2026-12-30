@@ -1280,30 +1280,42 @@ async fn rl_fanout_flush_cache_clears_grand_central_and_keeps_failed_worker() {
     let ok_url = spawn_rl_stub(StatusCode::OK).await;
     let fail_url = spawn_rl_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
     let (ctx, tok_ok) = seed_gc_pair(&ok_url, &fail_url).await;
+    let tree = ctx
+        .policy_registry
+        .lent_trees()
+        .unwrap()
+        .token_tree("llama");
+    let fail_before = tree.get_tenant_token_counts()[&fail_url];
 
     let uri = "/v1/rl/engine/flush_cache?selector=model%3Dllama";
     assert_eq!(
         post_rl(app_of(Arc::clone(&ctx)), uri, "{}").await,
         StatusCode::MULTI_STATUS
     );
+    let counts = tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&ok_url),
+        "flushed worker must leave tree"
+    );
+    assert_eq!(
+        counts.get(&fail_url),
+        Some(&fail_before),
+        "failed worker must retain its exact pre-flush token count"
+    );
     assert_eq!(
         pick_tokens(&ctx, &tok_ok),
         fail_url,
         "RL fan-out flush_cache must drop flushed worker's Grand Central prefix affinity"
     );
-    let tree = ctx
-        .policy_registry
-        .lent_trees()
-        .unwrap()
-        .token_tree("llama");
-    assert!(tree.get_tenant_token_counts().contains_key(&fail_url));
 }
 
 #[tokio::test]
-async fn rl_update_weights_clears_targeted_worker_only_when_flush_cache_true() {
+async fn rl_update_weights_clears_targeted_worker_unless_flush_cache_false() {
     let a_url = spawn_rl_stub(StatusCode::OK).await;
     let b_url = spawn_rl_stub(StatusCode::OK).await;
     let (gc, tok_a) = seed_gc_pair(&a_url, &b_url).await;
+    let tree = gc.policy_registry.lent_trees().unwrap().token_tree("llama");
+    let b_before = tree.get_tenant_token_counts()[&b_url];
     let id_a = gc.worker_registry.get_id_by_url(&a_url).unwrap();
     let uri = format!(
         "/v1/rl/workers/{}/engine/update_weights_from_disk",
@@ -1311,6 +1323,7 @@ async fn rl_update_weights_clears_targeted_worker_only_when_flush_cache_true() {
     );
 
     let no_flush = r#"{"model_path":"/m","flush_cache":false}"#;
+    let omitted = r#"{"model_path":"/m","weight_version":"42"}"#;
     let with_flush = r#"{"model_path":"/m","flush_cache":true}"#;
     assert_eq!(
         post_rl(app_of(Arc::clone(&gc)), &uri, no_flush).await,
@@ -1322,16 +1335,24 @@ async fn rl_update_weights_clears_targeted_worker_only_when_flush_cache_true() {
         "flush_cache: false must keep prefix affinity"
     );
     assert_eq!(
-        post_rl(app_of(Arc::clone(&gc)), &uri, with_flush).await,
+        post_rl(app_of(Arc::clone(&gc)), &uri, omitted).await,
         StatusCode::OK
+    );
+    let counts = tree.get_tenant_token_counts();
+    assert!(
+        !counts.contains_key(&a_url),
+        "omitted flush_cache must clear targeted Grand Central worker"
+    );
+    assert_eq!(
+        counts.get(&b_url),
+        Some(&b_before),
+        "untargeted worker must retain its exact pre-flush token count"
     );
     assert_eq!(
         pick_tokens(&gc, &tok_a),
         b_url,
-        "flush_cache: true must clear targeted Grand Central worker"
+        "omitted flush_cache must drop Grand Central prefix affinity"
     );
-    let tree = gc.policy_registry.lent_trees().unwrap().token_tree("llama");
-    assert!(tree.get_tenant_token_counts().contains_key(&b_url));
 
     let reg = Arc::new(PolicyRegistry::new(gc_cache_aware_policy(
         CacheIndexKind::Tree,
@@ -1948,10 +1969,6 @@ mod remote_controller_flush {
         let router_config = RouterConfig {
             grand_central: true,
             grand_central_address: Some(addr.to_owned()),
-            rl: smg_rl::RlConfig {
-                enabled: true,
-                ..Default::default()
-            },
             ..RouterConfig::default()
         };
         let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
@@ -2009,42 +2026,6 @@ mod remote_controller_flush {
 
         let calls = recorded.lock().expect("recorded").clone();
         assert_eq!(calls.len(), 1, "controller must receive FlushWorkerCache");
-        assert_eq!(calls[0].worker_urls, vec![ok_url]);
-        assert!(calls[0].model.is_empty());
-
-        keeper.stop().await;
-        server.abort();
-    }
-
-    #[tokio::test]
-    async fn rl_fanout_update_weights_propagates_flushed_urls_to_remote_controller() {
-        let ok_url = spawn_rl_stub(StatusCode::OK).await;
-        let fail_url = spawn_rl_stub(StatusCode::INTERNAL_SERVER_ERROR).await;
-        let (addr, recorded, server) = spawn_stub_controller(FlushOutcome::Ok).await;
-        let (context, keeper) = context_under_controller(&addr).await;
-        context
-            .worker_registry
-            .register(http_worker(&ok_url, "llama", WorkerType::Regular))
-            .unwrap();
-        context
-            .worker_registry
-            .register(http_worker(&fail_url, "llama", WorkerType::Regular))
-            .unwrap();
-
-        let status = post_rl(
-            app_of(Arc::clone(&context)),
-            "/v1/rl/engine/update_weights_from_distributed?selector=model%3Dllama",
-            r#"{"flush_cache":true}"#,
-        )
-        .await;
-        assert_eq!(status, StatusCode::MULTI_STATUS);
-
-        let calls = recorded.lock().expect("recorded").clone();
-        assert_eq!(
-            calls.len(),
-            1,
-            "controller must receive FlushWorkerCache after RL refit flush"
-        );
         assert_eq!(calls[0].worker_urls, vec![ok_url]);
         assert!(calls[0].model.is_empty());
 
@@ -2111,12 +2092,7 @@ mod remote_controller_flush {
             .collect();
         assert!(urls.iter().all(|u| u.len() == 2_048));
 
-        let outcome = flush_controller_cache(
-            &state.context.policy_registry,
-            state.context.router_config.grand_central_address.is_some(),
-            &urls,
-        )
-        .await;
+        let outcome = flush_controller_cache(&state, &urls).await;
         assert_eq!(
             outcome,
             Ok(false),

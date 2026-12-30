@@ -137,12 +137,19 @@ fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
         && selected.control_dial_url == live.control_dial_url
 }
 
+#[derive(serde::Deserialize)]
+struct FlushFlag {
+    flush_cache: Option<bool>,
+}
+
 pub(crate) fn flushes_cache(req: &ProxyRequest) -> bool {
     req.path == "flush_cache"
         || (req.method == Method::POST
             && req.path.starts_with("update_weights_")
             && !req.path.contains('/')
-            && serde_json::from_slice::<Value>(&req.body).is_ok_and(|v| v["flush_cache"] == true))
+            && (req.body.is_empty()
+                || serde_json::from_slice::<FlushFlag>(&req.body)
+                    .is_ok_and(|f| f.flush_cache != Some(false))))
 }
 
 /// Send `req` to `worker`. `Err` only for transport failures; an upstream
@@ -155,9 +162,7 @@ pub async fn call_worker(
     let outcome = call_worker_matching(state, worker, req, None).await?;
     if flushes_cache(req) && outcome.is_success() && outcome.body["success"] != false {
         let dp = worker.is_dp_aware.then(|| worker.base_url.clone());
-        if let Some(task) = state.spawn_flush(vec![(worker.url.clone(), dp)]) {
-            let _ = task.await;
-        }
+        state.notify_flush(vec![(worker.url.clone(), dp)]).await;
     }
     Ok(outcome)
 }
