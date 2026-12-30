@@ -8829,3 +8829,7 @@ mod classic_sticky_rank_rows;
 #[cfg(test)]
 #[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/batch_decode_sent.rs"]
 mod batch_decode_sent;
+
+#[cfg(test)]
+#[path = "../../../../../tests/unit/routers/grpc/common/stages/request_execution/plain_generate_rank.rs"]
+mod plain_generate_rank;
