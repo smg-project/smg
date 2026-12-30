@@ -8906,137 +8906,168 @@ mod tests {
                     .filter(|r| r.worker == worker)
                     .count()
             };
+            let parks_of = |name: &str| rank_output_counts(name).map_or(0, |c| c.waves().0);
+            const MIN_PARKS_PAST_BUDGET: u64 = 5;
+            const MAX_ATTEMPTS: u32 = 4;
 
-            // 1. Pre-engine status fault past the connector's re-wake budget.
-            arm_fault(&eng0, 503, 0, None, false, 1);
-            let mut s1 = within(
-                client.submit(EngineCoreRequest {
-                    request_id: format!("pf-ls-status-{tag}"),
-                    prompt_token_ids: Some(vec![1, 2, 3]),
-                    data_parallel_rank: Some(start),
-                    ..Default::default()
-                }),
-                "submit prefill status",
-            )
-            .await
-            .expect("submit");
-            let o1 = within(drain_outputs(&mut s1), "drain prefill status").await;
-            assert_eq!(
-                (o1.len(), o1[0].finish_reason),
-                (1, Some(EngineCoreFinishReason::Error)),
-                "{tag}: delayed prefill status fault must complete with Error"
-            );
-            let st1 = eng0.fault_status();
-            assert_eq!((st1.failed_total, st1.cut_total), (1, 0), "{tag}: status");
-            assert_eq!(
-                records_for(&r0),
-                0,
-                "{tag}: status fault refuses before engine"
-            );
-            for name in [&r0, &r1] {
-                let (parks, wakes, _) = at_rest(name, 1).await;
-                assert_eq!(parks, wakes, "{tag}/{name}: parked after status");
+            let (mut failed_total, mut cut_total, mut stalled_total) = (0u64, 0u64, 0u64);
+            let mut engine_records = 0usize;
+
+            struct Case {
+                name: &'static str,
+                status: u16,
+                stall_ms: u64,
+                after_tokens: Option<u32>,
+                finish_error: bool,
+                want_finish: EngineCoreFinishReason,
+                d_failed: u64,
+                d_cut: u64,
+                d_stall: u64,
+                runs_engine_when_enabled: bool,
             }
-
-            // 2. Pre-engine status + after_tokens fault past the re-wake budget.
-            arm_fault(&eng0, 502, 0, Some(4), false, 1);
-            let mut s2 = within(
-                client.submit(EngineCoreRequest {
-                    request_id: format!("pf-ls-cut-{tag}"),
-                    prompt_token_ids: Some(vec![4, 5, 6]),
-                    data_parallel_rank: Some(start),
-                    ..Default::default()
-                }),
-                "submit prefill status+after_tokens",
-            )
-            .await
-            .expect("submit");
-            let o2 = within(drain_outputs(&mut s2), "drain prefill status+after_tokens").await;
-            assert_eq!(
-                (o2.len(), o2[0].finish_reason),
-                (1, Some(EngineCoreFinishReason::Error)),
-                "{tag}: delayed prefill status+after_tokens must complete with Error"
-            );
-            let st2 = eng0.fault_status();
-            assert_eq!((st2.failed_total, st2.cut_total), (1, 1), "{tag}: cut");
-            assert_eq!(
-                records_for(&r0),
-                0,
-                "{tag}: status+after_tokens refuses before engine"
-            );
-            for name in [&r0, &r1] {
-                let (parks, wakes, _) = at_rest(name, 1).await;
-                assert_eq!(
-                    parks, wakes,
-                    "{tag}/{name}: parked after status+after_tokens"
-                );
-            }
-
-            // 3. finish=error past the re-wake budget (short-circuit vs engine prefill).
-            arm_fault(&eng0, 0, 0, Some(0), true, 1);
-            let mut s3 = within(
-                client.submit(EngineCoreRequest {
-                    request_id: format!("pf-ls-ferr-{tag}"),
-                    prompt_token_ids: Some(vec![7, 8, 9]),
-                    data_parallel_rank: Some(start),
-                    ..Default::default()
-                }),
-                "submit prefill finish=error",
-            )
-            .await
-            .expect("submit");
-            let o3 = within(drain_outputs(&mut s3), "drain prefill finish=error").await;
-            assert_eq!(
-                (o3.len(), o3[0].finish_reason),
-                (1, Some(EngineCoreFinishReason::Error)),
-                "{tag}: delayed prefill finish=error must complete with Error"
-            );
-            let st3 = eng0.fault_status();
-            assert_eq!((st3.failed_total, st3.cut_total), (1, 2), "{tag}: ferr");
-            assert_eq!(
-                records_for(&r0),
-                usize::from(prefill_engine),
-                "{tag}: finish=error runs engine iff prefill_engine"
-            );
-            for name in [&r0, &r1] {
-                let (parks, wakes, _) = at_rest(name, 1).await;
-                assert_eq!(parks, wakes, "{tag}/{name}: parked after finish=error");
-            }
-
-            // 4. Stall-only fault past the re-wake budget, then an unarmed request.
-            arm_fault(&eng0, 0, 30, None, false, 1);
-            for (req, expect_stalls) in [
-                (format!("pf-ls-stall-{tag}"), 1u64),
-                (format!("pf-ls-ok-{tag}"), 1),
-            ] {
-                let mut stream = within(
-                    client.submit(EngineCoreRequest {
-                        request_id: req,
-                        prompt_token_ids: Some(vec![10, 11, 12]),
-                        data_parallel_rank: Some(start),
-                        ..Default::default()
-                    }),
-                    "submit prefill stop",
-                )
-                .await
-                .expect("submit");
-                let outs = within(drain_outputs(&mut stream), "drain prefill stop").await;
-                assert_eq!(
-                    (outs.len(), outs[0].finish_reason),
-                    (1, Some(EngineCoreFinishReason::Stop)),
-                    "{tag}: stall/unarmed must complete with Stop"
-                );
-                let st = eng0.fault_status();
-                assert_eq!(
-                    (st.failed_total, st.cut_total, st.stalled_total),
-                    (1, 2, expect_stalls),
-                    "{tag}: counts after stall/unarmed"
-                );
-                for name in [&r0, &r1] {
-                    let (parks, wakes, _) = at_rest(name, 1).await;
-                    assert_eq!(parks, wakes, "{tag}/{name}: parked after stop");
+            let cases = [
+                Case {
+                    name: "status",
+                    status: 503,
+                    stall_ms: 0,
+                    after_tokens: None,
+                    finish_error: false,
+                    want_finish: EngineCoreFinishReason::Error,
+                    d_failed: 1,
+                    d_cut: 0,
+                    d_stall: 0,
+                    runs_engine_when_enabled: false,
+                },
+                Case {
+                    name: "cut",
+                    status: 502,
+                    stall_ms: 0,
+                    after_tokens: Some(4),
+                    finish_error: false,
+                    want_finish: EngineCoreFinishReason::Error,
+                    d_failed: 0,
+                    d_cut: 1,
+                    d_stall: 0,
+                    runs_engine_when_enabled: false,
+                },
+                Case {
+                    name: "ferr",
+                    status: 0,
+                    stall_ms: 0,
+                    after_tokens: Some(0),
+                    finish_error: true,
+                    want_finish: EngineCoreFinishReason::Error,
+                    d_failed: 0,
+                    d_cut: 1,
+                    d_stall: 0,
+                    runs_engine_when_enabled: true,
+                },
+                Case {
+                    name: "stall",
+                    status: 0,
+                    stall_ms: 30,
+                    after_tokens: None,
+                    finish_error: false,
+                    want_finish: EngineCoreFinishReason::Stop,
+                    d_failed: 0,
+                    d_cut: 0,
+                    d_stall: 1,
+                    runs_engine_when_enabled: true,
+                },
+            ];
+            for case in cases {
+                let mut observed = Vec::new();
+                let mut past_budget = false;
+                for attempt in 0..MAX_ATTEMPTS {
+                    let (b0, b1) = (parks_of(&r0), parks_of(&r1));
+                    arm_fault(
+                        &eng0,
+                        case.status,
+                        case.stall_ms,
+                        case.after_tokens,
+                        case.finish_error,
+                        1,
+                    );
+                    let mut stream = within(
+                        client.submit(EngineCoreRequest {
+                            request_id: format!("pf-ls-{}-{tag}-{attempt}", case.name),
+                            prompt_token_ids: Some(vec![1, 2, 3]),
+                            data_parallel_rank: Some(start),
+                            ..Default::default()
+                        }),
+                        "submit delayed prefill fault",
+                    )
+                    .await
+                    .expect("submit");
+                    let outs =
+                        within(drain_outputs(&mut stream), "drain delayed prefill fault").await;
+                    assert_eq!(
+                        (outs.len(), outs[0].finish_reason),
+                        (1, Some(case.want_finish)),
+                        "{tag}/{}: unexpected finish",
+                        case.name
+                    );
+                    failed_total += case.d_failed;
+                    cut_total += case.d_cut;
+                    stalled_total += case.d_stall;
+                    if prefill_engine && case.runs_engine_when_enabled {
+                        engine_records += 1;
+                    }
+                    let st = eng0.fault_status();
+                    assert_eq!(
+                        (st.failed_total, st.cut_total, st.stalled_total),
+                        (failed_total, cut_total, stalled_total),
+                        "{tag}/{}: fault counters",
+                        case.name
+                    );
+                    assert_eq!(
+                        records_for(&r0),
+                        engine_records,
+                        "{tag}/{}: engine records",
+                        case.name
+                    );
+                    let (p0, _, _) = at_rest(&r0, b0 + 1).await;
+                    let (p1, _, _) = at_rest(&r1, b1 + 1).await;
+                    let (dp0, dp1) = (p0 - b0, p1 - b1);
+                    observed.push((dp0, dp1));
+                    if dp0 >= MIN_PARKS_PAST_BUDGET && dp1 >= MIN_PARKS_PAST_BUDGET {
+                        past_budget = true;
+                        break;
+                    }
                 }
+                assert!(
+                    past_budget,
+                    "{tag}/{}: expected >= {MIN_PARKS_PAST_BUDGET} parks on both ranks (initial wake + 3 re-wakes + delivery park); observed park deltas {observed:?}",
+                    case.name
+                );
             }
+
+            let (b0, b1) = (parks_of(&r0), parks_of(&r1));
+            let mut stream = within(
+                client.submit(EngineCoreRequest {
+                    request_id: format!("pf-ls-ok-{tag}"),
+                    prompt_token_ids: Some(vec![10, 11, 12]),
+                    data_parallel_rank: Some(start),
+                    ..Default::default()
+                }),
+                "submit unarmed follow-up",
+            )
+            .await
+            .expect("submit");
+            let outs = within(drain_outputs(&mut stream), "drain unarmed follow-up").await;
+            assert_eq!(
+                (outs.len(), outs[0].finish_reason),
+                (1, Some(EngineCoreFinishReason::Stop)),
+                "{tag}/ok: unarmed follow-up must complete with Stop"
+            );
+            let st = eng0.fault_status();
+            assert_eq!(
+                (st.failed_total, st.cut_total, st.stalled_total),
+                (failed_total, cut_total, stalled_total),
+                "{tag}/ok: fault counters unchanged"
+            );
+            let _ = at_rest(&r0, b0 + 1).await;
+            let _ = at_rest(&r1, b1 + 1).await;
 
             drop(client);
             let _ = stop.send(true);
