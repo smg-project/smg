@@ -1,6 +1,4 @@
 //! The wait queue of the admission step, in the engine's own process.
-#[cfg(feature = "controller")]
-use std::sync::atomic::AtomicU64;
 use std::{
     cell::Cell,
     cmp::Reverse,
@@ -13,6 +11,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(feature = "controller")]
+use std::{collections::VecDeque, sync::atomic::AtomicU64};
 
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -601,7 +601,7 @@ type Place = (Instant, Reverse<i32>, u64);
 pub(crate) struct Turned {
     tickets: Mutex<BTreeSet<Place>>,
     #[cfg(feature = "controller")]
-    named: Mutex<Vec<u64>>,
+    named: Mutex<VecDeque<u64>>,
     #[cfg(feature = "controller")]
     any_named: AtomicBool,
     wake: Notify,
@@ -622,7 +622,7 @@ impl Turned {
         let mut named = self.named.lock();
         let takes = named.len() < NAMED_MOST;
         if takes {
-            named.push(lease);
+            named.push_back(lease);
             self.any_named.store(true, Ordering::Release);
         }
         takes
@@ -637,7 +637,30 @@ impl Turned {
         }
         let mut named = self.named.lock();
         self.any_named.store(false, Ordering::Release);
-        std::mem::take(&mut *named)
+        std::mem::take(&mut *named).into()
+    }
+
+    /// How many leases stand named. With none this takes no lock.
+    #[cfg(feature = "controller")]
+    pub(crate) fn named_now(&self) -> usize {
+        if self.any_named.load(Ordering::Acquire) {
+            self.named.lock().len()
+        } else {
+            0
+        }
+    }
+
+    /// `handed_on` is checked under the list's lock, so a replaced session takes no lease that was
+    /// named behind its replacement.
+    #[cfg(feature = "controller")]
+    pub(crate) fn next_named_unless(&self, handed_on: impl FnOnce() -> bool) -> Option<u64> {
+        let mut named = self.named.lock();
+        if handed_on() {
+            return None;
+        }
+        let next = named.pop_front();
+        self.any_named.store(!named.is_empty(), Ordering::Release);
+        next
     }
 
     #[cfg(any(test, feature = "controller"))]

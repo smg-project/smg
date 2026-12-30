@@ -253,7 +253,7 @@ async fn a_count_goes_alone_where_the_welcome_told_the_sizes() {
 
 /// Runs its session inside each wake, as another thread would.
 struct AtWake {
-    session: Mutex<Driven>,
+    session: Mutex<Option<Driven>>,
     told: Mutex<Vec<proto::ControllerFrame>>,
 }
 
@@ -261,7 +261,10 @@ impl Wake for AtWake {
     fn wake(self: Arc<Self>) {
         let waker = Waker::from(Arc::clone(&self));
         // A send inside the poll wakes this too: the poll that runs takes what it sent.
-        let Some(mut session) = self.session.try_lock() else {
+        let Some(mut held) = self.session.try_lock() else {
+            return;
+        };
+        let Some(session) = held.as_mut() else {
             return;
         };
         let mut frames = Pin::new(&mut session.answers);
@@ -278,7 +281,7 @@ async fn a_session_that_runs_inside_the_pass_is_told_the_count_with_the_sizes() 
     let bed = counting().await;
     let tables = bed.shared.objects.kv_tables().expect("KV tables");
     let session = Arc::new(AtWake {
-        session: Mutex::new(driven(&bed, PROTOCOL_VERSION)),
+        session: Mutex::new(Some(driven(&bed, PROTOCOL_VERSION))),
         told: Mutex::default(),
     });
     Arc::clone(&session).wake();
@@ -291,6 +294,10 @@ async fn a_session_that_runs_inside_the_pass_is_told_the_count_with_the_sizes() 
     assert_eq!(pass(&bed), 0);
     assert_eq!(*session.told.lock(), [size_told(2, 2, 64)]);
     assert_eq!(*moves.borrow(), before + 1, "passes that found it moved");
+    // The session keeps its waker, which keeps the session.
+    let ended = session.session.lock().take();
+    drop(ended);
+    assert_eq!(Arc::strong_count(&session), 1, "its waker went with it");
 }
 
 fn replace(bed: &Bed) -> SessionPlace {
@@ -325,39 +332,36 @@ async fn a_replaced_session_that_a_count_wakes_tells_nothing_and_leaves_what_is_
     }
 }
 
-/// 4,097 turns are one frame more than the stream has room for: the session waits behind them.
+/// Of 4,097 turns, or of twenty leases, the fifth frame waits: the stream has room for four.
 #[tokio::test]
-async fn a_session_replaced_as_its_turns_wait_for_room_leaves_the_named_lease() {
-    for moves in [false, true] {
-        let bed = counting().await;
-        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
-        let mut session = driven(&bed, PROTOCOL_VERSION);
-        let _second = moves.then(|| seated(&bed, 2));
-        for id in 1..=4_097 {
-            turns.tell(id);
-        }
-        assert!(turns.tell_named(5_000));
-        let spare_wake = turns.told();
-        spare_wake.await;
-        assert_eq!(pass(&bed), 0);
-        let mut frames = 0;
-        let mut newer = None;
-        let ended = loop {
-            match session.poll() {
-                Poll::Ready(Some(Ok(told))) => {
-                    let turns = matches!(told.frame, Some(controller_frame::Frame::Turns(_)));
-                    assert!(turns, "{told:?}");
-                    frames += 1;
-                    newer.get_or_insert_with(|| replace(&bed));
+async fn a_session_replaced_as_a_frame_waits_for_room_leaves_the_leases_behind_it() {
+    for (listed, left) in [(4_097, 1..=20), (0, 6..=20)] {
+        for moves in [false, true] {
+            let bed = counting().await;
+            let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+            let mut session = driven(&bed, PROTOCOL_VERSION);
+            let _second = moves.then(|| seated(&bed, 2));
+            (0..listed).for_each(|id| turns.tell(id));
+            assert!((1..=20).all(|lease| turns.tell_named(lease)));
+            let spare_wake = turns.told();
+            spare_wake.await;
+            assert_eq!(pass(&bed), 0);
+            let mut frames = 0;
+            let mut newer = None;
+            let ended = loop {
+                match session.poll() {
+                    Poll::Ready(Some(Ok(_))) => frames += 1,
+                    Poll::Ready(Some(Err(ended))) => break ended,
+                    other => panic!("the replaced stream ends: {other:?}"),
                 }
-                Poll::Ready(Some(Err(ended))) => break ended,
-                other => panic!("the replaced stream ends: {other:?}"),
-            }
-        };
-        assert_eq!((frames, ended.code()), (5, Code::Aborted));
-        assert_eq!(turns.take_named(), [5_000], "a count moved: {moves}");
-        let woken = timeout(Duration::from_secs(5), turns.told()).await;
-        woken.expect("the newer session is woken for it");
+                newer.get_or_insert_with(|| replace(&bed));
+            };
+            assert_eq!((frames, ended.code()), (5, Code::Aborted));
+            let left: Vec<_> = left.clone().collect();
+            assert_eq!(turns.take_named(), left, "a count moved: {moves}");
+            let woken = timeout(Duration::from_secs(5), turns.told()).await;
+            woken.expect("the newer session is woken for them");
+        }
     }
 }
 
@@ -385,6 +389,63 @@ async fn a_count_that_moves_as_the_stream_waits_goes_with_the_frame_that_came_du
         let named = [(Some(2), true); 5];
         assert_eq!(told[..5], named, "round {round}");
         assert_eq!(told[5..], [(Some(3), true)], "round {round}");
+    }
+}
+
+#[tokio::test]
+async fn leases_named_as_fast_as_they_are_read_keep_no_session_past_its_lead() {
+    let mut bed = counting().await;
+    let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+    let mut session = driven(&bed, PROTOCOL_VERSION);
+    assert!((1..=5).all(|lease| turns.tell_named(lease)));
+    let mut told = Vec::new();
+    let ended = loop {
+        match session.poll() {
+            Poll::Ready(Some(Ok(frame))) => told.push(frame.frame),
+            Poll::Ready(Some(Err(ended))) => break ended,
+            other => panic!("{} frames, no end: {other:?}", told.len()),
+        }
+        if told.len() == 1 {
+            assert!(bed.elector.release().expect("the release"));
+        }
+        assert!(turns.tell_named(100));
+        assert!(told.len() < 50, "the session does not look at its lead");
+    };
+    assert_eq!(ended.code(), Code::Aborted);
+    let leases = told.iter().filter(|frame| {
+        matches!(frame, Some(controller_frame::Frame::Preempt(named)) if named.lease_id <= 5)
+    });
+    assert_eq!((leases.count(), told.len()), (5, 6), "then a NotLeader");
+}
+
+#[tokio::test]
+async fn a_spec_of_a_later_term_is_not_told_by_a_session_that_waited_past_its_own() {
+    for round in 0..16 {
+        let mut bed = counting().await;
+        let turns = bed.shared.turned_of(told(GATEWAY).gateway());
+        let mut session = driven(&bed, PROTOCOL_VERSION);
+        let _second = seated(&bed, 2);
+        assert!((1..=5).all(|lease| turns.tell_named(lease)));
+        assert_eq!(pass(&bed), 0);
+        let mut later = None;
+        let mut specs = 0;
+        let ended = loop {
+            match session.poll() {
+                Poll::Ready(Some(Ok(told))) => {
+                    specs +=
+                        u32::from(matches!(told.frame, Some(controller_frame::Frame::Spec(_))));
+                }
+                Poll::Ready(Some(Err(ended))) => break ended,
+                other => panic!("the session of term 1 ends: {other:?}"),
+            }
+            later.get_or_insert_with(|| {
+                assert!(bed.elector.release().expect("the release"));
+                let taken = bed.elector.tick(Instant::now()).expect("the take");
+                assert_eq!(taken, TickOutcome::Acquired { term: 2 });
+                applied(&bed, &spec(false));
+            });
+        };
+        assert_eq!((specs, ended.code()), (0, Code::Aborted), "round {round}");
     }
 }
 

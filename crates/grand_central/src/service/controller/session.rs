@@ -661,19 +661,23 @@ async fn session(
                     if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
                         break Some(status);
                     }
-                    // The count goes alone only where no other frame is due: one that is states it.
                     let last = answers.seq;
                     let turns = turns.as_deref();
-                    if !tell_listed(shared, turns, || seat.replaced(), term, answers).await {
+                    if !tell_turns(turns, || seat.replaced(), term, answers).await
+                        || !tell_named(shared, turns, || seat.replaced(), term, answers).await
+                    {
                         break Some(replaced());
                     }
-                    if shared.generations.generation() != pushed {
-                        pushed = push(shared, term, pushed, answers).await;
-                    }
-                    // Sizes this session was not told have a wake that it has yet to take.
+                    // The count goes alone only where no other frame is due. One that went states
+                    // it, and may have waited past the lead: what else is due has its own wake.
                     let sizes_due = newer(resized.borrow().epoch, sizes_told);
                     if answers.seq == last && !sizes_due {
-                        answers.alone(term, gateways).await;
+                        if shared.generations.generation() != pushed {
+                            pushed = push(shared, term, pushed, answers).await;
+                        }
+                        if answers.seq == last {
+                            answers.alone(term, gateways).await;
+                        }
                     }
                 }
             }
@@ -705,7 +709,9 @@ async fn session(
                 // The seat is asked again under the list's lock: a newer session may have taken the
                 // seat since the question above.
                 let turns = turns.as_deref();
-                if !tell_listed(shared, turns, || seat.replaced(), term, answers).await {
+                if !tell_turns(turns, || seat.replaced(), term, answers).await
+                    || !tell_named(shared, turns, || seat.replaced(), term, answers).await
+                {
                     break Some(replaced());
                 }
             }
@@ -797,37 +803,25 @@ async fn tell_turns(
     true
 }
 
-async fn tell_named(shared: &Shared, turns: Option<&Turned>, term: u64, answers: &mut Answers) {
-    let Some(turns) = turns else {
-        return;
-    };
-    let named = turns.take_named();
-    if named.is_empty() {
-        return;
-    }
-    let sent = named.len();
-    for lease_id in named {
-        let reason = String::new();
-        let frame = controller_frame::Frame::Preempt(proto::Preempt { lease_id, reason });
-        answers.frame(term, frame).await;
-    }
-    shared.named_sent(sent);
-}
-
-/// Tells the turns, then the named leases. `false` if a newer session took the seat, also while the
-/// turns waited for room on the stream: what is listed is then that session's to tell.
-async fn tell_listed(
+/// One by one, and as many as stand named now: one named meanwhile has its own wake. A session
+/// replaced while a frame waits for room leaves the rest, wakes the list and returns `false`.
+async fn tell_named(
     shared: &Shared,
     turns: Option<&Turned>,
     replaced: impl Fn() -> bool,
     term: u64,
     answers: &mut Answers,
 ) -> bool {
-    if !tell_turns(turns, &replaced, term, answers).await || handed_on(turns, replaced()) {
-        return false;
+    for _ in 0..turns.map_or(0, Turned::named_now) {
+        let Some(lease_id) = turns.and_then(|turns| turns.next_named_unless(&replaced)) else {
+            break;
+        };
+        let reason = String::new();
+        let frame = controller_frame::Frame::Preempt(proto::Preempt { lease_id, reason });
+        answers.frame(term, frame).await;
+        shared.named_sent(1);
     }
-    tell_named(shared, turns, term, answers).await;
-    true
+    !handed_on(turns, replaced())
 }
 
 /// `None` while the fence shows `term`.
