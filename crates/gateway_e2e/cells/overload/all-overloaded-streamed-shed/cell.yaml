@@ -14,11 +14,19 @@ workers:
 
 script:
   # The timeout opens the only matching circuit while a and b are idle.
-  - send: { as: trip, headers: { x-pin: slow } }
+  - send:
+      as: trip
+      headers: { x-pin: slow }
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 4 }
   - state_load: { worker: slow, load: { num_waiting_reqs: 8 } }
   - until:
       report_read: { worker: slow, waiting: 8 }
-  - send: { as: unavailable, headers: { x-pin: slow } }
+  - send:
+      as: unavailable
+      headers: { x-pin: slow }
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 4 }
   - state_load: { worker: slow, load: { num_waiting_reqs: 0 } }
   - until:
       report_read: { worker: slow, waiting: 0 }
@@ -28,7 +36,11 @@ script:
       report_read: { worker: a, waiting: 8 }
   - until:
       report_read: { worker: b, waiting: 8 }
-  - send: { as: mixed, headers: { x-pin: all } }
+  - send:
+      as: mixed
+      headers: { x-pin: all }
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 4 }
 
 expect:
   - answers: { of: trip, status: 504, code: call_upstream_timeout }

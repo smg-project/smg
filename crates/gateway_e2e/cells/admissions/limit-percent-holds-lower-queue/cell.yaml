@@ -8,9 +8,10 @@ workers:
 script:
   # Until the load limit counts the worker: see the README (#11676).
   - send:
+      path: /v1/completions
       as: prime
       headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers
@@ -23,35 +24,39 @@ script:
         is: 0
   # Two long default-band requests fill the worker to 2 of 4 (50%, 14 s).
   - send:
+      path: /v1/completions
       as: low
       count: 2
       open: true
-      body: { model: mock-model, max_tokens: 56, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 56, prompt: hello }
   - until:
       report_read: { worker: a, running: 2 }
   # Two interactive requests (limit_percent 100) still pass up to 4 of 4 (4 s).
   - send:
+      path: /v1/completions
       as: high
       count: 2
       open: true
       headers: { x-smg-priority: interactive }
-      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 16, prompt: hello }
   - until:
       report_read: { worker: a, running: 4 }
   # Default-band and interactive requests arriving at 4 of 4 are both held.
   - send:
+      path: /v1/completions
       as: low_waits
       open: true
       held: true
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
   - send:
+      path: /v1/completions
       as: high_waits
       open: true
       held: true
       headers: { x-smg-priority: interactive }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 2 }
   # When `high` ends, load drops from 4 to 2 (50%): `high_waits` takes its turn
@@ -69,7 +74,7 @@ script:
   - until:
       metric:
         name: smg_http_responses_total
-        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        labels: { path: /v1/completions, status_code: "200", error_code: "" }
         is: 4
   - until:
       report_read: { worker: a, running: 2 }
@@ -80,9 +85,10 @@ script:
         is: 0.5
   # Another interactive request still passes at 50% load past held `low_waits`.
   - send:
+      path: /v1/completions
       as: high_over_half
       headers: { x-smg-priority: interactive }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
       within_ms: 500
@@ -102,7 +108,7 @@ script:
   - until:
       metric:
         name: smg_http_responses_total
-        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        labels: { path: /v1/completions, status_code: "200", error_code: "" }
         is: 8
   - until:
       metric: { name: smg_router_request_body_path_total, labels: { path: streamed }, is: 8 }

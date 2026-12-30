@@ -16,7 +16,7 @@ script:
       report_read: { worker: fast, waiting: 8 }
   - until:
       report_read: { worker: slow, running: 0, waiting: 0 }
-  - send: { as: timed-out }
+  - send: { as: timed-out, path: /v1/completions, body: { model: mock-model, prompt: hello, max_tokens: 4 } }
 
 expect:
   - answers:
