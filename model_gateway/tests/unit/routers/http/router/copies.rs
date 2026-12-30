@@ -19,7 +19,10 @@ use smg_worker::{
     inference_pool::InferencePoolKey,
     test_support::no_health_check,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Notify,
+};
 
 use super::{tests::streaming_router, *};
 use crate::{
@@ -29,7 +32,7 @@ use crate::{
         common::copies::tests::{free, hold},
         grpc::backend_client::BasicWorkerBuilder,
     },
-    server::http_client_builder,
+    server::{http_client_builder, ServerConfig},
     tenant::TenantKey,
 };
 
@@ -44,7 +47,7 @@ enum Does {
     CutsItsAnswer,
     NeverAnswers,
     NeverEnds,
-    /// Answers 500 after 200 ms.
+    /// Answers 500 once `Stub::gate` is notified.
     FailsLate,
 }
 
@@ -54,6 +57,7 @@ struct Stub {
     seen: Arc<parking_lot::Mutex<Vec<HeaderMap>>>,
     finished: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
+    gate: Arc<Notify>,
 }
 
 impl Stub {
@@ -73,15 +77,18 @@ impl Drop for OnClose {
 async fn stub(does: Does) -> Stub {
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let (finished, closed) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
-    let (sent, ends, leaves) = (
+    let gate = Arc::new(Notify::new());
+    let (sent, ends, leaves, release) = (
         Arc::clone(&seen),
         Arc::clone(&finished),
         Arc::clone(&closed),
+        Arc::clone(&gate),
     );
     let app =
         axum::Router::new().fallback(axum::routing::any(move |headers: HeaderMap, _: Bytes| {
             sent.lock().push(headers);
-            let (ends, leaves) = (Arc::clone(&ends), Arc::clone(&leaves));
+            let (ends, leaves, release) =
+                (Arc::clone(&ends), Arc::clone(&leaves), Arc::clone(&release));
             async move {
                 let gone = OnClose(leaves);
                 let head = [(CONTENT_TYPE, "text/event-stream")];
@@ -94,7 +101,7 @@ async fn stub(does: Does) -> Stub {
                 let body = match does {
                     Does::Refuses => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                     Does::FailsLate => {
-                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        release.notified().await;
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                     }
                     Does::NeverAnswers => {
@@ -136,6 +143,7 @@ async fn stub(does: Does) -> Stub {
         seen,
         finished,
         closed,
+        gate,
     }
 }
 
@@ -612,6 +620,45 @@ fn a_request_that_names_no_model_gets_no_copy() {
     assert_eq!(dropped(&page), [unjudged]);
 }
 
+#[test]
+fn an_igw_request_that_names_no_model_gets_no_copy() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let config = RouterConfig {
+            grand_central: true,
+            enable_igw: true,
+            policy_spec: Some(document()),
+            ..RouterConfig::default()
+        };
+        let ctx = Arc::new(
+            Box::pin(AppContext::from_config(config.clone(), 60, None, None))
+                .await
+                .expect("app context"),
+        );
+        ctx.worker_registry
+            .register_or_replace(Arc::new(worker(&live.url, "live")));
+        ctx.worker_registry
+            .register_or_replace(Arc::new(worker(&trial.url, "trial")));
+        let gateway = Box::pin(Gateway::from_config(&ServerConfig::minimal(config), &ctx))
+            .await
+            .expect("igw gateway");
+        let request: GenerateRequest =
+            serde_json::from_value(json!({ "text": "hello" })).expect("a generate request");
+        let answer = gateway
+            .route_generate(None, &tenant(), request, UNKNOWN_MODEL_ID)
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        let copies = ctx
+            .policy_registry
+            .copies
+            .get()
+            .expect("the copies' engine");
+        until("no copy is in flight", || free(copies).0 == 1024).await;
+        assert_eq!((live.seen(), trial.seen()), (1, 0));
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+}
+
 /// One request over the live worker and the worker of the `shadow`, each as `made` builds it: it
 /// is answered, its copy is not sent, and that is counted under `reason`.
 fn assert_not_copied(
@@ -925,11 +972,15 @@ fn an_answer_after_its_worker_turned_live_moves_no_breaker() {
         let made = |lane| built(&trial.url, lane).circuit_breaker_config(one_failure_opens());
         let workers = vec![worker(&live.url, "live"), made("trial").build()];
         let router = router_under(&document(), workers);
-        assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+        assert_eq!(
+            chat(&router, &HeaderMap::new()).await.status(),
+            StatusCode::OK
+        );
         until("the copy is sent", || trial.seen() == 1).await;
-        // Ahead of the copy's answer, and of the next look at the registry, a second after the send.
+        // Replace before releasing the trial's 500, ahead of the registry watch's next tick.
         let workers = &router.worker_registry;
         workers.register_or_replace(Arc::new(made("live").build()));
+        trial.gate.notify_one();
         until("the copy has ended", || free(copies_of(&router)).0 == 1024).await;
         let now = workers.get_by_url(&trial.url).expect("the worker");
         assert!(now.is_available(), "the copy's failure is no live worker's");

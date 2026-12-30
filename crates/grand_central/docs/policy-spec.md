@@ -2787,7 +2787,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 **Which requests get a copy.**
 
-- **Text alone:** chat, `/v1/messages`, completions and `/generate` over HTTP, with text or token ids, sampling, and a response format.
+- **Text alone:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
 
 - **Tools that the client runs:** a chat tool of the type `function`, and a tool of `/v1/messages` that is `custom` or has no type.
   Their calls and their results as text go along.
@@ -2806,7 +2806,8 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 - A field that is not on the gateway's list keeps the request on the live side too, at any depth.
   Examples are a session, an adapter, a cache that another worker holds, `logit_bias`, and a grammar or another field that only one engine knows.
 
-- A request that names no model, as a `/generate` without `model`, gets none, and counts as `unjudged`.
+- A request whose body names no model, as a `/generate` without `model`, gets none, and counts as `unjudged`.
+  Copying it where one model is served is tracked in #14988.
 
 - Embeddings, rerank, classify, Responses, decisions, `/v1/systemone` and token counts get none, and neither does a request of an `InferencePool`.
   Each is counted.
