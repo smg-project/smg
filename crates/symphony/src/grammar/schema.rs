@@ -409,6 +409,48 @@ impl<'a> Definitions<'a> {
         Some(cost)
     }
 
+    pub(super) fn reaches_resource_or_uri_ref(&self, schema: &Value) -> bool {
+        let mut seen: HashSet<(&'static str, &'a str)> = HashSet::new();
+        let mut pending: Vec<&Value> = vec![schema];
+        while let Some(node) = pending.pop() {
+            let Value::Object(map) = node else {
+                continue;
+            };
+            for (key, value) in map {
+                if RESOURCE_KEYS.contains(&key.as_str()) {
+                    return true;
+                }
+                if is_reference(key) {
+                    let Some(pointer) = value.as_str() else {
+                        continue;
+                    };
+                    if !pointer.starts_with('#') {
+                        return true;
+                    }
+                    if let Some((block, name, entry)) = self.entry_of(pointer) {
+                        if seen.insert((block, name)) {
+                            pending.push(entry);
+                        }
+                    }
+                } else if ONE_SCHEMA.contains(&key.as_str()) {
+                    match value {
+                        Value::Array(items) => pending.extend(items),
+                        one => pending.push(one),
+                    }
+                } else if NAMED_SCHEMAS.contains(&key.as_str()) {
+                    if let Value::Object(named) = value {
+                        pending.extend(named.values());
+                    }
+                } else if LISTED_SCHEMAS.contains(&key.as_str()) {
+                    if let Value::Array(items) = value {
+                        pending.extend(items);
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn entry_of(&self, pointer: &str) -> Option<(&'static str, &'a str, &'a Value)> {
         let mut segments = pointer.strip_prefix("#/")?.split('/');
         let (block, entries) = match segments.next()? {
@@ -422,6 +464,7 @@ impl<'a> Definitions<'a> {
     }
 }
 
+const RESOURCE_KEYS: [&str; 5] = ["$id", "id", "$anchor", "$dynamicAnchor", "$recursiveAnchor"];
 const ANNOTATIONS: [&str; 4] = ["title", "description", "examples", "$comment"];
 const ONE_SCHEMA: [&str; 11] = [
     "items",
@@ -537,16 +580,10 @@ fn json_byte_extra(byte: u8) -> usize {
     }
 }
 
-pub(super) fn json_str_bytes(text: &str) -> usize {
+fn json_str_bytes(text: &str) -> usize {
     text.len()
         .saturating_add(2)
         .saturating_add(text.bytes().map(json_byte_extra).sum::<usize>())
-}
-
-pub(super) fn json_bytes(value: &Value) -> usize {
-    let mut total = 0;
-    add_json_bytes(value, usize::MAX, &mut total);
-    total
 }
 
 fn add_json_bytes(value: &Value, limit: usize, total: &mut usize) -> bool {

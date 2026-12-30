@@ -1,19 +1,21 @@
 //! Python calls written from the table's markers: Olmo 3's one call per line, LFM2.5's Python list,
 //! and Llama 4's list alone in the turn with no marker around it.
 
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, OnceLock},
+};
 
 use openai_protocol::common::Tool;
 use serde_json::{json, Value};
 
 use super::{
-    repeated,
+    json_len, repeated,
     schema::{
-        alternatives, alternatives_nodes, has_local_reference, joined, joined_nodes, json_bytes,
-        json_str_bytes, keyword, sent_bytes_within, shape, takes_alternatives, Definitions,
-        Required, NODES,
+        alternatives, alternatives_nodes, has_local_reference, joined, joined_nodes, keyword,
+        sent_bytes_within, shape, takes_alternatives, Definitions, Required, NODES,
     },
-    words, Bound, CallMarkers, Count, Grammar, Tag,
+    words, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
     format::Whitespace,
@@ -197,6 +199,9 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
             .map_or(properties.len(), |at| at + 1);
         let mut walk = PythonWalk::with_budget(NODES.saturating_sub(base_nodes));
         for (at, ((key, schema), (pair, _))) in properties.iter().zip(&mut pairs).enumerate() {
+            if definitions.reaches_resource_or_uri_ref(schema) {
+                continue;
+            }
             walk.copies = if base_uses_alt {
                 2
             } else {
@@ -325,13 +330,7 @@ impl PythonWalk<'_> {
     }
 }
 
-const RESOURCE_KEYS: [&str; 5] = ["$id", "id", "$anchor", "$dynamicAnchor", "$recursiveAnchor"];
 const LOCAL_DEFS_KEYS: [&str; 2] = ["$defs", "definitions"];
-
-fn declares_resource(node: &Value) -> bool {
-    node.as_object()
-        .is_some_and(|map| RESOURCE_KEYS.iter().any(|k| map.contains_key(*k)))
-}
 
 fn declares_local_defs(node: &Value) -> bool {
     node.as_object()
@@ -342,31 +341,63 @@ fn has_control(text: &str) -> bool {
     text.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-fn grammar_bytes(grammar: &Grammar) -> usize {
-    match grammar {
-        Grammar::ConstString(text) => 32 + json_str_bytes(text),
-        Grammar::Regex(pattern) => 27 + json_str_bytes(pattern),
-        Grammar::JsonSchema { schema, .. } => 37 + json_bytes(schema),
-        Grammar::Sequence(els) => {
-            33 + els.iter().map(grammar_bytes).sum::<usize>() + els.len().saturating_sub(1)
+struct Pieces {
+    json_schema: usize,
+    sequence: usize,
+    or: usize,
+    optional: usize,
+    pair_key: usize,
+    after_req: usize,
+    after_opt: usize,
+    object_tag: usize,
+    enum_word: usize,
+    array_non_empty: (usize, usize),
+    array_optional: (usize, usize),
+}
+
+fn pieces() -> &'static Pieces {
+    static PIECES: OnceLock<Pieces> = OnceLock::new();
+    PIECES.get_or_init(|| {
+        let empty = Grammar::ConstString(String::new());
+        let empty_len = json_len(&empty);
+        let str_empty = json_len("");
+        let sequence = json_len(&Grammar::Sequence(Vec::new()));
+        let or = json_len(&Grammar::Or(Vec::new()));
+        let optional = json_len(&Grammar::Optional(Box::new(empty.clone()))) - empty_len;
+        let pair_key = json_len(&Grammar::Sequence(vec![empty.clone(), empty.clone()]))
+            - empty_len
+            - str_empty;
+        let after_req = json_len(&Grammar::Sequence(vec![
+            Grammar::ConstString(", ".to_string()),
+            empty.clone(),
+        ])) - empty_len
+            + 1;
+        let after_opt = optional + after_req;
+        let object_tag = json_len(&Grammar::Tag(Tag::new("{", empty.clone(), "}"))) - empty_len;
+        let enum_word = json_len(&Grammar::Or(quoted("", Values::Python))) - or - 2 * str_empty + 1;
+        let arr_body = repeated(empty.clone(), ", ");
+        let arr_ne = Grammar::Tag(Tag::new("[", arr_body.clone(), "]"));
+        let arr_opt = Grammar::Tag(Tag::new("[", Grammar::Optional(Box::new(arr_body)), "]"));
+        Pieces {
+            json_schema: json_len(&open_json(Value::Null)) - json_len(&Value::Null),
+            sequence,
+            or,
+            optional,
+            pair_key,
+            after_req,
+            after_opt,
+            object_tag,
+            enum_word,
+            array_non_empty: (
+                arr_ne.nodes() - 2 * empty.nodes(),
+                json_len(&arr_ne) - 2 * empty_len,
+            ),
+            array_optional: (
+                arr_opt.nodes() - 2 * empty.nodes(),
+                json_len(&arr_opt) - 2 * empty_len,
+            ),
         }
-        Grammar::Or(els) => {
-            27 + els.iter().map(grammar_bytes).sum::<usize>() + els.len().saturating_sub(1)
-        }
-        Grammar::Optional(g) => 30 + grammar_bytes(g),
-        Grammar::Star(g) | Grammar::Plus(g) => 26 + grammar_bytes(g),
-        Grammar::Tag(tag) => {
-            let end = match &tag.end {
-                Bound::Text(text) => json_str_bytes(text),
-                Bound::Texts(texts) => {
-                    2 + texts.iter().map(|t| json_str_bytes(t)).sum::<usize>()
-                        + texts.len().saturating_sub(1)
-                }
-            };
-            41 + json_str_bytes(&tag.begin) + end + grammar_bytes(&tag.content)
-        }
-        _ => 64,
-    }
+    })
 }
 
 fn has_only(node: &Value, allowed: &[&str]) -> bool {
@@ -422,7 +453,7 @@ fn python_value<'a>(
 ) -> Option<Grammar> {
     if !definitions.pointers_resolve(schema) {
         let leaf = open_json(json!({}));
-        walk.charge(leaf.nodes(), grammar_bytes(&leaf))?;
+        walk.charge(leaf.nodes(), json_len(&leaf))?;
         return Some(leaf);
     }
     let saved = (walk.nodes, walk.bytes);
@@ -430,14 +461,14 @@ fn python_value<'a>(
         return Some(py);
     }
     (walk.nodes, walk.bytes) = saved;
-    if declares_resource(schema) || (declares_local_defs(schema) && has_local_reference(schema)) {
+    if declares_local_defs(schema) && has_local_reference(schema) {
         return None;
     }
     let byte_limit = walk.bytes / walk.copies.max(1);
-    let schema_limit = byte_limit.checked_sub(37)?;
+    let schema_limit = byte_limit.checked_sub(pieces().json_schema)?;
     definitions.reached_within(schema, schema_limit, |v| sent_bytes_within(v, schema_limit))?;
     let leaf = open_json(definitions.attached_to(schema));
-    walk.charge(leaf.nodes(), grammar_bytes(&leaf))?;
+    walk.charge(leaf.nodes(), json_len(&leaf))?;
     Some(leaf)
 }
 
@@ -471,13 +502,14 @@ fn python_enum_or_const(node: &Value, walk: &mut PythonWalk<'_>) -> Option<Gramm
             if words_list.iter().any(|w| has_control(w)) {
                 return None;
             }
-            let bytes = 26usize.saturating_add(
+            let p = pieces();
+            let bytes = (p.or - 1).saturating_add(
                 words_list
                     .iter()
                     .map(|w| {
-                        json_str_bytes(&escape(w, '"'))
-                            .saturating_add(json_str_bytes(&escape(w, '\'')))
-                            .saturating_add(72)
+                        json_len(escape(w, '"').as_str())
+                            .saturating_add(json_len(escape(w, '\'').as_str()))
+                            .saturating_add(p.enum_word)
                     })
                     .sum::<usize>(),
             );
@@ -509,7 +541,7 @@ fn python_enum_or_const(node: &Value, walk: &mut PythonWalk<'_>) -> Option<Gramm
             (true, true) => words(&["True", "False"]),
             (false, false) => return None,
         };
-        walk.charge(g.nodes(), grammar_bytes(&g))?;
+        walk.charge(g.nodes(), json_len(&g))?;
         return Some(g);
     }
     None
@@ -531,7 +563,7 @@ fn python_typed<'a>(
         "array" => return python_array(node, definitions, walk),
         _ => return None,
     };
-    walk.charge(g.nodes(), grammar_bytes(&g))?;
+    walk.charge(g.nodes(), json_len(&g))?;
     Some(g)
 }
 
@@ -580,12 +612,13 @@ fn python_object<'a>(
         .keys()
         .map(|k| format!("'{}': ", escape(k, '\'')))
         .collect();
+    let p = pieces();
     let min_weights: Vec<(usize, bool)> =
         properties.keys().map(|k| (2, required.holds(k))).collect();
     let key_bytes: Vec<(usize, bool)> = properties
         .keys()
         .zip(&key_strs)
-        .map(|(k, s)| (66 + json_str_bytes(s), required.holds(k)))
+        .map(|(k, s)| (p.pair_key + json_len(s.as_str()), required.holds(k)))
         .collect();
     let base = (
         1 + joined_nodes(&min_weights),
@@ -610,11 +643,12 @@ fn python_object<'a>(
     (walk.depth, walk.copies) = (saved_depth, saved_copies);
     let pairs = built?;
     let obj = Grammar::Tag(Tag::new("{", joined(&pairs, ", "), "}"));
-    walk.reconcile(after, base, (obj.nodes(), grammar_bytes(&obj)))?;
+    walk.reconcile(after, base, (obj.nodes(), json_len(&obj)))?;
     Some(obj)
 }
 
 fn object_framing_bytes(pairs: &[(usize, bool)]) -> usize {
+    let p = pieces();
     let first_required = pairs.iter().position(|(_, required)| *required);
     let may_start = first_required.map_or(pairs.len(), |at| at + 1);
     let mut after = 0usize;
@@ -622,16 +656,24 @@ fn object_framing_bytes(pairs: &[(usize, bool)]) -> usize {
     for (at, &(pair_bytes, required)) in pairs.iter().enumerate().rev() {
         if at < may_start {
             starts = starts
-                .saturating_add(33)
+                .saturating_add(p.sequence)
                 .saturating_add(pair_bytes)
                 .saturating_add(after);
         }
-        let step = if required { 71usize } else { 101 }.saturating_add(pair_bytes);
+        let step = if required { p.after_req } else { p.after_opt }.saturating_add(pair_bytes);
         after = after.saturating_add(step);
     }
-    let or = if may_start > 1 { 26 + may_start } else { 0 };
-    let optional = if first_required.is_none() { 30 } else { 0 };
-    47usize
+    let or = if may_start > 1 {
+        p.or - 1 + may_start
+    } else {
+        0
+    };
+    let optional = if first_required.is_none() {
+        p.optional
+    } else {
+        0
+    };
+    p.object_tag
         .saturating_add(starts)
         .saturating_add(or)
         .saturating_add(optional)
@@ -655,7 +697,12 @@ fn python_array<'a>(
             _ => return None,
         },
     };
-    let base = if non_empty { (5, 177) } else { (6, 207) };
+    let p = pieces();
+    let base = if non_empty {
+        p.array_non_empty
+    } else {
+        p.array_optional
+    };
     walk.charge(base.0, base.1)?;
     let (saved_depth, saved_copies, after) = (walk.depth, walk.copies, (walk.nodes, walk.bytes));
     (walk.depth, walk.copies) = (next_depth, saved_copies.saturating_mul(2));
@@ -672,7 +719,7 @@ fn python_array<'a>(
         },
         "]",
     ));
-    walk.reconcile(after, base, (list.nodes(), grammar_bytes(&list)))?;
+    walk.reconcile(after, base, (list.nodes(), json_len(&list)))?;
     Some(list)
 }
 
@@ -2289,6 +2336,154 @@ mod tests {
             "sibling $id resource must keep enclosing object as one JSON schema"
         );
 
+        let defs_id = value!({
+            "type": "object",
+            "$defs": {"N": {"$id": "urn:example:n", "type": "integer"}},
+            "properties": {
+                "box": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"$ref": "#/$defs/N"},
+                        "b": {"$ref": "urn:example:n"},
+                    },
+                    "required": ["a", "b"],
+                }
+            },
+            "required": ["box"],
+        });
+        let defs_id_dict = pairs(&defs_id, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(
+            defs_id_dict["elements"][0]["elements"][1]["type"], "json_schema",
+            "$id reached through $defs must keep top-level property as one JSON schema"
+        );
+
+        let cross_sub_id = value!({
+            "type": "object",
+            "properties": {
+                "top": {
+                    "type": "object",
+                    "properties": {
+                        "x": {
+                            "type": "object",
+                            "properties": {"a": {"$id": "urn:example:n", "type": "integer"}},
+                            "required": ["a"],
+                        },
+                        "y": {
+                            "type": "object",
+                            "properties": {"b": {"$ref": "urn:example:n"}},
+                            "required": ["b"],
+                        },
+                    },
+                    "required": ["x", "y"],
+                }
+            },
+            "required": ["top"],
+        });
+        let cross_dict = pairs(&cross_sub_id, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(
+            cross_dict["elements"][0]["elements"][1]["type"], "json_schema",
+            "$id and URI $ref in separate sub-objects must keep top-level property as one JSON schema"
+        );
+
+        for (label, schema) in [
+            (
+                "$id reached only through $defs",
+                value!({
+                    "type": "object",
+                    "$defs": {"N": {"$id": "urn:example:n", "type": "integer"}},
+                    "properties": {
+                        "box": {
+                            "type": "object",
+                            "properties": {
+                                "a": {"$ref": "#/$defs/N"},
+                                "b": {"type": "boolean"},
+                            },
+                            "required": ["a", "b"],
+                        }
+                    },
+                    "required": ["box"],
+                }),
+            ),
+            (
+                "non-# URI $ref without inline $id",
+                value!({
+                    "type": "object",
+                    "properties": {
+                        "box": {
+                            "type": "object",
+                            "properties": {
+                                "a": {"$ref": "urn:example:n"},
+                                "b": {"type": "boolean"},
+                            },
+                            "required": ["a", "b"],
+                        }
+                    },
+                    "required": ["box"],
+                }),
+            ),
+            (
+                "$id inside anyOf",
+                value!({
+                    "type": "object",
+                    "properties": {
+                        "box": {
+                            "type": "object",
+                            "properties": {
+                                "a": {"anyOf": [{"$id": "urn:example:n", "type": "integer"}]},
+                                "b": {"type": "boolean"},
+                            },
+                            "required": ["a", "b"],
+                        }
+                    },
+                    "required": ["box"],
+                }),
+            ),
+            (
+                "$id inside items/not",
+                value!({
+                    "type": "object",
+                    "properties": {
+                        "arr": {
+                            "type": "array",
+                            "items": {"not": {"$id": "urn:example:n", "type": "integer"}},
+                        }
+                    },
+                    "required": ["arr"],
+                }),
+            ),
+        ] {
+            let d = pairs(&schema, Values::Python, Keys::Dict)
+                .expect("pairs")
+                .to_json();
+            assert_eq!(
+                d["elements"][0]["elements"][1]["type"], "json_schema",
+                "{label}"
+            );
+        }
+
+        let prop_named_id = value!({
+            "type": "object",
+            "properties": {
+                "user": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}, "ok": {"type": "boolean"}},
+                    "required": ["id", "ok"],
+                }
+            },
+            "required": ["user"],
+        });
+        let pid_dict = pairs(&prop_named_id, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(
+            pid_dict["elements"][0]["elements"][1]["type"], "tag",
+            "property literally named `id` is not a schema resource keyword"
+        );
+
         let diamond = value!({
             "type": "object",
             "$defs": {
@@ -2400,7 +2595,7 @@ mod tests {
             .to_json();
         assert_eq!(
             tf_dict["elements"][0]["elements"][1]["type"], "tag",
-            "20 optional booleans fit BYTES without placeholder double-charge"
+            "20 optional booleans fit within BYTES"
         );
 
         // 19 optional booleans + optional boolean[] tail fits exact serialized BYTES (64,033 B).
@@ -2419,18 +2614,36 @@ mod tests {
         });
         let b19_g = pairs(&b19_schema, Values::Python, Keys::Dict).expect("pairs");
         assert_eq!(
-            grammar_bytes(&b19_g),
+            json_len(&b19_g),
             serde_json::to_string(&b19_g).expect("json").len()
         );
+        let mixed_leaves = value!({
+            "type": "object",
+            "properties": {
+                "box": {
+                    "type": "object",
+                    "properties": {"s": {"type": "string"}, "n": {"type": "integer"}},
+                    "required": ["s", "n"],
+                }
+            },
+            "required": ["box"],
+        });
+        let mixed_g = pairs(&mixed_leaves, Values::Python, Keys::Dict).expect("pairs");
+        let mixed_s = serde_json::to_string(&mixed_g).expect("json");
+        assert!(
+            mixed_s.contains(r#""type":"regex""#) && mixed_s.contains(r#""type":"json_schema""#)
+        );
+        assert_eq!(json_len(&mixed_g), mixed_s.len());
         let b19_j = b19_g.to_json();
+        let b19_s = b19_j.to_string();
         assert_eq!(b19_j["elements"][0]["elements"][1]["type"], "tag");
-        assert!(b19_j
-            .to_string()
-            .contains(r#""value":"'tail': "},{"type":"tag","begin":"[""#));
+        assert!(
+            b19_s.contains(r#""value":"'tail': "},{"type":"tag","begin":"[""#)
+                && !b19_s.contains("json_schema")
+        );
 
-        // 29 optional strings + required nonempty string array stays within BYTES without
-        // double-charging array item placeholders, and optional boolean[][] + string + 1,003-enum
-        // stays within NODES.
+        // 29 optional strings and a required non-empty string array stay within BYTES, and an
+        // optional boolean[][] beside a string and a 1,003-value enum stays within NODES.
         let mut strs29 = serde_json::Map::new();
         for i in 0..29 {
             strs29.insert(format!("s{i:02}"), value!({"type": "string"}));
@@ -2466,6 +2679,76 @@ mod tests {
         assert!(
             nba_dict.to_json().to_string().contains(r#""value":"True""#),
             "boolean[][] should expand inner booleans within NODES"
+        );
+
+        let mut six_nulls = serde_json::Map::new();
+        for i in 0..6 {
+            six_nulls.insert(format!("n{i}"), value!({"type": "null"}));
+        }
+        let enum1922: Vec<Value> = (0..1922).map(|i| value!(format!("v{i}"))).collect();
+        let tight_obj_budget = value!({
+            "type": "object",
+            "properties": {
+                "e": {"type": "string", "enum": enum1922},
+                "box": {"type": "object", "properties": six_nulls},
+            },
+            "required": ["box"],
+        });
+        let tight_obj_s = pairs(&tight_obj_budget, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json()
+            .to_string();
+        assert!(
+            tight_obj_s.contains(r#""value":"'box': "},{"type":"tag","begin":"{""#),
+            "six optional nulls fit within remaining NODES"
+        );
+
+        let enum2028: Vec<Value> = (0..2028).map(|i| value!(format!("v{i}"))).collect();
+        let tight_bool_const = value!({
+            "type": "object",
+            "properties": {
+                "e": {"type": "string", "enum": enum2028},
+                "box": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "boolean", "const": true},
+                        "b": {"type": "object", "properties": {"x": {"type": "null"}}},
+                    },
+                    "required": ["a", "b"],
+                },
+            },
+            "required": ["box"],
+        });
+        let tight_bc_s = pairs(&tight_bool_const, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json()
+            .to_string();
+        assert!(
+            tight_bc_s.contains(r#""value":"'box': "},{"type":"tag","begin":"{""#)
+                && tight_bc_s.contains(r#""value":"'b': "},{"type":"json_schema""#),
+            "boolean const must charge its full node so later sibling falls back without aborting box"
+        );
+
+        let enum700: Vec<Value> = (0..700).map(|i| value!(format!("v{i:03}"))).collect();
+        let tight_enum = value!({
+            "type": "object",
+            "properties": {
+                "box": {
+                    "type": "object",
+                    "properties": {"k": {"type": "string", "enum": enum700}},
+                    "required": ["k"],
+                }
+            },
+            "required": ["box"],
+        });
+        let tight_enum_s = pairs(&tight_enum, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json()
+            .to_string();
+        assert!(
+            tight_enum_s.contains(r#""value":"'box': "},{"type":"tag","begin":"{""#)
+                && !tight_enum_s.contains("json_schema"),
+            "700-word nested string enum fits within BYTES"
         );
 
         // Boolean `enum` charges node/byte budget so a later sibling falls back while `box` stays Python.
