@@ -84,6 +84,16 @@ impl ProxyRequest {
     }
 }
 
+fn is_json_media_type(ct: &str) -> bool {
+    let (_, s) = match ct.split(';').next().unwrap_or("").trim().split_once('/') {
+        Some(p) if !p.0.is_empty() && !p.1.contains('/') => p,
+        _ => return false,
+    };
+    let suf = s.rsplit_once('+');
+    s.eq_ignore_ascii_case("json")
+        || suf.is_some_and(|(b, x)| !b.is_empty() && x.eq_ignore_ascii_case("json"))
+}
+
 /// When `truncated_by_read` is true the bytes were cut off while reading, so JSON parsing is
 /// skipped and the result is always reported truncated.
 pub(crate) fn parse_body(
@@ -99,7 +109,7 @@ pub(crate) fn parse_body(
     }
     let is_json = content_type
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("json"));
+        .is_some_and(is_json_media_type);
     if is_json {
         if let Ok(v) = serde_json::from_slice::<Value>(bytes) {
             return (v, false);
@@ -137,6 +147,43 @@ fn same_selected_target(selected: &RlWorkerInfo, live: &RlWorkerInfo) -> bool {
         && selected.control_dial_url == live.control_dial_url
 }
 
+struct FlushFlag(Option<Value>);
+
+impl<'de> serde::Deserialize<'de> for FlushFlag {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, Visitor};
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = FlushFlag;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<FlushFlag, A::Error> {
+                let mut flush = None;
+                while let Some(k) = m.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if k == "flush_cache" {
+                        flush = Some(m.next_value()?);
+                    } else {
+                        let _ = m.next_value::<IgnoredAny>()?;
+                    }
+                }
+                Ok(FlushFlag(flush))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+pub(crate) fn flushes_cache(req: &ProxyRequest) -> bool {
+    req.path == "flush_cache"
+        || (req.method == Method::POST
+            && req.path.starts_with("update_weights_")
+            && !req.path.contains('/')
+            && (req.body.is_empty()
+                || serde_json::from_slice::<FlushFlag>(&req.body)
+                    .is_ok_and(|f| f.0 != Some(Value::Bool(false)))))
+}
+
 /// Send `req` to `worker`. `Err` only for transport failures; an upstream
 /// 4xx/5xx is a successful proxy with that status in the outcome.
 pub async fn call_worker(
@@ -144,7 +191,14 @@ pub async fn call_worker(
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
 ) -> Result<RlCallOutcome, RlError> {
-    call_worker_matching(state, worker, req, None).await
+    let outcome = call_worker_matching(state, worker, req, None).await?;
+    if flushes_cache(req) && outcome.is_success() && outcome.body["success"] != false {
+        let dp = worker.is_dp_aware.then(|| worker.base_url.clone());
+        state
+            .finish_flush(vec![(worker.id.clone(), worker.url.clone(), dp)])
+            .await;
+    }
+    Ok(outcome)
 }
 
 /// The selector is re-evaluated against the live worker at slot admission, so selector-dependent

@@ -293,6 +293,28 @@ fn holders_of_hit(
     listed.iter().map(|key| Arc::clone(key)).collect()
 }
 
+/// Held read guard on [`NodeTenants`] for inspecting multiple path nodes at one instant.
+pub(super) struct TenantsReadGuard<'a>(RwLockReadGuard<'a, TenantEntries>);
+
+impl TenantsReadGuard<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        matches!(*self.0, TenantEntries::Inline(None))
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn tenants_of_hit(&self, named: &mut TenantKey) -> Vec<TenantId> {
+        match &*self.0 {
+            TenantEntries::Inline(None) => Vec::new(),
+            TenantEntries::Inline(Some(entry)) => {
+                *named = entry.key.clone();
+                vec![Arc::clone(&entry.key)]
+            }
+            TenantEntries::Many(map) => holders_of_hit(map, named),
+        }
+    }
+}
+
 impl NodeTenants {
     pub(super) fn new() -> Self {
         Self {
@@ -492,6 +514,10 @@ impl NodeTenants {
         *self.entries.write() = TenantEntries::Inline(None);
     }
 
+    pub(super) fn read_guard(&self) -> TenantsReadGuard<'_> {
+        TenantsReadGuard(self.entries.read())
+    }
+
     /// The tenants a hit lists and, by `named`, the one it names, as of one moment: `named` changes
     /// where it does not hold the node and another tenant does. Empty where nobody is left.
     #[inline(always)]
@@ -503,6 +529,38 @@ impl NodeTenants {
                 vec![Arc::clone(&entry.key)]
             }
             TenantEntries::Many(map) => holders_of_hit(map, named),
+        }
+    }
+
+    /// Like [`Self::tenants_of_hit`], writing holder keys into a stack buffer with no heap
+    /// allocation or `Arc` clones. Returns the number of keys written (`0` when unowned).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn capture_hit_keys(
+        &self,
+        named: &mut TenantKey,
+        out: &mut [Option<TenantKey>; MATCHED_TENANTS_CAP],
+    ) -> usize {
+        match &*self.entries.read() {
+            TenantEntries::Inline(None) => 0,
+            TenantEntries::Inline(Some(entry)) => {
+                *named = entry.key.clone();
+                out[0] = Some(entry.key.clone());
+                1
+            }
+            TenantEntries::Many(map) => {
+                let mut len = 0;
+                for key in map.keys().take(MATCHED_TENANTS_CAP) {
+                    out[len] = Some(key.clone());
+                    len += 1;
+                }
+                if !map.contains_key(named) {
+                    if let Some(first) = out[0].as_ref() {
+                        named.clone_from(first);
+                    }
+                }
+                len
+            }
         }
     }
 

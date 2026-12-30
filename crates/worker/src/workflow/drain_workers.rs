@@ -22,8 +22,8 @@ pub enum Pin {
     Held { id: WorkerId, revision: u64 },
 }
 
-/// Read the removal's pin for a URL. A held revision still needs to be checked
-/// at the drain, since the worker can move after the pin was read.
+/// Read the removal's pin for a URL. A revision the request pinned still needs to be checked at
+/// the drain, since the worker can move after the pin was read.
 pub fn pin<G: Generation>(
     registry: &WorkerRegistry<G>,
     pins: Option<&HashMap<String, Option<u64>>>,
@@ -115,7 +115,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
             // Resolve against the live registry: a worker that became `Ready` after
             // `find_workers_to_remove` ran would otherwise bypass the drain.
             let url = snapshot.url();
-            let (worker_id, revision) = match pin(registry, pins, url) {
+            let worker_id = match pin(registry, pins, url) {
                 Pin::Absent => {
                     debug!(
                         "Worker {} not in registry, skipping drain transition",
@@ -131,10 +131,11 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
                     );
                     continue;
                 }
-                Pin::Held { id, revision } => (id, revision),
+                Pin::Held { id, .. } => id,
             };
+            let pinned = pins.and_then(|p| p.get(worker_id.as_str()).copied().flatten());
             // Check Ready under the same lock as the write so a probe's demotion stands.
-            let drained = registry.apply_if_revision(&worker_id, revision, |worker| {
+            let drained = registry.transition_under_lock(&worker_id, pinned, |worker| {
                 let status = worker.status();
                 (
                     (Arc::clone(worker), status == WorkerStatus::Draining),
@@ -152,10 +153,7 @@ impl<H: WorkflowHost> StepExecutor<WorkerRemovalWorkflowData<H>> for DrainWorker
                 }
                 // A revision the request pinned that no longer holds means a replacement, which the
                 // job leaves alone; otherwise the worker stays the job's.
-                None => match (
-                    pins.and_then(|pins| pins.get(worker_id.as_str()).copied().flatten()),
-                    registry.get(&worker_id),
-                ) {
+                None => match (pinned, registry.get(&worker_id)) {
                     (Some(pinned), Some(current)) => debug!(
                         worker_url = %Endpoint::redacted_str(url),
                         pinned_revision = pinned,
@@ -508,6 +506,77 @@ mod tests {
             events.try_recv().is_err(),
             "the step published nothing: no Draining"
         );
+    }
+
+    #[tokio::test]
+    async fn an_unguarded_pin_drains_a_worker_rebuilt_before_the_lock() {
+        for (label, pinned_revision) in [("unguarded", None), ("exact revision", Some(0))] {
+            let url = "http://w1:8080";
+            let worker = build_worker(url, 0, WorkerStatus::Ready);
+            let host = make_host(&[Arc::clone(&worker)]);
+            let registry = &host.worker_registry;
+            let worker_id = registry.get_id_by_url(url).expect("registered");
+            let mut ctx = make_context(Arc::clone(&host), vec![Arc::clone(&worker)]);
+            ctx.data.config.expected_revisions = Some(HashMap::from([(
+                worker_id.as_str().to_owned(),
+                pinned_revision,
+            )]));
+
+            let result = registry.with_another_write_before_the_lock(
+                |_| {
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("a runtime for the step")
+                        .block_on(DrainWorkersStep.execute(&mut ctx))
+                },
+                |registry| {
+                    let rebuilt = build_worker(url, 0, WorkerStatus::Ready);
+                    assert!(
+                        registry.replace_claiming_local(&worker_id, rebuilt, 0),
+                        "{label}: PATCH rebuilds the Ready worker before the lock"
+                    );
+                },
+            );
+
+            assert_eq!(result.expect("the step succeeds"), StepResult::Success);
+            let current = registry.get(&worker_id).expect("rebuilt worker stands");
+            assert_eq!(current.revision(), 1, "{label}");
+            if pinned_revision.is_none() {
+                assert_eq!(
+                    current.status(),
+                    WorkerStatus::Draining,
+                    "{label}: rebuilt worker enters Draining"
+                );
+                assert_eq!(
+                    ctx.data.drained_workers.len(),
+                    1,
+                    "{label}: rebuilt worker enters the settle list"
+                );
+                assert_eq!(
+                    ctx.data.actual_workers_to_remove.as_ref().map(Vec::len),
+                    Some(1),
+                    "{label}: rebuilt worker stays queued for removal after settling"
+                );
+            } else {
+                assert_eq!(
+                    current.status(),
+                    WorkerStatus::Ready,
+                    "{label}: exact-revision pin leaves rebuilt worker Ready"
+                );
+                assert!(
+                    ctx.data.drained_workers.is_empty(),
+                    "{label}: exact-revision pin does not settle replacement"
+                );
+                assert!(
+                    ctx.data
+                        .actual_workers_to_remove
+                        .as_ref()
+                        .is_some_and(Vec::is_empty),
+                    "{label}: exact-revision pin drops replacement from removal"
+                );
+            }
+        }
     }
 
     fn make_pinned_context(

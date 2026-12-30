@@ -381,3 +381,291 @@ fn a_retry_keeps_lfu_counts_and_stops_under_churn() {
         .expect("spawn");
     handle.join().expect("churn thread");
 }
+
+#[test]
+fn a_retry_under_lfu_does_not_double_credit_detached_ancestors_or_splits() {
+    let below = |node: &NodeRef| Arc::clone(node.children.iter().next().unwrap().value());
+
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        for (path, id) in [("ab", "t0"), ("ab", "t1"), ("abcd", "t0"), ("abcdef", "t0")] {
+            tree.insert_tokens(&pages(path), id);
+        }
+        let n1 = below(&tree.root);
+        let hits_before = n1.hit_count.load(Ordering::Relaxed);
+        let inside = Arc::clone(&tree);
+        HIT_GAPS.with(|cell| {
+            *cell.borrow_mut() = (
+                3,
+                Some(Box::new(move |_| inside.remove_tenant_all(&tenant("t0")))),
+            );
+        });
+        let hit = if fused {
+            tree.match_and_insert_with(&pages("abcdef"), |_| None)
+        } else {
+            tree.match_prefix_with_counts(&pages("abcdef"))
+        };
+        assert!(HIT_GAPS.with(|cell| cell.take().1).is_none());
+        assert_eq!(hit.matched_token_count, 2 * PAGE_SIZE);
+        assert_eq!(hit.tenant, tenant("t1"));
+        assert_eq!(
+            n1.hit_count.load(Ordering::Relaxed),
+            hits_before + 1,
+            "multi-node detach, fused={fused}"
+        );
+    }
+
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        for (path, id) in [("abcd", "t0"), ("abcd", "t1"), ("abcdef", "t0")] {
+            tree.insert_tokens(&pages(path), id);
+        }
+        let n1 = below(&tree.root);
+        let n2 = below(&n1);
+        let hits_before = n1.hit_count.load(Ordering::Relaxed);
+        let (inside, n2_clear) = (Arc::clone(&tree), Arc::clone(&n2));
+        let t0_key = intern_tenant("t0");
+        HIT_GAPS.with(|cell| {
+            *cell.borrow_mut() = (
+                2,
+                Some(Box::new(move |_| {
+                    n2_clear.tenant_last_access_time.clear();
+                    let n2_fill = Arc::clone(&n2_clear);
+                    HIT_GAPS.with(|cell| {
+                        *cell.borrow_mut() = (
+                            0,
+                            Some(Box::new(move |_| {
+                                n2_fill.tenant_last_access_time.insert(t0_key, 1);
+                                HIT_GAPS.with(|cell| {
+                                    *cell.borrow_mut() = (
+                                        1,
+                                        Some(Box::new(move |_| {
+                                            inside.insert_tokens(&pages("abxy"), "t1");
+                                            inside.remove_tenant_all(&tenant("t0"));
+                                        })),
+                                    );
+                                });
+                            })),
+                        );
+                    });
+                })),
+            );
+        });
+        let hit = if fused {
+            tree.match_and_insert_with(&pages("abcdef"), |_| None)
+        } else {
+            tree.match_prefix_with_counts(&pages("abcdef"))
+        };
+        assert!(HIT_GAPS.with(|cell| cell.take().1).is_none());
+        assert_eq!(hit.matched_token_count, 4 * PAGE_SIZE);
+        assert_eq!(hit.tenant, tenant("t1"));
+        let split_prefix = below(&tree.root);
+        assert!(!Arc::ptr_eq(&split_prefix, &n1));
+        assert_eq!(
+            split_prefix.hit_count.load(Ordering::Relaxed),
+            hits_before + 2,
+            "split during retry (+1 from hit, +1 from abxy insert), fused={fused}"
+        );
+        assert_eq!(
+            n1.hit_count.load(Ordering::Relaxed),
+            hits_before + 1,
+            "split suffix not double-credited, fused={fused}"
+        );
+    }
+
+    let chain: String = ('a'..='t').collect();
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        for len in 1..=20 {
+            tree.insert_tokens(&pages(&chain[..len]), "t0");
+            if len <= 18 {
+                tree.insert_tokens(&pages(&chain[..len]), "t1");
+            }
+        }
+        let mut nodes = Vec::new();
+        let mut curr = Arc::clone(&tree.root);
+        for _ in 0..18 {
+            curr = below(&curr);
+            nodes.push(Arc::clone(&curr));
+        }
+        let before: Vec<u64> = nodes
+            .iter()
+            .map(|n| n.hit_count.load(Ordering::Relaxed))
+            .collect();
+        let inside = Arc::clone(&tree);
+        HIT_GAPS.with(|cell| {
+            *cell.borrow_mut() = (
+                20,
+                Some(Box::new(move |_| inside.remove_tenant_all(&tenant("t0")))),
+            );
+        });
+        let hit = if fused {
+            tree.match_and_insert_with(&pages(&chain), |_| None)
+        } else {
+            tree.match_prefix_with_counts(&pages(&chain))
+        };
+        assert!(HIT_GAPS.with(|cell| cell.take().1).is_none());
+        assert_eq!(hit.matched_token_count, 18 * PAGE_SIZE);
+        assert_eq!(hit.tenant, tenant("t1"));
+        for (i, (node, prev)) in nodes.iter().zip(before).enumerate() {
+            assert_eq!(
+                node.hit_count.load(Ordering::Relaxed),
+                prev + 1,
+                "depth {i}, fused={fused}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_capture_walk_stamps_a_switched_tenant_only_on_a_full_edge_and_respects_lfu() {
+    let below = |node: &NodeRef| Arc::clone(node.children.iter().next().unwrap().value());
+
+    struct FullCap {
+        tree: Arc<TokenTree>,
+        n1: NodeRef,
+        n2: NodeRef,
+        t0: TenantKey,
+        drop_id: TenantId,
+        saw_n2_touch: Rc<Cell<bool>>,
+        saw_n1_capture: Rc<Cell<bool>>,
+        retries: Rc<Cell<usize>>,
+    }
+    fn arm_full_cap(ctx: FullCap) {
+        HIT_GAPS.with(|cell| {
+            *cell.borrow_mut() = (
+                0,
+                Some(Box::new(move |node: &Node| {
+                    if std::ptr::eq(node, Arc::as_ptr(&ctx.n1)) {
+                        if ctx.retries.get() == 1 + MAX_HIT_RETRIES
+                            && ctx.saw_n1_capture.replace(true)
+                        {
+                            ctx.tree.remove_tenant_all(&ctx.drop_id);
+                            ctx.n2.tenant_last_access_time.clear();
+                        } else {
+                            ctx.n2.tenant_last_access_time.insert(ctx.t0.clone(), 1);
+                        }
+                    } else if ctx.saw_n2_touch.replace(true) {
+                        ctx.saw_n2_touch.set(false);
+                        ctx.retries.set(ctx.retries.get() + 1);
+                        ctx.n2.tenant_last_access_time.clear();
+                    }
+                    arm_full_cap(ctx);
+                })),
+            );
+        });
+    }
+
+    for policy in [EvictionPolicy::Lru, EvictionPolicy::Lfu] {
+        for fused in [false, true] {
+            let tree = Arc::new(TokenTree::with_policy(policy));
+            for (path, id) in [("ab", "t0"), ("ab", "t1"), ("abcd", "t0")] {
+                tree.insert_tokens(&pages(path), id);
+            }
+            let n1 = below(&tree.root);
+            let n2 = below(&n1);
+            let first = tree.match_prefix_with_counts(&pages("ab")).tenant;
+            let other = if first.as_ref() == "t0" { "t1" } else { "t0" };
+            let stamp_before = n1.tenant_last_access_time.get(other).unwrap();
+            let hits_before = n1.hit_count.load(Ordering::Relaxed);
+            let _ = next_timestamp();
+            let retries = Rc::new(Cell::new(0));
+            arm_full_cap(FullCap {
+                tree: Arc::clone(&tree),
+                n1: Arc::clone(&n1),
+                n2,
+                t0: intern_tenant("t0"),
+                drop_id: Arc::clone(&first),
+                saw_n2_touch: Rc::new(Cell::new(false)),
+                saw_n1_capture: Rc::new(Cell::new(false)),
+                retries: Rc::clone(&retries),
+            });
+            let hit = if fused {
+                tree.match_and_insert_with(&pages("abcd"), |_| None)
+            } else {
+                tree.match_prefix_with_counts(&pages("abcd"))
+            };
+            HIT_GAPS.with(|cell| *cell.borrow_mut() = (0, None));
+            assert_eq!(retries.get(), 1 + MAX_HIT_RETRIES);
+            assert_eq!(hit.matched_token_count, 2 * PAGE_SIZE);
+            assert_eq!(hit.tenant.as_ref(), other);
+            assert!(
+                n1.tenant_last_access_time.get(other).unwrap() > stamp_before,
+                "{policy:?}, fused={fused}"
+            );
+            let expected_hits = hits_before + usize::from(policy == EvictionPolicy::Lfu) as u64;
+            assert_eq!(
+                n1.hit_count.load(Ordering::Relaxed),
+                expected_hits,
+                "{policy:?}, fused={fused}"
+            );
+        }
+    }
+
+    struct PartCap {
+        n1: NodeRef,
+        n2: NodeRef,
+        t0: TenantKey,
+        t1: TenantKey,
+        stamp: u64,
+        drop_id: TenantId,
+        saw_n2_touch: Rc<Cell<bool>>,
+        retries: Rc<Cell<usize>>,
+    }
+    fn arm_part_cap(ctx: PartCap) {
+        HIT_GAPS.with(|cell| {
+            *cell.borrow_mut() = (
+                0,
+                Some(Box::new(move |node: &Node| {
+                    if std::ptr::eq(node, Arc::as_ptr(&ctx.n1)) {
+                        ctx.n2
+                            .tenant_last_access_time
+                            .insert(ctx.t0.clone(), ctx.stamp);
+                        ctx.n2
+                            .tenant_last_access_time
+                            .insert(ctx.t1.clone(), ctx.stamp);
+                    } else if ctx.saw_n2_touch.replace(true) {
+                        ctx.saw_n2_touch.set(false);
+                        let n = ctx.retries.get();
+                        ctx.retries.set(n + 1);
+                        if n < 1 + MAX_HIT_RETRIES {
+                            ctx.n2.tenant_last_access_time.clear();
+                        } else {
+                            ctx.n2.tenant_last_access_time.remove(&ctx.drop_id);
+                        }
+                    }
+                    arm_part_cap(ctx);
+                })),
+            );
+        });
+    }
+
+    let tree = Arc::new(TokenTree::new());
+    for id in ["t0", "t1"] {
+        tree.insert_tokens(&pages("ab"), id);
+        tree.insert_tokens(&pages("abcdef"), id);
+    }
+    let n1 = below(&tree.root);
+    let n2 = below(&n1);
+    let first = tree.match_prefix_with_counts(&pages("abcd")).tenant;
+    let other = if first.as_ref() == "t0" { "t1" } else { "t0" };
+    let stamp_before = n2.tenant_last_access_time.get(other).unwrap();
+    let _ = next_timestamp();
+    let retries = Rc::new(Cell::new(0));
+    arm_part_cap(PartCap {
+        n1,
+        n2: Arc::clone(&n2),
+        t0: intern_tenant("t0"),
+        t1: intern_tenant("t1"),
+        stamp: stamp_before,
+        drop_id: Arc::clone(&first),
+        saw_n2_touch: Rc::new(Cell::new(false)),
+        retries: Rc::clone(&retries),
+    });
+    let hit = tree.match_prefix_with_counts(&pages("abcd"));
+    HIT_GAPS.with(|cell| *cell.borrow_mut() = (0, None));
+    assert_eq!(retries.get(), 2 + MAX_HIT_RETRIES);
+    assert_eq!(hit.matched_token_count, 4 * PAGE_SIZE);
+    assert_eq!(hit.tenant.as_ref(), other);
+    assert_eq!(n2.tenant_last_access_time.get(other).unwrap(), stamp_before);
+}

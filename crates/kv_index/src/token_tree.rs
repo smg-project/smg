@@ -16,13 +16,11 @@ use parking_lot::RwLock as ParkingLotRwLock;
 use rustc_hash::FxBuildHasher;
 use tracing::debug;
 
-#[cfg(test)]
-use super::common::MATCHED_TENANTS_CAP;
 use super::{
     common::{
         acquire_leaf_state, ensure_root_rows, intern_tenant, EvictGuard, MatchResult, NodeTenants,
         SizeKey, SizeMap, TenantBitset, TenantEntry, TenantHashBuilder, TenantId, TenantKey,
-        FIRST_STAMP, MAX_HIT_RETRIES,
+        FIRST_STAMP, MATCHED_TENANTS_CAP, MAX_HIT_RETRIES,
     },
     RadixTree,
 };
@@ -888,6 +886,18 @@ impl Node {
         self.tenant_last_access_time.tenants_of_hit(named)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn capture_hit_keys(
+        &self,
+        named: &mut TenantKey,
+        out: &mut [Option<TenantKey>; MATCHED_TENANTS_CAP],
+    ) -> usize {
+        #[cfg(test)]
+        tests::on_hit_gap(self);
+        self.tenant_last_access_time.capture_hit_keys(named, out)
+    }
+
     #[inline(never)]
     fn touch_existing_tenant(&self, tenant: &TenantKey, ts: u64, track_lfu: bool) -> bool {
         if !self.tenant_last_access_time.touch_existing(tenant, ts) {
@@ -986,6 +996,78 @@ struct ReplayStep {
     node: NodeRef,
     stamped: Option<TenantKey>,
     key: TokenPageKey,
+}
+
+struct RetryInsert<'a, 't> {
+    tokens: &'a [TokenId],
+    input_token_count: usize,
+    path_hash: Option<u64>,
+    select: &'a mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
+    credited_path: &'a [ReplayStep],
+    emptied: &'a NodeRef,
+}
+
+enum LfuCredited<'a> {
+    Walk1 {
+        inline: [u64; 16],
+        len: usize,
+        overflow: Vec<u64>,
+    },
+    Retry(&'a mut HashSet<u64, FxBuildHasher>),
+}
+
+impl LfuCredited<'_> {
+    fn walk1() -> Self {
+        Self::Walk1 {
+            inline: [0; 16],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn contains(&self, creation_time: u64) -> bool {
+        match self {
+            Self::Walk1 { .. } => false,
+            Self::Retry(set) => set.contains(&creation_time),
+        }
+    }
+
+    #[inline(always)]
+    fn record(&mut self, creation_time: u64) {
+        match self {
+            Self::Walk1 {
+                inline,
+                len,
+                overflow,
+            } => match inline.get_mut(*len) {
+                Some(slot) => {
+                    *slot = creation_time;
+                    *len += 1;
+                }
+                None => overflow.push(creation_time),
+            },
+            Self::Retry(set) => {
+                set.insert(creation_time);
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn into_set(self) -> HashSet<u64, FxBuildHasher> {
+        let mut set = HashSet::with_hasher(FxBuildHasher);
+        if let Self::Walk1 {
+            inline,
+            len,
+            overflow,
+        } = self
+        {
+            set.extend(inline[..len].iter().copied());
+            set.extend(overflow);
+        }
+        set
+    }
 }
 
 enum ReplayOwned {
@@ -1635,26 +1717,18 @@ impl TokenTree {
         }
         let tokens = &tokens[..aligned_len];
         let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
-        match self.match_prefix_once::<false>(tokens, input_token_count, track_lfu, None) {
-            Ok(result) => result,
-            Err(emptied) => self.match_prefix_retry(tokens, input_token_count, track_lfu, &emptied),
+        let mut walk1 = LfuCredited::walk1();
+        if let Some(result) =
+            self.match_prefix_once::<false>(tokens, input_token_count, track_lfu, &mut walk1)
+        {
+            return result;
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn credited_ancestors(&self, leaf: &NodeRef) -> Vec<NodeRef> {
-        let mut credited = Vec::new();
-        let mut curr = Arc::clone(leaf);
-        while !Arc::ptr_eq(&curr, &self.root) {
-            let parent = curr.parent.read().upgrade();
-            credited.push(curr);
-            match parent {
-                Some(p) => curr = p,
-                None => break,
-            }
-        }
-        credited
+        let credited = if track_lfu {
+            walk1.into_set()
+        } else {
+            HashSet::with_hasher(FxBuildHasher)
+        };
+        self.match_prefix_retry(tokens, input_token_count, track_lfu, credited)
     }
 
     #[cold]
@@ -1664,38 +1738,25 @@ impl TokenTree {
         tokens: &[TokenId],
         input_token_count: usize,
         track_lfu: bool,
-        emptied: &NodeRef,
+        mut credited: HashSet<u64, FxBuildHasher>,
     ) -> PrefixMatchResult {
-        let mut credited = if track_lfu {
-            self.credited_ancestors(emptied)
-        } else {
-            Vec::new()
-        };
         for _ in 0..MAX_HIT_RETRIES {
-            if let Ok(result) = self.match_prefix_once::<false>(
-                tokens,
-                input_token_count,
-                track_lfu,
-                Some(&mut credited),
-            ) {
+            let mut seen = LfuCredited::Retry(&mut credited);
+            if let Some(result) =
+                self.match_prefix_once::<false>(tokens, input_token_count, track_lfu, &mut seen)
+            {
                 return result;
             }
             std::hint::spin_loop();
         }
-        match self.match_prefix_once::<true>(
-            tokens,
-            input_token_count,
-            track_lfu,
-            Some(&mut credited),
-        ) {
-            Ok(result) => result,
-            Err(_) => PrefixMatchResult {
+        let mut seen = LfuCredited::Retry(&mut credited);
+        self.match_prefix_once::<true>(tokens, input_token_count, track_lfu, &mut seen)
+            .unwrap_or_else(|| PrefixMatchResult {
                 tenant: intern_tenant("empty").into(),
                 matched_token_count: 0,
                 input_token_count,
                 matched_tenants: Vec::new(),
-            },
-        }
+            })
     }
 
     fn match_prefix_once<const CAPTURE: bool>(
@@ -1703,14 +1764,18 @@ impl TokenTree {
         tokens: &[TokenId],
         input_token_count: usize,
         track_lfu: bool,
-        mut credited: Option<&mut Vec<NodeRef>>,
-    ) -> Result<PrefixMatchResult, NodeRef> {
+        credited: &mut LfuCredited<'_>,
+    ) -> Option<PrefixMatchResult> {
         let page_size = self.page_size;
         let mut matched_tokens = 0;
         let mut last_tenant: Option<TenantKey> = None;
         let mut last_match_node: Option<NodeRef> = None;
         let mut last_partial = false;
-        let mut captured: Option<(usize, TenantKey, Vec<TenantId>)> = None;
+        let mut best_keys = [const { None }; MATCHED_TENANTS_CAP];
+        let mut best_len = 0usize;
+        let mut best_matched = 0usize;
+        let mut best_named: Option<TenantKey> = None;
+        let mut best_node: Option<(NodeRef, bool, bool)> = None;
         let mut remaining = tokens;
         let mut current = Arc::clone(&self.root);
 
@@ -1754,10 +1819,7 @@ impl TokenTree {
                         MatchStep::Done
                     } else {
                         let partial = match_len < child_tokens.len();
-                        let should_lfu = track_lfu
-                            && !credited
-                                .as_deref()
-                                .is_some_and(|seen| seen.iter().any(|n| Arc::ptr_eq(n, &child)));
+                        let should_lfu = track_lfu && !credited.contains(child.creation_time);
                         let mut tenant = if partial {
                             child.tenant_of_part(should_lfu)
                         } else {
@@ -1768,18 +1830,22 @@ impl TokenTree {
                             MatchStep::Done
                         } else {
                             if should_lfu {
-                                if let Some(seen) = credited.as_deref_mut() {
-                                    seen.push(Arc::clone(&child));
-                                }
+                                credited.record(child.creation_time);
                             }
                             if CAPTURE {
                                 if let Some(mut named) = tenant.take() {
-                                    let holders = child.matched_tenants(&mut named);
-                                    if holders.is_empty() {
+                                    let walked = named.clone();
+                                    let mut step_keys = [const { None }; MATCHED_TENANTS_CAP];
+                                    let count = child.capture_hit_keys(&mut named, &mut step_keys);
+                                    if count == 0 {
                                         break 'probe MatchStep::Done;
                                     }
-                                    captured =
-                                        Some((matched_tokens + match_len, named.clone(), holders));
+                                    best_keys = step_keys;
+                                    best_len = count;
+                                    best_matched = matched_tokens + match_len;
+                                    best_named = Some(named.clone());
+                                    best_node =
+                                        Some((Arc::clone(&child), named != walked, partial));
                                     tenant = Some(named);
                                 }
                             }
@@ -1835,14 +1901,23 @@ impl TokenTree {
         }
 
         if CAPTURE {
-            return Ok(match captured {
-                Some((matched, named, holders)) => PrefixMatchResult {
-                    tenant: named.into(),
-                    matched_token_count: matched,
-                    input_token_count,
-                    matched_tenants: holders,
-                },
-                None => PrefixMatchResult {
+            return Some(match (best_named, best_node) {
+                (Some(named), Some((node, switched, partial))) => {
+                    if !partial && switched {
+                        node.touch_existing_tenant(&named, next_timestamp(), false);
+                    }
+                    let mut matched_tenants = Vec::with_capacity(best_len);
+                    for key in best_keys[..best_len].iter().flatten() {
+                        matched_tenants.push(TenantId::from(key.clone()));
+                    }
+                    PrefixMatchResult {
+                        tenant: named.into(),
+                        matched_token_count: best_matched,
+                        input_token_count,
+                        matched_tenants,
+                    }
+                }
+                _ => PrefixMatchResult {
                     tenant: intern_tenant("empty").into(),
                     matched_token_count: 0,
                     input_token_count,
@@ -1856,13 +1931,13 @@ impl TokenTree {
             let walked = named.clone();
             matched_tenants = node.matched_tenants(named);
             if matched_tenants.is_empty() {
-                return Err(node);
+                return None;
             }
             if !last_partial && *named != walked {
                 node.touch_existing_tenant(named, next_timestamp(), false);
             }
         }
-        Ok(PrefixMatchResult {
+        Some(PrefixMatchResult {
             tenant: last_tenant.unwrap_or_else(|| intern_tenant("empty")).into(),
             matched_token_count: matched_tokens,
             input_token_count,
@@ -2070,15 +2145,15 @@ impl TokenTree {
             let mut named = t.clone();
             matched_tenants = node.matched_tenants(&mut named);
             if matched_tenants.is_empty() {
-                return self.retry_match_and_insert(
+                let mut retry = RetryInsert {
                     tokens,
                     input_token_count,
                     path_hash,
                     select,
-                    before_record,
-                    track_lfu,
-                    node,
-                );
+                    credited_path: &path[..held],
+                    emptied: node,
+                };
+                return self.retry_match_and_insert(&mut retry, before_record);
             }
             if partial.is_none() && named != *t {
                 node.touch_existing_tenant(&named, ts, false);
@@ -2203,24 +2278,24 @@ impl TokenTree {
 
     #[cold]
     #[inline(never)]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "cold retry path kept out of line from match_and_insert_inner"
-    )]
     fn retry_match_and_insert<'t>(
         &self,
-        tokens: &[TokenId],
-        input_token_count: usize,
-        path_hash: Option<u64>,
-        select: &mut dyn FnMut(&PrefixMatchResult) -> Option<&'t str>,
+        retry: &mut RetryInsert<'_, 't>,
         before_record: impl FnOnce(),
-        track_lfu: bool,
-        emptied: &NodeRef,
     ) -> PrefixMatchResult {
-        let result = self.match_prefix_retry(tokens, input_token_count, track_lfu, emptied);
-        if let Some(tenant) = select(&result) {
-            let naming = path_hash.map_or(Naming::None, Naming::Newest);
-            self.insert_tokens_stamped(tokens, tenant, naming, None, before_record);
+        let track_lfu = self.eviction_policy == EvictionPolicy::Lfu;
+        let mut credited = HashSet::with_hasher(FxBuildHasher);
+        if track_lfu {
+            for step in retry.credited_path {
+                credited.insert(step.node.creation_time);
+            }
+            credited.insert(retry.emptied.creation_time);
+        }
+        let result =
+            self.match_prefix_retry(retry.tokens, retry.input_token_count, track_lfu, credited);
+        if let Some(tenant) = (retry.select)(&result) {
+            let naming = retry.path_hash.map_or(Naming::None, Naming::Newest);
+            self.insert_tokens_stamped(retry.tokens, tenant, naming, None, before_record);
         }
         result
     }

@@ -1300,7 +1300,7 @@ impl<G: Generation> WorkerRegistry<G> {
         let guard = ((worker.status() == WorkerStatus::Ready)
             != (new_status == WorkerStatus::Ready))
             .then(|| {
-                let (mut touched, mut len) = ([0u16; 32], 0usize);
+                let (mut touched, mut len) = ([0u16; 48], 0usize);
                 for w in [Some(worker), predecessor].into_iter().flatten() {
                     if w.metadata().spec.runtime_type != RuntimeType::External {
                         continue;
@@ -1310,10 +1310,12 @@ impl<G: Generation> WorkerRegistry<G> {
                         cm_slot(*w.connection_mode()),
                         prov_slot(w.default_provider()),
                     );
+                    let registered = w.registered_provider();
+                    let registered = registered.map_or(UNREGISTERED_PROV, |p| prov_slot(Some(p)));
                     for wi in [wt, ANY_WT] {
                         for ci in [cm, ANY_CM] {
                             for ri in 0..=usize::from(w.is_realtime_capable()) {
-                                for pi in [prov, ANY_PROV] {
+                                for pi in [prov, registered, ANY_PROV] {
                                     let idx = readiness_slot(wi, ci, ri, pi);
                                     if !touched[..len].contains(&(idx as u16)) {
                                         touched[len] = idx as u16;
@@ -2444,7 +2446,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// A caller whose target depends on the current status reads it in `f`, under the lock, never
     /// before the call.
-    fn transition_under_lock<T, F>(
+    pub(crate) fn transition_under_lock<T, F>(
         &self,
         worker_id: &WorkerId,
         expected_revision: Option<u64>,
@@ -4490,8 +4492,9 @@ const NAMED_PROVIDERS: [ProviderType; 4] = [
     ProviderType::Gemini,
 ];
 const CUSTOM_PROV: usize = NAMED_PROVIDERS.len() + 1;
-const ANY_PROV: usize = CUSTOM_PROV + 1;
-const ALL_PROVIDERS_MASK: u8 = (1 << ANY_PROV) - 1;
+const UNREGISTERED_PROV: usize = CUSTOM_PROV + 1;
+const ANY_PROV: usize = UNREGISTERED_PROV + 1;
+const ALL_PROVIDERS_MASK: u8 = (1 << UNREGISTERED_PROV) - 1;
 const READINESS_SLOTS: usize = (ANY_WT + 1) * (ANY_CM + 1) * RT_SLOTS * (ANY_PROV + 1);
 
 const fn readiness_slot(wt: usize, cm: usize, rt: usize, prov: usize) -> usize {
@@ -4523,6 +4526,11 @@ impl ExternalReadinessScope {
             providers,
         )
     }
+
+    /// The same scope with "no provider" read as [`Worker::registered_provider`] has it.
+    pub fn by_registered_provider(self) -> Self {
+        Self(self.0, (self.1 & !1) | ((self.1 & 1) << UNREGISTERED_PROV))
+    }
 }
 
 const fn wt_slot(wt: WorkerType) -> usize {
@@ -4553,7 +4561,7 @@ const fn prov_slot(provider: Option<&ProviderType>) -> usize {
     }
 }
 
-struct ReadinessTransitionGuard<'a>(&'a [AtomicU64; READINESS_SLOTS], [u16; 32], usize);
+struct ReadinessTransitionGuard<'a>(&'a [AtomicU64; READINESS_SLOTS], [u16; 48], usize);
 
 impl Drop for ReadinessTransitionGuard<'_> {
     fn drop(&mut self) {

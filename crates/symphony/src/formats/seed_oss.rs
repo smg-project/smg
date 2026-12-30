@@ -23,6 +23,7 @@ pub fn seed_oss() -> Format {
         .calls(CallSyntax::Tagged(Spelling::Python, Placement::Direct))
         .opens_turn("<seed:bos>assistant")
         .with_layout(super::thought_layout("</seed:think>", "\n", "\n"))
+        .admits_thought_before_calls()
 }
 
 #[cfg(test)]

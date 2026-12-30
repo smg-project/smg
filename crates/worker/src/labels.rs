@@ -19,6 +19,11 @@ use crate::{
 /// from one that nothing re-adds.
 pub const DISCOVERY_PROVIDER_LABEL: &str = "smg.ai/discovery-provider";
 
+/// Written by the gateway alone when discovered models replace declared ones (their shared
+/// provider, empty for none), and kept across rebuilds, mesh peers, and echoed `PUT`s. A client's
+/// value is never taken; a `PUT` omitting or changing the mark or models declares anew.
+pub const DECLARED_PROVIDER_LABEL: &str = "smg.ai/declared-provider";
+
 /// The label that carries an engine's vision-input capability, as its model
 /// info reports it. `"false"` on a multimodal architecture means the engine
 /// runs without a vision encoder, so no pixel payload (image, video) may
