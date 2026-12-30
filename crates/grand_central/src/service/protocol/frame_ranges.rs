@@ -128,6 +128,26 @@ pub(crate) fn canary_ring_positions(places: &[u64]) -> Result<(), Refusal> {
 
 #[cold]
 #[inline(never)]
+pub(crate) fn asked_mirror(
+    phase: Phase,
+    decode_of: u64,
+    ticket: u64,
+    decode_later: bool,
+    named_profile: &[u8],
+) -> Result<(), Refusal> {
+    if phase != Phase::Single
+        || decode_of != 0
+        || ticket != 0
+        || decode_later
+        || !named_profile.is_empty()
+    {
+        return Err(Refusal::OutOfRange("mirror"));
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
 pub(crate) fn stated_demands(stated: &proto::Demands) -> Result<Demands, Refusal> {
     // Destructure exhaustively so adding a demand forces a read here.
     let proto::Demands {

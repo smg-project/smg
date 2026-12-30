@@ -962,6 +962,70 @@ async fn an_ask_states_its_named_profile_to_a_session_that_reads_one() {
     }
 }
 
+#[tokio::test]
+async fn a_mirror_ask_is_refused_unsent_below_protocol_four_and_out_of_range() {
+    let mirror = |id: u8| DecideRequest {
+        mirror: true,
+        ..request(id)
+    };
+    for protocol in [3, 2, 1, 0] {
+        let mut peer = Peer::speaking(1, protocol);
+        let refused = peer.link.ask(mirror(1), WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("mirror")))
+            ),
+            "protocol {protocol}: {refused:?}"
+        );
+        assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+        assert!(peer.link.stands() && peer.link.ended().is_none());
+    }
+
+    let mut peer = Peer::speaking(1, 4);
+    let invalid = [
+        DecideRequest {
+            decode_later: true,
+            ..mirror(2)
+        },
+        DecideRequest {
+            decode_of: Some(7),
+            ..mirror(3)
+        },
+        DecideRequest {
+            ticket: Some(9),
+            ..mirror(4)
+        },
+        DecideRequest {
+            named_profile: b"next".to_vec(),
+            ..mirror(5)
+        },
+        DecideRequest {
+            facts: Some(RequestFacts {
+                phase: FramePhase::Prefill.into(),
+                ..RequestFacts::default()
+            }),
+            ..mirror(6)
+        },
+    ];
+    for frame in invalid {
+        let refused = peer.link.ask(frame, WAIT).await;
+        assert!(
+            matches!(
+                refused,
+                Err(DecisionUnavailable::Unsent(Error::OutOfRange("mirror")))
+            ),
+            "{refused:?}"
+        );
+    }
+    assert!(poll(Box::pin(peer.requests.next()).as_mut()).is_pending());
+
+    let valid = mirror(7);
+    let mut asked = Box::pin(peer.link.ask(valid.clone(), WAIT));
+    assert!(poll(asked.as_mut()).is_pending());
+    assert_eq!(within(peer.requests.next()).await, Some(valid));
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_ask_hands_where_an_encode_requests_items_go() {
     let mut peer = Peer::new(3);

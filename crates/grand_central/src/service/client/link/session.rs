@@ -46,7 +46,8 @@ use crate::{
     },
     service::{
         client::{
-            fit, hello, numbered, reads_demands, reads_names, Answer, Error, Stub, VetoRefused,
+            fit, hello, numbered, reads_demands, reads_mirror, reads_names, Answer, Error, Stub,
+            VetoRefused,
         },
         proto::{
             busy, completed, controller_frame, decide_answer, decision, gateway_frame,
@@ -1002,6 +1003,10 @@ impl Shared {
         // decide the frame that names a lease as a new pair's.
         if !reads_demands(protocol) && request.decode_of.is_some() {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")));
+        }
+        // A controller below protocol 4 ignores `mirror` and would place the copy on the live side.
+        if !reads_mirror(protocol) && request.mirror {
+            return Err(DecisionUnavailable::Unsent(Error::OutOfRange("mirror")));
         }
         if !reads_names(protocol) {
             request.named_profile.clear();

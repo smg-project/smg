@@ -74,8 +74,8 @@ async fn hello(addr: SocketAddr) -> (mpsc::Sender<GatewayFrame>, Streaming<Contr
         .into_inner();
     let mut hello = Hello::default();
     GATEWAY.clone_into(&mut hello.gateway_id);
-    hello.protocol_min = 2;
-    hello.protocol_max = 2;
+    hello.protocol_min = 3;
+    hello.protocol_max = 3;
     frames
         .send({
             let mut gateway_frame = GatewayFrame::default();

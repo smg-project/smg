@@ -60,6 +60,12 @@ pub(crate) fn reads_names(protocol: u32) -> bool {
     (NAMES_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol)
 }
 
+const MIRROR_PROTOCOL: u32 = 4;
+
+pub(crate) fn reads_mirror(protocol: u32) -> bool {
+    (MIRROR_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol)
+}
+
 type Stub = GrandCentralClient<InterceptedService<Channel, Principal>>;
 
 /// Why a call of the client failed.

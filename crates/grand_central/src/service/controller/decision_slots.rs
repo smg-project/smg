@@ -35,7 +35,7 @@ use super::{
 };
 use crate::{
     engine::{
-        decision::{Decision, Overlap, OverlapSource, NO_STAGE},
+        decision::{shed, Decision, Overlap, OverlapSource, ShedReason, BINDING, NO_STAGE},
         decision_engine::{DecisionRefused, DecodeRefused},
         decision_slot::DecisionSlot,
         explain::{DecisionRecord, SampleCount, Samples},
@@ -947,6 +947,7 @@ impl Deciding {
         let refusal = in_process::take_asked_refusal();
         let caught = mem::take(&mut self.caught);
         let faulted = decided.is_err() || caught;
+        let mirror = request.is_mirror();
         let mut overlap = Overlap::NONE;
         let mut selection = None;
         let answer = match decided {
@@ -994,6 +995,9 @@ impl Deciding {
             }
         };
         self.faulted = faulted;
+        if mirror {
+            return answer;
+        }
         let outcome = match &answer {
             wire::Decided::Decision { .. } => 0,
             wire::Decided::Frame(_) => 1,
@@ -1098,6 +1102,7 @@ impl Deciding {
         }
         let (term, taken) = judged?;
         let entry = match request.phase() {
+            Phase::Single if request.is_mirror() => Entry::Mirror,
             Phase::Single => Entry::Single,
             Phase::Prefill => Entry::Prefill,
             Phase::Decode => match request.decode_of() {
@@ -1128,6 +1133,11 @@ impl Deciding {
                         (decision, filed, FiledBeside::Alone)
                     })
                 }
+                Entry::Mirror => {
+                    let (seed, generation) = (taken.request.seed(), world.spec().generation());
+                    let declined = shed(ShedReason::PolicyDeclined, BINDING, seed, generation);
+                    Ok((declined, Ok(None), FiledBeside::Alone))
+                }
                 Entry::Prefill => {
                     let theirs = (&mut *frames, loads, own);
                     prefill(store, world, objects, &taken, term, theirs, caught)
@@ -1148,7 +1158,9 @@ impl Deciding {
             backlog.record_service(since, service_ns);
             let (decision, filed, beside) = engine?;
             if matches!(filed, Ok(None)) && world.spec().digest().is_none() {
-                counts.awaited.fetch_add(1, Ordering::Relaxed);
+                if !matches!(entry, Entry::Mirror) {
+                    counts.awaited.fetch_add(1, Ordering::Relaxed);
+                }
                 return Err(Reason::Unspecified);
             }
             // The dispatch span counts from the first read, and under a millisecond left is none to
@@ -1170,9 +1182,13 @@ impl Deciding {
                             if over_no_worker(&decision) && store.list_unproven(now) {
                                 return Err(Reason::Unspecified);
                             }
-                            world.front().count_answered(&decision);
+                            if !matches!(entry, Entry::Mirror) {
+                                world.front().count_answered(&decision);
+                            }
                         }
-                        world.spec().refusals().note_asked_overload(&decision);
+                        if !matches!(entry, Entry::Mirror) {
+                            world.spec().refusals().note_asked_overload(&decision);
+                        }
                         Ok((term, decision, None))
                     }
                     Ok(Some(lease)) => Ok((
@@ -1218,7 +1234,7 @@ impl Deciding {
             Err(busy)
         };
         let answered = store.deciding(|world| {
-            if world.samples_decisions() {
+            if world.samples_decisions() && !matches!(entry, Entry::Mirror) {
                 self.shared.sampled(
                     (self.index, store.decision_slots()),
                     &mut self.sample_count,
@@ -1231,7 +1247,7 @@ impl Deciding {
             }
         })?;
         let stated = request.token_block_size();
-        if stated != 0 {
+        if stated != 0 && !matches!(entry, Entry::Mirror) {
             let (first, second) = self.frames.index_models(request.model());
             self.block_sizes
                 .check(first, stated, &self.shared.block_sizes);
@@ -1316,6 +1332,7 @@ fn over_no_worker(decision: &Decision) -> bool {
 #[derive(Clone, Copy)]
 enum Entry {
     Single,
+    Mirror,
     Prefill,
     Decode(LeaseId),
     DecodeAlone,

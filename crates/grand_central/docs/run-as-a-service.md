@@ -396,7 +396,7 @@ Wait until every gateway runs the new release before adding new spec fields to `
 
 A new gateway can ask for fields or features that only a new controller knows.
 An older gateway goes on as before against a newer controller.
-Each controller accepts its own wire protocol version and the preceding one (currently 2 and 3), and picks the newest version both speak.
+Each controller accepts its own wire protocol version and the preceding one (currently 3 and 4), and picks the newest version both speak.
 On an older session, the controller withholds newer features, such as a held request's ticket and its turn.
 Upgrade one protocol step at a time: a gateway speaking only an earlier version outside that window is refused with `FAILED_PRECONDITION`.
 

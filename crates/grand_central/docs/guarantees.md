@@ -191,8 +191,8 @@ It also covers a gateway whose stream ends, and how a policy spec is updated.
 
 ### A gateway's session
 
-- The session expects `Hello` as its first frame, with a matching principal and protocol 2 or 3 in range.
-  A gateway that speaks protocol 1 alone is refused: upgrade it before its controller.
+- The session expects `Hello` as its first frame, with a matching principal and protocol 3 or 4 in range.
+  A gateway that speaks protocol 2 or earlier alone is refused: upgrade it before its controller.
 
 - For the count of gateways that a controller's frames state, either order of an upgrade is safe.
   A gateway older than the field reads past it.

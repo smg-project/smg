@@ -982,7 +982,7 @@ The call takes no principal.
 
 **`Session`.**
 
-- Start with `Hello` naming the caller and a protocol range containing 2 or 3.
+- Start with `Hello` naming the caller and a protocol range containing 3 or 4.
 
 - `Welcome` returns identity, limits, the spec generation in force (0 where the controller runs none) and each model's block size of record in `hashing`.
   It leaves `needs` unset.
@@ -1167,6 +1167,12 @@ The call takes no principal.
 
 - The controller's one session table takes the ids of all its clients.
   A client that never sends its id back leaves one pin a request, and a full table records no new key.
+
+- A single-phase frame can set `DecideRequest.mirror` on protocol 4 to ask for a worker of a binding's `shadow`.
+  A `Link` refuses `mirror` unsent below protocol 4 so an older controller never places a copy on the live side.
+
+- Pairing `mirror` with another phase, `decode_later`, `decode_of`, `encode`, `named_profile` or `ticket` is out of range.
+  The controller still refuses `shadow` in its policy spec and declines a valid `mirror` ask under `binding`.
 
 **A request's end.**
 A `Completed` frame on `Session` ends the side of the lease it names.
@@ -1688,7 +1694,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 - A request built for the door states no budget with 0, so set one before you ask.
   The handle answers a zero budget `DecisionUnavailable::Late` before anything is sent.
 
-- A request that states a hard demand (`Constraints::demands`) states it on its frame, over a session of protocol 2 or 3: the two this build's hello offers.
+- A request that states a hard demand (`Constraints::demands`) states it on its frame, over a session of protocol 3 or 4: the two this build's hello offers.
 
 - Behind the budget's test, a request that states one over a session welcomed on any other version is answered `DecisionUnavailable::Unsent` before it is sent.
 
@@ -1727,7 +1733,7 @@ let mut handle = DecisionGuard::<&InProcess>::asked(&link, &request, now, budget
 
 **A pair's later decode.**
 
-- A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 2 or 3: the two this build's hello offers.
+- A request that states a later decode (`Constraints::decode_later`) states it on its frame, over a session of protocol 3 or 4: the two this build's hello offers.
 
 - The controller then issues the prefill's lease alone.
   `decode_chosen` answers `true`, and `dispatched_decode` books the decode at its send.
@@ -1977,7 +1983,7 @@ let placement = asked.place(&request)?;
   Where they turn so across the wait, the answer is given up, whatever it says.
 
 - A pair states the later decode where its request asks its decode again and the host's policy spec picks the decode behind the prefill.
-  The session must be of protocol 2 or 3.
+  The session must be of protocol 3 or 4.
   Its decode then stands chosen, and the controller books it at its send.
 
 - A handle its host asks by itself states its request's own word over such a session: [Holding a decision](#holding-a-decision) has its rule.

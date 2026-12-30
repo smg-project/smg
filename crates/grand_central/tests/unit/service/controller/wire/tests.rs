@@ -1288,6 +1288,57 @@ fn canary_ring_positions_respects_the_ring_positions_bound() {
 }
 
 #[test]
+fn mirror_accepts_plain_single_and_refuses_incompatible_fields() {
+    let plain = proto::DecideRequest {
+        request_id: vec![1],
+        mirror: true,
+        ..proto::DecideRequest::default()
+    };
+    let checked = Checked::new(plain.clone()).expect("single mirror passes");
+    assert!(checked.is_mirror());
+    assert_eq!(checked.phase(), Phase::Single);
+
+    let with_phase = |phase: proto::Phase| proto::DecideRequest {
+        facts: Some(proto::RequestFacts {
+            phase: phase.into(),
+            ..proto::RequestFacts::default()
+        }),
+        ..plain.clone()
+    };
+    let rejected = [
+        with_phase(proto::Phase::Prefill),
+        with_phase(proto::Phase::Decode),
+        with_phase(proto::Phase::Encode),
+        proto::DecideRequest {
+            decode_later: true,
+            ..plain.clone()
+        },
+        proto::DecideRequest {
+            decode_of: Some(7),
+            ..plain.clone()
+        },
+        proto::DecideRequest {
+            ticket: Some(9),
+            ..plain.clone()
+        },
+        proto::DecideRequest {
+            named_profile: b"next".to_vec(),
+            ..plain.clone()
+        },
+        proto::DecideRequest {
+            encode: Some(proto::EncodeItems::default()),
+            ..with_phase(proto::Phase::Encode)
+        },
+    ];
+    for frame in rejected {
+        assert_eq!(
+            Checked::new(frame).err(),
+            Some(Refusal::OutOfRange("mirror"))
+        );
+    }
+}
+
+#[test]
 fn a_credit_frame_carries_its_term_and_its_grant_and_no_requests_id() {
     assert_eq!(
         credit(3, 64),

@@ -29,7 +29,7 @@ use crate::{
     },
     service::{
         proto::{self, busy::Reason, decide_answer::Answer, decision::Outcome, identity::Form},
-        protocol::frame_ranges::{canary_ring_positions, named_profile},
+        protocol::frame_ranges::{asked_mirror, canary_ring_positions, named_profile},
     },
     store::{DecodeIssue, Hand, MemoryStore},
     tracking::lease::{Lease, LeaseId, ReleaseReason, Said, Side},
@@ -58,6 +58,8 @@ const ITEMS: u8 = 1 << 4;
 const PROFILE: u8 = 1 << 5;
 
 const TICKET: u8 = 1 << 6;
+
+const MIRROR: u8 = 1 << 7;
 
 /// Made on the heap where its frame is checked; the decider frees it where it answers, or the
 /// stream where it refuses the frame.
@@ -124,13 +126,17 @@ impl Checked {
         let named_profile = request.named_profile.into_boxed_slice();
         canary_ring_positions(&request.canary_ring_positions)?;
         let canary_ring_positions = request.canary_ring_positions.into_boxed_slice();
+        if request.mirror {
+            asked_mirror(phase, decode_of, ticket, later, &named_profile)?;
+        }
         let rare = (u8::from(text) * TEXT)
             | (u8::from(request.again) * AGAIN)
             | (u8::from(later) * DECODE_LATER)
             | (u8::from(decode_of != 0) * DECODE_OF)
             | (u8::from(items.is_some()) * ITEMS)
             | (u8::from(!named_profile.is_empty()) * PROFILE)
-            | (u8::from(ticket != 0 && holds) * TICKET);
+            | (u8::from(ticket != 0 && holds) * TICKET)
+            | (u8::from(request.mirror) * MIRROR);
         Ok(Box::new(Self {
             id: request.request_id,
             facts: request.facts.unwrap_or_default(),
@@ -202,6 +208,10 @@ impl Checked {
 
     pub(crate) const fn carries_items(&self) -> bool {
         self.rare & ITEMS != 0
+    }
+
+    pub(crate) const fn is_mirror(&self) -> bool {
+        self.rare & MIRROR != 0
     }
 
     /// The widest number is a text that was no number: it reaches no worker of any list.
