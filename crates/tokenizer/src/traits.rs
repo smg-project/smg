@@ -972,6 +972,12 @@ pub trait Tokenizer: Encoder + Decoder {
         self.chat_template_content_format()
     }
 
+    /// Whether the template selected for `tools` (`None`, `Some(0)`, or `Some(n)`) refuses several calls in one message.
+    fn one_call_a_message(&self, tools: Option<usize>) -> bool {
+        let _ = tools;
+        false
+    }
+
     /// `None` when the renderer's role rewrites and merge leave the request order. `tools` is
     /// `None` without a tools list and `Some(0)` for an empty one, which picks the with-tools
     /// template; the places of merged messages whose media reach no prompt are left out.

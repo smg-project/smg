@@ -577,7 +577,7 @@ fn a_waiting_trim_takes_the_entry_table_that_another_trim_outgrew() {
     assert!(holds(&index, w, last[0].content_hash));
 }
 
-/// Runs of two kinds hand one entry table back and forth: a pass gets one pair of them further.
+/// Two run kinds trade one table: pass 2 reverses pass 1, so `n` pairs need `n + 1` passes.
 #[test]
 fn a_batch_whose_cuts_hand_a_table_back_and_forth_gives_up_after_eight_passes() {
     for (pairs, kept) in [(7, true), (8, false)] {
@@ -701,6 +701,181 @@ fn forwarded_runs_go_in_the_order_that_leaves_most_room_in_either_order_of_the_i
             );
         }
     }
+}
+
+#[test]
+fn duplicate_names_do_not_hide_a_forwarded_split_in_either_order_of_the_ids() {
+    let (records, children) = (2 + 2 * 2, 2 + 2 * 4);
+    for swapped in [false, true] {
+        let index = ChainIndex::with_max_workers(8);
+        let w = index.intern_worker("w").expect("w");
+        let v = index.intern_worker("v").expect("v");
+        let (mut map, mut theirs) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let spare = [50, 51].map(|h| blk(h, content(h, 0)));
+        for block in spare {
+            index
+                .apply_stored(v, &[block], None, &mut theirs)
+                .expect("v");
+        }
+        let chain = [0, 1, 2, 3, 4, 5].map(|i| blk(1 + i as u64, content(741, i)));
+        let twin = blk(99, chain[3].content_hash);
+        index.apply_stored(w, &chain, None, &mut map).expect("w");
+        index
+            .apply_stored(w, &[twin], Some(chain[2].seq_hash), &mut map)
+            .expect("twin");
+        index.apply_stored(v, &chain, None, &mut theirs).expect("v");
+        if swapped {
+            index.apply_removed(v, &[spare[1].seq_hash], &mut theirs);
+            index.apply_removed(v, &[spare[0].seq_hash], &mut theirs);
+        }
+        index.apply_removed(v, &hashes([chain[0], chain[2]]), &mut theirs);
+        let run = |i: usize| {
+            index
+                .resolve(map.get(chain[i].seq_hash).expect("named"))
+                .expect("held")
+                .0
+                .run
+        };
+        assert_eq!(run(1) < run(3), swapped);
+
+        leave_run_ids(&index, 2);
+        drain_arena(&index);
+        leave_words(&index, 2 * (records + children) + children);
+        index.apply_removed(w, &hashes([chain[1], chain[3], twin, chain[5]]), &mut map);
+        assert_eq!(index.worker_block_count(w), 3, "swapped={swapped}");
+        for kept in [0, 2, 4] {
+            assert!(holds(&index, w, chain[kept].content_hash));
+        }
+    }
+}
+
+#[test]
+fn a_second_forwarding_hop_still_ranks_its_split_ahead_of_a_trim_in_either_order_of_the_ids() {
+    let (records, children) = (2 + 2 * 2, 2 + 2 * 4);
+    for swapped in [false, true] {
+        let index = ChainIndex::with_max_workers(8);
+        let w = index.intern_worker("w").expect("w");
+        let v = index.intern_worker("v").expect("v");
+        let (mut map, mut theirs) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let spare = [50, 51, 52].map(|h| blk(h, content(h, 0)));
+        for block in spare {
+            index
+                .apply_stored(v, &[block], None, &mut theirs)
+                .expect("v");
+        }
+        let chain = [0, 1, 2, 3, 4, 5].map(|i| blk(1 + i as u64, content(742, i)));
+        index.apply_stored(w, &chain, None, &mut map).expect("w");
+        index.apply_stored(v, &chain, None, &mut theirs).expect("v");
+        if swapped {
+            for block in spare.iter().rev() {
+                index.apply_removed(v, &[block.seq_hash], &mut theirs);
+            }
+        }
+        index.apply_removed(v, &hashes([chain[0], chain[2]]), &mut theirs);
+        index.apply_removed(v, &[chain[3].seq_hash], &mut theirs);
+        index.apply_removed(v, &hashes([chain[1], chain[5]]), &mut theirs);
+        let run = |i: usize| {
+            index
+                .resolve(map.get(chain[i].seq_hash).expect("named"))
+                .expect("held")
+                .0
+                .run
+        };
+        assert!(run(1) != run(3) && run(3) != run(4));
+        assert_eq!(run(1) > run(4), swapped);
+
+        leave_run_ids(&index, 2);
+        drain_arena(&index);
+        leave_words(&index, records + children);
+        index.apply_removed(w, &hashes([chain[2], chain[4]]), &mut map);
+        assert_eq!(index.worker_block_count(w), 4, "swapped={swapped}");
+        for kept in [0, 1, 3, 5] {
+            assert!(holds(&index, w, chain[kept].content_hash));
+        }
+    }
+}
+
+#[test]
+fn a_forwarded_trim_that_grows_an_entry_table_runs_ahead_of_a_first_entry_in_either_order_of_the_ids(
+) {
+    for swapped in [false, true] {
+        let index = ChainIndex::with_max_workers(8);
+        let w = index.intern_worker("w").expect("w");
+        let v = index.intern_worker("v").expect("v");
+        let (mut map, mut theirs) = (ChainBlockMap::default(), ChainBlockMap::default());
+        let spare = [50, 51].map(|h| blk(h, content(h, 0)));
+        for block in spare {
+            index
+                .apply_stored(v, &[block], None, &mut theirs)
+                .expect("v");
+        }
+        let chain = [0, 1, 2, 3, 4].map(|i| blk(1 + i as u64, content(743, i)));
+        index.apply_stored(w, &chain, None, &mut map).expect("w");
+        index.apply_stored(v, &chain, None, &mut theirs).expect("v");
+        if swapped {
+            index.apply_removed(v, &[spare[1].seq_hash], &mut theirs);
+            index.apply_removed(v, &[spare[0].seq_hash], &mut theirs);
+        }
+        index.apply_removed(v, &hashes([chain[0], chain[2]]), &mut theirs);
+        index.apply_cleared(v, &mut theirs);
+        for name in ["u1", "u2"] {
+            let other = index.intern_worker(name).expect("other");
+            let mut om = ChainBlockMap::default();
+            index
+                .apply_stored(other, &chain[..4], None, &mut om)
+                .expect("prefix");
+        }
+        let run = |i: usize| {
+            index
+                .resolve(map.get(chain[i].seq_hash).expect("named"))
+                .expect("held")
+                .0
+                .run
+        };
+        assert_eq!(run(1) < run(3), swapped);
+
+        leave_run_ids(&index, 2);
+        drain_arena(&index);
+        leave_words(&index, 2 + 8);
+        index.apply_removed(w, &hashes([chain[2], chain[4]]), &mut map);
+        assert_eq!(index.worker_block_count(w), 3, "swapped={swapped}");
+        for kept in [0, 1, 3] {
+            assert!(holds(&index, w, chain[kept].content_hash));
+        }
+    }
+}
+
+#[test]
+fn multi_target_forwarding_skips_a_recycled_run_before_following_its_records() {
+    let index = ChainIndex::with_max_workers(8);
+    let w = index.intern_worker("w").expect("w");
+    let v = index.intern_worker("v").expect("v");
+    let (mut map, mut theirs) = (ChainBlockMap::default(), ChainBlockMap::default());
+    let chain = [0, 1, 2, 3, 4, 5].map(|i| blk(1 + i as u64, content(744, i)));
+    let stale = blk(90, chain[4].content_hash);
+    index.apply_stored(w, &chain, None, &mut map).expect("w");
+    index
+        .apply_stored(w, &[stale], Some(chain[3].seq_hash), &mut map)
+        .expect("stale");
+    index.apply_stored(v, &chain, None, &mut theirs).expect("v");
+    index.apply_removed(v, &hashes([chain[0], chain[2]]), &mut theirs);
+    index.apply_cleared(v, &mut theirs);
+    let tail_id = index
+        .resolve(map.get(chain[3].seq_hash).expect("tail"))
+        .expect("held")
+        .0
+        .run;
+    index.apply_removed(w, &hashes([chain[3], chain[4], chain[5]]), &mut map);
+    let fresh = [0, 1, 2].map(|i| blk(20 + i as u64, content(745, i)));
+    index
+        .apply_stored(w, &fresh, None, &mut map)
+        .expect("fresh");
+    assert_eq!(map.get(fresh[0].seq_hash).expect("reused").run, tail_id);
+    cut_run(&index, v, &fresh, 1);
+
+    index.apply_removed(w, &hashes([chain[2], stale]), &mut map);
+    assert!(holds(&index, w, fresh[1].content_hash));
+    assert_eq!(index.worker_block_count(w), 5);
 }
 
 /// `w` holds `[A, B] -> [C, D]`, `C` named in its own run and `D` through the first, and `[K, L]`.

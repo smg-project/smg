@@ -4137,8 +4137,7 @@ fn remove_from_run_skips_dead_wrong_generation_and_non_holder() {
     });
     let not_removed = |worker: u32, generation: u32| {
         let removal = Removal {
-            run: run_id,
-            generation,
+            run: (run_id, generation),
             base: 0,
             blocks: &named,
         };
