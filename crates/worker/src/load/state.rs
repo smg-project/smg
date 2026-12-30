@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::{
     any::Any,
-    num::{NonZeroU32, NonZeroU64, NonZeroU8},
+    num::{NonZeroU32, NonZeroU64},
     ptr,
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -19,9 +19,9 @@ use tokio::sync::{watch, Notify};
 
 #[cfg(any(test, feature = "test-util"))]
 pub use super::map::URL_LOOKUPS;
-pub use super::scored::{load_clock_packed, LoadKey, ScoredRow, ScoredRowTable, ScoredSummary};
 #[doc(inline)]
-pub use super::scored::{OverlapTable, UnreadTable};
+pub use super::scored::OverlapTable;
+pub use super::scored::{load_clock_packed, LoadKey, ScoredRow, ScoredRowTable, ScoredSummary};
 use super::{
     gauges::{EngineGauges, GaugeUpdate},
     map::PersistentMap,
@@ -172,13 +172,6 @@ impl LoadOutcome {
         }
         self
     }
-
-    pub(super) fn with_unread(mut self, unread: Option<u32>) -> Self {
-        if let Self::Report(sample, _) = &mut self {
-            sample.set_unread(unread);
-        }
-        self
-    }
 }
 
 #[cfg_attr(test, derive(Debug))]
@@ -325,10 +318,8 @@ pub(super) struct Reading {
     unmeasured_decode: bool,
     overlap: Option<Arc<[OverlapRank]>>,
     lone_estimate_lead_ms: u8,
-    has_unread: bool,
-    unread_tokens: u32,
     complete_at: Option<Instant>,
-    complete_ranks: u16,
+    complete_ranks: u32,
 }
 
 impl Reading {
@@ -372,7 +363,7 @@ impl Reading {
         let complete = load.lists_every_rank() && n == load.loads.len();
         let (complete_ranks, complete_at) = if complete {
             (
-                u16::try_from(n).unwrap_or(u16::MAX),
+                u32::try_from(n).unwrap_or(u32::MAX),
                 Some(lo.unwrap_or(sampled_at)),
             )
         } else {
@@ -447,20 +438,9 @@ impl Reading {
             unmeasured_decode: false,
             overlap,
             lone_estimate_lead_ms,
-            has_unread: false,
-            unread_tokens: 0,
             complete_at,
             complete_ranks,
         }
-    }
-
-    fn set_unread(&mut self, unread: Option<u32>) {
-        self.has_unread = unread.is_some();
-        self.unread_tokens = unread.unwrap_or(0);
-    }
-
-    fn unread(&self) -> Option<u32> {
-        self.has_unread.then_some(self.unread_tokens)
     }
 
     fn complete(&self) -> Option<(usize, Instant)> {
@@ -659,7 +639,6 @@ struct LoadEntry {
     source: Weak<dyn Worker>,
     key: LoadKey,
     publication: u64,
-    unread_seq: u8,
     published_at: Instant,
     sample: Option<Reading>,
 }
@@ -692,14 +671,6 @@ impl LoadEntry {
     fn scored_overlap(&self) -> Option<Arc<[OverlapRank]>> {
         let sample = self.sample.as_ref().filter(|s| s.scored())?;
         sample.overlap.as_ref().map(Arc::clone)
-    }
-
-    fn scored_unread(&self) -> Option<(u32, NonZeroU8)> {
-        let tokens = self.sample.as_ref().filter(|s| s.scored())?.unread()?;
-        Some((
-            tokens,
-            NonZeroU8::new(self.unread_seq).unwrap_or(NonZeroU8::MIN),
-        ))
     }
 
     fn came_from(&self, worker: &Arc<dyn Worker>) -> bool {
@@ -742,6 +713,16 @@ impl LoadEntry {
         self.sample
             .as_ref()
             .is_some_and(|s| s.scored() && s.placeholder_waiting)
+    }
+
+    fn has_prefill_pending(&self) -> bool {
+        self.sample.as_ref().is_some_and(|s| {
+            s.scored()
+                && s.load
+                    .loads
+                    .iter()
+                    .any(|r| r.prefill_pending_tokens.is_some())
+        })
     }
 }
 
@@ -1249,6 +1230,7 @@ pub struct LoadSnapshot {
     scored_rows: ScoredRows,
     counts: DecodeCounts,
     placeholder_waiting: usize,
+    prefill_pending: usize,
     baselines: LocalBaselines,
     latest_complete_at: Option<Instant>,
     stream: u64,
@@ -1428,6 +1410,12 @@ impl LoadSnapshot {
         self.placeholder_waiting > 0
     }
 
+    /// Whether any scored report in this snapshot carries `prefill_pending_tokens`.
+    #[inline]
+    pub fn has_prefill_pending(&self) -> bool {
+        self.prefill_pending > 0
+    }
+
     fn decode_bucket(&self, model: &str) -> Option<&DecodeModelTotals> {
         if model.is_empty() || model == UNKNOWN_MODEL_ID {
             Some(&self.counts.fleet)
@@ -1529,29 +1517,6 @@ impl LoadSnapshot {
     #[inline(always)]
     pub fn overlap_table(&self) -> OverlapTable<'_> {
         self.scored_rows.overlap_table()
-    }
-
-    /// Whether any scored regular worker in this snapshot currently states unread prompt tokens.
-    #[inline(always)]
-    pub fn has_unread(&self) -> bool {
-        self.scored_rows.has_unread()
-    }
-
-    /// Borrow the one-rank unread prompt token column once for O(1) lookups by [`LoadKey`].
-    #[inline(always)]
-    pub fn unread_table(&self) -> UnreadTable<'_> {
-        self.scored_rows.unread_table()
-    }
-
-    /// One-rank unread prompt count `(prefill_pending_tokens, report_seq)` for `worker`, verified
-    /// against `worker`'s incarnation.
-    #[inline]
-    pub fn unread_for(&self, worker: &dyn Worker) -> Option<(u32, u8)> {
-        self.entries
-            .get(worker.url())
-            .filter(|entry| entry.matches_worker(worker))?
-            .scored_unread()
-            .map(|(tokens, seq)| (tokens, seq.get()))
     }
 
     /// Precomputed scored load row for `worker` via its [`LoadKey`], verified against `worker`'s
@@ -1789,6 +1754,7 @@ impl LoadSnapshot {
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
+        let mut prefill_pending = 0usize;
         let mut baselines = LocalBaselines::default();
         let mut scored_rows = ScoredRows::default();
         let mut latest_complete_at = None;
@@ -1830,12 +1796,12 @@ impl LoadSnapshot {
                     source,
                     key,
                     publication,
-                    unread_seq: 0,
                     published_at: at,
                     sample: Some(sample),
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                prefill_pending += usize::from(entry.has_prefill_pending());
                 advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url.as_str()), entry)
             })
@@ -1846,6 +1812,7 @@ impl LoadSnapshot {
             scored_rows,
             counts,
             placeholder_waiting,
+            prefill_pending,
             baselines,
             latest_complete_at,
             ..Self::default()
@@ -1858,12 +1825,7 @@ fn sync_scored_row(scored_rows: &mut ScoredRows, entry: &LoadEntry) {
     let source = entry.source.as_ptr() as *const () as usize;
     let (source, stated) = cell.map_or((source, 0), |c| (c.source_addr, c.row.summary.max_running));
     match cell {
-        Some(cell) => scored_rows.set(
-            entry.key.slot(),
-            cell,
-            entry.scored_overlap(),
-            entry.scored_unread(),
-        ),
+        Some(cell) => scored_rows.set(entry.key.slot(), cell, entry.scored_overlap()),
         None => scored_rows.clear(entry.key.slot()),
     }
     let kept = entry.sample.as_ref().and_then(|s| s.running_window);
@@ -1900,6 +1862,7 @@ impl TestFeed {
         let publication = next_publication();
         let mut counts = DecodeCounts::default();
         let mut placeholder_waiting = 0usize;
+        let mut prefill_pending = 0usize;
         let mut scored_rows = ScoredRows::default();
         let mut latest_complete_at = None;
         let entries = loads
@@ -1914,12 +1877,12 @@ impl TestFeed {
                     source: LoadSnapshot::no_source(),
                     key: LoadKey::for_url(url),
                     publication,
-                    unread_seq: 0,
                     published_at: at,
                     sample: Some(sample),
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                prefill_pending += usize::from(entry.has_prefill_pending());
                 advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url.as_str()), entry)
             })
@@ -1929,6 +1892,7 @@ impl TestFeed {
             scored_rows,
             counts,
             placeholder_waiting,
+            prefill_pending,
             latest_complete_at,
             ..LoadSnapshot::default()
         });
@@ -1969,6 +1933,7 @@ impl TestFeed {
                 )
             });
         let mut placeholder_waiting = 0usize;
+        let mut prefill_pending = 0usize;
         let mut scored_rows = ScoredRows::default();
         let mut latest_complete_at = None;
         let entries = reported
@@ -1978,12 +1943,12 @@ impl TestFeed {
                     source: LoadSnapshot::no_source(),
                     key: LoadKey::for_url(url),
                     publication,
-                    unread_seq: 0,
                     published_at: sample.sampled_at,
                     sample: Some(sample),
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                prefill_pending += usize::from(entry.has_prefill_pending());
                 advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url), entry)
             })
@@ -1992,6 +1957,7 @@ impl TestFeed {
             entries,
             scored_rows,
             placeholder_waiting,
+            prefill_pending,
             latest_complete_at,
             ..LoadSnapshot::default()
         });
@@ -2013,6 +1979,7 @@ impl TestFeed {
         let published_at = tokio::time::Instant::now().into_std();
         let publication = next_publication();
         let mut placeholder_waiting = 0usize;
+        let mut prefill_pending = 0usize;
         let mut counts = DecodeCounts::default();
         let mut baselines = LocalBaselines::default();
         let mut scored_rows = ScoredRows::default();
@@ -2043,12 +2010,12 @@ impl TestFeed {
                     source: LoadSnapshot::no_source(),
                     key,
                     publication,
-                    unread_seq: 0,
                     published_at: sampled_at,
                     sample: Some(sample),
                 };
                 sync_scored_row(&mut scored_rows, &entry);
                 placeholder_waiting += usize::from(entry.has_placeholder_waiting());
+                prefill_pending += usize::from(entry.has_prefill_pending());
                 advance_complete(&mut latest_complete_at, entry.sample.as_ref());
                 (Arc::<str>::from(url.as_str()), entry)
             })
@@ -2058,6 +2025,7 @@ impl TestFeed {
             scored_rows,
             counts,
             placeholder_waiting,
+            prefill_pending,
             baselines,
             latest_complete_at,
             ..LoadSnapshot::default()
@@ -2228,9 +2196,6 @@ impl<G: Generation> LoadState<G> {
                     Some(Reading::new(idle, now, SampleState::Starting))
                 }
                 LoadOutcome::Report(mut report, read) => {
-                    if worker.worker_type() != &WorkerType::Regular {
-                        report.set_unread(None);
-                    }
                     // Read after `is_current_incarnation`: a replace or removal in between forgets
                     // the set, and measuring without it would leave the named buckets short.
                     let registered_models = if worker.worker_type() == &WorkerType::Decode {
@@ -2308,11 +2273,14 @@ impl<G: Generation> LoadState<G> {
                         {
                             let was_scored = old.is_scored();
                             let was_ph = old.has_placeholder_waiting();
+                            let was_pp = old.has_prefill_pending();
                             let key = snapshot.entries.key(url);
                             if let Some(slot) = snapshot.entries.get_mut(url) {
                                 if slot.sample.as_mut().is_some_and(|s| s.retain(Some(now))) {
                                     snapshot.placeholder_waiting -=
                                         usize::from(was_ph && !slot.has_placeholder_waiting());
+                                    snapshot.prefill_pending -=
+                                        usize::from(was_pp && !slot.has_prefill_pending());
                                     if was_scored && !slot.is_scored() {
                                         if let Some(sample) = slot.sample.as_mut() {
                                             snapshot.counts.retire_mean(sample);
@@ -2334,6 +2302,7 @@ impl<G: Generation> LoadState<G> {
                             snapshot.counts.remove(old);
                             snapshot.placeholder_waiting -=
                                 usize::from(old.has_placeholder_waiting());
+                            snapshot.prefill_pending -= usize::from(old.has_prefill_pending());
                             snapshot.baselines.remove(old);
                             snapshot.scored_rows.clear(old.key.slot());
                             snapshot.entries.remove(url);
@@ -2352,37 +2321,29 @@ impl<G: Generation> LoadState<G> {
                 .entries
                 .get(url)
                 .map_or_else(|| key_for_worker(worker.as_ref()), |old| old.key.clone());
-            let prev_seq = snapshot
-                .entries
-                .get(url)
-                .filter(|old| old.came_from(&worker))
-                .map_or(0, |old| old.unread_seq);
-            let unread_seq = if sample.as_ref().is_some_and(|s| s.has_unread) {
-                (prev_seq.wrapping_add(1) & 0x7F).max(1)
-            } else {
-                prev_seq
-            };
             let entry = LoadEntry {
                 source: Arc::downgrade(&worker),
                 key: load_key,
                 publication,
-                unread_seq,
                 published_at: sample.as_ref().map_or(now, |s| now.max(s.sampled_at)),
                 sample,
             };
             advance_complete(&mut snapshot.latest_complete_at, entry.sample.as_ref());
             let now_placeholder = entry.has_placeholder_waiting();
+            let now_prefill_pending = entry.has_prefill_pending();
             sync_scored_row(&mut snapshot.scored_rows, &entry);
             let mut was_scored = false;
             snapshot.entries.upsert(url, entry, |old| {
                 snapshot.counts.remove(old);
                 snapshot.placeholder_waiting -= usize::from(old.has_placeholder_waiting());
+                snapshot.prefill_pending -= usize::from(old.has_prefill_pending());
                 if old.sample.as_ref().and_then(|s| s.baseline_slot) != kept_baseline_slot {
                     snapshot.baselines.remove(old);
                 }
                 was_scored = old.is_scored();
             });
             snapshot.placeholder_waiting += usize::from(now_placeholder);
+            snapshot.prefill_pending += usize::from(now_prefill_pending);
             if let Some(key) = snapshot.entries.key(url) {
                 if now_scored || was_scored {
                     touched.push(Arc::clone(&key));
@@ -2482,12 +2443,14 @@ impl<G: Generation> LoadState<G> {
                 }
                 let was_scored = entry.is_scored();
                 let was_placeholder = entry.has_placeholder_waiting();
+                let was_prefill_pending = entry.has_prefill_pending();
                 if let Some(key) = snapshot.entries.key(url) {
                     snapshot.counts.remove(entry);
                     snapshot.baselines.remove(entry);
                     snapshot.scored_rows.clear(entry.key.slot());
                     if snapshot.entries.remove(url) {
                         snapshot.placeholder_waiting -= usize::from(was_placeholder);
+                        snapshot.prefill_pending -= usize::from(was_prefill_pending);
                         if was_scored {
                             cleared.push(Arc::clone(&key));
                         }
@@ -2516,9 +2479,12 @@ impl<G: Generation> LoadState<G> {
                 if current {
                     let was_scored = entry.is_scored();
                     let was_ph = entry.has_placeholder_waiting();
+                    let was_pp = entry.has_prefill_pending();
                     if entry.sample.as_mut().is_some_and(|s| s.retain(None)) {
                         snapshot.placeholder_waiting -=
                             usize::from(was_ph && !entry.has_placeholder_waiting());
+                        snapshot.prefill_pending -=
+                            usize::from(was_pp && !entry.has_prefill_pending());
                         if was_scored && !entry.is_scored() {
                             if let Some(sample) = entry.sample.as_mut() {
                                 snapshot.counts.retire_mean(sample);
@@ -2531,6 +2497,7 @@ impl<G: Generation> LoadState<G> {
                 } else {
                     snapshot.counts.remove(entry);
                     snapshot.placeholder_waiting -= usize::from(entry.has_placeholder_waiting());
+                    snapshot.prefill_pending -= usize::from(entry.has_prefill_pending());
                     snapshot.baselines.remove(entry);
                     snapshot.scored_rows.clear(entry.key.slot());
                     if entry.is_scored() {
@@ -2563,6 +2530,7 @@ impl<G: Generation> LoadState<G> {
                 snapshot.scored_rows = ScoredRows::default();
                 snapshot.counts = DecodeCounts::default();
                 snapshot.placeholder_waiting = 0;
+                snapshot.prefill_pending = 0;
                 snapshot.baselines = LocalBaselines::default();
                 snapshot.latest_complete_at = None;
                 changed.record_all();
@@ -2669,7 +2637,6 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
         && new.state == SampleState::Live
         && old.window_transient == new.window_transient
         && old.sampled_at == new.sampled_at
-        && old.unread() == new.unread()
         && same_overlap(old.overlap.as_deref(), new.overlap.as_deref())
         && ol.source == nl.source
         && ol.dp_rank_count == nl.dp_rank_count
@@ -2685,6 +2652,7 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
                         && o.num_running_reqs == n.num_running_reqs
                         && o.num_waiting_reqs == n.num_waiting_reqs
                         && o.num_waiting_uncached_tokens == n.num_waiting_uncached_tokens
+                        && o.prefill_pending_tokens == n.prefill_pending_tokens
                         && o.max_running_requests == n.max_running_requests
                 })
         })

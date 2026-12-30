@@ -2027,6 +2027,12 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub verdict_excluded: bool,
+    /// Prompt tokens of every request at this rank without a first output yet, stated on a pushed
+    /// load record (`prefill_pending_tokens`). `None` on polled answers and records that omit it.
+    /// Never serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub prefill_pending_tokens: Option<u32>,
 }
 
 impl SchedulerLoadSnapshot {

@@ -1133,133 +1133,158 @@ async fn stale_busy_push_with_fresh_idle_push_demotes_to_admission_only_on_failu
     );
 }
 
-fn unread_of(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>) -> Option<(u32, u8)> {
+type PushedRow = (i32, i32, Option<u32>);
+
+fn pushed_figures(
+    monitor: &WorkerMonitor,
+    worker: &Arc<dyn Worker>,
+) -> Option<(LoadReportSource, i32, Vec<PushedRow>)> {
     let snap = monitor.load_snapshot();
-    let by_url = snap.unread_for(worker.as_ref());
-    if let Some(rt) = worker.runtime_state() {
-        assert_eq!(
-            snap.unread_table().get(rt.load_key(), worker.as_ref()),
-            by_url,
-            "UnreadTable::get must agree with LoadSnapshot::unread_for"
-        );
-    }
-    if by_url.is_some() {
+    let (sample, _) = snap.scored_for(worker.as_ref())?;
+    let rows: Vec<_> = sample
+        .load
+        .loads
+        .iter()
+        .map(|r| {
+            (
+                r.dp_rank,
+                r.num_waiting_uncached_tokens,
+                r.prefill_pending_tokens,
+            )
+        })
+        .collect();
+    if rows.iter().any(|(_, _, pp)| pp.is_some()) {
         assert!(
-            snap.has_unread(),
-            "has_unread() must be true whenever unread_for is Some"
+            snap.has_prefill_pending(),
+            "has_prefill_pending must be true whenever a scored row carries prefill_pending_tokens"
         );
     }
-    by_url
+    Some((sample.load.source, sample.load.dp_rank_count, rows))
 }
 
-fn one_rank_push(tokens: Option<u32>, placeholder: bool) -> common::EngineLoad {
+fn push_with_both(
+    tokens: Option<u32>,
+    waiting: Option<u32>,
+    placeholder: bool,
+) -> common::EngineLoad {
     common::EngineLoad {
         dp_rank_count: Some(u32::from(!placeholder)),
         dp_rank_mask: Some(0b1),
+        waiting_uncached_tokens: waiting,
         prefill_pending_tokens: tokens,
         ..Default::default()
     }
 }
 
 #[tokio::test]
-async fn unread_tokens_preserve_full_u32_advance_seq_dedup_replays_and_clear_on_multi_rank_or_omission(
-) {
+async fn prefill_pending_rides_with_waiting_tokens_through_full_u32_and_replay_dedup() {
     let t0 = Instant::now() + Duration::from_secs(1);
     let (registry, monitor) = build_monitor();
-    let worker = worker_with_mode(
-        "grpc://unread-full.invalid:50051",
-        "m",
-        ConnectionMode::Grpc,
-    );
+    let worker = worker_with_mode("grpc://pp-full.invalid:50051", "m", ConnectionMode::Grpc);
     registry.register(Arc::clone(&worker)).expect("register");
 
     monitor.publish_ready([Arc::clone(&worker)], false);
-    assert_eq!(unread_of(&monitor, &worker), None);
-    assert!(!monitor.load_snapshot().has_unread());
+    assert_eq!(pushed_figures(&monitor, &worker), None);
+    assert!(!monitor.load_snapshot().has_prefill_pending());
 
-    monitor.apply_pushed_load(&worker, 0, &one_rank_push(Some(9_000), false), t0);
-    monitor.flush_pushed();
-    let (t1, seq1) = unread_of(&monitor, &worker).expect("9_000 count");
-    assert_eq!(t1, 9_000);
-    assert_ne!(seq1, 0);
-
-    let mut prev_seq = seq1;
-    for (step, large) in [(1, 20_000_000_u32), (2, u32::MAX)] {
+    for (step, tokens) in [(0u64, 9_000_u32), (1, 20_000_000), (2, u32::MAX)] {
+        let wait = tokens.min(i32::MAX as u32);
         monitor.apply_pushed_load(
             &worker,
             0,
-            &one_rank_push(Some(large), false),
+            &push_with_both(Some(tokens), Some(wait), false),
             t0 + Duration::from_millis(step),
         );
         monitor.flush_pushed();
-        let (tokens, seq) = unread_of(&monitor, &worker).expect("full u32 count");
-        assert_eq!(tokens, large);
-        assert_ne!(seq, prev_seq);
-        prev_seq = seq;
+        assert_eq!(
+            pushed_figures(&monitor, &worker),
+            Some((
+                LoadReportSource::Events,
+                1,
+                vec![(0, wait as i32, Some(tokens))]
+            ))
+        );
     }
 
-    let snap_before = monitor.load_snapshot();
-    let existing = Arc::new(snap_before.get(worker.url()).expect("live report").clone());
-    let changed_replay = LoadOutcome::report(existing)
-        .replayed()
-        .with_unread(Some(12_345));
-    monitor
-        .load_state
-        .publish(vec![(Arc::clone(&worker), changed_replay)]);
+    // Exact replay with unchanged prefill_pending_tokens is skipped and keeps publication.
+    let before = monitor.load_snapshot();
+    let before_pub = before
+        .scored_for(worker.as_ref())
+        .expect("scored")
+        .0
+        .publication;
+    let existing = Arc::new(before.get(worker.url()).expect("live report").clone());
+    let skipped = monitor.load_state.publish(vec![(
+        Arc::clone(&worker),
+        LoadOutcome::report(Arc::clone(&existing)).replayed(),
+    )]);
+    assert_eq!(skipped, 1, "identical replay must be skipped");
     assert_eq!(
-        unread_of(&monitor, &worker).map(|(t, _)| t),
-        Some(12_345),
-        "replayed push with changed unread must not be skipped"
+        monitor
+            .load_snapshot()
+            .scored_for(worker.as_ref())
+            .expect("scored")
+            .0
+            .publication,
+        before_pub
     );
 
+    // Replay changing only prefill_pending_tokens is NOT skipped and advances publication.
+    let mut changed = (*existing).clone();
+    changed.loads[0].prefill_pending_tokens = Some(12_345);
+    let skipped = monitor.load_state.publish(vec![(
+        Arc::clone(&worker),
+        LoadOutcome::report(Arc::new(changed)).replayed(),
+    )]);
+    assert_eq!(
+        skipped, 0,
+        "replay with changed prefill_pending_tokens must publish"
+    );
+    assert_eq!(
+        pushed_figures(&monitor, &worker),
+        Some((
+            LoadReportSource::Events,
+            1,
+            vec![(0, i32::MAX, Some(12_345))]
+        ))
+    );
+    assert_ne!(
+        monitor
+            .load_snapshot()
+            .scored_for(worker.as_ref())
+            .expect("scored")
+            .0
+            .publication,
+        before_pub
+    );
+
+    // Omitting prefill_pending_tokens clears the field and presence counter.
     monitor.apply_pushed_load(
         &worker,
         0,
-        &one_rank_push(None, false),
+        &push_with_both(None, Some(0), false),
         t0 + Duration::from_millis(3),
     );
     monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &worker), None);
-    assert!(!monitor.load_snapshot().has_unread());
-
-    monitor.apply_pushed_load(
-        &worker,
-        0,
-        &one_rank_push(Some(9_000), false),
-        t0 + Duration::from_millis(4),
+    assert_eq!(
+        pushed_figures(&monitor, &worker),
+        Some((LoadReportSource::Events, 1, vec![(0, 0, None)]))
     );
-    monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &worker).map(|(t, _)| t), Some(9_000));
-
-    let multi = common::EngineLoad {
-        dp_rank_count: Some(2),
-        dp_rank_mask: Some(0b11),
-        prefill_pending_tokens: Some(9_000),
-        ..Default::default()
-    };
-    monitor.apply_pushed_load(&worker, 0, &multi, t0 + Duration::from_millis(5));
-    monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &worker), None);
-    assert!(!monitor.load_snapshot().has_unread());
+    assert!(!monitor.load_snapshot().has_prefill_pending());
 }
 
 #[tokio::test]
-async fn unread_clears_on_foreign_rank_in_both_flush_orders_and_survives_buffered_poll() {
+async fn prefill_pending_matches_waiting_across_polls_placeholders_foreign_ranks_and_empty_width() {
     let t0 = Instant::now() + Duration::from_secs(1);
     let (registry, monitor) = build_monitor();
-    let worker = worker_with_mode(
-        "grpc://unread-poll.invalid:50051",
-        "m",
-        ConnectionMode::Grpc,
-    );
+    let worker = worker_with_mode("grpc://pp-poll.invalid:50051", "m", ConnectionMode::Grpc);
     registry.register(Arc::clone(&worker)).expect("register");
 
-    let ph_push = one_rank_push(Some(6_000), true);
+    // 1. Buffered older two-rank placeholder poll behind newer mask-1 push preserves both figures.
+    let ph_push = push_with_both(Some(6_000), Some(6_000), true);
     monitor.apply_pushed_load(&worker, 0, &ph_push, t0);
     monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &worker).map(|(t, _)| t), Some(6_000));
-
-    let two_rank_ph_poll = || WorkerLoadResponse {
+    let two_rank_ph = || WorkerLoadResponse {
         dp_rank_count: 2,
         loads: vec![SchedulerLoadSnapshot {
             dp_rank: 0,
@@ -1268,37 +1293,52 @@ async fn unread_clears_on_foreign_rank_in_both_flush_orders_and_survives_buffere
         }],
         ..Default::default()
     };
-    // Buffered two-rank placeholder poll asked at t0+15ms delivered after newer t0+18ms push.
-    for (idx, flush_before_delivery) in [(0u64, false), (10, true)] {
-        let base = t0 + Duration::from_millis(idx);
+    for (offset, flush_first) in [(0u64, false), (10, true)] {
+        let base = t0 + Duration::from_millis(offset);
         monitor.apply_pushed_load(&worker, 0, &ph_push, base + Duration::from_millis(18));
-        if flush_before_delivery {
+        if flush_first {
             monitor.flush_pushed();
         }
         publish_poll_at(
             &monitor,
             &worker,
             base + Duration::from_millis(15),
-            two_rank_ph_poll(),
+            two_rank_ph(),
         );
         assert_eq!(
-            unread_of(&monitor, &worker).map(|(t, _)| t),
-            Some(6_000),
-            "buffered older poll must keep newer push's unread (flushed={flush_before_delivery})"
+            pushed_figures(&monitor, &worker),
+            Some((
+                LoadReportSource::Events,
+                2,
+                vec![(0, 6_000, Some(6_000))]
+            )),
+            "buffered older poll keeps newer push for both waiting and prefill (flushed={flush_first})"
         );
     }
 
-    // Newer two-rank placeholder poll supersedes the older push.
+    // 2. Newer rank-0 placeholder poll replaces both waiting and prefill with the polled row.
+    let one_rank_ph = WorkerLoadResponse {
+        dp_rank_count: 1,
+        loads: vec![SchedulerLoadSnapshot {
+            dp_rank: 0,
+            is_placeholder: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
     publish_poll_at(
         &monitor,
         &worker,
         t0 + Duration::from_millis(40),
-        two_rank_ph_poll(),
+        one_rank_ph,
     );
-    assert_eq!(unread_of(&monitor, &worker), None);
-    assert!(!monitor.load_snapshot().has_unread());
+    assert_eq!(
+        pushed_figures(&monitor, &worker),
+        Some((LoadReportSource::Poll, 2, vec![(0, 0, None)]))
+    );
+    assert!(!monitor.load_snapshot().has_prefill_pending());
 
-    // Zero-capacity foreign-rank [1] poll clears both flushed and unflushed [0] pushes.
+    // 3. Zero-capacity foreign-rank [1] poll in both flush orders matches waiting's fate.
     let foreign_rank1 = || WorkerLoadResponse {
         dp_rank_count: 1,
         loads: vec![SchedulerLoadSnapshot {
@@ -1308,83 +1348,85 @@ async fn unread_clears_on_foreign_rank_in_both_flush_orders_and_survives_buffere
         }],
         ..Default::default()
     };
-    for (offset, flush_first) in [(50u64, true), (60, false)] {
-        let at = t0 + Duration::from_millis(offset);
-        monitor.apply_pushed_load(&worker, 0, &ph_push, at);
-        if flush_first {
-            monitor.flush_pushed();
-            assert_eq!(unread_of(&monitor, &worker).map(|(t, _)| t), Some(6_000));
-        }
-        publish_poll_at(
-            &monitor,
-            &worker,
-            at + Duration::from_millis(2),
-            foreign_rank1(),
-        );
-        assert_eq!(
-            unread_of(&monitor, &worker),
-            None,
-            "foreign rank [1] poll must clear unread (flush_first={flush_first})"
-        );
-        assert!(!monitor.load_snapshot().has_unread());
-    }
+    monitor.apply_pushed_load(&worker, 0, &ph_push, t0 + Duration::from_millis(50));
+    monitor.flush_pushed();
+    publish_poll_at(
+        &monitor,
+        &worker,
+        t0 + Duration::from_millis(52),
+        foreign_rank1(),
+    );
+    assert_eq!(
+        pushed_figures(&monitor, &worker),
+        Some((LoadReportSource::Poll, 2, vec![(1, 0, None)]))
+    );
 
-    // Newer partial [0] and complete [0, 1] two-rank polls both clear.
-    for (offset, listed) in [(70u64, vec![0]), (80, vec![0, 1])] {
-        let at = t0 + Duration::from_millis(offset);
-        monitor.apply_pushed_load(&worker, 0, &one_rank_push(Some(9_000), false), at);
-        monitor.flush_pushed();
-        assert_eq!(unread_of(&monitor, &worker).map(|(t, _)| t), Some(9_000));
-        let answer = WorkerLoadResponse {
-            dp_rank_count: 2,
-            loads: listed
-                .iter()
-                .map(|&dp_rank| SchedulerLoadSnapshot {
-                    dp_rank,
-                    ..Default::default()
-                })
-                .collect(),
-            ..Default::default()
-        };
-        publish_poll_at(&monitor, &worker, at + Duration::from_millis(2), answer);
-        assert_eq!(unread_of(&monitor, &worker), None, "ranks {listed:?}");
-    }
+    monitor.apply_pushed_load(&worker, 0, &ph_push, t0 + Duration::from_millis(60));
+    publish_poll_at(
+        &monitor,
+        &worker,
+        t0 + Duration::from_millis(62),
+        foreign_rank1(),
+    );
+    assert_eq!(
+        pushed_figures(&monitor, &worker),
+        Some((
+            LoadReportSource::Poll,
+            3,
+            vec![(0, 6_000, Some(6_000)), (1, 0, None)]
+        ))
+    );
+
+    // 4. OverloadWriter width-only empty poll dp_poll(2, &[], 0) after push (both flush orders).
+    let publish_versioned = |asked: Instant, answer: WorkerLoadResponse| {
+        let run = monitor.polls.lock().run;
+        let engine = vec![(Arc::clone(&worker), Some(answer))];
+        let members = std::slice::from_ref(&worker);
+        assert!(monitor.publish_polled(
+            run,
+            worker.model_id(),
+            members,
+            vec![PollAnswer::new(asked, 0, Some((1, 1)), engine)],
+        ));
+    };
+    let empty_width2 = || WorkerLoadResponse {
+        dp_rank_count: 2,
+        loads: Vec::new(),
+        ..Default::default()
+    };
+    let mask1 = push_with_both(Some(6_000), Some(6_000), false);
+    monitor.apply_pushed_load(&worker, 0, &mask1, t0 + Duration::from_millis(70));
+    monitor.flush_pushed();
+    publish_versioned(t0 + Duration::from_millis(72), empty_width2());
+    assert_eq!(pushed_figures(&monitor, &worker), None);
+
+    monitor.apply_pushed_load(&worker, 0, &mask1, t0 + Duration::from_millis(80));
+    publish_versioned(t0 + Duration::from_millis(82), empty_width2());
+    assert_eq!(
+        pushed_figures(&monitor, &worker),
+        Some((LoadReportSource::Events, 2, vec![(0, 6_000, Some(6_000))])),
+        "unflushed empty width-2 poll carries dp_rank_count=2 identically for waiting and prefill"
+    );
 }
 
 #[tokio::test]
-async fn unread_isolates_role_changes_and_same_engine_successors_before_eviction() {
+async fn prefill_pending_follows_incarnation_isolation_and_snapshot_lifecycle() {
     let t0 = Instant::now() + Duration::from_secs(1);
     let (registry, monitor) = build_monitor();
-    let push_12k = one_rank_push(Some(12_000), false);
+    let push_12k = push_with_both(Some(12_000), Some(12_000), false);
 
-    for (idx, kind) in [WorkerType::Prefill, WorkerType::Decode, WorkerType::Encode]
-        .into_iter()
-        .enumerate()
-    {
-        let worker: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new(format!("grpc://role-{idx}.invalid:50051"))
-                .worker_type(kind)
-                .connection_mode(ConnectionMode::Grpc)
-                .model(ModelCard::new("m"))
-                .health_config(no_health_check())
-                .build(),
-        );
-        worker.set_status(WorkerStatus::Ready);
-        registry.register(Arc::clone(&worker)).expect("register");
-        monitor.apply_pushed_load(&worker, 0, &push_12k, t0);
-        monitor.flush_pushed();
-        assert_eq!(unread_of(&monitor, &worker), None, "{kind:?}");
-    }
-
-    // Regular -> Prefill replacement exposes None immediately before any push or eviction.
-    let reg = worker_with_mode("grpc://role-swap.invalid:50051", "m", ConnectionMode::Grpc);
+    // 1. Regular -> Prefill replacement immediately isolates successor before push or eviction.
+    let reg = worker_with_mode("grpc://pp-role.invalid:50051", "m", ConnectionMode::Grpc);
     registry.register(Arc::clone(&reg)).expect("register");
     monitor.apply_pushed_load(&reg, 0, &push_12k, t0);
     monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &reg).map(|(t, _)| t), Some(12_000));
+    assert_eq!(
+        pushed_figures(&monitor, &reg),
+        Some((LoadReportSource::Events, 1, vec![(0, 12_000, Some(12_000))]))
+    );
 
     let prefill: Arc<dyn Worker> = Arc::new(
-        BasicWorkerBuilder::new("grpc://role-swap.invalid:50051")
+        BasicWorkerBuilder::new("grpc://pp-role.invalid:50051")
             .worker_type(WorkerType::Prefill)
             .connection_mode(ConnectionMode::Grpc)
             .model(ModelCard::new("m"))
@@ -1393,30 +1435,16 @@ async fn unread_isolates_role_changes_and_same_engine_successors_before_eviction
     );
     prefill.set_status(WorkerStatus::Ready);
     registry.register_or_replace(Arc::clone(&prefill));
-    assert_eq!(
-        unread_of(&monitor, &prefill),
-        None,
-        "Prefill replacement must see None immediately before push or eviction"
-    );
-    monitor.apply_pushed_load(&prefill, 0, &push_12k, t0 + Duration::from_millis(1));
-    monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &prefill), None);
-    assert!(!monitor.load_snapshot().has_unread());
+    assert_eq!(pushed_figures(&monitor, &prefill), None);
 
-    // Same-engine Regular successor before predecessor eviction: None before and after [0, 1] poll.
-    let old = worker_with_mode("grpc://succ-poll.invalid:50051", "m", ConnectionMode::Grpc);
+    // 2. Same-engine successor before eviction sees None, and its [0, 1] poll yields None.
+    let old = worker_with_mode("grpc://pp-succ.invalid:50051", "m", ConnectionMode::Grpc);
     registry.register(Arc::clone(&old)).expect("register");
-    monitor.apply_pushed_load(&old, 0, &one_rank_push(Some(6_000), true), t0);
+    monitor.apply_pushed_load(&old, 0, &push_12k, t0);
     monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &old).map(|(t, _)| t), Some(6_000));
-
-    let next = worker_with_mode("grpc://succ-poll.invalid:50051", "m", ConnectionMode::Grpc);
+    let next = worker_with_mode("grpc://pp-succ.invalid:50051", "m", ConnectionMode::Grpc);
     registry.register_or_replace(Arc::clone(&next));
-    assert_eq!(
-        unread_of(&monitor, &next),
-        None,
-        "same-engine successor must not inherit predecessor unread before eviction"
-    );
+    assert_eq!(pushed_figures(&monitor, &next), None);
     let multi_poll = WorkerLoadResponse {
         dp_rank_count: 2,
         loads: vec![
@@ -1432,87 +1460,101 @@ async fn unread_isolates_role_changes_and_same_engine_successors_before_eviction
         ..Default::default()
     };
     publish_poll_at(&monitor, &next, t0 + Duration::from_millis(5), multi_poll);
-    assert_eq!(unread_of(&monitor, &next), None);
-    assert!(!monitor.load_snapshot().has_unread());
-}
+    assert_eq!(
+        pushed_figures(&monitor, &next),
+        Some((LoadReportSource::Poll, 2, vec![(0, 0, None), (1, 0, None)]))
+    );
 
-#[tokio::test]
-async fn unread_follows_failed_poll_eviction_retirement_recover_stop_and_snapshot_presence() {
-    let t0 = Instant::now() + Duration::from_secs(1);
-    let (registry, monitor) = build_monitor();
-    let worker_a = worker_with_mode("grpc://life-a.invalid:50051", "m", ConnectionMode::Grpc);
-    let worker_b = worker_with_mode("grpc://life-b.invalid:50051", "m", ConnectionMode::Grpc);
-    registry
-        .register(Arc::clone(&worker_a))
-        .expect("register a");
-    registry
-        .register(Arc::clone(&worker_b))
-        .expect("register b");
+    // 3. Different-engine SGLang -> MLX late push from old does not appear on new.
+    let sgl: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://pp-eng.invalid:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Sglang)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    sgl.set_status(WorkerStatus::Ready);
+    registry.register(Arc::clone(&sgl)).expect("register");
+    monitor.apply_pushed_load(&sgl, 0, &push_12k, t0);
+    monitor.flush_pushed();
+    let mlx: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://pp-eng.invalid:50051")
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::Mlx)
+            .model(ModelCard::new("m"))
+            .health_config(no_health_check())
+            .build(),
+    );
+    mlx.set_status(WorkerStatus::Ready);
+    registry.register_or_replace(Arc::clone(&mlx));
+    monitor.apply_pushed_load(&sgl, 0, &push_12k, t0 + Duration::from_millis(1));
+    monitor.flush_pushed();
+    assert_eq!(pushed_figures(&monitor, &mlx), None);
 
-    let mut busy = one_rank_push(Some(5_000), false);
+    // 4. Failed poll demotion, NotReady eviction, retirement, recover, stop, and atomic presence.
+    let worker_a = worker_with_mode("grpc://pp-a.invalid:50051", "m", ConnectionMode::Grpc);
+    let worker_b = worker_with_mode("grpc://pp-b.invalid:50051", "m", ConnectionMode::Grpc);
+    registry.register(Arc::clone(&worker_a)).expect("reg a");
+    registry.register(Arc::clone(&worker_b)).expect("reg b");
+    let mut busy = push_with_both(Some(5_000), Some(5_000), false);
     busy.running_requests = 1;
     monitor.apply_pushed_load(&worker_a, 0, &busy, t0);
     monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &worker_a).map(|(t, _)| t), Some(5_000));
-
-    // Failed poll within KEPT_REPORT_LIFE retains KeptForScoring; past it demotes to AdmissionOnly.
     monitor
         .load_state
         .publish(vec![(Arc::clone(&worker_a), LoadOutcome::Failed)]);
-    assert_eq!(unread_of(&monitor, &worker_a).map(|(t, _)| t), Some(5_000));
+    assert_eq!(
+        pushed_figures(&monitor, &worker_a),
+        Some((LoadReportSource::Events, 1, vec![(0, 5_000, Some(5_000))]))
+    );
     monitor
         .load_state
         .backdate_sample_for_test(worker_a.url(), KEPT_REPORT_LIFE + Duration::from_secs(1));
     monitor
         .load_state
         .publish(vec![(Arc::clone(&worker_a), LoadOutcome::Failed)]);
-    assert_eq!(unread_of(&monitor, &worker_a), None);
-    assert!(!monitor.load_snapshot().has_unread());
+    assert_eq!(pushed_figures(&monitor, &worker_a), None);
 
-    // NotReady eviction clears unread.
     monitor.apply_pushed_load(&worker_a, 0, &busy, t0 + Duration::from_millis(5));
     monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &worker_a).map(|(t, _)| t), Some(5_000));
     worker_a.set_status(WorkerStatus::NotReady);
     monitor.evict_worker_loads(&worker_a);
     monitor.flush_pending_evictions();
-    assert_eq!(unread_of(&monitor, &worker_a), None);
-    assert!(!monitor.load_snapshot().has_unread());
+    assert_eq!(pushed_figures(&monitor, &worker_a), None);
 
-    // Stream retirement clears A while B's count keeps has_unread() true on every snapshot.
     worker_a.set_status(WorkerStatus::Ready);
     monitor.apply_pushed_load(&worker_a, 0, &busy, t0 + Duration::from_millis(10));
     monitor.apply_pushed_load(
         &worker_b,
         0,
-        &one_rank_push(Some(8_000), false),
+        &push_with_both(Some(8_000), Some(8_000), false),
         t0 + Duration::from_millis(10),
     );
     monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &worker_a).map(|(t, _)| t), Some(5_000));
-    assert_eq!(unread_of(&monitor, &worker_b).map(|(t, _)| t), Some(8_000));
     monitor.retire_pushed_loads(&worker_a);
-    assert_eq!(unread_of(&monitor, &worker_a), None);
-    assert_eq!(unread_of(&monitor, &worker_b).map(|(t, _)| t), Some(8_000));
-    assert!(monitor.load_snapshot().has_unread());
+    assert_eq!(pushed_figures(&monitor, &worker_a), None);
+    assert_eq!(
+        pushed_figures(&monitor, &worker_b),
+        Some((LoadReportSource::Events, 1, vec![(0, 8_000, Some(8_000))]))
+    );
+    assert!(monitor.load_snapshot().has_prefill_pending());
 
-    // Reconcile (recover) demotes retained entries and clears unread.
     monitor.load_state.recover(vec![]);
-    assert_eq!(unread_of(&monitor, &worker_b), None);
-    assert!(!monitor.load_snapshot().has_unread());
+    assert_eq!(pushed_figures(&monitor, &worker_b), None);
+    assert!(!monitor.load_snapshot().has_prefill_pending());
 
-    // Monitor stop (leadership loss) clears LoadSnapshot and unread.
     monitor.apply_pushed_load(
         &worker_b,
         0,
-        &one_rank_push(Some(8_000), false),
+        &push_with_both(Some(8_000), Some(8_000), false),
         t0 + Duration::from_millis(15),
     );
     monitor.flush_pushed();
-    assert_eq!(unread_of(&monitor, &worker_b).map(|(t, _)| t), Some(8_000));
+    assert!(monitor.load_snapshot().has_prefill_pending());
     monitor.stop().await;
-    assert_eq!(unread_of(&monitor, &worker_b), None);
-    assert!(!monitor.load_snapshot().has_unread());
+    assert_eq!(pushed_figures(&monitor, &worker_b), None);
+    assert!(!monitor.load_snapshot().has_prefill_pending());
 }
 
 #[tokio::test]
