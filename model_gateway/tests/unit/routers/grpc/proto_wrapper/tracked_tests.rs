@@ -109,7 +109,9 @@ fn tracked_over(
     if let ProtoStream::Tracked(tracked) = &mut child {
         tracked.replay = Some(Some(item));
     }
-    ProtoStream::Fanout(FanoutStream::new(vec![child])).tracked(Arc::clone(worker), 0, true)
+    ProtoStream::Fanout(FanoutStream::new(vec![child]))
+        .cool_on_disconnect(Arc::clone(worker))
+        .tracked(Arc::clone(worker), 0, true)
 }
 
 #[tokio::test]
@@ -226,6 +228,117 @@ async fn a_connection_lost_under_a_stream_takes_its_worker_out_once_as_it_is_rea
             assert!(worker.is_available(), "{case}: held, then read again");
         }
     }
+}
+
+#[tokio::test]
+async fn a_delayed_replay_through_double_tracked_or_fanout_prefill_does_not_restart_cooldown() {
+    use std::time::Duration;
+
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerType},
+        test_support::no_health_check,
+    };
+
+    use crate::routers::grpc::testing::{call_ended, PeerEnd};
+
+    let lost = call_ended(PeerEnd::Dies).await;
+    tokio::time::pause();
+
+    for fanout in [false, true] {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://prefill:30000")
+                .connection_mode(ConnectionMode::Grpc)
+                .worker_type(WorkerType::Prefill)
+                .health_config(no_health_check())
+                .build(),
+        );
+        // Inner wire stream cools once; inner `Tracked` holds the error in `replay`.
+        let mut inner = tracked_over(&worker, Err(lost.clone()));
+        assert_eq!(inner.first_response().await, FirstItem::Failure);
+        assert!(
+            !worker.is_available(),
+            "fanout={fanout}: cooled on first read"
+        );
+
+        // Wrap again as `attribute_pd_sides` does (directly or over a `Fanout` of tracked children).
+        let mut outer = if fanout {
+            ProtoStream::Fanout(FanoutStream::new(vec![inner])).tracked(
+                Arc::clone(&worker),
+                0,
+                false,
+            )
+        } else {
+            inner.tracked(Arc::clone(&worker), 0, false)
+        };
+
+        // Cooldown expires while replay is delayed (e.g. slow fan-out sibling).
+        tokio::time::advance(Duration::from_millis(2_500)).await;
+        tokio::task::yield_now().await;
+        assert!(worker.is_available(), "fanout={fanout}: cooldown ended");
+
+        // Outer layer replays the cached error; cooldown must NOT restart.
+        assert!(outer.next().await.is_some_and(|r| r.is_err()));
+        assert!(
+            worker.is_available(),
+            "fanout={fanout}: delayed replay must not restart cooldown"
+        );
+    }
+}
+
+#[tokio::test]
+async fn first_item_ahead_disconnect_cools_even_if_dropped_and_does_not_recool_on_replay() {
+    use std::time::Duration;
+
+    use smg_worker::{
+        identity::basic::{ConnectionMode, WorkerType},
+        test_support::no_health_check,
+    };
+
+    use crate::routers::grpc::testing::{call_ended, PeerEnd};
+
+    let lost = call_ended(PeerEnd::Dies).await;
+    tokio::time::pause();
+
+    let make_cooled = |side: WorkerType| -> (Arc<dyn Worker>, ProtoStream) {
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://side:30000")
+                .connection_mode(ConnectionMode::Grpc)
+                .worker_type(side)
+                .health_config(no_health_check())
+                .build(),
+        );
+        let engine: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::new("grpc://e:30000").build());
+        let mut leaf = ProtoStream::Fanout(FanoutStream::new(Vec::new())).tracked(engine, 0, false);
+        if let ProtoStream::Tracked(t) = &mut leaf {
+            t.replay = Some(Some(Err(lost.clone())));
+        }
+        let stream = ProtoStream::Fanout(FanoutStream::new(vec![leaf]))
+            .cool_on_disconnect(Arc::clone(&worker));
+        (worker, stream)
+    };
+
+    // Untracked read-ahead followed by drop (decode handoff discarded on prefill timeout, or
+    // prefill read-ahead failure before tracking).
+    for side in [WorkerType::Prefill, WorkerType::Decode] {
+        let (worker, mut stream) = make_cooled(side);
+        assert!(stream.first_item_ahead().await.is_some_and(|r| r.is_err()));
+        drop(stream);
+        assert!(!worker.is_available(), "{side:?}: cooled during ahead read");
+    }
+
+    // Untracked read-ahead, then wrapped in Tracked and replayed after 2.5 s -> no second cooldown.
+    let (worker, mut stream) = make_cooled(WorkerType::Decode);
+    assert!(stream.first_item_ahead().await.is_some_and(|r| r.is_err()));
+    assert!(!worker.is_available());
+    let mut tracked = stream.tracked_decode_side(Arc::clone(&worker), None);
+    tokio::time::advance(Duration::from_millis(2_500)).await;
+    tokio::task::yield_now().await;
+    assert!(worker.is_available());
+    assert!(tracked.next().await.is_some_and(|r| r.is_err()));
+    assert!(
+        worker.is_available(),
+        "replaying an ahead error through Tracked must not start a second cooldown"
+    );
 }
 
 #[test]

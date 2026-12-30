@@ -49,7 +49,7 @@ use crate::{
             },
             utils::{
                 account_pd_side_failure, mark_error_reason,
-                stream_failure::{cool_down_if_disconnected, UpstreamClass},
+                stream_failure::{cool_down_stream, UpstreamClass},
                 tonic_ext::{
                     is_receive_bound_refusal, is_the_engines_own_report, LogStatus, TonicStatusExt,
                 },
@@ -658,8 +658,7 @@ pub(crate) async fn execute_sequential_pd(
             let prefill_cooled = workers.prefill_worker().cloned();
             async move {
                 let sent = client.generate_with_cache_session(prefill_request, None, count);
-                sent.await
-                    .inspect_err(|e| cool_down_if_disconnected(prefill_cooled.as_ref(), e))
+                cool_down_stream(sent.await, prefill_cooled.as_ref())
             }
         }),
         prefill_guard,
@@ -1108,10 +1107,10 @@ async fn sequential_decode_side(
     let decode_stream = dispatch_decode_within(
         decode_bound,
         Box::pin(async move {
-            decode_client
-                .generate(decode_request)
-                .await
-                .inspect_err(|e| cool_down_if_disconnected(decode_cooled.as_ref(), e))
+            cool_down_stream(
+                decode_client.generate(decode_request).await,
+                decode_cooled.as_ref(),
+            )
         }),
         decode_worker.clone(),
         sides.decode_label,

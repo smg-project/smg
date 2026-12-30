@@ -681,12 +681,7 @@ impl ZmqEngineClient {
             .await
             .map_err(|error| {
                 let mut status = zmq_status_of(&error);
-                let lost = is_engine_lost(&error);
-                status.set_source(if lost {
-                    Arc::new(EngineLost(Some(error)))
-                } else {
-                    Arc::new(error)
-                });
+                status.set_source(Arc::new(error));
                 status
             })?;
         Ok(SglangGenerateStream::new(stream, 0))
@@ -2653,7 +2648,7 @@ impl ZmqEngineClient {
 
 /// Source attached to a `tonic::Status` when a ZMQ engine or its link is lost (not pushback).
 #[derive(Debug, Default)]
-pub struct EngineLost(Option<engine_zmq_client::Error>);
+pub struct EngineLost;
 
 impl std::fmt::Display for EngineLost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2661,10 +2656,15 @@ impl std::fmt::Display for EngineLost {
     }
 }
 
-impl StdError for EngineLost {
-    fn source(&self) -> Option<&(dyn StdError + 'static)> {
-        self.0.as_ref().map(|e| e as _)
-    }
+impl StdError for EngineLost {}
+
+/// Whether `status` carries a lost ZMQ engine or link error.
+pub fn is_engine_lost_status(status: &tonic::Status) -> bool {
+    std::iter::successors(status.source(), |&e| e.source()).any(|e| {
+        e.is::<EngineLost>()
+            || e.downcast_ref::<engine_zmq_client::Error>()
+                .is_some_and(is_engine_lost)
+    })
 }
 
 pub(crate) fn zmq_status(error: engine_zmq_client::Error) -> tonic::Status {
@@ -2680,7 +2680,7 @@ fn zmq_status_of(error: &engine_zmq_client::Error) -> tonic::Status {
     if is_served_elsewhere(error) {
         let mut status = own_report(tonic::Status::unavailable(error.to_string()));
         if is_engine_lost(error) {
-            status.set_source(Arc::new(EngineLost(None)));
+            status.set_source(Arc::new(EngineLost));
         }
         status
     } else {
@@ -3656,6 +3656,81 @@ mod tests {
                 "absent or empty trace headers must omit metadata frame"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_closed_managed_sglang_client_keeps_direct_source_and_marks_engine_lost() {
+        use engine_zmq_client::{
+            mock_engine::{connect_to_frontend, sglang_ready_response},
+            protocol::handshake::ManagedSglangHandshake,
+            EngineId, Error,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (handshake, input, output) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let mut ready = sglang_ready_response();
+        ready.sglang_managed = Some(ManagedSglangHandshake {
+            version: 1,
+            role: "prefill".into(),
+            layout: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            layouts: Vec::new(),
+            envelope: Some("b64".into()),
+        });
+        let (client, engine) = tokio::join!(
+            ZmqEngineClient::connect(
+                &handshake,
+                &input,
+                &output,
+                1,
+                "model".to_string(),
+                crate::eos::EosTokenIds::default(),
+                RuntimeType::Sglang,
+                Duration::from_secs(10),
+            ),
+            connect_to_frontend(&handshake, EngineId::from_engine_index(0), ready),
+        );
+        let client = client.unwrap();
+        let engine = engine.unwrap();
+        // Dropping the mock engine closes the IPC peer; wait on `closed()` so `submit_owned`
+        // returns pre-enqueue `ClientClosed`.
+        let mut closed = client.closed();
+        drop(engine);
+        tokio::time::timeout(Duration::from_secs(5), closed.wait_for(|&c| c))
+            .await
+            .expect("client closes when engine drops")
+            .expect("closed watch stays live");
+
+        let binding = managed::InputBinding {
+            prefill_rid: "prefill-closed".into(),
+            decode_rid: "decode-closed".into(),
+            bootstrap: Some(managed::Bootstrap {
+                host: "prefill".into(),
+                port: 8998,
+                room: 12,
+            }),
+            layout_contract: smg_grpc_client::sglang_managed::LAYOUT.into(),
+            processor_contract: "qwen3".into(),
+            model_revision: "weights".into(),
+        };
+        let ext = ManagedExternalEncode::single("http://enc:30000", 1, 0);
+        let mut req = managed_decode_request();
+        req.request_id = "closed-req".into();
+        req.tokenized.as_mut().unwrap().original_text = "media prompt".into();
+        let status = match client
+            .generate_sglang_managed_with_trace(req, &binding, Some(&ext), None, None)
+            .await
+        {
+            Ok(_) => panic!("closed managed client must fail"),
+            Err(status) => status,
+        };
+        assert_eq!(status.code(), Code::Unavailable);
+        let direct = StdError::source(&status).and_then(|s| s.downcast_ref::<Error>());
+        assert!(
+            matches!(direct, Some(Error::ClientClosed { .. })),
+            "managed cleanup relies on direct ClientClosed source: {status:?}"
+        );
+        assert!(is_engine_lost_status(&status));
     }
 
     #[test]

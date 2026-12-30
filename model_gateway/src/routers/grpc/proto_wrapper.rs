@@ -46,7 +46,7 @@ use crate::routers::{
     },
     grpc::{
         multimodal::{log_mm_timing_enabled, mm_rdma_exporter},
-        utils::{stream_failure::cool_down_if_disconnected, tonic_ext::TonicStatusExt},
+        utils::tonic_ext::TonicStatusExt,
         zmq_client::ZmqGenerateStream,
     },
 };
@@ -738,6 +738,8 @@ pub enum ProtoStream {
     Ahead(Box<AheadStream>),
     Watched(Box<WatchedStream>),
     Reported(Box<ReportedStream>),
+    /// Wire-level one-shot cooldown: cools the worker once on the first connection-failure read.
+    Cooled(Box<(ProtoStream, Option<Arc<dyn Worker>>)>),
 }
 
 /// Lies under the stream's tracked layer and is the one reader that tells a worker's end from a
@@ -1187,9 +1189,6 @@ impl TrackedStream {
             }
             _ => self.output = None,
         }
-        if let Some(Err(status)) = item {
-            cool_down_if_disconnected(Some(&self.worker), status);
-        }
     }
 }
 
@@ -1470,6 +1469,11 @@ fn reject_engine_error(
 }
 
 impl ProtoStream {
+    #[must_use]
+    pub(crate) fn cool_on_disconnect(self, worker: Arc<dyn Worker>) -> Self {
+        Self::Cooled(Box::new((self, Some(worker))))
+    }
+
     /// Counts this stream's responses as progress for `worker`, and `prompt_tokens` as pending
     /// prefill there until the first response.
     #[must_use]
@@ -1654,6 +1658,7 @@ impl ProtoStream {
         match self {
             Self::Ahead(_) => true,
             Self::Fanout(fanout) => fanout.holds_ahead(),
+            Self::Cooled(c) => c.0.holds_ahead(),
             _ => false,
         }
     }
@@ -1874,6 +1879,7 @@ impl ProtoStream {
             Self::DecodeSide(side) => side.inner.reported(),
             Self::Ahead(ahead) => ahead.inner.reported(),
             Self::Watched(watched) => watched.inner.as_mut()?.reported(),
+            Self::Cooled(c) => c.0.reported(),
             Self::Sglang(_)
             | Self::Vllm(_)
             | Self::Trtllm(_)
@@ -2063,6 +2069,17 @@ impl ProtoStream {
                 reported.met(item.as_ref(), read_ahead, more_ahead);
                 return item.map(reject_engine_error);
             }
+            Self::Cooled(c) => {
+                let item = Box::pin(c.0.next_inner(reject)).await;
+                let cause = item
+                    .as_ref()
+                    .and_then(|r| r.as_ref().err())
+                    .and_then(TonicStatusExt::connection_failure);
+                if let (Some(cause), Some(w)) = (cause, cause.and_then(|_| c.1.take())) {
+                    liveness::on_request_transport_failure(&w, cause);
+                }
+                return item;
+            }
         };
         if reject {
             item.map(reject_engine_error)
@@ -2091,6 +2108,7 @@ impl ProtoStream {
                 }
             }
             Self::Reported(reported) => reported.inner.mark_completed(),
+            Self::Cooled(c) => c.0.mark_completed(),
         }
     }
 
@@ -2114,6 +2132,7 @@ impl ProtoStream {
                 }
             }
             Self::Reported(reported) => reported.inner.apply_deadline(deadline),
+            Self::Cooled(c) => c.0.apply_deadline(deadline),
         }
     }
 
@@ -2201,6 +2220,7 @@ impl ProtoStream {
                 reported.inner = inner.defer_abort_within(bound);
                 Self::Reported(reported)
             }
+            Self::Cooled(c) => Self::Cooled(Box::new((c.0.defer_abort_within(bound), c.1))),
         }
     }
 }

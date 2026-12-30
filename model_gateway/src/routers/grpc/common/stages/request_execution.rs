@@ -69,7 +69,7 @@ use crate::{
             utils::{
                 account_pd_side_failure,
                 isolation::unfinished,
-                stream_failure::{cool_down_if_disconnected, UpstreamClass},
+                stream_failure::{cool_down_if_disconnected, cool_down_stream, UpstreamClass},
                 tonic_ext::{is_receive_bound_refusal, LogStatus, TonicResultExt, TonicStatusExt},
             },
             zmq_client::CacheSessionHeaders,
@@ -1631,7 +1631,6 @@ pub(super) async fn execute_single(
 
     let stream = result.map_err(|e| {
         if let Some(worker) = workers.single() {
-            cool_down_if_disconnected(Some(worker), &e);
             UpstreamClass::account_dispatch_failure(
                 worker.worker_type().as_metric_label(),
                 worker.connection_mode().as_metric_label(),
@@ -1668,7 +1667,7 @@ async fn dispatch_single_booked(
         return call.await;
     };
     let booking = DispatchBooking::book_at(worker, prompt_tokens, streaming, dispatched_at);
-    let stream = call.await?;
+    let stream = cool_down_stream(call.await, Some(worker))?;
     Ok(stream.tracked_single_booked(Arc::clone(worker), booking))
 }
 
@@ -2052,13 +2051,9 @@ async fn execute_parallel_pd(
         Box::pin(async move {
             let count = prefill_count.unwrap_or_default();
             let sent = prefill_client.generate_with_cache_session(prefill_request, None, count);
-            let mut stream = sent
-                .await
-                .inspect_err(|e| cool_down_if_disconnected(prefill_cooled.as_ref(), e))?;
+            let mut stream = cool_down_stream(sent.await, prefill_cooled.as_ref())?;
             if let Some(tx) = prepared_prefill {
-                relay_prefill_layout(stream.next(), tx)
-                    .await
-                    .inspect_err(|e| cool_down_if_disconnected(prefill_cooled.as_ref(), e))?;
+                relay_prefill_layout(stream.next(), tx).await?;
             }
             if await_identity {
                 // This is a preprocessing control item, not a token or proof
@@ -2142,8 +2137,7 @@ async fn execute_parallel_pd(
         }
         let count = decode_count.unwrap_or_default();
         let sent = decode_client.generate_with_cache_session(decode_request, None, count);
-        sent.await
-            .inspect_err(|e| cool_down_if_disconnected(decode_cooled.as_ref(), e))
+        cool_down_stream(sent.await, decode_cooled.as_ref())
     });
 
     let handoff_to = bound.as_ref().and(prefill_worker);

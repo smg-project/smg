@@ -268,3 +268,179 @@ async fn a_dead_pd_side_leaves_rotation_while_its_partner_stays() {
         }
     }
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded loopback h2 peer for PD read-ahead test; ends with test runtime"
+)]
+async fn h2_stream_peer(mode: &'static str) -> String {
+    use smg_grpc_client::h2;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let Ok((socket, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut peer) = h2::server::handshake(socket).await else {
+            return;
+        };
+        let Some(Ok((_req, mut respond))) = peer.accept().await else {
+            return;
+        };
+        match mode {
+            "stall_head" => {
+                // Keep socket open without sending headers so the caller stays pending on send.
+                let _ = std::future::poll_fn(|cx| peer.poll_closed(cx)).await;
+            }
+            "head_then_die" => {
+                let resp = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .expect("resp");
+                let _body = respond.send_response(resp, false).expect("headers");
+                // Drive the handshake/write buffer once so headers flush, then drop connection.
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(20),
+                    std::future::poll_fn(|cx| peer.poll_closed(cx)),
+                )
+                .await;
+                drop(peer);
+            }
+            _ => {
+                // Send headers, then hold stream open without yielding any response frame.
+                let resp = http::Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .body(())
+                    .expect("resp");
+                let _body = respond.send_response(resp, false).expect("headers");
+                let _ = std::future::poll_fn(|cx| peer.poll_closed(cx)).await;
+            }
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn a_prefill_read_ahead_disconnect_and_dropped_decode_handoff_disconnect_both_cool() {
+    use smg_worker::{
+        identity::basic::{WorkerLoadGuard, WorkerType},
+        model_card::ModelCard,
+        runtime::StallReason,
+    };
+
+    use crate::routers::common::snapshot::WorkerRegistry;
+
+    let make = |url: &str, wt: WorkerType| -> Arc<dyn Worker> {
+        Arc::new(
+            BasicWorkerBuilder::new(url)
+                .connection_mode(ConnectionMode::Grpc)
+                .worker_type(wt)
+                .runtime_type(RuntimeType::Sglang)
+                .model(ModelCard::new("m"))
+                .health_config(no_health_check())
+                .build(),
+        )
+    };
+
+    // Case 1 (prefill_failed_ahead): prefill returns Ok(stream) and disconnects on its first
+    // frame while decode is still pending on its response headers.
+    let p_url = h2_stream_peer("head_then_die").await;
+    let d_url = h2_stream_peer("stall_head").await;
+    let p_client = BackendClient::Grpc(GrpcClient::connect(&p_url, "sglang").await.unwrap());
+    let d_client = BackendClient::Grpc(GrpcClient::connect(&d_url, "sglang").await.unwrap());
+    let prefill = make("grpc://p-ahead:30001", WorkerType::Prefill);
+    let decode = make("grpc://d-stall:30002", WorkerType::Decode);
+    let registry = WorkerRegistry::new();
+    registry.register(Arc::clone(&prefill)).unwrap();
+    registry.register(Arc::clone(&decode)).unwrap();
+    let mut clients = ClientSelection::Disaggregated {
+        prefill: p_client,
+        decode: d_client,
+    };
+    let workers = WorkerSelection::Disaggregated {
+        encode_assignments: None,
+        prefill: Arc::clone(&prefill),
+        decode: Arc::clone(&decode).into(),
+        runtime_type: RuntimeType::Sglang,
+    };
+    let prefill_guard = PrefillLoadGuard::Unbounded {
+        _guard: WorkerLoadGuard::with_key(Arc::clone(&prefill), None),
+    };
+    let res = execute_pd_dispatch(
+        ProtoGenerateRequest::Sglang(Box::default()),
+        &mut clients,
+        &workers,
+        "m",
+        SubRequestLoad(prefill_guard, CountAtSend::default(), Instant::now()),
+        &AttemptLedger::default(),
+        None,
+        None,
+        None,
+        None,
+        false,
+        &registry,
+    )
+    .await;
+    assert!(res.is_err());
+    assert!(!prefill.is_available(), "prefill cooled during read-ahead");
+    assert_eq!(prefill.stall_reason(), Some(StallReason::Unreachable));
+    assert!(decode.is_available(), "pending decode partner stays in");
+
+    // Case 2 (decode_handed_off): decode returns Ok(stream) and disconnects on its first frame
+    // while prefill stays silent until its bound expires and drops decode untracked.
+    let p_silent = h2_stream_peer("silent_stream").await;
+    let d_die = h2_stream_peer("head_then_die").await;
+    let mut p_c = GrpcClient::connect(&p_silent, "sglang").await.unwrap();
+    let mut d_c = GrpcClient::connect(&d_die, "sglang").await.unwrap();
+    let prefill2 = make("grpc://p-silent:30001", WorkerType::Prefill);
+    let decode2 = make("grpc://d-handoff:30002", WorkerType::Decode);
+    let mut prefill_stream = cool_down_stream(
+        p_c.generate(ProtoGenerateRequest::Sglang(Box::default()))
+            .await,
+        Some(&prefill2),
+    )
+    .expect("prefill opened")
+    .tracked_prefill_side_booked(Arc::clone(&prefill2), None);
+    let mut decode_stream = cool_down_stream(
+        d_c.generate(ProtoGenerateRequest::Sglang(Box::default()))
+            .await,
+        Some(&decode2),
+    )
+    .expect("decode opened");
+    let now = Instant::now();
+    let bound = Duration::from_millis(60);
+    let wait = PrefillWait {
+        bound: Some(PrefillBound {
+            prepared: None,
+            dispatched: now,
+            deadline: now + bound,
+            bound,
+            reprieve_bound: bound,
+            partner_bound: bound,
+            backlog: Arc::new(OnceLock::new()),
+        }),
+        encode: None,
+    };
+    let verdict = first_prefill_response_within(
+        &mut prefill_stream,
+        wait,
+        Some(&prefill2),
+        Some((&decode2, &mut decode_stream)),
+        "grpc",
+        "req-handoff",
+        16,
+    )
+    .await;
+    drop(decode_stream);
+    assert!(verdict.is_err(), "prefill timed out");
+    assert!(
+        !decode2.is_available(),
+        "decode cooled when decode_handed_off observed disconnect, even though dropped untracked"
+    );
+    assert_eq!(decode2.stall_reason(), Some(StallReason::Unreachable));
+}

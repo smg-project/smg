@@ -19,7 +19,7 @@ use crate::routers::{
         context::EncodeWorkerAssignment,
         proto_wrapper::{ProtoGenerateRequest, ProtoGenerateResponse},
         utils::{
-            stream_failure::cool_down_if_disconnected,
+            stream_failure::cool_down_stream,
             tonic_ext::{LogStatus, TonicStatusExt},
         },
     },
@@ -100,16 +100,14 @@ impl PushEncodePlan {
         let mut client = backend.as_ref().clone();
         let encoder = ProtoGenerateRequest::Vllm(Box::new(encoder));
         WorkerMetrics::record_worker_request(worker.as_ref());
-        let cool = |e: &tonic::Status| cool_down_if_disconnected(Some(worker), e);
-        let mut stream = client
+        let sent = client
             .generate_with_cache_session(encoder, None, count)
-            .await
-            .inspect_err(cool)
-            .map_err(|e| encode_start_failure(&e))?;
+            .await;
+        let mut stream =
+            cool_down_stream(sent, Some(worker)).map_err(|e| encode_start_failure(&e))?;
         while let Some(reply) = stream.next().await {
-            let reply = reply
-                .inspect_err(cool)
-                .map_err(|e| e.to_http_error("ec_encode_failed", e.message().to_string()))?;
+            let reply =
+                reply.map_err(|e| e.to_http_error("ec_encode_failed", e.message().to_string()))?;
             let ProtoGenerateResponse::Vllm(reply) = reply else {
                 return Err(error::internal_error(
                     "ec_encode_response",
