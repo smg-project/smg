@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 use super::{
     repeated,
     schema::{
-        alternatives, joined, joined_nodes, keyword, shape, takes_alternatives, Definitions,
+        alternatives, alternatives_nodes, has_local_reference, joined, joined_nodes, json_bytes,
+        json_str_bytes, keyword, sent_bytes_within, shape, takes_alternatives, Definitions,
         Required, NODES,
     },
     words, Bound, CallMarkers, Count, Grammar, Tag,
@@ -180,19 +181,21 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
             )
         })
         .collect();
+    // Keep `main`'s baseline layout (`joined` or `alternatives`), capping expanded nodes at
+    // `max(NODES, base_nodes)` by crediting replaced value weights across their layout copies.
     let base_weights: Vec<(usize, bool)> = pairs.iter().map(|(p, r)| (p.nodes(), *r)).collect();
     let base_uses_alt = takes_alternatives(&base_weights);
     if matches!(keys, Keys::Dict) {
-        let base_joined = joined_nodes(&base_weights);
+        let base_nodes = if base_uses_alt {
+            alternatives_nodes(&base_weights)
+        } else {
+            joined_nodes(&base_weights)
+        };
         let may_start = properties
             .keys()
             .position(|k| required.holds(k))
             .map_or(properties.len(), |at| at + 1);
-        let mut walk = PythonWalk::with_budget(if base_uses_alt {
-            NODES
-        } else {
-            NODES.saturating_sub(base_joined)
-        });
+        let mut walk = PythonWalk::with_budget(NODES.saturating_sub(base_nodes));
         for (at, ((key, schema), (pair, _))) in properties.iter().zip(&mut pairs).enumerate() {
             walk.copies = if base_uses_alt {
                 2
@@ -200,13 +203,11 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
                 copies_at(at, may_start)
             };
             let saved = (walk.nodes, walk.bytes);
-            if !base_uses_alt {
-                walk.nodes = walk
-                    .nodes
-                    .saturating_add(pair.nodes().saturating_sub(2).saturating_mul(walk.copies));
-            }
+            walk.nodes = walk
+                .nodes
+                .saturating_add(pair.nodes().saturating_sub(2).saturating_mul(walk.copies));
             if let Some(py_val) = python_value_opt(schema, definitions, &mut walk, true) {
-                if !base_uses_alt && base_joined > NODES {
+                if base_nodes > NODES {
                     walk.nodes = 0;
                 }
                 *pair = Grammar::Sequence(vec![
@@ -343,18 +344,6 @@ fn has_control(text: &str) -> bool {
     text.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
-fn json_str_bytes(text: &str) -> usize {
-    text.len().saturating_add(2).saturating_add(
-        text.bytes()
-            .map(|b| match b {
-                b'"' | b'\\' => 1,
-                0..=0x1f => 5,
-                _ => 0,
-            })
-            .sum::<usize>(),
-    )
-}
-
 fn grammar_bytes(grammar: &Grammar) -> usize {
     match grammar {
         Grammar::ConstString(text) => 34 + json_str_bytes(text),
@@ -375,131 +364,6 @@ fn grammar_bytes(grammar: &Grammar) -> usize {
         }
         _ => 64,
     }
-}
-
-fn json_bytes(value: &Value) -> usize {
-    let mut total = 0;
-    add_json_bytes(value, usize::MAX, &mut total);
-    total
-}
-
-fn add_json_bytes(value: &Value, limit: usize, total: &mut usize) -> bool {
-    let add = |total: &mut usize, n: usize| -> bool {
-        *total = total.saturating_add(n);
-        *total <= limit
-    };
-    match value {
-        Value::Null => add(total, 4),
-        Value::Bool(b) => add(total, if *b { 4 } else { 5 }),
-        Value::Number(n) => add(total, n.to_string().len()),
-        Value::String(s) => {
-            if !add(total, s.len().saturating_add(2)) {
-                return false;
-            }
-            for b in s.bytes() {
-                let extra = match b {
-                    b'"' | b'\\' => 1,
-                    0..=0x1f => 5,
-                    _ => 0,
-                };
-                if extra != 0 && !add(total, extra) {
-                    return false;
-                }
-            }
-            true
-        }
-        Value::Array(items) => {
-            add(total, 2 + items.len().saturating_sub(1))
-                && items.iter().all(|v| add_json_bytes(v, limit, total))
-        }
-        Value::Object(map) => {
-            add(total, 2 + map.len().saturating_sub(1))
-                && map.iter().all(|(k, v)| {
-                    add(total, json_str_bytes(k).saturating_add(1))
-                        && add_json_bytes(v, limit, total)
-                })
-        }
-    }
-}
-
-fn schema_bytes_capped(schema: &Value, limit: usize) -> usize {
-    let mut total = 0;
-    if add_schema_bytes(schema, limit, &mut total) {
-        total
-    } else {
-        limit.saturating_add(1)
-    }
-}
-
-fn add_schema_bytes(schema: &Value, limit: usize, total: &mut usize) -> bool {
-    let Value::Object(map) = schema else {
-        return add_json_bytes(schema, limit, total);
-    };
-    let add = |total: &mut usize, n: usize| -> bool {
-        *total = total.saturating_add(n);
-        *total <= limit
-    };
-    if !add(total, 2) {
-        return false;
-    }
-    let mut first = true;
-    for (key, value) in map {
-        if matches!(
-            key.as_str(),
-            "title" | "description" | "examples" | "$comment"
-        ) {
-            continue;
-        }
-        if !first && !add(total, 1) {
-            return false;
-        }
-        first = false;
-        if !add(total, json_str_bytes(key).saturating_add(1)) {
-            return false;
-        }
-        let ok = match key.as_str() {
-            "items"
-            | "additionalItems"
-            | "additionalProperties"
-            | "unevaluatedProperties"
-            | "unevaluatedItems"
-            | "contains"
-            | "propertyNames"
-            | "not"
-            | "if"
-            | "then"
-            | "else" => match value {
-                Value::Array(items) => {
-                    add(total, 2 + items.len().saturating_sub(1))
-                        && items.iter().all(|v| add_schema_bytes(v, limit, total))
-                }
-                one => add_schema_bytes(one, limit, total),
-            },
-            "properties" | "patternProperties" | "dependentSchemas" | "dependencies" | "$defs"
-            | "definitions" => match value {
-                Value::Object(named) => {
-                    add(total, 2 + named.len().saturating_sub(1))
-                        && named.iter().all(|(k, v)| {
-                            add(total, json_str_bytes(k).saturating_add(1))
-                                && add_schema_bytes(v, limit, total)
-                        })
-                }
-                other => add_json_bytes(other, limit, total),
-            },
-            "anyOf" | "oneOf" | "allOf" | "prefixItems" => match value {
-                Value::Array(items) => {
-                    add(total, 2 + items.len().saturating_sub(1))
-                        && items.iter().all(|v| add_schema_bytes(v, limit, total))
-                }
-                other => add_json_bytes(other, limit, total),
-            },
-            _ => add_json_bytes(value, limit, total),
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
 }
 
 fn has_only(node: &Value, allowed: &[&str]) -> bool {
@@ -563,14 +427,12 @@ fn python_value<'a>(
         return Some(py);
     }
     (walk.nodes, walk.bytes) = saved;
-    if declares_scope(schema) {
+    if declares_scope(schema) && has_local_reference(schema) {
         return None;
     }
     let byte_limit = walk.bytes / walk.copies.max(1);
     let schema_limit = byte_limit.checked_sub(48)?;
-    definitions.reached_within(schema, schema_limit, |v| {
-        schema_bytes_capped(v, schema_limit)
-    })?;
+    definitions.reached_within(schema, schema_limit, |v| sent_bytes_within(v, schema_limit))?;
     let leaf = open_json(definitions.attached_to(schema));
     walk.charge(leaf.nodes().saturating_sub(1), grammar_bytes(&leaf))?;
     Some(leaf)
@@ -707,15 +569,21 @@ fn python_object<'a>(
         return None;
     }
     let required = Required::from(required_names);
-    let min_weights: Vec<(usize, bool)> =
-        properties.keys().map(|k| (3, required.holds(k))).collect();
-    let min_nodes = 1 + joined_nodes(&min_weights);
-    let base = (min_nodes, min_nodes.saturating_mul(32));
-    walk.charge(base.0, base.1)?;
     let may_start = properties
         .keys()
         .position(|k| required.holds(k))
         .map_or(properties.len(), |at| at + 1);
+    let pair_copies: usize = (0..properties.len())
+        .map(|at| copies_at(at, may_start))
+        .sum();
+    let min_weights: Vec<(usize, bool)> =
+        properties.keys().map(|k| (3, required.holds(k))).collect();
+    let min_nodes = 1 + joined_nodes(&min_weights);
+    let base = (
+        min_nodes,
+        min_nodes.saturating_sub(pair_copies).saturating_mul(32),
+    );
+    walk.charge(base.0, base.1)?;
     let (saved_depth, saved_copies, after) = (walk.depth, walk.copies, (walk.nodes, walk.bytes));
     walk.depth = next_depth;
     let built: Option<Vec<(Grammar, bool)>> = properties
@@ -869,6 +737,11 @@ fn nested_python_string() -> Grammar {
         r"|\\x[0-9a-fA-F][0-9a-fA-F]",
         r"|\\u[0-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]",
         r"|\\u[dD][0-7][0-9a-fA-F][0-9a-fA-F]",
+        r"|\\u[dD][89aAbB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]",
+        r"|\\U0000[0-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]",
+        r"|\\U0000[dD][0-7][0-9a-fA-F][0-9a-fA-F]",
+        r"|\\U000[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]",
+        r"|\\U0010[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]",
     );
     Grammar::Regex(format!(
         r#""[^"\\\n\r]*(({ESC})[^"\\\n\r]*)*"|'[^'\\\n\r]*(({ESC})[^'\\\n\r]*)*'"#
@@ -1996,7 +1869,7 @@ mod tests {
             r"'hello'",
             r#""hello""#,
             r"'a\nb\tc\'d\\e\/f\a\b\f\r\v'",
-            r"'\x41\u0041\uD7FF'",
+            r"'\x41\u0041\uD7FF\uD83D\uDE00\U000f0000\U0010ffff'",
             r#""a]b}c""#,
         ] {
             assert!(re.is_match(valid), "should match {valid}");
@@ -2023,12 +1896,24 @@ mod tests {
             r"'\uZZZZ'",
             r"'\uD800'",
             r"'\uDC00'",
+            r"'\U00110000'",
+            r"'\U0000D800'",
+            r"'\UZZZZZZZZ'",
             "'a\nb'",
             "'a\rb'",
         ] {
             assert!(!re.is_match(invalid), "should refuse {invalid}");
         }
-        for malformed in [r"'\xZZ'", r"'\x4'", r"'\uZZZZ'", r"'\uD800'", r"'\uDC00'"] {
+        for malformed in [
+            r"'\xZZ'",
+            r"'\x4'",
+            r"'\uZZZZ'",
+            r"'\uD800'",
+            r"'\uDC00'",
+            r"'\U00110000'",
+            r"'\U0000D800'",
+            r"'\UZZZZZZZZ'",
+        ] {
             let call =
                 format!("<|tool_calls|>[{{'name': 'f', 'arguments': {{'env': [{malformed}]}}}}]");
             let evs = drive(
@@ -2044,12 +1929,12 @@ mod tests {
     }
 
     #[test]
-    fn a_dicts_nested_layout_types_controls_scopes_and_budgets_hold() {
+    fn a_dicts_top_level_layout_and_node_budget_are_preserved() {
         let enum_vals =
             |n: usize| -> Vec<Value> { (0..n).map(|i| value!(format!("v{i}"))).collect() };
 
-        // N1: `base_joined > NODES && !takes_alternatives` stays `joined`, never dropping `required`.
-        let codex1 = value!({
+        // Baseline `joined` above `NODES` stays `joined` and never grows past baseline weight.
+        let enum_then_required_list = value!({
             "type": "object",
             "properties": {
                 "e8": {"type": "string", "enum": enum_vals(8)},
@@ -2080,7 +1965,10 @@ mod tests {
             "properties": exact4097_props,
             "required": ["req_obj", "tail"],
         });
-        for (name, schema) in [("codex1", codex1), ("exact4097", exact4097)] {
+        for (name, schema) in [
+            ("enum_then_required_list", enum_then_required_list),
+            ("exact4097", exact4097),
+        ] {
             let dict = pairs(&schema, Values::Python, Keys::Dict).expect("pairs");
             assert_eq!(dict.to_json()["type"], "or", "{name} flipped out of joined");
             assert!(
@@ -2091,7 +1979,7 @@ mod tests {
             );
         }
 
-        // N7: `base_uses_alt` stays `alternatives`, never flipping to `joined` (no 2.3 MB blow-up).
+        // Baseline `alternatives` stays `alternatives` and stays within `NODES`.
         let mut nulls33 = serde_json::Map::new();
         for i in 0..33 {
             nulls33.insert(format!("n{i:02}"), value!({"type": "null"}));
@@ -2100,23 +1988,37 @@ mod tests {
             "arr".into(),
             value!({"type": "array", "items": {"type": "string", "const": "a".repeat(7500)}}),
         );
-        let codex2 = value!({"type": "object", "properties": nulls33, "required": ["arr"]});
-        let c2_dict = pairs(&codex2, Values::Python, Keys::Dict).expect("pairs");
-        assert_eq!(
-            c2_dict.to_json()["type"],
-            "optional",
-            "codex2 flipped to joined"
-        );
-        let c2_g = formats::sarashina()
-            .grammar(&[tool("f", codex2)], true, false)
+        let nulls_then_long_const =
+            value!({"type": "object", "properties": nulls33, "required": ["arr"]});
+        let alt_long_dict =
+            pairs(&nulls_then_long_const, Values::Python, Keys::Dict).expect("pairs");
+        assert_eq!(alt_long_dict.to_json()["type"], "optional");
+        let alt_long_g = formats::sarashina()
+            .grammar(&[tool("f", nulls_then_long_const)], true, false)
             .expect("grammar");
         assert!(
-            c2_g.payload_len() < 160 * 1024,
-            "codex2: {} B",
-            c2_g.payload_len()
+            alt_long_g.payload_len() < 160 * 1024,
+            "nulls_then_long_const: {} B",
+            alt_long_g.payload_len()
         );
 
-        // M10 & M11: under `base_uses_alt`, `copies = 2` caps 9 KB const while small arrays expand.
+        let three_opt_alt = value!({
+            "type": "object",
+            "properties": {
+                "arr_enum": {"type": "array", "items": {"type": "string", "enum": enum_vals(100)}},
+                "big_enum": {"type": "string", "enum": enum_vals(900)},
+                "str_arr": {"type": "array", "items": {"type": "string"}, "default": enum_vals(600)},
+            },
+        });
+        let three_alt_dict = pairs(&three_opt_alt, Values::Python, Keys::Dict).expect("pairs");
+        assert_eq!(three_alt_dict.to_json()["type"], "optional");
+        assert!(
+            three_alt_dict.nodes() <= NODES,
+            "alternatives overshot NODES: {} > {NODES}",
+            three_alt_dict.nodes()
+        );
+
+        // Under `alternatives`, 2-copy byte budgeting caps a 9 KB const while small arrays expand.
         let mut alt_small = serde_json::Map::new();
         let mut alt_big = serde_json::Map::new();
         for i in 0..38 {
@@ -2138,13 +2040,10 @@ mod tests {
         )
         .expect("pairs");
         assert_eq!(alt_small_d.to_json()["type"], "optional");
-        assert!(
-            alt_small_d
-                .to_json()
-                .to_string()
-                .contains(r#""type":"tag","begin":"[""#),
-            "alternatives tool should still expand small arrays"
-        );
+        assert!(alt_small_d
+            .to_json()
+            .to_string()
+            .contains(r#""type":"tag","begin":"[""#));
         let alt_big_d = pairs(
             &value!({"type": "object", "properties": alt_big, "required": ["arr"]}),
             Values::Python,
@@ -2152,86 +2051,77 @@ mod tests {
         )
         .expect("pairs");
         assert_eq!(alt_big_d.to_json()["type"], "optional");
-        assert!(
-            alt_big_d
-                .to_json()
-                .to_string()
-                .contains(r#""type":"json_schema""#),
-            "alternatives 2-copy byte cap should reject 9 KB const"
-        );
+        assert!(alt_big_d
+            .to_json()
+            .to_string()
+            .contains(r#""type":"json_schema""#));
 
-        // M08 & M09: credit lets shrinking container expand near `NODES`; > `NODES` resets credit.
+        // Baseline value weight credit lets a shrinking array expand near `NODES`, while above
+        // `NODES` the budget resets so a later sibling cannot grow.
         let big_default: Vec<Value> = (0..80).map(|i| value!(i)).collect();
-        let mut m08_props = serde_json::Map::new();
-        m08_props.insert(
+        let mut near_cap = serde_json::Map::new();
+        near_cap.insert(
             "e".into(),
             value!({"type": "string", "enum": enum_vals(2019)}),
         );
-        m08_props.insert(
+        near_cap.insert(
             "shrink".into(),
             value!({"type": "array", "items": {"type": "string"}, "default": big_default}),
         );
-        let m08_d = pairs(
-            &value!({"type": "object", "properties": m08_props, "required": ["shrink"]}),
+        let near_cap_d = pairs(
+            &value!({"type": "object", "properties": near_cap, "required": ["shrink"]}),
             Values::Python,
             Keys::Dict,
         )
         .expect("pairs");
-        assert_eq!(m08_d.to_json()["type"], "or");
-        assert!(
-            m08_d
-                .to_json()
-                .to_string()
-                .contains(r#""type":"tag","begin":"[""#),
-            "baseline weight credit lets shrinking array expand"
-        );
-        let mut m09_props = serde_json::Map::new();
-        m09_props.insert(
+        assert_eq!(near_cap_d.to_json()["type"], "or");
+        assert!(near_cap_d
+            .to_json()
+            .to_string()
+            .contains(r#""type":"tag","begin":"[""#));
+
+        let mut over_cap = serde_json::Map::new();
+        over_cap.insert(
             "e".into(),
             value!({"type": "string", "enum": enum_vals(2030)}),
         );
-        m09_props.insert(
+        over_cap.insert(
             "shrink".into(),
             value!({"type": "array", "items": {"type": "string"}, "default": big_default}),
         );
-        m09_props.insert(
+        over_cap.insert(
             "grow".into(),
             value!({"type": "array", "items": {"type": "string"}}),
         );
-        let m09_d = pairs(
-            &value!({"type": "object", "properties": m09_props, "required": ["shrink", "grow"]}),
+        let over_cap_d = pairs(
+            &value!({"type": "object", "properties": over_cap, "required": ["shrink", "grow"]}),
             Values::Python,
             Keys::Dict,
         )
         .expect("pairs");
-        assert_eq!(m09_d.to_json()["type"], "or");
-        let m09_s = m09_d.to_json().to_string();
-        assert!(
-            m09_s.contains(r#""value":"'shrink': "},{"type":"tag""#),
-            "{m09_s}"
-        );
-        assert!(
-            m09_s.contains(r#""value":"'grow': "},{"type":"json_schema""#),
-            "{m09_s}"
-        );
+        assert_eq!(over_cap_d.to_json()["type"], "or");
+        let over_cap_s = over_cap_d.to_json().to_string();
+        assert!(over_cap_s.contains(r#""value":"'shrink': "},{"type":"tag""#));
+        assert!(over_cap_s.contains(r#""value":"'grow': "},{"type":"json_schema""#));
+    }
 
-        // N2: non-string `type` (e.g. union array) and non-array `enum` fall back to JSON.
+    #[test]
+    fn a_dicts_nested_types_and_control_characters_fall_back_to_json() {
         let bad_types = value!({
             "type": "object",
             "properties": {
-                "u_bool_enum": {"type": "array", "items": {"type": ["boolean", "null"], "enum": ["x"]}},
-                "u_int_const": {"type": "array", "items": {"type": ["integer", "null"], "const": "hello"}},
+                "union_bool_enum": {"type": "array", "items": {"type": ["boolean", "null"], "enum": ["x"]}},
+                "union_int_const": {"type": "array", "items": {"type": ["integer", "null"], "const": "hello"}},
                 "num_type": {"type": "array", "items": {"type": 123, "const": "hello"}},
                 "bad_enum": {"type": "array", "items": {"enum": "x", "const": "only"}},
             },
-            "required": ["u_bool_enum", "u_int_const", "num_type", "bad_enum"],
+            "required": ["union_bool_enum", "union_int_const", "num_type", "bad_enum"],
         });
         let bt = dicts_payload(&[tool("f", bad_types)], true);
         for tok in ["'x'", "'hello'", "'only'"] {
             assert!(!bt.contains(tok), "unexpected Python literal {tok} in {bt}");
         }
 
-        // N3 & N4: control chars in nested const/enum/keys fall back to JSON and count 6x escaping.
         let controls = value!({
             "type": "object",
             "properties": {
@@ -2249,8 +2139,9 @@ mod tests {
         assert!(!ctrl_s.contains(r#""value":"'a\nb'""#), "{ctrl_s}");
         assert!(!ctrl_s.contains("'a\x7fb'"), "{ctrl_s}");
         assert!(!ctrl_s.contains("'a\\u0000b'"), "{ctrl_s}");
+
         let ctrl10k = "\x01".repeat(10 * 1024);
-        let ctrl_3x = value!({
+        let ctrl_val_box = value!({
             "type": "object",
             "properties": {
                 "box": {
@@ -2265,14 +2156,38 @@ mod tests {
             },
             "required": ["box"],
         });
-        let c3x = dicts_payload(&[tool("f", ctrl_3x)], true);
         assert!(
-            !c3x.contains(r#""value":"'a': ""#),
-            "6x escaped control leaf should abort box"
+            !dicts_payload(&[tool("f", ctrl_val_box)], true).contains(r#""value":"'a': ""#),
+            "6x escaped control string value should abort box"
         );
 
-        // N8: leaf `$defs` shadowing root `$defs` aborts expansion so `attached_to` cannot rebind.
-        let codex3 = value!({
+        let mut ctrl_key_map = serde_json::Map::new();
+        ctrl_key_map.insert(ctrl10k, value!(1));
+        let ctrl_key_default = Value::Object(ctrl_key_map);
+        let ctrl_key_box = value!({
+            "type": "object",
+            "properties": {
+                "box": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "integer", "default": ctrl_key_default},
+                        "b": {"type": "integer", "default": ctrl_key_default},
+                        "c": {"type": "integer", "default": ctrl_key_default},
+                    },
+                    "required": ["a", "b", "c"],
+                }
+            },
+            "required": ["box"],
+        });
+        assert!(
+            !dicts_payload(&[tool("f", ctrl_key_box)], true).contains(r#""value":"'a': ""#),
+            "6x escaped control object key should abort box"
+        );
+    }
+
+    #[test]
+    fn a_dicts_nested_scopes_and_shared_refs_behave_safely() {
+        let shadowing_item_defs = value!({
             "type": "object",
             "$defs": {
                 "A": {"$ref": "#/$defs/B"},
@@ -2286,65 +2201,42 @@ mod tests {
             },
             "required": ["arr"],
         });
-        let c3_dict = pairs(&codex3, Values::Python, Keys::Dict)
+        let shadow_dict = pairs(&shadowing_item_defs, Values::Python, Keys::Dict)
             .expect("pairs")
             .to_json();
-        let c3_val = &c3_dict["elements"][0]["elements"][1];
-        assert_eq!(c3_val["type"], "json_schema");
+        let shadow_val = &shadow_dict["elements"][0]["elements"][1];
+        assert_eq!(shadow_val["type"], "json_schema");
         assert_eq!(
-            c3_val["json_schema"]["$defs"]["B"],
+            shadow_val["json_schema"]["$defs"]["B"],
             value!({"type": "boolean"})
         );
         assert_eq!(
-            c3_val["json_schema"]["items"]["$defs"]["B"],
+            shadow_val["json_schema"]["items"]["$defs"]["B"],
             value!({"type": "string"})
         );
 
-        // N9: 256 required refs to 512 KiB default fall back cleanly via `reached_within`.
-        let mut req256 = serde_json::Map::new();
-        let mut req256_names = Vec::new();
-        for i in 0..256 {
-            let k = format!("f{i:03}");
-            req256.insert(k.clone(), value!({"$ref": "#/$defs/S"}));
-            req256_names.push(value!(k));
-        }
-        let codex4 = value!({
+        let ref_free_local_defs = value!({
             "type": "object",
-            "$defs": {"S": {"type": "string", "default": "x".repeat(512 * 1024)}},
             "properties": {
-                "box": {"type": "object", "properties": req256, "required": req256_names},
+                "cfg": {
+                    "type": "object",
+                    "properties": {
+                        "n": {"type": "integer", "$defs": {}},
+                        "ok": {"type": "boolean"},
+                    },
+                    "required": ["n", "ok"],
+                }
             },
-            "required": ["box"],
+            "required": ["cfg"],
         });
-        let c4_dict = pairs(&codex4, Values::Python, Keys::Dict)
+        let rf_dict = pairs(&ref_free_local_defs, Values::Python, Keys::Dict)
             .expect("pairs")
             .to_json();
-        assert_eq!(c4_dict["elements"][0]["elements"][1]["type"], "json_schema");
-        assert!(
-            schema_bytes_capped(
-                &value!({"type": "integer", "description": "d".repeat(100_000)}),
-                100,
-            ) <= 100
-        );
-        assert_eq!(
-            schema_bytes_capped(
-                &value!({"type": "string", "default": "x".repeat(512 * 1024)}),
-                1024,
-            ),
-            1025
-        );
-        assert!(
-            schema_bytes_capped(
-                &value!({"type": "object", "properties": {"description": {"type": "string", "description": "d".repeat(1000)}}}),
-                200,
-            ) < 100
-        );
-        assert!(
-            schema_bytes_capped(&value!({"const": "\x01".repeat(100)}), 500) > 500,
-            "control-char JSON escaping must be counted"
-        );
+        assert_eq!(rf_dict["elements"][0]["elements"][1]["type"], "tag");
+        let rf_s = rf_dict.to_string();
+        assert!(rf_s.contains(r#""value":"'ok': ""#), "{rf_s}");
+        assert!(rf_s.contains(r#""value":"True""#), "{rf_s}");
 
-        // M15: diamond `$ref` DAG reuses the shared definition across sibling properties.
         let diamond = value!({
             "type": "object",
             "$defs": {
@@ -2367,8 +2259,99 @@ mod tests {
             !dia_s.contains("json_schema"),
             "diamond DAG fell back: {dia_s}"
         );
+    }
 
-        // M23: boolean `enum` charges node/byte budget so a later sibling falls back while `box` stays Python.
+    #[test]
+    fn a_dicts_nested_byte_budgets_and_large_root_defs_scale() {
+        let mut req256 = serde_json::Map::new();
+        let mut req256_names = Vec::new();
+        for i in 0..256 {
+            let k = format!("f{i:03}");
+            req256.insert(k.clone(), value!({"$ref": "#/$defs/S"}));
+            req256_names.push(value!(k));
+        }
+        let refs_to_long_default = value!({
+            "type": "object",
+            "$defs": {"S": {"type": "string", "default": "x".repeat(512 * 1024)}},
+            "properties": {
+                "box": {"type": "object", "properties": req256, "required": req256_names},
+            },
+            "required": ["box"],
+        });
+        let rld_dict = pairs(&refs_to_long_default, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(
+            rld_dict["elements"][0]["elements"][1]["type"],
+            "json_schema"
+        );
+        assert!(
+            sent_bytes_within(
+                &value!({"type": "integer", "description": "d".repeat(100_000)}),
+                100,
+            ) <= 100
+        );
+        assert_eq!(
+            sent_bytes_within(
+                &value!({"type": "string", "default": "x".repeat(512 * 1024)}),
+                1024,
+            ),
+            1025
+        );
+        assert!(
+            sent_bytes_within(
+                &value!({"type": "object", "properties": {"description": {"type": "string", "description": "d".repeat(1000)}}}),
+                200,
+            ) < 100
+        );
+        assert!(
+            sent_bytes_within(&value!({"const": "\x01".repeat(100)}), 500) > 500,
+            "control-char JSON escaping must be counted"
+        );
+
+        let mut defs20k = serde_json::Map::with_capacity(20_001);
+        defs20k.insert("A".into(), value!({"type": ["string"], "enum": ["x"]}));
+        for i in 0..20_000 {
+            defs20k.insert(format!("U{i}"), value!({"type": "string"}));
+        }
+        let mut req200 = serde_json::Map::with_capacity(200);
+        let mut req200_names = Vec::with_capacity(200);
+        for i in 0..200 {
+            let k = format!("f{i:03}");
+            req200.insert(k.clone(), value!({"$ref": "#/$defs/A"}));
+            req200_names.push(value!(k));
+        }
+        let many_defs = value!({
+            "type": "object",
+            "$defs": defs20k,
+            "properties": {
+                "box": {"type": "object", "properties": req200, "required": req200_names},
+            },
+            "required": ["box"],
+        });
+        let md_dict = pairs(&many_defs, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(md_dict["elements"][0]["elements"][1]["type"], "tag");
+
+        let mut flags20 = serde_json::Map::new();
+        for i in 0..20 {
+            flags20.insert(format!("feature_flag_{i:03}"), value!({"type": "boolean"}));
+        }
+        let twenty_flags = value!({
+            "type": "object",
+            "properties": {"box": {"type": "object", "properties": flags20}},
+            "required": ["box"],
+        });
+        let tf_dict = pairs(&twenty_flags, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(
+            tf_dict["elements"][0]["elements"][1]["type"], "tag",
+            "20 optional booleans fit BYTES without placeholder double-charge"
+        );
+
+        // Boolean `enum` charges node/byte budget so a later sibling falls back while `box` stays Python.
         let mut bool_sib = serde_json::Map::new();
         for i in 0..19 {
             bool_sib.insert(
@@ -2389,14 +2372,11 @@ mod tests {
             .expect("pairs")
             .to_json();
         assert_eq!(bs_dict["elements"][0]["elements"][1]["type"], "tag");
-        assert!(
-            bs_dict
-                .to_string()
-                .contains(r#""value":"'tail': "},{"type":"json_schema""#),
-            "tail should fall back once bool enums consume byte budget"
-        );
+        assert!(bs_dict
+            .to_string()
+            .contains(r#""value":"'tail': "},{"type":"json_schema""#));
 
-        // C11: JSON fallback leaf charges its bytes so a later sibling stays within `BYTES` and `box` stays Python.
+        // JSON fallback leaf charges its bytes so a later sibling stays within `BYTES` and `box` stays Python.
         let leaf_sib = value!({
             "type": "object",
             "properties": {
@@ -2415,14 +2395,37 @@ mod tests {
             .expect("pairs")
             .to_json();
         assert_eq!(ls_dict["elements"][0]["elements"][1]["type"], "tag");
-        assert!(
-            ls_dict
-                .to_string()
-                .contains(r#""value":"'lit': "},{"type":"json_schema""#),
-            "lit should fall back once pat leaf consumes 30 KB"
-        );
+        assert!(ls_dict
+            .to_string()
+            .contains(r#""value":"'lit': "},{"type":"json_schema""#));
 
-        // M29: `reconcile` byte check catches escaped-key surplus when loop charges stayed below `BYTES`.
+        let mut key_sib_props = serde_json::Map::new();
+        let long_key = "k".repeat(35_000);
+        key_sib_props.insert(long_key.clone(), value!({"type": "null"}));
+        key_sib_props.insert(
+            "lit".into(),
+            value!({"type": "string", "const": "y".repeat(20_000)}),
+        );
+        let key_sib = value!({
+            "type": "object",
+            "properties": {
+                "box": {
+                    "type": "object",
+                    "properties": key_sib_props,
+                    "required": [long_key, "lit"],
+                }
+            },
+            "required": ["box"],
+        });
+        let ks_dict = pairs(&key_sib, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(ks_dict["elements"][0]["elements"][1]["type"], "tag");
+        assert!(ks_dict
+            .to_string()
+            .contains(r#""value":"'lit': "},{"type":"json_schema""#));
+
+        // Final `reconcile` byte check catches escaped-key surplus when loop charges stayed below `BYTES`.
         let mut rec_props = serde_json::Map::new();
         for i in 0..22 {
             rec_props.insert(
