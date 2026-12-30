@@ -168,37 +168,6 @@ async fn a_newer_failure_moves_the_end_also_as_the_timer_is_due() {
     assert_eq!(reads(&worker), [true; 3]);
 }
 
-fn state_for(rendered: &str, url: &str) -> String {
-    let prefix = format!("smg_worker_state{{worker=\"{url}\",");
-    let series: Vec<_> = rendered
-        .lines()
-        .filter_map(|line| {
-            let (labels, value) = line.strip_prefix(&prefix)?.split_once("} ")?;
-            let field = |name: &str| {
-                let after = labels.split_once(&format!("{name}=\""))?.1;
-                Some(after.split_once('"')?.0.to_owned())
-            };
-            Some((
-                (field("state")?, field("reason")?),
-                value.parse::<f64>().ok()?,
-            ))
-        })
-        .collect();
-    let mut on = series
-        .iter()
-        .filter(|(_, value)| *value == 1.0)
-        .map(|((state, reason), _)| format!("{state}/{reason}"));
-    let current = on.next().expect("one series at 1");
-    assert_eq!(on.next(), None, "two series at 1: {series:?}");
-    assert!(
-        series
-            .iter()
-            .all(|(_, value)| *value == 0.0 || *value == 1.0),
-        "{series:?}"
-    );
-    current
-}
-
 fn shares_slot(a: &Arc<dyn Worker>, b: &Arc<dyn Worker>) -> bool {
     let a = a.as_any().downcast_ref::<BasicWorker>().expect("basic");
     let b = b.as_any().downcast_ref::<BasicWorker>().expect("basic");
@@ -257,19 +226,26 @@ async fn the_end_of_a_cooldown_shows_whoever_replaced_its_worker() {
         let old = ready(URL);
         fail(&old);
         assert_eq!(shown(), OUT, "{name}");
+        // Advance before replacing so a replacement that restarted the deadline lands past 2.5 s.
+        let before_replace = Duration::from_millis(600);
+        let after_replace = Duration::from_millis(400);
+        pass(before_replace).await;
         let new = replaced(&old, new);
         assert_eq!(shares_slot(&new, &old), takes_over, "{name}, slot");
         assert_eq!(shown(), OUT, "{name}, replaced");
-        let step = Duration::from_secs(1);
-        pass(step).await;
+        pass(after_replace).await;
         fail(&old);
-        pass(COOLDOWN - step).await;
+        pass(COOLDOWN - before_replace - after_replace - MOMENT).await;
+        assert_eq!(shown(), OUT, "{name}, a moment before the original end");
+        pass(MOMENT).await;
         if takes_over {
             assert_eq!(shown(), OUT, "{name}, a late failure of the old one");
-            pass(step).await;
+            pass(before_replace + after_replace - MOMENT).await;
+            assert_eq!(shown(), OUT, "{name}, a moment before the extended end");
+            pass(MOMENT).await;
             assert_eq!(shown(), IN, "{name}, at the end");
         } else {
-            assert_eq!(shown(), IN, "{name}, a late failure of the old one");
+            assert_eq!(shown(), IN, "{name}, at the original end");
         }
         fail(&new);
         assert_eq!(shown(), OUT, "{name}, its own failure");
@@ -410,8 +386,63 @@ async fn the_timer_of_a_removed_worker_publishes_nothing_and_lets_go_of_it() {
     let removed = Arc::downgrade(&worker);
     drop(worker);
     pass(COOLDOWN).await;
+    assert_eq!(rt.stall_reason(), None, "fact cleared unconditionally");
     assert_eq!(rt.published_state(), before);
     assert!(removed.upgrade().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_same_engine_replacement_waits_for_the_timer_and_cannot_strand_the_cooldown() {
+    const URL: &str = "grpc://same-engine-race:8000";
+    let rekeyed = BasicWorkerBuilder::new(URL)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .health_config(no_health_check())
+        .api_key("another key")
+        .build();
+    assert!(rekeyed.key_check.result().is_ok());
+    rekeyed.set_status(WorkerStatus::Ready);
+    for (name, new) in [
+        ("same connection", ready(URL)),
+        ("another key", Arc::new(rekeyed) as Arc<dyn Worker>),
+    ] {
+        // Install a liveness guard on `old` as a registered worker has.
+        let old = replaced(&ready(URL), ready(URL));
+        let rt = runtime(&old);
+        let old_guard = rt.liveness_guard.load_full().expect("old guard installed");
+        fail(&old);
+        let (done_tx, done_rx) = mpsc::channel();
+        let (before, after) = (Arc::clone(&old), Arc::clone(&new));
+        let timer = rt.liveness_lock();
+        thread::spawn(move || {
+            assert!(after.inherit_shared_state_from(before.as_ref()));
+            before.abort_background_tasks();
+            done_tx.send(())
+        });
+        let began = Instant::now();
+        while rt
+            .liveness_guard
+            .load_full()
+            .is_some_and(|g| Arc::ptr_eq(&g, &old_guard))
+        {
+            assert!(began.elapsed() < STUCK, "{name}: new guard not stored");
+            thread::yield_now();
+        }
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "{name}: same-engine replacement must wait on liveness_lock before retiring the old guard"
+        );
+        assert!(
+            !old_guard.retired.load(Ordering::Acquire),
+            "{name}: old guard retired while timer held liveness_lock"
+        );
+        drop(timer);
+        assert_eq!(done_rx.recv_timeout(STUCK), Ok(()), "{name}");
+        assert_eq!(reads(&new), [false; 3], "{name}");
+        pass(COOLDOWN).await;
+        assert_eq!(reads(&new), [true; 3], "{name}");
+        assert_eq!(rt.published_state(), AVAILABLE_CODE, "{name}");
+    }
 }
 
 #[test]
@@ -626,15 +657,18 @@ async fn a_failure_that_meets_the_end_of_a_cooldown_waits_and_starts_another() {
     // Seed the cooldown without a task so only the second failure's fresh timer can end it.
     assert!(rt.extend_transport_cooldown());
     assert_eq!(timers(), 0);
+    let (started_tx, started_rx) = mpsc::channel();
     let (failed, failure) = mpsc::channel();
     let (tokio, other) = (Handle::current(), Arc::clone(&worker));
     let timer = rt.liveness_lock();
     thread::spawn(move || {
         let _entered = tokio.enter();
+        let _ = started_tx.send(());
         fail(&other);
         failed.send(())
     });
-    let early = failure.recv_timeout(Duration::from_millis(100));
+    assert_eq!(started_rx.recv_timeout(STUCK), Ok(()));
+    let early = failure.recv_timeout(Duration::from_millis(50));
     assert!(early.is_err(), "it did not wait");
     end(&worker);
     drop(timer);
@@ -747,7 +781,6 @@ async fn a_failure_that_races_another_engines_replacement_still_ends_on_time() {
             assert!(waited < STUCK, "the replacement is not in place");
             thread::yield_now();
         }
-        thread::sleep(Duration::from_millis(200));
     };
     // On a thread of its own: two sides that wait for each other's lock fail the test, not hang it.
     let tokio = Handle::current();

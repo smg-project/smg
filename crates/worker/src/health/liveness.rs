@@ -897,18 +897,27 @@ fn on_contact_failed_on(
 /// were; without a Tokio runtime to run one, the worker stays in. Call it while the request still
 /// counts on the worker, or a request that waits for that place is sent to a dead one.
 pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static str) {
-    let (Some(rt), Ok(tokio)) = (worker.runtime_state(), Handle::try_current()) else {
+    let (Some(basic), Some(rt), Ok(tokio)) = (
+        worker.as_any().downcast_ref::<BasicWorker>(),
+        worker.runtime_state(),
+        Handle::try_current(),
+    ) else {
         return;
     };
     let _defer = WorkerRuntime::defer_readiness_notifications();
     let mut timer = CooldownTimer(None);
-    move_cooldown(&rt, worker, true, || {
-        let started = rt.extend_transport_cooldown();
-        if started {
-            timer.0 = Some((Arc::clone(worker), Arc::clone(&rt)));
-        }
-        started
-    });
+    {
+        let _liveness = rt.liveness_lock();
+        basic.with_liveness_target(&rt, worker, true, true, |target| {
+            let _in_flight = rt.begin_routing_mutation();
+            if rt.extend_transport_cooldown() {
+                timer.0 = Some((Arc::clone(worker), Arc::clone(&rt)));
+                if let Some(basic) = target.as_any().downcast_ref::<BasicWorker>() {
+                    basic.notify_stall_changed();
+                }
+            }
+        });
+    }
     if timer.0.is_some() {
         // Outside the lock: a runtime that is shut down drops the timer at once, which takes it.
         tokio.spawn(timer.run());
@@ -918,27 +927,6 @@ pub fn on_request_transport_failure(worker: &Arc<dyn Worker>, cause: &'static st
             "Worker out of routing after a request failed with its transport"
         );
     }
-}
-
-/// Runs `moves` and publishes when it says so, while the runtime is not retired; with `match_slot`,
-/// only while `worker` still speaks for the current connection.
-fn move_cooldown(
-    rt: &Arc<WorkerRuntime>,
-    worker: &Arc<dyn Worker>,
-    match_slot: bool,
-    moves: impl FnOnce() -> bool,
-) {
-    let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() else {
-        return;
-    };
-    let _liveness = rt.liveness_lock();
-    basic.with_liveness_target(rt, worker, true, match_slot, |target| {
-        let _in_flight = rt.begin_routing_mutation();
-        let basic = target.as_any().downcast_ref::<BasicWorker>();
-        if let Some(basic) = basic.filter(|_| moves()) {
-            basic.notify_stall_changed();
-        }
-    });
 }
 
 /// The timer of a cooldown, empty once it has no more work. Dropped with its Tokio runtime, it ends
@@ -955,15 +943,21 @@ impl CooldownTimer {
     fn end(&mut self, cut: bool) -> Option<Duration> {
         let _defer = WorkerRuntime::defer_readiness_notifications();
         let (worker, rt) = self.0.take()?;
-        let mut left = None;
-        move_cooldown(&rt, &worker, false, || {
-            left = rt.end_transport_cooldown(cut);
-            left.is_none()
-        });
-        if left.is_some() {
+        let _liveness = rt.liveness_lock();
+        let _in_flight = rt.begin_routing_mutation();
+        if let Some(left) = rt.end_transport_cooldown(cut) {
+            drop((_in_flight, _liveness));
             self.0 = Some((worker, rt));
+            return Some(left);
         }
-        left
+        if let Some(basic) = worker.as_any().downcast_ref::<BasicWorker>() {
+            basic.with_liveness_target(&rt, &worker, true, false, |target| {
+                if let Some(basic) = target.as_any().downcast_ref::<BasicWorker>() {
+                    basic.notify_stall_changed();
+                }
+            });
+        }
+        None
     }
 }
 
