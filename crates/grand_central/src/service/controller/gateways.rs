@@ -216,6 +216,10 @@ impl SessionPlace {
         self.superseded.told.load(Ordering::Acquire)
     }
 
+    pub(crate) fn session(&self) -> u64 {
+        self.session
+    }
+
     pub(crate) fn grace(&self) -> Duration {
         self.gateways.grace()
     }

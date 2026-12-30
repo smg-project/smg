@@ -597,6 +597,23 @@ impl Waiter {
 
 type Place = (Instant, Reverse<i32>, u64);
 
+#[derive(Debug)]
+struct WakeSlot {
+    #[cfg(any(test, feature = "controller"))]
+    session: u64,
+    wake: Arc<Notify>,
+}
+
+impl Default for WakeSlot {
+    fn default() -> Self {
+        Self {
+            #[cfg(any(test, feature = "controller"))]
+            session: 0,
+            wake: Arc::new(Notify::new()),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Turned {
     tickets: Mutex<BTreeSet<Place>>,
@@ -604,7 +621,7 @@ pub(crate) struct Turned {
     named: Mutex<VecDeque<u64>>,
     #[cfg(feature = "controller")]
     any_named: AtomicBool,
-    wake: Notify,
+    wake: Mutex<WakeSlot>,
 }
 
 /// The most leases waiting named for one session ([`Turned::name`]). A lease named past
@@ -663,9 +680,27 @@ impl Turned {
         next
     }
 
+    pub(crate) fn current_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake.lock().wake)
+    }
+
+    /// Installs a fresh notifier for a newer session so a superseded session parked on its own
+    /// notifier cannot steal wakes meant for its successor.
     #[cfg(any(test, feature = "controller"))]
+    fn attach(&self, session: u64) -> Option<Arc<Notify>> {
+        let mut slot = self.wake.lock();
+        if session <= slot.session {
+            return None;
+        }
+        let wake = Arc::new(Notify::new());
+        slot.session = session;
+        slot.wake = Arc::clone(&wake);
+        Some(wake)
+    }
+
+    #[cfg(test)]
     pub(crate) async fn told(&self) {
-        self.wake.notified().await;
+        self.current_wake().notified().await;
     }
 
     /// `handed_on` is checked under the list's lock, which a starting session takes to relist the
@@ -698,16 +733,21 @@ impl Turned {
         let _ = self.take_named();
     }
 
+    /// Notifies only while `wake` is still current, so a superseded session polled after its
+    /// successor attached does not double-wake the successor.
     #[cfg(feature = "controller")]
-    pub(crate) fn again(&self) {
-        self.wake.notify_one();
+    pub(crate) fn again_for(&self, wake: &Arc<Notify>) {
+        let current = self.current_wake();
+        if Arc::ptr_eq(&current, wake) {
+            current.notify_one();
+        }
     }
 }
 
 #[derive(Debug)]
 enum WakeOne {
     Waiter(Arc<Waiter>),
-    Turned(Arc<Turned>),
+    Turned(Arc<Notify>),
     Orders(Arc<Notify>),
 }
 
@@ -715,8 +755,7 @@ impl WakeOne {
     fn notify(self) {
         match self {
             Self::Waiter(waiter) => waiter.wake.notify_one(),
-            Self::Turned(turned) => turned.wake.notify_one(),
-            Self::Orders(orders) => orders.notify_one(),
+            Self::Turned(wake) | Self::Orders(wake) => wake.notify_one(),
         }
     }
 }
@@ -2175,7 +2214,7 @@ impl File {
             if let Some(place) = ticket.place(id) {
                 let list = turned.gateways.entry(ticket.gateway).or_default();
                 list.list(place);
-                turned.wakes.push(WakeOne::Turned(Arc::clone(list)));
+                turned.wakes.push(WakeOne::Turned(list.current_wake()));
             }
         }
     }
@@ -2187,8 +2226,9 @@ impl File {
         let Some(turned) = self.turned.get(&gateway).filter(|t| t.name(lease)) else {
             return false;
         };
-        let turned = Arc::clone(turned);
-        self.turned.wakes.push(WakeOne::Turned(turned));
+        self.turned
+            .wakes
+            .push(WakeOne::Turned(turned.current_wake()));
         true
     }
 
@@ -3790,9 +3830,22 @@ impl Tickets {
     }
 
     #[cfg(any(test, feature = "controller"))]
-    pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
+    fn attach_turned(
+        &self,
+        gateway: GatewayId,
+        session: Option<u64>,
+    ) -> (Arc<Turned>, Option<Arc<Notify>>) {
         let mut file = self.file.lock();
         let turned = Arc::clone(file.turned.entry(gateway).or_default());
+        let wake = match session {
+            Some(session) => {
+                let Some(wake) = turned.attach(session) else {
+                    return (turned, None);
+                };
+                wake
+            }
+            None => turned.current_wake(),
+        };
         let theirs = gateway != GatewayId::LOCAL;
         let stands = |(&id, ticket): (&u64, &Ticket)| {
             let own = theirs && ticket.gateway == gateway;
@@ -3803,9 +3856,23 @@ impl Tickets {
         #[cfg(not(feature = "controller"))]
         let named = |_: &Turned| false;
         if turned.also(file.tickets.iter().filter_map(stands)) || named(&turned) {
-            file.turned.wakes.push(WakeOne::Turned(Arc::clone(&turned)));
+            file.turned.wakes.push(WakeOne::Turned(Arc::clone(&wake)));
         }
-        turned
+        (turned, Some(wake))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
+        self.attach_turned(gateway, None).0
+    }
+
+    #[cfg(any(test, feature = "controller"))]
+    pub(crate) fn turned_for_session(
+        &self,
+        gateway: GatewayId,
+        session: u64,
+    ) -> (Arc<Turned>, Option<Arc<Notify>>) {
+        self.attach_turned(gateway, Some(session))
     }
 
     #[cfg(any(test, feature = "controller"))]
@@ -4420,9 +4487,18 @@ impl InProcess {
         });
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(all(test, feature = "controller"))]
     pub(crate) fn turned_of(&self, gateway: GatewayId) -> Arc<Turned> {
         self.tickets.turned_of(gateway)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn turned_for_session(
+        &self,
+        gateway: GatewayId,
+        session: u64,
+    ) -> (Arc<Turned>, Option<Arc<Notify>>) {
+        self.tickets.turned_for_session(gateway, session)
     }
 
     #[cfg(feature = "controller")]
