@@ -1285,6 +1285,11 @@ const SYSTEM_BYTES: usize = SYSTEM.len() - WRAP;
 const TOOL_RESULT_OPEN: &str = "<tool_result>";
 const TOOL_RESULT_CLOSE: &str = "</tool_result>";
 const TOOL_RESULT_TAG_BYTES: usize = TOOL_RESULT_OPEN.len() + TOOL_RESULT_CLOSE.len();
+/// Outer DSML block open and close bytes emitted once per block in `push_tool_calls_block`.
+const TOOL_CALLS_BLOCK_BYTES: usize =
+    "\n\n<".len() + DSML_TOKEN.len() * 2 + TOOL_CALLS_BLOCK_NAME.len() * 2 + ">\n\n</>".len();
+/// Outer DSML block open and close control spans emitted once per block.
+const TOOL_CALLS_BLOCK_CONTROLS: usize = 2;
 /// Per-call byte allowance for DSML invoke/parameter wrapper tags and JSON-to-DSML overhead.
 const TOOL_CALL_BYTES: usize = 256;
 /// Control-span slots reserved per tool call and for the V4.1 tools header section.
@@ -1547,10 +1552,11 @@ fn render_v41_direct(
                     );
                 }
                 if let Some(tcs) = field(msg, "tool_calls").and_then(Value::as_array) {
-                    let mut any_id = false;
+                    let (mut any_id, mut has_fn) = (false, false);
                     for c in tcs {
                         any_id |= tool_call_id_str(c).is_some();
                         if let Some(f) = field(c, "function") {
+                            has_fn = true;
                             let a = field(f, "arguments")
                                 .and_then(Value::as_str)
                                 .map_or(0, str::len);
@@ -1560,6 +1566,10 @@ fn render_v41_direct(
                                 .saturating_add(TOOL_CALL_BYTES);
                             ctrls = ctrls.saturating_add(TOOL_CALL_CONTROLS);
                         }
+                    }
+                    if has_fn {
+                        bytes = bytes.saturating_add(TOOL_CALLS_BLOCK_BYTES);
+                        ctrls = ctrls.saturating_add(TOOL_CALLS_BLOCK_CONTROLS);
                     }
                     prev_asst_tcs = Some((tcs.as_slice(), any_id));
                     prev_asst_ord = None;
@@ -2276,6 +2286,61 @@ pub(crate) mod tests {
         );
         assert_eq!(v41_fast_direct_calls(), before_pb);
         assert!(s_pb.text().find("S1").unwrap() < s_pb.text().find("S2").unwrap());
+
+        // Two-round parallel tool calls: second assistant resets `prev_asst_ord` & `prev_asst_tcs`.
+        let two_rounds = [
+            (
+                "two_round_ooo",
+                [("d1", "a"), ("d2", "b")],
+                [("d2", "S2"), ("d1", "S1")],
+                false,
+            ),
+            (
+                "two_round_in_order",
+                [("d1", "a"), ("d2", "b")],
+                [("d1", "S1"), ("d2", "S2")],
+                true,
+            ),
+            (
+                "two_round_reused_rev",
+                [("c2", "a"), ("c1", "b")],
+                [("c1", "S1"), ("c2", "S2")],
+                false,
+            ),
+        ];
+        for (tag, calls2, res2, expect_direct) in two_rounds {
+            let msgs = vec![
+                json!({"role": "user", "content": "go"}),
+                json!({"role": "assistant", "content": "", "tool_calls": [
+                    mk_call(Some("c1"), "a"),
+                    mk_call(Some("c2"), "b")
+                ]}),
+                json!({"role": "tool", "tool_call_id": "c1", "content": "R1"}),
+                json!({"role": "tool", "tool_call_id": "c2", "content": "R2"}),
+                json!({"role": "assistant", "content": "", "tool_calls": [
+                    mk_call(Some(calls2[0].0), calls2[0].1),
+                    mk_call(Some(calls2[1].0), calls2[1].1)
+                ]}),
+                json!({"role": "tool", "tool_call_id": res2[0].0, "content": res2[0].1}),
+                json!({"role": "tool", "tool_call_id": res2[1].0, "content": res2[1].1}),
+            ];
+            let before = v41_fast_direct_calls();
+            let _ = assert_v41_spans_match_flatten(
+                tag,
+                &msgs,
+                None,
+                None,
+                ThinkingMode::Chat,
+                params(None),
+                false,
+                0,
+            );
+            assert_eq!(
+                v41_fast_direct_calls() == before + 1,
+                expect_direct,
+                "{tag} path mismatch"
+            );
+        }
         let ph = format!("x{IMAGE_PLACEHOLDER}y");
         let err_cases = [
             vec![json!({"role": "user", "content": [{"type": "text", "text": ph}]})],
@@ -2455,6 +2520,7 @@ pub(crate) mod tests {
         let exp_user_cap = BOS_TOKEN.len() + 5000 + 4999 * 2 + TURN_BYTES;
         assert_eq!(su.text_capacity(), exp_user_cap);
         assert_eq!(su.controls().len(), 4);
+        assert_eq!(su.control_capacity(), 4);
 
         // Long consecutive tool run merges into 1 turn with exact cap and 0 reallocs.
         let long_tools: Vec<Value> = (0..2000)
@@ -2474,11 +2540,107 @@ pub(crate) mod tests {
             BOS_TOKEN.len() + 2000 * (2 + TOOL_RESULT_TAG_BYTES) + 1999 * 2 + TURN_BYTES;
         assert_eq!(slt.text_capacity(), exp_lt_cap);
         assert_eq!(slt.controls().len(), 4);
+        assert_eq!(slt.control_capacity(), 4);
+
+        // Parallel tool calls on a 1 MiB prompt reserve outer block delimiters without regrow.
+        let par_msgs = vec![
+            json!({"role": "user", "content": big}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "f", "arguments": "{\"a\":1,\"b\":2,\"c\":3}"}
+                    },
+                    {
+                        "id": "c2",
+                        "type": "function",
+                        "function": {"name": "g", "arguments": "{\"a\":1,\"b\":2,\"c\":3,\"d\":4}"}
+                    }
+                ]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "ok"}),
+        ];
+        let sp = assert_v41_spans_match_flatten(
+            "parallel_calls_1mib_outer_delims",
+            &par_msgs,
+            None,
+            None,
+            ThinkingMode::Chat,
+            params(None),
+            false,
+            0,
+        );
+        let exp_par_cap = BOS_TOKEN.len()
+            + big.len()
+            + TOOL_CALLS_BLOCK_BYTES
+            + (1 + 19 * 2 + TOOL_CALL_BYTES)
+            + (1 + 25 * 2 + TOOL_CALL_BYTES)
+            + (2 + TOOL_RESULT_TAG_BYTES) * 2
+            + 2
+            + 3 * TURN_BYTES;
+        let exp_par_ctrl =
+            1 + 3 * TURN_CONTROLS + 2 * TOOL_CALL_CONTROLS + TOOL_CALLS_BLOCK_CONTROLS;
+        assert!(sp.text_capacity() >= sp.text().len());
+        assert_eq!(sp.text_capacity(), exp_par_cap);
+        assert!(sp.control_capacity() >= sp.controls().len());
+        assert_eq!(sp.control_capacity(), exp_par_ctrl);
+
+        // Unemitted tool_calls (empty, no `function`, or non-array) reserve no block space.
+        let base_no_tc = vec![
+            json!({"role": "user", "content": "hi"}),
+            json!({"role": "assistant", "content": "ok"}),
+        ];
+        let b_before = v41_fast_direct_calls();
+        let s_base = assert_v41_spans_match_flatten(
+            "no_tc_baseline",
+            &base_no_tc,
+            None,
+            None,
+            ThinkingMode::Chat,
+            params(None),
+            false,
+            0,
+        );
+        assert_eq!(v41_fast_direct_calls(), b_before + 1);
+        for (tag, tc_val) in [
+            ("empty_tc", json!([])),
+            ("no_fn_tc", json!([{"id": "x"}, {"type": "function"}])),
+            ("non_array_tc", json!("ignored")),
+        ] {
+            let mut m = base_no_tc.clone();
+            m[1]["tool_calls"] = tc_val;
+            let c_before = v41_fast_direct_calls();
+            let s_tc = assert_v41_spans_match_flatten(
+                tag,
+                &m,
+                None,
+                None,
+                ThinkingMode::Chat,
+                params(None),
+                false,
+                0,
+            );
+            assert_eq!(v41_fast_direct_calls(), c_before + 1, "{tag} direct hit");
+            assert_eq!(
+                s_tc.text_capacity(),
+                s_base.text_capacity(),
+                "{tag} must not reserve unemitted block bytes"
+            );
+            assert_eq!(
+                s_tc.control_capacity(),
+                s_base.control_capacity(),
+                "{tag} must not reserve unemitted block controls"
+            );
+        }
 
         assert_eq!(
             v41_fast_direct_calls(),
-            fast_before + 7,
-            "all seven hostile capacity cases must hit direct path"
+            fast_before + 12,
+            "all twelve hostile capacity cases must hit direct path"
         );
     }
 
@@ -2850,6 +3012,12 @@ pub(crate) mod tests {
             TOOLS_HEAD_BYTES,
             th_sp.text().len() - SYSTEM_BYTES - schema.len() - V4_TOOLS_TAIL.len()
         );
+
+        let mut empty_block = String::new();
+        push_tool_calls_block(&mut empty_block, &[], false);
+        let (blk_text, blk_ctrls) = marks::flatten(&empty_block).expect("flatten empty block");
+        assert_eq!(TOOL_CALLS_BLOCK_BYTES, blk_text.len());
+        assert_eq!(TOOL_CALLS_BLOCK_CONTROLS, blk_ctrls.len());
     }
 
     #[test]

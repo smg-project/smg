@@ -1030,6 +1030,10 @@ mod tests {
         pub(crate) fn text_capacity(&self) -> usize {
             self.text.capacity()
         }
+
+        pub(crate) fn control_capacity(&self) -> usize {
+            self.controls.capacity()
+        }
     }
 
     #[test]
