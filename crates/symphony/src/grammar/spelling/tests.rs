@@ -121,75 +121,78 @@ fn xgrammar_spelling_is_the_structural_tag_byte_for_byte() {
 }
 
 #[test]
-fn outlines_takes_a_json_schema_alone_and_refuses_the_rest() {
-    let backend = GrammarBackend::Outlines;
-    let schema = Arc::new(json!({"type": "object", "properties": {"answer": {"type": "string"}}}));
-    let node =
-        |style: Option<&str>, excludes: &[&str], whitespace: Whitespace| Grammar::JsonSchema {
-            schema: Arc::clone(&schema),
-            style: style.map(str::to_string),
-            excludes: excludes.iter().map(|word| word.to_string()).collect(),
-            whitespace,
-        };
-    for (plain, vocabulary) in [
-        (node(None, &[], Whitespace::Free), TagVocabulary::Current),
-        (
-            node(Some("json"), &[], Whitespace::Bounded(4)),
-            TagVocabulary::Older,
-        ),
-    ] {
-        let spelled = plain
-            .spelled(backend, vocabulary)
-            .expect("a schema alone is spelled");
-        let Spelling::JsonSchema(text) = &spelled else {
-            panic!("{spelled:?}");
-        };
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(text).expect("the schema's text"),
-            *schema
-        );
-    }
-    let led = Grammar::Sequence(vec![
-        Grammar::ConstString("\n".to_string()),
-        node(None, &[], Whitespace::Free),
-    ]);
-    for (name, wider) in [
-        ("an XML style", node(Some("glm_xml"), &[], Whitespace::Free)),
-        (
-            "excluded words",
-            node(None, &["</answer>"], Whitespace::Free),
-        ),
-        ("text before the schema", led),
-        (
-            "a tag",
-            Grammar::Tag(Tag {
-                begin: "<a>".to_string(),
-                content: Box::new(node(None, &[], Whitespace::Free)),
-                end: Bound::Text("</a>".to_string()),
-            }),
-        ),
-    ] {
-        assert_eq!(
-            wider.spelled(backend, TagVocabulary::Current),
-            Err(Unspelled { backend }),
-            "{name}"
-        );
-    }
-    let grammars = every_grammar();
-    let mut answers = 0;
-    for (name, grammar) in &grammars {
-        let outcome = grammar.clone().spelled(backend, TagVocabulary::Current);
-        if name.contains(" calls ") {
-            assert_eq!(outcome, Err(Unspelled { backend }), "{name}");
-        } else if outcome.is_ok() {
-            assert!(
-                matches!(grammar, Grammar::JsonSchema { .. }),
-                "{name}: {grammar:?}"
+fn outlines_and_llguidance_take_a_json_schema_alone_and_refuse_the_rest() {
+    for backend in [GrammarBackend::Outlines, GrammarBackend::Llguidance] {
+        let schema =
+            Arc::new(json!({"type": "object", "properties": {"answer": {"type": "string"}}}));
+        let node =
+            |style: Option<&str>, excludes: &[&str], whitespace: Whitespace| Grammar::JsonSchema {
+                schema: Arc::clone(&schema),
+                style: style.map(str::to_string),
+                excludes: excludes.iter().map(|word| word.to_string()).collect(),
+                whitespace,
+            };
+        for (plain, vocabulary) in [
+            (node(None, &[], Whitespace::Free), TagVocabulary::Current),
+            (
+                node(Some("json"), &[], Whitespace::Bounded(4)),
+                TagVocabulary::Older,
+            ),
+        ] {
+            let spelled = plain
+                .spelled(backend, vocabulary)
+                .expect("a schema alone is spelled");
+            let Spelling::JsonSchema(text) = &spelled else {
+                panic!("{spelled:?}");
+            };
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(text).expect("the schema's text"),
+                *schema,
+                "{backend}"
             );
-            answers += 1;
         }
+        let led = Grammar::Sequence(vec![
+            Grammar::ConstString("\n".to_string()),
+            node(None, &[], Whitespace::Free),
+        ]);
+        for (name, wider) in [
+            ("an XML style", node(Some("glm_xml"), &[], Whitespace::Free)),
+            (
+                "excluded words",
+                node(None, &["</answer>"], Whitespace::Free),
+            ),
+            ("text before the schema", led),
+            (
+                "a tag",
+                Grammar::Tag(Tag {
+                    begin: "<a>".to_string(),
+                    content: Box::new(node(None, &[], Whitespace::Free)),
+                    end: Bound::Text("</a>".to_string()),
+                }),
+            ),
+        ] {
+            assert_eq!(
+                wider.spelled(backend, TagVocabulary::Current),
+                Err(Unspelled { backend }),
+                "{backend} {name}"
+            );
+        }
+        let grammars = every_grammar();
+        let mut answers = 0;
+        for (name, grammar) in &grammars {
+            let outcome = grammar.clone().spelled(backend, TagVocabulary::Current);
+            if name.contains(" calls ") {
+                assert_eq!(outcome, Err(Unspelled { backend }), "{backend} {name}");
+            } else if outcome.is_ok() {
+                assert!(
+                    matches!(grammar, Grammar::JsonSchema { .. }),
+                    "{backend} {name}: {grammar:?}"
+                );
+                answers += 1;
+            }
+        }
+        assert!(answers > 0, "no answer spelled for {backend}");
     }
-    assert!(answers > 0, "no answer spelled for outlines");
 }
 
 #[test]

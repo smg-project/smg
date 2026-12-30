@@ -571,9 +571,10 @@ impl WorkerDecoding {
         }
         let other = Self::of_worker(worker);
         other.policy == self.policy
+            && other.backend == self.backend
+            && (self.backend == TagBackend::Xgrammar || other.start == self.start)
             && other.takes_the_whole_turn() == self.takes_the_whole_turn()
-            && (!self.takes_the_whole_turn()
-                || (other.vocabulary == self.vocabulary && other.backend == self.backend))
+            && (!self.takes_the_whole_turn() || other.vocabulary == self.vocabulary)
     }
 }
 

@@ -2644,6 +2644,147 @@ fn the_models_workers_name_the_backend_when_one_compiles_no_tags() {
 }
 
 #[test]
+fn compiled_forced_calls_in_a_mixed_pool_work_on_xgrammar_and_refuse_on_outlines() {
+    let read = Reading(symphony::formats::Table::Qwen3.shared(), true);
+    let req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "qwen3-template",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tool_choice": "required",
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+            },
+        }],
+    }))
+    .expect("request");
+    let tools = req.effective_tool_list();
+    let mk_prepared = || {
+        // Pool reports Outlines because a mixed pool contains an outlines member.
+        constraint_for(
+            &read,
+            Asks::Chat(&req),
+            &tools,
+            None,
+            false,
+            false,
+            false,
+            false,
+            symphony::GrammarStart::FirstToken,
+            TagBackend::Outlines,
+            TagVocabulary::Current,
+        )
+    };
+    let decoding = |backend: TagBackend| WorkerDecoding {
+        policy: ConstrainedDecoding::Requested,
+        start: WorkerGrammarStart::FirstToken,
+        vocabulary: TagVocabulary::Current,
+        backend,
+        strict_tools: false,
+    };
+    let dummy_auto = || AutoTag {
+        labels: Names::default(),
+        flags: Names::default(),
+        by_alias: None,
+        request: AutoRequest::Chat(Arc::new(req.clone()), ProviderProfile::Generic),
+        reasoning_open: false,
+        model_opens_thought: false,
+        thought_closed: false,
+        only_strict: false,
+        templates: Arc::new(templates()),
+    };
+
+    // Selecting an xgrammar worker succeeds and pins backend on retries.
+    let xgr = worker_constraint(
+        decoding(TagBackend::Xgrammar),
+        mk_prepared(),
+        || Ok(None),
+        dummy_auto,
+    )
+    .expect("xgrammar worker succeeds in mixed pool");
+    assert!(xgr.constraint.is_some());
+    assert!(xgr.pins_backend);
+
+    // Selecting an outlines or llguidance worker fails with a 400-level Constraint error.
+    for backend in [TagBackend::Outlines, TagBackend::Llguidance] {
+        let err = worker_constraint(decoding(backend), mk_prepared(), || Ok(None), dummy_auto)
+            .err()
+            .expect("non-xgrammar worker must refuse compiled forced call");
+        assert!(err
+            .to_string()
+            .contains(grammar_backend_from(backend).name()));
+    }
+
+    // Compiled standalone JSON answer on llguidance succeeds via json_schema_alone (5095409148).
+    let answer_req: ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "qwen3-template",
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "reply",
+                "schema": {"type": "object", "properties": {"a": {"type": "string"}}},
+            },
+        },
+    }))
+    .expect("answer request");
+    let answer_prepared = constraint_for(
+        &read,
+        Asks::Chat(&answer_req),
+        &[],
+        None,
+        false,
+        false,
+        false,
+        false,
+        symphony::GrammarStart::FirstToken,
+        TagBackend::Llguidance,
+        TagVocabulary::Current,
+    );
+    let llg = worker_constraint(
+        decoding(TagBackend::Llguidance),
+        answer_prepared,
+        || Ok(None),
+        dummy_auto,
+    )
+    .expect("llguidance compiles standalone JSON answer on compiled template");
+    assert!(matches!(
+        llg.constraint,
+        Some(ToolConstraint::JsonSchema(_))
+    ));
+    assert!(llg.pins_backend);
+
+    // decides_alike enforces matching backend under Requested and Always, and ignores Prefill.
+    let w_xgr = BasicWorkerBuilder::new("grpc://xgr:50051")
+        .label(WorkerGrammarStart::LABEL, "after_reasoning")
+        .build();
+    let w_out_first = BasicWorkerBuilder::new("grpc://out1:50051")
+        .label(WorkerGrammarStart::LABEL, "first_token")
+        .label(TagVocabulary::LABEL, TagVocabulary::OUTLINES)
+        .build();
+    let w_out_after = BasicWorkerBuilder::new("grpc://out2:50051")
+        .label(WorkerGrammarStart::LABEL, "after_reasoning")
+        .label(TagVocabulary::LABEL, TagVocabulary::OUTLINES)
+        .build();
+    let w_llg = BasicWorkerBuilder::new("grpc://llg:50051")
+        .label(WorkerGrammarStart::LABEL, "first_token")
+        .label(TagVocabulary::LABEL, TagVocabulary::LLGUIDANCE)
+        .build();
+    let w_prefill = BasicWorkerBuilder::new("grpc://pre:50051")
+        .worker_type(WorkerType::Prefill)
+        .label(TagVocabulary::LABEL, TagVocabulary::OUTLINES)
+        .build();
+    assert!(decoding(TagBackend::Xgrammar).decides_alike(&w_xgr));
+    assert!(!decoding(TagBackend::Xgrammar).decides_alike(&w_out_first));
+    assert!(!decoding(TagBackend::Xgrammar).decides_alike(&w_llg));
+    assert!(decoding(TagBackend::Xgrammar).decides_alike(&w_prefill));
+    assert!(decoding(TagBackend::Outlines).decides_alike(&w_out_first));
+    assert!(!decoding(TagBackend::Outlines).decides_alike(&w_out_after));
+    assert!(!decoding(TagBackend::Outlines).decides_alike(&w_xgr));
+}
+
+#[test]
 fn a_worker_of_the_older_vocabulary_gets_its_tags_without_the_newer_nodes() {
     fn newer_nodes(value: &Value) -> usize {
         match value {
@@ -2836,6 +2977,11 @@ fn told(prepared: &Prepared) -> Told {
             constraint,
             first_token,
             table: true,
+        }
+        | Prepared::CompiledCall {
+            constraint,
+            first_token,
+            ..
         } => (
             constraint.to_tuple().1,
             constraint.is_json_schema(),
@@ -3206,7 +3352,7 @@ fn a_kept_tag_reads_back_as_it_was_built_and_only_a_tables_tag_is_kept() {
                 .to_keep()
                 .unwrap_or_else(|| panic!("{start:?}: {built:?} is kept"));
             assert_eq!(
-                told(&Prepared::of_kept(kept, start)),
+                told(&Prepared::of_kept(kept, start, false, "")),
                 told(&built),
                 "{start:?}: read back as built"
             );

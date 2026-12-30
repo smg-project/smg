@@ -952,4 +952,24 @@ mod tests {
         assert_eq!(labels.get("whole").map(String::as_str), Some("8"));
         assert_eq!(labels.get("part").map(String::as_str), Some("0.5"));
     }
+
+    #[test]
+    fn sglang_and_tokenspeed_grpc_keys_extract_grammar_backend() {
+        let string = |s: &str| prost_types::Value {
+            kind: Some(prost_types::value::Kind::StringValue(s.to_string())),
+        };
+        let report = prost_types::Struct {
+            fields: [("grammar_backend".to_string(), string("outlines"))]
+                .into_iter()
+                .collect(),
+        };
+        for keys in [super::SGLANG_GRPC_KEYS, super::TOKENSPEED_GRPC_KEYS] {
+            let mut labels = HashMap::new();
+            pick_prost_fields(&mut labels, &report, keys);
+            assert_eq!(
+                labels.get("grammar_backend").map(String::as_str),
+                Some("outlines")
+            );
+        }
+    }
 }

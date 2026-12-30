@@ -295,8 +295,8 @@ def test_server_info_carries_the_structural_tag_vocabulary(servicer_mod, monkeyp
     monkeypatch.setitem(labels, "installed_xgrammar_version", lambda: "0.1.32")
     xgrammar = _GrammarServerArgs(grammar_backend="xgrammar")
     assert _server_info(servicer_mod, xgrammar).server_args["structural_tag_vocabulary"] == "older"
-    # The label follows the backend the scheduler runs, as resolved: another
-    # backend, or none without the scheduler's tokenizer, reports nothing.
+    # The label follows the backend the scheduler runs, as resolved: `llguidance`
+    # and `outlines` report their own names; skipping tokenizer init omits the key.
     assert (
         _server_info(servicer_mod, _GrammarServerArgs(grammar_backend="llguidance")).server_args[
             "structural_tag_vocabulary"
