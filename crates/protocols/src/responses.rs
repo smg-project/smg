@@ -7753,9 +7753,9 @@ pub fn without_calls_answered_by(
 /// sent (a user, developer or system message), or, when no client message is
 /// among them (one long turn of the model's calls), the first tool call with
 /// its output (one an output among them answers, one that carries its
-/// output, a hosted call with its output or its failure), with the reasoning
-/// right before that call. The newest items of a long conversation can begin
-/// inside a turn, with the tail of a turn whose request is not among them:
+/// output, a hosted call with its output or its failure), with its reasoning
+/// (or, when a hosted call shares that turn and waiting calls precede it, the
+/// turn's waiting calls, reasoning and text). Cut windows can open in a turn:
 /// the answer to a question the model does not see, the output of a call it
 /// did not make. What is before the first boundary is left out, a call with
 /// its output before the client's first message included (it is the tail of
@@ -7764,9 +7764,20 @@ pub fn without_calls_answered_by(
 pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseInputOutputItem> {
     let boundary = items.iter().position(is_client_message).or_else(|| {
         let answered: HashSet<&str> = items.iter().filter_map(tool_output_call_id).collect();
-        items
+        let first = items.iter().position(|i| is_answered_call(i, &answered))?;
+        if !is_mixed_turn_item(&items[first]) {
+            return Some(first);
+        }
+        let (mut walk, mut waiting) = (first, false);
+        while walk > 0 && is_mixed_turn_item(&items[walk - 1]) {
+            walk -= 1;
+            waiting |= tool_call_id(&items[walk]).is_some();
+        }
+        let has_mcp = items[walk..]
             .iter()
-            .position(|item| is_answered_call(item, &answered))
+            .take_while(|item| is_mixed_turn_item(item))
+            .any(|item| matches!(item, ResponseInputOutputItem::McpCall { .. }));
+        Some(if waiting && has_mcp { walk } else { first })
     });
     let Some(boundary) = boundary else {
         return items;
@@ -7792,6 +7803,21 @@ pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseIn
     }
     kept.extend(tail);
     kept
+}
+
+/// Whether `item` can stand inside a mixed assistant turn before its separate tool outputs.
+fn is_mixed_turn_item(item: &ResponseInputOutputItem) -> bool {
+    use ResponseInputOutputItem as I;
+    match item {
+        I::FunctionToolCall {
+            output: Some(_), ..
+        } => false,
+        I::McpCall { .. } | I::Reasoning { .. } | I::WebSearchCall { .. } => true,
+        I::ToolSearchCall { .. } | I::McpListTools { .. } => true,
+        I::McpApprovalRequest { .. } | I::AdditionalTools { .. } => true,
+        I::Message { role, .. } | I::SimpleInputMessage { role, .. } => role == "assistant",
+        _ => tool_call_id(item).is_some(),
+    }
 }
 
 /// Whether `item` is a message the client sent (a user, developer or system
@@ -9789,6 +9815,205 @@ mod tests {
         ]));
         let kept = from_turn_boundary(window);
         assert_eq!(kinds(&kept), ["additional_tools", "agent_message"]);
+    }
+
+    #[test]
+    fn from_turn_boundary_keeps_waiting_calls_reasoning_and_text_ahead_of_a_hosted_call() {
+        let mixed = items(serde_json::json!([
+            {"type": "function_call", "call_id": "stale_orphan", "name": "old",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_gone", "output": "1"},
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "thinking"}]},
+            {"type": "message", "id": "msg_1", "role": "assistant",
+             "content": [{"type": "output_text", "text": "let me check", "annotations": []}]},
+            {"type": "function_call", "call_id": "call_1", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "custom_tool_call", "id": "ct_2", "call_id": "call_2", "name": "editor",
+             "input": "patch"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(mixed)),
+            [
+                "reasoning",
+                "message:assistant",
+                "function_call",
+                "custom_tool_call",
+                "mcp_call"
+            ]
+        );
+
+        let with_prefix_tools = items(serde_json::json!([
+            {"type": "additional_tools", "id": "at_1", "role": "developer",
+             "tools": [{"type": "function", "name": "exec", "parameters": {"type": "object"}}]},
+            {"type": "function_call_output", "call_id": "call_gone", "output": "1"},
+            {"type": "function_call", "call_id": "call_1", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(with_prefix_tools)),
+            ["additional_tools", "function_call", "mcp_call"]
+        );
+    }
+
+    #[test]
+    fn from_turn_boundary_keeps_waiting_sibling_ahead_of_answered_call_in_mixed_turn() {
+        let sibling_answered = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "thinking"}]},
+            {"type": "message", "id": "msg_1", "role": "assistant",
+             "content": [{"type": "output_text", "text": "checking", "annotations": []}]},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "call_id": "call_b", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_b", "output": "2"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(sibling_answered)),
+            [
+                "reasoning",
+                "message:assistant",
+                "function_call",
+                "function_call",
+                "mcp_call",
+                "function_call_output"
+            ]
+        );
+    }
+
+    #[test]
+    fn from_turn_boundary_keeps_waiting_call_across_non_rendering_hosted_item() {
+        let with_web_search = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_c", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed",
+             "action": {"type": "search", "query": "rust"}},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(with_web_search)),
+            ["function_call", "web_search_call", "mcp_call"]
+        );
+    }
+
+    #[test]
+    fn from_turn_boundary_keeps_waiting_call_across_in_progress_hosted_call() {
+        let with_in_progress = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_c", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_0", "name": "search", "server_label": "docs",
+             "arguments": "{}", "status": "in_progress"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(with_in_progress)),
+            ["function_call", "mcp_call", "mcp_call"]
+        );
+    }
+
+    #[test]
+    fn from_turn_boundary_leaves_pure_client_and_standalone_hosted_windows_unchanged() {
+        let pure_client_abandoned = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "call_id": "call_b", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_b", "output": "2"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(pure_client_abandoned)),
+            ["function_call", "function_call_output"]
+        );
+
+        let pure_client_with_web_search = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed",
+             "action": {"type": "search", "query": "rust"}},
+            {"type": "function_call", "call_id": "call_b", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_b", "output": "2"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(pure_client_with_web_search)),
+            ["function_call", "function_call_output"]
+        );
+
+        let pure_client_then_later_mcp = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "call_id": "call_b", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_b", "output": "2"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(pure_client_then_later_mcp)),
+            ["function_call", "function_call_output", "mcp_call"]
+        );
+
+        let inline_answered_then_mcp = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "call_id": "call_b", "name": "calc",
+             "arguments": "{}", "output": "inline", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(inline_answered_then_mcp)),
+            ["function_call", "mcp_call"]
+        );
+
+        let standalone_mcp = items(serde_json::json!([
+            {"type": "message", "id": "msg_old", "role": "assistant",
+             "content": [{"type": "output_text", "text": "earlier", "annotations": []}]},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(kinds(&from_turn_boundary(standalone_mcp)), ["mcp_call"]);
+
+        let standalone_mcp_with_reasoning = items(serde_json::json!([
+            {"type": "message", "id": "msg_old", "role": "assistant",
+             "content": [{"type": "output_text", "text": "earlier", "annotations": []}]},
+            {"type": "reasoning", "id": "rs_1", "summary": [],
+             "content": [{"type": "reasoning_text", "text": "thinking"}]},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(standalone_mcp_with_reasoning)),
+            ["reasoning", "mcp_call"]
+        );
+
+        let cut_after_hosted = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+            {"type": "function_call", "call_id": "call_c", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(cut_after_hosted)),
+            ["mcp_call", "function_call"]
+        );
     }
 
     /// The Responses API usage of a chat-style usage: both detail objects

@@ -41,7 +41,7 @@ pub(crate) struct LoadedHistory {
 pub(crate) const CONVERSATION_NOT_FOUND_CODE: &str = "conversation_not_found";
 pub(crate) const ITEM_NOT_FOUND_CODE: &str = "item_not_found";
 
-/// A cut window begins at its first turn boundary (a client message, or a call with its output).
+/// A cut window begins at its first turn boundary (see `from_turn_boundary`).
 const MAX_CONVERSATION_HISTORY_ITEMS: usize = 100;
 
 #[derive(Clone, Copy)]
