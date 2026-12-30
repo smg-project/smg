@@ -378,17 +378,30 @@ async fn a_panicking_readiness_observer_leaves_no_worker_stuck_in_cooldown() {
 
 #[tokio::test(start_paused = true)]
 async fn the_timer_of_a_removed_worker_publishes_nothing_and_lets_go_of_it() {
-    let worker = ready("grpc://engine:1");
-    let rt = runtime(&worker);
-    fail(&worker);
-    let before = rt.published_state();
-    worker.abort_background_tasks();
-    let removed = Arc::downgrade(&worker);
-    drop(worker);
-    pass(COOLDOWN).await;
-    assert_eq!(rt.stall_reason(), None, "fact cleared unconditionally");
-    assert_eq!(rt.published_state(), before);
-    assert!(removed.upgrade().is_none());
+    for (name, worker, has_guard) in [
+        ("standalone", ready("grpc://engine:1"), false),
+        (
+            "with guard",
+            replaced(&ready("grpc://engine:2"), ready("grpc://engine:2")),
+            true,
+        ),
+    ] {
+        let rt = runtime(&worker);
+        assert_eq!(rt.liveness_guard.load().is_some(), has_guard, "{name}");
+        fail(&worker);
+        let before = rt.published_state();
+        worker.abort_background_tasks();
+        let removed = Arc::downgrade(&worker);
+        drop(worker);
+        pass(COOLDOWN).await;
+        assert_eq!(
+            rt.stall_reason(),
+            None,
+            "{name}: fact cleared unconditionally"
+        );
+        assert_eq!(rt.published_state(), before, "{name}");
+        assert!(removed.upgrade().is_none(), "{name}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -406,42 +419,63 @@ async fn a_same_engine_replacement_waits_for_the_timer_and_cannot_strand_the_coo
         ("same connection", ready(URL)),
         ("another key", Arc::new(rekeyed) as Arc<dyn Worker>),
     ] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorded = metrics::set_default_local_recorder(&recorder);
         // Install a liveness guard on `old` as a registered worker has.
         let old = replaced(&ready(URL), ready(URL));
         let rt = runtime(&old);
         let old_guard = rt.liveness_guard.load_full().expect("old guard installed");
         fail(&old);
+        yield_now().await;
         let (done_tx, done_rx) = mpsc::channel();
+        let (hooked_tx, hooked_rx) = mpsc::channel();
         let (before, after) = (Arc::clone(&old), Arc::clone(&new));
-        let timer = rt.liveness_lock();
-        thread::spawn(move || {
-            assert!(after.inherit_shared_state_from(before.as_ref()));
-            before.abort_background_tasks();
-            done_tx.send(())
-        });
-        let began = Instant::now();
-        while rt
-            .liveness_guard
-            .load_full()
-            .is_some_and(|g| Arc::ptr_eq(&g, &old_guard))
-        {
-            assert!(began.elapsed() < STUCK, "{name}: new guard not stored");
-            thread::yield_now();
-        }
-        assert!(
-            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-            "{name}: same-engine replacement must wait on liveness_lock before retiring the old guard"
-        );
-        assert!(
-            !old_guard.retired.load(Ordering::Acquire),
-            "{name}: old guard retired while timer held liveness_lock"
-        );
-        drop(timer);
-        assert_eq!(done_rx.recv_timeout(STUCK), Ok(()), "{name}");
-        assert_eq!(reads(&new), [false; 3], "{name}");
+        let (rt_hook, old_guard_hook) = (Arc::clone(&rt), Arc::clone(&old_guard));
+        // Arm after `fail` so replacement launches inside the real `CooldownTimer::end`.
+        LIVENESS_GUARD_HOOK.set(Some(Box::new(move || {
+            thread::spawn(move || {
+                assert!(after.inherit_shared_state_from(before.as_ref()));
+                before.abort_background_tasks();
+                done_tx.send(())
+            });
+            let began = Instant::now();
+            while rt_hook
+                .liveness_guard
+                .load_full()
+                .is_some_and(|g| Arc::ptr_eq(&g, &old_guard_hook))
+            {
+                assert!(began.elapsed() < STUCK, "{name}: new guard not stored");
+                thread::yield_now();
+            }
+            let waited = done_rx.recv_timeout(Duration::from_millis(50)).is_err();
+            let retired_early = old_guard_hook.retired.load(Ordering::Acquire);
+            let published_early = rt_hook.published_state() == AVAILABLE_CODE;
+            let _ = hooked_tx.send((waited, retired_early, published_early, done_rx));
+        })));
         pass(COOLDOWN).await;
+        assert!(
+            LIVENESS_GUARD_HOOK.take().is_none(),
+            "{name}: timer did not run the expiry hook"
+        );
+        let (waited, retired_early, published_early, done_rx) =
+            hooked_rx.recv_timeout(STUCK).expect("expiry hook reported");
+        assert!(
+            waited,
+            "{name}: replacement did not wait on the timer's liveness_lock"
+        );
+        assert!(
+            !retired_early,
+            "{name}: old guard retired while the timer held liveness_lock"
+        );
+        assert!(
+            !published_early,
+            "{name}: replacement published before acquiring liveness_lock"
+        );
+        assert_eq!(done_rx.recv_timeout(STUCK), Ok(()), "{name}");
         assert_eq!(reads(&new), [true; 3], "{name}");
         assert_eq!(rt.published_state(), AVAILABLE_CODE, "{name}");
+        assert_eq!(state_for(&handle.render(), URL), "available/none", "{name}");
     }
 }
 
