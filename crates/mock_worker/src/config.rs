@@ -64,6 +64,7 @@ pub struct Config {
     pub step_reports: bool,
     pub supports_vision: Option<bool>,
     pub role: Option<Role>,
+    pub kv_connector: KvConnector,
     pub encode_ms_per_item: u64,
     pub bootstrap_base_port: Option<u16>,
     pub prefill_engine: bool,
@@ -119,6 +120,39 @@ impl std::str::FromStr for Role {
             "encode" => Ok(Self::Encode),
             other => Err(format!(
                 "--worker-type must be prefill|decode|encode, got {other}"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum KvConnector {
+    #[default]
+    Mooncake,
+    Nixl,
+    MoriIo,
+}
+
+impl KvConnector {
+    pub fn vllm_name(self) -> &'static str {
+        match self {
+            Self::Mooncake => "MooncakeConnector",
+            Self::Nixl => "NixlConnector",
+            Self::MoriIo => "MoRIIOConnector",
+        }
+    }
+}
+
+impl std::str::FromStr for KvConnector {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "mooncake" | "MooncakeConnector" => Ok(Self::Mooncake),
+            "nixl" | "NixlConnector" => Ok(Self::Nixl),
+            "moriio" | "MoRIIOConnector" => Ok(Self::MoriIo),
+            other => Err(format!(
+                "--kv-connector must be mooncake|nixl|moriio, got {other}"
             )),
         }
     }
@@ -283,6 +317,7 @@ impl Default for Config {
             step_reports: false,
             supports_vision: None,
             role: None,
+            kv_connector: KvConnector::Mooncake,
             encode_ms_per_item: 0,
             bootstrap_base_port: None,
             prefill_engine: false,
@@ -293,6 +328,19 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn effective_kv_connector(
+        &self,
+        info: &BTreeMap<String, serde_json::Value>,
+    ) -> Option<KvConnector> {
+        if let Some(raw) = info.get("kv_connector") {
+            return raw.as_str().and_then(|s| s.parse().ok());
+        }
+        if let Some(raw) = self.server_args.get("kv_connector") {
+            return raw.parse().ok();
+        }
+        Some(self.kv_connector)
+    }
+
     pub fn advertised_tokenizer_path(&self) -> &str {
         self.advertised_tokenizer_path
             .as_deref()
@@ -483,6 +531,7 @@ impl Config {
                 }
                 "--admin-port" => cfg.admin_port = Some(parse(value(&mut args, &flag)?, &flag)?),
                 "--worker-type" => cfg.role = Some(value(&mut args, &flag)?.parse()?),
+                "--kv-connector" => cfg.kv_connector = value(&mut args, &flag)?.parse()?,
                 "--encode-ms-per-item" => {
                     cfg.encode_ms_per_item = parse(value(&mut args, &flag)?, &flag)?;
                 }
@@ -1307,6 +1356,10 @@ pub fn usage() -> String {
                                 completion, the tokenspeed and sglang wires' encoder service); each\n\
                                 advertises the role in its server info (disaggregation_mode; kv_role and\n\
                                 ec_role behind their connectors on the vllm wire)\n\
+       --kv-connector <mooncake|nixl|moriio>  KV transfer connector for disaggregated HTTP\n\
+                                prefill hand-off and vLLM gRPC server info (default mooncake;\n\
+                                also takes MooncakeConnector|NixlConnector|MoRIIOConnector;\n\
+                                overridden by --server-arg kv_connector=... and POST /admin/info/{port})\n\
        --encode-ms-per-item <ms>  how long an encode worker takes for each media reference it\n\
                                 encodes (default 0): an admitted request's answer waits that\n\
                                 long for each reference it takes, and a prefill worker on the\n\
@@ -3458,6 +3511,52 @@ mod tests {
         assert!(parse(&[&grpc[..], &["--worker-type", "embed"]].concat())
             .expect_err("no such role")
             .contains("--worker-type must be prefill|decode|encode"));
+
+        assert_eq!(Config::default().kv_connector, KvConnector::Mooncake);
+        for (raw, want) in [
+            ("mooncake", KvConnector::Mooncake),
+            ("MooncakeConnector", KvConnector::Mooncake),
+            ("nixl", KvConnector::Nixl),
+            ("NixlConnector", KvConnector::Nixl),
+            ("moriio", KvConnector::MoriIo),
+            ("MoRIIOConnector", KvConnector::MoriIo),
+        ] {
+            let parsed = parse(&["--http-count", "1", "--kv-connector", raw]).expect(raw);
+            assert_eq!(parsed.kv_connector, want, "{raw}");
+        }
+        assert!(parse(&["--http-count", "1", "--kv-connector", "other"])
+            .expect_err("unknown connector")
+            .contains("--kv-connector must be mooncake|nixl|moriio"));
+        let mut cfg = parse(&[
+            "--http-count",
+            "1",
+            "--kv-connector",
+            "nixl",
+            "--server-arg",
+            "kv_connector=MoRIIOConnector",
+        ])
+        .expect("connector with server-arg");
+        let mut patch = BTreeMap::new();
+        assert_eq!(
+            cfg.effective_kv_connector(&patch),
+            Some(KvConnector::MoriIo)
+        );
+        patch.insert("kv_connector".to_string(), serde_json::json!("mooncake"));
+        assert_eq!(
+            cfg.effective_kv_connector(&patch),
+            Some(KvConnector::Mooncake)
+        );
+        patch.insert(
+            "kv_connector".to_string(),
+            serde_json::json!("LMCacheConnectorV1"),
+        );
+        assert_eq!(cfg.effective_kv_connector(&patch), None);
+        patch.clear();
+        cfg.server_args
+            .insert("kv_connector".to_string(), "LMCacheConnectorV1".to_string());
+        assert_eq!(cfg.effective_kv_connector(&patch), None);
+        cfg.server_args.clear();
+        assert_eq!(cfg.effective_kv_connector(&patch), Some(KvConnector::Nixl));
         let http = ["--http-base-port", "18000", "--http-count", "2"];
         let http_prefill = parse(
             &[

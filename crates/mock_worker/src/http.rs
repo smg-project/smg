@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     convert::Infallible,
     future::{pending, Future},
     io,
@@ -32,7 +33,7 @@ use tokio::{
 use crate::{
     admin_ops::{AdminOps, Call, HttpConcurrency, ProfileOptions},
     bootstrap::{accept_and_close, bind},
-    config::{Config, Role},
+    config::{Config, KvConnector, Role},
     drain::InFlight,
     engine::{self, Engine, NewRequest},
     grpc::KV_TRANSPORT,
@@ -42,6 +43,9 @@ use crate::{
 };
 
 const DEFAULT_BOOTSTRAP_PORT: u16 = 8998;
+const DEFAULT_NIXL_SIDE_CHANNEL_PORT: u16 = 5600;
+const DEFAULT_MORIIO_HANDSHAKE_PORT: u16 = 6301;
+const DEFAULT_MORIIO_NOTIFY_PORT: u16 = 61005;
 const DEFAULT_WEIGHT_VERSION: &str = "default";
 
 type Cut = Option<(u32, u16, Arc<AtomicU64>)>;
@@ -51,7 +55,16 @@ struct AppState {
     engine: Option<Engine>,
     concurrency: Arc<HttpConcurrency>,
     ops: Arc<AdminOps>,
+    overrides: Option<Arc<WorkerOverrides>>,
     bootstrap_port: Option<u16>,
+}
+
+impl AppState {
+    fn info_overrides(&self) -> BTreeMap<String, Value> {
+        self.overrides
+            .as_ref()
+            .map_or_else(BTreeMap::new, |o| o.info())
+    }
 }
 
 fn router(state: Arc<AppState>, overrides: Arc<WorkerOverrides>) -> Router {
@@ -140,6 +153,7 @@ pub async fn serve_with_listener_until(
         engine,
         concurrency,
         ops,
+        overrides: Some(Arc::clone(&overrides)),
         bootstrap_port,
     };
     // TCP_NODELAY: without it Nagle holds each small SSE frame until the gateway's delayed ACK
@@ -445,6 +459,145 @@ fn prompt_side_response(
     Json(body).into_response()
 }
 
+fn vllm_handoff_request(parsed: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let params = parsed.get("kv_transfer_params")?.as_object()?;
+    (params.get("do_remote_decode") == Some(&Value::Bool(true))).then_some(params)
+}
+
+fn vllm_prefill_transfer_params(
+    state: &AppState,
+    request_id: &str,
+    prompt_len: usize,
+    req_params: &serde_json::Map<String, Value>,
+) -> Option<Value> {
+    let info_overrides = state.info_overrides();
+    let connector = state.cfg.effective_kv_connector(&info_overrides)?;
+    let engine_id = info_overrides
+        .get("kv_engine_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            state
+                .cfg
+                .server_args
+                .get("kv_engine_id")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| state.ops.name());
+    let host = state.cfg.host.as_str();
+    match connector {
+        KvConnector::Mooncake => None,
+        KvConnector::Nixl => Some(json!({
+            "do_remote_prefill": true,
+            "do_remote_decode": false,
+            "remote_block_ids": [[1]],
+            "remote_engine_id": engine_id,
+            "remote_request_id": request_id,
+            "remote_host": host,
+            "remote_port": DEFAULT_NIXL_SIDE_CHANNEL_PORT,
+            "tp_size": 1,
+            "dcp_size": 1,
+            "pp_size": 1,
+            "remote_num_tokens": prompt_len,
+            "remote_blocks_expiry_time": Value::Null,
+            "remote_lease_extension": Value::Null,
+            "remote_registration_generation": 0,
+            "transfer_mode": "pull",
+            "remote_prefill_cached_tokens": 0,
+        })),
+        KvConnector::MoriIo => {
+            let dp_rank = req_params
+                .get("remote_dp_rank")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let transfer_id = req_params
+                .get("transfer_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())?;
+            Some(json!({
+                "do_remote_prefill": true,
+                "do_remote_decode": false,
+                "remote_block_ids": [[1]],
+                "remote_engine_id": engine_id,
+                "remote_host": host,
+                "remote_handshake_port": DEFAULT_MORIIO_HANDSHAKE_PORT,
+                "remote_notify_port": DEFAULT_MORIIO_NOTIFY_PORT,
+                "remote_dp_rank": dp_rank,
+                "remote_dp_rank_override": true,
+                "remote_dp_size": 1,
+                "remote_dp_size_local": 1,
+                "tp_size": 1,
+                "transfer_id": transfer_id,
+                "remote_prefill_cached_tokens": 0,
+            }))
+        }
+    }
+}
+
+fn vllm_prefill_response(
+    endpoint: Endpoint,
+    state: &AppState,
+    prompt_len: usize,
+    req_params: &serde_json::Map<String, Value>,
+    finish_reason: &str,
+    stream: bool,
+) -> Response {
+    let errored = finish_reason == "error";
+    let id = next_request_id();
+    let reason = if errored { "error" } else { "length" };
+    let kv_params =
+        (!errored).then(|| vllm_prefill_transfer_params(state, &id, prompt_len, req_params));
+    let kv_params = kv_params.flatten();
+    let model = state.cfg.model_id.as_str();
+    if stream {
+        let mut events: Vec<Result<Event, Infallible>> = Vec::with_capacity(3);
+        if !errored {
+            let tok = token_chunk(endpoint, &id, model);
+            events.push(Ok(Event::default().data(tok.to_string())));
+        }
+        let mut finish = final_chunk(endpoint, &id, model, reason);
+        if let Some(params) = kv_params {
+            finish["kv_transfer_params"] = params;
+        }
+        events.push(Ok(Event::default().data(finish.to_string())));
+        events.push(Ok(Event::default().data("[DONE]")));
+        return Sse::new(stream::iter(events)).into_response();
+    }
+    let (content, completion_tokens) = if errored { ("", 0usize) } else { ("x", 1usize) };
+    let usage = json!({
+        "prompt_tokens": prompt_len,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_len + completion_tokens,
+    });
+    let mut body = match endpoint {
+        Endpoint::Chat => json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": 0,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": reason,
+            }],
+            "usage": usage,
+        }),
+        Endpoint::Completions => json!({
+            "id": id,
+            "object": "text_completion",
+            "created": 0,
+            "model": model,
+            "choices": [{"index": 0, "text": content, "finish_reason": reason}],
+            "usage": usage,
+        }),
+    };
+    if let Some(params) = kv_params {
+        body["kv_transfer_params"] = params;
+    }
+    Json(body).into_response()
+}
+
 struct Incoming {
     parsed: Value,
     stream_requested: bool,
@@ -563,6 +716,16 @@ async fn receive(
     body: Bytes,
     answer: impl AsyncFnOnce(Arc<AppState>, Incoming, &mut RequestGuard) -> Response,
 ) -> Response {
+    receive_on(state, headers, body, false, answer).await
+}
+
+async fn receive_on(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+    allow_kv_handoff: bool,
+    answer: impl AsyncFnOnce(Arc<AppState>, Incoming, &mut RequestGuard) -> Response,
+) -> Response {
     let drain = InFlight::enter();
     let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let rid = parsed.get("rid").and_then(Value::as_str);
@@ -577,19 +740,25 @@ async fn receive(
         engine_abort: None,
         admitted: false,
     };
-    let response = match incoming(&state, parsed) {
+    let response = match incoming(&state, parsed, allow_kv_handoff) {
         Ok(input) => answer(state, input, &mut request).await,
         Err(refused) => refused,
     };
     request.watch(response)
 }
 
-fn incoming(state: &AppState, parsed: Value) -> Result<Incoming, Response> {
+fn incoming(state: &AppState, parsed: Value, allow_kv_handoff: bool) -> Result<Incoming, Response> {
     // The rendezvous check is pure and runs before anything is spent, so an armed fault waits for a
     // request this side serves.
     if state.cfg.role.is_some() {
-        if let Err(why) = bootstrap_of(&parsed, state.bootstrap_port) {
-            return Err(bad_request(why));
+        let has_vllm_handoff = allow_kv_handoff
+            && parsed
+                .get("kv_transfer_params")
+                .is_some_and(Value::is_object);
+        if !has_vllm_handoff {
+            if let Err(why) = bootstrap_of(&parsed, state.bootstrap_port) {
+                return Err(bad_request(why));
+            }
         }
     }
     let stream_requested = parsed
@@ -672,9 +841,16 @@ async fn submit_realistic(
 
 async fn handle(route: Route, state: Arc<AppState>, headers: HeaderMap, body: Bytes) -> Response {
     let started = Instant::now();
-    receive(state, headers, body, async move |state, input, request| {
-        completion_response(route, state, input, request, started).await
-    })
+    let allow_kv_handoff = matches!(route, Route::Chat | Route::Completions);
+    receive_on(
+        state,
+        headers,
+        body,
+        allow_kv_handoff,
+        async move |state, input, request| {
+            completion_response(route, state, input, request, started).await
+        },
+    )
     .await
 }
 
@@ -699,6 +875,18 @@ async fn completion_response(
             Ok(finish_reason) => finish_reason,
             Err(refused) => return refused,
         };
+        if matches!(route, Route::Chat | Route::Completions) {
+            if let Some(params) = vllm_handoff_request(&parsed) {
+                return vllm_prefill_response(
+                    endpoint,
+                    &state,
+                    prompt_ids.len(),
+                    params,
+                    finish_reason,
+                    stream_requested,
+                );
+            }
+        }
         return prompt_side_response(
             endpoint,
             &state.cfg.model_id,
@@ -4265,7 +4453,12 @@ mod tests {
         let call = |route: Route, body: Value| {
             let state = Arc::clone(&state);
             async move {
-                let mut input = incoming(&state, body).expect("incoming");
+                let mut input = incoming(
+                    &state,
+                    body,
+                    matches!(route, Route::Chat | Route::Completions),
+                )
+                .expect("incoming");
                 input.script_active = false;
                 let mut guard = RequestGuard {
                     _drain: InFlight::enter(),
@@ -4304,6 +4497,7 @@ mod tests {
         let mut msg_in = incoming(
             &state,
             json!({"max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}),
+            false,
         )
         .expect("incoming");
         msg_in.script_active = false;
@@ -5191,6 +5385,582 @@ mod tests {
                 .status(),
             StatusCode::OK,
             "a regular worker reads no rendezvous"
+        );
+    }
+
+    fn vllm_role_state(
+        role: Role,
+        connector: KvConnector,
+        bootstrap_port: Option<u16>,
+        name: &str,
+    ) -> Arc<AppState> {
+        let cfg = Config {
+            role: Some(role),
+            kv_connector: connector,
+            output_tokens: 2,
+            ..Config::default()
+        };
+        Arc::new(AppState::new(Arc::new(cfg), name, bootstrap_port))
+    }
+
+    #[tokio::test]
+    async fn vllm_handoff_is_served_by_both_roles_on_both_openai_routes_streamed_and_not() {
+        for role in [Role::Prefill, Role::Decode] {
+            let state = vllm_role_state(
+                role,
+                KvConnector::Mooncake,
+                (role == Role::Prefill).then_some(8998),
+                &format!("http:vllm-handoff-{}", role.as_str()),
+            );
+            let params = match role {
+                Role::Prefill => json!({"do_remote_decode": true, "do_remote_prefill": false}),
+                Role::Decode => json!({"do_remote_prefill": true, "do_remote_decode": false}),
+                Role::Encode => continue,
+            };
+            for (route, mut base) in [
+                (
+                    Route::Chat,
+                    json!({
+                        "model": "mock-model",
+                        "messages": [{"role": "user", "content": "one two three"}],
+                        "kv_transfer_params": params,
+                    }),
+                ),
+                (
+                    Route::Completions,
+                    json!({
+                        "model": "mock-model",
+                        "prompt": "one two three",
+                        "kv_transfer_params": params,
+                    }),
+                ),
+            ] {
+                for stream in [false, true] {
+                    base["stream"] = json!(stream);
+                    let resp =
+                        handle(route, Arc::clone(&state), Bytes::from(base.to_string())).await;
+                    assert_eq!(
+                        resp.status(),
+                        StatusCode::OK,
+                        "role={role:?} stream={stream}"
+                    );
+                    if stream {
+                        let chunks = sse_chunks(&text_of(resp).await);
+                        assert!(!chunks.is_empty());
+                    } else {
+                        let body = json_of(resp).await;
+                        assert!(body["choices"].is_array(), "{body}");
+                    }
+                }
+            }
+
+            let no_rendezvous = json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "one two three"}],
+                "stream": false,
+            });
+            assert_eq!(
+                handle(
+                    Route::Chat,
+                    Arc::clone(&state),
+                    Bytes::from(no_rendezvous.to_string()),
+                )
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+            let non_object = json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "one two three"}],
+                "kv_transfer_params": null,
+            });
+            assert_eq!(
+                handle(
+                    Route::Chat,
+                    Arc::clone(&state),
+                    Bytes::from(non_object.to_string()),
+                )
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+            let gen_handoff = json!({
+                "text": "one two three",
+                "kv_transfer_params": params,
+            });
+            assert_eq!(
+                handle(
+                    Route::Generate,
+                    Arc::clone(&state),
+                    Bytes::from(gen_handoff.to_string()),
+                )
+                .await
+                .status(),
+                StatusCode::BAD_REQUEST
+            );
+            let msg_handoff = json!({
+                "model": "mock-model",
+                "messages": [{"role": "user", "content": "one two three"}],
+                "kv_transfer_params": params,
+            });
+            assert_eq!(
+                handle_messages(Arc::clone(&state), Bytes::from(msg_handoff.to_string()))
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+
+        let prefill = vllm_role_state(
+            Role::Prefill,
+            KvConnector::Nixl,
+            Some(8998),
+            "http:vllm-bootstrap-kept",
+        );
+        let room_body = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&prefill),
+                disaggregated_chat(Some(7), Some(json!(8998)), false),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(room_body["choices"][0]["message"]["content"], "");
+        assert_eq!(room_body["choices"][0]["finish_reason"], "stop");
+        assert_eq!(room_body["usage"]["completion_tokens"], 0);
+        assert!(room_body.get("kv_transfer_params").is_none());
+
+        let non_remote = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "one two three"}],
+            "stream": false,
+            "kv_transfer_params": {"do_remote_decode": false, "do_remote_prefill": false},
+        });
+        let plain_body =
+            json_of(handle(Route::Chat, prefill, Bytes::from(non_remote.to_string())).await).await;
+        assert_eq!(plain_body["choices"][0]["message"]["content"], "");
+        assert_eq!(plain_body["choices"][0]["finish_reason"], "stop");
+        assert_eq!(plain_body["usage"]["completion_tokens"], 0);
+        assert!(plain_body.get("kv_transfer_params").is_none());
+    }
+
+    #[tokio::test]
+    async fn vllm_prefill_returns_connector_transfer_params_per_connector() {
+        for (connector, req_kv, name) in [
+            (
+                KvConnector::Mooncake,
+                json!({"do_remote_decode": true, "do_remote_prefill": false, "transfer_id": "xfer-1"}),
+                "http:prefill-mooncake",
+            ),
+            (
+                KvConnector::Nixl,
+                json!({"do_remote_decode": true, "do_remote_prefill": false}),
+                "http:prefill-nixl",
+            ),
+            (
+                KvConnector::MoriIo,
+                json!({
+                    "do_remote_decode": true,
+                    "do_remote_prefill": false,
+                    "transfer_id": "tx-abc",
+                    "remote_dp_rank": 2,
+                }),
+                "http:prefill-moriio",
+            ),
+        ] {
+            let state = vllm_role_state(Role::Prefill, connector, Some(9100), name);
+            for (route, mut body, token_ptr) in [
+                (
+                    Route::Chat,
+                    json!({
+                        "model": "mock-model",
+                        "messages": [{"role": "user", "content": "one two three"}],
+                        "max_tokens": 1,
+                        "kv_transfer_params": req_kv,
+                    }),
+                    "/choices/0/message/content",
+                ),
+                (
+                    Route::Completions,
+                    json!({
+                        "model": "mock-model",
+                        "prompt": "one two three",
+                        "max_tokens": 1,
+                        "kv_transfer_params": req_kv,
+                    }),
+                    "/choices/0/text",
+                ),
+            ] {
+                for stream in [false, true] {
+                    body["stream"] = json!(stream);
+                    let resp =
+                        handle(route, Arc::clone(&state), Bytes::from(body.to_string())).await;
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    let last = if stream {
+                        let chunks = sse_chunks(&text_of(resp).await);
+                        assert_eq!(chunks.len(), 2, "1 token + 1 finish: {chunks:?}");
+                        assert!(chunks[0].get("kv_transfer_params").is_none());
+                        assert_eq!(chunks[1]["choices"][0]["finish_reason"], "length");
+                        chunks[1].clone()
+                    } else {
+                        let answer = json_of(resp).await;
+                        assert_eq!(answer.pointer(token_ptr), Some(&json!("x")), "{answer}");
+                        assert_eq!(answer["choices"][0]["finish_reason"], "length");
+                        assert_eq!(
+                            answer["usage"],
+                            json!({"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4})
+                        );
+                        answer
+                    };
+                    let id = last["id"].as_str().expect("id");
+                    match connector {
+                        KvConnector::Mooncake => {
+                            assert!(last.get("kv_transfer_params").is_none(), "{last}");
+                        }
+                        KvConnector::Nixl => {
+                            assert_eq!(
+                                last["kv_transfer_params"],
+                                json!({
+                                    "do_remote_prefill": true,
+                                    "do_remote_decode": false,
+                                    "remote_block_ids": [[1]],
+                                    "remote_engine_id": name,
+                                    "remote_request_id": id,
+                                    "remote_host": "127.0.0.1",
+                                    "remote_port": 5600,
+                                    "tp_size": 1,
+                                    "dcp_size": 1,
+                                    "pp_size": 1,
+                                    "remote_num_tokens": 3,
+                                    "remote_blocks_expiry_time": Value::Null,
+                                    "remote_lease_extension": Value::Null,
+                                    "remote_registration_generation": 0,
+                                    "transfer_mode": "pull",
+                                    "remote_prefill_cached_tokens": 0,
+                                }),
+                                "{last}"
+                            );
+                        }
+                        KvConnector::MoriIo => {
+                            assert_eq!(
+                                last["kv_transfer_params"],
+                                json!({
+                                    "do_remote_prefill": true,
+                                    "do_remote_decode": false,
+                                    "remote_block_ids": [[1]],
+                                    "remote_engine_id": name,
+                                    "remote_host": "127.0.0.1",
+                                    "remote_handshake_port": 6301,
+                                    "remote_notify_port": 61005,
+                                    "remote_dp_rank": 2,
+                                    "remote_dp_rank_override": true,
+                                    "remote_dp_size": 1,
+                                    "remote_dp_size_local": 1,
+                                    "tp_size": 1,
+                                    "transfer_id": "tx-abc",
+                                    "remote_prefill_cached_tokens": 0,
+                                }),
+                                "{last}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let moriio_no_id = vllm_role_state(
+            Role::Prefill,
+            KvConnector::MoriIo,
+            Some(9100),
+            "http:prefill-moriio-no-id",
+        );
+        let no_tid = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "one two three"}],
+            "max_tokens": 1,
+            "stream": false,
+            "kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false},
+        });
+        let answer =
+            json_of(handle(Route::Chat, moriio_no_id, Bytes::from(no_tid.to_string())).await).await;
+        assert_eq!(answer["choices"][0]["finish_reason"], "length");
+        assert!(answer.get("kv_transfer_params").is_none(), "{answer}");
+
+        let name = "http:prefill-nixl-fault";
+        let cfg = Arc::new(Config {
+            realistic: true,
+            role: Some(Role::Prefill),
+            kv_connector: KvConnector::Nixl,
+            ..Config::default()
+        });
+        let mut state = AppState::new(Arc::clone(&cfg), name, Some(9102));
+        let engine = Engine::spawn_named(cfg.engine_for(name), name.to_string(), false);
+        state.engine = Some(engine.clone());
+        let state = Arc::new(state);
+        engine.fault_fail(Some(engine::RequestFault {
+            status: 0,
+            stall: Duration::ZERO,
+            after_tokens: Some(0),
+            finish_error: true,
+            scope: engine::FaultScope::Requests(1),
+        }));
+        let body = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "one two three"}],
+            "max_tokens": 1,
+            "stream": false,
+            "kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false},
+        });
+        let answer = json_of(handle(Route::Chat, state, Bytes::from(body.to_string())).await).await;
+        assert_eq!(answer["choices"][0]["finish_reason"], "error");
+        assert_eq!(answer["choices"][0]["message"]["content"], "");
+        assert_eq!(answer["usage"]["completion_tokens"], 0);
+        assert!(answer.get("kv_transfer_params").is_none());
+    }
+
+    #[tokio::test]
+    async fn kv_connector_resolution_uses_admin_patch_then_server_arg_then_flag_and_leaves_server_info_unchanged(
+    ) {
+        let overrides = crate::overrides::fresh_for_port(65491);
+        let mut server_args = BTreeMap::new();
+        server_args.insert("kv_connector".to_string(), "NixlConnector".to_string());
+        let cfg = Arc::new(Config {
+            role: Some(Role::Prefill),
+            kv_connector: KvConnector::Mooncake,
+            server_args,
+            ..Config::default()
+        });
+        let mut state = AppState::new(Arc::clone(&cfg), "http:kv-precedence", Some(8998));
+        state.overrides = Some(Arc::clone(&overrides));
+        let state = Arc::new(state);
+        let expected_info = json!({
+            "model_path": "mock-model",
+            "disaggregation_mode": "prefill",
+            "disaggregation_transfer_backend": "mooncake",
+            "disaggregation_bootstrap_port": 8998,
+        });
+        let handoff = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "one two"}],
+            "max_tokens": 1,
+            "stream": false,
+            "kv_transfer_params": {
+                "do_remote_decode": true,
+                "do_remote_prefill": false,
+                "transfer_id": "tx-prec",
+            },
+        });
+
+        assert_eq!(
+            json_of(server_info(State(Arc::clone(&state))).await).await,
+            expected_info
+        );
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["transfer_mode"], "pull");
+
+        let mut patch = serde_json::Map::new();
+        patch.insert("kv_connector".to_string(), json!("MoRIIOConnector"));
+        overrides.patch_info(&patch);
+        assert_eq!(
+            json_of(server_info(State(Arc::clone(&state))).await).await,
+            expected_info
+        );
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["transfer_id"], "tx-prec");
+        assert_eq!(resp["kv_transfer_params"]["remote_handshake_port"], 6301);
+        assert_eq!(resp["kv_transfer_params"]["remote_notify_port"], 61005);
+
+        patch.insert("kv_connector".to_string(), json!("LMCacheConnectorV1"));
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert!(
+            resp.get("kv_transfer_params").is_none(),
+            "unknown admin connector must yield no parameters instead of falling through: {resp}"
+        );
+
+        patch.insert("kv_connector".to_string(), json!("mooncake"));
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert!(resp.get("kv_transfer_params").is_none());
+
+        patch.insert("kv_connector".to_string(), Value::Null);
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["transfer_mode"], "pull");
+
+        for (label, connector) in [
+            ("mooncake", KvConnector::Mooncake),
+            ("nixl", KvConnector::Nixl),
+            ("moriio", KvConnector::MoriIo),
+        ] {
+            let worker = vllm_role_state(
+                Role::Prefill,
+                connector,
+                Some(8998),
+                &format!("http:kv-info-{label}"),
+            );
+            assert_eq!(
+                json_of(server_info(State(Arc::clone(&worker))).await).await,
+                expected_info
+            );
+        }
+
+        let flag_only = vllm_role_state(
+            Role::Prefill,
+            KvConnector::MoriIo,
+            None,
+            "http:kv-flag-only",
+        );
+        let resp =
+            json_of(handle(Route::Chat, flag_only, Bytes::from(handoff.to_string())).await).await;
+        assert_eq!(resp["kv_transfer_params"]["transfer_id"], "tx-prec");
+    }
+
+    #[tokio::test]
+    async fn vllm_prefill_remote_engine_id_uses_admin_patch_then_server_arg_then_default() {
+        let handoff = json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "one two"}],
+            "max_tokens": 1,
+            "stream": false,
+            "kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false},
+        });
+        let overrides = crate::overrides::fresh_for_port(65492);
+        let mut server_args = BTreeMap::new();
+        server_args.insert("kv_engine_id".to_string(), "arg-engine".to_string());
+        let cfg = Arc::new(Config {
+            role: Some(Role::Prefill),
+            kv_connector: KvConnector::Nixl,
+            server_args,
+            ..Config::default()
+        });
+        let mut state = AppState::new(Arc::clone(&cfg), "http:engine-id-test", None);
+        state.overrides = Some(Arc::clone(&overrides));
+        let state = Arc::new(state);
+
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["remote_engine_id"], "arg-engine");
+
+        let mut patch = serde_json::Map::new();
+        patch.insert("kv_engine_id".to_string(), json!("patch-engine"));
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(
+            resp["kv_transfer_params"]["remote_engine_id"],
+            "patch-engine"
+        );
+
+        patch.insert("kv_engine_id".to_string(), json!(""));
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["remote_engine_id"], "arg-engine");
+
+        patch.insert("kv_engine_id".to_string(), Value::Null);
+        overrides.patch_info(&patch);
+        let resp = json_of(
+            handle(
+                Route::Chat,
+                Arc::clone(&state),
+                Bytes::from(handoff.to_string()),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(resp["kv_transfer_params"]["remote_engine_id"], "arg-engine");
+
+        let mut empty_args = BTreeMap::new();
+        empty_args.insert("kv_engine_id".to_string(), String::new());
+        let empty_cfg = Arc::new(Config {
+            role: Some(Role::Prefill),
+            kv_connector: KvConnector::Nixl,
+            server_args: empty_args,
+            ..Config::default()
+        });
+        let empty_state = Arc::new(AppState::new(empty_cfg, "http:engine-id-empty", None));
+        let resp =
+            json_of(handle(Route::Chat, empty_state, Bytes::from(handoff.to_string())).await).await;
+        assert_eq!(
+            resp["kv_transfer_params"]["remote_engine_id"],
+            "http:engine-id-empty"
+        );
+
+        let default_state = vllm_role_state(
+            Role::Prefill,
+            KvConnector::Nixl,
+            None,
+            "http:engine-id-default",
+        );
+        let resp =
+            json_of(handle(Route::Chat, default_state, Bytes::from(handoff.to_string())).await)
+                .await;
+        assert_eq!(
+            resp["kv_transfer_params"]["remote_engine_id"],
+            "http:engine-id-default"
         );
     }
 
