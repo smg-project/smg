@@ -628,5 +628,77 @@ fn muse_spark_one_pass_bf16_pooled_warm_alloc_pins() {
             "only the 4 MiB wire buffer is held after recycling non-RGB8 pair"
         );
         assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after gray");
+
+        // Mixed RGB8 + gray request stays unpooled so 1,100 KiB fits without aborting.
+        let gray_308 = DynamicImage::ImageLuma8(GrayImage::from_fn(308, 308, |x, y| {
+            Luma([((x * 13 + y * 7) & 0xff) as u8])
+        }));
+        let want_mix = {
+            let two = proc
+                .preprocess(&[&one_crop, &gray_308])
+                .expect("mix two-pass");
+            let view = two.encoder_input.view();
+            let mut buf = vec![0x11_u8; view.len() * EncoderDtype::BFloat16.element_size()];
+            view.write_into(EncoderDtype::BFloat16, &mut buf)
+                .expect("write_into");
+            buf
+        };
+        let mix_wire_cap = buffer_pool::allocation_capacity(want_mix.len());
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(mix_wire_cap));
+        let (mix_bytes, mix_held) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _budget = common::counting_alloc::budget_all(1_100 << 10);
+                let out = proc
+                    .preprocess_wire(&[&one_crop, &gray_308], EncoderDtype::BFloat16)
+                    .expect("bf16")
+                    .expect("mixed RGB8+gray must fit 1,100 KiB");
+                drop(_budget);
+                let held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                let bytes = out
+                    .encoder_input
+                    .into_bytes_as(EncoderDtype::BFloat16)
+                    .expect("bf16");
+                (bytes, held)
+            })
+            .join()
+            .expect("mix thread")
+        });
+        assert_eq!(mix_bytes, want_mix, "mixed RGB8+gray bytes match main");
+        assert_eq!(mix_held, 0, "mixed RGB8+gray leaves 0 pooled resize bufs");
+        buffer_pool::recycle(mix_bytes);
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+
+        // Cold 30x13000 resolves kernels BEFORE taking 2 MiB PooledFrame, so 2,200 KiB returns
+        // ReserveRefused instead of aborting inside ResampleKernels::new.
+        let tall = make(30, 13_000, 19);
+        let tall_wire_cap = {
+            let two = proc.preprocess(&[&tall]).expect("tall two-pass");
+            buffer_pool::allocation_capacity(
+                two.encoder_input.view().len() * EncoderDtype::BFloat16.element_size(),
+            )
+        };
+        let _ = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+        buffer_pool::recycle(Vec::with_capacity(tall_wire_cap));
+        let (tall_res, tall_held) = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _budget = common::counting_alloc::budget_all(2_200 << 10);
+                let res = proc
+                    .preprocess_wire(&[&tall], EncoderDtype::BFloat16)
+                    .expect("bf16");
+                drop(_budget);
+                let held = buffer_pool::trim_if_quiet() + buffer_pool::trim_if_quiet();
+                (res, held)
+            })
+            .join()
+            .expect("tall thread")
+        });
+        let tall_err = tall_res.expect_err("cold 30x13000 under 2,200 KiB must return error");
+        assert!(
+            matches!(tall_err, TransformError::ReserveRefused(_)),
+            "cold 30x13000 refusal must be ReserveRefused, got {tall_err:?}"
+        );
+        assert_eq!(tall_held, tall_wire_cap, "wire returned cleanly on refusal");
+        assert_eq!(buffer_pool::trim_if_quiet(), 0, "pool drains after tall");
     }
 }

@@ -42,6 +42,10 @@ thread_local! {
 
     static LARGE_BUDGET: Cell<usize> = const { Cell::new(0) };
 
+    static ALL_HELD: Cell<usize> = const { Cell::new(0) };
+
+    static ALL_BUDGET: Cell<usize> = const { Cell::new(0) };
+
     static RECORDING: Cell<bool> = const { Cell::new(false) };
 
     static RECORDED: Cell<([usize; 32], usize)> = const { Cell::new(([0; 32], 0)) };
@@ -102,6 +106,21 @@ impl Drop for LargeBudget {
     }
 }
 
+pub struct AllBudget(PhantomData<*const ()>);
+
+/// Refuses any allocation on this thread that pushes live bytes since entry above `limit`.
+pub fn budget_all(limit: usize) -> AllBudget {
+    ALL_HELD.set(0);
+    ALL_BUDGET.set(limit);
+    AllBudget(PhantomData)
+}
+
+impl Drop for AllBudget {
+    fn drop(&mut self) {
+        ALL_BUDGET.set(0);
+    }
+}
+
 pub struct Recording(PhantomData<*const ()>);
 
 pub fn record() -> Recording {
@@ -130,6 +149,15 @@ fn refused(size: usize) -> bool {
             }
             recorded.set((sizes, seen + 1));
         });
+    }
+    let over_all = ALL_BUDGET
+        .try_with(|limit| {
+            let cap = limit.get();
+            cap > 0 && ALL_HELD.get().saturating_add(size) > cap
+        })
+        .unwrap_or(false);
+    if over_all {
+        return true;
     }
     if size >= LARGE {
         let over_budget = LARGE_BUDGET
@@ -166,6 +194,14 @@ fn count_own(size: usize) {
 }
 
 fn hold(size: usize, taken: bool) {
+    let _ = ALL_HELD.try_with(|h| {
+        let cur = h.get();
+        h.set(if taken {
+            cur.saturating_add(size)
+        } else {
+            cur.saturating_sub(size)
+        });
+    });
     if size < LARGE {
         return;
     }
