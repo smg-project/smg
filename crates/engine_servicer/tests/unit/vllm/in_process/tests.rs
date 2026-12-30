@@ -890,6 +890,14 @@ impl Drop for AheadRuntime {
     }
 }
 
+fn assert_unbound(relay: &KvEventRelay) {
+    relay.set_load_source(Arc::new(ForeignLoads));
+    assert_eq!(
+        relay.load_for_test(None).map(|load| load.running_requests),
+        Some(99)
+    );
+}
+
 #[tokio::test]
 async fn an_already_started_relay_on_another_runtime_is_refused_and_never_poisons_watchdog() {
     let ahead = AheadRuntime::spawn(Duration::from_secs(10));
@@ -902,7 +910,7 @@ async fn an_already_started_relay_on_another_runtime_is_refused_and_never_poison
     assert!(prestarted.is_started());
     let message = refusal(sockets.config(), Some(Arc::clone(&prestarted)));
     assert!(message.contains("already started"), "{message}");
-    assert!(prestarted.load_for_test(None).is_none());
+    assert_unbound(&prestarted);
 
     let late_started = KvEventRelay::new(relay_cfg());
     let late_sockets = Sockets::new();
@@ -915,10 +923,9 @@ async fn an_already_started_relay_on_another_runtime_is_refused_and_never_poison
         }
         other => panic!("expected InvalidConfig, got {other:?}"),
     }
-    assert!(late_started.load_for_test(None).is_none());
     late_sockets.assert_released();
     publish_until_relayed(&mut publisher, &late_started).await;
-    assert!(late_started.load_for_test(None).is_none());
+    assert_unbound(&late_started);
 
     let failing_cfg = || RelayConfig::for_publisher("inproc://fail", None, "kv", 1);
     let failed_early =
@@ -963,16 +970,27 @@ async fn an_already_started_relay_on_another_runtime_is_refused_and_never_poison
     tokio::time::pause();
     let before = fresh.counts().relayed;
     let batch = golden::bytes(golden::BATCH1);
+    let wall_deadline = std::time::Instant::now() + MOCK_DEADLINE;
     async {
-        let mut turn = 0u32;
-        while fresh.counts().relayed <= before {
+        for turn in 0..1u32 << 26 {
+            if fresh.counts().relayed > before {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < wall_deadline,
+                "relay did not accept seq 1 batch within {MOCK_DEADLINE:?} (relayed={})",
+                fresh.counts().relayed
+            );
             if turn.is_multiple_of(64) {
                 let frame = golden::frame(b"kv", 1, &batch);
                 publisher.send(frame).await.expect("publish seq 1");
             }
-            turn = turn.wrapping_add(1);
             tokio::task::yield_now().await;
         }
+        panic!(
+            "relay did not accept seq 1 batch within retry bound (relayed={})",
+            fresh.counts().relayed
+        );
     }
     .bounded()
     .await;
@@ -989,6 +1007,42 @@ async fn an_already_started_relay_on_another_runtime_is_refused_and_never_poison
     drop((stream, client, engine_in, engine_out));
     served.stop_clean().await;
     drop((prestarted, late_started, fresh, publisher, ahead));
+}
+
+#[tokio::test]
+async fn a_used_relay_whose_runtime_was_dropped_is_refused() {
+    let sockets = Sockets::new();
+    let (mut publisher, endpoint) = bound_publisher(&sockets.path("kv")).await;
+    let relay_cfg = || RelayConfig::for_publisher(&endpoint, None, "kv", 1);
+
+    let used_early = KvEventRelay::new(relay_cfg());
+    let used_late = KvEventRelay::new(relay_cfg());
+    let late_sockets = Sockets::new();
+    let late_servicer = late_sockets.servicer_with(&used_late);
+
+    let runtime_a = AheadRuntime::spawn(Duration::from_secs(10));
+    runtime_a.start_relay(&used_early).await;
+    runtime_a.start_relay(&used_late).await;
+    publish_until_relayed(&mut publisher, &used_early).await;
+    publish_until_relayed(&mut publisher, &used_late).await;
+    assert!(used_early.counts().relayed >= 1);
+    assert!(used_late.counts().relayed >= 1);
+    drop(runtime_a);
+
+    assert!(used_early.is_started());
+    let message = refusal(sockets.config(), Some(Arc::clone(&used_early)));
+    assert!(message.contains("already started"), "{message}");
+    assert_unbound(&used_early);
+
+    assert!(used_late.is_started());
+    match serve(late_servicer).stop(Duration::ZERO).await {
+        Err(ServicerError::InvalidConfig(message)) => {
+            assert!(message.contains("already started"), "{message}");
+        }
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
+    late_sockets.assert_released();
+    assert_unbound(&used_late);
 }
 
 #[tokio::test]
@@ -1849,4 +1903,79 @@ fn a_stop_awaits_an_in_flight_stale_ipc_unlink_or_times_out() {
             }
         });
     }
+}
+
+#[test]
+fn an_aborted_stale_ipc_unlink_failure_is_logged_with_path_and_error() {
+    struct DirModeGuard(PathBuf);
+    impl Drop for DirModeGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, PermissionsExt::from_mode(0o700));
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sockets_dir = dir.path().join("sockets");
+        std::fs::create_dir(&sockets_dir).expect("sockets dir");
+        let stale_in = sockets_dir.join("engine-in.sock");
+        let probe = sockets_dir.join("probe");
+        std::fs::write(&probe, b"").expect("probe file");
+        drop(UnixListener::bind(&stale_in).expect("bind stale socket"));
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = std_mpsc::channel::<()>();
+        let servicer = VllmInProcessServicer::new(config_in(&sockets_dir), None)
+            .expect("servicer")
+            .with_removal_hook_for_test(move || {
+                tokio::task::spawn_blocking(move || {
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv_timeout(MOCK_DEADLINE);
+                });
+            });
+        let served = serve(servicer);
+        entered_rx.bounded().await.expect("removal hook entered");
+        assert!(stale_in.exists());
+
+        let _restore = DirModeGuard(sockets_dir.clone());
+        std::fs::set_permissions(&sockets_dir, PermissionsExt::from_mode(0o500))
+            .expect("read-only dir");
+        let expected_err = match std::fs::remove_file(&probe) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                Some(error.to_string())
+            }
+            Ok(()) => {
+                std::fs::set_permissions(&sockets_dir, PermissionsExt::from_mode(0o700))
+                    .expect("restore dir");
+                let moved = dir.path().join("moved");
+                std::fs::rename(&sockets_dir, &moved).expect("move dir");
+                std::fs::write(&sockets_dir, b"").expect("file in dir place");
+                None
+            }
+            Err(error) => panic!("unexpected probe error: {error}"),
+        };
+
+        let (logs, _subscriber) = thread_logs(tracing::Level::WARN);
+        let _ = served.stop.send(Duration::ZERO);
+        until("the state is released", || served.state.strong_count() == 0).await;
+        tokio::task::yield_now().await;
+        assert!(!served.server.is_finished());
+
+        drop(release_tx);
+        let stopped = served.server.bounded().await.expect("the server's task");
+        stopped.expect("failed stale unlink of an unowned socket does not time out stop");
+
+        let lines = logs.lines_containing("stale IPC unlink failed");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(text(&stale_in)), "{}", lines[0]);
+        if let Some(expected) = &expected_err {
+            assert!(lines[0].contains(expected), "{}", lines[0]);
+            assert!(stale_in.exists());
+        }
+    });
 }

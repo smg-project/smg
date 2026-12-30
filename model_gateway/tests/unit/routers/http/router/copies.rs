@@ -2,7 +2,10 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 
 use axum::http::header::CONTENT_LENGTH;
@@ -16,6 +19,7 @@ use smg_grand_central::{
 use smg_worker::{
     connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
     health::{circuit_breaker::CircuitBreakerConfig, resilience::ResolvedResilience},
+    identity::basic::RequestCompletionSink,
     inference_pool::InferencePoolKey,
     test_support::no_health_check,
 };
@@ -29,7 +33,10 @@ use crate::{
     config::{types::PolicyConfig, RouterConfig},
     observability::metrics::test_support::render_with_recorder,
     routers::{
-        common::copies::tests::{free, hold},
+        common::{
+            bench_support::thread_allocated_bytes,
+            copies::tests::{free, hold},
+        },
         grpc::backend_client::BasicWorkerBuilder,
     },
     server::{http_client_builder, ServerConfig},
@@ -49,6 +56,16 @@ enum Does {
     NeverEnds,
     /// Answers 500 once `Stub::gate` is notified.
     FailsLate,
+    /// Streams a clean SSE answer once `Stub::gate` is notified.
+    AnswersWhenReleased,
+    /// Answers a non-streamed 200 JSON body.
+    AnswersJson,
+    /// Answers a non-streamed 200 JSON body with a top-level `error` object.
+    AnswersJsonError,
+    /// Answers a non-streamed 200 JSON body with `finish_reason: "abort"`.
+    AnswersJsonAbort,
+    /// Sends a 200 JSON head with one chunk and never finishes the body.
+    StallsJsonBody,
 }
 
 /// A worker, what it was sent, and how its answers ended.
@@ -103,6 +120,49 @@ async fn stub(does: Does) -> Stub {
                     Does::FailsLate => {
                         release.notified().await;
                         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                    }
+                    Does::AnswersWhenReleased => {
+                        release.notified().await;
+                        let end = stream::once(async move {
+                            ends.fetch_add(1, Ordering::SeqCst);
+                            Ok(Bytes::from_static(b"data: [DONE]\n\n"))
+                        });
+                        Body::from_stream(pieces(2).chain(end))
+                    }
+                    Does::AnswersJson => {
+                        return (
+                            [(CONTENT_TYPE, "application/json")],
+                            r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                        )
+                            .into_response();
+                    }
+                    Does::AnswersJsonError => {
+                        return (
+                            [(CONTENT_TYPE, "application/json")],
+                            r#"{"error":{"message":"boom"}}"#,
+                        )
+                            .into_response();
+                    }
+                    Does::AnswersJsonAbort => {
+                        return (
+                            [(CONTENT_TYPE, "application/json")],
+                            r#"{"choices":[{"message":{"content":"x"},"finish_reason":"abort"}]}"#,
+                        )
+                            .into_response();
+                    }
+                    Does::StallsJsonBody => {
+                        let first = stream::once(async {
+                            Ok::<_, std::io::Error>(Bytes::from_static(b"{\"choices\":"))
+                        });
+                        let stall = stream::once(async move {
+                            let _gone = gone;
+                            std::future::pending().await
+                        });
+                        return (
+                            [(CONTENT_TYPE, "application/json")],
+                            Body::from_stream(first.chain(stall)),
+                        )
+                            .into_response();
                     }
                     Does::NeverAnswers => {
                         let _gone = gone;
@@ -439,22 +499,148 @@ fn a_copy_counts_its_headers_and_its_request_id_as_held() {
     }
 }
 
+fn mirror_rows(page: &str, family: &str) -> Vec<String> {
+    let mut rows: Vec<String> = page
+        .lines()
+        .filter(|row| row.starts_with(family))
+        .map(str::to_owned)
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+fn mirror_answer(side: &str, outcome: &str, count: u32) -> String {
+    format!(
+        r#"smg_mirror_answers_total{{model="m",binding="0",side="{side}",outcome="{outcome}"}} {count}"#
+    )
+}
+
+fn mirror_count(family: &str, side: &str, count: u32) -> String {
+    format!(r#"{family}_count{{model="m",binding="0",side="{side}"}} {count}"#)
+}
+
 #[test]
-fn a_copys_answer_is_read_to_its_end_after_the_client_left() {
+fn a_copy_is_cut_when_the_client_leaves() {
+    let urls = parking_lot::Mutex::new(String::new());
     let page = page_of(async {
-        let (live, trial) = (stub(Does::NeverEnds).await, stub(Does::Answers).await);
+        let (live, trial) = (stub(Does::NeverEnds).await, stub(Does::NeverEnds).await);
+        *urls.lock() = trial.url.clone();
         let router = two_sets(&live, &trial.url);
         let mut body = chat(&router, &HeaderMap::new()).await.into_body();
         body.frame()
             .await
             .expect("a frame")
             .expect("the first piece");
+        until("the copy is sent", || trial.seen() == 1).await;
         drop(body);
-        until("the live worker is let go", || {
-            live.closed.load(Ordering::SeqCst) == 1
+        until("both workers are let go", || {
+            live.closed.load(Ordering::SeqCst) == 1 && trial.closed.load(Ordering::SeqCst) == 1
         })
         .await;
-        until("the copy reached its end", || {
+        until("the copy holds nothing", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    let trial_url = urls.into_inner();
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "cut", 1),
+            mirror_answer("shadow", "cut", 1)
+        ]
+    );
+    assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
+    assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+    assert!(
+        !page.contains(&format!(
+            "smg_worker_cb_outcomes_total{{worker=\"{trial_url}\""
+        )),
+        "a client cut must not move the trial worker's breaker:\n{page}"
+    );
+}
+
+#[test]
+fn a_copy_is_cut_when_the_client_leaves_before_the_live_head() {
+    for (stream, does) in [(true, Does::NeverAnswers), (false, Does::StallsJsonBody)] {
+        let urls = parking_lot::Mutex::new((String::new(), String::new()));
+        let page = page_of(async {
+            let (live, trial) = (stub(does).await, stub(does).await);
+            *urls.lock() = (live.url.clone(), trial.url.clone());
+            let router = two_sets(&live, &trial.url);
+            let req: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m",
+                "stream": stream,
+                "messages": [{ "role": "user", "content": "hello" }],
+            }))
+            .expect("a chat request");
+            let t = tenant();
+            {
+                let live_req = router.route_chat(None, &t, Arc::new(req), "m");
+                tokio::pin!(live_req);
+                tokio::select! {
+                    _ = &mut live_req => panic!("stalled worker must not finish"),
+                    () = until("both requests reached workers", || live.seen() == 1 && trial.seen() == 1) => {}
+                }
+            }
+            until("both workers are closed", || {
+                live.closed.load(Ordering::SeqCst) == 1 && trial.closed.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            until("the copy holds nothing", || {
+                free(copies_of(&router)) == (1024, 64 << 20)
+            })
+            .await;
+        });
+        let (live_url, trial_url) = urls.into_inner();
+        assert!(dropped(&page).is_empty(), "{does:?}:\n{page}");
+        let expected = if stream {
+            vec![
+                mirror_answer("live", "cut", 1),
+                mirror_answer("shadow", "cut", 1),
+            ]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            mirror_rows(&page, "smg_mirror_answers_total{"),
+            expected,
+            "{does:?}"
+        );
+        assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+        for url in [&live_url, &trial_url] {
+            assert!(
+                !page.contains(&format!("smg_worker_cb_outcomes_total{{worker=\"{url}\"")),
+                "{does:?}: a client cut must not move {url}'s breaker:\n{page}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_copy_finishes_after_the_live_answer_ends_normally() {
+    let page = page_of(async {
+        let (live, trial) = (
+            stub(Does::Answers).await,
+            stub(Does::AnswersWhenReleased).await,
+        );
+        let router = two_sets(&live, &trial.url);
+        assert_eq!(
+            answered(&router, &HeaderMap::new()).await,
+            (StatusCode::OK, whole())
+        );
+        until("the copy is waiting on the trial worker", || {
+            trial.seen() == 1
+        })
+        .await;
+        assert_eq!(
+            free(copies_of(&router)).0,
+            1023,
+            "normal live end must not cut the copy"
+        );
+        trial.gate.notify_one();
+        until("the copy finished", || {
             trial.finished.load(Ordering::SeqCst) == 1
         })
         .await;
@@ -464,6 +650,437 @@ fn a_copys_answer_is_read_to_its_end_after_the_client_left() {
         .await;
     });
     assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "ok", 1)
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
+        [
+            mirror_count("smg_mirror_first_token_seconds", "live", 1),
+            mirror_count("smg_mirror_first_token_seconds", "shadow", 1),
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [
+            mirror_count("smg_mirror_duration_seconds", "live", 1),
+            mirror_count("smg_mirror_duration_seconds", "shadow", 1),
+        ]
+    );
+}
+
+#[test]
+fn both_sides_record_outcomes_and_times_for_sent_copies_only() {
+    // Streamed ok vs trial 503 error.
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Refuses).await);
+        let router = two_sets(&live, &trial.url);
+        assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+        until("copy ended", || free(copies_of(&router)).0 == 1024).await;
+    });
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "error", 1)
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_first_token_seconds_count{"),
+        [mirror_count("smg_mirror_first_token_seconds", "live", 1)]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "live", 1)]
+    );
+
+    // Empty trial set (`no_worker`): copy is never sent, so neither side records in mirror figures.
+    let page = page_of(async {
+        let live = stub(Does::Answers).await;
+        let router = router_under(&document(), vec![worker(&live.url, "live")]);
+        assert_eq!(answered(&router, &HeaderMap::new()).await.0, StatusCode::OK);
+        until("copy dropped", || free(copies_of(&router)).0 == 1024).await;
+    });
+    assert_eq!(dropped(&page), [dropped_as("no_worker", 1)]);
+    assert!(
+        mirror_rows(&page, "smg_mirror_answers_total{").is_empty(),
+        "{page}"
+    );
+    assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+
+    // Live 503 error on first send while trial answers cleanly.
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Refuses).await, stub(Does::Answers).await);
+        let mut router = two_sets(&live, &trial.url);
+        router.retry_config.max_retries = 1;
+        assert_eq!(
+            chat(&router, &HeaderMap::new()).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        until("copy ended", || trial.finished.load(Ordering::SeqCst) == 1).await;
+        until("copy freed", || free(copies_of(&router)).0 == 1024).await;
+    });
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "error", 1),
+            mirror_answer("shadow", "ok", 1)
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "shadow", 1)]
+    );
+}
+
+#[test]
+fn a_fast_copy_still_counts_cut_when_the_live_client_leaves_later() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::NeverEnds).await, stub(Does::Answers).await);
+        let router = two_sets(&live, &trial.url);
+        let mut body = chat(&router, &HeaderMap::new()).await.into_body();
+        body.frame()
+            .await
+            .expect("a frame")
+            .expect("the first piece");
+        until("the fast copy finished and freed its slot", || {
+            trial.finished.load(Ordering::SeqCst) == 1
+                && free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        drop(body);
+        until("live worker closed", || {
+            live.closed.load(Ordering::SeqCst) == 1
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "cut", 1),
+            mirror_answer("shadow", "cut", 1)
+        ]
+    );
+    assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
+    assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+}
+
+#[test]
+fn a_collected_json_failure_does_not_bias_the_comparison() {
+    // Non-streamed (collected) requests are copied and drained without buffering, and neither side
+    // records in the comparison series so identical 200 in-body failures cannot score differently.
+    for (live_does, trial_does) in [
+        (Does::AnswersJson, Does::AnswersJson),
+        (Does::AnswersJsonError, Does::AnswersJsonError),
+        (Does::AnswersJsonAbort, Does::AnswersJsonAbort),
+        (Does::AnswersJson, Does::Refuses),
+    ] {
+        let page = page_of(async {
+            let (live, trial) = (stub(live_does).await, stub(trial_does).await);
+            let router = two_sets(&live, &trial.url);
+            let req: ChatCompletionRequest = serde_json::from_value(json!({
+                "model": "m",
+                "stream": false,
+                "messages": [{ "role": "user", "content": "hello" }],
+            }))
+            .expect("a chat request");
+            let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            until("copy ended", || {
+                free(copies_of(&router)) == (1024, 64 << 20)
+            })
+            .await;
+            assert_eq!((live.seen(), trial.seen()), (1, 1));
+        });
+        assert!(
+            dropped(&page).is_empty(),
+            "{live_does:?}/{trial_does:?}:\n{page}"
+        );
+        assert!(
+            mirror_rows(&page, "smg_mirror_answers_total{").is_empty(),
+            "{live_does:?}/{trial_does:?}:\n{page}"
+        );
+        assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+        assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
+    }
+}
+
+fn current_thread_retained() -> Option<u64> {
+    let allocated = thread_allocated_bytes()?;
+    #[cfg(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    ))]
+    {
+        use tikv_jemalloc_ctl::thread::deallocatedp;
+
+        let freed = deallocatedp::read().ok()?.get();
+        Some(allocated.saturating_sub(freed))
+    }
+    #[cfg(not(all(
+        feature = "jemalloc-stats",
+        not(target_env = "msvc"),
+        not(target_env = "musl")
+    )))]
+    {
+        let _ = allocated;
+        None
+    }
+}
+
+struct GatedCollectedServer {
+    url: String,
+    paused: Arc<AtomicBool>,
+    release: Option<mpsc::Sender<()>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GatedCollectedServer {
+    /// Serves one collected 200 JSON body on its own OS thread, writing `prefix` first and pausing
+    /// before `suffix` until `release()` is called. Accept and pause waits are bounded so a
+    /// dropped copy never hangs the test.
+    fn start(prefix: Vec<u8>, suffix: Vec<u8>) -> Self {
+        use std::io::{ErrorKind, Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+        listener.set_nonblocking(true).expect("nonblocking accept");
+        let address = listener.local_addr().expect("its address");
+        let (paused, stop) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (release_tx, release_rx) = mpsc::channel();
+        let (paused_c, stop_c) = (Arc::clone(&paused), Arc::clone(&stop));
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut stream = loop {
+                if stop_c.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    return;
+                }
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => return,
+                }
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                prefix.len() + suffix.len()
+            );
+            if stream.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            for chunk in prefix.chunks(16 << 10) {
+                if stream.write_all(chunk).is_err() {
+                    return;
+                }
+            }
+            paused_c.store(true, Ordering::SeqCst);
+            if release_rx.recv_timeout(Duration::from_secs(5)).is_ok() {
+                let _ = stream.write_all(&suffix);
+            }
+        });
+        Self {
+            url: format!("http://{address}"),
+            paused,
+            release: Some(release_tx),
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for GatedCollectedServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.release.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn a_large_collected_answer_holds_no_whole_body_in_memory() {
+    // An 8 MiB collected 200 JSON answer is drained chunk by chunk with bounded retained memory
+    // while pending, and draws nothing from `copies.bytes`.
+    let mut prefix = Vec::with_capacity(8 << 20);
+    prefix.extend_from_slice(br#"{"choices":[{"message":{"content":""#);
+    prefix.resize(8 << 20, b'a');
+    let suffix = br#""},"finish_reason":"abort"}]}"#.to_vec();
+
+    // Measure live retained bytes on the copy's thread while the final chunk is still gated.
+    let mut server = GatedCollectedServer::start(prefix.clone(), suffix.clone());
+    let retained = parking_lot::Mutex::new(None);
+    let page = page_of(async {
+        let live = stub(Does::AnswersJson).await;
+        let router = two_sets(&live, &server.url);
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .expect("a chat request");
+        let before = current_thread_retained();
+        let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        until("server wrote the 8 MiB prefix and paused", || {
+            server.paused.load(Ordering::SeqCst)
+        })
+        .await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let during = current_thread_retained();
+        *retained.lock() = before.zip(during).map(|(b, d)| d.saturating_sub(b));
+        server.release();
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    if let Some(bytes) = retained.into_inner() {
+        assert!(
+            bytes < 2 << 20,
+            "draining an 8 MiB collected shadow answer must not retain the body ({bytes} B live)"
+        );
+    }
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+    drop(server);
+
+    // Tight budget (only 32 KiB free): draining an 8 MiB collected answer draws no permits.
+    let mut server = GatedCollectedServer::start(prefix, suffix);
+    let page = page_of(async {
+        let live = stub(Does::AnswersJson).await;
+        let router = two_sets(&live, &server.url);
+        let copies = copies_of(&router);
+        let held = hold(copies, 0, (64 << 20) - (32 << 10));
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .expect("a chat request");
+        let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        until("server paused before tail", || {
+            server.paused.load(Ordering::SeqCst)
+        })
+        .await;
+        server.release();
+        until("copy freed", || free(copies).0 == 1024).await;
+        drop(held);
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+    drop(server);
+
+    // Smaller marked JSON batch: cumulative allocation through completion stays bounded too, so
+    // transient per-answer parsing cannot hide behind a pre-tail retained-bytes snapshot.
+    let mut marked = String::with_capacity((1 << 20) + 64);
+    marked.push_str(r#"[{"error":"x"}"#);
+    for _ in 0..340_000 {
+        marked.push_str(",{}");
+    }
+    marked.push(']');
+    let mut server = GatedCollectedServer::start(marked.into_bytes(), Vec::new());
+    server.release();
+    let allocated = parking_lot::Mutex::new(None);
+    let page = page_of(async {
+        let live = stub(Does::AnswersJson).await;
+        let router = two_sets(&live, &server.url);
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .expect("a chat request");
+        let before = thread_allocated_bytes();
+        let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        let after = thread_allocated_bytes();
+        *allocated.lock() = before.zip(after).map(|(b, a)| a.saturating_sub(b));
+    });
+    if let Some(bytes) = allocated.into_inner() {
+        assert!(
+            bytes < 16 << 20,
+            "draining a 1 MiB marked batch must not transiently parse it ({bytes} B allocated)"
+        );
+    }
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+    drop(server);
+}
+
+#[derive(Debug, Default)]
+struct CompletionSpy(AtomicUsize);
+
+impl RequestCompletionSink for CompletionSpy {
+    fn request_completed(&self, _worker: &dyn Worker) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
+    let trial_url = parking_lot::Mutex::new(String::new());
+    let spy = Arc::new(CompletionSpy::default());
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        *trial_url.lock() = trial.url.clone();
+        let router = two_sets(&live, &trial.url);
+        let trial_w = router
+            .worker_registry
+            .get_by_url(&trial.url)
+            .expect("the trial worker");
+        trial_w.set_completion_sink(Some(Arc::clone(&spy) as Arc<dyn RequestCompletionSink>));
+        let (copies, policies) = (copies_of(&router), &router.policy_registry);
+        let mut live_guard = None;
+        copies.send(0, 2, policies, &mut live_guard, || Some(copy_for("m")));
+        // Cancel before the spawned copy task polls `select!`.
+        drop(live_guard);
+        until("copy released", || free(copies) == (1024, 64 << 20)).await;
+        assert_eq!(trial.seen(), 0);
+    });
+    let trial_url = trial_url.into_inner();
+    assert_eq!(
+        spy.0.load(Ordering::SeqCst),
+        0,
+        "an unsent copy must not acquire or release a worker load guard"
+    );
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+    assert!(
+        page.contains(&format!(
+            "smg_worker_requests_total{{worker=\"{trial_url}\",model=\"m\"}} 0"
+        )),
+        "an unsent copy must not increment smg_worker_requests_total:\n{page}"
+    );
 }
 
 fn copy_for(model: &str) -> RequestCopy {
@@ -475,6 +1092,8 @@ fn copy_for(model: &str) -> RequestCopy {
         routing: RoutingDerivatives::default(),
         rid: None,
         stated: placement::Stated::nothing(),
+        is_stream: true,
+        hides_first_token: false,
     }
 }
 
@@ -487,14 +1106,17 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         let workers = &router.worker_registry;
 
         // The copy's task has not run yet when its worker moves.
-        copies.send(0, 2, policies, || Some(copy_for("m")));
+        let mut first = None;
+        copies.send(0, 2, policies, &mut first, || Some(copy_for("m")));
         workers.register_or_replace(Arc::new(worker(&trial.url, "live")));
         until("the copy is dropped", || free(copies).0 == 1024).await;
         assert_eq!(trial.seen(), 0);
+        drop(first);
 
         // It runs when its worker moves.
         workers.register_or_replace(Arc::new(worker(&trial.url, "trial")));
-        copies.send(0, 2, policies, || Some(copy_for("m")));
+        let mut second = None;
+        copies.send(0, 2, policies, &mut second, || Some(copy_for("m")));
         until("the copy is sent", || trial.seen() == 1).await;
         workers.register_or_replace(Arc::new(worker(&trial.url, "live")));
         until("its connection is closed", || {
@@ -502,6 +1124,7 @@ fn no_copy_goes_to_a_worker_that_has_moved_to_the_live_side() {
         })
         .await;
         assert_eq!(free(copies), (1024, 64 << 20));
+        drop(second);
     });
     let mut rows = dropped(&page);
     rows.sort_unstable();
@@ -855,8 +1478,10 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
         let router = two_sets(&live, &head_first().await);
         let (copies, policies) = (copies_of(&router), &router.policy_registry);
         let held = Arc::<AtomicUsize>::default();
+        let mut live_guards = Vec::new();
         for _ in 0..4 {
-            copies.send(0, EACH, policies, || {
+            let mut slot = None;
+            copies.send(0, EACH, policies, &mut slot, || {
                 held.fetch_add(EACH, Ordering::SeqCst);
                 let body = Bytes::from_owner(Counted(vec![b'a'; EACH], Arc::clone(&held)));
                 Some(RequestCopy {
@@ -864,6 +1489,7 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
                     ..copy_for("m")
                 })
             });
+            live_guards.push(slot);
             tokio::time::sleep(Duration::from_millis(100)).await;
             let counted = (64 << 20) - free(copies).1;
             assert_eq!(
@@ -873,6 +1499,7 @@ fn a_body_counts_as_held_until_its_connection_lets_go_of_it() {
             );
         }
         assert_eq!(held.load(Ordering::SeqCst), 2 * EACH);
+        drop(live_guards);
     });
     assert_eq!(dropped(&page), [dropped_as("too_many_bytes", 2)]);
 }
@@ -933,7 +1560,12 @@ fn rows_of_the_live_side(document: &PolicySpec) -> Vec<String> {
     let [live, trial] = urls.into_inner();
     let timed = |row: &str| row.contains("_sum") || row.contains("_bucket");
     let rows = page.lines().filter(|row| {
-        !row.starts_with('#') && !row.contains(&trial) && !row.contains("quantile") && !timed(row)
+        !row.is_empty()
+            && !row.starts_with('#')
+            && !row.starts_with("smg_mirror_")
+            && !row.contains(&trial)
+            && !row.contains("quantile")
+            && !timed(row)
     });
     let mut rows: Vec<_> = rows.map(|row| row.replace(&live, "LIVE")).collect();
     rows.sort_unstable();
@@ -1001,16 +1633,15 @@ fn an_answer_after_its_worker_turned_live_moves_no_breaker() {
         let made = |lane| built(&trial.url, lane).circuit_breaker_config(one_failure_opens());
         let workers = vec![worker(&live.url, "live"), made("trial").build()];
         let router = router_under(&document(), workers);
-        assert_eq!(
-            chat(&router, &HeaderMap::new()).await.status(),
-            StatusCode::OK
-        );
+        let live_answer = chat(&router, &HeaderMap::new()).await;
+        assert_eq!(live_answer.status(), StatusCode::OK);
         until("the copy is sent", || trial.seen() == 1).await;
         // Replace before releasing the trial's 500, ahead of the registry watch's next tick.
         let workers = &router.worker_registry;
         workers.register_or_replace(Arc::new(made("live").build()));
         trial.gate.notify_one();
         until("the copy has ended", || free(copies_of(&router)).0 == 1024).await;
+        drop(live_answer);
         let now = workers.get_by_url(&trial.url).expect("the worker");
         assert!(now.is_available(), "the copy's failure is no live worker's");
     });

@@ -6,14 +6,14 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 
 #[cfg(any(test, feature = "test-util"))]
-pub type RemovalObserver = Arc<dyn Fn(&str, oneshot::Receiver<()>) + Send + Sync>;
+pub type RemovalObserver = Arc<dyn Fn(&str, oneshot::Receiver<std::io::Result<()>>) + Send + Sync>;
 
 #[cfg(any(test, feature = "test-util"))]
 tokio::task_local! {
     static REMOVAL_OBSERVER: RemovalObserver;
 }
 
-/// Run `fut`, handing each stale IPC socket removal's path and completion signal to `observer`.
+/// Run `fut`, handing each stale IPC socket removal's path and completion outcome to `observer`.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn with_removal_observer<F: std::future::Future>(
     observer: RemovalObserver,
@@ -291,10 +291,21 @@ async fn remove_stale_file(path: &str, expected: (u64, u64)) -> std::io::Result<
         done_tx
     });
     tokio::task::spawn_blocking(move || {
-        let result = remove_matching_socket(&owned, expected);
+        let result = match remove_matching_socket(&owned, expected) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
+                tracing::warn!(path = %owned, %error, "failed to remove stale ipc socket");
+                Err(error)
+            }
+        };
         #[cfg(any(test, feature = "test-util"))]
         if let Some(done_tx) = done_tx {
-            let _ = done_tx.send(());
+            let outcome = match &result {
+                Ok(()) => Ok(()),
+                Err(error) => Err(std::io::Error::new(error.kind(), error.to_string())),
+            };
+            let _ = done_tx.send(outcome);
         }
         result
     })
@@ -321,11 +332,9 @@ pub(crate) async fn unlink_stale_socket(address: &str) -> Result<(), String> {
             }
             let expected = (meta.dev(), meta.ino());
             tracing::info!("Removing stale ipc socket {path} from a previous gateway run");
-            match remove_stale_file(path, expected).await {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!("failed to remove stale ipc socket {path}: {e}")),
-            }
+            remove_stale_file(path, expected)
+                .await
+                .map_err(|e| format!("failed to remove stale ipc socket {path}: {e}"))
         }
     }
 }
@@ -522,7 +531,8 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), done)
                 .await
                 .expect("pending unlink completed")
-                .expect("unlink sender");
+                .expect("unlink sender")
+                .expect("stale socket removed");
             assert!(!sock_path.exists());
 
             drop(UnixListener::bind(&sock_path).unwrap());
@@ -532,7 +542,7 @@ mod tests {
             assert!(!sock_path.exists());
             let (observed_path, done) = observed_rx.recv().await.expect("second observed removal");
             assert_eq!(observed_path, sock_path.to_str().unwrap());
-            assert!(done.await.is_ok());
+            assert!(done.await.expect("unlink sender").is_ok());
         });
     }
 
@@ -620,7 +630,8 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(5), done)
                     .await
                     .expect("pending unlink completed")
-                    .expect("unlink sender");
+                    .expect("unlink sender")
+                    .expect("replaced path skipped cleanly");
                 if let Some(task) = pending_task {
                     tokio::time::timeout(Duration::from_secs(5), task)
                         .await
@@ -651,10 +662,12 @@ mod tests {
             drop(UnixListener::bind(&sock_path).unwrap());
             let addr = format!("ipc://{}", sock_path.display());
 
+            let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
             let (entered_tx, entered_rx) = oneshot::channel::<()>();
             let (release_tx, release_rx) = std_mpsc::channel::<()>();
             let gate = Mutex::new(Some((entered_tx, release_rx)));
-            let observer: RemovalObserver = Arc::new(move |_path, _done| {
+            let observer: RemovalObserver = Arc::new(move |path, done| {
+                let _ = observed_tx.send((path.to_owned(), done));
                 if let Some((entered, release)) = gate.lock().unwrap().take() {
                     tokio::task::spawn_blocking(move || {
                         let _ = entered.send(());
@@ -672,13 +685,133 @@ mod tests {
                 .expect("blocking gate entered")
                 .expect("gate sender");
             std::fs::remove_file(&sock_path).unwrap();
+            let (observed_path, done) = observed_rx.recv().await.expect("observed removal");
+            assert_eq!(observed_path, sock_path.to_str().unwrap());
             drop(release_tx);
+            tokio::time::timeout(Duration::from_secs(5), done)
+                .await
+                .expect("vanished unlink outcome")
+                .expect("unlink sender")
+                .expect("vanished path treated as removed");
             tokio::time::timeout(Duration::from_secs(5), task)
                 .await
                 .expect("vanished unlink finished")
                 .expect("join")
                 .expect("vanished path is already free");
         });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aborted_stale_socket_unlink_propagates_permission_denied() {
+        use std::{
+            os::unix::{fs::PermissionsExt, net::UnixListener},
+            path::PathBuf,
+            sync::{mpsc as std_mpsc, Mutex},
+            time::Duration,
+        };
+
+        use tokio::sync::mpsc;
+
+        struct DirModeGuard(PathBuf);
+        impl Drop for DirModeGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        for abort_caller in [true, false] {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .expect("runtime");
+            rt.block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let sockets_dir = dir.path().join("sockets");
+                std::fs::create_dir(&sockets_dir).unwrap();
+                let sock_path = sockets_dir.join("blocked.sock");
+                let probe = sockets_dir.join("probe");
+                std::fs::write(&probe, b"").unwrap();
+                drop(UnixListener::bind(&sock_path).unwrap());
+                let addr = format!("ipc://{}", sock_path.display());
+
+                let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+                let (entered_tx, entered_rx) = oneshot::channel::<()>();
+                let (release_tx, release_rx) = std_mpsc::channel::<()>();
+                let gate = Mutex::new(Some((entered_tx, release_rx)));
+                let observer: RemovalObserver = Arc::new(move |path, done| {
+                    let _ = observed_tx.send((path.to_owned(), done));
+                    if let Some((entered, release)) = gate.lock().unwrap().take() {
+                        tokio::task::spawn_blocking(move || {
+                            let _ = entered.send(());
+                            let _ = release.recv_timeout(Duration::from_secs(5));
+                        });
+                    }
+                });
+
+                let addr_task = addr.clone();
+                #[expect(clippy::disallowed_methods, reason = "awaited or aborted in test")]
+                let task = tokio::spawn(with_removal_observer(observer, async move {
+                    unlink_stale_socket(&addr_task).await
+                }));
+                tokio::time::timeout(Duration::from_secs(5), entered_rx)
+                    .await
+                    .expect("blocking gate entered")
+                    .expect("gate sender");
+
+                let pending_task = if abort_caller {
+                    task.abort();
+                    assert!(task.await.expect_err("aborted unlink").is_cancelled());
+                    None
+                } else {
+                    Some(task)
+                };
+
+                let _restore = DirModeGuard(sockets_dir.clone());
+                std::fs::set_permissions(&sockets_dir, std::fs::Permissions::from_mode(0o500))
+                    .unwrap();
+                let enforced_eacces = match std::fs::remove_file(&probe) {
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => true,
+                    Ok(()) => {
+                        std::fs::set_permissions(
+                            &sockets_dir,
+                            std::fs::Permissions::from_mode(0o700),
+                        )
+                        .unwrap();
+                        let moved = dir.path().join("moved");
+                        std::fs::rename(&sockets_dir, &moved).unwrap();
+                        std::fs::write(&sockets_dir, b"").unwrap();
+                        false
+                    }
+                    Err(error) => panic!("unexpected probe error: {error}"),
+                };
+
+                let (observed_path, done) = observed_rx.recv().await.expect("observed removal");
+                assert_eq!(observed_path, sock_path.to_str().unwrap());
+
+                drop(release_tx);
+                let error = tokio::time::timeout(Duration::from_secs(5), done)
+                    .await
+                    .expect("pending unlink completed")
+                    .expect("unlink sender")
+                    .expect_err("unlink failure propagated");
+                if enforced_eacces {
+                    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert!(sock_path.exists());
+                } else {
+                    assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+                }
+                if let Some(task) = pending_task {
+                    let message = tokio::time::timeout(Duration::from_secs(5), task)
+                        .await
+                        .expect("unlink task finished")
+                        .expect("join")
+                        .expect_err("unlink failed");
+                    assert!(message.contains(sock_path.to_str().unwrap()), "{message}");
+                }
+            });
+        }
     }
 
     #[test]

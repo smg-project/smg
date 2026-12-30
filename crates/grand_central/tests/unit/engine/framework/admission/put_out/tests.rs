@@ -3,6 +3,14 @@ use std::{cell::Cell, sync::atomic::AtomicBool, task::Wake};
 use super::*;
 use crate::engine::framework::admission::BandTerms;
 
+impl LoadLimits {
+    pub(crate) fn listed_locked(&self) -> bool {
+        self.outs
+            .as_deref()
+            .is_some_and(|list| list.shards.iter().any(|shard| shard.listed.is_locked()))
+    }
+}
+
 fn entry(lowest: i32, highest: i32) -> BandTerms {
     BandTerms {
         bands: (lowest, highest),

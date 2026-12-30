@@ -125,6 +125,7 @@ struct GatedScheduler {
     fail_behind_last: Option<u32>,
     fail_after: Option<Duration>,
     call_gate: Option<Arc<AtomicBool>>,
+    call_barrier: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
     started: Arc<AtomicUsize>,
     fail_constraint: bool,
     fail_engine_report: bool,
@@ -282,6 +283,10 @@ impl TokenSpeedScheduler for GatedScheduler {
         if let Some(wait) = self.fail_after {
             tokio::time::sleep(wait).await;
             return Err(Status::unavailable("release-test induced late failure"));
+        }
+        if let Some((arrived, release)) = &self.call_barrier {
+            arrived.wait().await;
+            release.wait().await;
         }
         if let Some(gate) = &self.call_gate {
             while !gate.load(Ordering::SeqCst) {
@@ -537,9 +542,18 @@ fn register_worker_with_breaker(
     port: u16,
     failure_threshold: u32,
 ) -> Arc<dyn Worker> {
+    register_side_with_breaker(registry, port, WorkerType::Regular, failure_threshold)
+}
+
+fn register_side_with_breaker(
+    registry: &WorkerRegistry,
+    port: u16,
+    worker_type: WorkerType,
+    failure_threshold: u32,
+) -> Arc<dyn Worker> {
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{port}"))
-            .worker_type(WorkerType::Regular)
+            .worker_type(worker_type)
             .connection_mode(ConnectionMode::Grpc)
             .runtime_type(RuntimeType::TokenSpeed)
             .model(ModelCard::new(MODEL))
@@ -2073,6 +2087,579 @@ async fn a_pool_of_open_breakers_ends_the_retry_window_at_once() {
         "no_available_workers"
     );
     assert!(!is_retryable_response(&response));
+}
+
+#[test]
+fn a_failed_first_connect_is_a_503_that_charges_the_worker_and_its_error_metric() {
+    use smg_worker::{
+        connection::engine::{EngineConnectError, EngineConnection, EngineConnector, ZmqLink},
+        health::resilience::ResolvedResilience,
+        test_support::{without_runtime_state, NoEngine, RefusedAddress},
+    };
+    use WorkerType::{Decode, Prefill, Regular};
+
+    use crate::routers::grpc::backend_client::{BackendConnector, Fronting};
+
+    #[derive(Debug)]
+    struct StubFront;
+
+    #[async_trait::async_trait]
+    impl EngineConnector for StubFront {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Ok(Arc::new(NoEngine))
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Debug)]
+    struct TimingOutConnector;
+
+    #[async_trait::async_trait]
+    impl EngineConnector for TimingOutConnector {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Err(EngineConnectError::failed("connect timed out"))
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum Override {
+        Default,
+        Cap503,
+        Retryable503,
+        Retryable502,
+        RetryableEmpty,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ConnectKind {
+        Stock,
+        Unobservable,
+        FrontedDead,
+        DialTimeout,
+    }
+
+    let rt = current_thread_runtime();
+    for (mode, dead_type, role_label, live_side, kind, override_kind) in [
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Stock,
+            Override::Default,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Unobservable,
+            Override::Default,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Stock,
+            Override::Cap503,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Stock,
+            Override::Retryable503,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Stock,
+            Override::Retryable502,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::Stock,
+            Override::RetryableEmpty,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::FrontedDead,
+            Override::Retryable503,
+        ),
+        (
+            Mode::Regular,
+            Regular,
+            "regular",
+            None,
+            ConnectKind::DialTimeout,
+            Override::Retryable503,
+        ),
+        (
+            Mode::PrefillDecode,
+            Prefill,
+            "prefill",
+            Some(Decode),
+            ConnectKind::Stock,
+            Override::Default,
+        ),
+        (
+            Mode::PrefillDecode,
+            Prefill,
+            "prefill",
+            Some(Decode),
+            ConnectKind::Stock,
+            Override::Retryable503,
+        ),
+        (
+            Mode::PrefillDecode,
+            Decode,
+            "decode",
+            Some(Prefill),
+            ConnectKind::Stock,
+            Override::Default,
+        ),
+        (
+            Mode::PrefillDecode,
+            Decode,
+            "decode",
+            Some(Prefill),
+            ConnectKind::Stock,
+            Override::Retryable503,
+        ),
+    ] {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let address = RefusedAddress::reserve();
+                let registry = Arc::new(WorkerRegistry::new());
+                let mut resilience = ResolvedResilience::default();
+                match override_kind {
+                    Override::Default => {}
+                    Override::Cap503 => {
+                        resilience.capacity_status_codes = [503].into_iter().collect();
+                    }
+                    Override::Retryable503 => {
+                        resilience.retryable_status_codes = [503].into_iter().collect();
+                    }
+                    Override::Retryable502 => {
+                        resilience.retryable_status_codes = [502].into_iter().collect();
+                    }
+                    Override::RetryableEmpty => {
+                        resilience.retryable_status_codes.clear();
+                    }
+                }
+                let mut builder =
+                    BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", address.port()))
+                        .worker_type(dead_type)
+                        .connection_mode(ConnectionMode::Grpc)
+                        .runtime_type(RuntimeType::TokenSpeed)
+                        .model(ModelCard::new(MODEL))
+                        .resilience(resilience)
+                        .circuit_breaker_config(CircuitBreakerConfig {
+                            failure_threshold: 2,
+                            success_threshold: 1,
+                            timeout_duration: Duration::from_secs(60),
+                            window_duration: Duration::from_secs(60),
+                        })
+                        .health_config(HealthCheckConfig {
+                            disable_health_check: true,
+                            ..Default::default()
+                        });
+                match kind {
+                    ConnectKind::FrontedDead => {
+                        builder = builder.engine_connector(Fronting::around(Arc::new(StubFront)));
+                    }
+                    ConnectKind::DialTimeout => {
+                        builder = builder.engine_connector(Arc::new(TimingOutConnector));
+                    }
+                    ConnectKind::Stock | ConnectKind::Unobservable => {}
+                }
+                let inner: Arc<dyn Worker> = Arc::new(builder.build());
+                let dead = if matches!(kind, ConnectKind::Unobservable) {
+                    without_runtime_state(inner)
+                } else {
+                    inner
+                };
+                registry.register(Arc::clone(&dead)).expect("register");
+                let live = match live_side {
+                    Some(side) => {
+                        let port = spawn_stub(GatedScheduler::default()).await;
+                        Some(register_side_with_breaker(&registry, port, side, 2))
+                    }
+                    None => None,
+                };
+                let pipeline = completion_pipeline(&registry, mode);
+                let components = components(registry).await;
+                let retry = fast_retry_config(3);
+
+                let response =
+                    run_completion(pipeline.clone(), Arc::clone(&components), &retry).await;
+                assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(
+                    error::extract_error_code_from_response(&response),
+                    "get_backend_client_failed"
+                );
+                assert_eq!(
+                    error_reason_for_response(&response),
+                    metrics_labels::REASON_ENGINE_UNAVAILABLE
+                );
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .expect("drain body");
+                let body = String::from_utf8_lossy(&body);
+                assert!(
+                    !body.contains("127.0.0.1") && !body.contains(&address.port().to_string()),
+                    "the answer names the worker's address: {body}"
+                );
+                assert_eq!(dead.circuit_breaker_state(), CircuitState::Closed);
+
+                let second =
+                    run_completion(pipeline.clone(), Arc::clone(&components), &retry).await;
+                assert_eq!(second.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(dead.circuit_breaker_state(), CircuitState::Open);
+                if let Some(live) = live {
+                    assert_eq!(live.circuit_breaker_state(), CircuitState::Closed);
+                }
+
+                let third = run_completion(pipeline, components, &retry).await;
+                assert_eq!(
+                    error::extract_error_code_from_response(&third),
+                    "no_available_workers"
+                );
+            });
+        });
+        let rendered = recorder.handle().render();
+        let errors: Vec<&str> = rendered
+            .lines()
+            .filter(|line| line.starts_with("smg_worker_errors_total{"))
+            .collect();
+        let [error] = errors[..] else {
+            panic!("{dead_type:?}: expected one error series: {errors:?}");
+        };
+        for part in [
+            format!(r#"worker_type="{role_label}""#),
+            r#"connection_mode="grpc""#.to_string(),
+            r#"error_type="backend_error""#.to_string(),
+        ] {
+            assert!(error.contains(&part), "{error}");
+        }
+        assert!(error.ends_with(" 2"), "{dead_type:?}: {error}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_connect_behind_the_build_is_a_503_charged_once_per_request() {
+    use smg_worker::{
+        connection::engine::{EngineConnectError, EngineConnection, EngineConnector, ZmqLink},
+        test_support::RefusedAddress,
+        worker::EngineDial,
+    };
+    use tokio::sync::Barrier;
+
+    use crate::routers::grpc::backend_client::BackendConnector;
+
+    #[derive(Debug)]
+    struct CountingBackend(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl EngineConnector for CountingBackend {
+        async fn connect_grpc(
+            &self,
+            url: &str,
+            rt: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            BackendConnector::shared().connect_grpc(url, rt).await
+        }
+
+        async fn connect_grpc_with(
+            &self,
+            url: &str,
+            rt: RuntimeType,
+            dial: &EngineDial,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            BackendConnector::shared()
+                .connect_grpc_with(url, rt, dial)
+                .await
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, url: &str, timeout: Duration) -> Result<(), String> {
+            BackendConnector::shared().dial_grpc(url, timeout).await
+        }
+    }
+
+    let arrived = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let failing_port = spawn_stub(GatedScheduler {
+        fail_always: true,
+        call_barrier: Some((Arc::clone(&arrived), Arc::clone(&release))),
+        ..Default::default()
+    })
+    .await;
+    let address = RefusedAddress::reserve();
+    let registry = Arc::new(WorkerRegistry::new());
+    let failing = register_worker_with_breaker(&registry, failing_port, 1);
+    let pipeline = completion_pipeline(&registry, Mode::Regular);
+    let components = components(Arc::clone(&registry)).await;
+    let retry = fast_retry_config(4);
+    let dead_attempts = Arc::new(AtomicUsize::new(0));
+
+    let (response, dead) = tokio::join!(
+        run_completion(pipeline.clone(), Arc::clone(&components), &retry),
+        async {
+            tokio::time::timeout(CASE_CAP, arrived.wait())
+                .await
+                .expect("attempt 0 reaches the scheduler");
+            let dead: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("grpc://127.0.0.1:{}", address.port()))
+                    .worker_type(WorkerType::Regular)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .runtime_type(RuntimeType::TokenSpeed)
+                    .model(ModelCard::new(MODEL))
+                    .circuit_breaker_config(CircuitBreakerConfig {
+                        failure_threshold: 2,
+                        success_threshold: 1,
+                        timeout_duration: Duration::from_secs(60),
+                        window_duration: Duration::from_secs(60),
+                    })
+                    .health_config(HealthCheckConfig {
+                        disable_health_check: true,
+                        ..Default::default()
+                    })
+                    .engine_connector(Arc::new(CountingBackend(Arc::clone(&dead_attempts))))
+                    .build(),
+            );
+            registry.register(Arc::clone(&dead)).expect("register dead");
+            tokio::time::timeout(CASE_CAP, release.wait())
+                .await
+                .expect("scheduler releases attempt 0");
+            dead
+        }
+    );
+
+    assert_eq!(failing.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "get_backend_client_failed"
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("drain body");
+    let body = String::from_utf8_lossy(&body);
+    assert!(
+        !body.contains("127.0.0.1") && !body.contains(&address.port().to_string()),
+        "the answer names the worker's address: {body}"
+    );
+    assert_eq!(
+        dead_attempts.load(Ordering::SeqCst),
+        3,
+        "the dead worker must be attempted on all three retries behind the build"
+    );
+    assert_eq!(
+        dead.circuit_breaker_state(),
+        CircuitState::Closed,
+        "multiple retry attempts of one request charge the dead worker once"
+    );
+
+    let second = run_completion(pipeline, components, &retry).await;
+    assert_eq!(second.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(dead.circuit_breaker_state(), CircuitState::Open);
+}
+
+#[test]
+fn a_connect_the_gateway_refuses_itself_is_no_failure_of_the_worker() {
+    use smg_worker::{
+        connection::engine::{EngineConnectError, EngineConnection, EngineConnector, ZmqLink},
+        identity::error::WorkerError,
+        test_support::NoEngine,
+    };
+
+    use crate::routers::grpc::backend_client::{
+        tests::{connectorless_grpc_worker, FixedConnectErrorWorker},
+        BackendConnector, Fronting,
+    };
+
+    #[derive(Debug)]
+    struct TlsFront;
+
+    #[async_trait::async_trait]
+    impl EngineConnector for TlsFront {
+        async fn connect_grpc(
+            &self,
+            _: &str,
+            _: RuntimeType,
+        ) -> Result<Arc<dyn EngineConnection>, EngineConnectError> {
+            Ok(Arc::new(NoEngine))
+        }
+
+        async fn connect_zmq(&self, link: ZmqLink) -> Result<Arc<dyn EngineConnection>, String> {
+            BackendConnector::shared().connect_zmq(link).await
+        }
+
+        async fn dial_grpc(&self, _: &str, _: Duration) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn supports_tls(&self) -> bool {
+            true
+        }
+    }
+
+    let rt = current_thread_runtime();
+    let port = rt.block_on(spawn_stub(GatedScheduler::default()));
+    let cb = CircuitBreakerConfig {
+        failure_threshold: 1,
+        ..Default::default()
+    };
+    let no_hc = HealthCheckConfig {
+        disable_health_check: true,
+        ..Default::default()
+    };
+    let base = |url: String, runtime| {
+        BasicWorkerBuilder::new(url)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(runtime)
+            .model(ModelCard::new(MODEL))
+            .circuit_breaker_config(cb.clone())
+            .health_config(no_hc.clone())
+    };
+
+    let cases: [(&str, Arc<dyn Worker>); 8] = [
+        (
+            "a key that no header takes",
+            Arc::new(
+                base(format!("grpc://127.0.0.1:{port}"), RuntimeType::TokenSpeed)
+                    .api_key("made-up\nkey")
+                    .build(),
+            ),
+        ),
+        (
+            "a TLS address and no TLS settings",
+            Arc::new(base(format!("grpcs://127.0.0.1:{port}"), RuntimeType::TokenSpeed).build()),
+        ),
+        (
+            "a TLS address behind a TLS-capable host front whose stock back has no TLS",
+            Arc::new(
+                base(format!("grpcs://127.0.0.1:{port}"), RuntimeType::TokenSpeed)
+                    .engine_connector(Fronting::around(Arc::new(TlsFront)))
+                    .build(),
+            ),
+        ),
+        (
+            "a schemeless gRPC origin",
+            Arc::new(base("worker:8080".to_string(), RuntimeType::TokenSpeed).build()),
+        ),
+        (
+            "an unsupported runtime",
+            Arc::new(base(format!("grpc://127.0.0.1:{port}"), RuntimeType::Generic).build()),
+        ),
+        (
+            "no engine connector",
+            connectorless_grpc_worker(
+                &format!("grpc://127.0.0.1:{port}"),
+                MODEL,
+                cb.clone(),
+                no_hc.clone(),
+            ),
+        ),
+        (
+            "a custom worker returning InvalidConfiguration",
+            Arc::new(FixedConnectErrorWorker {
+                inner: Arc::new(
+                    base(format!("grpc://127.0.0.1:{port}"), RuntimeType::TokenSpeed).build(),
+                ),
+                make_err: |_| WorkerError::InvalidConfiguration {
+                    message: "bad worker setup".to_string(),
+                },
+            }),
+        ),
+        (
+            "a custom worker returning OperationFailed",
+            Arc::new(FixedConnectErrorWorker {
+                inner: Arc::new(
+                    base(format!("grpc://127.0.0.1:{port}"), RuntimeType::TokenSpeed).build(),
+                ),
+                make_err: |url| WorkerError::OperationFailed {
+                    url: url.to_string(),
+                    operation: "Connection".to_string(),
+                    reason: "not a dial failure".to_string(),
+                },
+            }),
+        ),
+    ];
+    for (refusal, worker) in cases {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            rt.block_on(async {
+                let registry = Arc::new(WorkerRegistry::new());
+                registry.register(Arc::clone(&worker)).expect("register");
+                let pipeline = completion_pipeline(&registry, Mode::Regular);
+                let components = components(registry).await;
+
+                let response = run_completion(pipeline, components, &fast_retry_config(3)).await;
+
+                assert_eq!(
+                    (
+                        response.status(),
+                        error::extract_error_code_from_response(&response)
+                    ),
+                    (
+                        http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "get_backend_client_failed"
+                    ),
+                    "{refusal}"
+                );
+                assert_eq!(
+                    worker.circuit_breaker_state(),
+                    CircuitState::Closed,
+                    "{refusal}"
+                );
+            });
+        });
+        let rendered = recorder.handle().render();
+        assert!(
+            !rendered.contains("smg_worker_errors_total{"),
+            "{refusal}: refused connect must not count as a worker error:\n{rendered}"
+        );
+    }
 }
 
 #[tokio::test]

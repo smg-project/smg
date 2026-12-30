@@ -295,7 +295,7 @@ fn is_same_bound(path: &str, bound: &BoundRecord) -> bool {
     }
 }
 
-type PendingRemoval = (String, oneshot::Receiver<()>);
+type PendingRemoval = (String, oneshot::Receiver<io::Result<()>>);
 
 async fn await_ipc_release(
     pending_removals: &Mutex<Vec<PendingRemoval>>,
@@ -310,9 +310,21 @@ async fn await_ipc_release(
             .unwrap_or_else(PoisonError::into_inner),
     );
     for (path, removal) in removals {
-        if timeout(rem(), removal).await.is_err() {
-            tracing::warn!(%path, "in-process servicer stale IPC unlink outlived shutdown");
-            timed_out = true;
+        match timeout(rem(), removal).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => {
+                tracing::warn!(%path, %error, "in-process servicer stale IPC unlink failed");
+            }
+            Ok(Err(_)) => {
+                tracing::warn!(
+                    %path,
+                    "in-process servicer stale IPC unlink dropped before completion"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(%path, "in-process servicer stale IPC unlink outlived shutdown");
+                timed_out = true;
+            }
         }
     }
     let bound_ipc = std::mem::take(&mut *bound_ipc.lock().unwrap_or_else(PoisonError::into_inner));

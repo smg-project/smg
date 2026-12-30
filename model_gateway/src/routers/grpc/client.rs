@@ -13,7 +13,10 @@ use smg_grpc_client::{
     MlxEngineClient, OutputConstraint, SglangGenerateRequestOptions, SglangSchedulerClient,
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
-use smg_worker::{identity::basic::RuntimeType, worker::EngineDial};
+use smg_worker::{
+    identity::basic::RuntimeType,
+    worker::{EngineConnectError, EngineDial},
+};
 
 use crate::{
     observability::otel_trace::OtelTraceInjector,
@@ -141,7 +144,9 @@ impl GrpcClient {
             "tokenspeed" => Ok(Self::TokenSpeed(
                 TokenSpeedSchedulerClient::connect_with(url, traces, dial).await?,
             )),
-            _ => Err(format!("Unknown runtime type: {runtime_type}").into()),
+            _ => Err(Box::new(EngineConnectError::not_dialed(format!(
+                "Unknown runtime type: {runtime_type}"
+            )))),
         }
     }
 
