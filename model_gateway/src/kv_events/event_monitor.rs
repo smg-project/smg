@@ -31,12 +31,20 @@ use smg_worker::kv_events::{
 
 const STATS_INTERVAL_SECS: u64 = 30;
 
-/// Hybrid engines publish partial entries at a fraction of the block, so the size of record is the
-/// largest block the events carried; a seed is replaced by the first stored block.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A stronger source replaces a weaker one even when narrower; within one source only a wider
+/// block raises the size (so partial entries never lower a full block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum BlockSizeSource {
+    Seed,
+    NonMain,
+    Main,
+}
+
+// Field order drives derived `Ord`: a stronger source wins over a wider block from a weaker one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct KvBlockSize {
+    pub(crate) source: BlockSizeSource,
     pub(crate) tokens: usize,
-    pub(crate) from_events: bool,
 }
 
 /// Manages KV cache event subscriptions: one tokio task per gRPC engine feeds the
@@ -364,7 +372,7 @@ impl KvEventMonitor {
             .entry(model_id.to_string())
             .or_insert(KvBlockSize {
                 tokens: block_size,
-                from_events: false,
+                source: BlockSizeSource::Seed,
             });
     }
 }
