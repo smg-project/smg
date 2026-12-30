@@ -145,6 +145,7 @@ const SGLANG_GRPC_KEYS: &[&str] = &[
     // name of its own.
     "engine_reasoning_parser",
     "constrained_decoding_start",
+    "grammar_backend",
     "structural_tag_vocabulary",
     // In `server_args` a servicer's `false` vision verdict is deliberate, unlike the proto3
     // `GetModelInfo.supports_vision` bool.
@@ -184,6 +185,7 @@ const TOKENSPEED_GRPC_KEYS: &[&str] = &[
     "mm_item_limits",
     "engine_reasoning_parser",
     "constrained_decoding_start",
+    "grammar_backend",
     "structural_tag_vocabulary",
     "rl.control_url",
     "rl.pause_modes",
@@ -949,5 +951,25 @@ mod tests {
         assert_eq!(labels.get("unset"), None);
         assert_eq!(labels.get("whole").map(String::as_str), Some("8"));
         assert_eq!(labels.get("part").map(String::as_str), Some("0.5"));
+    }
+
+    #[test]
+    fn sglang_and_tokenspeed_grpc_keys_extract_grammar_backend() {
+        let string = |s: &str| prost_types::Value {
+            kind: Some(prost_types::value::Kind::StringValue(s.to_string())),
+        };
+        let report = prost_types::Struct {
+            fields: [("grammar_backend".to_string(), string("outlines"))]
+                .into_iter()
+                .collect(),
+        };
+        for keys in [super::SGLANG_GRPC_KEYS, super::TOKENSPEED_GRPC_KEYS] {
+            let mut labels = HashMap::new();
+            pick_prost_fields(&mut labels, &report, keys);
+            assert_eq!(
+                labels.get("grammar_backend").map(String::as_str),
+                Some("outlines")
+            );
+        }
     }
 }

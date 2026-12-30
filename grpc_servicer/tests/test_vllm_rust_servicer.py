@@ -2724,9 +2724,8 @@ def test_smg_media_options_forward_fetch_retry_settings(source, monkeypatch):
 def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(monkeypatch):
     # The Rust servicer advertises the vocabulary of structural-tag nodes the
     # engine's xgrammar takes, read off the installed distribution: `older`
-    # below 0.1.33 (the first release with the optional, plus, star and token
-    # nodes) under `xgrammar` and under `auto`, which runs xgrammar for a
-    # structural tag; `xgrammar-0.2.7` from 0.2.7 on; nothing for another backend.
+    # below 0.1.33 under `xgrammar` and `auto`; `xgrammar-0.2.7` from 0.2.7 on;
+    # `llguidance` for `guidance` and `outlines` for `outlines`.
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
     info = rust.model_info_from_config(_config())
     assert info["structured_outputs_backend"] == "auto"
@@ -2737,7 +2736,9 @@ def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     assert info["structured_outputs_backend"] == "xgrammar"
     assert info["structural_tag_vocabulary"] == "older"
     config.structured_outputs_config = SimpleNamespace(backend="guidance", reasoning_parser="")
-    assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == ""
+    assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == "llguidance"
+    config.structured_outputs_config = SimpleNamespace(backend="outlines", reasoning_parser="")
+    assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == "outlines"
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
     assert rust.model_info_from_config(_config())["structural_tag_vocabulary"] == "xgrammar-0.2.7"
     for refused in ("skip_tokenizer_init", "is_diffusion"):

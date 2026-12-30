@@ -87,6 +87,7 @@ fn the_reasoning_parser_named(
                 card.reasoning_parser
             }),
             grammar_start: GrammarStart::Unknown,
+            backend: openai_protocol::worker::TagBackend::Xgrammar,
             vocabulary: TagVocabulary::Current,
         }
     }
@@ -147,6 +148,7 @@ fn the_spelling_read<'a>(
             tool_parser: None,
             reasoning_parser: Some(spelling.to_string()),
             grammar_start: GrammarStart::Unknown,
+            backend: openai_protocol::worker::TagBackend::Xgrammar,
             vocabulary: TagVocabulary::Current,
         }
     }

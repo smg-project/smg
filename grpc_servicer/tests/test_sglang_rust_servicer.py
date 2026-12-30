@@ -1747,9 +1747,9 @@ def test_a_launch_that_fails_stops_the_already_bound_server(monkeypatch, tmp_pat
 def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(monkeypatch):
     # The xgrammar installed beside the engine predates the structural-tag
     # nodes the Router writes (0.1.33 is the first release with them): the
-    # key says so under the backends that run xgrammar (the engine's default
-    # included), and `xgrammar-0.2.7` from that release on; a backend with
-    # a vocabulary of its own leaves no key.
+    # key says so under xgrammar (the engine's default included), `xgrammar-0.2.7`
+    # from that release on, `llguidance` or `outlines` for those backends, and
+    # no key for `none`.
     monkeypatch.setattr(rust, "pairing_protocol_from_env", lambda: "")
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
     older = json.loads(rust.server_facts(_server_args(grammar_backend=None))["server_args_json"])
@@ -1758,7 +1758,15 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     other = json.loads(
         rust.server_facts(_server_args(grammar_backend="llguidance"))["server_args_json"]
     )
-    assert "structural_tag_vocabulary" not in other
+    assert other["structural_tag_vocabulary"] == "llguidance"
+    outlines = json.loads(
+        rust.server_facts(_server_args(grammar_backend="outlines"))["server_args_json"]
+    )
+    assert outlines["structural_tag_vocabulary"] == "outlines"
+    disabled = json.loads(
+        rust.server_facts(_server_args(grammar_backend="none"))["server_args_json"]
+    )
+    assert "structural_tag_vocabulary" not in disabled
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
     current = json.loads(
         rust.server_facts(_server_args(grammar_backend="xgrammar"))["server_args_json"]

@@ -50,8 +50,8 @@ pub(crate) use parsers::{
 };
 pub(crate) use parsers::{
     chat_reasoning_starts_in_rendered_prefill_for, messages_reasoning_starts_in_prefill_for,
-    messages_user_thinking_for, resolve_user_thinking, ModelNames, Names, TagVocabulary,
-    WorkerDecoding,
+    messages_user_thinking_for, resolve_user_thinking, ModelNames, Names, TagBackend,
+    TagVocabulary, WorkerDecoding,
 };
 pub(crate) use pd_bootstrap::{account_pd_side_failure, dead_rendezvous_of, DeadRendezvous};
 #[cfg(test)]

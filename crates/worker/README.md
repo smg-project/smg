@@ -432,7 +432,7 @@ A hook type that runs outside the lock is planned.
 
 ## The constrained decoding labels
 
-A gateway that shapes a request's grammar itself reads three labels of a
+A gateway that shapes a request's grammar itself reads four labels of a
 worker, parsed once when the worker is built (`WorkerMetadata::decoding`). An
 engine's servicer reports them in its server info, and a label set on the
 worker's spec wins over the report.
@@ -441,7 +441,8 @@ worker's spec wins over the report.
 |---|---|---|
 | `constrained_decoding` | `requested`, `always` | Reads as `requested`: a grammar only when the request asks for one, by a forced call, a JSON answer or a strict tool a chat request lets the model call. Another value fails the registration. |
 | `constrained_decoding_start` | `first_token`, `after_reasoning` | Names no start. Another value reads the same. |
-| `structural_tag_vocabulary` | `older`, `xgrammar-0.2.7` | Takes the current vocabulary, but a `requested` worker gets no grammar for a strict tool under `auto`: only `xgrammar-0.2.7` says that the engine compiles one, and servicers report it for that release and every later one. Another value reads the same, a later release's name such as `xgrammar-0.2.9` included, so setting one turns that grammar off. |
+| `structural_tag_vocabulary` | `older`, `xgrammar-0.2.7`, `outlines`, `llguidance` | Takes the current xgrammar vocabulary, but a `requested` worker gets no grammar for a strict tool under `auto`: only `xgrammar-0.2.7` says that the engine compiles one, and servicers report it for that release and every later one. `outlines` (also `lm-format-enforcer`) and `llguidance` (also `guidance`) tell the router that the worker compiles JSON schemas alone, so built-in tables keep their JSON-schema fallback instead of sending an uncompilable tag. Explicit `xgrammar*` or `older` takes precedence over `grammar_backend`. |
+| `grammar_backend` | `outlines`, `lm-format-enforcer`, `llguidance`, `guidance` (colon options stripped) | Consulted only when `structural_tag_vocabulary` is absent, empty, or unrecognized (for example deployed SGLang or TokenSpeed servicers that already report `grammar_backend` in `server_args`). Anything else reads as xgrammar. For built-in tables, one non-xgrammar generating worker moves every forced call of its model to the JSON-schema fallback; compiled response-template forced calls and JSON answers are spelled per selected worker and retries stay on the same backend. |
 
 `constrained_decoding_start` says where the engine starts a grammar on a
 prompt that leaves the model inside its thought. A forced tool call or a JSON

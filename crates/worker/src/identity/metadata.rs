@@ -13,7 +13,7 @@ use crate::{
     pd::pairing::PdPairing,
     worker::{
         ConnectionMode, ConstrainedDecoding, EngineDial, GrammarStart, HealthCheckConfig,
-        ProviderType, TagVocabulary, WorkerSpec, WorkerType, WorkerUpdateRequest,
+        ProviderType, TagBackend, TagVocabulary, WorkerSpec, WorkerType, WorkerUpdateRequest,
     },
     UNKNOWN_MODEL_ID,
 };
@@ -144,6 +144,7 @@ pub struct DecodingLabels {
     pub policy: ConstrainedDecoding,
     pub start: GrammarStart,
     pub vocabulary: TagVocabulary,
+    pub backend: TagBackend,
     /// The engine says that it compiles `vocabulary`'s current form; without the label it is only
     /// assumed to.
     pub compiles_tags: bool,
@@ -153,12 +154,16 @@ impl DecodingLabels {
     /// The labels of `spec`, read once.
     pub fn of(spec: &WorkerSpec) -> Self {
         let vocabulary = spec.labels.get(TagVocabulary::LABEL).map(String::as_str);
+        let backend = TagBackend::from_vocabulary(vocabulary).unwrap_or_else(|| {
+            TagBackend::from_label(spec.labels.get(TagBackend::LABEL).map(String::as_str))
+        });
         Self {
             policy: ConstrainedDecoding::of(spec),
             start: GrammarStart::from_label(
                 spec.labels.get(GrammarStart::LABEL).map(String::as_str),
             ),
             vocabulary: TagVocabulary::from_label(vocabulary),
+            backend,
             compiles_tags: vocabulary == Some(TagVocabulary::XGRAMMAR_0_2_7),
         }
     }
@@ -615,5 +620,84 @@ mod tests {
             WorkerKeyCheck::default().check_with_tls(&spec, ConnectionMode::Grpc, "secret", false),
             Err(KEYED_GRPC_NEEDS_TLS)
         );
+    }
+
+    #[test]
+    fn decoding_labels_parse_backend_with_vocabulary_precedence() {
+        let spec_with = |pairs: &[(&str, &str)]| {
+            let mut spec = WorkerSpec::new("grpc://engine:50051");
+            for (k, v) in pairs {
+                spec.labels.insert((*k).to_string(), (*v).to_string());
+            }
+            DecodingLabels::of(&spec)
+        };
+
+        // Direct grammar_backend parsing, including colon options and aliases.
+        for (raw, want) in [
+            ("outlines", TagBackend::Outlines),
+            ("outlines:strict", TagBackend::Outlines),
+            ("lm-format-enforcer", TagBackend::Outlines),
+            ("llguidance", TagBackend::Llguidance),
+            ("guidance", TagBackend::Llguidance),
+            ("guidance:no-backtrack", TagBackend::Llguidance),
+            ("xgrammar", TagBackend::Xgrammar),
+            ("xgrammar:disable-any-whitespace", TagBackend::Xgrammar),
+            ("none", TagBackend::Xgrammar),
+        ] {
+            assert_eq!(TagBackend::from_label(Some(raw)), want, "{raw}");
+            assert_eq!(
+                spec_with(&[(TagBackend::LABEL, raw)]).backend,
+                want,
+                "fallback {raw}"
+            );
+        }
+
+        // Explicit structural_tag_vocabulary wins over a conflicting grammar_backend.
+        assert_eq!(
+            spec_with(&[
+                (TagVocabulary::LABEL, TagVocabulary::XGRAMMAR_0_2_7),
+                (TagBackend::LABEL, "outlines"),
+            ])
+            .backend,
+            TagBackend::Xgrammar
+        );
+        assert_eq!(
+            spec_with(&[
+                (TagVocabulary::LABEL, TagVocabulary::OLDER),
+                (TagBackend::LABEL, "llguidance"),
+            ])
+            .backend,
+            TagBackend::Xgrammar
+        );
+        assert_eq!(
+            spec_with(&[
+                (TagVocabulary::LABEL, TagVocabulary::OUTLINES),
+                (TagBackend::LABEL, "xgrammar"),
+            ])
+            .backend,
+            TagBackend::Outlines
+        );
+        assert_eq!(
+            spec_with(&[
+                (TagVocabulary::LABEL, TagVocabulary::LLGUIDANCE),
+                (TagBackend::LABEL, "xgrammar"),
+            ])
+            .backend,
+            TagBackend::Llguidance
+        );
+
+        // Absent, empty, or unrecognized vocabulary falls back to grammar_backend.
+        for vocab in ["", "   ", "custom-unknown"] {
+            assert_eq!(
+                spec_with(&[
+                    (TagVocabulary::LABEL, vocab),
+                    (TagBackend::LABEL, "outlines"),
+                ])
+                .backend,
+                TagBackend::Outlines,
+                "vocab={vocab:?}"
+            );
+        }
+        assert_eq!(spec_with(&[]).backend, TagBackend::Xgrammar);
     }
 }

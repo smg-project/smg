@@ -975,8 +975,10 @@ the `structural_tag_vocabulary` label): `older` when the xgrammar installed
 beside the engine predates the `optional`, `plus`, `star` and `token` nodes
 (0.1.33 is the first release with them) under `xgrammar` or `auto`, read off
 the distribution's metadata at start-up without importing it;
-`xgrammar-0.2.7` from that release on; absent for one in between, for another
-backend, and for a vLLM engine without a tokenizer or with a diffusion model.
+`xgrammar-0.2.7` from that release on; `outlines` (also `lm-format-enforcer`)
+and `llguidance` (also `guidance`) for backends that compile no xgrammar
+structural tags; absent for a release in between, for `none`, and for a vLLM
+engine without a tokenizer or with a diffusion model.
 The deprecated Python servicer does not pin xgrammar under `auto`, so it reports
 `xgrammar-0.2.7` under `xgrammar` alone. Under `constrained_decoding:
 requested`, a router sends a strict tool's grammar under `tool_choice: "auto"`
@@ -1440,9 +1442,11 @@ The Rust servicer's launcher also writes the `structural_tag_vocabulary` key
 (`older`) when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` structural-tag nodes (0.1.33 is the
 first release with them), under `xgrammar` or an unresolved backend, and
-`xgrammar-0.2.7` from that release on under `xgrammar`; a router spells an `older`
+`xgrammar-0.2.7` from that release on under `xgrammar`, and `outlines` or
+`llguidance` for those backends; a router spells an `older`
 worker's structural tags without `optional`, `plus` and `star` (a
-`token` node stays as derived).
+`token` node stays as derived) and keeps the JSON-schema fallback on
+`outlines` and `llguidance`.
 
 #### Start settings for SGLang
 
@@ -1913,7 +1917,8 @@ engine's guided-decoding backend takes
 label): `older` when the xgrammar installed beside the engine predates the
 `optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release with
 them) under `guided_decoding_backend: xgrammar`, read off the distribution's
-metadata at start-up; `xgrammar-0.2.7` from that release on; absent otherwise. A router
+metadata at start-up; `xgrammar-0.2.7` from that release on, and `llguidance` for that backend;
+absent otherwise. A router
 spells an `older` worker's
 structural tags without `optional`, `plus` and `star` (a `token` node stays as
 derived). The engine's own servicer does not report the field.

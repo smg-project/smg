@@ -4,7 +4,7 @@ use llm_tokenizer::{
     chat_template::{ThinkingKeyName, ThinkingToggle},
     traits::Tokenizer,
 };
-pub use openai_protocol::worker::TagVocabulary;
+pub use openai_protocol::worker::{TagBackend, TagVocabulary};
 use openai_protocol::{
     chat::{thinking_from_reasoning_effort, ChatCompletionRequest},
     model_card::ModelCard,
@@ -519,6 +519,7 @@ pub struct WorkerDecoding {
     pub policy: ConstrainedDecoding,
     pub start: GrammarStart,
     pub vocabulary: TagVocabulary,
+    pub backend: TagBackend,
     /// The engine says it compiles the grammar a strict tool's calls take under `auto`; under PD
     /// the prefill engine, which is sent it too, as well.
     pub strict_tools: bool,
@@ -541,6 +542,7 @@ impl WorkerDecoding {
                 policy: ConstrainedDecoding::Requested,
                 start: GrammarStart::Unknown,
                 vocabulary: TagVocabulary::Current,
+                backend: TagBackend::Xgrammar,
                 strict_tools: false,
             },
         }
@@ -552,6 +554,7 @@ impl WorkerDecoding {
             policy: labels.policy,
             start: labels.start,
             vocabulary: labels.vocabulary,
+            backend: labels.backend,
             strict_tools: labels.compiles_tags,
         }
     }
@@ -568,6 +571,8 @@ impl WorkerDecoding {
         }
         let other = Self::of_worker(worker);
         other.policy == self.policy
+            && other.backend == self.backend
+            && (self.backend == TagBackend::Xgrammar || other.start == self.start)
             && other.takes_the_whole_turn() == self.takes_the_whole_turn()
             && (!self.takes_the_whole_turn() || other.vocabulary == self.vocabulary)
     }

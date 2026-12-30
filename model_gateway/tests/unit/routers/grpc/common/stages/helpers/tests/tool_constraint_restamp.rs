@@ -163,6 +163,7 @@ impl TagForStart for TableTag {
     fn tag_for(
         &self,
         start: GrammarStart,
+        _backend: utils::TagBackend,
         _vocabulary: utils::TagVocabulary,
     ) -> Result<Option<String>, String> {
         Ok(match start {
@@ -184,6 +185,7 @@ impl TagForStart for AnswerTag {
     fn tag_for(
         &self,
         start: GrammarStart,
+        _backend: utils::TagBackend,
         _vocabulary: utils::TagVocabulary,
     ) -> Result<Option<String>, String> {
         Ok((start == GrammarStart::FirstToken).then(|| THOUGHT_ANSWER_TAG.to_string()))
@@ -336,6 +338,7 @@ impl TagForStart for OpenedAnswerTag {
     fn tag_for(
         &self,
         _start: GrammarStart,
+        _backend: utils::TagBackend,
         _vocabulary: utils::TagVocabulary,
     ) -> Result<Option<String>, String> {
         Ok(None)
@@ -463,9 +466,10 @@ impl TagForStart for StrictToolTag {
     fn tag_for(
         &self,
         start: GrammarStart,
+        backend: utils::TagBackend,
         vocabulary: utils::TagVocabulary,
     ) -> Result<Option<String>, String> {
-        TableTag.tag_for(start, vocabulary)
+        TableTag.tag_for(start, backend, vocabulary)
     }
 
     fn schema(&self) -> Option<&Value> {

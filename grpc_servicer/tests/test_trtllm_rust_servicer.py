@@ -373,9 +373,8 @@ def test_a_metrics_port_under_the_python_servicer_is_refused(monkeypatch):
 def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(monkeypatch):
     # The xgrammar installed beside the engine predates the structural-tag
     # nodes the Router writes (0.1.33 is the first release with them): the
-    # fact says so under `guided_decoding_backend: xgrammar`; no backend (the
-    # engine enforces no grammar) or another backend says nothing, and
-    # 0.2.7 or later says `xgrammar-0.2.7`.
+    # fact says `older` under `guided_decoding_backend: xgrammar`, `xgrammar-0.2.7`
+    # from 0.2.7 on, `llguidance` for `llguidance`, and nothing when no backend is set.
     monkeypatch.setattr(rust, "_engine_version", lambda: "1.3.0")
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
 
@@ -385,7 +384,7 @@ def test_server_facts_carry_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     assert facts(guided_decoding_backend="xgrammar")["structural_tag_vocabulary"] == "older"
     assert facts(guided_decoding_backend="XGrammar")["structural_tag_vocabulary"] == "older"
     assert facts()["structural_tag_vocabulary"] == ""
-    assert facts(guided_decoding_backend="llguidance")["structural_tag_vocabulary"] == ""
+    assert facts(guided_decoding_backend="llguidance")["structural_tag_vocabulary"] == "llguidance"
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
     assert (
         facts(guided_decoding_backend="xgrammar")["structural_tag_vocabulary"] == "xgrammar-0.2.7"

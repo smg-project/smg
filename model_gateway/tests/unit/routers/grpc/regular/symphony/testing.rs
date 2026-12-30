@@ -317,6 +317,7 @@ pub(super) fn turn(mut extra: Value, continued: Option<&str>) -> Result<Option<V
         Asks::Chat(&request),
         &request.effective_tool_list(),
         &prompt,
+        openai_protocol::worker::TagBackend::Xgrammar,
         TagVocabulary::Current,
     )?;
     Ok(constraint.map(|constraint| tag_of(Ok(Some(constraint)))["format"].clone()))

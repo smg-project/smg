@@ -93,6 +93,7 @@ pub(crate) fn prepare(
             thought_closed,
             answer_opened,
             labels.grammar_start,
+            labels.backend,
             labels.vocabulary,
         )
     });
@@ -132,6 +133,17 @@ pub(crate) fn prepare(
                     format!("Invalid tool configuration: {e}"),
                 )
             })?;
+            if !matches!(tool_choice, ToolChoice::Function { .. }) {
+                if let Some(schema) = &constraint {
+                    if !symphony::keeps_references(schema, tools) {
+                        return Err(error::bad_request(
+                            "invalid_tool_configuration",
+                            "Invalid tool configuration: the forced call's JSON schema loses a \
+                             reference target",
+                        ));
+                    }
+                }
+            }
             Ok(symphony::Prepared::from(constraint))
         }
         (prepared, _) => prepared,
@@ -207,6 +219,7 @@ fn together_among<T>(
             tool_parser: tool,
             reasoning_parser: reasoning,
             grammar_start: symphony::grammar_start_of(workers),
+            backend: symphony::backend_of(workers),
             vocabulary: symphony::vocabulary_of(workers),
         }
     };
@@ -359,6 +372,7 @@ pub(crate) fn decide(
                 asks,
                 declared,
                 processed_text,
+                decoding.backend,
                 decoding.vocabulary,
                 &ctx.components.templates,
             )
@@ -385,7 +399,7 @@ pub(crate) fn decide(
         },
     )
     .map_err(|why| error::bad_request("invalid_parser_configuration", why))?;
-    if decided.by_policy && !decoding.strict_tools {
+    if (decided.by_policy && !decoding.strict_tools) || decided.pins_backend {
         ctx.state.constraint_decided_on = Some(decoding);
     }
     // Symphony's assignment reads only a constraint no table built (a `json_schema` pair there is a
@@ -422,6 +436,7 @@ pub(crate) fn decide(
 
 #[cfg(test)]
 mod tests {
+    use axum::http::StatusCode;
     use llm_tokenizer::TokenizerRegistry;
     use openai_protocol::{
         chat::ChatCompletionRequest, messages::CreateMessageRequest, model_card::ModelCard,
@@ -669,6 +684,7 @@ mod tests {
             false,
             false,
             symphony::grammar_start_of(&[]),
+            symphony::backend_of(&[]),
             symphony::vocabulary_of(&[]),
         );
         assert!(
@@ -775,6 +791,7 @@ mod tests {
             false,
             false,
             symphony::grammar_start_of(&[]),
+            symphony::backend_of(&[]),
             symphony::vocabulary_of(&[]),
         );
         assert!(
@@ -2004,6 +2021,7 @@ mod tests {
                 tool_parser: None,
                 reasoning_parser: Some("inkling".to_string()),
                 grammar_start: ::symphony::grammar::GrammarStart::FirstToken,
+                backend: utils::TagBackend::Xgrammar,
                 vocabulary: utils::TagVocabulary::Current,
             }
         );
@@ -2032,6 +2050,7 @@ mod tests {
                 tool_parser: joined.tool,
                 reasoning_parser: joined.reasoning,
                 grammar_start: ::symphony::grammar::GrammarStart::Either,
+                backend: utils::TagBackend::Xgrammar,
                 vocabulary: utils::TagVocabulary::Current,
             }
         );
@@ -2270,6 +2289,498 @@ mod tests {
                 calls.kept().is_empty(),
                 "{request}: no tag of the table to keep"
             );
+        }
+    }
+
+    #[test]
+    fn a_schema_only_worker_falls_back_to_json_schema_for_qwen3_forced_calls() {
+        use crate::routers::grpc::utils::{forced_calls, prepare_tools, PREPARED_TOOLS_SERIAL};
+
+        let _serial = PREPARED_TOOLS_SERIAL
+            .lock()
+            .expect("the table's tests run one at a time");
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": SERVED,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": {"type": "function", "function": {"name": "qwen3_backend_lookup"}},
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "qwen3_backend_lookup",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"],
+                        },
+                    },
+                }],
+            }))
+            .expect("chat request"),
+        );
+        let tools = chat.tools.clone().unwrap_or_default();
+        prepare_tools(&tools).expect("prepared");
+        let calls = forced_calls(&tools).expect("prepared set");
+
+        // Cache the xgrammar structural tag first so schema-only pools prove ForcedCallKey.backend
+        // isolates them from the cached xgrammar tag.
+        let xgrammar = pool_of(
+            ModelCard::new(SERVED).with_tool_parser("qwen3"),
+            &[(WorkerGrammarStart::LABEL, "first_token")],
+        );
+        let ctx = RequestContext::for_chat(
+            Arc::clone(&chat),
+            None,
+            SERVED.into(),
+            Arc::clone(&xgrammar),
+        );
+        let prepared = prepare(
+            &ctx,
+            Asks::Chat(&chat),
+            &tools,
+            Some(&calls),
+            "<|im_start|>assistant\n",
+            false,
+            &tokenizer,
+            "test",
+        )
+        .map_err(|response| response.status())
+        .expect("nothing refused");
+        assert!(!prepared.json_schema, "xgrammar keeps the structural tag");
+        assert_eq!(calls.kept().len(), 1, "xgrammar caches the structural tag");
+
+        for label in [
+            (utils::TagVocabulary::LABEL, utils::TagVocabulary::OUTLINES),
+            (
+                utils::TagVocabulary::LABEL,
+                utils::TagVocabulary::LLGUIDANCE,
+            ),
+            (utils::TagBackend::LABEL, "outlines"),
+            (utils::TagBackend::LABEL, "lm-format-enforcer"),
+        ] {
+            let components = pool_of(
+                ModelCard::new(SERVED).with_tool_parser("qwen3"),
+                &[(WorkerGrammarStart::LABEL, "first_token"), label],
+            );
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&components),
+            );
+            let prepared = prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &tools,
+                Some(&calls),
+                "<|im_start|>assistant\n",
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            assert!(
+                prepared.json_schema,
+                "{label:?}: schema-only worker keeps JSON schema fallback"
+            );
+            assert_eq!(
+                calls.kept().len(),
+                1,
+                "{label:?}: cached xgrammar tag is untouched and never reused"
+            );
+            let decided = decide(
+                &mut ctx,
+                Asks::Chat(&chat),
+                &tools,
+                "<|im_start|>assistant\n",
+                prepared.constraint,
+                |_| Auto {
+                    request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                    reasoning_open: false,
+                    thought_closed: false,
+                },
+            )
+            .map_err(|response| response.status())
+            .expect("decided");
+            assert_eq!(
+                decided
+                    .tool_constraints
+                    .as_ref()
+                    .map(|(kind, _)| kind.as_str()),
+                Some("json_schema"),
+                "{label:?}: wire constraint is json_schema"
+            );
+            assert_eq!(
+                decided.assignment.forcing.as_deref(),
+                Some("qwen3_backend_lookup"),
+                "{label:?}: forced JSON reader assigned"
+            );
+        }
+    }
+
+    #[test]
+    fn a_required_call_fallback_refuses_dangling_references_on_schema_only_workers() {
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let outlines = pool_of(
+            ModelCard::new(SERVED).with_tool_parser("qwen3"),
+            &[
+                (WorkerGrammarStart::LABEL, "first_token"),
+                (utils::TagVocabulary::LABEL, utils::TagVocabulary::OUTLINES),
+            ],
+        );
+        let req = |choice: serde_json::Value| -> Arc<ChatCompletionRequest> {
+            Arc::new(
+                serde_json::from_value(json!({
+                    "model": SERVED,
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "tool_choice": choice,
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "lookup",
+                            "parameters": {
+                                "type": "object",
+                                "properties": {"place": {"$ref": "#/definitions/place"}},
+                                "definitions": {"place": {"type": "string"}},
+                            },
+                        },
+                    }],
+                }))
+                .expect("chat request"),
+            )
+        };
+
+        let required = req(json!("required"));
+        let tools = required.tools.clone().unwrap_or_default();
+        let ctx = RequestContext::for_chat(
+            Arc::clone(&required),
+            None,
+            SERVED.into(),
+            Arc::clone(&outlines),
+        );
+        let err = prepare(
+            &ctx,
+            Asks::Chat(&required),
+            &tools,
+            None,
+            "<|im_start|>assistant\n",
+            false,
+            &tokenizer,
+            "test",
+        )
+        .map(|_| ())
+        .expect_err("dangling #/definitions ref must be refused");
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+
+        // Named tool forwards parameters verbatim, so even a local `$anchor` + `$ref: "#place"`
+        // stays valid and must not be rejected by the wrapped-list relocation check.
+        let anchor_req: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": SERVED,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": {
+                            "type": "object",
+                            "$defs": {"city": {"$anchor": "place", "type": "string"}},
+                            "properties": {"place": {"$ref": "#place"}},
+                        },
+                    },
+                }],
+            }))
+            .expect("anchor chat request"),
+        );
+        let anchor_tools = anchor_req.tools.clone().unwrap_or_default();
+        let ctx_anchor = RequestContext::for_chat(
+            Arc::clone(&anchor_req),
+            None,
+            SERVED.into(),
+            Arc::clone(&outlines),
+        );
+        let anchor_prepared = prepare(
+            &ctx_anchor,
+            Asks::Chat(&anchor_req),
+            &anchor_tools,
+            None,
+            "<|im_start|>assistant\n",
+            false,
+            &tokenizer,
+            "test",
+        )
+        .map_err(|response| response.status())
+        .expect("named tool with local $anchor ref must succeed");
+        assert!(anchor_prepared.json_schema);
+
+        // Named tool passes parameters directly without wrapping, so references stay intact.
+        let named = req(json!({"type": "function", "function": {"name": "lookup"}}));
+        let ctx = RequestContext::for_chat(
+            Arc::clone(&named),
+            None,
+            SERVED.into(),
+            Arc::clone(&outlines),
+        );
+        let prepared = prepare(
+            &ctx,
+            Asks::Chat(&named),
+            &tools,
+            None,
+            "<|im_start|>assistant\n",
+            false,
+            &tokenizer,
+            "test",
+        )
+        .map_err(|response| response.status())
+        .expect("named tool preserves #/definitions ref");
+        assert!(prepared.json_schema);
+    }
+
+    #[test]
+    fn a_first_token_json_answer_with_open_thought_refuses_outlines_and_pins_xgrammar_retries() {
+        let tokenizer = hiding(&["<think>", "</think>"]);
+        let chat: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": SERVED,
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "reply",
+                        "schema": {"type": "object", "properties": {"a": {"type": "string"}}},
+                    },
+                },
+            }))
+            .expect("chat request"),
+        );
+        let open_thought = "<|im_start|>assistant\n<think>\n";
+        let closed_thought = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+        // First-token Outlines / LLGuidance with open <think> must refuse (HTTP 400) rather than
+        // returning bare JSON trapped inside reasoning_content.
+        for vocab in [
+            utils::TagVocabulary::OUTLINES,
+            utils::TagVocabulary::LLGUIDANCE,
+        ] {
+            let components = pool_of(
+                ModelCard::new(SERVED)
+                    .with_tool_parser("qwen3")
+                    .with_reasoning_parser("qwen3"),
+                &[
+                    (WorkerGrammarStart::LABEL, "first_token"),
+                    (utils::TagVocabulary::LABEL, vocab),
+                ],
+            );
+            let mut ctx = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&components),
+            );
+            let prepared = prepare(
+                &ctx,
+                Asks::Chat(&chat),
+                &[],
+                None,
+                open_thought,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("prepared");
+            let worker = components
+                .worker_registry
+                .get_all()
+                .into_iter()
+                .next()
+                .expect("worker");
+            ctx.state.workers = Some(WorkerSelection::Single {
+                worker: worker.into(),
+            });
+            let err = decide(
+                &mut ctx,
+                Asks::Chat(&chat),
+                &[],
+                open_thought,
+                prepared.constraint,
+                |_| Auto {
+                    request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                    reasoning_open: true,
+                    thought_closed: false,
+                },
+            )
+            .map(|_| ())
+            .expect_err("open thought on first_token schema-only worker must fail");
+            assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{vocab}");
+
+            // With closed thought (no framing needed), the standalone JSON answer succeeds.
+            let mut ctx_closed = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&components),
+            );
+            let prepared_closed = prepare(
+                &ctx_closed,
+                Asks::Chat(&chat),
+                &[],
+                None,
+                closed_thought,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("prepared closed");
+            let worker = components
+                .worker_registry
+                .get_all()
+                .into_iter()
+                .next()
+                .expect("worker");
+            ctx_closed.state.workers = Some(WorkerSelection::Single {
+                worker: worker.into(),
+            });
+            decide(
+                &mut ctx_closed,
+                Asks::Chat(&chat),
+                &[],
+                closed_thought,
+                prepared_closed.constraint,
+                |_| Auto {
+                    request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                    reasoning_open: false,
+                    thought_closed: true,
+                },
+            )
+            .map_err(|response| response.status())
+            .expect("standalone JSON answer works on schema-only worker");
+        }
+
+        // Xgrammar first-token answer sets constraint_decided_on so retries exclude outlines/llguidance
+        // while still admitting xgrammar workers with other starts.
+        let xgrammar = pool_of(
+            ModelCard::new(SERVED)
+                .with_tool_parser("qwen3")
+                .with_reasoning_parser("qwen3"),
+            &[(WorkerGrammarStart::LABEL, "first_token")],
+        );
+        let mut ctx = RequestContext::for_chat(
+            Arc::clone(&chat),
+            None,
+            SERVED.into(),
+            Arc::clone(&xgrammar),
+        );
+        let prepared = prepare(
+            &ctx,
+            Asks::Chat(&chat),
+            &[],
+            None,
+            open_thought,
+            false,
+            &tokenizer,
+            "test",
+        )
+        .map_err(|response| response.status())
+        .expect("prepared xgrammar");
+        let worker = xgrammar
+            .worker_registry
+            .get_all()
+            .into_iter()
+            .next()
+            .expect("worker");
+        ctx.state.workers = Some(WorkerSelection::Single {
+            worker: worker.into(),
+        });
+        decide(
+            &mut ctx,
+            Asks::Chat(&chat),
+            &[],
+            open_thought,
+            prepared.constraint,
+            |_| Auto {
+                request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                reasoning_open: true,
+                thought_closed: false,
+            },
+        )
+        .map_err(|response| response.status())
+        .expect("xgrammar answer succeeds");
+        let decided_on = ctx
+            .state
+            .constraint_decided_on
+            .expect("answer pins retry backend");
+        let peer_xgr = BasicWorkerBuilder::new("grpc://xgr2:50051")
+            .label(WorkerGrammarStart::LABEL, "after_reasoning")
+            .build();
+        let peer_out = BasicWorkerBuilder::new("grpc://out:50051")
+            .label(WorkerGrammarStart::LABEL, "first_token")
+            .label(utils::TagVocabulary::LABEL, utils::TagVocabulary::OUTLINES)
+            .build();
+        assert!(decided_on.decides_alike(&peer_xgr));
+        assert!(!decided_on.decides_alike(&peer_out));
+
+        // Optional framing (MiniMax M3 adaptive prompt starting in content) keeps bare-JSON
+        // fallback on Outlines and LLGuidance instead of returning HTTP 400.
+        for vocab in [
+            utils::TagVocabulary::OUTLINES,
+            utils::TagVocabulary::LLGUIDANCE,
+        ] {
+            let minimax = pool_of(
+                ModelCard::new(SERVED)
+                    .with_tool_parser("minimax_m3")
+                    .with_reasoning_parser("minimax_m3"),
+                &[
+                    (WorkerGrammarStart::LABEL, "first_token"),
+                    (utils::TagVocabulary::LABEL, vocab),
+                ],
+            );
+            let mut ctx_mm = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&minimax),
+            );
+            let prompt_mm = "]~b]user\nhi[e~[\n]~b]ai\n";
+            let prep_mm = prepare(
+                &ctx_mm,
+                Asks::Chat(&chat),
+                &[],
+                None,
+                prompt_mm,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("minimax prepared");
+            let worker = minimax
+                .worker_registry
+                .get_all()
+                .into_iter()
+                .next()
+                .expect("worker");
+            ctx_mm.state.workers = Some(WorkerSelection::Single {
+                worker: worker.into(),
+            });
+            decide(
+                &mut ctx_mm,
+                Asks::Chat(&chat),
+                &[],
+                prompt_mm,
+                prep_mm.constraint,
+                |_| Auto {
+                    request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                    reasoning_open: false,
+                    thought_closed: false,
+                },
+            )
+            .map_err(|response| response.status())
+            .expect("optional framing on MiniMax M3 keeps bare JSON fallback");
         }
     }
 }
