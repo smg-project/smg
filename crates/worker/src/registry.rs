@@ -1330,7 +1330,9 @@ impl<G: Generation> WorkerRegistry<G> {
                 ReadinessTransitionGuard(&self.external_readiness_generation, touched, len)
             });
         worker.set_status(new_status);
-        if guard.as_ref().is_some_and(|guard| guard.2 > 0) {
+        // The token's guard ends here, ahead of the list's update, which can wait for a publication.
+        let touched = guard.is_some_and(|guard| guard.2 > 0);
+        if touched {
             self.update_external_url(worker.url());
         }
     }
