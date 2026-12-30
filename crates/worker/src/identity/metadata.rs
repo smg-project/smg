@@ -530,10 +530,14 @@ impl WorkerMetadata {
             .or(self.spec.provider.as_ref())
     }
 
-    /// Declared provider for `model_id`; discovered cards fall back to [`Self::default_provider`].
+    /// Declared provider for `model_id`; discovered cards count only when matching the spec's mark.
     pub fn declared_provider_for_model(&self, model_id: &str) -> Option<&ProviderType> {
-        if self.has_discovered_models() {
-            self.default_provider()
+        if self.spec.labels.contains_key(DECLARED_PROVIDER_LABEL) {
+            let marked = self.spec_card_index.declared_provider();
+            self.find_model(model_id)
+                .and_then(|m| m.provider.as_ref())
+                .filter(|&p| marked == Some(p))
+                .or(self.spec.provider.as_ref())
         } else {
             self.provider_for_model(model_id)
         }

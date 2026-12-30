@@ -754,6 +754,101 @@ fn a_model_is_served_locally_only_by_a_worker_this_node_owns() {
 }
 
 #[test]
+fn mesh_imported_and_rebuilt_workers_keep_declared_provider_for_model() {
+    use crate::worker::{ProviderType, WorkerModels, WorkerSpec};
+
+    let card = |id: &str, provider: Option<ProviderType>| {
+        let mut c = ModelCard::new(id);
+        c.provider = provider;
+        c
+    };
+    let cards = || {
+        vec![
+            card("gpt-4o", Some(ProviderType::OpenAI)),
+            card("grok-3", Some(ProviderType::XAI)),
+            card("llama-3", None),
+        ]
+    };
+    let mut base = WorkerSpec::new("https://proxy.googleapis.com");
+    base.runtime_type = RuntimeType::External;
+    base.provider = Some(ProviderType::Gemini);
+
+    let no_mark: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(base.clone())
+            .models(cards())
+            .build(),
+    );
+    let declared = WorkerModels::from(vec![card("gpt-4o", Some(ProviderType::OpenAI))]);
+    let marked_openai: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(base.clone())
+            .models(cards())
+            .discovered_models(true)
+            .declared_models(&declared)
+            .build(),
+    );
+    let marked_empty: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(base)
+            .models(cards())
+            .discovered_models(true)
+            .build(),
+    );
+
+    let cases: [(&str, &Arc<dyn Worker>, [ProviderType; 3]); 3] = [
+        (
+            "no mark",
+            &no_mark,
+            [
+                ProviderType::OpenAI,
+                ProviderType::XAI,
+                ProviderType::Gemini,
+            ],
+        ),
+        (
+            "mark openai",
+            &marked_openai,
+            [
+                ProviderType::OpenAI,
+                ProviderType::Gemini,
+                ProviderType::Gemini,
+            ],
+        ),
+        (
+            "mark empty",
+            &marked_empty,
+            [
+                ProviderType::Gemini,
+                ProviderType::Gemini,
+                ProviderType::Gemini,
+            ],
+        ),
+    ];
+
+    let mut wrong = Vec::new();
+    for (case, worker, expected) in cases {
+        let peer = WorkerRegistry::new();
+        let spec_json =
+            serde_json::to_vec(worker.metadata().spec.as_ref()).expect("spec serializes");
+        peer.on_remote_worker_state(&remote_state("peer-w1", worker.url(), true, spec_json));
+        let imported = peer.get_by_url(worker.url()).expect("imported");
+        let rebuilt: Arc<dyn Worker> =
+            Arc::new(BasicWorkerBuilder::carrying(worker).priority(25).build());
+        for (stage, candidate) in [
+            ("owner", Arc::clone(worker)),
+            ("peer", imported),
+            ("rebuilt", rebuilt),
+        ] {
+            for (model, want) in ["gpt-4o", "grok-3", "llama-3"].into_iter().zip(&expected) {
+                let got = candidate.metadata().declared_provider_for_model(model);
+                if got != Some(want) {
+                    wrong.push(format!("{case} / {stage} / {model}: {got:?}, not {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
 fn a_worker_serves_locally_the_models_it_lists_now() {
     let registry = WorkerRegistry::new();
     let endpoint: Arc<dyn Worker> = Arc::new(
