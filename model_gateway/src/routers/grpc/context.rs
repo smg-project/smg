@@ -1220,7 +1220,8 @@ impl RequestContext {
         ctx
     }
 
-    /// Context for a `model_id` whose alias the caller resolved already.
+    /// Context for a `model_id` whose alias the caller resolved already; the request must carry
+    /// `model_id` as its `model` too, since unlike `for_resolved_chat` this does not rewrite it.
     pub(crate) fn for_resolved(
         request_type: RequestType,
         headers: Option<HeaderMap>,

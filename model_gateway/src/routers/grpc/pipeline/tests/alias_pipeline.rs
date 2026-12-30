@@ -23,15 +23,31 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
         transcription::{AudioFile, TranscriptionRequest},
     };
 
+    use crate::routers::error::extract_error_code_from_response;
+
     const OLD_CANONICAL: &str = "Qwen/Qwen3-ASR-0.6B";
+    const CROSS_FAMILY_OLD: &str = "nvidia/Nemotron-3.5-Transcribe";
     const REPLACEMENT: &str = "Qwen/Qwen3-ASR-1.7B";
+
+    let assert_model_not_found = |resp: &Response, label: &str| {
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{label}");
+        assert_eq!(
+            extract_error_code_from_response(resp),
+            "model_not_found",
+            "{label}"
+        );
+    };
 
     let worker_registry = Arc::new(WorkerRegistry::new());
     let worker = BasicWorkerBuilder::new("grpc://127.0.0.1:1")
         .worker_type(WorkerType::Regular)
         .connection_mode(ConnectionMode::Grpc)
         .runtime_type(RuntimeType::Sglang)
-        .model(ModelCard::new(REPLACEMENT).with_alias(OLD_CANONICAL))
+        .model(
+            ModelCard::new(REPLACEMENT)
+                .with_alias(OLD_CANONICAL)
+                .with_alias(CROSS_FAMILY_OLD),
+        )
         .health_config(HealthCheckConfig {
             disable_health_check: true,
             ..Default::default()
@@ -40,7 +56,7 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
     worker_registry.register(Arc::new(worker)).unwrap();
 
     let tokenizer_registry = Arc::new(TokenizerRegistry::new());
-    for name in [OLD_CANONICAL, REPLACEMENT] {
+    for name in [OLD_CANONICAL, CROSS_FAMILY_OLD, REPLACEMENT] {
         let tok = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
         tokenizer_registry
             .load(name, name, "test", || async move { Ok(tok) })
@@ -88,7 +104,7 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
                 None,
             )
             .await;
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{label}");
+        assert_model_not_found(&resp, label);
     }
 
     let completion_pipe =
@@ -106,7 +122,7 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
             None,
         )
         .await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "completion");
+    assert_model_not_found(&resp, "completion");
 
     let messages_pipe = RequestPipeline::build(Endpoint::Messages, Mode::Regular, &deps).unwrap();
     let msg_req: CreateMessageRequest = serde_json::from_value(json!({
@@ -128,7 +144,7 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
             None,
         )
         .await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "messages");
+    assert_model_not_found(&resp, "messages");
 
     let decisions_pipe = RequestPipeline::build(Endpoint::Decisions, Mode::Regular, &deps).unwrap();
     let dec_req: DecisionsRequest = serde_json::from_value(json!({
@@ -152,30 +168,42 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
             None,
         )
         .await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "decisions");
+    assert_model_not_found(&resp, "decisions");
 
     let transcription_pipe =
         RequestPipeline::build(Endpoint::Transcription, Mode::Regular, &deps).unwrap();
-    let tx_req: TranscriptionRequest =
-        serde_json::from_value(json!({"model": OLD_CANONICAL})).unwrap();
-    let audio = AudioFile {
+    let audio = Arc::new(AudioFile {
         bytes: bytes::Bytes::from_static(b"RIFFtest"),
         file_name: "sample.wav".to_owned(),
         content_type: Some("audio/wav".to_owned()),
-    };
-    let resp = transcription_pipe
-        .execute_transcription(
-            Arc::new(tx_req),
-            Arc::new(audio),
-            None,
-            OLD_CANONICAL.to_owned(),
-            Arc::clone(&components),
-            None,
-            None,
-            None,
-        )
-        .await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "transcription");
+    });
+    for (label, model, body) in [
+        (
+            "transcription",
+            OLD_CANONICAL,
+            json!({"model": OLD_CANONICAL}),
+        ),
+        (
+            "transcription-cross-family",
+            CROSS_FAMILY_OLD,
+            json!({"model": CROSS_FAMILY_OLD, "language": "sw"}),
+        ),
+    ] {
+        let tx_req: TranscriptionRequest = serde_json::from_value(body).unwrap();
+        let resp = transcription_pipe
+            .execute_transcription(
+                Arc::new(tx_req),
+                Arc::clone(&audio),
+                None,
+                model.to_owned(),
+                Arc::clone(&components),
+                None,
+                None,
+                None,
+            )
+            .await;
+        assert_model_not_found(&resp, label);
+    }
 }
 
 fn register_pd_worker(registry: &WorkerRegistry, url: &str, worker_type: WorkerType) {

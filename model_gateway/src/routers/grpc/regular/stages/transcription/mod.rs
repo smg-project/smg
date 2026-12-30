@@ -12,6 +12,7 @@ pub(crate) use preparation::TranscriptionPreparationStage;
 pub(crate) use request_building::TranscriptionRequestBuildingStage;
 pub(crate) use response_processing::TranscriptionResponseProcessingStage;
 use serde_json::json;
+use smg_worker::registry::Generation;
 
 use crate::routers::{
     common::{json_response, snapshot::WorkerRegistry},
@@ -34,11 +35,12 @@ pub(crate) fn resolve_family(
     worker_registry: &WorkerRegistry,
     model_id: &str,
 ) -> Option<&'static dyn TranscriptionFamily> {
+    let canonical = worker_registry.canonical_generation(model_id);
     FAMILIES.iter().copied().find(|family| {
         if family.is_identifier(model_id) {
             return true;
         }
-        worker_registry.get_by_model(model_id).iter().any(|worker| {
+        canonical.members().iter().any(|worker| {
             let metadata = worker.metadata();
             family.is_identifier(metadata.model_id())
                 || metadata.spec.labels.iter().any(|(key, value)| {
