@@ -2,6 +2,8 @@ mod preparation;
 mod request_building;
 mod response_processing;
 
+use std::sync::Arc;
+
 use axum::{
     http::header,
     response::{IntoResponse, Response},
@@ -12,6 +14,7 @@ pub(crate) use preparation::TranscriptionPreparationStage;
 pub(crate) use request_building::TranscriptionRequestBuildingStage;
 pub(crate) use response_processing::TranscriptionResponseProcessingStage;
 use serde_json::json;
+use smg_worker::identity::basic::Worker;
 
 use crate::routers::{
     common::{json_response, snapshot::ModelWorkerSnapshot},
@@ -30,23 +33,47 @@ const MODEL_IDENTITY_LABEL_KEYS: &[&str] = &[
     "tokenizer_path",
 ];
 
+fn family_of(value: &str, limit: usize) -> Option<usize> {
+    FAMILIES[..limit]
+        .iter()
+        .position(|f| f.is_identifier(value))
+}
+
+/// Minimum matching [`FAMILIES`] index across `workers`, computed once at snapshot publication.
+pub(crate) fn family_for_members(workers: &[Arc<dyn Worker>]) -> Option<u8> {
+    let mut best = FAMILIES.len();
+    for worker in workers {
+        let meta = worker.metadata();
+        let labels = &meta.spec.labels;
+        best = family_of(meta.model_id(), best).unwrap_or(best);
+        for key in MODEL_IDENTITY_LABEL_KEYS {
+            if best == 0 || labels.is_empty() {
+                break;
+            }
+            if let Some(v) = labels.get(*key) {
+                best = family_of(v, best).unwrap_or(best);
+            }
+        }
+        if best == 0 {
+            return Some(0);
+        }
+    }
+    (best < FAMILIES.len()).then(|| u8::try_from(best).ok())?
+}
+
 pub(crate) fn resolve_family(
     canonical: Option<&ModelWorkerSnapshot>,
     model_id: &str,
 ) -> Option<&'static dyn TranscriptionFamily> {
-    let workers: &[_] = canonical.map_or(&[], |g| g);
-    FAMILIES.iter().copied().find(|family| {
-        if family.is_identifier(model_id) {
-            return true;
-        }
-        workers.iter().any(|worker| {
-            let metadata = worker.metadata();
-            family.is_identifier(metadata.model_id())
-                || metadata.spec.labels.iter().any(|(key, value)| {
-                    MODEL_IDENTITY_LABEL_KEYS.contains(&key.as_str()) && family.is_identifier(value)
-                })
-        })
-    })
+    let by_id = family_of(model_id, FAMILIES.len());
+    if by_id == Some(0) {
+        return Some(FAMILIES[0]);
+    }
+    let by_workers = canonical
+        .and_then(ModelWorkerSnapshot::transcription_family)
+        .map(usize::from);
+    let idx = [by_id, by_workers].into_iter().flatten().min()?;
+    Some(FAMILIES[idx])
 }
 
 pub(crate) fn supported_families() -> String {
