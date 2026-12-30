@@ -330,9 +330,8 @@ fn any_value() -> Grammar {
     }
 }
 
-/// Where the tool declares no parameters: keyword pairs, each value written as a declared value of
-/// one of JSON's types, so that the reader takes every pair as a member. A JSON string is a regex
-/// here: xgrammar's own looks ahead for a JSON delimiter and refuses a token that joins the closing
+/// Where the tool declares no parameters: keyword pairs of declared JSON values, which the reader
+/// takes as members. A string is a regex: xgrammar's own refuses a token that joins the closing
 /// quote to `)`, such as Olmo 3's `")`.
 fn any_arguments(values: Values) -> Grammar {
     let root = Value::Null;
