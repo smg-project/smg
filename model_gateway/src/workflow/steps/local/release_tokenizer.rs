@@ -1,7 +1,7 @@
 use std::{collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
-use llm_tokenizer::{registry::TokenizerEntry, LoadOutcome};
+use llm_tokenizer::registry::TokenizerEntry;
 use smg_worker::identity::basic::Worker;
 use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
@@ -11,6 +11,7 @@ use crate::{
     routers::common::snapshot::WorkerRegistry,
     workflow::{
         data::{require_app_context, WorkerRemovalWorkflowData},
+        published_tokenizers::PublishedTokenizer,
         tokenizer_registration::PendingRestoreGuard,
     },
 };
@@ -108,13 +109,13 @@ impl ReleaseTokenizerStep {
     /// and run [`Self::put_back_with_guard`] separately. A load can hold the per-name lock past
     /// the step's deadline, so waiting here risks losing the removed entry.
     fn release(app_context: &Arc<AppContext>, model_id: &str, entry_id: &str) -> bool {
-        let Some((entry, restore)) = PendingRestoreGuard::take_for_release(
+        let Some(((entry, published), restore)) = PendingRestoreGuard::take_for_release(
             Arc::clone(app_context),
             model_id,
             || {
                 app_context
-                    .tokenizer_registry
-                    .remove_if_id(model_id, entry_id)
+                    .published_tokenizers
+                    .remove_with(|r| r.remove_if_id(model_id, entry_id))
             },
             || {
                 app_context
@@ -132,6 +133,7 @@ impl ReleaseTokenizerStep {
             tokio::spawn(Self::put_back_with_guard(
                 Arc::clone(app_context),
                 entry,
+                published,
                 restore,
             ));
             return false;
@@ -150,7 +152,7 @@ impl ReleaseTokenizerStep {
     #[cfg(test)]
     async fn put_back(app_context: Arc<AppContext>, entry: TokenizerEntry) {
         let restore = PendingRestoreGuard::begin(Arc::clone(&app_context), &entry.name);
-        Self::put_back_with_guard(app_context, entry, restore).await;
+        Self::put_back_with_guard(app_context, entry, None, restore).await;
     }
 
     /// Try to restore the original ID. A fresh load may have claimed the name after removal,
@@ -158,6 +160,7 @@ impl ReleaseTokenizerStep {
     async fn put_back_with_guard(
         app_context: Arc<AppContext>,
         entry: TokenizerEntry,
+        published: Option<Arc<PublishedTokenizer>>,
         restore: PendingRestoreGuard,
     ) {
         let tokenizer = Arc::clone(&entry.tokenizer);
@@ -168,15 +171,14 @@ impl ReleaseTokenizerStep {
             })
             .await
         {
-            Ok(LoadOutcome::Loaded { .. }) => {
+            Ok(outcome) if outcome.is_newly_loaded() || outcome.id() == entry.id => {
+                if let Some(p) = published {
+                    app_context.published_tokenizers.publish(p);
+                }
                 restore.finish_success();
                 Self::release_if_unserved(&app_context, &entry.name);
             }
-            Ok(LoadOutcome::AlreadyExists { id }) if id == entry.id => {
-                restore.finish_success();
-                Self::release_if_unserved(&app_context, &entry.name);
-            }
-            Ok(LoadOutcome::AlreadyExists { .. }) => {
+            Ok(_) => {
                 app_context.multimodal_config_registry.remove(&entry.id);
                 app_context.worker_loaded_tokenizers.remove(&entry.id);
                 restore.finish_success();

@@ -66,7 +66,7 @@ use crate::{
         error::internal_error,
         grpc::regular::symphony::{template::Templates, PreparedConstraint},
     },
-    workflow::TokenizerLoadFailures,
+    workflow::{PublishedTokenizers, TokenizerLoadFailures},
 };
 
 pub(crate) struct RequestContext {
@@ -199,6 +199,7 @@ impl std::fmt::Display for FinalResponse {
 
 pub(crate) struct SharedComponents {
     pub tokenizer_registry: Arc<TokenizerRegistry>,
+    pub published_tokenizers: Arc<PublishedTokenizers>,
     pub worker_registry: Arc<WorkerRegistry>,
     pub parser_resolver: ParserResolver,
     pub multimodal: Option<Arc<MultimodalComponents>>,

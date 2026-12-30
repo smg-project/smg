@@ -2209,6 +2209,9 @@ async fn igw_releases_http_handback_before_dispatching_to_another_router_family(
             self.release.notified().await;
             let components = Arc::new(SharedComponents {
                 templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
+                published_tokenizers: Arc::new(crate::workflow::PublishedTokenizers::new(
+                    Arc::new(TokenizerRegistry::new()),
+                )),
                 tokenizer_registry: Arc::new(TokenizerRegistry::new()),
                 worker_registry: Arc::clone(&self.registry),
                 parser_resolver: utils::ParserResolver::disabled(),

@@ -1082,6 +1082,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let for_worker = config.for_worker;
         let attempt = for_worker.then(|| context.attempt());
 
+        let loaded = Arc::new(Mutex::new(None));
         let result = app_context
             .tokenizer_registry
             .load(&id, &name, &source, || {
@@ -1091,6 +1092,7 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                 let app_context = app_context.clone();
                 let name = name.clone();
                 let id = id.clone();
+                let loaded = Arc::clone(&loaded);
                 async move {
                     let tokenizer = load_tokenizer(
                         &app_context,
@@ -1102,11 +1104,13 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         attempt,
                     )
                     .await?;
+                    let multimodal = app_context.multimodal_config_registry.get(&id);
                     // Record ownership under the per-name lock before publication so readers
                     // can identify worker-loaded entries as soon as they appear.
                     if for_worker {
                         app_context.worker_loaded_tokenizers.insert(id);
                     }
+                    *loaded.lock() = Some((Arc::clone(&tokenizer), multimodal));
                     Ok(tokenizer)
                 }
             })
@@ -1114,6 +1118,19 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
 
         match result {
             Ok(outcome) => {
+                if let (true, Some((tok, mm))) = (outcome.is_newly_loaded(), loaded.lock().take()) {
+                    let e = super::PublishedTokenizer {
+                        id,
+                        name: name.clone(),
+                        config_source: source.clone(),
+                        source,
+                        tokenizer: tok,
+                        chat_template,
+                        worker_owned: for_worker,
+                        multimodal: mm,
+                    };
+                    app_context.published_tokenizers.publish(Arc::new(e));
+                }
                 let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
                 // Recheck after publication. If the last worker left mid-load, its removal
                 // could not release the unpublished entry.

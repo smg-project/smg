@@ -904,13 +904,21 @@ async fn a_name_removed_leaves_the_shared_tokenizer_to_the_other_name() {
     registered(&app_context, request("first", dir.path())).await;
     registered(&app_context, request("second", dir.path())).await;
 
-    drop(registry.remove("first"));
+    drop(
+        app_context
+            .published_tokenizers
+            .remove_with(|r| r.remove("first")),
+    );
     let second = registry.get("second").unwrap();
     assert_eq!(second.token_to_id("hello"), Some(0));
 
     let tokenizer = Arc::downgrade(&second);
     drop(second);
-    drop(registry.remove("second"));
+    drop(
+        app_context
+            .published_tokenizers
+            .remove_with(|r| r.remove("second")),
+    );
     assert!(tokenizer.upgrade().is_none());
 
     // A name registered after the last holder went loads afresh.

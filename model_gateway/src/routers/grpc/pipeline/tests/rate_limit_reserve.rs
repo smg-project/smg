@@ -36,6 +36,9 @@ async fn test_components() -> Arc<SharedComponents> {
         .unwrap();
     Arc::new(SharedComponents {
         templates: Arc::new(Templates::new(tokenizer_registry.clone())),
+        published_tokenizers: Arc::new(crate::workflow::PublishedTokenizers::new(
+            tokenizer_registry.clone(),
+        )),
         tokenizer_registry,
         worker_registry,
         parser_resolver: utils::ParserResolver::disabled(),

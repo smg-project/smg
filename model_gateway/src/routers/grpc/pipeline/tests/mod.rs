@@ -583,6 +583,9 @@ fn shared_components(
     });
     Arc::new(SharedComponents {
         templates: Arc::new(Templates::new(tokenizer_registry.clone())),
+        published_tokenizers: Arc::new(crate::workflow::PublishedTokenizers::new(
+            tokenizer_registry.clone(),
+        )),
         tokenizer_registry,
         worker_registry,
         parser_resolver: utils::ParserResolver::disabled(),
@@ -3261,6 +3264,9 @@ async fn a_404_from_the_preparation_stage_is_reported_once_and_marked() {
     let pipeline = completion_pipeline(&worker_registry, Mode::Regular);
     let components = Arc::new(SharedComponents {
         templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
+        published_tokenizers: Arc::new(crate::workflow::PublishedTokenizers::new(Arc::new(
+            TokenizerRegistry::new(),
+        ))),
         tokenizer_registry: Arc::new(TokenizerRegistry::new()),
         worker_registry,
         parser_resolver: utils::ParserResolver::disabled(),

@@ -1,3 +1,4 @@
+use llm_tokenizer::traits::Tokenizer;
 use serde_json::Value;
 
 use super::*;
@@ -11,10 +12,11 @@ async fn resolve_image_without_a_spec(
 
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new().with_content_format(format));
     let (_dir, components) = components_forwarding_media_of("m", Arc::clone(&tokenizer)).await;
+    let published = components.published_tokenizers.get("m").unwrap();
     resolve_media(
         &components,
         "m",
-        &*tokenizer,
+        &published,
         "test",
         || {
             MediaPlan::new([llm_multimodal::MediaContentPart::ImageUrl {
@@ -80,10 +82,11 @@ fn a_request_without_media_is_observed_with_no_images_and_a_token_count_is_not()
                     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
                     let (_dir, components) =
                         components_forwarding_media_of("m", Arc::clone(&tokenizer)).await;
+                    let published = components.published_tokenizers.get("m").unwrap();
                     let resolved = resolve_media(
                         &components,
                         "m",
-                        &*tokenizer,
+                        &published,
                         "test",
                         || MediaPlan::new([]),
                         record_media,
@@ -105,4 +108,56 @@ fn a_request_without_media_is_observed_with_no_images_and_a_token_count_is_not()
         !token_count.contains("smg_mm_request_images"),
         "a token count is not a request the family observes:\n{token_count}"
     );
+}
+
+#[tokio::test]
+async fn resolve_media_uses_the_resolved_registration_after_concurrent_delete_and_reregister() {
+    use llm_tokenizer::mock::MockTokenizer;
+
+    use crate::routers::grpc::regular::stages::testing::components_forwarding_media_of;
+
+    let tok_a: Arc<dyn Tokenizer> =
+        Arc::new(MockTokenizer::new().with_content_format(ChatTemplateContentFormat::OpenAI));
+    let (dir_a, components) = components_forwarding_media_of("m", Arc::clone(&tok_a)).await;
+    let source_a = dir_a.path().to_str().unwrap().to_owned();
+    let published_a = components.published_tokenizers.get("m").unwrap();
+    let id_a = published_a.id.clone();
+
+    assert!(components
+        .published_tokenizers
+        .remove_with(|r| r.remove_by_id(&id_a))
+        .is_some());
+    let dir_b = tempfile::tempdir().unwrap();
+    std::fs::write(dir_b.path().join("config.json"), "not valid json").unwrap();
+    let tok_b: Arc<dyn Tokenizer> =
+        Arc::new(MockTokenizer::new().with_content_format(ChatTemplateContentFormat::OpenAI));
+    components
+        .tokenizer_registry
+        .load("id-b", "m", dir_b.path().to_str().unwrap(), || async move {
+            Ok(tok_b)
+        })
+        .await
+        .unwrap();
+
+    let resolved = resolve_media(
+        &components,
+        "m",
+        &published_a,
+        "test",
+        || {
+            MediaPlan::new([llm_multimodal::MediaContentPart::ImageUrl {
+                url: "https://a/1.png".to_string().into(),
+                detail: None,
+                uuid: None,
+                max_long_side_pixel: None,
+            }])
+        },
+        false,
+        false,
+    )
+    .await
+    .expect("resolve_media must use registration A, not the newer registration B");
+    let media = resolved.media.expect("media context");
+    assert_eq!(media.tokenizer_id, id_a);
+    assert_eq!(media.tokenizer_source, source_a);
 }

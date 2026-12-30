@@ -332,7 +332,7 @@ pub fn listed_tools<'t>(
 pub(crate) async fn resolve_messages_media(
     components: &SharedComponents,
     model_id: &str,
-    tokenizer: &dyn Tokenizer,
+    published: &crate::workflow::PublishedTokenizer,
     messages: &[InputMessage],
     record_media: bool,
     has_tools: bool,
@@ -340,7 +340,7 @@ pub(crate) async fn resolve_messages_media(
     resolve_media(
         components,
         model_id,
-        tokenizer,
+        published,
         "resolve_messages_media",
         || multimodal::media_plan_messages(messages),
         record_media,

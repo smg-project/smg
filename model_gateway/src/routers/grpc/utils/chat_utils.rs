@@ -150,6 +150,13 @@ pub(crate) fn resolve_tokenizer(
     ctx: &mut RequestContext,
     stage_name: &str,
 ) -> Result<Arc<dyn Tokenizer>, Box<Response>> {
+    resolve_published_tokenizer(ctx, stage_name).map(|p| Arc::clone(&p.tokenizer))
+}
+
+pub(crate) fn resolve_published_tokenizer(
+    ctx: &mut RequestContext,
+    stage_name: &str,
+) -> Result<Arc<crate::workflow::PublishedTokenizer>, Box<Response>> {
     let model_id = ctx.input.model_id.as_str();
     if ctx.input.model_resolved
         && model_id != UNKNOWN_MODEL_ID
@@ -162,9 +169,9 @@ pub(crate) fn resolve_tokenizer(
         return Err(Box::new(error::model_not_found(model_id)));
     }
 
-    let tokenizer = ctx
+    let published = ctx
         .components
-        .tokenizer_registry
+        .published_tokenizers
         .get(model_id)
         .ok_or_else(|| {
             let served = ctx
@@ -182,9 +189,9 @@ pub(crate) fn resolve_tokenizer(
         })?;
 
     // Cache tokenizer in context for reuse in response processing stage
-    ctx.state.tokenizer = Some(tokenizer.clone());
+    ctx.state.tokenizer = Some(Arc::clone(&published.tokenizer));
 
-    Ok(tokenizer)
+    Ok(published)
 }
 
 /// Lines per second the tokenizer-window WARN admits per model, and the

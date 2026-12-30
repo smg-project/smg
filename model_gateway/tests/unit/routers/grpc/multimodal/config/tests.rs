@@ -1606,6 +1606,7 @@ async fn get_or_load_derives_mistral3_config_from_tekken_json_when_config_json_i
         &router_components,
         "tok-text-only",
         text_only.path().to_str().unwrap(),
+        None,
         &HashMap::new(),
         |_| true,
     )

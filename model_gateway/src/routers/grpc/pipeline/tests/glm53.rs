@@ -187,15 +187,12 @@ async fn glm53_sglang_pd_builds_text_only_for_chat_and_messages() {
                     {"type": "text", "text": "after"}
                 ]}]
             })).unwrap();
-            let tokenizer = components
-                .tokenizer_registry
-                .get_by_name(MODEL)
-                .unwrap()
-                .tokenizer;
+            let published = components.published_tokenizers.get(MODEL).unwrap();
+            let tokenizer = Arc::clone(&published.tokenizer);
             let media = utils::message_utils::resolve_messages_media(
                 &components,
                 MODEL,
-                tokenizer.as_ref(),
+                &published,
                 &request.messages,
                 false,
                 false,
@@ -341,15 +338,11 @@ fn glm53_media_is_recorded_before_the_template_renders_it_as_text() {
                 ]}]
             }))
             .unwrap();
-            let tokenizer = components
-                .tokenizer_registry
-                .get_by_name(MODEL)
-                .unwrap()
-                .tokenizer;
+            let published = components.published_tokenizers.get(MODEL).unwrap();
             let media = utils::message_utils::resolve_messages_media(
                 &components,
                 MODEL,
-                tokenizer.as_ref(),
+                &published,
                 &request.messages,
                 true,
                 false,
