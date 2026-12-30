@@ -1225,6 +1225,8 @@ async def serve_follower(
     scheduler_metrics: SchedulerMetricsEndpoint | None = None
     exit_code = 0
     try:
+        resolve_server_args(server_args)
+        start_defaults.apply_start_defaults(server_args)
         if (
             threading.current_thread() is not threading.main_thread()
             and getattr(server_args, "enable_metrics", False)

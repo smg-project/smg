@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import importlib.util
 import json
 import sys
+import threading
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
-from smg_grpc_servicer.sglang import rust
+from smg_grpc_servicer.sglang import headless, rust, start_defaults
 
 
 class _SealedArgs:
@@ -210,6 +212,8 @@ def test_unapplicable_models_and_modes_skip_defaults(
             "extra_buffer",
         ),
         (["--model-path", "m", "--mamba-radix-cache-strategy", "auto"], {}, 2, "extra_buffer"),
+        # Unit check of _launch_command token matching (underscore/hyphen normalization);
+        # real YAML parsing is verified in test_yaml_config_explicit_auto_vs_omitted_with_sglang_installed.
         (
             ["--model-path", "m", "--config", "c.yaml"],
             {"_launch_command": "--mamba_radix_cache_strategy auto --model-path m"},
@@ -329,3 +333,169 @@ def test_python_servicer_applies_start_defaults(monkeypatch):
         2,
         "extra_buffer_lazy",
     )
+
+
+def test_multinode_follower_off_main_thread_passes_defaults_to_headless(monkeypatch, caplog):
+    args = _setup_env(
+        monkeypatch, nnodes=2, node_rank=1, tp_size=4, dist_init_addr="10.0.0.1:29500"
+    )
+    plan = rust.resolve_multinode_plan(args)
+    assert plan is not None
+    received = []
+
+    class _DoneEngine:
+        def poll(self):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+        def kill_descendants(self):
+            pass
+
+    def fake_headless(server_args, *, handshake_port=0, handshake_address=None):
+        received.append((server_args, _view(server_args), handshake_address))
+        return _DoneEngine()
+
+    monkeypatch.setattr(rust, "launch_headless_scheduler", fake_headless)
+    monkeypatch.setattr(rust, "serve_scheduler_metrics", lambda _a: None)
+    errors = []
+
+    def run_off_thread():
+        try:
+            asyncio.run(rust.serve_follower(args, plan, poll_secs=0.01))
+        except BaseException as exc:
+            errors.append(exc)
+
+    with caplog.at_level("INFO"):
+        worker = threading.Thread(target=run_off_thread)
+        worker.start()
+        worker.join(timeout=5.0)
+
+    assert not errors and len(received) == 1
+    _raw, view, _addr = received[0]
+    assert (view.prefill_decode_interval, view.mamba_radix_cache_strategy) == (
+        2,
+        "extra_buffer_lazy",
+    )
+    assert len([r for r in caplog.records if "Start default:" in r.message]) == 2
+
+
+def test_standalone_headless_applies_defaults_and_respects_cli_auto(monkeypatch):
+    for argv, want_strategy in (
+        (["--model-path", "m"], "extra_buffer_lazy"),
+        (["--model-path", "m", "--mamba-radix-cache-strategy", "auto"], "extra_buffer"),
+    ):
+        args = _setup_env(monkeypatch)
+        published = []
+
+        class _Stop(Exception):
+            pass
+
+        def fake_publish(a, *, role):
+            published.append(_view(a))
+            raise _Stop
+
+        for name, attrs in (
+            ("sglang.srt.entrypoints", {}),
+            (
+                "sglang.srt.entrypoints.engine",
+                {"Engine": object, "_set_envs_and_config": lambda _a: None},
+            ),
+            ("sglang.srt.managers", {}),
+            ("sglang.srt.managers.scheduler", {"run_scheduler_process": lambda *_a: None}),
+            ("sglang.srt.plugins", {"load_plugins": lambda: None}),
+            ("sglang.srt.runtime_context", {"publish": fake_publish}),
+            (
+                "sglang.srt.server_args",
+                {"PortArgs": object, "prepare_server_args": lambda _a: args},
+            ),
+            (
+                "sglang.srt.utils",
+                {"configure_logger": lambda _a: None, "kill_process_tree": lambda *_a, **_k: None},
+            ),
+            (
+                "smg_grpc_servicer.sglang.scheduler_launcher",
+                {"terminate_scheduler_processes": lambda _p: None},
+            ),
+        ):
+            monkeypatch.setitem(sys.modules, name, _mod(name, **attrs))
+        monkeypatch.setattr(args, "check_server_args", lambda: None, raising=False)
+        monkeypatch.setattr(
+            "smg_grpc_servicer.rust_lifecycle.ensure_spawn_start_method", lambda _w: None
+        )
+        monkeypatch.setattr("smg_grpc_servicer.sglang.compat.resolve_auto_parsers", lambda _a: None)
+
+        ours = argparse.Namespace(zmq_handshake_address="tcp://127.0.0.1:9999", zmq_engine_index=0)
+        with pytest.raises(_Stop):
+            headless.launch(ours, argv)
+        assert (published[0].prefill_decode_interval, published[0].mamba_radix_cache_strategy) == (
+            2,
+            want_strategy,
+        )
+
+
+def test_already_published_args_warns_once_per_refused_setting(monkeypatch, caplog):
+    args = _setup_env(monkeypatch)
+    args.resolve_once()
+
+    def refuse_published(_a, _src, **_fields):
+        raise ValueError("already published")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.arg_groups.overrides",
+        _mod("sglang.srt.arg_groups.overrides", declare_resolution=refuse_published),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.runtime_context",
+        _mod("sglang.srt.runtime_context", get_context=lambda: SimpleNamespace(server_args=args)),
+    )
+
+    with caplog.at_level("WARNING"):
+        first = start_defaults.apply_start_defaults(args)
+        second = start_defaults.apply_start_defaults(args)
+
+    assert first == {} and second == {}
+    view = _view(args)
+    assert (view.prefill_decode_interval, view.mamba_radix_cache_strategy) == (0, "extra_buffer")
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 2
+    assert any("--prefill-decode-interval" in w and "0" in w for w in warnings)
+    assert any("--mamba-radix-cache-strategy" in w and "extra_buffer" in w for w in warnings)
+
+
+def test_yaml_config_explicit_auto_vs_omitted_with_sglang_installed(tmp_path):
+    sa_mod = pytest.importorskip("sglang.srt.server_args")
+    overrides_mod = pytest.importorskip("sglang.srt.arg_groups.overrides")
+    view_mod = pytest.importorskip("sglang.srt.arg_groups.model_override_base")
+
+    explicit_yaml = tmp_path / "explicit.yaml"
+    explicit_yaml.write_text("model-path: dummy\nmamba-radix-cache-strategy: auto\n")
+    omitted_yaml = tmp_path / "omitted.yaml"
+    omitted_yaml.write_text("model-path: dummy\n")
+
+    explicit_args = sa_mod.prepare_server_args(["--config", str(explicit_yaml)])
+    omitted_args = sa_mod.prepare_server_args(["--config", str(omitted_yaml)])
+    for parsed in (explicit_args, omitted_args):
+        parsed._resolution_finished = True
+        overrides_mod.declare_resolution(
+            parsed,
+            "test",
+            prefill_decode_interval=0,
+            uses_mamba_radix_cache=True,
+            mamba_radix_cache_strategy="extra_buffer",
+        )
+        start_defaults.apply_start_defaults(parsed)
+
+    assert view_mod.resolved_view(explicit_args).mamba_radix_cache_strategy == "extra_buffer"
+    assert view_mod.resolved_view(omitted_args).mamba_radix_cache_strategy == "extra_buffer_lazy"
+    assert view_mod.resolved_view(explicit_args).prefill_decode_interval == 2
+    assert view_mod.resolved_view(omitted_args).prefill_decode_interval == 2

@@ -1447,7 +1447,7 @@ worker's structural tags without `optional`, `plus` and `star` (a
 
 On aggregated launches (`--disaggregation-mode` unset), the SGLang servicer sets two engine start defaults when the operator leaves them unstated and logs one line per chosen setting:
 
-- `--prefill-decode-interval 2` (runs two decode steps between prefill chunks to shorten mid-answer pauses; preserves explicit values, including `0`, and SGLang's own model-specific intervals).
+- `--prefill-decode-interval 2` (runs two decode steps between prefill chunks to shorten mid-answer pauses; a long prompt that arrives while answers are running starts answering later, so pass `--prefill-decode-interval 0` where time to first token matters more; explicit values, including `0`, and SGLang's own model-specific intervals are kept).
 - `--mamba-radix-cache-strategy extra_buffer_lazy` on hybrid models where SGLang resolves `extra_buffer` with overlap enabled and `--pp-size 1` (reserves fewer recurrent-state slots per request, raising `max_running_requests`).
 
 Pass an explicit flag to override either setting, or set `SMG_SGLANG_SERVICER_DEFAULTS=off` (or `0`/`engine`) to leave all servicer start defaults off.
@@ -1459,7 +1459,7 @@ Two things remain for the operator to configure:
 
 To verify the setup, check `max_running_requests` in SGLang's startup log and `smg_admission_queue_depth` on the gateway (0 except during bursts). For host-cache hits, pass `--enable-metrics` and read `sglang:prefill_effective_tokens_total{mode="host_hit"}` from `GET /metrics` on `--smg-http-sidecar-port` or `--port + 1`, not `--metrics-port` (see [Metrics](#metrics---metrics-port-1)).
 
-Measured on real single-GPU servers running Qwen4-35B-A3B FP8 with SGLang 1.0.1 behind the Rust servicer (with all three settings and the 90 % gateway bound): chats beside long documents rose from 76–79 % to 96–97 % of answers in time; mixed chat, coding, and agent traffic rose from 4.3 to 5.1 requests/s per server with 99th-percentile mid-answer pauses falling from 1.3–1.9 s to 0.24–0.27 s.
+Measured on real single-GPU servers running Qwen4-35B-A3B FP8 with SGLang 1.0.1 behind the Rust servicer (with all three settings and the 90 % gateway bound): chats beside long documents rose from 76–79 % to 96–97 % of answers in time; mixed chat, coding, and agent traffic rose from 4.3 to 5.1 requests/s per server with 99th-percentile mid-answer pauses falling from 1.3–1.9 s to 0.24–0.27 s. Only all three settings together were measured, on one hybrid model and SGLang 1.0.1; plain transformer models, other traffic mixes, or other SGLang versions may behave differently.
 
 #### Preloaded LoRA adapters
 

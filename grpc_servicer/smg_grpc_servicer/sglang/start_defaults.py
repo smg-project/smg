@@ -50,15 +50,26 @@ def copy_resolved(target: dict[str, Any], server_args: Any) -> None:
             target[field] = val
 
 
-def _choose(args: Any, field: str, value: Any, why: str, log: logging.Logger) -> bool:
+def _choose(args: Any, field: str, value: Any, kept: Any, why: str, log: logging.Logger) -> bool:
     wrote = False
     if not getattr(args, "_resolution_finished", False):
         with contextlib.suppress(AttributeError):
             setattr(args, field, value)
             wrote = True
-    if not wrote and not declare_server_args(args, __name__, **{field: value}):
-        return False
     flag = field.replace("_", "-")
+    if not wrote and not declare_server_args(args, __name__, **{field: value}):
+        warned = getattr(args, "_smg_defaults_warned", ())
+        if field not in warned:
+            log.warning(
+                "Start default --%s %s cannot be set on %s; keeping %r",
+                flag,
+                value,
+                type(args).__name__,
+                kept,
+            )
+            with contextlib.suppress(AttributeError, TypeError):
+                args._smg_defaults_warned = (*warned, field)
+        return False
     log.info("Start default: --%s %s (%s; %s=off opts out)", flag, value, why, START_DEFAULTS_ENV)
     return True
 
@@ -76,11 +87,10 @@ def apply_start_defaults(
     ):
         return {}
     applied: dict[str, Any] = {}
-    if getattr(args, "prefill_decode_interval", _MISSING) is None and getattr(
-        res, "prefill_decode_interval", None
-    ) in (None, 0):
-        why = "two decode steps between prefill chunks shorten pauses"
-        if _choose(args, "prefill_decode_interval", 2, why, log):
+    cur_interval = getattr(res, "prefill_decode_interval", None)
+    if getattr(args, "prefill_decode_interval", _MISSING) is None and cur_interval in (None, 0):
+        why = "two decode steps per prefill chunk shorten pauses (may raise TTFT for long prompts)"
+        if _choose(args, "prefill_decode_interval", 2, cur_interval, why, log):
             applied["prefill_decode_interval"] = 2
     cmd = getattr(args, "_launch_command", None)
     stated = getattr(args, "_smg_mamba_strategy_stated", False) or (
@@ -96,6 +106,8 @@ def apply_start_defaults(
         and (getattr(res, "pp_size", 1) or 1) == 1
     ):
         why = "fewer recurrent-state slots per request raise hybrid concurrency"
-        if _choose(args, "mamba_radix_cache_strategy", "extra_buffer_lazy", why, log):
+        if _choose(
+            args, "mamba_radix_cache_strategy", "extra_buffer_lazy", "extra_buffer", why, log
+        ):
             applied["mamba_radix_cache_strategy"] = "extra_buffer_lazy"
     return applied

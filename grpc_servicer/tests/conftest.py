@@ -66,6 +66,7 @@ def nothing_of_the_launchers_in_the_environment():
     names = (
         vllm.SERVICER_IMPL_ENV,
         sglang.SERVICER_IMPL_ENV,
+        sglang.METRICS_PORT_ENV,
         sglang_start_defaults.START_DEFAULTS_ENV,
         tokenspeed.SERVICER_IMPL_ENV,
         sglang.HANDSHAKE_ENV,
