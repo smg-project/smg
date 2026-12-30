@@ -158,17 +158,20 @@ async fn a_failed_decode_leaves_the_media_to_the_prefill() {
     };
     let prefill_started = Arc::clone(&held.started);
     let workers = vec![(WorkerType::Prefill, held), (WorkerType::Decode, refusing)];
-    let (outcome, ()) = tokio::join!(
-        complete_with_staged_media(Mode::PrefillDecode, workers, 2),
-        async {
-            while prefill_started.load(Ordering::SeqCst) == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            refuse.store(true, Ordering::SeqCst);
+    let refused_once_started = async {
+        while prefill_started.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    );
+        refuse.store(true, Ordering::SeqCst);
+    };
+    let completion = complete_with_staged_media(Mode::PrefillDecode, workers, 2);
+    let (outcome, ()) = tokio::time::timeout(CASE_CAP, async {
+        tokio::join!(completion, refused_once_started)
+    })
+    .await
+    .expect("the prefill starts and the refused decode ends the request");
     assert_eq!(outcome.attempts, 1, "the media is not sent again");
-    assert!(outcome.status.is_server_error(), "{}", outcome.status);
+    assert_eq!(outcome.status, http::StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(outcome.left_behind, 1, "the held prefill can still read it");
     answer.store(true, Ordering::SeqCst);
 }
