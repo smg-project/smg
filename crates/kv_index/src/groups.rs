@@ -165,10 +165,8 @@ struct Memberships {
     incomplete: bool,
     /// The groups that named no width since the last clear.
     old_widths: u16,
-    /// Duplicate copies beyond the first per worker hash and group (named and lingering).
+    /// Duplicate copies beyond the first per worker hash and group.
     extra_copies: KeyedMap<(SequenceHash, u8), u8>,
-    /// Duplicate copies beyond the first for blocks waiting in `pending`.
-    pending_extra: KeyedMap<(SequenceHash, u8), u8>,
     /// Extra worker hashes beyond the first retaining a group at the same prefix.
     shared_holders: KeyedMap<(SequenceHash, u8), usize>,
 }
@@ -233,14 +231,14 @@ impl Memberships {
         let fresh = mask & !named.mask;
         named.mask |= mask;
         self.add_prefix_bits(prefix, fresh);
-        if again != 0 {
-            count_again(&mut self.extra_copies, hash, again);
+        for group in bits(again) {
+            let extra = self.extra_copies.entry((hash, group as u8)).or_insert(0);
+            *extra = extra.saturating_add(1).min(COPIES_CAP - 1);
         }
         true
     }
 
-    /// Queues one copy for each selected group; in a full wait the oldest late block goes. The copies of a
-    /// waiting block are counted as a placed one's are, and stay counted when it is placed.
+    /// Marks `mask` waiting on `hash`; in a full wait the oldest late block goes.
     #[inline(always)]
     fn pend(&mut self, hash: SequenceHash, mask: u16) {
         let late = self.pending.len() >= PENDING_CAP - NEWEST_CAP;
@@ -249,24 +247,17 @@ impl Memberships {
         } else {
             0
         };
-        let waiting = self.pending.entry(hash);
-        let waiting = waiting.or_insert(Waiting { mask: 0, turn });
-        let again = waiting.mask & mask;
-        waiting.mask |= mask;
-        if again != 0 {
-            count_again(&mut self.pending_extra, hash, again);
-        }
+        self.pending
+            .entry(hash)
+            .or_insert(Waiting { mask: 0, turn })
+            .mask |= mask;
     }
 
     #[cold]
     fn join_late(&mut self, hash: SequenceHash) -> u64 {
         if self.pending.len() >= PENDING_CAP {
             if let Some(oldest) = self.newest.take_oldest() {
-                if let Some(dropped) = self.pending.remove(&oldest) {
-                    for group in bits(dropped.mask) {
-                        self.pending_extra.remove(&(oldest, group as u8));
-                    }
-                }
+                self.pending.remove(&oldest);
                 self.dropped += 1;
             }
         }
@@ -279,42 +270,11 @@ impl Memberships {
     }
 }
 
-fn count_again(
-    extra_copies: &mut KeyedMap<(SequenceHash, u8), u8>,
-    hash: SequenceHash,
-    again: u16,
-) {
-    for group in bits(again) {
-        let extra = extra_copies.entry((hash, group as u8)).or_insert(0);
-        *extra = extra.saturating_add(1).min(COPIES_CAP - 1);
-    }
-}
-
-fn transfer_copies(
-    from: &mut KeyedMap<(SequenceHash, u8), u8>,
-    to: &mut KeyedMap<(SequenceHash, u8), u8>,
-    hash: SequenceHash,
-    mask: u16,
-) {
-    if from.is_empty() {
-        return;
-    }
-    for group in bits(mask) {
-        if let Some(copies) = from.remove(&(hash, group as u8)) {
-            let dst = to.entry((hash, group as u8)).or_insert(0);
-            *dst = dst.saturating_add(copies).min(COPIES_CAP - 1);
-        }
-    }
-}
-
 fn take_copies(
     extra_copies: &mut KeyedMap<(SequenceHash, u8), u8>,
     hash: SequenceHash,
     present: u16,
 ) -> u16 {
-    if extra_copies.is_empty() {
-        return present;
-    }
     let mut gone = 0u16;
     for group in bits(present) {
         if let Some(extra) = extra_copies.get_mut(&(hash, group as u8)) {
@@ -423,12 +383,6 @@ impl WorkerGroups {
                 inner.newest.leave(&waiting);
                 let mask = waiting.mask;
                 inner.place_mask(hash, mask);
-                transfer_copies(
-                    &mut inner.pending_extra,
-                    &mut inner.extra_copies,
-                    hash,
-                    mask,
-                );
                 for group in bits(mask) {
                     let at = inner.group_at(group);
                     inner.groups[at].placed += 1;
@@ -514,8 +468,7 @@ impl WorkerGroups {
             }
             if rest != 0 {
                 if let Some(waiting) = inner.pending.get_mut(&hash) {
-                    let gone = take_copies(&mut inner.pending_extra, hash, waiting.mask & rest);
-                    waiting.mask &= !gone;
+                    waiting.mask &= !rest;
                     if waiting.mask == 0 {
                         if let Some(waiting) = inner.pending.remove(&hash) {
                             inner.newest.leave(&waiting);
@@ -537,12 +490,11 @@ impl WorkerGroups {
         inner.pending.clear();
         inner.newest = Newest::default();
         inner.extra_copies.clear();
-        inner.pending_extra.clear();
         inner.shared_holders.clear();
         inner.incomplete = false;
     }
 
-    /// The blocks the groups hold wait for new names, with their copies.
+    /// Pending bits cannot represent extra copies, so those counts are discarded.
     pub fn restarted(&self) {
         let inner = &mut *self.inner.write();
         let mut named = std::mem::take(&mut inner.by_engine);
@@ -550,12 +502,6 @@ impl WorkerGroups {
         for (hash, Named { mask, .. }) in named.drain().chain(lingering.drain()) {
             if mask != 0 {
                 inner.pend(hash, mask);
-                transfer_copies(
-                    &mut inner.extra_copies,
-                    &mut inner.pending_extra,
-                    hash,
-                    mask,
-                );
             }
         }
         (inner.by_engine, inner.lingering) = (named, lingering);
@@ -565,8 +511,8 @@ impl WorkerGroups {
         inner.incomplete = false;
     }
 
-    /// For a nonzero mask, queue one copy of each worker hash for [`Self::main_stored`]. Returns how
-    /// many wait at no other block's cost.
+    /// For a nonzero mask, queue worker hashes for [`Self::main_stored`]. Returns how many wait at
+    /// no other block's cost.
     pub fn waiting(&self, mask: u16, hashes: &[SequenceHash]) -> usize {
         if mask == 0 {
             return 0;

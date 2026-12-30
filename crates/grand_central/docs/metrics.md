@@ -245,6 +245,9 @@ Its `document_awaited` counts the requests of a controller that holds no spec.
   `smg_grand_central_decide_busy_total` holds those answers under `unspecified`.
   `smg_grand_central_worker_list_unproven` reads 1 meanwhile.
 
+- A `DecideRequest.mirror` ask answered by a decider updates none of `smg_grand_central_decide_seconds`, `smg_grand_central_decide_busy_total`, `smg_grand_central_decide_no_decision_total` or `smg_grand_central_decide_asked_again_total`.
+  A `Busy` the stream gives such an ask, before a decider or at the term fence, still counts in `smg_grand_central_decide_busy_total`.
+
 **`smg_policy_faults_total`.**
 This is the family an embedded gateway publishes.
 
@@ -364,6 +367,7 @@ The table below sets the classic gateway's metrics beside those of a gateway tha
 | `smg_tokio_worker_busy_ratio`, `smg_tokio_event_loop_stalls_total`, `smg_tokio_event_loop_delay_seconds`, `smg_tokio_alive_tasks`, `smg_tokio_global_queue_depth`, `smg_log_dropped_lines` | Same | Kept. Runtime and logging. |
 | `smg_allocator_resident_bytes`, `smg_allocator_allocated_bytes` | Same | Kept. Available when the gateway runs with jemalloc statistics. |
 | `smg_pd_prefill_duration_seconds`, `smg_pd_kv_transfer_duration_seconds`, `smg_pd_decode_ttft_seconds`, `smg_pd_ttft_seconds`, `smg_pd_rendezvous_failures_total`, `smg_pd_bootstrap_failures_total`, `smg_pd_kv_transfer_failures_total`, `smg_pd_kv_connector_mode_total` | Same | Kept. Prefill and decode dispatch. |
+| `smg_rl_control_calls_total`, `smg_rl_control_call_duration_seconds`, `smg_rl_fanout_total`, `smg_rl_fanout_duration_seconds`, `smg_rl_cache_cleanup_failures_total` | Same | Kept. RL control-plane calls, fan-outs and failed gateway or controller prefix-cache cleanups after RL flushes. |
 
 ### The times of an answer
 
@@ -622,11 +626,24 @@ It is read from the engine at each scrape.
 
 ### Copies of a shadow
 
-`smg_mirror_dropped_total{binding,reason}` counts requests whose copy a gateway did not send, or whose copy ended early, under a binding's [`shadow`](policy-spec.md#a-shadow).
-A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
+Three series compare both sides of a binding's [`shadow`](policy-spec.md#a-shadow) on streamed requests, by `model`, `binding` and `side` (`live` or `shadow`).
+Both sides are recorded only for streamed requests whose copy was sent.
+`binding` is the binding's position in the policy spec from 0, and `15` stands for every binding from the sixteenth on.
 
-`binding` is the binding's position in the policy spec from 0.
-`15` stands for every binding from the sixteenth on.
+| Series | What it holds |
+|---|---|
+| `smg_mirror_answers_total{model,binding,side,outcome}` | Answers for copied streamed requests, where `outcome` is `ok`, `error` or `cut`. |
+| `smg_mirror_first_token_seconds{model,binding,side}` | Time to first token of clean streamed answers, on the fine first-token buckets. |
+| `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean streamed answers, from each side's send. |
+
+When the live client leaves before its first send ends, the copy is cut too, and both sides count `cut` with no time.
+That holds even where the copy finished first.
+A copy cut by a worker change counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
+Non-streamed (collected) requests are still copied and cut with the client, but are not recorded in these three series (#15050).
+
+`smg_mirror_dropped_total{binding,reason}` counts copies the gateway did not send or ended early from a worker error or replacement.
+Client disconnects are not counted here: one after a streamed copy was sent counts `cut` above, and any other is not counted.
+A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
 
 | `reason` | What happened |
 |---|---|
@@ -748,8 +765,12 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
   An `encode` limit also reads 0 with no encode worker.
 
 - A `single`, `prefill` or `decode` load limit has no row between two worker lists.
-  A worker that joins or leaves ends the pool's list, and the rows go within about a second.
-  The next request brings them back, and no alert on their values fires in between.
+  A worker that joins or leaves ends the pool's list, and no alert on the rows' values fires in between.
+
+- For a regular single pool, a single-router gateway deciding itself takes the next list within about a second for models without provider workers.
+
+- For pairs, encoders, multi-router (IGW) gateways and controllers, rows go until the next request.
+  IGW mode is turned on by `--enable-igw`, or at start for discovery or `--grand-central-address` outside provider backends and native SGLang EPD.
 
 - A prefill or decode role whose last worker left has no such request.
   The gateway refuses each request for that pair ahead of the engine, so neither role has a row until a worker joins the empty one and a request follows.

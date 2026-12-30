@@ -1,6 +1,4 @@
 //! The wait queue of the admission step, in the engine's own process.
-#[cfg(feature = "controller")]
-use std::sync::atomic::AtomicU64;
 use std::{
     cell::Cell,
     cmp::Reverse,
@@ -13,6 +11,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(feature = "controller")]
+use std::{collections::VecDeque, sync::atomic::AtomicU64};
 
 use parking_lot::{Mutex, MutexGuard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -601,7 +601,7 @@ type Place = (Instant, Reverse<i32>, u64);
 pub(crate) struct Turned {
     tickets: Mutex<BTreeSet<Place>>,
     #[cfg(feature = "controller")]
-    named: Mutex<Vec<u64>>,
+    named: Mutex<VecDeque<u64>>,
     #[cfg(feature = "controller")]
     any_named: AtomicBool,
     wake: Notify,
@@ -622,7 +622,7 @@ impl Turned {
         let mut named = self.named.lock();
         let takes = named.len() < NAMED_MOST;
         if takes {
-            named.push(lease);
+            named.push_back(lease);
             self.any_named.store(true, Ordering::Release);
         }
         takes
@@ -637,7 +637,30 @@ impl Turned {
         }
         let mut named = self.named.lock();
         self.any_named.store(false, Ordering::Release);
-        std::mem::take(&mut *named)
+        std::mem::take(&mut *named).into()
+    }
+
+    /// How many leases stand named. With none this takes no lock.
+    #[cfg(feature = "controller")]
+    pub(crate) fn named_now(&self) -> usize {
+        if self.any_named.load(Ordering::Acquire) {
+            self.named.lock().len()
+        } else {
+            0
+        }
+    }
+
+    /// `handed_on` is checked under the list's lock, so a replaced session takes no lease that was
+    /// named behind its replacement.
+    #[cfg(feature = "controller")]
+    pub(crate) fn next_named_unless(&self, handed_on: impl FnOnce() -> bool) -> Option<u64> {
+        let mut named = self.named.lock();
+        if handed_on() {
+            return None;
+        }
+        let next = named.pop_front();
+        self.any_named.store(!named.is_empty(), Ordering::Release);
+        next
     }
 
     #[cfg(any(test, feature = "controller"))]
@@ -2635,8 +2658,10 @@ impl Pushing<'_> {
     }
 
     pub(crate) fn applied(mut self, rooms: &impl Rooms, now: Instant) -> Wakes {
-        Tickets::applied(&mut self.0, rooms, now);
-        self.0.into_wakes()
+        Tickets::with_load_defer(rooms, || {
+            Tickets::applied(&mut self.0, rooms, now);
+            self.0.into_wakes()
+        })
     }
 }
 
@@ -2737,25 +2762,25 @@ impl Tickets {
         now: Instant,
         charge: Option<TurnCharge>,
     ) -> (Admitted, Option<TakenTicket>) {
+        Self::with_load_defer(rooms, || {
+            self.admit_with_aged_inner(asked, room, rooms, now, charge)
+        })
+    }
+
+    #[inline(always)]
+    fn with_load_defer<R>(rooms: &impl Rooms, f: impl FnOnce() -> R) -> R {
         if rooms.reads_in_flight() {
-            return self.admit_with_aged_deferred(asked, room, rooms, now, charge);
+            return Self::with_load_defer_cold(f);
         }
-        self.admit_with_aged_inner(asked, room, rooms, now, charge)
+        f()
     }
 
     #[cold]
     #[inline(never)]
-    fn admit_with_aged_deferred(
-        &self,
-        asked: &Asked<'_>,
-        room: &dyn Room,
-        rooms: &impl Rooms,
-        now: Instant,
-        charge: Option<TurnCharge>,
-    ) -> (Admitted, Option<TakenTicket>) {
+    fn with_load_defer_cold<R>(f: impl FnOnce() -> R) -> R {
         let mut payloads = DeferredPayloads::default();
         let _load_defer = LoadDefer::enter(&mut payloads);
-        self.admit_with_aged_inner(asked, room, rooms, now, charge)
+        f()
     }
 
     #[inline(never)]
@@ -3327,6 +3352,16 @@ impl Tickets {
     pub(super) fn handed<'a, R: Rooms>(
         &self,
         room: &LoadLimits,
+        order: (&str, u8),
+        rooms: &'a R,
+        now: Instant,
+    ) -> (bool, Option<DeferredSeek<R::Room<'a>>>, Wakes) {
+        Self::with_load_defer(rooms, || self.handed_inner(room, order, rooms, now))
+    }
+
+    fn handed_inner<'a, R: Rooms>(
+        &self,
+        room: &LoadLimits,
         (model, pools): (&str, u8),
         rooms: &'a R,
         now: Instant,
@@ -3400,6 +3435,10 @@ impl Tickets {
     #[cold]
     #[inline(never)]
     pub(crate) fn filed_back(&self, id: u64, back: &PutBack<'_>, rooms: &impl Rooms, now: Instant) {
+        Self::with_load_defer(rooms, || self.filed_back_inner(id, back, rooms, now));
+    }
+
+    fn filed_back_inner(&self, id: u64, back: &PutBack<'_>, rooms: &impl Rooms, now: Instant) {
         let admission = back.room.name();
         let in_force = rooms.number();
         let same = back
@@ -3502,6 +3541,10 @@ impl Tickets {
     /// `false` where lent an earlier document than the file last heard put in force: it takes
     /// nothing off, and the caller asks again under the document in force.
     pub(crate) fn give_up_untaken(&self, id: u64, rooms: &impl Rooms, now: Instant) -> bool {
+        Self::with_load_defer(rooms, || self.give_up_untaken_inner(id, rooms, now))
+    }
+
+    fn give_up_untaken_inner(&self, id: u64, rooms: &impl Rooms, now: Instant) -> bool {
         let deferred = {
             let mut file = self.file.lock();
             if rooms.number() < file.under {
@@ -3702,6 +3745,10 @@ impl Tickets {
     /// Returns `false` if lent a spec older than the spec in force so the caller can retry under
     /// the active spec; removes nothing then.
     pub(crate) fn give_up(&self, id: u64, rooms: &impl Rooms, now: Instant) -> bool {
+        Self::with_load_defer(rooms, || self.give_up_inner(id, rooms, now))
+    }
+
+    fn give_up_inner(&self, id: u64, rooms: &impl Rooms, now: Instant) -> bool {
         #[cfg(test)]
         tests::run_at_the_file();
         let deferred = {
@@ -3775,7 +3822,11 @@ impl Tickets {
             let own = theirs && ticket.gateway == gateway;
             ticket.place(id).filter(|_| own)
         };
-        if turned.also(file.tickets.iter().filter_map(stands)) {
+        #[cfg(feature = "controller")]
+        let named = |turned: &Turned| turned.named_now() != 0;
+        #[cfg(not(feature = "controller"))]
+        let named = |_: &Turned| false;
+        if turned.also(file.tickets.iter().filter_map(stands)) || named(&turned) {
             file.turned.wakes.push(WakeOne::Turned(Arc::clone(&turned)));
         }
         turned
@@ -3842,6 +3893,10 @@ impl Tickets {
     /// removes nothing, and the caller asks again under the document in force. [`Waited::Gone`] if
     /// it no longer waits: its turn came first, or it left.
     pub(crate) fn waited(&self, id: u64, rooms: &impl Rooms, now: Instant) -> Waited {
+        Self::with_load_defer(rooms, || self.waited_inner(id, rooms, now))
+    }
+
+    fn waited_inner(&self, id: u64, rooms: &impl Rooms, now: Instant) -> Waited {
         #[cfg(test)]
         tests::run_at_the_file();
         let (hint, deferred) = {
@@ -4020,6 +4075,10 @@ impl Tickets {
     }
 
     fn wake_orders(&self, rooms: &impl Rooms, now: Instant, wake: WakeOrders) {
+        Self::with_load_defer(rooms, || self.wake_orders_inner(rooms, now, wake));
+    }
+
+    fn wake_orders_inner(&self, rooms: &impl Rooms, now: Instant, wake: WakeOrders) {
         #[cfg(test)]
         tests::run_at_the_file();
         let deferred = {
@@ -4035,6 +4094,10 @@ impl Tickets {
 
     /// Wakes only `room`'s order for `model` when `rooms` is still the spec in force.
     pub(crate) fn wake_one(&self, on: (&Arc<LoadLimits>, &str), rooms: &impl Rooms, at: Instant) {
+        Self::with_load_defer(rooms, || self.wake_one_inner(on, rooms, at));
+    }
+
+    fn wake_one_inner(&self, on: (&Arc<LoadLimits>, &str), rooms: &impl Rooms, at: Instant) {
         #[cfg(test)]
         {
             tests::run_at_the_file();
@@ -4070,6 +4133,10 @@ impl Tickets {
 
     /// Every order is woken here, since no load-limit event fires on time alone.
     pub(crate) fn sweep(&self, rooms: &impl Rooms, now: Instant) {
+        Self::with_load_defer(rooms, || self.sweep_inner(rooms, now));
+    }
+
+    fn sweep_inner(&self, rooms: &impl Rooms, now: Instant) {
         let deferred = {
             let mut file = self.file.lock();
             file.charged_here.expire(rooms, now);

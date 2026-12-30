@@ -921,6 +921,9 @@ pub(crate) fn init_metrics() {
         "Copies of a `shadow` that were not sent or ended early, by the binding's place from 0 \
          and by reason"
     );
+    describe_counter!("smg_mirror_answers_total", "Copied answers by side");
+    describe_histogram!("smg_mirror_first_token_seconds", "Copied first-token time");
+    describe_histogram!("smg_mirror_duration_seconds", "Copied generation time");
     describe_counter!(POLICY_FAULTS_TOTAL, POLICY_FAULTS_HELP);
     describe_histogram!(
         "smg_cache_aware_match_ratio",
@@ -1293,6 +1296,10 @@ fn histogram_bucket_overrides(duration_buckets: Option<Vec<f64>>) -> HashMap<Mat
         (
             per_output_token_matcher,
             REQUEST_TIME_PER_OUTPUT_TOKEN_BUCKETS.to_vec(),
+        ),
+        (
+            Matcher::Full("smg_mirror_first_token_seconds".into()),
+            TIME_TO_FIRST_TOKEN_BUCKETS.to_vec(),
         ),
         (
             canary_matcher,
@@ -2226,6 +2233,22 @@ impl Metrics {
     pub(crate) fn record_copy_dropped(binding: u32, reason: &'static str) {
         let binding = binding.min(15).to_string();
         counter!("smg_mirror_dropped_total", "binding" => binding, "reason" => reason).increment(1);
+    }
+
+    pub(crate) fn record_mirror_answer(
+        model_id: &str,
+        binding: u32,
+        side: &'static str,
+        (outcome, times): (&'static str, Option<(Option<Duration>, Duration)>),
+    ) {
+        let (m, b) = (intern_model_label(model_id), binding.min(15).to_string());
+        counter!("smg_mirror_answers_total", "model" => m.clone(), "binding" => b.clone(), "side" => side, "outcome" => outcome).increment(1);
+        let Some((ttft, whole)) = times else { return };
+        let h = |n| histogram!(n, "model" => m.clone(), "binding" => b.clone(), "side" => side);
+        h("smg_mirror_duration_seconds").record(whole.as_secs_f64());
+        if let Some(ttft) = ttft {
+            h("smg_mirror_first_token_seconds").record(ttft.as_secs_f64());
+        }
     }
 
     pub fn record_worker_error(
