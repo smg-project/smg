@@ -1827,7 +1827,11 @@ fn tool_calls_bonus(calls: &[Value], limit: usize) -> usize {
                     let bytes = s.as_bytes();
                     let keys = memchr::memchr_iter(b':', bytes)
                         .filter(|&p| {
-                            p > 0 && bytes[p - 1] == b'"' && (p < 2 || bytes[p - 2] != b'\\')
+                            let mut q = p;
+                            while q > 0 && matches!(bytes[q - 1], b' ' | b'\t' | b'\n' | b'\r') {
+                                q -= 1;
+                            }
+                            q > 0 && bytes[q - 1] == b'"' && (q < 2 || bytes[q - 2] != b'\\')
                         })
                         .take(limit.min(MAX_STR_CALL_KEY_ESTIMATE))
                         .count()
