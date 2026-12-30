@@ -7542,7 +7542,7 @@ pub(crate) mod tests {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 95);
                 }
                 "par_4_one_key_comma_val_str_calls" => {
-                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 123);
+                    assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 95);
                 }
                 "tool_array_saturation_boundary_513" => {
                     assert_eq!(RAW_SEGMENT_ESTIMATE.with(Cell::get), 513);
@@ -9717,17 +9717,112 @@ pub(crate) mod tests {
                     rendered.segments.capacity()
                 );
             }
-            // Dynamic user/name segments must never carry a static tag seal.
-            for seg in &rendered.segments {
-                if seg.text_ref().as_str() == "<|open|>message role=\"user\"<|sep|>"
-                    && !seg.allow_special()
-                {
-                    assert!(
-                        seg.tag_index().is_none(),
-                        "seed_case={seed_case}: dynamic content segment must never be sealed"
-                    );
-                }
-            }
+            let sealed_user = PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN);
+            let want = msgs
+                .iter()
+                .filter(|m| {
+                    m["role"] == "user"
+                        && m.get("name")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty)
+                })
+                .count();
+            assert_eq!(
+                rendered
+                    .segments
+                    .iter()
+                    .filter(|s| **s == sealed_user)
+                    .count(),
+                want,
+                "seed_case={seed_case}: user content must never become a sealed role tag"
+            );
+        }
+    }
+
+    #[test]
+    fn string_tool_arguments_with_commas_arrays_and_escaped_json_do_not_overreserve() {
+        let commas_code: String = (0..200).map(|i| format!("a{i},")).collect();
+        let write_commas = serde_json::to_string(&json!({
+            "path": "a.rs",
+            "content": commas_code,
+        }))
+        .unwrap();
+        let mut prose_4k = String::with_capacity(4200);
+        for i in 0..200 {
+            prose_4k.push_str(&format!(r#"item {i}, {{"a":{i},"b":"v{i}"}}, "#));
+        }
+        assert!(prose_4k.len() >= 4096);
+        let write_prose = serde_json::to_string(&json!({
+            "path": "a.rs",
+            "content": prose_4k,
+        }))
+        .unwrap();
+        let ids_80: Vec<usize> = (1..=80).collect();
+        let array_80 = serde_json::to_string(&json!({ "ids": ids_80 })).unwrap();
+
+        let p_think = params(Some(true), None);
+        let p_nogen = ChatTemplateParams {
+            add_generation_prompt: false,
+            thinking: Some(false),
+            ..Default::default()
+        };
+        let make_write_conv = |args: String| {
+            vec![
+                json!({"role": "system", "content": "sys"}),
+                json!({"role": "user", "content": "edit"}),
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "function": {"name": "write_file", "arguments": args}
+                    }]
+                }),
+                json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+                json!({"role": "user", "content": "done"}),
+            ]
+        };
+        let conv_commas = make_write_conv(write_commas);
+        let conv_prose = make_write_conv(write_prose);
+        let conv_array = vec![
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "function": {"name": "f", "arguments": array_80}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "ok"}),
+        ];
+
+        for (label, msgs, p, main_cap, want_cap) in [
+            (
+                "write_200_commas",
+                &conv_commas,
+                &p_think,
+                128usize,
+                64usize,
+            ),
+            ("nested_array_80", &conv_array, &p_nogen, 64, 32),
+            ("prose_4k_escaped_json", &conv_prose, &p_think, 128, 64),
+        ] {
+            INITIAL_SEGMENT_CAP.with(|c| c.set(usize::MAX));
+            let rendered =
+                render_kimi_k3_xtml_prompt_cow(KimiXtml::K3, Cow::Borrowed(msgs), p, None).unwrap();
+            let start_cap = INITIAL_SEGMENT_CAP.with(Cell::get);
+            assert!(
+                start_cap <= main_cap,
+                "{label}: start_cap {start_cap} exceeded base {main_cap}"
+            );
+            assert_eq!(start_cap, want_cap, "{label}: unexpected start_cap");
+            assert_eq!(
+                rendered.segments.capacity(),
+                start_cap,
+                "{label}: reallocated {start_cap} -> {} (len={})",
+                rendered.segments.capacity(),
+                rendered.segments.len()
+            );
         }
     }
 
@@ -9796,9 +9891,9 @@ pub(crate) mod tests {
         }));
         assert_eq!(edge.len(), 170);
         let (_, bonus, _) = scan_tool_runs(&edge);
-        assert!(
-            bonus >= 3,
-            "budget-crossing named multipart turn must not underflow"
+        assert_eq!(
+            bonus, 4,
+            "budget-crossing named multipart turn must clamp the parts bonus without underflow"
         );
     }
 

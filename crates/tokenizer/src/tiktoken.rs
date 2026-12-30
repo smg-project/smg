@@ -7686,7 +7686,26 @@ mod tests {
         // Every inner word of all 18 whole static tags is registered as a special token (500..),
         // and cross-edge BPE merges exist so shifting any seam or setting allow_special=true on an
         // inner piece changes the token IDs immediately.
-        let inner_words = [
+        let inner_base = [
+            "message",
+            " role",
+            "role",
+            "user",
+            "system",
+            "assistant",
+            " type",
+            "type",
+            "tool-declare",
+            "tool-choice",
+            "json",
+            "object",
+            "think",
+            "response",
+            "tools",
+            "call",
+            "argument",
+        ];
+        let inner_long = [
             "message",
             " role",
             "role",
@@ -7701,58 +7720,59 @@ mod tests {
             "response-format",
             "json",
             "object",
-            "think",
-            "response",
             "tools",
             "call",
             "argument",
         ];
         let mut model = full_byte_tiktoken_model();
         let merges: &[&[u8]] = &[
-            b"so", b"hi", b"es", b"ag", b"ge", b"ol", b"us", b"sy", b"st", b"as", b"si", b"ta",
-            b"ty", b"pe", b"ob", b"je", b"ec", b"re", b"po", b"oo", b"al", b"rg", b"um", b"en",
-            b"me", b"ss", b"sa", b"ro", b"le", b"se", b"er", b"te", b"em", b"is", b"an", b"nt",
-            b"yp", b"js", b"on", b"json", b"bj", b"ct", b"th", b"in", b"nk", b"sp", b"ns", b"to",
+            b"js", b"on", b"json", b"so", b"hi", b"es", b"ag", b"ge", b"ol", b"us", b"sy", b"st",
+            b"as", b"si", b"ta", b"ty", b"pe", b"ob", b"je", b"ec", b"re", b"po", b"oo", b"al",
+            b"rg", b"um", b"en", b"me", b"ss", b"sa", b"ro", b"le", b"se", b"er", b"te", b"em",
+            b"is", b"an", b"nt", b"yp", b"bj", b"ct", b"th", b"in", b"nk", b"sp", b"ns", b"to",
             b"ls", b"ca", b"ll", b"ar", b"gu", b"=\"", b"\"<", b">m", b">t", b">r", b">j", b">c",
             b">a", b"e<", b"k<", b"n<", b"s<", b"l<", b"t<", b"e ",
         ];
         for (i, m) in merges.iter().enumerate() {
             model.push_str(&format!("{} {}\n", STANDARD.encode(m), 256 + i));
         }
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("tiktoken.model"), model).unwrap();
-        std::fs::write(
-            dir.path().join("config.json"),
-            r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
-        )
-        .unwrap();
-        let mut decoder = serde_json::Map::new();
-        for (id, tok) in [
-            (400, "<|open|>"),
-            (401, "<|close|>"),
-            (402, "<|sep|>"),
-            (403, "<|end_of_msg|>"),
-        ] {
-            decoder.insert(
-                id.to_string(),
-                serde_json::json!({"content": tok, "special": true}),
-            );
-        }
-        for (i, word) in inner_words.iter().enumerate() {
-            decoder.insert(
-                (500 + i).to_string(),
-                serde_json::json!({"content": word, "special": true}),
-            );
-        }
-        std::fs::write(
-            dir.path().join("tokenizer_config.json"),
-            serde_json::json!({
-                "pretokenize_regex": r"[^\n]+",
-                "added_tokens_decoder": decoder,
-            })
-            .to_string(),
-        )
-        .unwrap();
+        let make_fixture = |words: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("tiktoken.model"), &model).unwrap();
+            std::fs::write(
+                dir.path().join("config.json"),
+                r#"{"architectures": ["KimiK3ForConditionalGeneration"]}"#,
+            )
+            .unwrap();
+            let mut decoder = serde_json::Map::new();
+            for (id, tok) in [
+                (400, "<|open|>"),
+                (401, "<|close|>"),
+                (402, "<|sep|>"),
+                (403, "<|end_of_msg|>"),
+            ] {
+                decoder.insert(
+                    id.to_string(),
+                    serde_json::json!({"content": tok, "special": true}),
+                );
+            }
+            for (i, word) in words.iter().enumerate() {
+                decoder.insert(
+                    (500 + i).to_string(),
+                    serde_json::json!({"content": word, "special": true}),
+                );
+            }
+            std::fs::write(
+                dir.path().join("tokenizer_config.json"),
+                serde_json::json!({
+                    "pretokenize_regex": r"[^\n]+",
+                    "added_tokens_decoder": decoder,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            dir
+        };
 
         type WholeCase = (k3_tags::StaticControlTag, &'static [(bool, &'static str)]);
         const WHOLE_TAGS: [WholeCase; 18] = [
@@ -7925,24 +7945,42 @@ mod tests {
             "every pieced control tag in all_static_tag_segments must be covered"
         );
 
-        for use_native in [true, false] {
-            let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
-            let native = use_native.then_some(tok.native.as_deref()).flatten();
-            let mut allowed = LazySpecials::new(&tok.tokenizer);
-            for (idx, (tag, pieces)) in WHOLE_TAGS.iter().enumerate() {
-                let mut want = Vec::new();
-                for &(sp, piece) in *pieces {
-                    encode_piece(&mut allowed, native, piece, sp, &mut want).unwrap();
+        for (fixture, words) in [
+            ("base_specials", inner_base.as_slice()),
+            ("long_specials", inner_long.as_slice()),
+        ] {
+            let dir = make_fixture(words);
+            for use_native in [true, false] {
+                let tok = TiktokenTokenizer::from_dir(dir.path()).unwrap();
+                let native = if use_native {
+                    assert!(
+                        tok.uses_native_encoder(),
+                        "{fixture}: vocabulary must build NativeEncoder"
+                    );
+                    Some(
+                        tok.native
+                            .as_deref()
+                            .expect("native pass requires NativeEncoder"),
+                    )
+                } else {
+                    None
+                };
+                let mut allowed = LazySpecials::new(&tok.tokenizer);
+                for (idx, (tag, pieces)) in WHOLE_TAGS.iter().enumerate() {
+                    let mut want = Vec::new();
+                    for &(sp, piece) in *pieces {
+                        encode_piece(&mut allowed, native, piece, sp, &mut want).unwrap();
+                    }
+                    let seg = [PromptSegment::from_static_tag(*tag)];
+                    let cold = encode_segments(&tok.tokenizer, native, &seg, false).unwrap();
+                    let warm = encode_segments(&tok.tokenizer, native, &seg, false).unwrap();
+                    assert_eq!(cold, want, "{fixture} tag #{idx} native={use_native} cold");
+                    assert_eq!(warm, want, "{fixture} tag #{idx} native={use_native} warm");
+                    assert!(
+                        !cold.iter().any(|&id| id >= 500),
+                        "{fixture} tag #{idx} native={use_native}: inner special ID: {cold:?}"
+                    );
                 }
-                let seg = [PromptSegment::from_static_tag(*tag)];
-                let cold = encode_segments(&tok.tokenizer, native, &seg, false).unwrap();
-                let warm = encode_segments(&tok.tokenizer, native, &seg, false).unwrap();
-                assert_eq!(cold, want, "tag #{idx} native={use_native} cold");
-                assert_eq!(warm, want, "tag #{idx} native={use_native} warm");
-                assert!(
-                    !cold.iter().any(|&id| id >= 500),
-                    "tag #{idx} native={use_native}: inner word got special ID: {cold:?}"
-                );
             }
         }
     }

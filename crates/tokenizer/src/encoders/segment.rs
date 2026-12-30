@@ -329,8 +329,20 @@ mod tests {
             );
             let wrapped = format!("x{marker}y");
             assert!(
-                !PromptSegment::control(&wrapped).piece_allow_special(&wrapped),
-                "control segment substring {wrapped:?} must not match piece_allow_special"
+                !PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN)
+                    .piece_allow_special(&wrapped),
+                "pieced control tag substring {wrapped:?} must not allow_special"
+            );
+        }
+        assert!(
+            !PromptSegment::from_static_tag(k3_tags::ROLE_USER_PLAIN)
+                .piece_allow_special("message"),
+            "pieced control tag inner word must stay plain text"
+        );
+        for unsplit in ["[EOS]", "</think>", "x<|open|>y"] {
+            assert!(
+                PromptSegment::control(unsplit).piece_allow_special(unsplit),
+                "unsplit control segment {unsplit:?} must preserve allow_special"
             );
         }
     }
