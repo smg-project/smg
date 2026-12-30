@@ -278,7 +278,11 @@ impl KvEventMonitor {
                 // so nothing is cleared and the other cursors keep their place.
                 // The exception: what unranked batches stored may be left from its old life.
                 if state.counts_rank(rank) {
-                    if state.index.blocks.is_empty() {
+                    if state.index.blocks.is_empty()
+                        && state.index.groups.as_ref().is_none_or(|groups| {
+                            groups.retained_blocks() == 0 && groups.pending_blocks() == 0
+                        })
+                    {
                         state.unranked_life = None;
                     } else {
                         state.ranks.entry(rank).or_default().mark_degraded();

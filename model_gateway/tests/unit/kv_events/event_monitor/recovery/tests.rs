@@ -475,9 +475,14 @@ fn an_unfinished_snapshot_leaves_a_counted_active_rank_unsettled_until_it_is_set
 #[test]
 fn a_completed_snapshot_forgets_a_rank_it_had_no_chunk_of_and_keeps_the_others() {
     let mut rank = RankState::default();
-    rank.start_over_unsettled(true, 7);
-    rank.snapshot_completed();
-    assert_eq!(rank.incarnation(), 0);
+    for counted in [true, false] {
+        assert_eq!(rank.admit(1, false, 7), Admission::Apply);
+        rank.start_over_unsettled(counted, 7);
+        assert_eq!(rank.incarnation(), 7);
+        rank.snapshot_completed();
+        assert_eq!(rank.incarnation(), 0);
+        assert!(!rank.is_unsettled());
+    }
 
     rank.resync_to(5, 7);
     rank.mark_degraded();

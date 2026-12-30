@@ -3,13 +3,14 @@ use std::{
     future::Future,
     net::SocketAddr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
 
 use anyhow::Result;
+use futures::{future::BoxFuture, StreamExt};
 use parking_lot::RwLock;
 use rand::seq::{IndexedRandom, SliceRandom};
 use tokio::sync::{mpsc, watch, Mutex};
@@ -94,6 +95,19 @@ impl DialTarget {
 }
 
 pub(crate) const ROUND_PERIOD: Duration = Duration::from_secs(1);
+/// A common resolver asks its second server only after 5 s.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+/// End-to-end bound on each named ping and default status broadcast.
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
+/// How many addresses of one name are dialed at a time, so that a dead one delays few others.
+const NAME_DIALS: usize = 8;
+
+type LookUp = dyn Fn(String) -> BoxFuture<'static, Result<Vec<SocketAddr>>> + Send + Sync;
+
+async fn look_up(name: String) -> Result<Vec<SocketAddr>> {
+    let found = tokio::time::timeout(LOOKUP_TIMEOUT, tokio::net::lookup_host(name));
+    Ok(found.await??.collect())
+}
 
 /// The per-node event loop driver, one per mesh node.
 pub struct GossipController {
@@ -101,6 +115,11 @@ pub struct GossipController {
     self_name: String,
     self_addr: SocketAddr,
     init_peers: Vec<SocketAddr>,
+    /// The `host:port` join peers, sought beside the rounds.
+    init_peer_names: Vec<String>,
+    literals_sought: AtomicBool,
+    names_unsought: AtomicUsize,
+    look_up: Box<LookUp>,
     dialer: Arc<Dialer>,
     peers_sought: Arc<AtomicBool>,
     sync_connections: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
@@ -125,12 +144,17 @@ impl GossipController {
                 peer.set_flowinfo(0);
             }
         }
+        let literals_sought = AtomicBool::new(init_peers.is_empty());
         Self {
             state,
             self_name: self_name.to_string(),
             self_addr,
             peers_sought,
             init_peers,
+            init_peer_names: Vec::new(),
+            literals_sought,
+            names_unsought: AtomicUsize::new(0),
+            look_up: Box::new(|name| Box::pin(look_up(name))),
             dialer,
             sync_connections: Arc::new(Mutex::new(HashMap::new())),
             current_stream_batch: Arc::new(RwLock::new(Arc::new(RoundBatch::default()))),
@@ -141,6 +165,12 @@ impl GossipController {
 
     pub fn with_mesh_kv(mut self, mesh_kv: Arc<MeshKV>) -> Self {
         self.mesh_kv = Some(mesh_kv);
+        self
+    }
+
+    pub(crate) fn with_init_peer_names(mut self, names: Vec<String>) -> Self {
+        self.names_unsought = AtomicUsize::new(names.len());
+        self.init_peer_names = names;
         self
     }
 
@@ -162,7 +192,86 @@ impl GossipController {
     }
 
     #[instrument(fields(name = %self.self_name), skip(self, signal))]
-    pub async fn event_loop(self, mut signal: watch::Receiver<bool>) -> Result<()> {
+    pub async fn event_loop(self, signal: watch::Receiver<bool>) -> Result<()> {
+        self.literals_sought
+            .store(self.init_peers.is_empty(), Ordering::SeqCst);
+        let mut stop = signal.clone();
+        let seek_names = async {
+            let names = self.init_peer_names.iter().map(|name| self.seek_name(name));
+            tokio::select! {
+                biased;
+                _ = stop.changed() => {}
+                _ = futures::future::join_all(names) => {}
+            }
+        };
+        let (ended, ()) = tokio::join!(self.rounds(signal), seek_names);
+        ended
+    }
+
+    /// Looks a name up again and again, and pings each address found that no live member holds.
+    async fn seek_name(&self, name: &str) {
+        let mut retry = RetryManager::default();
+        loop {
+            match (self.look_up)(name.to_owned()).await {
+                Ok(found) => {
+                    let pings = futures::stream::iter(found);
+                    let ping = |addr| self.introduce(name, addr);
+                    pings.for_each_concurrent(NAME_DIALS, ping).await;
+                }
+                Err(e) => self.log_failed_seek(&format!("Failed to look up join peer {name}: {e}")),
+            }
+            if retry.attempt_count() == 0 {
+                self.names_unsought.fetch_sub(1, Ordering::SeqCst);
+                self.end_seeking();
+            }
+            retry.record_attempt();
+            tokio::time::sleep(retry.next_delay()).await;
+        }
+    }
+
+    /// Only records who answers: the rounds alone open streams, so no member gets two.
+    async fn introduce(&self, name: &str, addr: SocketAddr) {
+        let node = NodeState {
+            name: name.to_owned(),
+            address: addr.to_string(),
+            ..Default::default()
+        };
+        let (probe, state_sync) = {
+            let table = self.state.read();
+            if self.probe_sockets(&table).any(|(held, address)| {
+                self.is_live_peer(&held.name, held) && address.parse() == Ok(addr)
+            }) {
+                return;
+            }
+            let probe = Probe::join(&node, &table, &self.self_name);
+            (probe, Some(Probe::state_sync(&table, &self.self_name)))
+        };
+        let ping = gossip_message::Payload::Ping(Ping { state_sync });
+        match tokio::time::timeout(PING_TIMEOUT, self.dialer.ping(&node, Some(ping))).await {
+            Ok(Ok(answer)) => {
+                let (state, membership) = (&self.state, self.membership.as_deref());
+                let (recorded, _) =
+                    Self::record_in_table_with(state, &self.self_name, &probe, &answer, membership);
+                if recorded.is_some() {
+                    self.end_seeking();
+                }
+            }
+            Ok(Err(e)) => self.log_failed_seek(&format!("Failed to dial {name} at {addr}: {e}")),
+            Err(_) => self.log_failed_seek(&format!(
+                "Failed to dial {name} at {addr}: no answer within {PING_TIMEOUT:?}"
+            )),
+        }
+    }
+
+    fn log_failed_seek(&self, failed: &str) {
+        if self.has_another_member() {
+            log::debug!("{failed}");
+        } else {
+            log::warn!("{failed}");
+        }
+    }
+
+    async fn rounds(&self, mut signal: watch::Receiver<bool>) -> Result<()> {
         let mut round: u64 = 0;
         let mut retry_managers = HashMap::new();
         let mut join = JoinState::new(self.init_peers.len());
@@ -185,9 +294,14 @@ impl GossipController {
                     // Pick the peer after the round wait so a member marked
                     // Down or Leaving during the sleep is not treated as live.
                     let targets = self.round_targets(&mut join);
+                    if join.unprobed.is_empty() {
+                        self.literals_sought.store(true, Ordering::SeqCst);
+                        self.end_seeking();
+                    }
                     let Some(target) =
                         self.peer_to_dial(&targets, probe_round, &mut join, &retry_managers)
                     else {
+                        self.end_seeking();
                         log::debug!("No peer address available to connect");
                         continue;
                     };
@@ -258,7 +372,15 @@ impl GossipController {
                     .retain(|&index| self.init_peers.get(index) != Some(&socket));
             }
         }
-        if (join.unprobed.is_empty() || self.has_another_member())
+        self.literals_sought
+            .store(join.unprobed.is_empty(), Ordering::SeqCst);
+        self.end_seeking();
+    }
+
+    fn end_seeking(&self) {
+        let all_sought = self.literals_sought.load(Ordering::SeqCst)
+            && self.names_unsought.load(Ordering::SeqCst) == 0;
+        if (all_sought || self.has_another_member())
             && !self.peers_sought.swap(true, Ordering::AcqRel)
         {
             self.notify_membership_change();
@@ -1156,7 +1278,7 @@ pub(crate) async fn broadcast_node_states(
         return (0, target_nodes.len());
     }
 
-    let deadline = timeout.unwrap_or(Duration::from_secs(3));
+    let deadline = timeout.unwrap_or(PING_TIMEOUT);
     let broadcasts = target_nodes.iter().map(|target_node| {
         let nodes = nodes_to_broadcast.clone();
         let dialer = &dialer;

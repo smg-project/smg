@@ -1190,6 +1190,8 @@ pub struct ServerConfig {
     pub shutdown_settle_secs: Option<u64>,
     pub control_plane_auth: Option<smg_auth::ControlPlaneAuthConfig>,
     pub mesh_server_config: Option<MeshServerConfig>,
+    /// The mesh's join peers given as `host:port`, beside `init_peers` of `mesh_server_config`.
+    pub mesh_peer_names: Vec<String>,
     /// `None` means the default (0.0.0.0, auto-detect candidate IP).
     pub webrtc_bind_addr: Option<std::net::IpAddr>,
     /// host:port; defaults to `stun.l.google.com:19302`; `"none"` disables.
@@ -1227,6 +1229,7 @@ impl ServerConfig {
             shutdown_settle_secs: None,
             control_plane_auth: None,
             mesh_server_config: None,
+            mesh_peer_names: Vec::new(),
             webrtc_bind_addr: None,
             webrtc_stun_server: None,
             secret_sources: Default::default(),
@@ -2228,6 +2231,31 @@ async fn prepare_mesh_server(
     Ok(Some(prepared))
 }
 
+/// Builds the multi-threaded Tokio runtime, sizing its worker threads from `worker_threads` or
+/// Tokio's container-aware default when unset.
+pub fn build_runtime(worker_threads: Option<usize>) -> Result<tokio::runtime::Runtime, String> {
+    if worker_threads == Some(0) {
+        return Err("runtime_worker_threads must be at least 1".to_string());
+    }
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    if let Some(n) = worker_threads {
+        builder.worker_threads(n);
+    }
+    builder.enable_all().build().map_err(|err| {
+        let sizing = worker_threads.map_or(String::new(), |n| format!(" with {n} worker threads"));
+        let hint = matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::OutOfMemory
+        )
+        .then_some(
+            "; set --runtime-worker-threads (or --router-runtime-worker-threads for smg serve) \
+             lower or raise the host's thread limit",
+        )
+        .unwrap_or("");
+        format!("failed to start the async runtime{sizing}: {err}{hint}")
+    })
+}
+
 /// Run the gateway on `runtime` with no extension of a host.
 pub fn run(
     runtime: &tokio::runtime::Runtime,
@@ -2766,7 +2794,9 @@ async fn startup_with_inner(
     // for an unregistered prefix would merge with the wrong last-writer-wins semantics.
     let (mesh_server, mesh_handler) = match &config.mesh_server_config {
         Some(mesh_server_config) => {
-            let (server, handler) = MeshServerBuilder::from(mesh_server_config).build();
+            let (server, handler) = MeshServerBuilder::from(mesh_server_config)
+                .with_init_peer_names(config.mesh_peer_names.clone())
+                .build();
             (Some(server), Some(Arc::new(handler)))
         }
         None => (None, None),

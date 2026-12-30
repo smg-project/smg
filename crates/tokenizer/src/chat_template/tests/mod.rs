@@ -36,6 +36,98 @@ fn a_template_that_concatenates_tool_call_arguments_takes_them_as_text() {
         .raw_tool_call_arguments());
 }
 
+/// Llama 3.1's template refuses a turn of several calls. One that writes them all, one that writes
+/// the first alone, one that refuses any call and one that refuses an id used twice keep the turn.
+#[test]
+fn a_template_that_refuses_several_calls_takes_one_call_a_message() {
+    let refusing =
+        "{% for m in messages %}{% if m.tool_calls %}{% if m.tool_calls | length != 1 %}\
+                    {{ raise_exception('single tool-calls at once') }}{% endif %}\
+                    {{ m.tool_calls[0].function.arguments | tojson }}{% endif %}{% endfor %}";
+    let concatenating = refusing.replace(
+        "{{ m.tool_calls[0].function.arguments | tojson }}",
+        "{{ '<call>' + m.tool_calls[0].function.arguments }}",
+    );
+    let first_alone = "{% for m in messages %}{% if m.tool_calls %}\
+                       {{ m.tool_calls[0].function.name }}{% endif %}{% endfor %}";
+    let no_call = "{% for m in messages %}{% if m.tool_calls %}{{ raise_exception('no calls') }}\
+                   {% endif %}{% endfor %}";
+    let distinct_ids =
+        "{% for m in messages %}{% if m.tool_calls and m.tool_calls | length > 1 and \
+                        m.tool_calls[0].id == m.tool_calls[1].id %}\
+                        {{ raise_exception('an id used twice') }}{% endif %}{% endfor %}";
+    let load = |template: &str| ChatTemplateState::new(Some(template.to_string())).unwrap();
+    for tools in [None, Some(0), Some(1)] {
+        assert!(load(refusing).one_call_a_message(tools));
+        assert!(load(&concatenating).one_call_a_message(tools));
+        assert!(!load(no_call).one_call_a_message(tools));
+        assert!(!ChatTemplateState::empty().one_call_a_message(tools));
+    }
+    let call = |id: &str| serde_json::json!({"id": id, "type": "function", "function": {"name": id, "arguments": "{}"}});
+    let turn = serde_json::json!({"role": "assistant", "content": "", "tool_calls": [call("a"), call("b")]});
+    let alternating = "{% for m in messages %}\
+                       {% if (m.role in ['user', 'tool']) != (loop.index0 % 2 == 0) %}\
+                       {{ raise_exception('roles must alternate') }}{% endif %}\
+                       {% if m.tool_calls %}{% for c in m.tool_calls %}{{ c.function.name }}\
+                       {% endfor %}{% endif %}{% endfor %}";
+    for template in [
+        SERIALIZING_CALLS,
+        CONCATENATING_CALLS,
+        first_alone,
+        distinct_ids,
+        alternating,
+    ] {
+        let state = load(template);
+        for tools in [None, Some(0), Some(1)] {
+            assert!(!state.one_call_a_message(tools), "{template} {tools:?}");
+        }
+        let history = [
+            serde_json::json!({"role": "user", "content": "hi"}),
+            turn.clone(),
+        ];
+        let whole = state.apply(&history, ChatTemplateParams::default());
+        assert!(whole.is_ok(), "{template}: {whole:?}");
+    }
+
+    let unknown_filter = "{% for m in messages %}{% if m.tool_calls %}\
+                          {% if m.tool_calls | length > 1 %}{{ m.content | missing_filter }}\
+                          {% else %}{{ m.tool_calls[0].function.arguments | tojson }}{% endif %}\
+                          {% endif %}{% endfor %}";
+    for tools in [None, Some(0), Some(1)] {
+        assert!(!load(unknown_filter).one_call_a_message(tools));
+    }
+
+    let tools_only = "{% for m in messages %}{% if m.tool_calls %}\
+                      {% if tools and m.tool_calls | length != 1 %}\
+                      {{ raise_exception('single tool-calls at once') }}{% endif %}\
+                      {{ m.tool_calls[0].function.arguments | tojson }}{% endif %}{% endfor %}";
+    let state = load(tools_only);
+    assert!(!state.one_call_a_message(None));
+    assert!(!state.one_call_a_message(Some(0)));
+    assert!(state.one_call_a_message(Some(1)));
+
+    let pair = ChatTemplateState::from_config(ConfigChatTemplates {
+        default: Some(SERIALIZING_CALLS.to_string()),
+        tool_use: Some(refusing.to_string()),
+    })
+    .unwrap();
+    assert!(!pair.one_call_a_message(None));
+    assert!(pair.one_call_a_message(Some(0)));
+    assert!(pair.one_call_a_message(Some(1)));
+
+    let checkpoint = ChatTemplateState::from_checkpoint(
+        ConfigChatTemplates {
+            default: Some(refusing.to_string()),
+            tool_use: None,
+        },
+        Some(SERIALIZING_CALLS.to_string()),
+    )
+    .unwrap();
+    assert!(!checkpoint.one_call_a_message(None));
+    assert!(checkpoint.one_call_a_message(Some(0)));
+    assert!(checkpoint.one_call_a_message(Some(1)));
+}
+
 /// A render without a template says what the model lacks and that no request
 /// can supply it: a render call carries no template of its own. The failure is
 /// not the template's refusal, so a caller does not read it as its input's.

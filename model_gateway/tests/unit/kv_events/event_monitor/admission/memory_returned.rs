@@ -3219,3 +3219,159 @@ fn differential_random_streams_match_main_except_large_gap_and_exclusive_clear()
     assert!(stats.late_restart_uncounted > 0);
     assert!(stats.inc_restart_after_gap > 0);
 }
+
+#[test]
+fn skipped_rank_zero_restart_keeps_counting_while_cache_group_blocks_remain() {
+    use metrics_exporter_prometheus::PrometheusBuilder;
+
+    let window_group_store = |group: u32, hashes: &[i64]| -> KvCacheEvent {
+        KvCacheEvent {
+            event_id: 0,
+            data: Some(kv_cache_event::Data::Stored(KvBlocksStored {
+                blocks: hashes
+                    .iter()
+                    .map(|&block_hash| KvBlock {
+                        block_hash,
+                        token_ids: Vec::new(),
+                        block_size: 4,
+                        ..Default::default()
+                    })
+                    .collect(),
+                group_idx: Some(group),
+                kv_cache_spec_kind: Some("sliding_window".to_owned()),
+                kv_cache_spec_sliding_window: Some(16),
+                ..Default::default()
+            })),
+        }
+    };
+    let removed_group = |group: u32, ids: &[i64]| -> KvCacheEvent {
+        KvCacheEvent {
+            event_id: 0,
+            data: Some(kv_cache_event::Data::Removed(KvBlocksRemoved {
+                block_hashes: ids.to_vec(),
+                group_idx: Some(group),
+                ..Default::default()
+            })),
+        }
+    };
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let worker = "worker=\"grpc://w1:9000\"";
+    let gauge = || series_value(&handle, "smg_kv_event_degraded_ranks", &[worker]);
+
+    metrics::with_local_recorder(&recorder, || {
+        Metrics::init_kv_event_series("grpc://w1:9000");
+
+        let mut retained = Sim::new();
+        retained.state = WorkerStreamState::of_rank(Some(1));
+        assert_eq!(
+            retained.feed(&batch(
+                1,
+                None,
+                vec![stored(None, &[1]), window_group_store(1, &[1])],
+            )),
+            BatchOutcome::Applied
+        );
+        assert_eq!(
+            retained.feed(&batch(2, None, vec![removed(&[1])])),
+            BatchOutcome::Applied
+        );
+        assert!(retained.state.index.blocks.is_empty());
+        let groups = retained.state.index.groups.as_ref().expect("group view");
+        assert_eq!(groups.retained_blocks(), 1);
+        assert_eq!(groups.pending_blocks(), 0);
+
+        assert_eq!(
+            retained.feed(&batch(0, Some(0), vec![])),
+            BatchOutcome::Skipped
+        );
+        assert!(retained.state.ranks[&0].is_degraded());
+        assert_eq!(retained.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+
+        let gap = batch(4, Some(0), vec![]);
+        assert_eq!(
+            retained.feed(&gap),
+            BatchOutcome::Gap {
+                expected: 1,
+                received: 4,
+            }
+        );
+        assert_eq!(retained.feed(&gap), BatchOutcome::Skipped);
+        assert!(retained.state.ranks[&0].is_degraded());
+        assert_eq!(retained.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+
+        assert_eq!(
+            retained.feed(&batch(5, None, vec![removed_group(1, &[1])])),
+            BatchOutcome::Applied
+        );
+        let groups = retained.state.index.groups.as_ref().expect("group view");
+        assert_eq!(groups.retained_blocks(), 0);
+        assert_eq!(groups.pending_blocks(), 0);
+        assert_eq!(
+            retained.feed(&batch(0, Some(0), vec![])),
+            BatchOutcome::Skipped
+        );
+        assert!(!retained.state.ranks[&0].is_degraded());
+        assert_eq!(retained.state.degraded_ranks(), 0);
+        assert_eq!(gauge(), Some(0.0));
+        assert_eq!(
+            retained.feed(&gap),
+            BatchOutcome::Gap {
+                expected: 1,
+                received: 4,
+            }
+        );
+        assert_eq!(retained.feed(&gap), BatchOutcome::Skipped);
+        assert_eq!(retained.state.degraded_ranks(), 0);
+        assert_eq!(gauge(), Some(0.0));
+
+        let mut pending = Sim::new();
+        pending.state = WorkerStreamState::of_rank(Some(1));
+        assert_eq!(
+            pending.feed(&batch(1, None, vec![window_group_store(1, &[2])])),
+            BatchOutcome::Applied
+        );
+        assert!(pending.state.index.blocks.is_empty());
+        let groups = pending.state.index.groups.as_ref().expect("group view");
+        assert_eq!(groups.retained_blocks(), 0);
+        assert_eq!(groups.pending_blocks(), 1);
+
+        assert_eq!(
+            pending.feed(&batch(0, Some(0), vec![])),
+            BatchOutcome::Skipped
+        );
+        assert!(pending.state.ranks[&0].is_degraded());
+        assert_eq!(pending.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+
+        assert_eq!(
+            pending.feed(&gap),
+            BatchOutcome::Gap {
+                expected: 1,
+                received: 4,
+            }
+        );
+        assert_eq!(pending.feed(&gap), BatchOutcome::Skipped);
+        assert!(pending.state.ranks[&0].is_degraded());
+        assert_eq!(pending.state.degraded_ranks(), 1);
+        assert_eq!(gauge(), Some(1.0));
+
+        assert_eq!(
+            pending.feed(&batch(5, None, vec![removed_group(1, &[2])])),
+            BatchOutcome::Applied
+        );
+        let groups = pending.state.index.groups.as_ref().expect("group view");
+        assert_eq!(groups.retained_blocks(), 0);
+        assert_eq!(groups.pending_blocks(), 0);
+        assert_eq!(
+            pending.feed(&batch(0, Some(0), vec![])),
+            BatchOutcome::Skipped
+        );
+        assert!(!pending.state.ranks[&0].is_degraded());
+        assert_eq!(pending.state.degraded_ranks(), 0);
+        assert_eq!(gauge(), Some(0.0));
+    });
+}
