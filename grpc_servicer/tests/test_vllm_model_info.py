@@ -43,6 +43,8 @@ def _model_config(**overrides):
     ("configured", "env", "legacy", "modern", "speculative", "expected"),
     [
         (None, None, False, True, True, True),  # V2-only vLLM
+        (None, "0", False, True, True, True),
+        (None, "0", False, False, False, False),
         (None, None, False, True, False, True),
         (None, None, False, False, True, False),
         (None, None, False, False, False, False),
