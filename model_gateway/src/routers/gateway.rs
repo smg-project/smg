@@ -5,7 +5,10 @@
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex, PoisonError,
+    },
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -37,7 +40,7 @@ use openai_protocol::{
     UNKNOWN_MODEL_ID,
 };
 use smg_external_router::spec_for_provider;
-use smg_grand_central::engine::{LentList, Phase};
+use smg_grand_central::engine::{LentList, ModelLists, Phase};
 use smg_worker::identity::basic::ConnectionMode;
 use tracing::{debug, info, warn};
 
@@ -110,6 +113,8 @@ const ROUTER_FAMILIES: [RouterFamily; 5] = [
     },
 ];
 
+const HTTP_PD_FAMILY: usize = 2;
+const GRPC_REGULAR_FAMILY: usize = 3;
 const HTTP_REGULAR_FAMILY: usize = 4;
 
 /// `router` is `None` while the id names a router that is not mounted.
@@ -122,6 +127,8 @@ pub struct Gateway {
     worker_registry: Arc<WorkerRegistry>,
     routers: ArcSwap<HashMap<RouterId, Arc<dyn RouterTrait>>>,
     family_routers: ArcSwap<[Option<Arc<dyn RouterTrait>>; ROUTER_FAMILIES.len()]>,
+    /// Bit `i` is set once `ROUTER_FAMILIES[i]` has registered.
+    mounted_families: Arc<AtomicU8>,
     default_router: ArcSwapOption<DefaultRouter>,
     /// Serializes `register_router` and `set_default_router`: interleaved, they could leave the
     /// default without a mounted router. Requests never take it.
@@ -141,6 +148,7 @@ impl Gateway {
             worker_registry,
             routers: ArcSwap::from_pointee(HashMap::new()),
             family_routers: ArcSwap::from_pointee(std::array::from_fn(|_| None)),
+            mounted_families: Arc::new(AtomicU8::new(0)),
             default_router: ArcSwapOption::empty(),
             mounts: Mutex::new(()),
             enable_igw: false,
@@ -223,6 +231,7 @@ impl Gateway {
         if gateway.router_count() == 0 {
             return Err("No routers could be initialized".to_string());
         }
+        gateway.hand_lists();
         Ok(gateway)
     }
 
@@ -273,6 +282,8 @@ impl Gateway {
                 next[index] = Some(Arc::clone(&router));
                 next
             });
+            self.mounted_families
+                .fetch_or(1 << index, Ordering::Release);
         }
 
         match &*self.default_router.load() {
@@ -298,6 +309,23 @@ impl Gateway {
 
     pub fn router_count(&self) -> usize {
         self.routers.load().len()
+    }
+
+    pub(crate) fn hand_lists(&self) {
+        if let Some(engine) = self
+            .policies
+            .as_ref()
+            .and_then(|policies| policies.engine())
+        {
+            engine.set_lists(self.single_lists());
+        }
+    }
+
+    pub(crate) fn single_lists(&self) -> Arc<dyn ModelLists> {
+        Arc::new(SingleLists {
+            registry: Arc::clone(&self.worker_registry),
+            mounted: Arc::clone(&self.mounted_families),
+        })
     }
 
     fn family_weights(
@@ -1637,6 +1665,41 @@ impl std::fmt::Debug for Gateway {
             .field("enable_igw", &self.enable_igw)
             .field("workers_count", &self.worker_registry.get_all().len())
             .finish()
+    }
+}
+
+#[derive(Debug)]
+struct SingleLists {
+    registry: Arc<WorkerRegistry>,
+    mounted: Arc<AtomicU8>,
+}
+
+impl ModelLists for SingleLists {
+    fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
+
+    fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
+        let mounted = self.mounted.load(Ordering::Acquire);
+        let has = |family: usize| mounted & (1 << family) != 0;
+        if !has(HTTP_REGULAR_FAMILY) && !has(GRPC_REGULAR_FAMILY) {
+            return;
+        }
+        let snapshot = self.registry.get_canonical_routing_snapshot(model);
+        if snapshot.is_empty() {
+            return;
+        }
+        // The HTTP pair router holds token counts as single requests on its prefills; handing
+        // regular workers alone would mask those prefills when a list drops.
+        if has(HTTP_PD_FAMILY) && !snapshot.pool(RoutingPool::HttpPrefill).is_empty() {
+            return;
+        }
+        for (family, pool) in [
+            (HTTP_REGULAR_FAMILY, RoutingPool::HttpRegular),
+            (GRPC_REGULAR_FAMILY, RoutingPool::GrpcPipelineRegular),
+        ] {
+            if has(family) && !snapshot.pool(pool).is_empty() {
+                hand(Phase::Single, &[snapshot.lent(pool)]);
+            }
+        }
     }
 }
 

@@ -1,0 +1,416 @@
+//! The gateway hands the engine the regular single lists of the routers that registered.
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
+};
+
+use openai_protocol::{model_card::ModelCard, worker::WorkerStatus};
+use smg_grand_central::{
+    document::PolicySpec,
+    engine::{DecisionEngine, InProcess},
+};
+use smg_worker::{
+    identity::basic::{ConnectionMode, RuntimeType, WorkerType},
+    load::state::{one_rank_load_reqs_only, TestFeed},
+    registry::WorkerId,
+    test_support::no_health_check,
+};
+
+use super::{super::*, StubRouter};
+use crate::{
+    config::{
+        types::{PolicyConfig, RouterConfig},
+        RoutingMode,
+    },
+    routers::{
+        common::placement::{
+            self,
+            hold::{engine_under, holding_spec, holding_spec_by},
+            PlacementInputs, RequestHold, Stated,
+        },
+        grpc::backend_client::BasicWorkerBuilder,
+    },
+};
+
+const MODEL: &str = "m";
+
+fn reg(
+    registry: &WorkerRegistry,
+    url: &str,
+    mode: ConnectionMode,
+    role: WorkerType,
+    card: ModelCard,
+) -> WorkerId {
+    let built = BasicWorkerBuilder::new(url)
+        .connection_mode(mode)
+        .worker_type(role)
+        .runtime_type(RuntimeType::Sglang)
+        .models(vec![card])
+        .status(WorkerStatus::Ready)
+        .health_config(no_health_check())
+        .build();
+    registry.register(Arc::new(built)).expect("a free address")
+}
+
+fn holding_by_load(size: u16) -> PolicySpec {
+    serde_json::from_str(&format!(
+        r#"{{"apiVersion":"smg.policy/v1","generation":1,
+            "tenants":{{"*":{{"max_priority":100}}}},
+            "profiles":{{"p":{{"filter":["healthy"],"pick":"round-robin"}}}},
+            "admissions":{{"batch":{{
+                "load_limits":{{"single":[{{"limit":1,
+                    "metrics":[{{"name":"load.queued"}},{{"name":"sent.requests"}}]}}]}},
+                "scheduler":{{"retry_after_s":{{"min":3,"max":3}},
+                    "queues":[{{"priority":0,"size":{size},"timeout_ms":60000}}]}}}}}},
+            "bindings":[{{"match":{{"model":"*"}},"profile":"p","admission":"batch"}}]}}"#
+    ))
+    .expect("a policy document")
+}
+
+fn hosted(
+    registry: &Arc<WorkerRegistry>,
+    document: &PolicySpec,
+    reports: &[(&str, i32)],
+) -> (Arc<PolicyRegistry>, &'static InProcess, TestFeed) {
+    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let engine = engine_under(registry, document);
+    policies.set_engine(engine);
+    let feed = TestFeed::attached_to(|loads| engine.set_loads(loads.expect("a feed channel")));
+    let loads: HashMap<_, _> = reports
+        .iter()
+        .map(|&(url, q)| (url.to_owned(), one_rank_load_reqs_only(q, 0.0, 0.0)))
+        .collect();
+    feed.publish(&loads);
+    (policies, engine, feed)
+}
+
+fn counted(engine: &InProcess) -> Vec<(String, u32)> {
+    let mut rows = Vec::new();
+    engine.admission_load_limits(|row| {
+        if row.workers > 0 {
+            rows.push((row.model.to_owned(), row.workers));
+        }
+    });
+    rows
+}
+
+fn ask(
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    pool: RoutingPool,
+    hold: Option<&RequestHold>,
+) -> Option<placement::Placed> {
+    let inputs = PlacementInputs {
+        hold,
+        ..Default::default()
+    };
+    placement::select_single(
+        registry,
+        policies,
+        MODEL,
+        pool,
+        None,
+        inputs,
+        Stated::nothing,
+    )
+    .ok()
+}
+
+/// Real `Gateway::from_config` wiring: a held request stays held across a worker leave and across
+/// a policy reload (past the 1 s upkeep check), and takes a joining worker with room.
+#[tokio::test]
+async fn from_config_keeps_a_held_request_across_leave_and_reload_and_places_on_join() {
+    let first = holding_spec(60_000, false);
+    let mut router_config = RouterConfig {
+        grand_central: true,
+        policy_spec: Some(first.clone()),
+        ..RouterConfig::default()
+    };
+    router_config.mode = RoutingMode::Regular {
+        worker_urls: Vec::new(),
+    };
+    let app = Arc::new(
+        AppContext::from_config(router_config.clone(), 60, None, None)
+            .await
+            .expect("app context"),
+    );
+    let _gateway = Gateway::from_config(&ServerConfig::minimal(router_config), &app)
+        .await
+        .expect("gateway");
+
+    let (wreg, pol) = (&app.worker_registry, &app.policy_registry);
+    let (http, regular) = (ConnectionMode::Http, WorkerType::Regular);
+    let _id_a = reg(
+        wreg,
+        "http://127.0.0.1:9101",
+        http,
+        regular,
+        ModelCard::new(MODEL),
+    );
+    let id_b = reg(
+        wreg,
+        "http://127.0.0.1:9102",
+        http,
+        regular,
+        ModelCard::new(MODEL),
+    );
+    tokio::task::yield_now().await;
+
+    let guard_a = ask(wreg, pol, RoutingPool::HttpRegular, None)
+        .expect("room on a")
+        .into_guard(None);
+    let guard_b = ask(wreg, pol, RoutingPool::HttpRegular, None)
+        .expect("room on b")
+        .into_guard(None);
+
+    let hold = RequestHold::default();
+    assert!(ask(wreg, pol, RoutingPool::HttpRegular, Some(&hold)).is_none());
+    let wait = placement::turn(hold, pol).expect("the request waits");
+    tokio::pin!(wait);
+
+    wreg.remove(&id_b).expect("worker b leaves");
+    let still = tokio::time::timeout(Duration::from_millis(1_400), &mut wait).await;
+    assert!(still.is_err(), "the request waits on across the leave");
+
+    let mut second = first;
+    second.generation = 2;
+    let cfg = RouterConfig::default();
+    let applied = cfg
+        .hosted_policy(&second, &cfg.stage_table(None))
+        .expect("a valid later policy");
+    pol.engine()
+        .expect("engine")
+        .apply(applied)
+        .expect("policy reload");
+    let still = tokio::time::timeout(Duration::from_millis(1_400), &mut wait).await;
+    assert!(still.is_err(), "the request waits on across the reload");
+
+    let _id_c = reg(
+        wreg,
+        "http://127.0.0.1:9103",
+        http,
+        regular,
+        ModelCard::new(MODEL),
+    );
+    let hold = tokio::time::timeout(Duration::from_millis(500), &mut wait)
+        .await
+        .expect("placed on the joining worker")
+        .expect("a turn");
+    assert!(ask(wreg, pol, RoutingPool::HttpRegular, Some(&hold)).is_some());
+    drop((guard_a, guard_b));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_quiet_fleet_keeps_gauges_across_leave_and_join_and_places_on_join_event() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let (a, b, c) = (
+        "http://127.0.0.1:9201",
+        "http://127.0.0.1:9202",
+        "http://127.0.0.1:9203",
+    );
+    let (http, regular) = (ConnectionMode::Http, WorkerType::Regular);
+    let _id_a = reg(&registry, a, http, regular, ModelCard::new(MODEL));
+    let id_b = reg(&registry, b, http, regular, ModelCard::new(MODEL));
+    let (policies, engine, _feed) = hosted(
+        &registry,
+        &holding_spec_by(true, 60_000, false),
+        &[(a, 0), (b, 0), (c, 0)],
+    );
+    let gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
+    gateway.hand_lists();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    drop(ask(&registry, &policies, RoutingPool::HttpRegular, None).expect("warm"));
+    assert_eq!(counted(engine), [(MODEL.to_owned(), 2)]);
+
+    registry.remove(&id_b).unwrap();
+    engine.sweep(Instant::now());
+    assert_eq!(counted(engine), [(MODEL.to_owned(), 1)]);
+
+    // Fill worker a, hold a request, then join idle worker c: the join event turns it ahead of 1 s.
+    let guard_a = ask(&registry, &policies, RoutingPool::HttpRegular, None)
+        .expect("room on a")
+        .into_guard(None);
+    let hold = RequestHold::default();
+    assert!(ask(&registry, &policies, RoutingPool::HttpRegular, Some(&hold)).is_none());
+    let wait = placement::turn(hold, &policies).expect("waits");
+    tokio::pin!(wait);
+
+    let _id_c = reg(&registry, c, http, regular, ModelCard::new(MODEL));
+    let hold = tokio::time::timeout(Duration::from_millis(50), &mut wait)
+        .await
+        .expect("placed at the join event, ahead of the 1 s upkeep")
+        .expect("a turn");
+    assert!(ask(&registry, &policies, RoutingPool::HttpRegular, Some(&hold)).is_some());
+    assert_eq!(counted(engine), [(MODEL.to_owned(), 2)]);
+    drop(guard_a);
+}
+
+/// Only routers that registered lend lists (failed starts in IGW lend none), pair/external routers
+/// lend none, and an alias takeover lends no list of the other model.
+#[tokio::test(start_paused = true)]
+async fn only_registered_regular_routers_hand_their_lists_and_aliases_hand_none() {
+    assert_eq!(ROUTER_FAMILIES[HTTP_PD_FAMILY].router, router_ids::HTTP_PD);
+    assert_eq!(
+        ROUTER_FAMILIES[GRPC_REGULAR_FAMILY].router,
+        router_ids::GRPC_REGULAR
+    );
+    assert_eq!(
+        ROUTER_FAMILIES[HTTP_REGULAR_FAMILY].router,
+        router_ids::HTTP_REGULAR
+    );
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let (http_url, grpc_url) = ("http://127.0.0.1:9301", "grpc://127.0.0.1:9302");
+    let http_id = reg(
+        &registry,
+        http_url,
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        ModelCard::new(MODEL),
+    );
+    let _grpc_id = reg(
+        &registry,
+        grpc_url,
+        ConnectionMode::Grpc,
+        WorkerType::Regular,
+        ModelCard::new(MODEL),
+    );
+    let (policies, engine, _feed) = hosted(
+        &registry,
+        &holding_by_load(8),
+        &[(http_url, 10), (grpc_url, 0)],
+    );
+    let mut gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    gateway.enable_igw = true;
+    gateway.try_register(
+        router_ids::HTTP_REGULAR,
+        "HTTP Regular",
+        Ok(Box::new(StubRouter)),
+    );
+    gateway.try_register(
+        router_ids::GRPC_REGULAR,
+        "gRPC Regular",
+        Err("init failed".to_owned()),
+    );
+    gateway.hand_lists();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let mut waits: Vec<Pin<Box<dyn Future<Output = _>>>> = Vec::new();
+    for _ in 0..4 {
+        let hold = RequestHold::default();
+        assert!(ask(&registry, &policies, RoutingPool::HttpRegular, Some(&hold)).is_none());
+        waits.push(Box::pin(placement::turn(hold, &policies).expect("waits")));
+    }
+
+    registry.publish_again();
+    engine.sweep(Instant::now());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        waits
+            .iter_mut()
+            .all(|wait| wait.as_mut().poll(&mut cx).is_pending()),
+        "an unmounted gRPC router's idle worker must not release held HTTP requests"
+    );
+    assert_eq!(counted(engine), [(MODEL.to_owned(), 1)]);
+
+    for router in [
+        router_ids::HTTP_PD,
+        router_ids::GRPC_PD,
+        router_ids::GRPC_EPD,
+        router_ids::HTTP_OPENAI,
+    ] {
+        let only = Gateway::new(Arc::clone(&registry));
+        only.register_router(router.clone(), Arc::new(StubRouter));
+        only.single_lists()
+            .pools_of(MODEL, &mut |phase, _| panic!("{router:?} handed {phase:?}"));
+    }
+
+    // Alias takeover: `m` loses its canonical workers and another model claims `m` as an alias.
+    registry.remove(&http_id).unwrap();
+    registry.remove_by_url(grpc_url).unwrap();
+    reg(
+        &registry,
+        "http://127.0.0.1:9303",
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        ModelCard::new("other").with_alias(MODEL),
+    );
+    gateway
+        .single_lists()
+        .pools_of(MODEL, &mut |phase, _| panic!("alias handed {phase:?}"));
+    engine.sweep(Instant::now());
+    let turned: usize = waits
+        .iter_mut()
+        .map(|wait| usize::from(wait.as_mut().poll(&mut cx).is_ready()))
+        .sum();
+    assert_eq!(
+        turned, 1,
+        "one waiting request turns to bring the alias's list"
+    );
+}
+
+/// In mixed IGW mode with `HTTP_PD` mounted and an `HttpPrefill` standing, a token count held on
+/// `HttpPrefill` still gets its retry after a membership drop while regular workers stay full.
+#[tokio::test(start_paused = true)]
+async fn a_held_http_pair_token_count_keeps_its_retry_beside_full_regular_workers() {
+    let registry = Arc::new(WorkerRegistry::new());
+    let (regular, prefill) = ("http://127.0.0.1:9401", "http://127.0.0.1:9402");
+    reg(
+        &registry,
+        regular,
+        ConnectionMode::Http,
+        WorkerType::Regular,
+        ModelCard::new(MODEL),
+    );
+    reg(
+        &registry,
+        prefill,
+        ConnectionMode::Http,
+        WorkerType::Prefill,
+        ModelCard::new(MODEL),
+    );
+    let (policies, engine, feed) = hosted(
+        &registry,
+        &holding_by_load(4),
+        &[(regular, 10), (prefill, 10)],
+    );
+    let mut gateway = Gateway::new(Arc::clone(&registry)).with_policies(Arc::clone(&policies));
+    gateway.enable_igw = true;
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
+    gateway.register_router(router_ids::HTTP_PD, Arc::new(StubRouter));
+    gateway.hand_lists();
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    let hold = RequestHold::default();
+    assert!(ask(&registry, &policies, RoutingPool::HttpPrefill, Some(&hold)).is_none());
+    let mut wait = Box::pin(placement::turn(hold, &policies).expect("token count waits"));
+
+    registry.publish_again();
+    let loads = HashMap::from([
+        (regular.to_owned(), one_rank_load_reqs_only(10, 0.0, 0.0)),
+        (prefill.to_owned(), one_rank_load_reqs_only(0, 0.0, 0.0)),
+    ]);
+    feed.publish(&loads);
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    engine.sweep(Instant::now());
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let Poll::Ready(Ok(hold)) = wait.as_mut().poll(&mut cx) else {
+        panic!("held token count must still get its unlisted retry toward the idle prefill");
+    };
+    assert!(ask(&registry, &policies, RoutingPool::HttpPrefill, Some(&hold)).is_some());
+}

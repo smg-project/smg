@@ -724,8 +724,10 @@ An SMG gateway does (`InProcess::render_series`), and so does the standalone con
   An `encode` limit also reads 0 with no encode worker.
 
 - A `single`, `prefill` or `decode` load limit has no row between two worker lists.
-  A worker that joins or leaves ends the pool's list, and the rows go within about a second.
-  The next request brings them back, and no alert on their values fires in between.
+  A worker that joins or leaves ends the pool's list, and no alert on the rows' values fires in between.
+
+- For a regular single pool, a gateway that decides itself takes the next list on its own within about a second.
+  For pairs, encoders and a controller, the rows go and the next request brings them back.
 
 - A prefill or decode role whose last worker left has no such request.
   The gateway refuses each request for that pair ahead of the engine, so neither role has a row until a worker joins the empty one and a request follows.
