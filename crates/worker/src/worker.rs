@@ -1083,6 +1083,12 @@ impl WorkerSpec {
         }
     }
 
+    /// The provider the spec names, else the one its URL names.
+    pub fn reached_provider(&self) -> Option<ProviderType> {
+        let named = self.provider.clone();
+        named.or_else(|| ProviderType::from_url(&self.url))
+    }
+
     /// Whether [`Self::url`] carries a rank: it is the spec's base
     /// ([`Self::dp_base_url`]), an `@` and digits, as a registration writes
     /// a rank's address beside its base. In any other address an `@` and
