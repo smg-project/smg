@@ -1700,6 +1700,324 @@ async fn a_label_under_the_discovery_prefix_is_refused_on_post_put_and_patch() {
     ));
 }
 
+fn service_with_live_queue(
+    capacity: usize,
+) -> (
+    Arc<AppContext>,
+    Arc<JobQueue>,
+    Arc<WorkerRegistry>,
+    WorkerService,
+) {
+    use std::sync::OnceLock;
+
+    use crate::workflow::WorkflowEngines;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let router_config = RouterConfig::default();
+    let context = app_context_for_tests(router_config.clone(), Arc::clone(&registry));
+    assert!(context
+        .workflow_engines
+        .set(WorkflowEngines::new(&router_config))
+        .is_ok());
+    let queue = JobQueue::new(
+        JobQueueConfig {
+            queue_capacity: capacity,
+            max_concurrent_jobs: 4,
+        },
+        Arc::downgrade(&context),
+    );
+    assert!(context.worker_job_queue.set(Arc::clone(&queue)).is_ok());
+    let held = Arc::new(OnceLock::new());
+    assert!(held.set(Arc::clone(&queue)).is_ok());
+    let service = WorkerService::new(Arc::clone(&registry), held, router_config);
+    (context, queue, registry, service)
+}
+
+async fn wait_for_rebuild(
+    registry: &WorkerRegistry,
+    queue: &JobQueue,
+    url: &str,
+    before_rev: u64,
+) -> Arc<dyn Worker> {
+    use std::time::Duration;
+
+    use tokio::time::{sleep, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(worker) = registry.get_by_url(url) {
+            if worker.revision() > before_rev {
+                return worker;
+            }
+        }
+        if let Some(status) = queue.get_status(url) {
+            assert_ne!(status.status, "failed", "{url}: {status:?}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{url} stayed at revision {before_rev}; job={:?}",
+            queue.get_status(url)
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(all(feature = "provider-anthropic", feature = "provider-openai"))]
+#[tokio::test]
+async fn the_labels_a_read_of_a_discovered_proxy_shows_are_taken_by_put_and_patch() {
+    use openai_protocol::worker::{ProviderType, WorkerModels};
+    use smg_worker::{identity::basic::RuntimeType, labels::DECLARED_PROVIDER_LABEL};
+
+    let (_context, queue, registry, service) = service_with_live_queue(16);
+    let claude = ModelCard::new("claude-x").with_provider(ProviderType::Anthropic);
+    let gpt = ModelCard::new("gpt-4o").with_provider(ProviderType::OpenAI);
+    let declared = WorkerModels::from(vec![claude.clone()]);
+    let mixed = vec![claude.clone(), gpt.clone()];
+    let register = |url: &str, found: Vec<ModelCard>, decl: &WorkerModels| {
+        let proxy = BasicWorkerBuilder::new(url)
+            .runtime_type(RuntimeType::External)
+            .models(found)
+            .discovered_models(true)
+            .declared_models(decl)
+            .build();
+        let id = registry.register(Arc::new(proxy)).expect("registered");
+        let rev = registry.get_by_url(url).expect("present").revision();
+        (service.get_worker(id.as_str()).expect("a read").0, rev)
+    };
+    let (r0, rev0) = register("http://10.0.0.20:8000", mixed.clone(), &declared);
+    let (r1, rev1) = register("http://10.0.0.21:8000", mixed.clone(), &declared);
+    let (r2, rev2) = register("http://10.0.0.22:8000", mixed.clone(), &declared);
+    let (r3, rev3) = register("http://10.0.0.23:8000", mixed.clone(), &declared);
+    let (r4, rev4) = register(
+        "http://10.0.0.24:8000",
+        vec![claude.clone()],
+        &WorkerModels::Wildcard,
+    );
+    let (r5, rev5) = register(
+        "http://10.0.0.26:8000",
+        vec![claude],
+        &WorkerModels::Wildcard,
+    );
+    let (r6, rev6) = register("http://10.0.0.27:8000", mixed, &declared);
+    assert_eq!(
+        r0.spec
+            .labels
+            .get(DECLARED_PROVIDER_LABEL)
+            .map(String::as_str),
+        Some("anthropic")
+    );
+    assert_eq!(
+        r4.spec
+            .labels
+            .get(DECLARED_PROVIDER_LABEL)
+            .map(String::as_str),
+        Some("")
+    );
+
+    let mut echo_put = (*r0.spec).clone();
+    echo_put.priority = 25;
+    let mut changed_put = (*r1.spec).clone();
+    changed_put.priority = 25;
+    changed_put.models = WorkerModels::from(vec![gpt]);
+    let mut echo_empty_put = (*r4.spec).clone();
+    echo_empty_put.priority = 25;
+    let mut label_free_put = (*r5.spec).clone();
+    label_free_put.priority = 25;
+    label_free_put.labels.clear();
+    let mut other_mark_put = (*r6.spec).clone();
+    other_mark_put.priority = 25;
+    other_mark_put
+        .labels
+        .insert(DECLARED_PROVIDER_LABEL.to_owned(), "openai".to_owned());
+    let patch = |labels| {
+        serde_json::from_value(json!({ "priority": 25, "labels": labels })).expect("an update")
+    };
+
+    let jobs = [
+        (
+            "PUT echoing read with standing mark",
+            &r0,
+            rev0,
+            service.replace_worker(&r0.id, echo_put).await,
+            Some(ProviderType::Anthropic),
+        ),
+        (
+            "PUT with changed models declares anew",
+            &r1,
+            rev1,
+            service.replace_worker(&r1.id, changed_put).await,
+            Some(ProviderType::OpenAI),
+        ),
+        (
+            "PATCH sending back read labels",
+            &r2,
+            rev2,
+            service
+                .update_worker(&r2.id, patch(json!(r2.spec.labels)))
+                .await,
+            Some(ProviderType::Anthropic),
+        ),
+        (
+            "PATCH with a client's own mark changes nothing",
+            &r3,
+            rev3,
+            service
+                .update_worker(&r3.id, patch(json!({ DECLARED_PROVIDER_LABEL: "openai" })))
+                .await,
+            Some(ProviderType::Anthropic),
+        ),
+        (
+            "PUT echoing read with standing empty mark",
+            &r4,
+            rev4,
+            service.replace_worker(&r4.id, echo_empty_put).await,
+            None,
+        ),
+        (
+            "PUT without mark declares matching cards anew",
+            &r5,
+            rev5,
+            service.replace_worker(&r5.id, label_free_put).await,
+            Some(ProviderType::Anthropic),
+        ),
+        (
+            "PUT with another mark ignores it and declares anew",
+            &r6,
+            rev6,
+            service.replace_worker(&r6.id, other_mark_put).await,
+            None,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (case, info, rev, answer, expected) in jobs {
+        assert!(
+            answer.is_ok(),
+            "{case}: {}",
+            answer.err().map(|err| err.to_string()).unwrap_or_default()
+        );
+        let rebuilt = wait_for_rebuild(&registry, &queue, &info.spec.url, rev).await;
+        assert_eq!(rebuilt.priority(), 25, "{case}");
+        if rebuilt.registered_provider() != expected.as_ref() {
+            wrong.push((case, rebuilt.registered_provider().cloned(), expected));
+        }
+    }
+    assert_eq!(wrong, []);
+}
+
+#[tokio::test]
+async fn the_declared_provider_label_is_not_counted_against_the_label_cap() {
+    use openai_protocol::worker::{ProviderType, WorkerModels};
+    use smg_worker::{identity::basic::RuntimeType, labels::DECLARED_PROVIDER_LABEL};
+    use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowInstanceId};
+
+    use crate::workflow::steps::{
+        create_worker_update_workflow_data, FindWorkerToUpdateStep, UpdateWorkerPropertiesStep,
+    };
+
+    let (context, queue, registry, service) = service_with_live_queue(10);
+    let url = "http://10.0.0.25:8000";
+    let card = ModelCard::new("claude-x").with_provider(ProviderType::Anthropic);
+    let declared = WorkerModels::from(vec![card.clone()]);
+    let almost_full: HashMap<String, String> = (0..MAX_WORKER_LABELS - 1)
+        .map(|i| (format!("k{i}"), "v".to_string()))
+        .collect();
+    let proxy = BasicWorkerBuilder::new(url)
+        .runtime_type(RuntimeType::External)
+        .models(vec![card])
+        .discovered_models(true)
+        .declared_models(&declared)
+        .labels(almost_full)
+        .build();
+    assert_eq!(proxy.metadata().spec.labels.len(), MAX_WORKER_LABELS);
+    let existing = proxy.metadata().spec.labels.clone();
+    let id = registry.register(Arc::new(proxy)).expect("registered");
+    let before_rev = registry.get_by_url(url).expect("present").revision();
+
+    let to_128: WorkerUpdateRequest =
+        serde_json::from_value(json!({ "labels": { "k_128": "v" } })).expect("an update");
+    let admin_128 =
+        validate_merged_labels(&existing, &HashMap::from([("k_128".into(), "v".into())]))
+            .err()
+            .map(|e| e.to_string());
+    let data = create_worker_update_workflow_data(
+        url.to_owned(),
+        to_128,
+        Arc::clone(&context),
+        WorkerJobAsker::Api,
+    );
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        FindWorkerToUpdateStep
+            .execute(&mut ctx)
+            .await
+            .expect("find"),
+        StepResult::Success
+    );
+    let step_128 = UpdateWorkerPropertiesStep
+        .execute(&mut ctx)
+        .await
+        .err()
+        .map(|e| e.to_string());
+    assert_eq!(
+        (admin_128, step_128),
+        (None, None),
+        "128th client label beside the mark must pass both merge checks"
+    );
+
+    let at_128 = wait_for_rebuild(&registry, &queue, url, before_rev).await;
+    assert_eq!(at_128.metadata().spec.labels.len(), MAX_WORKER_LABELS + 1);
+    assert!(at_128
+        .metadata()
+        .spec
+        .labels
+        .contains_key(DECLARED_PROVIDER_LABEL));
+    assert_eq!(at_128.registered_provider(), Some(&ProviderType::Anthropic));
+
+    let mut full = at_128.metadata().spec.labels.clone();
+    assert!(validate_labels(&full).is_ok());
+    full.insert("k_129".to_owned(), "v".to_owned());
+    let err = validate_labels(&full)
+        .expect_err("129 client labels")
+        .to_string();
+    assert!(err.contains("129 labels; at most 128"), "{err}");
+
+    let to_129: WorkerUpdateRequest =
+        serde_json::from_value(json!({ "labels": { "k_129": "v" } })).expect("an update");
+    let err = service
+        .update_worker(id.as_str(), to_129.clone())
+        .await
+        .expect_err("129th client label refused by admin");
+    assert!(
+        err.to_string()
+            .contains("129 labels on the worker after this update (128 now, 1 new)"),
+        "{err}"
+    );
+
+    let data = create_worker_update_workflow_data(
+        url.to_owned(),
+        to_129,
+        Arc::clone(&context),
+        WorkerJobAsker::Api,
+    );
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    assert_eq!(
+        FindWorkerToUpdateStep
+            .execute(&mut ctx)
+            .await
+            .expect("find"),
+        StepResult::Success
+    );
+    let err = UpdateWorkerPropertiesStep
+        .execute(&mut ctx)
+        .await
+        .expect_err("129th client label refused by queued step")
+        .to_string();
+    assert!(
+        err.contains("129 labels on worker") && err.contains("(128 now, 1 new)"),
+        "{err}"
+    );
+}
+
 #[tokio::test]
 async fn a_probe_delay_past_the_schedules_bound_is_refused_on_post_put_and_patch() {
     let registry = Arc::new(WorkerRegistry::new());
