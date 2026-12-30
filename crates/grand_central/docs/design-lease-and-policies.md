@@ -80,7 +80,7 @@ That holds with the decode issued beside the prefill, and with the decode chosen
 That `Dispatched` dispatches no side, books nothing and reaches no stage.
 
 The hold ends at the prefill's own dispatch, at a release, and with the lease's gateway.
-It ends too where the gateway connects again and its whole list names no side of the pair: the release was lost with the connection.
+It ends too where the gateway connects again and its whole list does not name the prefill: its release or its end was lost with the connection.
 A word that comes behind the deadline files the pair again, as a dispatch does.
 It has no bound of its own, as a dispatched side has none.
 The crate's client says the word where it places an encode request by its controller's answer (`Asked::place`), so its host says nothing more.

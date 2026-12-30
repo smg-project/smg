@@ -544,6 +544,31 @@ fn a_late_prefill_dispatch_restores_an_expired_pairs_preemption_offer_in_the_sam
 }
 
 #[test]
+fn a_late_encode_word_restores_its_pairs_offer_unlisted_until_the_prefills_dispatch() {
+    let bed = one_each_bed(full_document([1, 4]));
+    let store = &bed.0;
+    let hand = open(store, GATEWAY);
+    let session = session_of(store, GATEWAY);
+    let (revived, _) = pair_of(&bed, 1, false);
+    let sides = store.sides(GATEWAY, revived.id).expect("pair on file");
+    let after_ttl = sides.record.dispatch_deadline + Duration::from_secs(1);
+    assert_eq!(store.expire(after_ttl).len(), 1);
+    let (holder, _) = pair_of(&bed, 2, false);
+    send(&bed, &hand, &holder, proto::Side::Prefill);
+
+    let word = sent(&revived, proto::Side::Encode, 0);
+    lifecycle::dispatched(store, &hand, &word, after_ttl).expect("the word reads");
+    assert_eq!(kept_outs(store), 2, "the offer is restored");
+    pass(store);
+    let _waits = ticket_of(&pair_answered(&bed, arrival(3), false));
+    assert_eq!(
+        session.take_named(),
+        [holder.id.0],
+        "the pair that holds the room is named, not the one that sent nothing"
+    );
+}
+
+#[test]
 fn a_revived_decode_later_prefill_holds_no_decode_preemption_credit() {
     let bed = one_each_bed(full_document([4, 1]));
     let store = &bed.0;

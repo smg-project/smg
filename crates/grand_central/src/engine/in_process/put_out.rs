@@ -394,6 +394,12 @@ impl Loaded<'_, '_> {
             return;
         };
         match (kept, said) {
+            // An encode's word sends no side: the offer waits for the prefill's own dispatch.
+            (offered @ OfLease::Offered { .. }, Said::Dispatched(dispatch, _))
+                if dispatch.side == Side::Encode =>
+            {
+                admitted.keep_out(lease, offered);
+            }
             (
                 OfLease::Offered {
                     room,

@@ -485,7 +485,7 @@ A pick carries a **lease** that books its worker.
 - A pair that waits at its gateway for its decode worker's running window is held the same way.
   A host of your own says so by `Placed::held_back`.
 
-- A held pair also ends where its gateway connects again and lists no side of it: the release was lost with the connection.
+- A held pair's prefill also ends where its gateway connects again and lists it no more: its release or its end was lost with the connection.
   A word said behind the five seconds files the pair again, as a dispatch does.
 
 - A lease whose last side is given up so leaves its file, and is remembered for 120 seconds: a single's, or a pair's with no side in flight.
@@ -696,6 +696,9 @@ A gateway tells it the requests it still holds, on the pages behind its `Hello` 
   One that waits for its dispatch is left to its five seconds.
 
 - Where a page lists a side of a pair, each dispatched side of the gateway's pairs that no page lists is released so too, the side alone.
+
+- The prefill of a pair that its gateway holds back, for its encode or for its decode window, counts as dispatched in these releases.
+  A gateway of an earlier build drops such a pair from its pages 125 seconds after its decision; its prefill then runs uncounted.
 
 - So it is where the `Hello` says that it states all its gateway holds (`resume`): a gateway that says the word lists each pair it holds.
   Where neither is so, a pair's lease stays.

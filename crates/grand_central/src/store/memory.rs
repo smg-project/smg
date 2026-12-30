@@ -3584,8 +3584,8 @@ impl MemoryStore {
     }
 
     /// This read takes the turn a decision takes, a file at a time; a table that changes between
-    /// holds can be read twice or skipped in part. A pair held back stands in it whole (`None`):
-    /// its gateway lists it until it ends it.
+    /// holds can be read twice or skipped in part. A pair held back stands in it by its prefill,
+    /// which its gateway lists until it ends that side.
     #[cfg(feature = "controller")]
     pub(crate) fn dispatched_sides(
         &self,
@@ -3618,7 +3618,7 @@ impl MemoryStore {
                     let held_back = pairs
                         && found.record.state.is_issued()
                         && filed.is_some_and(|filed| filed.encode_out);
-                    sides.extend(held_back.then_some((key.1, None)));
+                    sides.extend(held_back.then_some((key.1, Some(Side::Prefill))));
                 }
             }
         }
