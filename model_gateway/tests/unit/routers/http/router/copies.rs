@@ -659,6 +659,35 @@ fn an_igw_request_that_names_no_model_gets_no_copy() {
     assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
 }
 
+#[test]
+fn an_alias_that_resolves_to_unknown_gets_no_copy() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let live_w = built(&live.url, "live")
+            .models(vec![ModelCard::new(UNKNOWN_MODEL_ID).with_alias("a")])
+            .build();
+        let trial_w = built(&trial.url, "trial")
+            .models(vec![ModelCard::new("b")])
+            .build();
+        let router = router_under(&document(), vec![live_w, trial_w]);
+        let request: GenerateRequest = serde_json::from_value(json!({
+            "model": "a",
+            "text": "hello"
+        }))
+        .expect("a generate request");
+        let answer = router
+            .route_typed_request(None, None, request, "/generate", "a")
+            .await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        until("no copy is in flight", || {
+            free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        assert_eq!((live.seen(), trial.seen()), (1, 0));
+    });
+    assert_eq!(dropped(&page), [dropped_as("unjudged", 1)]);
+}
+
 /// One request over the live worker and the worker of the `shadow`, each as `made` builds it: it
 /// is answered, its copy is not sent, and that is counted under `reason`.
 fn assert_not_copied(
