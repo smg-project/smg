@@ -20,8 +20,6 @@ use tracing_test::traced_test;
 use super::*;
 use crate::testing::make_labeled_pod;
 
-/// The pod's Ready condition at `status` ("True", "False" or "Unknown"),
-/// every other field unset.
 fn ready_condition(status: &str) -> PodCondition {
     PodCondition {
         type_: "Ready".to_string(),
@@ -69,9 +67,6 @@ fn create_k8s_pod(
     pod
 }
 
-/// A running, ready pod of the PD deployment: the `app` and `component`
-/// labels the selectors read, and the bootstrap-port annotation when the
-/// role has one (an empty, not absent, annotation map otherwise).
 fn create_pd_k8s_pod(name: &str, ip: &str, pod_type: &str, bootstrap_port: Option<u16>) -> Pod {
     let mut pod = make_labeled_pod(name, ip, &[("app", "sglang"), ("component", pod_type)]);
     pod.metadata.annotations = Some(
@@ -281,9 +276,6 @@ fn test_pod_info_from_pod_with_pd_config_unmatched_labels() {
     assert_eq!(pod_info.bootstrap_ports, vec![None]);
 }
 
-/// The role is the first role selector a Pod matches, in encode, prefill,
-/// decode order; a Pod matching none is Regular, and outside disaggregated
-/// routing every Pod is Regular whatever its labels say.
 #[test]
 fn the_first_matching_role_selector_names_the_pod_type() {
     let mut config = create_pd_config();
@@ -420,8 +412,6 @@ fn test_pod_info_is_healthy() {
     };
     assert!(!not_running_pod.is_healthy());
 }
-
-// ========== Port annotation parsing ==========
 
 #[test]
 fn test_parse_port_list() {
@@ -573,9 +563,6 @@ fn test_from_pod_bootstrap_count_mismatch_ignored() {
     assert_eq!(info.bootstrap_ports, vec![None, None]);
 }
 
-// ========== Pairing protocol label ==========
-
-/// `pod` with one more label.
 fn with_label(mut pod: Pod, key: &str, value: &str) -> Pod {
     pod.metadata
         .labels
@@ -584,8 +571,6 @@ fn with_label(mut pod: Pod, key: &str, value: &str) -> Pod {
     pod
 }
 
-/// A Pod's pairing-protocol label is read as its explicit pairing protocol:
-/// trimmed, and none where the label is absent, empty or blank.
 #[test]
 fn a_pods_pairing_protocol_label_is_read_trimmed_and_an_empty_one_states_none() {
     let config = create_pd_config();
@@ -605,8 +590,6 @@ fn a_pods_pairing_protocol_label_is_read_trimmed_and_an_empty_one_states_none() 
     assert_eq!(read(None), None);
 }
 
-/// The label's name is the configuration's: a Pod that carries both the
-/// configured label and the default one is read by the configured one.
 #[test]
 fn the_pairing_protocol_is_read_from_the_label_the_configuration_names() {
     let mut config = create_pd_config();
@@ -618,9 +601,6 @@ fn the_pairing_protocol_is_read_from_the_label_the_configuration_names() {
     assert_eq!(info.pairing_protocol.as_deref(), Some("blue"));
 }
 
-/// Every worker a Pod publishes carries the Pod's pairing protocol. A Pod
-/// that is relabelled publishes the same instances under another
-/// fingerprint, which the reconciler answers with an update in place.
 #[test]
 fn each_worker_of_a_pod_carries_its_pairing_protocol_and_a_relabel_moves_its_fingerprint() {
     let config = create_pd_config();
@@ -641,8 +621,6 @@ fn each_worker_of_a_pod_carries_its_pairing_protocol_and_a_relabel_moves_its_fin
         assert_ne!(again.fingerprint(), worker.fingerprint());
     }
 }
-
-// ========== Desired state ==========
 
 fn store_snapshot(pods: Vec<Pod>) -> Vec<Arc<Pod>> {
     pods.into_iter().map(Arc::new).collect()
@@ -765,8 +743,6 @@ fn key(url: &str) -> EndpointKey {
     endpoint_key(url).expect(url)
 }
 
-/// A registered worker whose Pod the tests then stop publishing, so its
-/// fingerprint never comes into play.
 fn owned(url: &str, discovery_id: &str) -> reconciler::OwnedWorker {
     reconciler::OwnedWorker {
         worker_id: WorkerId::from_string(url.to_string()),
@@ -809,8 +785,7 @@ fn test_compute_desired_state_multi_port_pod() {
     let pod = pod_with_annotations("w", &[("smg.ai/worker-ports", "8080,8081")]);
     let desired = compute_desired_state(&store_snapshot(vec![pod]), &config);
 
-    // One worker per port, each its own instance, so the id carries the
-    // port: one Pod UID alone would not be unique within the snapshot.
+    // The id carries the port because one Pod UID alone would not be unique within the snapshot.
     assert_eq!(desired.workers.len(), 2);
     for port in [8080, 8081] {
         let worker = &desired.workers[&key(&format!("10.0.0.1:{port}"))];
@@ -854,8 +829,6 @@ fn test_from_pod_rejects_an_unparsable_pod_ip() {
         status.pod_ip = Some("not-an-ip".to_string());
     }
     assert!(PodInfo::from_pod(&pod, Some(&config)).is_none());
-    // The warning is the only signal an operator gets for why a Ready,
-    // selector-matching Pod never became a worker.
     assert!(logs_contain("has an unparsable Pod IP"));
 }
 
@@ -890,10 +863,6 @@ fn test_compute_desired_state_unknown_readiness_excluded() {
     assert!(desired.workers.is_empty());
 }
 
-/// A Ready Pod that is not Running used to sit in a hold state: protected
-/// from removal, yet never added. The shared reconciler has no such state,
-/// so the Pod is simply not published and a worker registered for it is
-/// removed.
 #[test]
 fn test_ready_but_not_running_pod_is_not_published() {
     let config = make_regular_config();
@@ -968,8 +937,6 @@ fn test_desired_state_from_reflector_store() {
     let desired = compute_desired_state(&store.state(), &config);
     assert_eq!(desired.workers.len(), 2);
 }
-
-// ========== ModelIdSource tests ==========
 
 #[test]
 fn test_model_id_source_parse_namespace() {
@@ -1174,7 +1141,6 @@ fn test_list_label_selector_regular_mode() {
 #[test]
 fn test_list_label_selector_pd_mode_common_labels() {
     let config = create_pd_config();
-    // Only the common label should be in the selector.
     assert_eq!(config.list_label_selector(), "app=sglang");
 }
 
@@ -1197,7 +1163,6 @@ fn test_list_label_selector_pd_mode_no_common_labels() {
         decode_selector: decode,
         ..Default::default()
     };
-    // No common labels → empty selector (falls back to listing all pods).
     assert!(config.list_label_selector().is_empty());
 }
 
@@ -1265,9 +1230,6 @@ fn test_build_watcher_config_logs_selector_at_info_level() {
     assert!(logs_contain("app=sglang"));
 }
 
-/// What the client library gives a client by itself is read first, so a
-/// release that moves either default again fails here: no bound on a read,
-/// and its own retry of an answer that says try later.
 #[test]
 fn a_watchs_client_bounds_a_silent_read_and_sends_a_call_once() {
     let inferred = kube::Config::new("https://api.invalid".parse().unwrap());

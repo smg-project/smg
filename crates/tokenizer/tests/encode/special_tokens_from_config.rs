@@ -1,10 +1,6 @@
-//! The special tokens as `tokenizer_config.json` gives them. A token the
-//! configuration sets is itself; one it sets to `null` is none, whatever the
-//! vocabulary holds: the checkpoint says it has no such token, and a
-//! template's `{{ bos_token }}` renders nothing, as the reference renderer
-//! writes it. Only a token the configuration leaves out is guessed, and only
-//! among the added tokens the file marks special: a plain vocabulary entry
-//! spelled `<s>` is an ordinary piece, not a beginning-of-sequence token.
+//! A token the configuration sets to `null` is none, whatever the vocabulary holds, and a
+//! template's `{{ bos_token }}` renders nothing. A token it leaves out is guessed only among added
+//! tokens marked special.
 
 #![expect(clippy::expect_used, reason = "a test that stops on a broken setup")]
 
@@ -16,12 +12,9 @@ use llm_tokenizer::{
 use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
-/// A template that writes the two tokens most templates write.
 const TEMPLATE: &str =
     "{{ bos_token }}{% for message in messages %}{{ message.content }}{% endfor %}{{ eos_token }}";
 
-/// A `tokenizer.json` whose model vocabulary holds `plain` as ordinary
-/// pieces and whose added tokens mark `special` as special tokens.
 fn tokenizer_json(plain: &[&str], special: &[&str]) -> String {
     let mut vocab = Map::new();
     for (id, piece) in ["hello", "Hi"].iter().chain(plain).enumerate() {
@@ -56,8 +49,6 @@ fn tokenizer_json(plain: &[&str], special: &[&str]) -> String {
     .to_string()
 }
 
-/// The tokenizer of a directory holding `tokenizer_json` and `config` as its
-/// `tokenizer_config.json`.
 fn load(dir: &TempDir, tokenizer_json: &str, config: Value) -> HuggingFaceTokenizer {
     let path = dir.path().join("tokenizer.json");
     std::fs::write(&path, tokenizer_json).expect("tokenizer.json written");
@@ -74,8 +65,6 @@ fn render(tokenizer: &HuggingFaceTokenizer) -> String {
         .expect("the template renders")
 }
 
-/// One of the four tokens the configuration names: its key, the spelling
-/// the guess looks up first, and the field that holds it.
 struct Named {
     key: &'static str,
     spelling: &'static str,
@@ -131,7 +120,6 @@ fn an_explicit_null_is_no_token_whatever_the_vocabulary_holds() {
     let mut config = Value::Object(nulls);
     config["chat_template"] = json!(TEMPLATE);
 
-    // The spellings as plain pieces, then as added special tokens.
     for file in [
         tokenizer_json(&spellings, &[]),
         tokenizer_json(&[], &spellings),
@@ -169,7 +157,6 @@ fn a_token_the_configuration_leaves_out_is_the_added_special_token_of_its_usual_
     }
     assert_eq!(render(&tokenizer), "<s>Hi</s>");
 
-    // The later spellings of the list, with the first ones absent.
     let dir = TempDir::new().expect("a temporary directory");
     let tokenizer = load(
         &dir,
@@ -208,8 +195,6 @@ fn a_plain_vocabulary_entry_is_never_guessed() {
 
 #[test]
 fn a_configured_token_is_read_as_given_over_any_guess() {
-    // As a string and as the added-token object; `<s>` and `</s>` are in the
-    // file as added special tokens and do not stand in for them.
     let dir = TempDir::new().expect("a temporary directory");
     let tokenizer = load(
         &dir,
@@ -227,11 +212,6 @@ fn a_configured_token_is_read_as_given_over_any_guess() {
     assert_eq!(render(&tokenizer), "<|begin|>Hi<|end|>");
 }
 
-/// The shape of a byte-level BPE checkpoint whose vocabulary holds the text
-/// `<s>` as an ordinary piece, whose configuration sets `bos_token` and
-/// `unk_token` to `null`, and whose template opens with `{{ bos_token }}`:
-/// the reference renders the first message's own opening marker, nothing
-/// before it.
 #[test]
 fn a_null_bos_token_renders_nothing_before_the_first_marker() {
     let dir = TempDir::new().expect("a temporary directory");

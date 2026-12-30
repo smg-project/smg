@@ -70,7 +70,6 @@ async fn spawn_mock_server(app: Router) -> SocketAddr {
     addr
 }
 
-/// Minimal `http_body::Body` yielding one data chunk followed by one trailer frame.
 struct DataAndTrailersBody {
     data: Option<Bytes>,
     trailers: Option<HeaderMap>,
@@ -171,7 +170,6 @@ async fn streams_binary_json_and_redirect_verbatim() {
     let proxy = ServiceProxy::new(ServiceProxyConfig::default()).unwrap();
     let target = ProxyTarget::new(Url::parse(&format!("http://{addr}")).unwrap());
 
-    // Arbitrary non-UTF-8 binary payload.
     let raw_bytes = Bytes::from_static(&[0x00, 0xFF, 0x80, 0xDE, 0xAD, 0xBE, 0xEF]);
     let req = Request::builder()
         .method(Method::POST)
@@ -188,7 +186,6 @@ async fn streams_binary_json_and_redirect_verbatim() {
     let got = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(got, raw_bytes);
 
-    // Non-OpenAI JSON passes through verbatim without schema validation.
     let json_bytes = Bytes::from_static(br#"{"arbitrary":true,"nested":[1,2,3]}"#);
     let req = Request::builder()
         .method(Method::POST)
@@ -203,7 +200,6 @@ async fn streams_binary_json_and_redirect_verbatim() {
         json_bytes
     );
 
-    // Redirect responses are forwarded verbatim, never followed by the proxy.
     let req = Request::builder()
         .method(Method::GET)
         .uri("/redirect")
@@ -257,7 +253,6 @@ async fn streams_sse_chunks_without_buffering() {
     );
 
     let mut stream = resp.into_body().into_data_stream();
-    // First event must arrive BEFORE the upstream sends the second or closes.
     let first = tokio::time::timeout(Duration::from_secs(2), stream.next())
         .await
         .expect("timed out waiting for first SSE chunk")
@@ -404,13 +399,11 @@ async fn strips_hop_by_hop_headers_and_applies_forwarded_and_mutations() {
         .collect();
     assert_eq!(added, vec!["one", "two"]);
 
-    // Verify `TE` without `trailers` is stripped completely.
     let mut te_only_gzip = HeaderMap::new();
     te_only_gzip.insert(TE, HeaderValue::from_static("gzip, deflate"));
     let filtered = strip_request_hop_by_hop_headers(&te_only_gzip);
     assert!(!filtered.contains_key(TE));
 
-    // Verify response hop-by-hop stripping and response header mutations.
     assert!(!resp.headers().contains_key("x-resp-hop"));
     assert!(!resp.headers().contains_key("keep-alive"));
     assert!(!resp.headers().contains_key("connection"));
@@ -465,7 +458,6 @@ async fn preserves_raw_encoded_dot_segments_verbatim() {
         "proxy must forward raw encoded dot segments verbatim without WHATWG normalization"
     );
 
-    // Also verify direct URI builder preserves literal and percent-encoded dot segments.
     let encoded: Uri = "/public/%2e%2e/admin?a=1".parse().unwrap();
     assert_eq!(
         build_upstream_uri(&Url::parse("http://10.0.0.5:8080").unwrap(), &encoded)
@@ -682,9 +674,6 @@ async fn sets_trusted_forwarded_proto_and_prevents_edge_spoofing() {
     );
     let addr = spawn_mock_server(app).await;
 
-    // 1. Default edge mode (`trust_forwarded_headers = false`):
-    //    Origin-form HTTP/1.1 request arriving on an HTTPS listener MUST emit
-    //    `x-forwarded-proto: https`, and spoofed headers MUST be overwritten.
     let edge_proxy = ServiceProxy::new(ServiceProxyConfig::default()).unwrap();
     let https_target = ProxyTarget::new(Url::parse(&format!("http://{addr}")).unwrap())
         .with_listener_scheme(ListenerScheme::Https);
@@ -706,8 +695,6 @@ async fn sets_trusted_forwarded_proto_and_prevents_edge_spoofing() {
         "secure.example.com"
     );
 
-    // Absolute-form URI with `http://` scheme and spoofed `x-forwarded-*` headers
-    // arriving on an HTTPS listener are overwritten from trusted listener metadata.
     let spoofed_req = Request::builder()
         .method(Method::GET)
         .uri("http://spoof-uri.example/check")
@@ -730,7 +717,6 @@ async fn sets_trusted_forwarded_proto_and_prevents_edge_spoofing() {
         "secure.example.com"
     );
 
-    // Spoofed `x-forwarded-host` is stripped even when no Host header is present.
     let no_host_spoof = Request::builder()
         .method(Method::GET)
         .uri("/check")
@@ -748,8 +734,6 @@ async fn sets_trusted_forwarded_proto_and_prevents_edge_spoofing() {
     assert_eq!(headers.get("x-forwarded-proto").unwrap(), "https");
     assert!(!headers.contains_key("x-forwarded-host"));
 
-    // 2. Trusted-hop mode (`trust_forwarded_headers = true`):
-    //    Upstream proxy's `x-forwarded-proto` and `x-forwarded-host` are preserved.
     let trusted_proxy = ServiceProxy::new(ServiceProxyConfig {
         trust_forwarded_headers: true,
         ..ServiceProxyConfig::default()
@@ -776,7 +760,6 @@ async fn sets_trusted_forwarded_proto_and_prevents_edge_spoofing() {
     assert_eq!(headers.get("x-forwarded-proto").unwrap(), "https");
     assert_eq!(headers.get("x-forwarded-host").unwrap(), "edge.example.com");
 
-    // In trusted mode, missing forwarded headers still fall back to the trusted listener scheme.
     let trusted_missing_req = Request::builder()
         .method(Method::GET)
         .uri("/check")
@@ -822,13 +805,11 @@ async fn strips_response_smuggling_content_length_and_upstream_smg_error_code() 
     assert!(!filtered.contains_key(TE));
     assert_eq!(filtered.get("x-keep").unwrap(), "preserved");
 
-    // When `transfer-encoding` is absent, `content-length` is preserved.
     let mut cl_only = HeaderMap::new();
     cl_only.insert(CONTENT_LENGTH, HeaderValue::from_static("42"));
     let cl_filtered = strip_response_hop_by_hop_headers(&cl_only);
     assert_eq!(cl_filtered.get(CONTENT_LENGTH).unwrap(), "42");
 
-    // End-to-end check: generic Service backend cannot mint `X-SMG-Error-Code`.
     let app = Router::new().route(
         "/spoof",
         get(|| async {
@@ -899,7 +880,6 @@ async fn applies_host_override_and_handles_ipv4_ipv6_fqdn_targets() {
     assert_eq!(seen_host, "logical.svc.cluster.local");
     assert_eq!(seen_xfh, "public.example.com");
 
-    // Verify URI building for IPv4, bracketed IPv6, FQDN, explicit path, and invalid targets.
     let incoming: Uri = "/v1/items?a=1".parse().unwrap();
     assert_eq!(
         build_upstream_uri(&Url::parse("http://10.0.0.5:8080").unwrap(), &incoming)
@@ -938,7 +918,6 @@ async fn applies_host_override_and_handles_ipv4_ipv6_fqdn_targets() {
     )
     .is_none());
 
-    // Invalid Host header override fails closed with 502 and gateway error metadata.
     let mut bad_target = ProxyTarget::new(Url::parse(&format!("http://{addr}")).unwrap());
     bad_target.host_override = Some("bad\r\nhost".to_owned());
     let req = Request::builder()
@@ -976,7 +955,6 @@ async fn attaches_gateway_error_code_metadata_on_proxy_errors() {
     let addr = spawn_mock_server(app).await;
     let proxy = ServiceProxy::new(ServiceProxyConfig::default()).unwrap();
 
-    // 1. 504 upstream_timeout
     let mut slow_target = ProxyTarget::new(Url::parse(&format!("http://{addr}")).unwrap());
     slow_target.timeout = Some(Duration::from_millis(50));
     let req = Request::builder().uri("/slow").body(Body::empty()).unwrap();
@@ -994,7 +972,6 @@ async fn attaches_gateway_error_code_metadata_on_proxy_errors() {
     assert_eq!(body, Bytes::from_static(b"upstream request timed out"));
     let _ = release_tx.send(());
 
-    // 2. 502 upstream_unreachable
     let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_addr = dead_listener.local_addr().unwrap();
     drop(dead_listener);
@@ -1015,7 +992,6 @@ async fn attaches_gateway_error_code_metadata_on_proxy_errors() {
         "upstream_unreachable"
     );
 
-    // 3. 502 invalid_upstream_target
     let invalid_target = ProxyTarget::new(Url::parse("file:///etc/passwd").unwrap());
     let req = Request::builder().uri("/bad").body(Body::empty()).unwrap();
     let invalid_resp = proxy.forward(req, &invalid_target).await;
@@ -1172,7 +1148,6 @@ async fn custom_tls_client_verifies_fixed_server_name_and_never_follows_redirect
     let server_name = ServerName::try_from("backend.internal".to_owned()).unwrap();
     let proxy =
         ServiceProxy::with_tls_config(ServiceProxyConfig::default(), client_tls, Some(server_name));
-    // Dial physical loopback IP while verifying TLS SNI/SAN against `backend.internal`.
     let target = ProxyTarget::new(Url::parse(&format!("https://{addr}")).unwrap());
 
     let req = Request::builder().uri("/ok").body(Body::empty()).unwrap();
@@ -1183,7 +1158,6 @@ async fn custom_tls_client_verifies_fixed_server_name_and_never_follows_redirect
         Bytes::from_static(b"secure-ok")
     );
 
-    // Custom TLS clients MUST also forward 3xx redirects verbatim and never follow them.
     let req = Request::builder()
         .uri("/redirect")
         .body(Body::empty())
@@ -1212,7 +1186,6 @@ async fn propagates_upstream_mid_stream_truncation_as_body_error() {
                 .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
                 .await;
             let _ = socket.flush().await;
-            // Drop without sending terminating 0-length chunk.
         }
     });
 
@@ -1254,7 +1227,6 @@ async fn connect_timeout_bounds_stalled_tls_handshake() {
     )]
     tokio::spawn(async move {
         if let Ok((_socket, _)) = listener.accept().await {
-            // Accept TCP but never answer the TLS ClientHello.
             let _ = hold_rx.await;
         }
     });
@@ -1378,7 +1350,6 @@ async fn http2_preserves_logical_authority_and_isolates_physical_endpoint_pools(
     let h2_client = ServiceProxyClient::http2_prior_knowledge(&config).unwrap();
     let proxy = ServiceProxy::with_client(h2_client, config);
 
-    // 1. `host_override` reaches Pod A as `:authority`, with no duplicate/conflicting `host` header.
     let mut target_a = ProxyTarget::new(Url::parse(&format!("http://{addr_a}")).unwrap());
     target_a.host_override = Some("virtual.svc.cluster.local".to_owned());
     let req = Request::builder()
@@ -1401,8 +1372,6 @@ async fn http2_preserves_logical_authority_and_isolates_physical_endpoint_pools(
         )
     );
 
-    // 2. Same logical `:authority` routed to Pod B through the SAME shared client
-    //    must dial Pod B rather than reusing Pod A's pooled connection.
     let mut target_b = ProxyTarget::new(Url::parse(&format!("http://{addr_b}")).unwrap());
     target_b.host_override = Some("virtual.svc.cluster.local".to_owned());
     let req = Request::builder()
@@ -1425,7 +1394,6 @@ async fn http2_preserves_logical_authority_and_isolates_physical_endpoint_pools(
         )
     );
 
-    // 3. Incoming `Host` passthrough (without `host_override`) also becomes `:authority`.
     let target_a_passthrough = ProxyTarget::new(Url::parse(&format!("http://{addr_a}")).unwrap());
     let req = Request::builder()
         .uri("/v1/pass")
@@ -1522,9 +1490,6 @@ async fn https_alpn_h2_sends_logical_authority_while_verifying_fixed_tls_sni() {
 
 #[tokio::test]
 async fn many_distinct_hosts_share_single_physical_origin_pool() {
-    // 1. HTTP/1.1: 25 distinct client `Host` headers to one physical backend
-    //    must reuse the physical-origin keep-alive pool instead of opening one
-    //    TCP connection per distinct Host.
     let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let h1_addr = h1_listener.local_addr().unwrap();
     let h1_accepts = Arc::new(AtomicUsize::new(0));
@@ -1587,8 +1552,6 @@ async fn many_distinct_hosts_share_single_physical_origin_pool() {
         "25 distinct Hosts over HTTP/1.1 should share physical-origin pool (accepted {h1_conns} connections)"
     );
 
-    // 2. HTTP/2 (`h2c`): 25 distinct client `Host` headers to one physical backend
-    //    multiplex over a single TCP connection while each carries its own `:authority`.
     let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let h2_addr = h2_listener.local_addr().unwrap();
     let h2_accepts = Arc::new(AtomicUsize::new(0));
@@ -1666,7 +1629,6 @@ async fn malformed_client_host_returns_400_and_empty_host_falls_back() {
     let proxy = ServiceProxy::new(ServiceProxyConfig::default()).unwrap();
     let target = ProxyTarget::new(Url::parse(&format!("http://{addr}")).unwrap());
 
-    // 1. Malformed client `Host` values (path chars, whitespace, obs-text, userinfo) -> 400.
     for raw in [
         b"a/b".as_slice(),
         b"a b".as_slice(),
@@ -1690,7 +1652,6 @@ async fn malformed_client_host_returns_400_and_empty_host_falls_back() {
         );
     }
 
-    // 2. Duplicate client `Host` headers -> 400.
     let mut dup_req = Request::builder().uri("/host").body(Body::empty()).unwrap();
     dup_req
         .headers_mut()
@@ -1705,7 +1666,7 @@ async fn malformed_client_host_returns_400_and_empty_host_falls_back() {
         "invalid_host_header"
     );
 
-    // 3. RFC 9112 §3.2 empty `Host:` header falls back to physical target authority -> 200.
+    // RFC 9112 §3.2 empty `Host:` header falls back to physical target authority -> 200.
     let empty_host_req = Request::builder()
         .uri("/host")
         .header(HOST, HeaderValue::from_static(""))
@@ -1718,7 +1679,6 @@ async fn malformed_client_host_returns_400_and_empty_host_falls_back() {
         Bytes::from(addr.to_string())
     );
 
-    // 4. Invalid `Host` injected by route `HeaderMutations` stays 502 `invalid_host_override`.
     let mut mutated_target = target.clone();
     mutated_target
         .request_headers
@@ -1782,10 +1742,6 @@ fn spawn_tls_alpn_server(
 
 #[tokio::test]
 async fn concurrent_cold_http2_requests_coalesce_to_single_connection() {
-    // 1. Cold 16-way concurrent HTTPS ALPN `h2` burst: delay the first
-    //    connection's TLS handshake by 50 ms at a TCP front-door so all 15
-    //    concurrent callers genuinely arrive while the cold TLS+H2 dial is in
-    //    flight and coalesce onto 1 physical connection.
     let authority_app = Router::new().route(
         "/burst",
         get(|req: Request<Body>| async move {
@@ -1856,7 +1812,6 @@ async fn concurrent_cold_http2_requests_coalesce_to_single_connection() {
         "16 concurrent cold HTTPS ALPN h2 requests must coalesce onto 1 physical connection"
     );
 
-    // 2. Cold 16-way concurrent h2c prior-knowledge burst also coalesces to 1 connection.
     let h2c_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let h2c_addr = h2c_listener.local_addr().unwrap();
     let h2c_accepts = Arc::new(AtomicUsize::new(0));
@@ -1919,10 +1874,6 @@ async fn concurrent_cold_http2_requests_coalesce_to_single_connection() {
         "16 concurrent cold h2c requests must coalesce onto 1 physical connection"
     );
 
-    // 3. Cancellation safety + waiter re-coordination: stall connection 0
-    //    mid-TLS-handshake (ClientHello never answered) so req1's short timeout
-    //    genuinely drops `DialGuard`, then verify 8 concurrent waiters re-enter
-    //    coordination and coalesce onto a SINGLE recovery connection (conn_seq == 2).
     let cancel_front = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cancel_addr = cancel_front.local_addr().unwrap();
     let conn_seq = Arc::new(AtomicUsize::new(0));
@@ -1949,8 +1900,6 @@ async fn concurrent_cold_http2_requests_coalesce_to_single_connection() {
             )]
             tokio::spawn(async move {
                 if n == 0 {
-                    // Signal that req1 is genuinely inside the TLS handshake,
-                    // then stall without answering ClientHello until test end.
                     conn0_accepted_srv.notify_one();
                     if let Some(rx) = hold_rx.lock().await.take() {
                         let _ = rx.await;
@@ -1979,7 +1928,6 @@ async fn concurrent_cold_http2_requests_coalesce_to_single_connection() {
         .body(Body::empty())
         .unwrap();
     let (resp1, waiter_results) = tokio::join!(cancel_proxy.forward(req1, &short_target), async {
-        // Wait until req1 is blocked inside TLS handshake holding `DialGuard`.
         conn0_accepted.notified().await;
         let waiters = (0..8).map(|i| {
             let proxy = cancel_proxy.clone();
@@ -2013,8 +1961,6 @@ async fn concurrent_cold_http2_requests_coalesce_to_single_connection() {
 
 #[tokio::test]
 async fn coalesced_dial_failure_propagates_without_double_timeout_and_h1_skips_coalescing() {
-    // 1. Real dial failure (`connect_timeout` on stalled TLS handshake) must
-    //    propagate directly to coalesced waiters so they do not pay 2x `connect_timeout`.
     install_crypto_provider();
     let (cert_der, _) = generate_self_signed_cert("backend.internal");
     let mut roots = RootCertStore::empty();
@@ -2093,10 +2039,6 @@ async fn coalesced_dial_failure_propagates_without_double_timeout_and_h1_skips_c
         "coalesced waiters must not pay 2x connect_timeout (elapsed={elapsed:?})"
     );
 
-    // 2. HTTPS backend that negotiates ALPN `http/1.1` only: after the first
-    //    dial records `known_h1` (even when `Connection: close` leaves `h1_idle`
-    //    empty), subsequent concurrent requests must dial in parallel rather
-    //    than serializing behind a coalescing lock.
     let h1_app = Router::new().route(
         "/h1",
         get(|| async { (StatusCode::OK, [(CONNECTION, "close")], "h1-ok") }),
@@ -2147,7 +2089,6 @@ async fn coalesced_dial_failure_propagates_without_double_timeout_and_h1_skips_c
     let mut h1_target = ProxyTarget::new(Url::parse(&format!("https://{h1_front_addr}")).unwrap());
     h1_target.timeout = Some(Duration::from_secs(3));
 
-    // Warm-up request establishes ALPN `http/1.1` and closes (leaving `h1_idle` empty).
     let warm_req = Request::builder().uri("/h1").body(Body::empty()).unwrap();
     let warm_resp = h1_proxy.forward(warm_req, &h1_target).await;
     assert_eq!(warm_resp.status(), StatusCode::OK);
@@ -2156,7 +2097,6 @@ async fn coalesced_dial_failure_propagates_without_double_timeout_and_h1_skips_c
         Bytes::from_static(b"h1-ok")
     );
 
-    // Next 4 concurrent requests MUST all dial in parallel to release `parallel_barrier`.
     let parallel_futs = (0..4).map(|_| {
         let proxy = h1_proxy.clone();
         let target = h1_target.clone();

@@ -21,7 +21,6 @@ fn round_robin_walks_a_set_in_turn_and_keeps_sets_apart() {
     for (k, &p) in seen.iter().enumerate() {
         assert_eq!(p, (start as usize + k) as u32 % 3, "{seen:?}");
     }
-    // Another set has its own rotation.
     let mut out = Targets::new();
     rr.pick(
         &facts,
@@ -34,9 +33,6 @@ fn round_robin_walks_a_set_in_turn_and_keeps_sets_apart() {
     assert!(out.first().is_some());
 }
 
-/// A draw counts its turn in the pool's own word where the host lends
-/// one, and claims no rotation by the pool's name. Where none is lent
-/// the named rotation turns and the word stands.
 #[test]
 fn a_draw_turns_the_lent_word_and_names_no_rotation() {
     let rr = RoundRobin::new();
@@ -54,7 +50,6 @@ fn a_draw_turns_the_lent_word_and_names_no_rotation() {
         assert!(rr.draw_first(&facts, pool_facts, &pool, &mut all, &mut kept, &mut draw));
         kept
     };
-    // The word's turn, 21, lands on row 5 of 16, and the next on row 6.
     assert_eq!(drawn(&lent), [5, 6, 7, 8]);
     assert_eq!(drawn(&lent), [6, 7, 8, 9]);
     let read = |word: &AtomicU64| word.load(Ordering::Relaxed);
@@ -63,19 +58,12 @@ fn a_draw_turns_the_lent_word_and_names_no_rotation() {
     assert_eq!((read(&word), read(&rr.claims)), (23, 1));
 }
 
-/// Picks made from two threads follow one order: each pick takes the
-/// turn behind the pick before it, whichever thread made that one, so
-/// no worker is picked again while another of the pool waits for its
-/// turn. A thread's thousandth pick of a pool steps the pool's word as
-/// its first did. The pool's own turn and a draw's turn alike.
 #[test]
 fn picks_from_two_threads_follow_one_order() {
     const ROWS: usize = 8;
     const PICKS: usize = 2_048;
     let rr = RoundRobin::new();
     let pool: Vec<Candidate> = (0..ROWS as u32).map(|row| candidate(row, 0)).collect();
-    // The rows `pick` lands on, asked of two threads by turns: each ask
-    // is answered before the other thread is asked.
     let by_turns = |pick: &(dyn Fn() -> usize + Sync)| {
         std::thread::scope(|scope| {
             let (rows, picked) = mpsc::channel();
@@ -132,10 +120,6 @@ fn picks_from_two_threads_follow_one_order() {
 
 #[test]
 fn two_sets_of_one_bucket_keep_their_own_rotations() {
-    // Keys a and b share a bucket under different tags. A fresh table's
-    // counter runs 0, 1, 2, ... per claim: a starts at the row drawn from
-    // 0 and b from 1, and seen in turn for a thousand rounds each walks
-    // on by one, neither taking the other's word.
     let rr = RoundRobin::new();
     let a = 0x0123_4567_89ab_cdefu64;
     let (bucket_a, tag_a) = RoundRobin::bucket_of(a);
@@ -155,10 +139,6 @@ fn two_sets_of_one_bucket_keep_their_own_rotations() {
 
 #[test]
 fn a_ninth_set_of_a_full_bucket_takes_the_word_the_counter_names() {
-    // Nine keys share a bucket of eight words. The ninth, claim 8, takes
-    // word 0 from the first set; the first, seen again, claims at 9 and
-    // takes word 1 from the second; a set whose word nobody took walks
-    // on. Each claim starts at the row drawn from its counter value.
     let rr = RoundRobin::new();
     let bucket = RoundRobin::bucket_of(0x0123_4567_89ab_cdef).0;
     let keys: Vec<u64> = (1u64..)
@@ -186,13 +166,6 @@ fn a_ninth_set_of_a_full_bucket_takes_the_word_the_counter_names() {
 
 #[test]
 fn nine_sets_cycling_one_bucket_take_every_row() {
-    // Nine keys of one bucket visited in a fixed cycle: eight words cannot
-    // hold them, so every visit past the first eight draws anew, at the
-    // row its counter value draws. Reduced to 2, 3, 4, 9, 12 or 14 rows,
-    // every set takes every row within a third of its even share over a
-    // thousand rounds, where a start that advanced by the cycle's length
-    // fixed one row, and one multiply left rows sharing a factor with
-    // the cycle's stride unvisited.
     let rr = RoundRobin::new();
     let bucket = RoundRobin::bucket_of(0x0123_4567_89ab_cdef).0;
     let keys: Vec<u64> = (1u64..)
@@ -229,9 +202,6 @@ fn nine_sets_cycling_one_bucket_take_every_row() {
 
 #[test]
 fn survivor_sets_that_differ_by_rank_alone_rotate_apart() {
-    // A is a two-rank worker whose rows share its id; a per-rank bit drops
-    // one rank at a time, so the survivors alternate between [A1, B] and
-    // [A0, B]. Each set keeps its own rotation and walks both of its rows.
     let rr = RoundRobin::new();
     let mut pool = [candidate(0, 0), candidate(1, 0), candidate(2, 0)];
     pool[1].id = pool[0].id;

@@ -1,7 +1,3 @@
-//! The measurement cells of the comparative tokenizer harness (see `../README.md`).
-//!
-//! Each adapter binary implements `Tok` over one implementation and calls `run`; every cell
-//! below is therefore the same code for every implementation. Output is one JSON object per line.
 #![allow(clippy::too_many_lines, clippy::cast_precision_loss, dead_code)]
 #![expect(
     unsafe_code,
@@ -24,21 +20,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// One incremental decode stream (a fresh per-request decoder).
 pub trait Streamer {
     /// Feed one id; append whatever text became final to `out`; true when some did.
     fn step(&mut self, id: u32, out: &mut String) -> Result<bool, String>;
-    /// End of stream: append whatever is still held.
     fn finish(&mut self, out: &mut String) -> Result<(), String>;
 }
 
-/// The adapter each binary implements over its crate.
 pub trait Tok: Send + Sync {
     fn backend(&self) -> String;
     fn encode(&self, text: &str, special: bool) -> Result<Vec<u32>, String>;
-    /// The ids appended to `out`. The default moves the
-    /// encode's own Vec in, so an implementation without a buffer-taking encode pays exactly its
-    /// encode's allocation; an adapter whose crate has one overrides it.
     fn encode_into(&self, text: &str, special: bool, out: &mut Vec<u32>) -> Result<(), String> {
         *out = self.encode(text, special)?;
         Ok(())
@@ -70,10 +60,6 @@ pub struct CorpusItem {
     pub text: String,
 }
 
-// ---------------------------------------------------------------- helpers
-
-/// The process's allocator calls, counted. `alloc` and `realloc` count as
-/// allocations, `dealloc` as frees; one relaxed atomic add per call, the same cost per call in every implementation.
 pub struct Counting;
 pub static ALLOCS: AtomicU64 = AtomicU64::new(0);
 pub static FREES: AtomicU64 = AtomicU64::new(0);
@@ -192,7 +178,6 @@ fn emit(v: &Value) {
     out.flush().ok();
 }
 
-/// Run `f`, reporting a panic as Err("panic: ...") instead of unwinding out.
 pub fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
@@ -213,7 +198,6 @@ impl Rng {
         Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
     }
     pub fn next(&mut self) -> u64 {
-        // xorshift64*
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
@@ -295,8 +279,6 @@ fn sorted_files(dir: &Path) -> Vec<PathBuf> {
     v.sort();
     v
 }
-
-// ---------------------------------------------------------------- cells
 
 fn cell_info(l: &Loaded, dir: &Path) {
     let tok = &*l.tok;
@@ -402,7 +384,6 @@ fn cell_parity(l: &Loaded, corpus: &Path, out: &Path, flags: &HashMap<String, St
     );
 }
 
-/// Encode throughput on one length class: cold (a fresh text per repetition) or warm (one text repeated).
 fn cell_enc(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
     let tok = &*l.tok;
     let class = flags.get("class").cloned().unwrap_or_else(|| "2k".into());
@@ -425,18 +406,15 @@ fn cell_enc(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
         }
     };
     let bytes: u64 = texts.iter().map(|t| t.len() as u64).sum::<u64>() / texts.len() as u64;
-    // `--loops N`: the warm-ups and repetitions run N times over
-    // in one process and the last pass is reported, so a profile of the process
-    // is the encode phase and not its load.
+    // `--loops N` runs the warm-ups and repetitions N times in one process and reports the last
+    // pass, so a profile shows the encode phase and not the load.
     let loops: usize = flag(flags, "loops", 1);
-    // `--into` or SMG_TOK_ENC_INTO: one buffer, cleared and reused across the reps.
     let into = flags.contains_key("into") || std::env::var_os("SMG_TOK_ENC_INTO").is_some();
     if threads <= 1 {
         let mut ns = Vec::with_capacity(reps);
         let mut toks = Vec::with_capacity(reps);
         let mut buf: Vec<u32> = Vec::new();
         let (mut allocs_per_op, mut frees_per_op) = (0.0, 0.0);
-        // The minor faults the encode phase takes (first touches of the thread's tables), from /proc/self/stat.
         let minflt_before = minor_faults();
         for _ in 0..loops.max(1) {
             ns.clear();
@@ -488,8 +466,6 @@ fn cell_enc(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
         }));
         return;
     }
-    // Multi-thread: every thread encodes its own distinct texts (cold) or the same text (warm),
-    // `reps` operations each, released together by a barrier; aggregate throughput = all tokens / wall.
     for k in 0..warm {
         let _ = tok.encode(pick(k), special);
     }
@@ -520,7 +496,6 @@ fn cell_enc(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
         }
         let t0 = Instant::now();
         barrier.wait();
-        // scope joins the workers before returning
         t0
     });
     let wall_ns = wall.elapsed().as_nanos() as f64;
@@ -533,7 +508,6 @@ fn cell_enc(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
     }));
 }
 
-/// Full-sequence decode, incremental per-step decode and the first visible delta.
 fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
     let tok = &*l.tok;
     let len: usize = flag(flags, "len", 2048);
@@ -561,9 +535,6 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
         let _ = stream_all(tok, &ids, skip);
     }
     let mut inc_total = Vec::new();
-    // The stepped figure: each stream timed whole, one clock read before its first id and one after its
-    // end, so the figure is the stream's own cost and no clock read sits inside it. Every stream's text is
-    // compared with the full decode, outside the timed interval.
     let mut inc_ok = reps > 0;
     let mut streamed = String::new();
     let faults0 = minor_faults();
@@ -579,13 +550,9 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
         inc_ok &= streamed == full_text;
     }
     let inc_faults = minor_faults().saturating_sub(faults0);
-    // The step samples: separate streams of the same ids, each step timed on its own. These streams carry
-    // the clock reads, so they give the time of a step and stay out of the stepped figure.
-    // Their sample buffer is written once before them: a non-zero fill, then cleared (a zeroed allocation
-    // does not touch its pages), so no push takes a page fault between two timed steps. `--rawbuf 1` keeps
-    // an untouched allocation for a comparison; the cell says which form ran (sample_buf) and how many
-    // minor page faults the sampled streams took (step_faults). inc_faults is the faults of the streams
-    // timed whole, which write no sample.
+    // The step samples come from separate streams; their buffer is written once first so no push
+    // takes a page fault between two timed steps (non-zero: a zeroed allocation leaves its pages
+    // untouched). `--rawbuf` keeps an untouched allocation.
     let raw_buf = flags.contains_key("rawbuf");
     let buf_form = if raw_buf { "raw" } else { "written" };
     let mut step_ns = if raw_buf {
@@ -608,7 +575,6 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
         inc_ok &= sampled == full_text;
     }
     let step_faults = minor_faults().saturating_sub(faults1);
-    // first delta: a fresh stream fed ids until the first non-empty text
     let fd_reps = reps * 10;
     let mut fd = Vec::with_capacity(fd_reps);
     let mut fed = 0usize;
@@ -637,7 +603,6 @@ fn cell_dec(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
     }));
 }
 
-/// S interleaved streams on one thread (the gateway's shape): per-step latency and per-stream first delta.
 fn cell_stream(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
     let tok = &*l.tok;
     let streams: usize = flag(flags, "streams", 64);
@@ -698,7 +663,6 @@ fn cell_stream(l: &Loaded, text_file: &Path, flags: &HashMap<String, String>) {
     }));
 }
 
-/// Batch encode of N strings: the crate's batch API when it has one, and a plain loop.
 fn cell_batch(l: &Loaded, corpus: &Path, flags: &HashMap<String, String>) {
     let tok = &*l.tok;
     let n: usize = flag(flags, "n", 1000);
@@ -759,7 +723,6 @@ fn gen_input(case: &str) -> String {
             while s.len() < (64 << 20) {
                 s.push_str(unit);
             }
-            // cut at the last character boundary at or below 64 MiB (truncate itself asserts the boundary)
             let mut n = 64 << 20;
             while !s.is_char_boundary(n) {
                 n -= 1;
@@ -863,7 +826,6 @@ fn cell_robust(l: &Loaded, case: &str) {
                 ms,
                 h,
             );
-            // every suffix of a dropped-first-id sequence through the stream (a split character at the stream head)
             let (r, ms, h) = timed_guarded(|| stream_all(tok, &ids[1..], false).map(|v| json!(v)));
             push("splitmb_stream_drop_first", r, ms, h);
         }
@@ -914,7 +876,6 @@ fn cell_robust(l: &Loaded, case: &str) {
     );
 }
 
-/// T threads share one instance for `seconds`; every result is checked against a single-thread baseline.
 fn cell_share(l: &Loaded, corpus: &Path, flags: &HashMap<String, String>) {
     let tok = &*l.tok;
     let threads: usize = flag(flags, "threads", 64);
@@ -999,7 +960,6 @@ fn cell_share(l: &Loaded, corpus: &Path, flags: &HashMap<String, String>) {
     );
 }
 
-/// Repeated encode+decode over the corpus for `minutes`; VmRSS sampled every `every` seconds.
 fn cell_rss(l: &Loaded, corpus: &Path, flags: &HashMap<String, String>) {
     let tok = &*l.tok;
     let minutes: f64 = flag(flags, "minutes", 10.0);
@@ -1025,7 +985,6 @@ fn cell_rss(l: &Loaded, corpus: &Path, flags: &HashMap<String, String>) {
         i += 1;
     }
     samples.push((start.elapsed().as_secs_f64(), rss_kb().0));
-    // least squares slope in KB per minute
     let n = samples.len() as f64;
     let (sx, sy) = samples
         .iter()
@@ -1141,7 +1100,6 @@ fn mutate_text(rng: &mut Rng, base: &str, added: &[String]) -> String {
                 out.insert(pos, c);
             }
             _ => {
-                // random byte-level garbage decoded lossily
                 let n = 1 + rng.below(8);
                 let bytes: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
                 out.splice(pos..pos, String::from_utf8_lossy(&bytes).chars());
@@ -1186,7 +1144,6 @@ fn mutate_ids(rng: &mut Rng, base: &[u32], vocab: u32) -> Vec<u32> {
     out
 }
 
-/// Structured differential fuzz: text and id mutations; anomalies and a sample are dumped to a file for a reference implementation to check.
 fn cell_fuzz(l: &Loaded, corpus: &Path, flags: &HashMap<String, String>) {
     let tok = &*l.tok;
     let seconds: u64 = flag(flags, "seconds", 1200);
@@ -1336,8 +1293,6 @@ fn cell_fuzz(l: &Loaded, corpus: &Path, flags: &HashMap<String, String>) {
     );
 }
 
-// ---------------------------------------------------------------- entry
-
 pub fn run(factory: Factory, crate_name: &str) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (pos, flags) = parse_args(&args);
@@ -1380,16 +1335,12 @@ pub fn run(factory: Factory, crate_name: &str) {
     }
 }
 
-// ---------------------------------------------------------------- concurrency, memory, failure handling
-
-/// GPT-2's byte-to-unicode map: the character a byte-level BPE vocabulary spells one raw byte with.
 pub fn gpt2_byte_char(b: u8) -> char {
     let direct =
         (0x21..=0x7E).contains(&b) || (0xA1..=0xAC).contains(&b) || (0xAE..=0xFF).contains(&b);
     if direct {
         return b as char;
     }
-    // the other bytes take 256.. in byte order
     let mut n = 0u32;
     for x in 0u32..=255 {
         let d =
@@ -1404,16 +1355,11 @@ pub fn gpt2_byte_char(b: u8) -> char {
     '\u{fffd}'
 }
 
-/// The default `Tok::byte_token_id`: the sentencepiece spelling `<0xNN>` first, then the byte-level character.
 pub fn byte_token_id_default<T: Tok + ?Sized>(tok: &T, byte: u8) -> Option<u32> {
     tok.token_to_id(&format!("<0x{byte:02X}>"))
         .or_else(|| tok.token_to_id(&gpt2_byte_char(byte).to_string()))
 }
 
-/// Concurrency: T threads, each `reps` encodes of the class's texts (cold: a different text per call; warm: one text),
-/// released together by a barrier; `--own` gives every thread its own tokenizer object built before the barrier, otherwise
-/// all threads share the one loaded object. Reports the aggregate throughput, the per-call latency (p50/p99 of ns per op
-/// and ns per token over every call of every thread) and the resident set while the threads are alive.
 fn cell_threads(
     l: &Loaded,
     factory: Factory,
@@ -1441,7 +1387,6 @@ fn cell_threads(
             texts[k % texts.len()].as_str()
         }
     };
-    // own objects: built by each thread before the barrier (the load is not in the timed window)
     let (rss_before, _) = rss_kb();
     let start = Barrier::new(threads + 1);
     let hold = Barrier::new(threads + 1);
@@ -1509,13 +1454,10 @@ fn cell_threads(
             });
         }
         start.wait();
-        // the clock starts when the barrier releases the threads (their own objects are loaded before it)
         let t0 = Instant::now();
-        // the threads are running; the resident set is read once they are all done but still alive
         hold.wait();
         let wall = t0.elapsed().as_nanos() as f64;
         let (rss, _) = rss_kb();
-        // the threads leave only now, after the resident set is read
         hold.wait();
         (wall, rss)
     });
@@ -1534,8 +1476,6 @@ fn cell_threads(
     }));
 }
 
-/// Memory: the resident set idle after the load, the high-water mark after the largest encodes (the 500k class file and
-/// the 1M file), the allocator calls of one 2k encode, and the per-thread growth with 64 threads alive (shared object).
 fn cell_mem(
     l: &Loaded,
     factory: Factory,
@@ -1553,7 +1493,6 @@ fn cell_mem(
     let t2k = read("2k");
     let t500 = read("500k");
     let one_m_dir = flags.get("c1m").map(PathBuf::from);
-    // allocator calls of one 2k encode (after a warm-up), the harness's counting allocator
     let _ = tok.encode(&t2k, false);
     let (a0, f0) = (
         ALLOCS.load(Ordering::Relaxed),
@@ -1565,14 +1504,12 @@ fn cell_mem(
         FREES.load(Ordering::Relaxed),
     );
     let (rss_2k, _) = rss_kb();
-    // the 500k encode: the high-water mark after it
     let t0 = Instant::now();
     let n500 = guarded(|| tok.encode(&t500, false))
         .map(|v| v.len())
         .unwrap_or(0);
     let ms500 = t0.elapsed().as_secs_f64() * 1e3;
     let (rss_500, hwm_500) = rss_kb();
-    // the 1M encode (two 500k texts), when the corpus is given
     let (n1m, ms1m, rss_1m, hwm_1m) = match one_m_dir {
         Some(d) => {
             let p = sorted_files(&d);
@@ -1587,7 +1524,6 @@ fn cell_mem(
         }
         None => (0, 0.0, 0, 0),
     };
-    // 64 threads alive on the shared object, each 20 encodes of distinct 2k texts: the growth per thread
     let threads: usize = flag(flags, "threads", 64);
     let files = sorted_files(&texts_dir.join("2k"));
     let texts: Vec<String> = files
@@ -1603,7 +1539,6 @@ fn cell_mem(
                 for r in 0..20 {
                     let _ = std::hint::black_box(tok.encode(&texts[(t + r) % texts.len()], false));
                 }
-                // alive until the main thread has read the resident set: the second wait returns after it
                 hold.wait();
                 hold.wait();
             });
@@ -1614,7 +1549,6 @@ fn cell_mem(
         rss
     });
     let (rss_t2, _) = rss_kb();
-    // the same with one object per thread
     let hold2 = Barrier::new(threads + 1);
     let (rss_o0, _) = rss_kb();
     let rss_o1 = std::thread::scope(|s| {
@@ -1625,7 +1559,6 @@ fn cell_mem(
                 for r in 0..20 {
                     let _ = std::hint::black_box(mine.encode(&texts[(t + r) % texts.len()], false));
                 }
-                // the tokenizer of this thread lives until the main thread has read the resident set
                 hold2.wait();
                 hold2.wait();
             });
@@ -1645,10 +1578,8 @@ fn cell_mem(
         "rss_kb_threads_before": rss_t0, "rss_kb_threads_alive": rss_t1, "rss_kb_threads_after": rss_t2,
         "growth_kb_per_thread_shared": (rss_t1 as f64 - rss_t0 as f64) / threads as f64,
         "rss_kb_own_before": rss_o0, "rss_kb_own_alive": rss_o1,
-        // The level a thread ends at with an object of its own, counted from before the FIRST thread phase. The own
-        // phase's threads take over the allocator arenas that the shared phase's threads left resident, so the count
-        // from rss_o0 (growth_kb_per_thread_own) is only the NEW memory of the phase and depends on what the phase
-        // before left behind: level = growth + left.
+        // Level is counted from before the first thread phase; the own phase reuses allocator
+        // arenas the shared phase left resident, so level is about growth + left.
         "level_kb_per_thread_own": (rss_o1 as f64 - rss_t0 as f64) / threads as f64,
         "left_kb_per_thread_shared": (rss_t2 as f64 - rss_t0 as f64) / threads as f64,
         "growth_kb_per_thread_own": (rss_o1 as f64 - rss_o0 as f64) / threads as f64,
@@ -1660,9 +1591,6 @@ fn digest_ids(ids: &[u32]) -> String {
     format!("{:016x}", fnv(ids))
 }
 
-/// Failure handling: invalid UTF-8 produced by the ids (a lone continuation byte, a truncated multi-byte sequence; in the
-/// middle and at the end), ids outside the vocabulary, a truncated special token in the text (and the happy-path text of
-/// the same length beside it), and a 64 MiB input. Every case: status (ok / err / panic), the output or the error, the time.
 fn cell_fail(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
     let tok = &*l.tok;
     let vs = tok.vocab_size() as u32;
@@ -1694,7 +1622,6 @@ fn cell_fail(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
     let base_text = "Hello world, this is a sentence. 你好世界 ";
     let base_ids = tok.encode(base_text, false).unwrap_or_default();
     let byte = |b: u8| tok.byte_token_id(b);
-    // invalid UTF-8 in the middle and at the end: a lone continuation byte 0x80, a truncated 3-byte sequence E2 82
     let cont = byte(0x80);
     let trunc: Option<Vec<u32>> = match (byte(0xE2), byte(0x82)) {
         (Some(a), Some(b)) => Some(vec![a, b]),
@@ -1721,9 +1648,8 @@ fn cell_fail(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
             }
         }
     }
-    // ids outside the vocabulary
-    // the crates disagree on what vocab_size() reports (with or without the added tokens), so the out-of-vocabulary ids
-    // are vocab_size + 65,536 (past every added block) and u32::MAX; vocab_size itself is kept as a named case
+    // The crates disagree on whether `vocab_size()` includes added tokens, so the ids surely out of
+    // vocabulary are vocab_size + 65,536 (past every added block) and `u32::MAX`.
     for (name, ids) in [
         ("oob_vocab_size_as_reported", vec![vs]),
         ("oob_vocab_size_plus_65536", vec![vs + 65_536]),
@@ -1753,8 +1679,6 @@ fn cell_fail(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
             timed(&|| stream_all(tok, &ids_c, false).map(|s| json!(s)), reps),
         );
     }
-    // a truncated special token in the text, the whole special token, and the happy-path text of the same length
-    // the same token in every arm: the longest added token, the lexicographically smallest among the longest
     let mut added = tok.added_tokens();
     added.retain(|s| s.len() >= 4 && (s.starts_with('<') || s.starts_with('[')));
     added.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -1790,7 +1714,6 @@ fn cell_fail(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
     } else {
         rows.push(json!({"case": "special_token_used", "status": "none", "ns_p50": 0.0, "hwm_delta_kb": 0.0, "detail": "no added token of 4+ characters starting with < or ["}));
     }
-    // the 64 MiB input: one encode, one decode (the time, the tokens, the high-water mark), unless --no-big
     if !flags.contains_key("no-big") {
         let text = gen_input("big64m");
         let bytes = text.len();
@@ -1815,7 +1738,6 @@ fn cell_fail(l: &Loaded, texts_dir: &Path, flags: &HashMap<String, String>) {
             Err(e) => rows.push(json!({"case": "big64m_encode", "status": if e.starts_with("panic") {"panic"} else {"err"}, "ns_p50": ms * 1e6, "hwm_delta_kb": h1 as f64 - h0 as f64, "detail": e})),
         }
     }
-    // the happy path of the same shape as the utf8 cases: decode and stream of the base ids
     let ids_c = base_ids.clone();
     push_row(
         &mut rows,

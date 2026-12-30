@@ -1,4 +1,3 @@
-//! Native SystemOne contract through the production server, Gateway, and HTTP router.
 #![expect(clippy::unwrap_used, reason = "test failures should panic")]
 
 use std::sync::{Arc, Mutex};
@@ -144,7 +143,6 @@ fn native_request() -> Value {
 }
 
 fn native_response() -> String {
-    // SGLang v0.5.21 uses native answer fields and maps, never an OpenAI answer list.
     // Whitespace and future fields must survive without deserialize/reserialize.
     r#"{ "model": "systemone-model", "answers": {
         "m-quality": {"type": "score", "score": 0.75, "confidence": 0.5,

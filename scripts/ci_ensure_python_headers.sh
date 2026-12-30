@@ -11,8 +11,7 @@
 #   gcc: No such file or directory / nvcc fatal: Failed to preprocess host compiler properties
 #
 # (TokenSpeed reports the missing header as "Triton is not supported on the
-# current platform", and go-bindings-e2e silently falls back to CGO_ENABLED=0
-# when gcc is absent.)
+# current platform".)
 #
 # Both Python.h and gcc/g++ used to arrive by accident on bare pods via the
 # Recommends of `apt-get install -y python3-pip` in ci_setup_python_venv.sh's

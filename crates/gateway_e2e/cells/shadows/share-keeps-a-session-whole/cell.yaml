@@ -1,0 +1,24 @@
+shows: Under a share, the requests of one session are all copied or none is, and a live edit of the share takes force at the next request.
+
+workers:
+  - name: live
+    args: [--context-length, "65536"]
+  - name: trial
+    args: [--context-length, "32768"]
+
+# At 50 percent the key `talk-1` falls in the share and `talk-2` does not.
+script:
+  - send: { as: outside, count: 12, headers: { x-session-id: talk-2 } }
+  - send: { as: inside, count: 12, headers: { x-session-id: talk-1 } }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial}" }, is: 12 }
+  - spec: { file: every-request.yaml }
+  - send: { as: widened, count: 4, headers: { x-session-id: talk-2 } }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial}" }, is: 16 }
+
+expect:
+  - answers: { of: outside, status: 200, worker: { live: 12 } }
+  - answers: { of: inside, status: 200, worker: { live: 12 } }
+  - answers: { of: widened, status: 200, worker: { live: 4 } }
+  - received: { live: 28, trial: 16 }

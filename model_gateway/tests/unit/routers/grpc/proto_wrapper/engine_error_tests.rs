@@ -1,6 +1,5 @@
 use super::*;
 
-/// One `Complete` per backend finishing with `reason`.
 fn completes(reason: &str) -> Vec<ProtoGenerateResponse> {
     let reason = reason.to_string();
     vec![

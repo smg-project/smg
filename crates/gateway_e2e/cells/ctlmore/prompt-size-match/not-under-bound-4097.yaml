@@ -1,0 +1,14 @@
+# As spec.yaml, but the first binding takes a prompt from 4097 tokens on.
+apiVersion: smg.policy/v1
+view:
+  labels: [max_model_len=65536, max_model_len=32768]
+profiles:
+  rr:
+    pick: round-robin
+bindings:
+  - match: { model: "*", prompt_tokens: { min: 4097 } }
+    labels: [max_model_len=65536]
+    profile: rr
+  - match: { model: "*" }
+    labels: [max_model_len=32768]
+    profile: rr

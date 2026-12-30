@@ -1,0 +1,26 @@
+shows: Removing a worker while it holds an in-flight request drains that request to completion while later requests go to the surviving worker.
+
+workers:
+  - name: a
+  - name: b
+    args: [--context-length, "65536", --engine, realistic, --timing, linear, --decode-base-ms, "500", --decode-per-req-ms, "0"]
+
+script:
+  - send: { as: inflight, open: true, headers: { x-pin: b } }
+  - until:
+      report_read: { worker: b, running: 1 }
+  - leave: b
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200" }
+        is: 1
+  - send: { as: after, count: 4 }
+
+expect:
+  - answers: { of: after, status: 200, worker: { a: 4 } }
+  - received: { a: 4, b: 1 }
+  - metric:
+      name: smg_http_responses_total
+      labels: { path: /v1/chat/completions, status_code: "200" }
+      is: 5

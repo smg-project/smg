@@ -75,7 +75,6 @@ fn make_regular_workers(prefix: &str, n: usize) -> Vec<Arc<dyn Worker>> {
 
 #[test]
 fn test_one_instance_keeps_each_candidate_set_fair() {
-    // One shared counter would restrict each alternating pool to two of its four workers.
     let prefill_workers = make_regular_workers("p", 4);
     let decode_workers = make_regular_workers("d", 4);
     let info = SelectWorkerInfo::default();
@@ -94,8 +93,7 @@ fn test_one_instance_keeps_each_candidate_set_fair() {
 
 #[test]
 fn test_a_set_that_shrinks_and_grows_keeps_rotating() {
-    // A health change creates a new set here, starting at shared position 1. The full set
-    // resumes its own rotation when it returns.
+    // A health change creates a new set here, starting at shared position 1.
     let workers = make_regular_workers("w", 3);
     let info = SelectWorkerInfo::default();
     let policy = RoundRobinPolicy::new();
@@ -120,12 +118,10 @@ fn test_past_the_cap_a_new_set_evicts_the_least_recently_used() {
     for set in &filler[..MAX_TRACKED_SETS - 2] {
         policy.select_worker(set, &info);
     }
-    // The hot set is used again, so it is recent when the cap is hit.
     assert_eq!(policy.select_worker(&hot, &info), Some(1));
     for set in &filler[MAX_TRACKED_SETS - 2..] {
         policy.select_worker(set, &info);
     }
-    // Each miss at capacity here evicts the oldest filler, preserving the hot set's rotation.
     assert_eq!(policy.counters.len(), MAX_TRACKED_SETS);
     assert!(policy
         .counters
@@ -172,7 +168,6 @@ fn a_set_is_its_handles_in_order() {
 
 #[test]
 fn a_set_key_is_one_address_word_a_healthy_worker() {
-    // Hashing one address per healthy handle in order keeps the set key independent of URL length.
     let workers = make_regular_workers("a-worker-under-a-long-host-name-", 8);
     workers[3].set_status(WorkerStatus::NotReady);
     let healthy = get_healthy_worker_indices(&workers, &SelectWorkerInfo::default());
@@ -187,7 +182,6 @@ fn a_set_key_is_one_address_word_a_healthy_worker() {
     );
 }
 
-/// Model single-worker placement with a whole routing snapshot pool.
 fn pick_named(policy: &RoundRobinPolicy, list: &Arc<[Arc<dyn Worker>]>) -> Option<usize> {
     let info = SelectWorkerInfo {
         named: Some(NamedList {
@@ -201,7 +195,6 @@ fn pick_named(policy: &RoundRobinPolicy, list: &Arc<[Arc<dyn Worker>]>) -> Optio
 
 #[test]
 fn a_list_named_whole_rotates_by_row_under_its_own_address() {
-    // With all rows admitted, the named list needs no worker hashes.
     let list: Arc<[Arc<dyn Worker>]> = make_regular_workers("w", 3).into();
     let policy = RoundRobinPolicy::new();
     let named: Vec<_> = (0..5).map(|_| pick_named(&policy, &list)).collect();
@@ -237,7 +230,6 @@ fn a_refused_row_falls_to_the_admitted_set_and_the_spread_stays_even() {
 
 #[test]
 fn a_row_is_asked_by_the_requests_own_admit_rule() {
-    // Row admission must honor the same per-request overload veto as `get_healthy_worker_indices`.
     let list: Arc<[Arc<dyn Worker>]> = make_regular_workers("w", 3).into();
     list[0].set_overloaded(true);
     let policy = RoundRobinPolicy::new();
@@ -258,7 +250,6 @@ fn a_row_is_asked_by_the_requests_own_admit_rule() {
 
 #[test]
 fn two_narrowings_of_one_list_each_keep_a_set_rotation() {
-    // Sharing the list's counter would pin each alternating subset to one candidate.
     let list: Arc<[Arc<dyn Worker>]> = make_regular_workers("w", 4).into();
     let rows = [[0usize, 2], [1, 3]];
     let candidates: [Vec<Arc<dyn Worker>>; 2] =
@@ -282,7 +273,6 @@ fn two_narrowings_of_one_list_each_keep_a_set_rotation() {
 
 #[test]
 fn a_list_published_again_starts_a_rotation_of_its_own() {
-    // A whole list at a new address uses the shared start even with identical handles.
     let workers = make_regular_workers("w", 3);
     let first: Arc<[Arc<dyn Worker>]> = workers.clone().into();
     let again: Arc<[Arc<dyn Worker>]> = workers.into();

@@ -1,24 +1,5 @@
-//! One parser and one canonical key for every worker address in the gateway.
-//!
-//! Worker addresses arrive in several spellings for the same backend: bare
-//! `host:port` from discovery, `http://`/`grpc://` forms from configuration
-//! and the admin API, `ipc://` paths and `tcp://` addresses for ZMQ, and a
-//! `@rank` suffix that the registration workflow appends when it expands a
-//! data-parallel worker. Before this module each consumer stripped what it
-//! cared about with its own ad-hoc string handling, and those implementations disagreed — notably on `@` inside
-//! an IPC path or an address such as `http://user@worker:3000`, and on
-//! uppercase schemes.
-//!
-//! [`Endpoint`] parses a spelling once; [`EndpointKey`] answers "is this the
-//! same backend?" for snapshot uniqueness, registry lookup, ownership grouping,
-//! and removal. The key is scheme- and rank-stripped, so `http://h:p`,
-//! `grpc://h:p`, `h:p`, and `h:p@3` all share one key — which is what lets the
-//! reconciler notice a stale-scheme sibling occupying an address it wants.
-//!
-//! What the key deliberately does *not* normalize: a missing port is not filled
-//! in from the scheme's default, so `http://h` and `h:80` stay distinct. The
-//! gateway never dials a worker on an implied port, and guessing one would make
-//! two genuinely different registrations collide.
+//! One parser and one canonical key for every worker address. The key is scheme- and rank-stripped,
+//! and a missing port is not filled in from the scheme's default.
 
 use std::{
     fmt,
@@ -33,7 +14,6 @@ pub enum Scheme {
     Grpc,
     Grpcs,
     Ipc,
-    /// A ZMQ worker whose engines dial from other hosts.
     Tcp,
 }
 
@@ -51,8 +31,6 @@ impl Scheme {
     }
 
     /// Match a scheme prefix case-insensitively, returning it and the rest.
-    /// An address has a scheme when it starts with one of these, and has
-    /// none otherwise: a `://` further in is part of what follows.
     pub fn split_from(input: &str) -> Option<(Scheme, &str)> {
         const SCHEMES: [Scheme; 6] = [
             Scheme::Http,
@@ -76,33 +54,21 @@ impl Scheme {
     }
 }
 
-/// The address half of an endpoint.
-///
-/// `ipc://` lives here rather than in a separate `ipc_path` field so that an
-/// IPC endpoint cannot also carry a port.
+/// The host of an endpoint: an IP address, a name or an `ipc://` socket path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Host {
-    /// An IPv4 or IPv6 literal. IPv6 is stored parsed, so `[::1]` and
-    /// `[0:0:0:0:0:0:0:1]` compare and render identically.
     Ip(IpAddr),
-    /// A DNS name, lowercased (DNS is case-insensitive).
     Name(String),
-    /// A filesystem socket path from an `ipc://` endpoint.
     IpcPath(String),
 }
 
 /// Why a spelling could not be parsed as a worker endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointError {
-    /// Nothing, or only a scheme.
     Empty,
-    /// A `@rank` suffix where a base endpoint was required.
     UnexpectedRank { rank: usize },
-    /// A bracketed host that is not a valid IPv6 literal, or an unclosed one.
     MalformedIpv6 { host: String },
-    /// A port that is not a number in `1..=65535`.
     InvalidPort { port: String },
-    /// A host containing a character that cannot appear in one.
     InvalidHost { host: String },
 }
 
@@ -129,33 +95,23 @@ impl std::error::Error for EndpointError {}
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Endpoint {
     scheme: Option<Scheme>,
-    /// Anything before the authority's final `@`. `validate_worker_url`
-    /// accepts `http://user:pass@worker:3000`, so it has to survive into the
-    /// key rather than being rejected or folded into the host, where its
-    /// second colon would look like an unbracketed IPv6 literal.
+    /// Anything before the authority's final `@`. `validate_worker_url` accepts
+    /// `http://user:pass@worker:3000`, so it must survive into the key.
     userinfo: Option<String>,
     host: Host,
     port: Option<u16>,
-    /// What follows the authority, when the address carries anything: a
-    /// path prefix (`validate_worker_url` accepts `http://proxy:8080/engine`,
-    /// and `endpoint_url` appends the route to it, so the prefix is part of
-    /// which backend this names), with any query or fragment as written.
-    /// Stored from its leading `/`, `?` or `#` and without a trailing slash.
+    /// Path prefix (part of which backend this names) with any query or fragment, stored from its
+    /// leading `/`, `?` or `#` and without a trailing slash.
     path: Option<String>,
 }
 
 /// Canonical identity of a backend: scheme- and rank-stripped.
-///
-/// Two endpoints share a key exactly when they name the same backend, however
-/// they were spelled.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EndpointKey(String);
 
 impl fmt::Debug for EndpointKey {
-    /// A key that carries userinfo would print a password, and the bare
-    /// string cannot say which half is which. A key holding an `@` is
-    /// therefore masked whole; one without is printed, because that is the
-    /// common case and the one worth reading in a failing assertion.
+    /// Userinfo would print a password and the bare key cannot say which half is which, so a key
+    /// holding an `@` is masked whole.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.0.contains('@') {
             f.write_str("EndpointKey(<redacted>)")
@@ -166,11 +122,8 @@ impl fmt::Debug for EndpointKey {
 }
 
 impl EndpointKey {
-    /// The key as stored.
-    ///
-    /// This is a lookup and comparison value, and it retains any userinfo the
-    /// address carried, so it can name credentials. It is deliberately not
-    /// `Display`: use [`Endpoint::redacted`] for anything a person reads.
+    /// Retains any userinfo, so it can name credentials; use [`Endpoint::redacted`] for anything a
+    /// person reads.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -178,10 +131,6 @@ impl EndpointKey {
 
 impl Endpoint {
     /// Parse a base endpoint, rejecting a `@rank` suffix.
-    ///
-    /// Provider records and configuration name backends, not the per-rank
-    /// workers the registration workflow derives from them, so a rank here is
-    /// a mistake worth surfacing rather than silently dropping.
     pub fn parse(input: &str) -> Result<Self, EndpointError> {
         match Self::parse_with_rank(input)? {
             (_, Some(rank)) => Err(EndpointError::UnexpectedRank { rank }),
@@ -189,29 +138,19 @@ impl Endpoint {
         }
     }
 
-    /// Parse an endpoint that may carry the workflow's `@rank` suffix.
-    ///
-    /// A suffix counts as a rank only when every character after the final `@`
-    /// is a digit. An `@` followed by anything else stays put: in an authority
-    /// it is split off as userinfo further down, and in an IPC path it is part
-    /// of the path. An `@` and digits at the end are always split off, even
-    /// where they are a userinfo before a host of digits or the end of a socket
-    /// path: an address that carries no rank goes through `parse_unranked`.
+    /// A suffix is a rank only when every character after the final `@` is a digit; such a suffix
+    /// is always split off, so an address without a rank goes through `parse_unranked`.
     pub fn parse_with_rank(input: &str) -> Result<(Self, Option<usize>), EndpointError> {
         let (body, rank) = split_rank(input.trim());
         Ok((Self::parse_body(body)?, rank))
     }
 
-    /// Parse an address that carries no rank: nothing is split off its end.
-    /// An `@` and digits there are a userinfo before a host of digits, or
-    /// bytes of an IPC path. A worker's spec says which of its addresses
-    /// carries a rank (`WorkerSpec::url_is_ranked`).
-    fn parse_unranked(input: &str) -> Result<Self, EndpointError> {
+    /// Nothing is split off the end of an unranked address; a worker's spec says which of its
+    /// addresses carries a rank (`WorkerSpec::url_is_ranked`).
+    pub(crate) fn parse_unranked(input: &str) -> Result<Self, EndpointError> {
         Self::parse_body(input.trim())
     }
 
-    /// The address behind the rank's split: an IPC path whole, or an
-    /// authority and the path behind it.
     fn parse_body(body: &str) -> Result<Self, EndpointError> {
         let (scheme, rest) = match Scheme::split_from(body) {
             Some((scheme, rest)) => (Some(scheme), rest),
@@ -264,8 +203,8 @@ impl Endpoint {
         self.port
     }
 
-    /// What follows the authority (a path prefix, query or fragment), if the
-    /// address carries anything.
+    /// What follows the authority (a path prefix, query or fragment), if the address carries
+    /// anything.
     pub fn path(&self) -> Option<&str> {
         self.path.as_deref()
     }
@@ -276,11 +215,6 @@ impl Endpoint {
     }
 
     /// The canonical identity: no scheme, no rank, IPv6 in its shortest form.
-    ///
-    /// `ipc://` is stripped like every other scheme, so a scheme-less query
-    /// selects an IPC registration just as it selects an HTTP one. A socket
-    /// path is a filesystem path, so in practice it cannot collide with a
-    /// `host:port`; a contrived path shaped like one would.
     pub fn key(&self) -> EndpointKey {
         let path = self.path.as_deref().unwrap_or("");
         let user = self
@@ -295,13 +229,8 @@ impl Endpoint {
         })
     }
 
-    /// The form to submit when something has to look this endpoint up again
-    /// by string, as a removal job does.
-    ///
-    /// Identical to [`Self::key`] for a network address. An IPC endpoint keeps
-    /// its `ipc://` prefix, because its key is a bare socket path and a bare
-    /// path is not a parseable address — feeding the key back would select
-    /// nothing.
+    /// An IPC endpoint keeps its `ipc://` prefix, because its key is a bare socket path, which is
+    /// not a parseable address.
     pub fn lookup_form(&self) -> String {
         match &self.host {
             Host::IpcPath(socket) => format!("ipc://{socket}"),
@@ -309,8 +238,7 @@ impl Endpoint {
         }
     }
 
-    /// Render the endpoint as written, preserving the scheme and bracketing
-    /// IPv6. Round-trips through [`Self::parse`].
+    /// Render the endpoint as an address with its scheme and any userinfo, IPv6 in brackets.
     pub fn render(&self) -> String {
         let prefix = self.scheme.map(Scheme::as_prefix).unwrap_or("");
         let path = self.path.as_deref().unwrap_or("");
@@ -326,14 +254,8 @@ impl Endpoint {
         }
     }
 
-    /// A form safe to log: any userinfo is masked whole, and the address
-    /// ends at its path (a query or fragment is no part of the address and
-    /// may carry a token).
-    ///
-    /// The username goes with the secret: a token is often the username (the
-    /// API-key shape `http://token@host`, or `https://token:x-oauth-basic@host`),
-    /// so a mask that kept it would print the credential. Two registrations
-    /// at one address are told apart by their key, never by a log line.
+    /// Userinfo is masked whole, the username too, since a token is often the username; the address
+    /// ends at its path because a query or fragment may carry a token.
     pub fn redacted(&self) -> String {
         Endpoint {
             userinfo: self.userinfo.as_ref().map(|_| "***".to_string()),
@@ -348,13 +270,8 @@ impl Endpoint {
         .render()
     }
 
-    /// `redacted` for an address string, as a log line writes a worker's
-    /// address: parsed with the workflow's `@rank` suffix a DP-aware worker's
-    /// address carries and masked, the rank written back after the masked
-    /// address; one the parser refuses (no registered address is) is written
-    /// as a marker, never raw. The one rendering every log line, refusal
-    /// message and start-up line of the gateway writes a worker's address
-    /// through.
+    /// `redacted` for an address string, keeping any `@rank` suffix; an address the parser refuses
+    /// is written as a marker, never raw.
     pub fn redacted_str(input: &str) -> String {
         match Self::parse_with_rank(input) {
             Ok((endpoint, Some(rank))) => format!("{}@{rank}", endpoint.redacted()),
@@ -363,9 +280,6 @@ impl Endpoint {
         }
     }
 
-    /// [`Self::redacted_str`] for an address that carries no rank: nothing
-    /// is split off its end. A userinfo before a host of digits is masked,
-    /// and a socket path that ends in an `@` and digits is written whole.
     pub(crate) fn redacted_str_unranked(input: &str) -> String {
         Self::parse_unranked(input).map_or_else(
             |_| "<unparsable address>".to_string(),
@@ -373,17 +287,26 @@ impl Endpoint {
         )
     }
 
-    /// The address as a request's success path shows it: the routed-worker
-    /// response header, the cache-trace header and the request-sent event.
-    /// An address without userinfo, query or fragment is the registered
-    /// string, byte for byte, so the header a client matches against the
-    /// address it registered does not change; one with userinfo is
-    /// [`Self::redacted_str`]'s form (the userinfo masked whole, a DP rank
-    /// kept), one with a query or fragment is cut at its path like it (they
-    /// may carry a token), and so is one the parser refuses. It reads a
-    /// rank out of any address it is handed. A worker's own address is
-    /// rendered by its spec's rule (`WorkerSpec::redacted_url`), once at
-    /// registration, and nothing on a request path parses.
+    /// `redacted_str` for an unverified address whose trailing `@<digits>` may be either a DP rank
+    /// or a numeric host behind userinfo: masks ambiguous authorities to their scheme alone.
+    #[cfg(any(feature = "runtime", test))]
+    pub(crate) fn redacted_str_unmatched(input: &str) -> String {
+        let Ok(unranked) = Self::parse_unranked(input) else {
+            return "<unparsable address>".to_string();
+        };
+        if unranked.is_ipc() || unranked.path.is_some() {
+            return unranked.redacted();
+        }
+        match Self::parse_with_rank(input) {
+            Ok((ranked, Some(_))) => {
+                format!("{}***", ranked.scheme.map_or("", Scheme::as_prefix))
+            }
+            _ => unranked.redacted(),
+        }
+    }
+
+    /// An address without userinfo, query or fragment is returned byte for byte, so the header a
+    /// client matches against its registered address does not change.
     pub fn redacted_url(input: &str) -> String {
         match Self::parse_with_rank(input) {
             Ok((endpoint, _)) if endpoint.shows_as_written(input) => input.to_string(),
@@ -391,8 +314,6 @@ impl Endpoint {
         }
     }
 
-    /// [`Self::redacted_url`] for an address that carries no rank, over
-    /// [`Self::redacted_str_unranked`]'s parse.
     pub(crate) fn redacted_url_unranked(input: &str) -> String {
         match Self::parse_unranked(input) {
             Ok(endpoint) if endpoint.shows_as_written(input) => input.to_string(),
@@ -400,31 +321,24 @@ impl Endpoint {
         }
     }
 
-    /// Whether the address shows as the string it was parsed from, byte for
-    /// byte: it holds no userinfo, and the string no query or fragment.
     fn shows_as_written(&self, input: &str) -> bool {
         self.userinfo.is_none() && !input.contains(['?', '#'])
     }
 
-    /// Whether the address carries userinfo: a username, a password or a
-    /// token.
+    /// Whether the address carries userinfo: a username, a password or a token.
     pub fn has_credentials(&self) -> bool {
         self.userinfo.is_some()
     }
 
-    /// Whether the userinfo holds a character `ends` takes. The worker URL
-    /// door asks with the characters at which a URL client ends an
-    /// authority: the userinfo here runs to the last `@` before the path,
-    /// which starts behind a bracketed host, so it may run past one of them.
+    /// Whether the userinfo holds a character for which `ends` returns true.
     pub fn userinfo_holds(&self, ends: impl Fn(char) -> bool) -> bool {
         self.userinfo
             .as_deref()
             .is_some_and(|userinfo| userinfo.contains(ends))
     }
 
-    /// The address without its userinfo: what is written where an address
-    /// must be read back and may not carry a credential (the manifest
-    /// export). The scheme, host, port and path stay.
+    /// The address without its userinfo: what is written where an address must be read back and may
+    /// not carry a credential (the manifest export).
     pub fn without_credentials(&self) -> Self {
         Self {
             userinfo: None,
@@ -434,25 +348,18 @@ impl Endpoint {
 }
 
 impl fmt::Debug for Endpoint {
-    /// Masked like [`Self::redacted`]. The derive would have printed
-    /// `userinfo: Some("user:pass")`, and `?endpoint` is the usual idiom when
-    /// debugging the reconciler.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Endpoint").field(&self.redacted()).finish()
     }
 }
 
 impl fmt::Display for Endpoint {
-    /// Redacted, so an endpoint cannot leak a password into a log by being
-    /// formatted. [`Endpoint::render`] gives the exact address.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.redacted())
     }
 }
 
-/// Canonical key for a spelling, without building an [`Endpoint`].
-///
-/// Convenience for lookup paths that only need identity.
+/// The canonical key of an address, any `@rank` suffix dropped.
 pub fn endpoint_key(input: &str) -> Result<EndpointKey, EndpointError> {
     Endpoint::parse_with_rank(input).map(|(endpoint, _)| endpoint.key())
 }
@@ -466,7 +373,6 @@ fn render_host(host: &Host) -> String {
     }
 }
 
-/// Split a trailing `@<digits>` rank suffix, if there is one.
 fn split_rank(input: &str) -> (&str, Option<usize>) {
     let Some(at) = input.rfind('@') else {
         return (input, None);
@@ -477,19 +383,12 @@ fn split_rank(input: &str) -> (&str, Option<usize>) {
     }
     match suffix.parse::<usize>() {
         Ok(rank) => (&input[..at], Some(rank)),
-        // A run of digits too long for usize is not a rank anyone assigned.
         Err(_) => (input, None),
     }
 }
 
-/// Split an authority from what follows it: a path prefix, or a query or
-/// fragment written without one.
-///
-/// The authority ends at the first `/`, `?` or `#`, as a URL's does, so an
-/// `@` inside a query or fragment (`host:port?token=a@b`) is never read as
-/// the userinfo delimiter further down. The search starts after a bracketed
-/// IPv6 host so the brackets' own colons and the authority are never
-/// mistaken for a path.
+/// The authority ends at the first `/`, `?` or `#`, so an `@` inside a query or fragment is never
+/// read as the userinfo delimiter.
 fn split_path(rest: &str) -> (&str, Option<String>) {
     // Only a bracketed host has brackets to skip. Searching for `]`
     // unconditionally let one inside a path hide the `/` that preceded it.
@@ -504,8 +403,7 @@ fn split_path(rest: &str) -> (&str, Option<String>) {
     let at = after_brackets + offset;
     let path = rest[at..].trim_end_matches('/');
     if path.is_empty() {
-        // A bare trailing slash names the same backend; `endpoint_url` appends
-        // a route that already starts with one.
+        // `endpoint_url` appends a route that already starts with a slash.
         return (&rest[..at], None);
     }
     (&rest[..at], Some(path.to_string()))
@@ -513,7 +411,6 @@ fn split_path(rest: &str) -> (&str, Option<String>) {
 
 fn split_host_port(rest: &str) -> Result<(Host, Option<u16>), EndpointError> {
     if let Some(close) = rest.find(']') {
-        // Bracketed IPv6, optionally followed by `:port`.
         if !rest.starts_with('[') {
             return Err(EndpointError::MalformedIpv6 {
                 host: rest.to_string(),
@@ -542,8 +439,6 @@ fn split_host_port(rest: &str) -> Result<(Host, Option<u16>), EndpointError> {
         });
     }
 
-    // An unbracketed IPv6 literal has more than one colon; treat it as a host
-    // with no port rather than mis-splitting it.
     if rest.matches(':').count() > 1 {
         let addr: Ipv6Addr = rest.parse().map_err(|_| EndpointError::MalformedIpv6 {
             host: rest.to_string(),
@@ -574,11 +469,8 @@ fn parse_host(host: &str) -> Result<Host, EndpointError> {
     if let Ok(addr) = host.parse::<IpAddr>() {
         return Ok(Host::Ip(addr));
     }
-    // Conservative: a DNS name, and nothing that would change how the key is
-    // read back (no path, query, or whitespace).
-    // Userinfo was split off at the authority's final `@` before this point,
-    // so a host reaching here can no longer contain one — `@` is rejected to
-    // hold that invariant here rather than leaving it implied by the caller.
+    // Userinfo was split off at the authority's final `@` before this point, so `@` is rejected
+    // here to hold that invariant rather than leaving it implied by the caller.
     if host.bytes().any(|b| {
         b.is_ascii_whitespace() || matches!(b, b'/' | b'?' | b'#' | b'\\' | b'[' | b']' | b'@')
     }) {
@@ -596,7 +488,7 @@ pub fn strip_scheme<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
         .map(|_| &url[scheme.len()..])
 }
 
-/// Strip protocol prefix (http://, https://, grpc://, grpcs://) from URL.
+/// `url` without a leading `http://`, `https://`, `grpc://` or `grpcs://` in any letter case.
 pub fn strip_protocol(url: &str) -> String {
     for scheme in ["http://", "https://", "grpc://", "grpcs://"] {
         if let Some(rest) = strip_scheme(url, scheme) {
@@ -606,7 +498,6 @@ pub fn strip_protocol(url: &str) -> String {
     url.to_string()
 }
 
-/// Ensure URL has a gRPC scheme — handles bare `host:port` and HTTP(S) inputs.
 /// An `https://` address becomes `grpcs://`, never a plaintext dial.
 pub fn grpc_base_url(url: &str) -> String {
     if strip_scheme(url, "grpc://").is_some() || strip_scheme(url, "grpcs://").is_some() {
@@ -618,12 +509,8 @@ pub fn grpc_base_url(url: &str) -> String {
     }
 }
 
-/// The registration address of a gRPC worker whose address is written as a
-/// dial URI. A gRPC channel is dialled by an HTTP-scheme URI, while a
-/// registration names a gRPC worker by the `grpc://` scheme: a leading
-/// `http://` becomes `grpc://`. Any other address is given back as written;
-/// unlike [`grpc_base_url`], an `https://` scheme, a bare `host:port`, an
-/// upper-case scheme and a closing slash all stay.
+/// Only a leading `http://` becomes `grpc://`; unlike [`grpc_base_url`], every other address is
+/// returned as written.
 pub fn grpc_registration_url(url: &str) -> String {
     url.strip_prefix("http://")
         .map_or_else(|| url.to_owned(), |address| format!("grpc://{address}"))
@@ -674,14 +561,10 @@ mod tests {
     #[test]
     fn ipc_paths_are_scheme_stripped_and_survive_at_signs() {
         assert_eq!(key_of("ipc:///tmp/w.sock"), "/tmp/w.sock");
-        // The old `split('@').next()` truncated this to `/tmp/a`.
         assert_eq!(key_of("ipc:///tmp/a@b.sock"), "/tmp/a@b.sock");
-        // A scheme-less query reaches an IPC registration, as it always has.
         assert_eq!(key_of("ipc://worker:3000"), key_of("worker:3000"));
     }
 
-    /// A ZMQ worker served over TCP is a host and port like any network
-    /// address, and renders back with its scheme.
     #[test]
     fn a_tcp_zmq_address_is_a_host_and_port() {
         let endpoint = Endpoint::parse("tcp://10.0.0.5:31000").unwrap();
@@ -706,22 +589,14 @@ mod tests {
             Endpoint::parse_with_rank("10.0.0.1:8080@2").unwrap().1,
             Some(2)
         );
-        // Not a rank, so the `@` separates userinfo from a host, which is how
-        // `url::Url` reads it too. Either way the key is not truncated.
         let (endpoint, rank) = Endpoint::parse_with_rank("10.0.0.1:8080@abc").unwrap();
         assert_eq!(rank, None);
         assert_eq!(endpoint.key().as_str(), "10.0.0.1:8080@abc");
     }
 
-    /// The registry holds workers registered as `http://user@worker:3000`, so
-    /// an `@` in the address belongs to the address. `canonical_host_port`
-    /// split on the first one and returned `user`.
     #[test]
     fn an_at_sign_in_the_address_is_kept_not_truncated() {
         assert_eq!(key_of("http://user@worker:3000"), "user@worker:3000");
-        // Credentials carry a second colon, which read as an unbracketed IPv6
-        // literal before userinfo became its own component. `url::Url` accepts
-        // this shape, so `validate_worker_url` lets it register.
         assert_eq!(
             key_of("http://user:pass@worker:3000"),
             "user:pass@worker:3000"
@@ -733,19 +608,9 @@ mod tests {
         let (endpoint, rank) = Endpoint::parse_with_rank("http://user@worker:3000@0").unwrap();
         assert_eq!(rank, Some(0));
         assert_eq!(endpoint.key().as_str(), "user@worker:3000");
-        // A prefix of the address is not the same backend.
         assert_ne!(key_of("http://user"), key_of("http://user@worker:3000"));
     }
 
-    /// The authority ends at the first `/`, `?` or `#`, so an `@` inside a
-    /// query or fragment written without a path is part of it, not the
-    /// userinfo delimiter. Before, `grpc://host:9000?token=a@b` parsed as the
-    /// userinfo `host:9000?token=a` on the host `b`: a spurious "carries
-    /// userinfo" warning, a masked form naming the wrong host and a key that
-    /// was not the backend's. The same tail without an `@` parses the same
-    /// way; before, the port parser read `9000?token=x` and refused it, while
-    /// `validate_worker_url` accepted the URL, so such a worker registered but
-    /// could not be found again by its address.
     #[test]
     fn an_at_sign_inside_a_query_or_fragment_is_not_userinfo() {
         for (spelling, key, masked) in [
@@ -774,8 +639,6 @@ mod tests {
             assert_eq!(Endpoint::redacted_url(spelling), masked, "{spelling}");
             assert_eq!(endpoint.render(), spelling, "{spelling}");
         }
-        // Userinfo is still read, at the authority's own last `@`: a
-        // username, a `user:p@ss` pair, and either beside a query.
         for (spelling, key) in [
             ("http://user@host:9000", "user@host:9000"),
             ("http://user:p@ss@host:9000", "user:p@ss@host:9000"),
@@ -786,7 +649,6 @@ mod tests {
             assert_eq!(endpoint.key().as_str(), key, "{spelling}");
             assert_eq!(endpoint.redacted(), "http://***@host:9000", "{spelling}");
         }
-        // A rank after a query is still the rank.
         let (endpoint, rank) = Endpoint::parse_with_rank("grpc://host:9000?x@y@2").unwrap();
         assert_eq!(rank, Some(2));
         assert!(!endpoint.has_credentials());
@@ -872,28 +734,17 @@ mod tests {
         assert_eq!(endpoint.key().as_str(), "[fd00::1]");
     }
 
-    /// `validate_worker_url` accepts a path prefix and `endpoint_url` appends
-    /// the route to it, so the prefix names part of the backend and has to
-    /// survive into the key. Rejecting these made a worker registered behind a
-    /// path unfindable for removal and update.
     #[test]
     fn a_path_prefix_is_part_of_the_backend() {
         assert_eq!(key_of("http://proxy:8080/engine"), "proxy:8080/engine");
         assert_eq!(key_of("https://api.example.com/v1"), "api.example.com/v1");
         assert_eq!(key_of("http://[fd00::1]:8080/v1"), "[fd00::1]:8080/v1");
 
-        // Same backend, different spellings.
         assert_eq!(key_of("grpc://proxy:8080/engine@2"), "proxy:8080/engine");
-        // Different path, different backend.
         assert_ne!(key_of("http://proxy:8080/a"), key_of("http://proxy:8080/b"));
-        // A path is not optional decoration.
         assert_ne!(key_of("http://proxy:8080/a"), key_of("http://proxy:8080"));
     }
 
-    /// The key retains userinfo because two registrations at one address with
-    /// different credentials are different backends. That makes the key unsafe
-    /// to log, so `Display` is redacted and `EndpointKey` has none at all —
-    /// a caller wanting the raw value has to ask for `as_str`.
     #[test]
     fn a_password_is_masked_for_display_but_kept_for_lookup() {
         let endpoint = Endpoint::parse("http://user:pass@worker:3000").unwrap();
@@ -902,21 +753,16 @@ mod tests {
         assert_eq!(format!("{endpoint}"), "http://***@worker:3000");
         assert!(!endpoint.redacted().contains("pass"));
 
-        // Identity and lookup keep the exact value.
         assert_eq!(endpoint.key().as_str(), "user:pass@worker:3000");
         assert_eq!(endpoint.lookup_form(), "user:pass@worker:3000");
         assert_eq!(endpoint.render(), "http://user:pass@worker:3000");
 
-        // Two credentials at one address stay distinct.
         assert_ne!(
             key_of("http://user:a@worker:3000"),
             key_of("http://user:b@worker:3000")
         );
     }
 
-    /// `{:?}` is the usual idiom when debugging the reconciler, and the
-    /// structs that hold an endpoint derive `Debug`. A derived impl would
-    /// have printed `userinfo: Some("user:pass")` verbatim.
     #[test]
     fn debug_masks_credentials_too() {
         let endpoint = Endpoint::parse("http://user:pass@worker:3000").unwrap();
@@ -924,12 +770,8 @@ mod tests {
         assert!(!shown.contains("pass"), "{shown}");
         assert!(shown.contains("***@worker"), "{shown}");
 
-        // A key cannot tell userinfo from the rest of its own string, so one
-        // carrying an `@` is masked whole.
         assert!(!format!("{:?}", endpoint.key()).contains("pass"));
 
-        // The common case stays readable, so a failing assertion still says
-        // which key it got.
         let plain = Endpoint::parse("http://worker:3000").unwrap();
         assert_eq!(
             format!("{:?}", plain.key()),
@@ -951,10 +793,6 @@ mod tests {
         }
     }
 
-    /// A userinfo is masked whole, whatever its shape: a token used as the
-    /// username (the API-key shape) and the username of a `token:x-oauth-basic`
-    /// pair are credentials too, and a mask that kept the username printed
-    /// them. The same mask on every surface that calls the rendering.
     #[test]
     fn a_userinfo_is_masked_whole_whatever_its_shape() {
         for (spelling, masked) in [
@@ -977,18 +815,13 @@ mod tests {
                 assert!(!endpoint.redacted().contains(credential), "{spelling}");
                 assert!(!format!("{endpoint:?}").contains(credential), "{spelling}");
             }
-            // Lookup and the exact form keep the registration's identity.
             assert_eq!(endpoint.render(), spelling, "{spelling}");
         }
     }
 
-    /// A `]` in a path used to abort the path scan, leaving the whole string
-    /// as an authority that then failed as a malformed IPv6 host. `url::Url`
-    /// leaves brackets unencoded in a path, so this registers.
     #[test]
     fn brackets_inside_a_path_do_not_hide_it() {
         assert_eq!(key_of("http://proxy:8080/v1/[x]"), "proxy:8080/v1/[x]");
-        // A genuinely bracketed host still splits at the right place.
         assert_eq!(
             key_of("http://[fd00::1]:8080/v1/[x]"),
             "[fd00::1]:8080/v1/[x]"
@@ -1008,8 +841,6 @@ mod tests {
         );
     }
 
-    /// An IPC key is a bare socket path, which is not a parseable address, so
-    /// a removal that re-submits the key by string must use the lookup form.
     #[test]
     fn lookup_form_round_trips_where_the_key_cannot() {
         let ipc = Endpoint::parse("ipc:///tmp/w.sock").unwrap();
@@ -1022,8 +853,6 @@ mod tests {
             ipc.key()
         );
 
-        // For a network address the two coincide, and stay scheme-less so a
-        // removal still reaches every spelling of the backend.
         let net = Endpoint::parse("http://proxy:8080/engine").unwrap();
         assert_eq!(net.lookup_form(), net.key().as_str());
         assert_eq!(
@@ -1049,11 +878,6 @@ mod tests {
         assert_eq!(unique.len(), keys.len(), "keys collided: {keys:?}");
     }
 
-    /// A log line writes a worker's address through `redacted_str`: any
-    /// userinfo masked whole, a plain address as it is, a
-    /// DP-aware worker's ranked address masked with its rank kept, a query or
-    /// fragment cut, and an address the parser refuses as a marker rather than
-    /// raw.
     #[test]
     fn redacted_str_masks_the_secret_and_never_writes_an_address_raw() {
         let masked = Endpoint::redacted_str("http://user:secret@worker:3000");
@@ -1063,12 +887,10 @@ mod tests {
             Endpoint::redacted_str("grpc://worker:30000"),
             Endpoint::parse("grpc://worker:30000").unwrap().render()
         );
-        // A DP-aware worker's address carries its rank: masked, the rank kept.
         assert_eq!(
             Endpoint::redacted_str("http://u:s@w:3000@2"),
             "http://***@w:3000@2"
         );
-        // A query or a fragment carries no address and may carry a token: cut.
         assert_eq!(
             Endpoint::redacted_str("http://u:s@w:3000/v1?token=secret"),
             "http://***@w:3000/v1"
@@ -1087,9 +909,6 @@ mod tests {
         );
     }
 
-    /// `redacted_url` is what the request path renders: an address without
-    /// userinfo byte for byte as registered (its spelling, rank, path, IPC
-    /// and IPv6 forms included), one with userinfo in `redacted_str`'s form.
     #[test]
     fn redacted_url_keeps_an_address_without_userinfo_byte_for_byte() {
         for plain in [
@@ -1114,8 +933,6 @@ mod tests {
             Endpoint::redacted_url("http://api-token@worker:3000"),
             "http://***@worker:3000"
         );
-        // A query or a fragment may carry a token: cut at the path, as the
-        // log rendering does.
         assert_eq!(
             Endpoint::redacted_url("http://worker:3000/v1?token=abc"),
             "http://worker:3000/v1"
@@ -1130,10 +947,6 @@ mod tests {
         );
     }
 
-    /// An address that carries no rank has nothing split off its end: a
-    /// socket path stays whole, and an `@` before a host of digits parts a
-    /// userinfo from it. The byte-for-byte rule and the marker are the
-    /// ranked form's.
     #[test]
     fn an_unranked_address_has_nothing_split_off_its_end() {
         for socket in ["ipc:///tmp/w", "ipc:///tmp/w@0", "ipc:///tmp/w@00"] {
@@ -1161,9 +974,38 @@ mod tests {
         );
     }
 
-    /// The gRPC base keeps a gRPC scheme as the address has it, the secure
-    /// one too, names an `https://` address `grpcs://` and any other
-    /// `grpc://`, and ends without a slash.
+    #[test]
+    fn redacted_str_unmatched_masks_ambiguous_authorities() {
+        for (input, expected) in [
+            ("http://nowhere:1", "http://nowhere:1"),
+            ("http://secret:pass@host:8000", "http://***@host:8000"),
+            (
+                "http://secret:pass@host:8000/v1?token=q#f",
+                "http://***@host:8000/v1",
+            ),
+            ("http://secret@2130706433", "http://***"),
+            ("grpc://user@2130706433", "grpc://***"),
+            ("http://secret:1234@2130706433", "http://***"),
+            ("http://secret:8000@0", "http://***"),
+            ("http://user:p@ssword@2130706433", "http://***"),
+            ("secret@2130706433", "***"),
+            ("http://user:pass@2130706433", "http://***@2130706433"),
+            ("http://secret@2130706433/", "http://***@2130706433"),
+            ("http://worker:8000?token=q@1234", "http://worker:8000"),
+            ("http://worker:8000#frag@5678", "http://worker:8000"),
+            ("ipc:///tmp/w.sock@0", "ipc:///tmp/w.sock@0"),
+            ("http://proxy:8000/v1@0", "http://proxy:8000/v1@0"),
+            (
+                "http://secret:pass@proxy:8000/v1@0",
+                "http://***@proxy:8000/v1@0",
+            ),
+            ("ws://secret:pass@host:8000", "<unparsable address>"),
+            ("not an address", "<unparsable address>"),
+        ] {
+            assert_eq!(Endpoint::redacted_str_unmatched(input), expected, "{input}");
+        }
+    }
+
     #[test]
     fn the_grpc_base_keeps_a_secure_scheme_and_ends_without_a_slash() {
         for (url, base) in [
@@ -1179,8 +1021,6 @@ mod tests {
         }
     }
 
-    /// The registration address names a plain `http://` dial URI `grpc://`
-    /// and gives every other address back as written, a closing slash too.
     #[test]
     fn the_registration_address_renames_a_plain_http_scheme_alone() {
         for (url, address) in [

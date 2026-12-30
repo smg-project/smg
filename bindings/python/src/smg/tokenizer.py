@@ -443,6 +443,13 @@ class Tokenizer:
         token: str | None = self._inner.id_to_token(token_id)
         return token
 
+    def token_bytes(self, token_id: int) -> bytes | None:
+        """The raw bytes of an id in a vocabulary of byte pieces (tiktoken's),
+        which need not be whole characters; ``None`` for a special or added
+        token, an unknown id, and any other vocabulary."""
+        token: bytes | None = self._inner.token_bytes(token_id)
+        return token
+
     def encode(self, text: str, *, add_special_tokens: bool = True) -> list[int]:
         """Encode text.
 

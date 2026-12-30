@@ -1,8 +1,3 @@
-//! Here admission runs once before the first decision. Each rate limit with room charges
-//! once per request. Load limits judge the pair by role. Without items, the pair path
-//! handles admission even with three lists. `count-only` records what would have been
-//! held or refused and allows placement either way.
-
 use serde_json::{json, Value};
 
 use super::*;
@@ -23,12 +18,11 @@ pub(super) fn admitting(mut document: PolicySpec, written: Value) -> &'static In
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin().holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
 }
 
-/// The scheduler defaults to `count-only`. The queue covers priorities below zero.
 pub(super) fn load_limited(load_limits: Value) -> Value {
     json!({
         "load_limits": load_limits,
@@ -39,15 +33,14 @@ pub(super) fn load_limited(load_limits: Value) -> Value {
     })
 }
 
-/// Passed and would-hold counts for `batch` at priority -100.
 pub(super) fn counted(engine: &InProcess) -> (u64, u64) {
     let mut counts = (0, 0);
     engine.admission_counts(|row| {
         if row.admission == "batch" && row.band == Some(-100) {
             match row.result {
                 AdmissionResult::Passed => counts.0 = row.count,
-                AdmissionResult::WouldHold => counts.1 = row.count,
-                AdmissionResult::Held
+                AdmissionResult::Held => counts.1 = row.count,
+                AdmissionResult::WouldHold
                 | AdmissionResult::Full
                 | AdmissionResult::Closed
                 | AdmissionResult::BandFull => {}
@@ -65,8 +58,6 @@ fn load_limits_of(engine: &InProcess) -> Vec<(f64, f64)> {
     load_limits
 }
 
-/// In this `count-only` case the decode counts at issue and the prefill at send. A request
-/// outside the queue's priorities skips this check but its sends still count.
 #[test]
 fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
     let load_limits = json!({
@@ -86,22 +77,22 @@ fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
             encode,
             ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
         };
-        engine.place(&request).expect("a placement")
+        engine.place(&request)
     };
     let sent = |priority: i32, encode: Option<EncodeItems<'static>>| {
-        let mut placement = place(priority, encode);
+        let mut placement = place(priority, encode).expect("a placement");
         placement.sent(Side::Prefill);
         placement.sent(Side::Decode);
         placement
     };
 
-    let mut first = place(-100, Some(item));
+    let mut first = place(-100, Some(item)).expect("a placement");
     assert_eq!(first.encoders.workers().len(), 1, "the item's encoder");
     assert_eq!(counted(engine), (1, 0));
     assert_eq!(
         load_limits_of(engine),
-        [(0.0, 2.0), (1.0, 4.0)],
-        "the decode at its issue, and no prefill ahead of its send"
+        [(1.0, 2.0), (1.0, 4.0)],
+        "both sides booked at issue"
     );
     first.sent(Side::Prefill);
     first.sent(Side::Decode);
@@ -114,9 +105,9 @@ fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
     assert_eq!(counted(engine), (2, 0), "one answer a request");
     assert_eq!(load_limits_of(engine), [(2.0, 2.0), (2.0, 4.0)]);
 
-    let third = sent(-100, Some(item));
+    assert!(matches!(place(-100, Some(item)), Err(Unplaced::Held(_))));
     assert_eq!(counted(engine), (2, 1), "the prefills' load limit is full");
-    assert_eq!(load_limits_of(engine), [(3.0, 2.0), (3.0, 4.0)]);
+    assert_eq!(load_limits_of(engine), [(2.0, 2.0), (2.0, 4.0)]);
     let other = sent(0, Some(item));
     assert_eq!(
         counted(engine),
@@ -124,15 +115,12 @@ fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
         "a band the admission does not hold"
     );
 
-    let bare = sent(-100, None);
-    assert!(bare.encoders.workers().is_empty(), "no item: no encoder");
+    assert!(matches!(place(-100, None), Err(Unplaced::Held(_))));
     assert_eq!(counted(engine), (2, 2), "judged on the pair's road");
-    assert_eq!(load_limits_of(engine), [(5.0, 2.0), (5.0, 4.0)]);
-    drop((first, second, third, other, bare));
+    assert_eq!(load_limits_of(engine), [(3.0, 2.0), (3.0, 4.0)]);
+    drop((first, second, other));
 }
 
-/// Labels restrict the prefill and decode ceilings independently. Placement still checks
-/// labels on all three lists.
 #[test]
 fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels() {
     let load_limits = json!({
@@ -148,14 +136,17 @@ fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels()
         keys: &KEYS,
         ..EncodeItems::default()
     };
-    let sent = || {
+    let try_place = || {
         let lists = three.lists((&[PLAIN; 1], &[1; 3]));
         let request = PlaceRequest {
             priority: -100,
             encode: Some(item),
             ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
         };
-        let mut placement = engine.place(&request).expect("a placement");
+        engine.place(&request)
+    };
+    let sent = || {
+        let mut placement = try_place().expect("a placement");
         placement.sent(Side::Prefill);
         placement.sent(Side::Decode);
         let (prefill, decode, encoders) = three.places(&placement);
@@ -173,17 +164,15 @@ fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels()
     );
     let second = sent();
     assert_eq!(counted(engine), (2, 0));
-    let third = sent();
+    assert!(matches!(try_place(), Err(Unplaced::Held(_))));
     assert_eq!(
         counted(engine),
         (2, 1),
         "full over the workers that carry it"
     );
-    assert_eq!(load_limits_of(engine), [(3.0, 2.0), (3.0, 2.0)]);
-    drop((first, second, third));
+    drop((first, second));
 }
 
-/// The lighter encoder's open breaker forces a second decision after admission.
 #[test]
 fn an_encode_requests_call_that_decides_again_judges_it_once() {
     let load_limits =
@@ -233,7 +222,6 @@ fn an_encode_request_is_charged_at_its_first_decision() {
     }
 }
 
-/// The rate limit defaults to `count-only` when the spec omits its mode.
 #[test]
 fn a_limit_under_count_only_counts_an_encode_request_and_places_it() {
     let limits = json!([{ "by": "admission", "requests_per_minute": 2 }]);
@@ -297,39 +285,46 @@ fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
             encode,
             ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
         };
-        engine.place(&request).expect("a placement")
+        engine.place(&request)
     };
 
-    let mut with_item: Vec<_> = (0..2).map(|_| place(Some(item))).collect();
+    let mut with_item: Vec<_> = (0..2)
+        .map(|_| place(Some(item)).expect("a placement"))
+        .collect();
     assert_eq!(counted(engine), (2, 0));
     assert_eq!(
         load_limits_of(engine),
         [(2.0, 4.0)],
         "two parts stand booked"
     );
-    let third = place(Some(item));
+    let Err(Unplaced::Held(third)) = place(Some(item)) else {
+        panic!("third must hold");
+    };
     assert_eq!(counted(engine), (2, 1), "no room behind the kept bookings");
-    let late = place(None);
+    let Err(Unplaced::Held(late)) = place(None) else {
+        panic!("late must hold");
+    };
     assert_eq!(
         counted(engine),
         (2, 2),
         "three lists with no item are judged against that room too"
     );
     assert_eq!(load_limits_of(engine), [(2.0, 4.0)], "neither books a part");
+    engine.give_up(third, ReleaseReason::ClientGone);
+    engine.give_up(late, ReleaseReason::ClientGone);
 
-    // A lease's word ends its booking: the host gives one placement up.
     drop(with_item.pop());
     assert_eq!(
         load_limits_of(engine),
         [(1.0, 4.0)],
         "the given-up part ended"
     );
-    let bare = place(None);
+    let bare = place(None).expect("a placement");
     assert_eq!(counted(engine), (3, 2));
     assert_eq!(
         load_limits_of(engine),
         [(2.0, 4.0)],
         "its part stands booked"
     );
-    drop((with_item, bare, third, late));
+    drop((with_item, bare));
 }

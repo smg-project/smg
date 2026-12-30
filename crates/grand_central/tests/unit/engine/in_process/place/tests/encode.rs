@@ -1,8 +1,8 @@
-//! The classic router marks only the pair's IDs as tried on retry. An encode placement
-//! keeps its encoder references in item order until it ends.
+//! Encode requests placed by one call over their three lists: prefills, decodes and encoders.
 
 #[path = "encode/admission/admitted.rs"]
 mod admitted;
+mod asked_again;
 mod budget;
 mod by_estimate;
 mod by_request;
@@ -57,8 +57,6 @@ impl PairAdmission for Capacity {
     }
 }
 
-/// Keys that parse as positions index the filtered encoder list. Otherwise `last` selects
-/// the last remaining worker and other keys select the first.
 #[derive(Debug)]
 struct ByItem;
 
@@ -88,9 +86,9 @@ impl Picker for ByItem {
     }
 }
 
-/// Match the classic router fixtures. Without reports, the preset scorer ties equal counts
-/// just as no scorer does. Its row ordering would apply the route rule before the first
-/// decision. Clearing it lets these cases check the rule after that decision.
+/// Without reports the preset scorer ties equal counts just as no scorer does, but its row ordering
+/// would apply the route rule before the first decision. Clearing it lets the cases check the rule
+/// after that decision.
 fn fewest(decode: DecodePick) -> PolicySpec {
     let preset = "power_of_two";
     let mut document = PolicySpec::epd_presets(preset, preset, preset).expect("the presets");
@@ -102,7 +100,6 @@ fn fewest(decode: DecodePick) -> PolicySpec {
     document
 }
 
-/// Keep workers with open breakers eligible so a decision can pick an unsendable target.
 fn keeping() -> PolicySpec {
     let mut document = fewest(DecodePick::default());
     for profile in document.profiles.values_mut() {
@@ -113,8 +110,6 @@ fn keeping() -> PolicySpec {
     document
 }
 
-/// Even unbound profiles receive the lease events their stages request. The `InOrder`
-/// listener hears each once without picking for any request.
 fn hearing(mut document: PolicySpec) -> (&'static InProcess, Heard) {
     let heard = Heard::default();
     let kept = Arc::clone(&heard);
@@ -140,7 +135,6 @@ fn hearing(mut document: PolicySpec) -> (&'static InProcess, Heard) {
     (hosted(engine), heard)
 }
 
-/// One entry per encoder, then one encode class per prefill.
 type Said<'a> = (&'a [EncoderFacts], &'a [u32]);
 
 const PLAIN: EncoderFacts = EncoderFacts {
@@ -157,7 +151,6 @@ struct Three {
 }
 
 impl Three {
-    /// `sees` takes the list index and worker position and reports vision support.
     fn of(counts: [usize; 3], sees: fn(usize, usize) -> bool) -> Self {
         let named = ["prefill", "decode", "encoder"];
         let workers = [0, 1, 2].map(|list| -> Arc<[Arc<dyn Worker>]> {
@@ -165,7 +158,6 @@ impl Three {
             (0..counts[list]).map(ready).collect()
         });
         let published = [0, 1, 2].map(|list| {
-            // Asked once a worker, in the list's order.
             let mut places = 0..;
             let facts_of = |_: &Arc<dyn Worker>| FixedFacts {
                 vision: places.next().is_some_and(|place| sees(list, place)),
@@ -182,7 +174,6 @@ impl Three {
         }
     }
 
-    /// Pair admission allows every worker by default here.
     fn lists<'a>(&'a self, said: Said<'a>) -> EncodeLists<'a> {
         let [prefill, decode, encoders] = &self.published;
         let pair = PairLists {
@@ -197,6 +188,10 @@ impl Three {
             encoders_held: &[],
             facts: said.0,
             prefill_classes: said.1,
+            prepared_input: said
+                .0
+                .iter()
+                .any(|of| of.handoff == EncodeHandoff::PreparedInput),
         }
     }
 
@@ -242,8 +237,6 @@ fn gap(answer: Result<Placement<'_>, Unplaced>) -> Option<&'static str> {
     }
 }
 
-/// For references with images, classic prefers a vision decode when available. Repeating
-/// the decode would miss the image, so `AfterPrefill` books both sides for that case.
 #[test]
 fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() {
     let (engine, heard) = hearing(fewest(DecodePick::AfterPrefill));
@@ -253,8 +246,6 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
     for _ in 0..4 {
         three.workers[1][1].increment_load();
     }
-    // The image and no-media cases follow the classic `encode_pair` fixture. With references
-    // alone, a second decode decision uses the pair's lists and keeps the encoder.
     let pushes = [EncoderFacts {
         handoff: EncodeHandoff::Push,
         references: true,
@@ -301,7 +292,6 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
     drop(placement);
     heard.lock().clear();
 
-    // An explicit decode image requirement also binds the pair, even without references.
     let demanding = PlaceRequest {
         encode: Some(EncodeItems {
             references: false,
@@ -316,7 +306,6 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
     drop(placement);
     heard.lock().clear();
 
-    // Classic asks for vision with video alone too. These references still bind the decode.
     let with_a_video = PlaceRequest {
         media: MediaCounts {
             video: 1,
@@ -333,8 +322,6 @@ fn references_beside_an_image_keep_one_decision_on_a_decode_that_takes_images() 
     assert_eq!(placement.decode_again(&with_a_video), Err(never_chosen));
 }
 
-/// A second decode decision sees no items and would impose the encoder's vision demand on
-/// the decode. Booking both sides together matches classic pair admission.
 #[test]
 fn a_request_whose_media_is_its_encoders_to_meet_keeps_one_decision() {
     let (engine, heard) = hearing(fewest(DecodePick::AfterPrefill));
@@ -375,8 +362,6 @@ fn a_request_whose_media_is_its_encoders_to_meet_keeps_one_decision() {
     assert_eq!(placement.decode_again(&undemanding), Ok(()));
 }
 
-/// Classic first picks the pair, then picks each item's encoder from those that can
-/// hand off to the chosen prefill.
 #[test]
 fn an_encode_request_is_placed_on_its_pair_and_on_each_items_encoder() {
     let mut document = fewest(DecodePick::default());
@@ -428,8 +413,6 @@ fn an_encode_request_is_placed_on_its_pair_and_on_each_items_encoder() {
         .all(|(_, worker)| [prefill, decode].contains(worker)));
 }
 
-/// Classic uses one digest for push without fan-out. A combined key still yields separate
-/// placements unless the encoders in the prefill's class push.
 #[test]
 fn items_handed_as_one_are_placed_on_one_encoder_and_the_placement_says_so() {
     let (engine, _) = hearing(fewest(DecodePick::default()));
@@ -456,8 +439,6 @@ fn items_handed_as_one_are_placed_on_one_encoder_and_the_placement_says_so() {
     assert!(!placement.encoders.one());
 }
 
-/// Classic offers only available encoders. Here each item has one target per decision.
-/// If its breaker is open, release both sides before deciding again without that encoder.
 #[test]
 fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision() {
     let (engine, heard) = hearing(keeping());
@@ -491,7 +472,6 @@ fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision(
     assert_eq!(*heard.lock(), thrice);
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 
-    // Two items can miss the same encoder in one decision. Count it once.
     let two = [Identity::plain("a"), Identity::plain("b")];
     let both = EncodeItems {
         keys: &two,
@@ -524,8 +504,6 @@ fn an_item_whose_encoder_cannot_be_sent_to_is_placed_by_the_calls_next_decision(
     assert_eq!(call.missed, [three.id(0, 0), three.id(2, 0)]);
 }
 
-/// The route rule still runs under the pair's lease when the encoder cannot be used.
-/// Release both sides once as the panic propagates.
 #[test]
 fn a_rule_that_panics_behind_an_encoder_that_cannot_be_sent_to_loses_no_lease() {
     let failing = |_: &dyn Worker| -> bool { panic!("the route's rule failed") };
@@ -555,8 +533,6 @@ fn a_rule_that_panics_behind_an_encoder_that_cannot_be_sent_to_loses_no_lease() 
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// When the pair reads sent prefixes, the decision checks the rule to determine where the
-/// prompt goes. A rule panic must release the lease before propagating, without a retry.
 #[test]
 fn a_rule_that_panics_inside_an_encode_requests_decision_passes_its_panic() {
     let preset = "cache_aware";
@@ -605,11 +581,8 @@ fn a_rule_that_panics_inside_an_encode_requests_decision_passes_its_panic() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// If a chosen encoder cannot be used, the decision has no usable target. Neither side
-/// belongs in the sent-prefix record, so the next request for that prompt draws again.
 #[test]
 fn a_prompt_behind_an_encoder_that_cannot_be_sent_to_is_written_for_no_pair() {
-    // Omitting `healthy` keeps the encoder eligible despite its open breaker.
     let preset = "cache_aware";
     let mut document = PolicySpec::epd_presets("power_of_two", preset, preset).expect("presets");
     for profile in document.profiles.values_mut() {
@@ -648,7 +621,6 @@ fn a_prompt_behind_an_encoder_that_cannot_be_sent_to_is_written_for_no_pair() {
             &mut Call::default(),
         );
         assert!(matches!(asked, Ok(None)), "no placement");
-        // The first two lease events identify the discarded prefill and decode, in that order.
         let given_up = {
             let heard = heard.lock();
             assert_eq!(heard.len(), 4, "{heard:?}");
@@ -661,14 +633,10 @@ fn a_prompt_behind_an_encoder_that_cannot_be_sent_to_is_written_for_no_pair() {
         decodes += usize::from(three.id(1, decode) == given_up.1);
         drop(placement);
     }
-    // Recording a side for every prompt would force all 24 repeats back to their
-    // respective picks. Without such a record each side draws from four workers.
     assert!(prefills < 24, "{prefills} of 24 to the prefill given up");
     assert!(decodes < 24, "{decodes} of 24 to the decode given up");
 }
 
-/// Reuse each encoder answer the decision obtained. Here the rule opens the fifth breaker
-/// after those checks. Reading it again would discard a decision that recorded its pair.
 #[test]
 fn a_call_takes_its_decisions_answer_on_each_of_five_encoders() {
     let preset = "cache_aware";
@@ -705,8 +673,6 @@ fn a_call_takes_its_decisions_answer_on_each_of_five_encoders() {
     assert!(call.missed.is_empty(), "{:?}", call.missed);
 }
 
-/// Every target in this decision shares the prefill, so changing decodes keeps the encoders.
-/// As in classic, both sides must be usable. Losing the shared prefill rules out all targets.
 #[test]
 fn an_encode_requests_targets_are_walked_with_its_encoders_kept() {
     let (engine, heard) = hearing(keeping());
@@ -737,8 +703,6 @@ fn an_encode_requests_targets_are_walked_with_its_encoders_kept() {
     assert_eq!(engine.place(&request).err(), Some(Unplaced::NoWorkers));
 }
 
-/// Classic sends no encoder events to policy. The sender already counts in-flight encode
-/// calls on the worker, so leasing an encoder would double-count them.
 #[test]
 fn an_encode_sides_send_and_end_say_nothing_and_leave_the_pair_owed() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -790,8 +754,6 @@ fn an_encode_sides_send_and_end_say_nothing_and_leave_the_pair_owed() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Classic reports a lack of available encoders before pair failures. With a suitable
-/// encoder, a missing decode gives the same refusal as for the pair.
 #[test]
 fn an_encode_requests_shed_is_answered_by_its_name() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -825,7 +787,6 @@ fn an_encode_requests_shed_is_answered_by_its_name() {
     assert!(heard.lock().is_empty(), "a shed issues no lease");
 }
 
-/// With no items, classic skips encoder selection. Even a deferred decode uses the pair's lists.
 #[test]
 fn three_lists_with_no_item_are_placed_as_their_pair() {
     let (engine, heard) = hearing(fewest(DecodePick::AfterPrefill));
@@ -849,8 +810,6 @@ fn three_lists_with_no_item_are_placed_as_their_pair() {
     assert_eq!(*heard.lock(), [issued(prefill)]);
 }
 
-/// As in classic, if only capacity blocks all prefills and each has a usable partner, signal
-/// a wait. Nested placement needs its own encoder list while the thread's list is borrowed.
 #[test]
 fn an_encode_request_waits_for_a_prefills_room_and_a_panic_costs_it_alone() {
     let (engine, heard) = hearing(fewest(DecodePick::default()));
@@ -885,8 +844,6 @@ fn an_encode_request_waits_for_a_prefills_room_and_a_panic_costs_it_alone() {
     assert_eq!(three.places(&placement), (0, 0, vec![0]));
 }
 
-/// `session_key_from_rid` applies to the request. A prefix ring skips a request ID in
-/// favor of the prompt, but must still route each item by its own key.
 #[test]
 fn an_id_keyed_requests_item_goes_where_its_key_goes_under_a_prefix_ring() {
     let side = "round_robin";
@@ -929,8 +886,6 @@ fn an_id_keyed_requests_item_goes_where_its_key_goes_under_a_prefix_ring() {
     }
 }
 
-/// Classic routes item hashes as hex on the model ring whenever the encode policy uses it,
-/// independently of the pair's policy. Only the request can supply the borrowed ring.
 #[test]
 fn the_one_call_lends_an_encode_requests_items_the_ring_its_request_states() {
     let side = "round_robin";
@@ -973,13 +928,11 @@ fn the_one_call_lends_an_encode_requests_items_the_ring_its_request_states() {
         "the two rings agree on every item"
     );
     assert_eq!(encoders(Some(&ring), Some(&turned)), stated);
-    // Without a request ring, the stage uses its own even if the items carry a ring.
     let own = encoders(None, None);
     assert_ne!(own, stated, "the stage's own ring agrees with the lent one");
     assert_eq!(encoders(None, Some(&turned)), own);
 }
 
-/// The sent-prefix record must follow the actual pair past the first refused decode.
 #[test]
 fn a_prompt_sent_past_a_refused_decode_goes_to_its_encode_requests_pair_again() {
     let preset = "cache_aware";
@@ -999,7 +952,6 @@ fn a_prompt_sent_past_a_refused_decode_goes_to_its_encode_requests_pair_again() 
         keys: &keys,
         ..EncodeItems::default()
     };
-    // Only the first decode check refuses. A repeat would accept that worker.
     let refused = RefCell::new(None::<String>);
     let rule = |worker: &dyn Worker| {
         if !worker.url().starts_with("http://decode-") {
@@ -1044,8 +996,6 @@ fn a_prompt_sent_past_a_refused_decode_goes_to_its_encode_requests_pair_again() 
     );
 }
 
-/// Even when only prefix rings read hashes and the borrowed ring places both heads, the
-/// one- and two-list shortcut for skipping block hashes does not cover the encode side.
 #[test]
 fn an_encode_request_a_lent_ring_places_is_hashed_at_its_making() {
     let document = PolicySpec::epd_presets("round_robin", "prefix_hash", "prefix_hash");

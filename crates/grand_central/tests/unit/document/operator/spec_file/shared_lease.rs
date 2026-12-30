@@ -1,10 +1,7 @@
-//! Under a shared lease, startup validates the file but defers applying it so the replica can
-//! follow even generation 1. Followers run replicated specs. Only leaders can apply file edits.
-//! On takeover, recheck an unchanged file unless its validated spec ran here when shown or
-//! since, locally or by replication. A nonzero claim must match that generation. See `audited`
-//! for the exception when the file holds an audit's base.
-
-use super::*;
+use super::{
+    standby_unread::{debug_lines, faulted},
+    *,
+};
 
 pub(super) fn bed_under(document: &[u8], fence: Arc<Fence>) -> Bed {
     bed_of(document, AppliedSpec::validate_digested, Some(fence))
@@ -61,7 +58,6 @@ async fn the_watch_of_a_replica_that_follows_looks_and_applies_nothing() {
     ended(&mut watching).await.expect("the loop's last join");
 }
 
-/// Join after the leader's last apply, receiving only the standing generation.
 pub(super) fn follow(bed: &Bed, documents: &[&str]) {
     follow_at(&bed.generations, documents);
 }
@@ -74,14 +70,13 @@ fn follow_at(door: &Generations, documents: &[&str]) {
             .apply(document.as_bytes().to_vec(), Format::Yaml);
         applied.expect("a document that runs");
     }
-    let told = leader.generations.standing_sent().expect("it stands");
+    let told = leader.generations.standing_sent();
     let following = door.following(&told);
     following
         .and_then(|following| following.land(None))
         .expect("above no generation");
 }
 
-/// With nothing followed, the takeover callback tries the startup spec under an open fence.
 #[test]
 fn a_start_under_a_shared_lease_passes_its_file_and_the_first_take_applies_it() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -91,7 +86,6 @@ fn a_start_under_a_shared_lease_passes_its_file_and_the_first_take_applies_it() 
     assert_eq!(bed.generation(), 1);
     assert_eq!(file.poll(), Look::Same, "the file's document stands");
 
-    // Following another spec supersedes the startup bytes. A fresh read can still apply the file.
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[RANDOM]);
     elector.tick(Instant::now()).expect("a take");
@@ -123,7 +117,6 @@ fn a_start_under_a_shared_lease_passes_its_file_and_the_first_take_applies_it() 
     assert_eq!(unrun.generation(), 0);
 }
 
-/// The pending startup spec takes precedence over a later invalid edit.
 #[test]
 fn a_file_gone_bad_since_the_start_leaves_the_starts_document() {
     let mut elector = election();
@@ -131,7 +124,6 @@ fn a_file_gone_bad_since_the_start_leaves_the_starts_document() {
     let mut file =
         SpecFile::start(bed.path.clone(), Arc::clone(&bed.generations)).expect("a file that runs");
     replace(&bed.path, b"{ profiles");
-    // Without a takeover callback, the watch must offer the pending spec itself.
     elector.tick(Instant::now()).expect("a take");
     assert_eq!(bed.generation(), 0);
     let read = settle(&mut file);
@@ -142,7 +134,6 @@ fn a_file_gone_bad_since_the_start_leaves_the_starts_document() {
     assert_eq!(file.poll(), Look::Same, "told once");
 }
 
-/// Failed revalidation discards the pending spec. An unbound replica makes no decisions.
 #[test]
 fn a_starts_document_refused_at_its_take_is_landed_by_the_next_look() {
     thread_local! {
@@ -206,9 +197,6 @@ fn a_look_that_resumes_behind_a_lost_lead_shows_the_file_and_applies_nothing() {
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(3)));
     assert_eq!(bed.answered().2, bound_to(1).as_bytes());
 
-    // The fence closes at the renewal deadline. If the take returns past that deadline,
-    // publication waits. Renewal can reopen the fence in the same term. The pending
-    // startup spec then comes before the file shown while the fence was closed.
     let deadline = Duration::from_secs(1);
     let mut elector = election_under(deadline);
     let bed = bed_under(LEAST_LOAD.as_bytes(), elector.fence());
@@ -227,7 +215,6 @@ fn a_look_that_resumes_behind_a_lost_lead_shows_the_file_and_applies_nothing() {
     assert_eq!(file.poll(), Look::Settling);
     assert_eq!(file.poll(), Look::Shown);
     assert_eq!(bed.generation(), 0, "nothing is applied");
-    // The window may close again before the read.
     let read = (0..8).find_map(|_| {
         let renewed = elector.tick(Instant::now());
         assert!(
@@ -242,7 +229,6 @@ fn a_look_that_resumes_behind_a_lost_lead_shows_the_file_and_applies_nothing() {
     assert_eq!(bed.generations.takes(), 1, "no take since the first");
 }
 
-/// Renewal alone can require a recheck if the spec has not run since the file was shown.
 #[test]
 fn a_file_shown_under_a_closed_fence_is_read_behind_the_renewal_that_opens_it() {
     let deadline = Duration::from_secs(30);
@@ -254,10 +240,8 @@ fn a_file_shown_under_a_closed_fence_is_read_behind_the_renewal_that_opens_it() 
     elector.at_take(move || door.at_take());
     elector.tick(Instant::now()).expect("a take");
     assert_eq!(bed.generation(), 1, "the start's document, at the take");
-    // Settle once as leader so the original takeover cannot explain the later recheck.
     replace(&bed.path, bound_to(1).as_bytes());
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(2)));
-    // A late renewal can leave the lease held but the fence closed.
     let late = Instant::now()
         .checked_sub(2 * deadline)
         .expect("a host that is up for a minute");
@@ -305,7 +289,6 @@ async fn the_loop_brings_the_starts_document_with_no_polls_sleep_ahead_of_it() {
     ended(&mut watching).await.expect("the loop's last join");
 }
 
-/// A wake before a full poll interval is for the pending startup spec alone.
 #[test]
 fn woken_at_a_leads_opening_the_watch_hands_over_the_starts_document_and_looks_at_nothing() {
     let mut elector = election();
@@ -362,7 +345,73 @@ fn a_read_behind_a_take_applies_the_bytes_its_look_read() {
     assert_eq!(reads.get(), 2, "one read a look");
 }
 
-/// Even immediate reacquisition changes the term. Discard bytes read under the old term.
+#[test]
+fn a_fault_of_a_moving_file_stands_until_a_look_has_judged_what_came_to_rest() {
+    let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(file.poll(), Look::Same);
+    for nth in 0..RESTLESS_LOOKS {
+        let _ = file.poll_looking(|_| Seen::Unreadable(format!("moved {nth}")));
+    }
+    assert_eq!((bed.generations.file_faulted(), bed.rejected()), (true, 1));
+
+    replace(&bed.path, b"{ no policy");
+    assert_eq!(file.poll(), Look::Settling);
+    let mut looks = 0;
+    let retaken = file.poll_looking(|path| {
+        looks += 1;
+        if looks == 2 {
+            assert!(elector.release().expect("a release"), "it held the lease");
+            elector.tick(Instant::now()).expect("a second take");
+        }
+        look(path)
+    });
+    assert_eq!(retaken, Look::Waits(1));
+    assert!(bed.generations.file_faulted(), "nobody has read it yet");
+    assert!(settle(&mut file).is_err());
+    assert!(bed.generations.file_faulted(), "it does not pass");
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(2)));
+    assert!(!bed.generations.file_faulted());
+}
+
+#[test]
+fn a_fault_of_a_moving_file_ends_with_a_pass_whose_lead_is_lost_before_it_runs() {
+    thread_local! {
+        static LEAD: RefCell<Option<Elector>> = const { RefCell::new(None) };
+    }
+    const MOVES: &str = "policy spec file moves at each look of a standby";
+    fn lost_under(
+        document: &PolicySpec,
+        digest: Digest,
+        catalog: &StageRegistry,
+        denied_headers: &[&str],
+    ) -> Result<AppliedSpec, SpecError> {
+        if let Some(mut elector) = LEAD.with(|lead| lead.borrow_mut().take()) {
+            assert!(elector.release().expect("a release"), "it held the lease");
+        }
+        AppliedSpec::validate_digested(document, digest, catalog, denied_headers)
+    }
+    let (bed, mut file, mut elector) = standby_validating(LEAST_LOAD.as_bytes(), lost_under);
+    let (lines, _kept) = debug_lines();
+    let moves = |file: &mut SpecFile, run: &str| {
+        for nth in 0..RESTLESS_LOOKS {
+            let _ = file.poll_looking(|_| Seen::Unreadable(format!("{run} {nth}")));
+        }
+    };
+    moves(&mut file, "first");
+    assert_eq!(faulted(&bed, &lines, MOVES), (1, true));
+    elector.tick(Instant::now()).expect("a take");
+    replace(&bed.path, RANDOM.as_bytes());
+    assert_eq!(file.poll(), Look::Restless);
+    LEAD.with(|lead| *lead.borrow_mut() = Some(elector));
+    assert_eq!(file.poll(), Look::Waits(1));
+    assert_eq!(faulted(&bed, &lines, MOVES), (1, false), "it passed");
+    assert_eq!(bed.generation(), 1);
+    moves(&mut file, "second");
+    assert_eq!(faulted(&bed, &lines, MOVES), (2, true), "it moves again");
+}
+
 #[test]
 fn a_look_whose_lead_changed_under_its_read_applies_nothing_and_reads_again() {
     let mut elector = election();
@@ -392,7 +441,6 @@ fn a_look_whose_lead_changed_under_its_read_applies_nothing_and_reads_again() {
     assert_eq!(bed.rejected(), 0);
 }
 
-/// A standby with the election fence and takeover callback connected.
 pub(super) fn standby(document: &[u8]) -> (Bed, SpecFile, Elector) {
     standby_validating(document, AppliedSpec::validate_digested)
 }
@@ -416,7 +464,6 @@ pub(super) fn shown(bed: &Bed, file: &mut SpecFile, document: &[u8]) {
     assert_eq!((bed.generation(), bed.rejected()), before);
 }
 
-/// The digest omits the generation, so seeing the same digest at 1 does not satisfy a claim of 10.
 #[test]
 fn a_numbered_file_above_the_generations_it_followed_runs_at_the_take() {
     let numbered = with_line(LEAST_LOAD, 10);
@@ -430,7 +477,6 @@ fn a_numbered_file_above_the_generations_it_followed_runs_at_the_take() {
     assert_eq!(bed.rejected(), 0);
 }
 
-/// `kind` leaves the digest unchanged, but a spec that fails validation cannot count as applied.
 #[test]
 fn a_file_the_validator_refuses_is_told_at_the_take_though_its_digest_stands() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -451,7 +497,73 @@ fn a_file_the_validator_refuses_is_told_at_the_take_though_its_digest_stands() {
     assert_eq!(file.poll(), Look::Same, "told once");
 }
 
-/// A match at validation counts even if replication advances before we lock the document.
+#[test]
+fn a_refused_file_read_while_a_take_is_counted_is_told_once() {
+    let (bed, file, mut elector) = standby(LEAST_LOAD.as_bytes());
+    let file = Arc::new(parking_lot::Mutex::new(file));
+    replace(
+        &bed.path,
+        format!("kind: PolicySpec\n{LEAST_LOAD}").as_bytes(),
+    );
+    assert_eq!(file.lock().poll(), Look::Settling);
+    let door = Arc::clone(&bed.generations);
+    let watched = Arc::clone(&file);
+    elector.at_take(move || {
+        watched.lock().poll();
+        door.at_take();
+    });
+    elector.tick(Instant::now()).expect("a take");
+    assert_eq!(bed.rejected(), 1, "told under the take's term");
+    let mut file = file.lock();
+    let looks = [file.poll(), file.poll()];
+    assert_eq!(bed.rejected(), 1, "once under one term");
+    assert_eq!(looks, [Look::Same, Look::Same]);
+}
+
+#[test]
+fn a_refused_file_under_a_lease_of_its_own_is_told_again_at_each_take() {
+    let bed = bed(LEAST_LOAD.as_bytes());
+    let mut file = bed.start();
+    replace(
+        &bed.path,
+        format!("kind: PolicySpec\n{LEAST_LOAD}").as_bytes(),
+    );
+    assert!(settle(&mut file).is_err());
+    for told in 2..=3 {
+        bed.generations.at_take();
+        assert!(settle(&mut file).is_err(), "read again behind the take");
+        assert_eq!(file.poll(), Look::Same, "told once under one take");
+        assert_eq!(bed.rejected(), told);
+    }
+}
+
+#[test]
+fn a_look_that_fails_under_a_lease_of_its_own_is_told_once_at_each_take() {
+    for found in [false, true] {
+        let bed = bed(LEAST_LOAD.as_bytes());
+        let mut file = bed.start();
+        let mut fails = || {
+            let looked = |path: &Path| {
+                if found {
+                    look(path)
+                } else {
+                    Seen::LookupFailed("a stale handle".to_owned())
+                }
+            };
+            file.poll_reading(looked, failing(NO_DESCRIPTOR))
+        };
+        assert_eq!(fails(), Look::Settling);
+        for told in 1..=3 {
+            for _ in 0..2 {
+                let failed = fails();
+                assert!(matches!(failed, Look::Unread(_)), "{found}: {failed:?}");
+                assert_eq!(bed.rejected(), told, "found: {found}");
+            }
+            bed.generations.at_take();
+        }
+    }
+}
+
 #[test]
 fn a_generation_that_enters_under_a_standbys_pass_leaves_the_file_stood() {
     thread_local! {
@@ -496,7 +608,6 @@ fn a_file_that_gains_a_number_while_its_replica_follows_runs_at_the_take() {
 fn a_mount_one_step_behind_brings_nothing_older_back_at_a_take() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[LEAST_LOAD]);
-    // Replication catches up with the first edit and overtakes the mount on the second.
     shown(&bed, &mut file, RANDOM.as_bytes());
     follow(&bed, &[LEAST_LOAD, RANDOM]);
     follow(&bed, &[LEAST_LOAD, RANDOM, &bound_to(1)]);
@@ -512,7 +623,6 @@ fn a_mount_one_step_behind_brings_nothing_older_back_at_a_take() {
     replace(&bed.path, bound_to(1).as_bytes());
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Unchanged(3)));
 
-    // Here replication precedes the first mount update.
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[LEAST_LOAD, RANDOM]);
     shown(&bed, &mut file, RANDOM.as_bytes());
@@ -525,7 +635,88 @@ fn a_mount_one_step_behind_brings_nothing_older_back_at_a_take() {
     );
 }
 
-/// Here the old spec last ran before the file changed back, so the same bytes mean rollback.
+/// A standby that reads its file through a link, as through a mount, and that link.
+#[cfg(unix)]
+fn mounted(document: &[u8]) -> (Bed, SpecFile, Elector, PathBuf) {
+    use std::os::unix::fs::symlink;
+
+    let mut elector = election();
+    let bed = bed_under(document, elector.fence());
+    let mount = bed.dir.path().join("mount");
+    symlink(bed.dir.path(), &mount).expect("the mount");
+    let path = mount.join("policy.yaml");
+    let file = SpecFile::start(path, Arc::clone(&bed.generations)).expect("a file that runs");
+    let door = Arc::clone(&bed.generations);
+    elector.at_take(move || door.at_take());
+    (bed, file, elector, mount)
+}
+
+/// The mount as a link to itself: each lookup fails, and the file stays as it is.
+#[cfg(unix)]
+fn while_lookups_fail(mount: &Path, case: impl FnOnce()) {
+    use std::os::unix::fs::symlink;
+
+    let directory = fs::read_link(mount).expect("the mount's directory");
+    fs::remove_file(mount).expect("the mount goes");
+    symlink(mount, mount).expect("a link to itself");
+    case();
+    fs::remove_file(mount).expect("the link goes");
+    symlink(directory, mount).expect("the mount is back");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_whose_lookup_failed_for_a_while_is_the_file_it_was() {
+    for leads in [false, true] {
+        let (bed, mut file, mut elector, mount) = mounted(LEAST_LOAD.as_bytes());
+        follow(&bed, &[LEAST_LOAD]);
+        follow(&bed, &[LEAST_LOAD, RANDOM]);
+        if leads {
+            elector.tick(Instant::now()).expect("a take");
+        }
+        assert_eq!(file.poll(), Look::Same, "leads: {leads}");
+
+        while_lookups_fail(&mount, || {
+            for _ in 0..3 {
+                file.poll();
+            }
+        });
+        assert!(bed.generations.file_faulted(), "no look finds the file");
+        assert_eq!(bed.rejected(), u64::from(leads), "a leader tells it once");
+        if !leads {
+            elector.tick(Instant::now()).expect("a take");
+        }
+        let looks = [file.poll(), file.poll()];
+        let runs = (bed.generation(), bed.answered().2);
+        assert_eq!(runs, (2, RANDOM.into()), "leads: {leads}");
+        assert_eq!(looks, [Look::Same, Look::Same], "leads: {leads}");
+        assert!(!bed.generations.file_faulted(), "found as it passed");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_while_its_lookup_failed_runs_under_the_lead() {
+    let (bed, mut file, mut elector, mount) = mounted(LEAST_LOAD.as_bytes());
+    follow(&bed, &[LEAST_LOAD]);
+    follow(&bed, &[LEAST_LOAD, RANDOM]);
+    while_lookups_fail(&mount, || {
+        for _ in 0..3 {
+            file.poll();
+        }
+        assert_eq!(bed.rejected(), 0, "a standby refuses nothing");
+        elector.tick(Instant::now()).expect("a take");
+        for _ in 0..3 {
+            file.poll();
+        }
+        assert_eq!(bed.rejected(), 1, "told once under the lead");
+        replace(&bed.path, bound_to(1).as_bytes());
+    });
+    assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(3)));
+    assert_eq!(bed.answered().2, bound_to(1).as_bytes());
+    assert!(!bed.generations.file_faulted());
+}
+
 #[test]
 fn a_rollback_that_reaches_the_standby_first_runs_at_the_take() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -539,7 +730,6 @@ fn a_rollback_that_reaches_the_standby_first_runs_at_the_take() {
     assert_eq!(file.poll(), Look::Same);
 }
 
-/// A standby defers rejection until takeover if the file stays missing or unparsable.
 #[test]
 fn a_file_a_standby_cannot_read_or_parse_is_told_once_at_the_take() {
     for gone in [false, true] {
@@ -570,21 +760,18 @@ fn a_file_a_standby_cannot_read_or_parse_is_told_once_at_the_take() {
     }
 }
 
-/// Followers may keep a digest and claim but no bytes from a poll. Reread as leader to publish.
 #[test]
 fn a_standbys_look_publishes_nothing_and_its_bytes_are_never_published() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
     follow(&bed, &[RANDOM]);
     shown(&bed, &mut file, bound_to(1).as_bytes());
     assert_eq!((bed.generation(), bed.answered().2), (1, RANDOM.into()));
-    // The file moves again, and no look sees it ahead of the take.
     replace(&bed.path, bound_to(2).as_bytes());
     elector.tick(Instant::now()).expect("a take");
     assert_eq!(settle(&mut file), Ok(ApplyOutcome::Generation(2)));
     assert_eq!(bed.answered().2, bound_to(2).as_bytes());
 }
 
-/// An older spec never run here can return unnumbered or with a claim above the running number.
 #[test]
 fn a_numbered_file_under_the_standing_generation_is_refused_at_the_take() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -607,7 +794,6 @@ fn a_numbered_file_under_the_standing_generation_is_refused_at_the_take() {
     assert_eq!(file.poll(), Look::Same);
 }
 
-/// Followers stop counting one short of the threshold so a leader can report continued movement.
 #[test]
 fn a_restless_file_is_told_by_no_look_of_a_replica_that_follows() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -631,7 +817,6 @@ fn a_restless_file_is_told_by_no_look_of_a_replica_that_follows() {
     assert_eq!((bed.rejected(), bed.generation()), (1, 1));
 }
 
-/// Recheck a missing or unparsable file at each takeover, even if the same replica leads again.
 #[test]
 fn a_file_a_leader_cannot_run_is_told_once_under_each_lead() {
     for gone in [false, true] {
@@ -657,7 +842,6 @@ fn a_file_a_leader_cannot_run_is_told_once_under_each_lead() {
     }
 }
 
-/// A new term resets read error reporting even if no poll observed the intervening release.
 #[test]
 fn a_read_that_fails_is_told_again_under_the_next_take() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -681,7 +865,6 @@ fn a_read_that_fails_is_told_again_under_the_next_take() {
     assert_eq!(bed.answered().2, RANDOM.as_bytes());
 }
 
-/// With no pending digest at failure, recovery needs two matching reads here.
 #[test]
 fn a_read_that_fails_behind_a_take_is_tried_again_though_the_file_never_moved() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -704,7 +887,6 @@ fn a_read_that_fails_behind_a_take_is_tried_again_though_the_file_never_moved() 
     assert_eq!(bed.answered().2, LEAST_LOAD.as_bytes());
 }
 
-/// A failed read of the file last read keeps it read: no older document comes back.
 #[test]
 fn a_read_that_failed_at_a_take_brings_no_older_document_back() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -731,7 +913,6 @@ fn a_read_that_failed_at_a_take_brings_no_older_document_back() {
     assert_eq!(bed.answered().2, RANDOM.as_bytes());
 }
 
-/// Retry an unread state on the standby so it can recognize a lagging mount at takeover.
 #[test]
 fn a_standbys_failed_read_is_read_again_and_brings_no_older_document_back() {
     let (bed, mut file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -762,7 +943,6 @@ fn a_standbys_failed_read_is_read_again_and_brings_no_older_document_back() {
     );
 }
 
-/// A failed read seen between a take's new term and its count is told once.
 #[test]
 fn a_read_that_fails_while_a_take_is_counted_is_told_once_under_its_term() {
     let (bed, file, mut elector) = standby(LEAST_LOAD.as_bytes());
@@ -795,7 +975,6 @@ fn a_read_that_fails_while_a_take_is_counted_is_told_once_under_its_term() {
     );
 }
 
-/// A first takeover past its window must leave the replica free to follow any generation.
 #[test]
 fn a_take_past_its_window_publishes_nothing_and_follows_any_number() {
     let deadline = Duration::from_secs(1);

@@ -1,0 +1,5 @@
+githubConfigUrl: https://github.com/smg-project
+runnerGroup: smg-cpu
+runnerScaleSetName: smg-org-review
+minRunners: 4
+maxRunners: 32

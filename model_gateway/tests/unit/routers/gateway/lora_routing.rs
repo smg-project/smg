@@ -54,11 +54,15 @@ impl RouterTrait for Capture {
     async fn route_chat(
         &self,
         _: Option<&HeaderMap>,
-        _: &TenantRequestMeta,
+        meta: &TenantRequestMeta,
         body: Arc<ChatCompletionRequest>,
         model: &str,
     ) -> Response {
-        Json(json!({"family": self.0, "model": model, "body_model": body.model, "lora_path": body.lora_path, "stream": body.stream})).into_response()
+        let mut response = Json(json!({"family": self.0, "model": model, "body_model": body.model, "lora_path": body.lora_path, "stream": body.stream})).into_response();
+        if let Some(normalized) = meta.extension::<lora::NormalizedChatBase>() {
+            response.extensions_mut().insert(*normalized);
+        }
+        response
     }
     async fn route_completion(
         &self,
@@ -127,8 +131,16 @@ async fn openai_chat_and_completion_suffixes_route_by_base_across_grpc_families(
                     json!({"model": model, "prompt": "hi", "stream": stream, "lora_path": path}),
                 )
                 .unwrap();
+                    let answer = gateway.route_chat(None, &meta, Arc::new(chat), model).await;
+                    assert_eq!(
+                        answer
+                            .extensions()
+                            .get::<lora::NormalizedChatBase>()
+                            .is_some(),
+                        model.ends_with(":adapter")
+                    );
                     for response in [
-                        gateway.route_chat(None, &meta, Arc::new(chat), model).await,
+                        answer,
                         gateway
                             .route_completion(None, &meta, completion, model)
                             .await,

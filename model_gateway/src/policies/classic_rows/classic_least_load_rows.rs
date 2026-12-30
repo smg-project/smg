@@ -1,15 +1,7 @@
-//! Record how least load weighs sends since each worker's last report for Grand Central
-//! replay (`crates/grand_central/tests/classic_rows.rs`). In two rows one worker gets
-//! more sends since its last sample than the tally tracks individually. Picks must agree
-//! across 20 fresh policies per row.
-//!
-//! The power-of-two recorder's test filter also runs this module, which shares its worker
-//! and report formats. The following command records just this sheet.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib classic_rows::classic_least_load_rows -- --ignored --nocapture
-//! ```
+//! Records how least load weighs sends since each worker's last report, for Grand Central replay
+//! (`crates/grand_central/tests/classic_rows.rs`). Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib classic_rows::classic_least_load_rows --
+//! --ignored --nocapture`.
 
 use std::{fs, path::PathBuf, sync::Arc, time::Instant};
 
@@ -150,7 +142,6 @@ fn row(
     }
 }
 
-/// Before `change`, the worker runs one request, drains 100 tokens/s and uses 10% of KV cache.
 fn queueing_but(waiting_tokens: u32, change: impl FnOnce(&mut Report)) -> WorkerState {
     let mut worker = queueing(1, waiting_tokens);
     if let Some(report) = worker.report.as_mut() {
@@ -159,7 +150,6 @@ fn queueing_but(waiting_tokens: u32, change: impl FnOnce(&mut Report)) -> Worker
     worker
 }
 
-/// The reports of `workers` again, as a later sample.
 fn again(workers: &[WorkerState]) -> Step {
     Step::Report(workers.iter().map(|w| w.report).collect())
 }
@@ -172,11 +162,9 @@ fn rows() -> Vec<Row> {
     let beside = |queue: u32| vec![queueing(1, 0), queueing(1, queue)];
     let pair = || beside(NEAR);
     let far = || beside(PAST);
-    // For the queued report, the first worker took 25 of the pair's first 30 sends and the other 5.
     let queued = |sends: u32, before: u32| {
         queueing_but(before + sends * SIZE, |report| report.queued = sends).report
     };
-    // What the policy prices a running request at.
     let running = LeastLoadPolicy::new().mean_prefill_tokens();
     vec![
         row(

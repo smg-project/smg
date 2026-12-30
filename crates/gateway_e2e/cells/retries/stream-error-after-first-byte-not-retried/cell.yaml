@@ -1,0 +1,41 @@
+shows: A streamed chat whose worker cuts after sending tokens delivers 200 with an SSE error event and [DONE] and is never retried on another worker.
+
+gateway:
+  args: [--retry-max-retries, "3", --retry-initial-backoff-ms, "10", --disable-circuit-breaker]
+
+workers:
+  - name: bad
+    args: [--engine, realistic]
+  - name: good
+    args: [--engine, realistic]
+
+script:
+  - state_load: { worker: good, load: { num_waiting_reqs: 8 } }
+  - until: { report_read: { worker: good, waiting: 8 } }
+  - until: { report_read: { worker: bad, running: 0, waiting: 0 } }
+  - fault: { worker: bad, status: 500, after_tokens: 2, count: 1 }
+  - send:
+      as: cut
+      body: { model: mock-model, max_tokens: 8, stream: true, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: cut
+      status: 200
+      worker: { bad: 1 }
+      attempts: 1
+      headers:
+        content-type: "text/event-stream"
+      stream:
+        events: { min: 3 }
+        done: true
+        error: true
+  - received: { bad: 1, good: 0 }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: default }
+      is: 1
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered, reason: retryable }
+      is: 1

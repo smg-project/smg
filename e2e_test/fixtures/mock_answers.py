@@ -59,12 +59,75 @@ def clear_class_workers() -> None:
     _CLASS_WORKERS.clear()
 
 
-# The tokenizers that encoded an answer, by model directory.
-_TOKENIZERS: dict[str, Tokenizer] = {}
+# The tokenizers that encoded an answer, by model directory, each ready to
+# encode and decode (``_tokenizer``), and ``(raw_byte_ids, has_byte_level)``
+# for directories whose decoder uses ByteFallback (``None`` otherwise).
+_TOKENIZERS: dict[str, Any] = {}
+_BYTE_FALLBACK: dict[str, tuple[frozenset[int], bool] | None] = {}
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+# Mirrors LOST_RUN_BYTES in crates/tokenizer/src/huggingface.rs.
+_LOST_RUN_BYTES = 4
 
 
-def _tokenizer(model_dir: str) -> Tokenizer:
-    """The model's ``tokenizer.json``, loaded once per directory."""
+def _decoder_has_type(decoder: Any, kind: str) -> bool:
+    if not isinstance(decoder, dict):
+        return False
+    if decoder.get("type") == kind:
+        return True
+    if decoder.get("type") == "Sequence":
+        return any(_decoder_has_type(child, kind) for child in decoder.get("decoders") or ())
+    return False
+
+
+def _is_byte_token_text(token: Any) -> bool:
+    """Whether ``token`` is a ``<0xHH>`` byte spelling as ``ByteFallback`` reads it."""
+    if (
+        not isinstance(token, str)
+        or len(token) != 6
+        or not (token.startswith("<0x") and token.endswith(">"))
+    ):
+        return False
+    high, low = token[3], token[4]
+    return low in _HEX_DIGITS and (high in _HEX_DIGITS or high == "+")
+
+
+def _raw_byte_token_ids(config: dict[str, Any]) -> frozenset[int]:
+    """Token ids whose raw vocab/added text is a ``<0xHH>`` byte token, or
+    normalized added tokens under a normalizer (whose 0.23+ decode spelling can
+    normalize to ``<0xHH>`` even when 0.22's ``id_to_token`` returns raw content)."""
+    ids: set[int] = set()
+    vocab = (config.get("model") or {}).get("vocab")
+    if isinstance(vocab, dict):
+        for token, token_id in vocab.items():
+            if _is_byte_token_text(token) and isinstance(token_id, int):
+                ids.add(token_id)
+    elif isinstance(vocab, list):
+        for token_id, entry in enumerate(vocab):
+            if isinstance(entry, list) and entry and _is_byte_token_text(entry[0]):
+                ids.add(token_id)
+    has_normalizer = config.get("normalizer") is not None
+    for entry in config.get("added_tokens") or ():
+        if isinstance(entry, dict) and (
+            _is_byte_token_text(entry.get("content"))
+            or (has_normalizer and entry.get("normalized"))
+        ):
+            token_id = entry.get("id")
+            if isinstance(token_id, int):
+                ids.add(token_id)
+    return frozenset(ids)
+
+
+def _is_byte_like(tokenizer: Any, token_id: int, raw_byte_ids: frozenset[int]) -> bool:
+    """Superset of Rust's ``byte_fallback_values``: raw vocab/added ``<0xHH>`` or
+    normalized ``id_to_token`` spelling."""
+    return token_id in raw_byte_ids or _is_byte_token_text(tokenizer.id_to_token(token_id))
+
+
+def _tokenizer(model_dir: str) -> Any:
+    """The model's ``tokenizer.json``, loaded once per directory, ready to
+    encode and decode: tokenizers 1.x does both on ``Tokenizer.compile()``,
+    earlier releases on the loaded ``Tokenizer``."""
     tokenizer = _TOKENIZERS.get(model_dir)
     if tokenizer is None:
         path = os.path.join(model_dir, "tokenizer.json")
@@ -74,8 +137,87 @@ def _tokenizer(model_dir: str) -> Tokenizer:
                 "files from ROUTER_LOCAL_MODEL_PATH/<model id>"
             )
         tokenizer = Tokenizer.from_file(path)
+        compile_tokenizer = getattr(tokenizer, "compile", None)
+        if compile_tokenizer is not None:
+            tokenizer = compile_tokenizer()
+        with open(path, encoding="utf-8") as handle:
+            config = json.load(handle)
+        decoder = config.get("decoder")
+        byte_fallback = (
+            (_raw_byte_token_ids(config), _decoder_has_type(decoder, "ByteLevel"))
+            if _decoder_has_type(decoder, "ByteFallback")
+            else None
+        )
         _TOKENIZERS[model_dir] = tokenizer
+        _BYTE_FALLBACK[model_dir] = byte_fallback
     return tokenizer
+
+
+def _validate_rolling_window(
+    tokenizer: Any,
+    ids: list[int],
+    pieces: list[str],
+    text: str,
+    advice: str,
+    *,
+    byte_fallback: tuple[frozenset[int], bool] | None = None,
+) -> None:
+    """Verify each piece matches the rolling-window streaming decode delta
+    (``DecodeStream`` and the gateway's ``stepped`` / ``step_decode_lenient_into``)."""
+    byte_fallback_ids = byte_fallback[0] if byte_fallback is not None else None
+    if byte_fallback is not None and byte_fallback[1]:
+        # The gateway ends this chain's stream through finish_byte_level_chain, which
+        # cuts bytes no decode here sees (a stage after ByteLevel can hide the cut).
+        raise ValueError(f"{text!r}: its decoder mixes ByteFallback and ByteLevel; {advice}")
+    window: list[int] = []
+    prefix = ""
+    prefix_index = 0
+    for step, (token_id, piece) in enumerate(zip(ids, pieces), start=1):
+        if not prefix and window:
+            prefix = tokenizer.decode(window, skip_special_tokens=False)
+            if prefix.endswith("\ufffd"):
+                prefix = ""
+            else:
+                prefix_index = len(window)
+        window.append(token_id)
+        decoded: str = tokenizer.decode(window, skip_special_tokens=False)
+        if decoded.endswith("\ufffd") or not decoded.startswith(prefix):
+            raise ValueError(
+                f"{text!r}: streaming window decode at id {step} ({decoded!r}) diverges from "
+                f"prefix {prefix!r}; {advice}"
+            )
+        delta = decoded[len(prefix) :]
+        if delta != piece:
+            raise ValueError(
+                f"{text!r}: streaming window decode at id {step} emits {delta!r}, not full-prefix "
+                f"piece {piece!r}; {advice}"
+            )
+        if delta:
+            if step < len(ids):
+                new_prefix_index = len(window) - prefix_index
+                window = window[prefix_index:]
+                prefix = tokenizer.decode(window, skip_special_tokens=False)
+                prefix_index = new_prefix_index
+                if byte_fallback_ids is not None and (
+                    prefix.endswith("\ufffd")
+                    or (
+                        not prefix
+                        and any(_is_byte_like(tokenizer, tid, byte_fallback_ids) for tid in window)
+                    )
+                ):
+                    raise ValueError(
+                        f"{text!r}: streaming window decode at id {step} retains ByteFallback "
+                        f"prefix {prefix!r}; {advice}"
+                    )
+        # Refused, not mirrored: _LOST_RUN_BYTES pending ids can trigger the gateway's lost byte
+        # run (lost_pending_run), and its stream end cuts an unfinished held run (finish_stream).
+        elif byte_fallback_ids is not None and (
+            len(window) - prefix_index >= _LOST_RUN_BYTES or step == len(ids)
+        ):
+            raise ValueError(
+                f"{text!r}: streaming window decode at id {step} leaves "
+                f"{len(window) - prefix_index} pending ids under ByteFallback; {advice}"
+            )
 
 
 def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
@@ -83,24 +225,73 @@ def _pieces(model_dir: str, text: str) -> tuple[list[int], list[str]]:
     tokens (the encode the mock worker does for an answer stated as text), and
     one piece of the text per id, so a text wire carries one logprob per piece.
 
-    A piece runs from where its token starts in ``text`` to where the next one
-    starts (decoding an id on its own loses a sentencepiece token's leading
-    space), so the pieces concatenate back to ``text`` for every tokenizer whose
-    offsets run forward; a character split over two ids leaves the second
-    piece empty. Refused when the text has no tokens or the offsets do not
-    partition it.
+    A piece is the text an id adds to the decode of the ids before it, as a
+    streaming detokenizer emits it (``DecodeStream``, and the gateway's own):
+    a sentencepiece token's leading space is its own, and a WordPiece
+    continuation joins the word before it. The pieces of the first ``k`` ids
+    are so their decode, what the token wire shows when the answer is cut
+    there.
+
+    Refused, the text wire and the token wire answering differently, when
+    the text has no tokens, when its ids do not decode back to it (a
+    normalizer that rewrites it, a character the vocabulary drops), when a
+    decode so far is not a monotonic prefix of the text (a decoder that
+    rewrites text a later id joins), when a rolling-window streaming decode
+    diverges from those pieces (a decoder sensitive to text that left the
+    window, such as an anchored regex), or when a character is split over
+    several ids or the text holds U+FFFD: what a cut inside a character
+    shows depends on the decoder (a ByteFallback run decodes as a whole, a
+    ``Strip`` after the byte-level stage sees the cut first), which the
+    decode of the ids before the cut cannot tell.
     """
-    encoding = _tokenizer(model_dir).encode(text, add_special_tokens=False)
-    if not encoding.ids:
+    tokenizer = _tokenizer(model_dir)
+    ids: list[int] = tokenizer.encode(text, add_special_tokens=False).ids
+    if not ids:
         raise ValueError(f"{text!r}: no tokens to state a logprob for")
-    bounds = [0] + [start for start, _ in encoding.offsets[1:]] + [len(text)]
-    pieces = [text[start:end] for start, end in zip(bounds, bounds[1:])]
-    if "".join(pieces) != text:
+    advice = "state this answer as pieces (enqueue([...], output_ids=[...], logprobs=[...]))"
+    if "\ufffd" in text:
         raise ValueError(
-            f"{text!r}: the tokenizer's offsets {encoding.offsets} do not partition the text; "
-            "state this answer as pieces (enqueue([...], output_ids=[...], logprobs=[...]))"
+            f"{text!r}: it holds U+FFFD, which its decode cannot tell from a character "
+            f"split over several ids; {advice}"
         )
-    return encoding.ids, pieces
+    decoded: str = tokenizer.decode(ids, skip_special_tokens=False)
+    if decoded != text:
+        raise ValueError(
+            f"{text!r}: the model's tokenizer decodes its ids to {decoded!r}, so the text "
+            f"and token wires would answer differently; {advice}"
+        )
+    pieces: list[str] = []
+    emitted = 0
+    for end in range(1, len(ids)):
+        so_far: str = tokenizer.decode(ids[:end], skip_special_tokens=False)
+        # The text holds no U+FFFD: one here is a character not yet complete.
+        if "\ufffd" in so_far:
+            raise ValueError(
+                f"{text!r}: its first {end} ids decode to {so_far!r}, a character split over "
+                f"several ids; {advice}"
+            )
+        if len(so_far) < emitted:
+            raise ValueError(
+                f"{text!r}: the model's tokenizer decodes its first {end} ids to {so_far!r}, "
+                f"shorter than the {emitted} characters already decoded; {advice}"
+            )
+        if not text.startswith(so_far):
+            raise ValueError(
+                f"{text!r}: the model's tokenizer decodes its first {end} ids to {so_far!r}, "
+                f"where the text does not begin; {advice}"
+            )
+        pieces.append(so_far[emitted:])
+        emitted = len(so_far)
+    pieces.append(decoded[emitted:])
+    _validate_rolling_window(
+        tokenizer,
+        ids,
+        pieces,
+        text,
+        advice,
+        byte_fallback=_BYTE_FALLBACK.get(model_dir),
+    )
+    return ids, pieces
 
 
 HARMONY_FINAL_OPEN = "<|channel|>final<|message|>"

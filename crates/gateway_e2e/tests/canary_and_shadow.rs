@@ -92,7 +92,7 @@ expect:
         r#"jobs{worker="${a}"} - jobs"#,
         r#"jobs{} - jobs{worker="${b}"} - jobs"#,
     ] {
-        let findings = expect::check(&parse(expression)?.expect, &seen, &fill);
+        let findings = expect::check(&parse(expression)?, &seen, &fill);
         assert!(findings.is_empty(), "{expression}: {findings:?}");
     }
     Ok(())
@@ -143,11 +143,11 @@ fn each_stable_pick_has_one_shadow_and_only_live_picks_reach_workers() -> Result
 smg_worker_selection_total{{policy="stable"}} {stable}
 smg_worker_selection_total{{policy="next"}} {next}
 smg_worker_selection_total{{policy="twin"}} {twin}
-smg_policy_shadow_decisions_total{{binding="0",side="single",kind="agreed"}} {agreed}
-smg_policy_shadow_decisions_total{{binding="0",side="single",kind="other-target"}} {other}
-smg_policy_shadow_decisions_total{{binding="0",side="single",kind="other-outcome"}} {outcome}
-smg_policy_shadow_decisions_total{{binding="0",side="single",kind="skipped"}} {skipped}
-smg_policy_shadow_decisions_total{{binding="0",side="decode",kind="agreed"}} {decode}
+smg_policy_compare_decisions_total{{binding="0",side="single",kind="agreed"}} {agreed}
+smg_policy_compare_decisions_total{{binding="0",side="single",kind="other-target"}} {other}
+smg_policy_compare_decisions_total{{binding="0",side="single",kind="other-outcome"}} {outcome}
+smg_policy_compare_decisions_total{{binding="0",side="single",kind="skipped"}} {skipped}
+smg_policy_compare_decisions_total{{binding="0",side="decode",kind="agreed"}} {decode}
 smg_router_request_body_path_total{{path="buffered"}} 400
 "#
         );
@@ -162,7 +162,7 @@ smg_router_request_body_path_total{{path="buffered"}} 400
             metrics: metrics::parse(&page),
             ..Seen::default()
         };
-        let findings = expect::check(&cell.expect, &seen, &str::to_owned);
+        let findings = expect::check(&cell, &seen, &str::to_owned);
         let matches = match failure {
             Some(rule) => findings.iter().any(|finding| finding.contains(rule)),
             None => findings.is_empty(),

@@ -1,14 +1,8 @@
-//! [`Wire::of`] selects the format of a successful response from the provider profile alone.
-//! The profile defines request validation and normalization rules. The wire covers chat stream
-//! shape and rechunking, excluding error bodies and SSE errors inside a 200 stream.
-//!
-//! Choose the wire once per request. At stream open, resolve [`StreamShape`] from the wire
-//! and `stream_options` so chunks read plain fields. Keep vendor rules in [`deepseek`] and
-//! [`minimax`], with OpenAI as the default at each hook.
+//! The chat wire selects stream shape and batching once per request. Errors keep their own format.
 
 use openai_protocol::{common::StreamOptions, profile::ProviderProfile};
 
-use crate::routers::common::sse_rechunk::RechunkPolicy;
+use crate::routers::common::sse_rechunk::{RechunkPolicy, SseRechunker};
 
 pub(crate) mod deepseek;
 pub(crate) mod minimax;
@@ -18,12 +12,17 @@ pub(crate) enum Wire {
     OpenAi,
     DeepSeek,
     Minimax,
+    MinimaxM31Flash,
 }
 
 impl Wire {
-    pub(crate) fn of(profile: ProviderProfile) -> Self {
+    /// Keep the selected profile authoritative when a model name refines its stream contract.
+    pub(crate) fn of(profile: ProviderProfile, model: &str) -> Self {
         match profile {
             ProviderProfile::DeepSeek => Self::DeepSeek,
+            ProviderProfile::Minimax if profile.allows_small_initial_deltas(model) => {
+                Self::MinimaxM31Flash
+            }
             ProviderProfile::Minimax => Self::Minimax,
             ProviderProfile::Generic
             | ProviderProfile::OpenAi
@@ -34,21 +33,29 @@ impl Wire {
 
     /// Pass the model name as requested, including any alias, to match request validation.
     pub(crate) fn for_model(model: &str) -> Self {
-        Self::of(ProviderProfile::for_model(model))
+        Self::of(ProviderProfile::for_model(model), model)
     }
 
     pub(crate) fn stream(self, options: Option<&StreamOptions>) -> StreamShape {
         match self {
-            Self::OpenAi | Self::Minimax => StreamShape::openai(options),
+            Self::OpenAi | Self::Minimax | Self::MinimaxM31Flash => StreamShape::openai(options),
             Self::DeepSeek => deepseek::stream(options),
         }
     }
 
-    /// Applies to chat SSE events on both gRPC and the regular HTTP relay.
+    /// Both relays apply the same first-delta rule before normal batching.
+    pub(crate) fn rechunker(self) -> Option<SseRechunker> {
+        let mut rechunker = SseRechunker::new(self.rechunk_policy()?);
+        if self == Self::MinimaxM31Flash {
+            rechunker.start_text_early();
+        }
+        Some(rechunker)
+    }
+
     /// `None` preserves the engine's chunk boundaries.
     pub(crate) fn rechunk_policy(self) -> Option<RechunkPolicy> {
         match self {
-            Self::Minimax => Some(minimax::RECHUNK),
+            Self::Minimax | Self::MinimaxM31Flash => Some(minimax::RECHUNK),
             Self::OpenAi | Self::DeepSeek => None,
         }
     }
@@ -56,12 +63,8 @@ impl Wire {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StreamShape {
-    /// Final usage requires `include_usage` except on DeepSeek, which always reports it.
     pub reports_usage: bool,
-    /// On every wire, chunks without usage write `"usage": null` only when `include_usage` is true.
     pub usage_null_placeholder: bool,
-    /// Running usage on every chunk requires both `continuous_usage_stats` and `include_usage`.
-    /// DeepSeek never sends it.
     pub continuous_usage: bool,
     pub final_usage_on: FinalUsageOn,
 }
@@ -85,9 +88,7 @@ pub(crate) fn client_asked_for_usage(options: Option<&StreamOptions>) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FinalUsageOn {
-    /// The OpenAI API's opt-in usage-only chunk after the finish chunks.
     UsageChunk,
-    /// The last finish chunk, and no usage-only chunk after it (DeepSeek's).
     LastFinish,
 }
 

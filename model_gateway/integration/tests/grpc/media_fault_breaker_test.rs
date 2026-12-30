@@ -1,9 +1,3 @@
-//! A worker's report that the request's media failed is answered for the
-//! media (a 400 under the code the worker names) and sampled by no circuit
-//! breaker: twenty requests whose image cannot be fetched leave the only
-//! worker in rotation, and the next request is served. A worker's own
-//! failure still opens the breaker.
-
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -28,7 +22,7 @@ use smg_grpc_client::{
     stamp_media_code, tokenspeed_scheduler::tokenspeed_proto as ts, WorkerMediaFault,
 };
 use smg_worker::{
-    health::circuit_breaker::CircuitState,
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
     identity::basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
 };
 use tokio::{net::TcpListener, time::timeout};
@@ -38,8 +32,6 @@ use crate::{common, scripted_worker};
 
 const MODEL: &str = "media-fault-breaker-model";
 
-/// A worker that refuses the first `refusals` generations with `refusal` and
-/// serves every one after.
 struct RefusingWorker {
     refusals: AtomicUsize,
     refusal: Status,
@@ -65,17 +57,12 @@ impl TokenSpeedAnswers for RefusingWorker {
     }
 }
 
-/// One answer of the router: the status, the `x-smg-error-code` header and
-/// the JSON body.
 struct Answer {
     status: StatusCode,
     code_header: Option<String>,
     body: Value,
 }
 
-/// A router with one gRPC worker that refuses the first `refusals` requests
-/// with `refusal`; `requests` chat requests through it, in order, and the
-/// worker as the router sees it.
 #[expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -177,23 +164,11 @@ async fn answers_of(
     (answers, worker)
 }
 
-/// The gateway's own sentences for a media fetch that failed, by whose fault.
 const FETCH_FAILED_CLIENT: &str =
     "The media could not be fetched from the reference the request gives: check the reference and what it leads to";
 const FETCH_FAILED_TRANSIENT: &str =
     "The media could not be fetched from its URL for now: its host did not answer in time or failed; a retry may succeed";
 
-/// Twenty requests whose media the worker could not fetch, in each of the
-/// forms the worker reports it, are each answered for the media (the
-/// request's own reference a 400 `invalid_request_error`, an origin that
-/// does not deliver right now a 502 `server_error`, under the code the
-/// worker names, and `media_fetch_failed` from a worker that names none) and
-/// leave the worker's breaker closed and the worker in rotation; the request
-/// after them is served. A fetch that failed, named by the worker's code or
-/// by the connector's fetch words, is answered in the gateway's own sentence
-/// for the fault, never in the worker's words for it; media refused as the
-/// request sent it, or for its size, keeps the worker's words, under its code
-/// or from a worker that names the fault alone.
 #[tokio::test]
 async fn media_faults_are_answered_for_the_media_and_leave_the_worker_in_rotation() {
     let cases = [
@@ -277,7 +252,6 @@ async fn media_faults_are_answered_for_the_media_and_leave_the_worker_in_rotatio
         ),
     ];
     for (name, refusal, code, status, sentence) in cases {
-        // The gateway's sentence where the case names one, else the worker's own words.
         let message = sentence.map_or_else(|| refusal.message().to_string(), str::to_string);
         let kind = if status.is_server_error() {
             "server_error"
@@ -322,13 +296,9 @@ async fn media_faults_are_answered_for_the_media_and_leave_the_worker_in_rotatio
     }
 }
 
-/// The worker's own failure to start a generation is still a worker fault,
-/// whether its engine refuses (`UNAVAILABLE`) or its own media handling
-/// failed on its side after the bytes arrived (`INTERNAL`: the scratch file
-/// of a video decode in a temporary directory that is full or not writable):
-/// the breaker opens at its threshold.
 #[tokio::test]
 async fn a_workers_own_failure_still_opens_the_breaker() {
+    let threshold = CircuitBreakerConfig::DEFAULT.failure_threshold as usize;
     for (name, refusal, status) in [
         (
             "the engine refuses",
@@ -344,7 +314,7 @@ async fn a_workers_own_failure_still_opens_the_breaker() {
             StatusCode::INTERNAL_SERVER_ERROR,
         ),
     ] {
-        let (answers, worker) = answers_of(refusal, 20, 5).await;
+        let (answers, worker) = answers_of(refusal, threshold, threshold).await;
         for answer in &answers {
             assert_eq!(answer.status, status, "{name}: {}", answer.body);
             assert_eq!(

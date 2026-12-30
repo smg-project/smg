@@ -1,5 +1,3 @@
-//! Ring picks under the gateway's flags with shedding off.
-
 use super::*;
 use crate::{
     document::{ModeSettings, PolicySettings, RoutingSettings, RoutingSettingsError},
@@ -9,6 +7,14 @@ use crate::{
 fn ring_flags() -> RoutingSettings {
     RoutingSettings {
         policy: PolicySettings::ConsistentHashing,
+        ..unlimited()
+    }
+}
+
+fn unlimited() -> RoutingSettings {
+    RoutingSettings {
+        worker_overload_waiting_requests: None,
+        worker_overload_token_usage: None,
         ..RoutingSettings::default()
     }
 }
@@ -39,7 +45,7 @@ bindings:
         ..ring_flags()
     };
     let active = settings
-        .policy_document_in_force(&RoutingSettings::default())
+        .policy_document_in_force(&unlimited())
         .expect("the settings agree with the saved ring");
     assert_eq!(active, saved);
     assert_eq!(
@@ -47,7 +53,7 @@ bindings:
             .digest()
             .expect("the saved policy's digest")
             .to_string(),
-        "sha256:bebde0be848703143a30d748fc084514815be2aa6ace5e1a623142a0674882da"
+        "sha256:1b0574171cb53ed504bc46539bac535641d43d0ec7a4c0474b85432ef33b8b60"
     );
     let before = active.validate().expect("a bare ring");
     let profile = saved
@@ -57,6 +63,10 @@ bindings:
     profile.score =
         serde_yaml::from_str("[{consistent-hash: {session_key_keeps_overloaded_owner: true}}]")
             .expect("the explicit setting");
+    saved.bindings[0].overload = Some(OverloadSpec {
+        enabled: false,
+        ..OverloadSpec::default()
+    });
     assert_eq!(
         saved,
         ring_flags().policy_document().expect("the printed policy")
@@ -105,7 +115,7 @@ fn startup_compares_each_saved_ring_with_the_settings_of_its_own_profile() {
             policy_spec: Some(saved.clone()),
             ..settings.clone()
         };
-        let active = config.policy_document_in_force(&RoutingSettings::default());
+        let active = config.policy_document_in_force(&unlimited());
         if let Some(field) = conflict {
             let Err(RoutingSettingsError::Disagreement { at, .. }) = active else {
                 panic!("{score} must conflict with the preset");
@@ -151,13 +161,11 @@ fn the_ring_spec_from_flags_places_each_row_of_the_overload_table() {
         client_key: session.session_key.hash,
         ..facts(1)
     };
-    // Each pair gives the pick with the owner alone overloaded, then with every worker over.
     let single = [
         ("R1/R2", session, Owner, Owner),
         ("R3/R4", client, NextFree, Owner),
         ("R5/R6", facts(1), AnyFree, AnyWorker),
     ];
-    // HTTP token counts use the single plan over prefill workers.
     let prefill = [
         ("R7/R8", session, NextFree, Owner),
         ("R9/R10", client, NextFree, Owner),

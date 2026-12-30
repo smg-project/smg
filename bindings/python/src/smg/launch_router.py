@@ -12,12 +12,10 @@ from smg.smg_rs import BackendType, print_banner
 logger = logging.getLogger("router")
 
 try:
-    from smg.router import Router, backend_from_str
+    from smg.router import PROVIDER_BACKENDS, Router, backend_from_str
 except ImportError:
     Router = None  # type: ignore[assignment,misc]
     logger.warning("Rust Router is not installed")
-
-PROVIDER_BACKENDS = (BackendType.Openai, BackendType.Anthropic, BackendType.Gemini)
 
 
 def _enable_igw_for_runtime_workers(router_args: RouterArgs) -> str | None:

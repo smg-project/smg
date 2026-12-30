@@ -112,7 +112,6 @@ fn tokens(mut source: &str) -> Vec<&str> {
     tokens
 }
 
-/// The lower-case words of an identifier, in snake or camel case.
 fn words(identifier: &str) -> Vec<String> {
     let mut words = Vec::new();
     for part in identifier.split('_').filter(|part| !part.is_empty()) {
@@ -167,8 +166,6 @@ enum Member {
     Variant,
 }
 
-/// `held` and `holds` mean containment. The `stand` words name an unwritten
-/// claim and `told` names a lease notice or the spec's own variant.
 fn permitted(name: &str, before: &[&str], next: Option<&str>, scopes: &[Scope<'_>]) -> bool {
     let (owner, kind) = match name {
         "held" | "told_under" => ("SessionTable", Member::Method),

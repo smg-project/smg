@@ -8,7 +8,7 @@ workers:
 script:
   - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: a, waiting: 8 }
   # One request at a time: none is in flight at a decision, so the three
   # workers tie and a key is drawn among them.
   - send:

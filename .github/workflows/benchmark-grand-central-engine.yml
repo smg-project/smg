@@ -61,9 +61,15 @@ permissions:
   contents: read
 
 jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+
   benchmark:
     name: Grand Central Engine (${{ matrix.bench }})
-    if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
     runs-on: ubuntu-latest
     strategy:
       # One row a bench binary, with its own gate file, its own runner and its

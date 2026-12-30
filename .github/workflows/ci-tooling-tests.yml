@@ -12,6 +12,8 @@ on:
       - .github/workflows/api-review-events.yml
       - .github/workflows/api-review-approval.yml
       - .github/workflows/fork-pr-policy.yml
+      - .github/workflows/labeler.yml
+      - .github/workflows/shared-amd-scheduling-check.yml
       - .github/workflows/pr-test-rust.yml
       - .github/workflows/e2e-gpu-job.yml
       - .github/workflows/nightly-benchmark-amd.yml

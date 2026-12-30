@@ -34,6 +34,8 @@ from unittest.mock import AsyncMock, Mock
 
 import grpc
 import pytest
+from google.protobuf import descriptor_pb2, descriptor_pool, message_factory
+from google.protobuf.unknown_fields import UnknownFieldSet
 from smg_grpc_proto.generated import vllm_engine_pb2 as proto
 from test_vllm_ec_handoff import _Aborted, _generate
 
@@ -67,6 +69,7 @@ def convert_sampling_params():
         type_ignores=[],
     )
     namespace = {
+        "UnknownFieldSet": UnknownFieldSet,
         "SamplingParams": Capture,
         "StructuredOutputsParams": Capture,
         "RequestOutputKind": SimpleNamespace(DELTA="delta", FINAL_ONLY="final_only"),
@@ -128,6 +131,33 @@ def test_thinking_token_budget_preserves_presence(convert_sampling_params, suppo
         assert "thinking_token_budget" not in args
     else:
         assert args["thinking_token_budget"] == budget
+
+
+@pytest.mark.parametrize("budget", [None, 0, 64])
+def test_legacy_sampling_params_refuse_only_an_explicit_budget(convert, budget):
+    file = descriptor_pb2.FileDescriptorProto.FromString(proto.DESCRIPTOR.serialized_pb)
+    params = next(msg for msg in file.message_type if msg.name == "SamplingParams")
+    field = next(f for f in params.field if f.name == "thinking_token_budget")
+    # Keep the synthetic oneof so the other fields keep their indices.
+    field.name = "future_option"
+    field.number = 1000
+    pool = descriptor_pool.DescriptorPool()
+    for dependency in proto.DESCRIPTOR.dependencies:
+        pool.AddSerializedFile(dependency.serialized_pb)
+    pool.Add(file)
+    legacy = message_factory.GetMessageClass(
+        pool.FindMessageTypeByName(proto.SamplingParams.DESCRIPTOR.full_name)
+    )
+    sent = sampling(None, n=1)
+    if budget is not None:
+        sent.thinking_token_budget = budget
+    # Another unknown varint (field 31) is harmless.
+    received = legacy.FromString(sent.SerializeToString() + bytes.fromhex("f8 01 01"))
+    if budget is None:
+        assert "thinking_token_budget" not in convert(received)
+    else:
+        with pytest.raises(ValueError, match="thinking_token_budget"):
+            convert(received)
 
 
 @pytest.mark.asyncio

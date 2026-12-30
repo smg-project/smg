@@ -1,26 +1,3 @@
-//! The classic ruled pair turn rows: a prefill pool and a decode pool, every
-//! worker pairing with every worker of the other pool and holding nothing,
-//! and one round of requests the gateway placed again and again under round
-//! robin on both sides. A request of the round states no rule, or a rule of
-//! its route that refuses the workers at the places it names, of either
-//! pool. A row holds the pairs its first rounds went to and, of each
-//! request of the round, how many of the row's rounds each worker of each
-//! pool took.
-//!
-//! The rows replay through the engine's one call for a host in process
-//! ([`InProcess::place`]), over worker objects in two lists, on three
-//! roads: as a pair under the `round_robin` pair presets, and as an encode
-//! request under the `round_robin` encode presets, with no item and with
-//! one, over the same two lists and two encoders beside them. A request's
-//! rule is stated with it, as a host states one ([`PlaceRequest::admits`]).
-//!
-//! A row must replay share for share, and rotation for rotation, a pool at
-//! a time: every set of a round's requests whose recorded workers of a pool
-//! go round one rotation goes round that rotation here. A fresh classic
-//! policy and a fresh engine each start a rotation at a worker of their
-//! own, so a rotation is held from whichever of its workers it starts at,
-//! and no row is held pick for pick.
-
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -38,20 +15,14 @@ use smg_worker::{
     worker::{HealthCheckConfig, WorkerStatus, WorkerType},
 };
 
-/// What these rows record, as a sheet's head names it: round robin's turns
-/// of a pair under a route's rule.
 pub const POLICY: &str = "ruled-pair-turns";
 
 const MODEL: &str = "m";
 
-/// The preset each side of a row replays under.
 const PRESET: &str = "round_robin";
 
-/// The encoders that stand beside a row's two lists on the encode roads.
 const ENCODERS: usize = 2;
 
-/// One request of a round: it states no rule, or a rule that refuses the
-/// workers at these places and no other: the prefills', then the decodes'.
 #[derive(Debug, Deserialize)]
 struct Asked {
     refused: Option<[Vec<usize>; 2]>,
@@ -60,18 +31,11 @@ struct Asked {
 #[derive(Debug, Deserialize)]
 pub struct Row {
     name: String,
-    /// Each pool's size: the prefills', then the decodes'.
     workers: [usize; 2],
-    /// The places of the workers that are not ready, a pool each.
     down: Option<[Vec<usize>; 2]>,
     round: Vec<Asked>,
-    /// How many rounds the row places.
     rounds: usize,
-    /// The pairs the recorded first rounds went to, a round a line: the
-    /// prefill's place, then the decode's.
     first: Vec<Vec<[usize; 2]>>,
-    /// Of each request of the round, how many rounds each worker of each
-    /// pool took.
     shares: Vec<[Vec<usize>; 2]>,
 }
 
@@ -80,15 +44,12 @@ struct Sheet {
     rows: Vec<Row>,
 }
 
-/// How a row's request is stated: as a pair, or as an encode request with
-/// no item or with one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Road {
     Pair,
     Encode { item: bool },
 }
 
-/// The roads a row replays on, each by its name.
 const ROADS: [(&str, Road); 3] = [
     ("a pair", Road::Pair),
     (
@@ -101,7 +62,6 @@ const ROADS: [(&str, Road); 3] = [
     ),
 ];
 
-/// An admission that admits every worker: a row holds nothing.
 #[derive(Debug)]
 struct Open;
 
@@ -115,8 +75,6 @@ impl PairAdmission for Open {
     }
 }
 
-/// A fresh engine that stands, as a host's does, under the presets of
-/// `road`.
 fn engine(road: Road) -> Result<&'static InProcess, String> {
     let presets = match road {
         Road::Pair => PolicySpec::pair_presets(PRESET, PRESET),
@@ -128,8 +86,6 @@ fn engine(road: Road) -> Result<&'static InProcess, String> {
     Ok(Box::leak(Box::new(InProcess::new(applied))))
 }
 
-/// The worker object at `place` of a row's list `side`, ready unless the
-/// row says that it is down.
 fn object(side: &str, place: usize, role: WorkerType, down: bool) -> Arc<dyn Worker> {
     let built = <BasicWorkerBuilder>::new(format!("http://{side}-{place}:8000"))
         .worker_type(role)
@@ -147,8 +103,6 @@ fn object(side: &str, place: usize, role: WorkerType, down: bool) -> Arc<dyn Wor
     Arc::new(object)
 }
 
-/// The turns of the requests of a round that `set` names, a bit a request,
-/// on the pool `side`, in the order they were placed.
 fn turns_of(rounds: &[Vec<[usize; 2]>], set: usize, side: usize) -> Vec<usize> {
     let named = |round: &Vec<[usize; 2]>| {
         let of_set = |(request, _): &(usize, &[usize; 2])| set & (1 << request) != 0;
@@ -158,10 +112,6 @@ fn turns_of(rounds: &[Vec<[usize; 2]>], set: usize, side: usize) -> Vec<usize> {
     rounds.iter().flat_map(named).collect()
 }
 
-/// The rotation `turns` go round, where they go round one: its workers,
-/// each once, in the order of their turns, where every later turn repeats
-/// them and the turns go round at least twice. `None` for turns that go
-/// round no one rotation.
 fn rotation(turns: &[usize]) -> Option<&[usize]> {
     let first = turns.first()?;
     let len = 1 + turns.iter().skip(1).position(|place| place == first)?;
@@ -172,9 +122,7 @@ fn rotation(turns: &[usize]) -> Option<&[usize]> {
 }
 
 impl Row {
-    /// Every round of the row on fresh lists under `engine`, stated as
-    /// `road` says: the pair each request went to. A placement is let go
-    /// unsent, so the next request meets the lists as the row states them.
+    /// A placement is let go unsent, so the next request meets the lists as the row states them.
     fn placed(
         &self,
         engine: &'static InProcess,
@@ -197,7 +145,6 @@ impl Row {
             ListCell::default(),
             ListCell::default(),
         ];
-        // Every prefill pairs with every decode.
         let all: Vec<u32> = (0..).take(decodes.len()).collect();
         let classes = PartnerClasses::number(decodes.len(), prefills.iter().map(|_| &all[..]));
         let pair = PairLists::of(
@@ -206,8 +153,6 @@ impl Row {
             &classes,
             &Open,
         );
-        // One encode class: every encoder hands to every prefill, at a
-        // rendezvous.
         let mut plain = EncoderFacts::default();
         plain.class = 1;
         plain.handoff = EncodeHandoff::Rendezvous;
@@ -265,8 +210,6 @@ impl Row {
             .collect()
     }
 
-    /// What separates the pairs placed `here` from the recorded ones, and
-    /// `None` where nothing does.
     fn differs(&self, here: &[Vec<[usize; 2]>]) -> Option<String> {
         let none = || [vec![0; self.workers[0]], vec![0; self.workers[1]]];
         let mut shares: Vec<[Vec<usize>; 2]> = self.round.iter().map(|_| none()).collect();
@@ -281,8 +224,6 @@ impl Row {
             let recorded = &self.shares;
             return Some(format!("recorded shares {recorded:?}, replayed {shares:?}"));
         }
-        // Every set of the round's requests, a bit a request, a pool at a
-        // time.
         let sets = (1..1_usize << self.round.len()).flat_map(|set| [(set, 0), (set, 1)]);
         sets.into_iter().find_map(|(set, side)| {
             let recorded = turns_of(&self.first, set, side);
@@ -301,8 +242,6 @@ impl Row {
     }
 }
 
-/// The rows of a sheet replayed on the three roads: how many, and what did
-/// not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     let sheet: Sheet = match serde_json::from_str(text) {
         Ok(sheet) => sheet,
@@ -328,7 +267,6 @@ pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     (sheet.rows.len(), defects)
 }
 
-/// The recorded sheet, whole: its rows are few.
 pub const INLINE: &str = r#"{
   "recorded_from": "943e7a38df052f1df4334169003746235338cc14",
   "policy": "ruled-pair-turns",

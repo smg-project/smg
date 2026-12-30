@@ -22,7 +22,6 @@ fn view_over(workers: Vec<Arc<dyn Worker>>) -> RegistryRlView {
     view_with(&RouterConfig::default(), workers)
 }
 
-/// A gRPC worker whose engine advertised a wildcard-bound control app.
 fn grpc_worker(url: &str) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -32,8 +31,6 @@ fn grpc_worker(url: &str) -> Arc<dyn Worker> {
     )
 }
 
-/// Control calls to an HTTP worker use the client the gateway negotiated
-/// for it (HTTP version, TLS identity, pool tuning), not a second one.
 #[test]
 fn http_worker_controls_itself_with_its_negotiated_client() {
     let client = Arc::new(http_client());
@@ -105,11 +102,6 @@ fn grpc_worker_with_a_blank_label_has_no_control_endpoint() {
     assert!(info.control_url.is_none());
 }
 
-/// A TokenSpeed engine on the direct ZMQ lane is controlled over its own
-/// connection (one still handshaking is taken at its word; a connected one
-/// that declared no control reply is not, which needs a live handshake to
-/// show: the adapter's own test covers that refusal); another runtime's
-/// ZMQ worker and a gRPC worker are not.
 #[test]
 fn a_tokenspeed_zmq_worker_is_controlled_over_its_engine_connection() {
     let zmq = |url: &str, runtime: RuntimeType| -> Arc<dyn Worker> {
@@ -147,9 +139,6 @@ fn control_clients_are_shared_across_workers_with_the_same_pool_config() {
     assert!(Arc::ptr_eq(a, b));
 }
 
-/// The gateway cache holds only weak handles and a gRPC worker holds
-/// none, so the view keeps the strong one: a client is built once, not
-/// on every discovery or control call.
 #[test]
 fn the_view_holds_the_control_client_between_calls() {
     let view = view_over(vec![grpc_worker("grpc://a:1")]);
@@ -173,10 +162,6 @@ fn the_view_holds_the_control_client_between_calls() {
     );
 }
 
-/// A gateway whose TLS settings cannot produce a client is the worker's
-/// problem to report, not a silent `None`: the error rides on the info
-/// and ends up in the 422. (An unparsable client identity fails the
-/// build eagerly; CA bundles are only read when a connection is made.)
 #[test]
 fn a_failed_client_build_is_reported_on_the_worker() {
     let config = RouterConfig {
@@ -228,11 +213,9 @@ fn stale_pool_tls_policy_invalidates_rl_control_client() {
     );
     let view = view_over(vec![worker]);
 
-    // Current policy yields the worker's initialized HTTP client.
     let current = view.list().pop().expect("registered");
     assert!(current.control_client.is_ok());
 
-    // Rotating or removing the policy immediately invalidates RL control calls.
     tls_registry.replace(HashMap::from([(pool, policy_v2)]));
     let rotated = view.list().pop().expect("registered");
     let err = rotated
@@ -272,7 +255,6 @@ async fn queued_rl_fanout_rechecks_pool_tls_guard_at_concurrency_slot_admission(
         HashSet::from([pool_a.clone(), pool_b.clone()]),
     );
 
-    // Server A rotates pool_b to TLS while handling target 1's request.
     let reg_for_a = Arc::clone(&tls_registry);
     let pool_b_for_a = pool_b.clone();
     let pool_a_for_a = pool_a.clone();
@@ -285,8 +267,6 @@ async fn queued_rl_fanout_rechecks_pool_tls_guard_at_concurrency_slot_admission(
             let pool_a = pool_a_for_a.clone();
             let pool_b = pool_b_for_a.clone();
             async move {
-                // Switch pool_b to TLS while target 2 is waiting for the single
-                // fanout concurrency slot.
                 let tls_b = Arc::new(BackendTlsPolicyConfig {
                     ca_certificates: vec![b"ca-b".to_vec()],
                     sni_hostname: Some("pool-b.ml.svc".to_string()),
@@ -305,7 +285,6 @@ async fn queued_rl_fanout_rechecks_pool_tls_guard_at_concurrency_slot_admission(
         let _ = axum::serve(listener_a, app_a).await;
     });
 
-    // Server B must receive ZERO requests once pool_b switches to TLS.
     let hits_b = Arc::new(AtomicUsize::new(0));
     let hits_b_srv = Arc::clone(&hits_b);
     let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -538,9 +517,6 @@ fn grpc_pool_worker_rl_control_client_fails_closed_when_pool_tls_guard_turns_sta
     let view = view_over(vec![worker]);
     assert!(view.list()[0].control_client.is_ok());
 
-    // Once the pool switches to TLS (or leaves plaintext), the gRPC worker's
-    // HTTP control client must fail closed instead of sending bearer keys over
-    // plaintext HTTP.
     let tls_policy = Arc::new(BackendTlsPolicyConfig {
         ca_certificates: vec![b"ca-v1".to_vec()],
         sni_hostname: Some("grpc-pool.ml.svc".to_string()),
@@ -575,7 +551,6 @@ async fn queued_rl_fanout_rejects_worker_whose_labels_or_control_url_changed() {
     ));
     let view = Arc::new(RegistryRlView::new(Arc::clone(&registry), cache));
 
-    // Redirect target that must NEVER receive a request when target B is mutated.
     let redirect_hits = Arc::new(AtomicUsize::new(0));
     let redirect_hits_srv = Arc::clone(&redirect_hits);
     let redirect_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -612,8 +587,6 @@ async fn queued_rl_fanout_rejects_worker_whose_labels_or_control_url_changed() {
     );
     let b_id = registry.register(worker_b).unwrap();
 
-    // Server A replaces worker B in-place with a different role and control_url
-    // while target B waits for the single fan-out concurrency slot.
     let reg_for_a = Arc::clone(&registry);
     let b_id_for_a = b_id.clone();
     let b_url_for_a = worker_b_url.clone();
@@ -716,8 +689,6 @@ async fn queued_rl_fanout_rejects_worker_whose_health_status_changed_to_draining
     ));
     let view = Arc::new(RegistryRlView::new(Arc::clone(&registry), cache));
 
-    // Server B must receive ZERO requests once worker B transitions to Draining
-    // under a `health=ready` selector.
     let hits_b = Arc::new(AtomicUsize::new(0));
     let hits_b_srv = Arc::clone(&hits_b);
     let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -748,8 +719,6 @@ async fn queued_rl_fanout_rejects_worker_whose_health_status_changed_to_draining
     worker_b.set_status(WorkerStatus::Ready);
     registry.register(Arc::clone(&worker_b)).unwrap();
 
-    // Server A flips only worker B's health status from Ready -> Draining while
-    // target B waits behind fanout_concurrency = 1.
     let worker_b_for_a = Arc::clone(&worker_b);
     let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr_a = listener_a.local_addr().unwrap();
@@ -873,8 +842,6 @@ async fn queued_rl_fanout_allows_health_transition_when_selector_still_matches()
     worker_b.set_status(WorkerStatus::NotReady);
     registry.register(Arc::clone(&worker_b)).unwrap();
 
-    // Server A moves worker B from NotReady -> Ready while queued behind
-    // fanout_concurrency = 1; an `engine=sglang` selector still matches.
     let worker_b_for_a = Arc::clone(&worker_b);
     let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr_a = listener_a.local_addr().unwrap();
@@ -963,7 +930,6 @@ fn grpc_control_client_recovers_from_startup_error_after_tls_reload() {
         .expect_err("invalid startup identity produces error");
     assert!(err.contains("client identity"), "{err}");
 
-    // Once TLS reloads with valid material, the stored error is retried.
     assert!(
         cache.reload_tls(None, Vec::new()).expect("valid reload"),
         "reload clears broken client identity"

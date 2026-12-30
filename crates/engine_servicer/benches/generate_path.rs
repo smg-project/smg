@@ -54,7 +54,8 @@ use engine_servicer::{
 use engine_zmq_client::{
     codec::{decode_msgpack, encode_msgpack},
     mock_engine::{
-        connect_to_frontend, default_ready_response, EngineInbound, MockEngine, MockEngineInput,
+        connect_to_frontend, default_ready_response, sglang_ready_response, EngineInbound,
+        MockEngine, MockEngineInput,
     },
     protocol::{
         handshake::EngineCoreReadyResponse,
@@ -97,8 +98,6 @@ enum Wire {
 }
 
 impl Wire {
-    /// `GENERATE_PATH_WIRE`, vllm by default; an unknown name fails the run
-    /// by name, as every misconfigured piece of this bed does.
     fn from_env() -> Self {
         match std::env::var("GENERATE_PATH_WIRE").as_deref() {
             Err(_) | Ok("vllm") => Self::Vllm,
@@ -122,7 +121,8 @@ impl Wire {
 
     /// The handshake the mock engine answers with: the shim of the
     /// TensorRT-LLM wire declares the field order of the two structs it
-    /// decodes, the others take the default.
+    /// decodes, the SGLang plugin reports its release, the others take the
+    /// default.
     fn ready_response(self) -> EngineCoreReadyResponse {
         match self {
             Self::Trtllm => {
@@ -139,9 +139,125 @@ impl Wire {
                     ..default_ready_response()
                 }
             }
-            _ => default_ready_response(),
+            Self::Sglang => sglang_ready_response(),
+            // A release before the stop-id cap: the shell's `VLLM_MAX_STOP_TOKEN_IDS` is not read.
+            Self::Vllm => EngineCoreReadyResponse {
+                vllm_version: "0.33.0".to_string(),
+                ..default_ready_response()
+            },
+            Self::TokenSpeed => default_ready_response(),
         }
     }
+}
+
+/// `GENERATE_PATH_VLLM_STATS=none|local|connector`: the vLLM mock sends vLLM's whole stats map
+/// with every step, with its local cache record or a KV connector's too (none by default).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VllmStats {
+    None,
+    Local,
+    Connector,
+}
+
+impl VllmStats {
+    fn from_env() -> Self {
+        match std::env::var("GENERATE_PATH_VLLM_STATS").as_deref() {
+            Err(_) | Ok("none") => Self::None,
+            Ok("local") => Self::Local,
+            Ok("connector") => Self::Connector,
+            Ok(other) => {
+                panic!("generate_path: GENERATE_PATH_VLLM_STATS={other}: none, local or connector")
+            }
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Local => "local",
+            Self::Connector => "connector",
+        }
+    }
+
+    /// The maps for a step that admits a request and for one that does not, key for key as vLLM
+    /// 0.35's `MsgpackEncoder` writes them: 16 hits local, and 16 from host and 8 from disk.
+    fn maps(self) -> Option<StatsMaps> {
+        use rmpv::Value;
+        let record = |requests: u64, queries: u64, hits: u64, by_source: &[(&str, u64)]| {
+            Value::Map(vec![
+                ("reset".into(), false.into()),
+                ("requests".into(), requests.into()),
+                ("queries".into(), queries.into()),
+                ("hits".into(), hits.into()),
+                ("preempted_requests".into(), 0.into()),
+                ("preempted_queries".into(), 0.into()),
+                ("preempted_hits".into(), 0.into()),
+                (
+                    "hits_by_source".into(),
+                    Value::Map(
+                        by_source
+                            .iter()
+                            .map(|(source, tokens)| ((*source).into(), (*tokens).into()))
+                            .collect(),
+                    ),
+                ),
+            ])
+        };
+        let map = |admits: bool| {
+            let local = if admits {
+                record(1, 48, 16, &[])
+            } else {
+                record(0, 0, 0, &[])
+            };
+            let connector = match (self, admits) {
+                (Self::Connector, true) => record(1, 32, 24, &[("host", 16), ("disk", 8)]),
+                (Self::Connector, false) => record(0, 0, 0, &[]),
+                _ => Value::Nil,
+            };
+            let map = Value::Map(vec![
+                ("num_running_reqs".into(), 1.into()),
+                ("num_waiting_reqs".into(), 0.into()),
+                ("num_skipped_waiting_reqs".into(), 0.into()),
+                ("num_preempted_reqs".into(), 0.into()),
+                ("num_kv_fetch_reqs_by_stage".into(), Value::Map(Vec::new())),
+                ("step_counter".into(), 0.into()),
+                ("current_wave".into(), 0.into()),
+                ("kv_cache_usage".into(), Value::F64(0.25)),
+                ("iteration_records".into(), Value::Array(Vec::new())),
+                ("queued_workload".into(), Value::Nil),
+                ("prefix_cache_stats".into(), local),
+                ("connector_prefix_cache_stats".into(), connector),
+                ("kv_cache_eviction_events".into(), Value::Array(Vec::new())),
+                ("spec_decoding_stats".into(), Value::Nil),
+                ("kv_connector_stats".into(), Value::Nil),
+                ("ec_connector_stats".into(), Value::Nil),
+                ("waiting_lora_adapters".into(), Value::Map(Vec::new())),
+                ("running_lora_adapters".into(), Value::Map(Vec::new())),
+                ("cudagraph_stats".into(), Value::Nil),
+                ("perf_stats".into(), Value::Nil),
+            ]);
+            let mut encoded = Vec::new();
+            rmpv::encode::write_value(&mut encoded, &map).expect("the stats map encodes");
+            encoded
+        };
+        (self != Self::None).then(|| StatsMaps {
+            admits: map(true),
+            steps: map(false),
+        })
+    }
+}
+
+struct StatsMaps {
+    admits: Vec<u8>,
+    steps: Vec<u8>,
+}
+
+/// `encoded` with `stats` in its nil stats slot, found from the end: the timestamp (an f64), the
+/// utility output, the finished requests (`finished` bytes as written) and the two wave fields.
+fn with_stats(encoded: &[u8], stats: &[u8], finished: usize) -> Vec<u8> {
+    let slot = encoded.len() - (9 + 1 + finished + 1 + 1) - 1;
+    assert_eq!(encoded[slot], 0xc0, "the envelope's stats slot is nil");
+    [&encoded[..slot], stats, &encoded[slot + 1..]].concat()
 }
 
 const DEFAULT_TOKENS: u32 = 64;
@@ -182,7 +298,7 @@ fn streams_per_loop() -> Vec<u64> {
 /// (`tokens` tokens each, a `length` finish on the last). A reader task takes
 /// the adds off the socket, so the stepper never waits for one while requests
 /// run.
-async fn answer_adds(wire: Wire, engine: MockEngine, tokens: u32) {
+async fn answer_adds(wire: Wire, engine: MockEngine, tokens: u32, stats: Option<StatsMaps>) {
     let (mut input, mut output) = engine.split();
     let (adds, mut added) = mpsc::unbounded_channel::<String>();
     #[expect(
@@ -226,7 +342,7 @@ async fn answer_adds(wire: Wire, engine: MockEngine, tokens: u32) {
             *sent += 1;
         }
         if output
-            .send_frames(step_frames(wire, &running, tokens))
+            .send_frames(step_frames(wire, &running, tokens, stats.as_ref()))
             .await
             .is_err()
         {
@@ -236,8 +352,6 @@ async fn answer_adds(wire: Wire, engine: MockEngine, tokens: u32) {
     }
 }
 
-/// The request id of the next add on a msgpack wire (`None` on anything
-/// else: an abort, or a frame of another kind).
 async fn next_add_rid(wire: Wire, input: &mut MockEngineInput) -> Option<Option<String>> {
     let frames = input.recv_frames().await.ok()?;
     let type_frame = frames.first()?.as_ref();
@@ -278,7 +392,12 @@ async fn next_add_rid(wire: Wire, input: &mut MockEngineInput) -> Option<Option<
 /// One step's message in the wire's output shape: the token every running
 /// request got this step (its `sent`th), a `length` finish where it was the
 /// last of the `tokens`.
-fn step_frames(wire: Wire, running: &[(String, u32)], tokens: u32) -> Vec<Bytes> {
+fn step_frames(
+    wire: Wire,
+    running: &[(String, u32)],
+    tokens: u32,
+    stats: Option<&StatsMaps>,
+) -> Vec<Bytes> {
     let count = running.len();
     let rids: Vec<String> = running.iter().map(|(rid, _)| rid.clone()).collect();
     let output_ids: Vec<Vec<u32>> = running.iter().map(|(_, sent)| vec![sent + 9]).collect();
@@ -300,7 +419,13 @@ fn step_frames(wire: Wire, running: &[(String, u32)], tokens: u32) -> Vec<Bytes>
                 .filter(|(_, sent)| *sent == tokens)
                 .map(|(rid, _)| rid.clone())
                 .collect();
-            encode_msgpack(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+            // Only a stats map needs the set's written length.
+            let finished_len = if stats.is_none() || finished.is_empty() {
+                1
+            } else {
+                encode_msgpack(&finished).expect("a set encodes").len()
+            };
+            let encoded = encode_msgpack(&EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
                 engine_index: 0,
                 outputs: running
                     .iter()
@@ -313,7 +438,18 @@ fn step_frames(wire: Wire, running: &[(String, u32)], tokens: u32) -> Vec<Bytes>
                     .collect(),
                 finished_requests: (!finished.is_empty()).then_some(finished),
                 ..Default::default()
-            }))
+            }));
+            match (encoded, stats) {
+                (Ok(encoded), Some(stats)) => {
+                    let map = if running.iter().any(|(_, sent)| *sent == 1) {
+                        &stats.admits
+                    } else {
+                        &stats.steps
+                    };
+                    Ok(with_stats(&encoded, map, finished_len))
+                }
+                (encoded, _) => encoded,
+            }
         }
         Wire::Sglang | Wire::Trtllm => encode_msgpack(&BatchTokenIDSlimOutput {
             rids: rids.into_iter().map(Into::into).collect(),
@@ -354,7 +490,6 @@ fn step_frames(wire: Wire, running: &[(String, u32)], tokens: u32) -> Vec<Bytes>
     vec![Bytes::from(encoded.expect("a step encodes"))]
 }
 
-/// The wire's running servicer.
 enum Server {
     Vllm(VllmServicerServer),
     Sglang(SglangServicerServer),
@@ -485,7 +620,6 @@ impl Server {
     }
 }
 
-/// The wire's gRPC client, driving one streamed request at a time.
 #[derive(Clone)]
 enum Client {
     Vllm(VllmEngineClient<Channel>),
@@ -504,8 +638,6 @@ impl Client {
         }
     }
 
-    /// One streamed request of `max_tokens` tokens under `request_id`, read
-    /// to its end; returns the tokens received in chunks.
     async fn request(&mut self, request_id: String, max_tokens: u32) -> u32 {
         let input_ids = vec![1, 2, 3];
         let mut tokens = 0;
@@ -639,7 +771,7 @@ struct Bed {
 }
 
 impl Bed {
-    async fn start(wire: Wire, tokens: u32, metrics: bool) -> Self {
+    async fn start(wire: Wire, tokens: u32, metrics: bool, stats: VllmStats) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let handshake = format!("ipc://{}", dir.path().join("handshake").display());
         let servicer = ServicerConfig {
@@ -667,7 +799,7 @@ impl Bed {
             clippy::disallowed_methods,
             reason = "the mock engine answers until the bench's runtime drops"
         )]
-        let _mock = tokio::spawn(answer_adds(wire, engine, tokens));
+        let _mock = tokio::spawn(answer_adds(wire, engine, tokens, stats.maps()));
         let channel = Channel::from_shared(format!("http://{}", server.address()))
             .unwrap()
             .connect()
@@ -683,9 +815,6 @@ impl Bed {
         }
     }
 
-    /// `streams` streamed requests at once, each read to its end; returns
-    /// the tokens received over all of them, every token every stream was
-    /// due: a step whose outputs did not all reach their streams fails here.
     async fn requests(&self, streams: u64) -> u32 {
         let first = self.sent.fetch_add(streams, Ordering::Relaxed) + 1;
         let received: u32 = join_all((first..first + streams).map(|id| self.request(id)))
@@ -700,8 +829,6 @@ impl Bed {
         received
     }
 
-    /// One streamed request under `id`, read to its end; returns the tokens
-    /// received.
     async fn request(&self, id: u64) -> u32 {
         self.client
             .clone()
@@ -724,25 +851,20 @@ impl Bed {
     }
 }
 
-/// The process's resident set in kB (`VmRSS` of `/proc/self/status`), where
-/// the platform has it.
 fn resident_kb() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
     line.split_whitespace().nth(1)?.parse().ok()
 }
 
-/// The counter-based run: `GENERATE_PATH_REQUESTS` requests in a closed
-/// loop of rounds of the first `GENERATE_PATH_STREAMS` entry at once, the
-/// wall time, the scrape times and the resident set after the first thousand
-/// requests and at the end printed.
 fn counted_run(runtime: &tokio::runtime::Runtime, requests: u64) {
     let tokens = tokens_per_request();
     let metrics = metrics_on();
     let streams = streams_per_loop()[0];
     let scrape_every = env_u64("GENERATE_PATH_SCRAPE_EVERY").unwrap_or(0);
     let wire = Wire::from_env();
-    let bed = runtime.block_on(Bed::start(wire, tokens, metrics));
+    let stats = VllmStats::from_env();
+    let bed = runtime.block_on(Bed::start(wire, tokens, metrics, stats));
     let started = Instant::now();
     let mut received = 0u64;
     let mut scrapes = Vec::new();
@@ -773,8 +895,9 @@ fn counted_run(runtime: &tokio::runtime::Runtime, requests: u64) {
     }
     eprintln!(
         "generate_path: {requests} requests x {tokens} tokens, {streams} at once, on the {} wire, \
-         metrics {}: {received} tokens in {:.3} s ({:.1} us per request)",
+         stats {}, metrics {}: {received} tokens in {:.3} s ({:.1} us per request)",
         bed.wire.name(),
+        stats.name(),
         if metrics { "on" } else { "off" },
         elapsed.as_secs_f64(),
         elapsed.as_secs_f64() * 1e6 / requests as f64
@@ -793,10 +916,8 @@ fn counted_run(runtime: &tokio::runtime::Runtime, requests: u64) {
     bed.server.stop(Duration::from_secs(5));
 }
 
-/// A panic anywhere in the bed ends the run with a non-zero exit. The mock
-/// engine answers from a detached task, where Tokio catches a panic and the
-/// client would keep waiting on a stream nobody answers; Cargo ignores
-/// `panic = "abort"` for a bench profile, so the hook does it.
+/// A panic hook exits non-zero because the mock engine answers from a detached task where Tokio
+/// catches panics, and Cargo ignores `panic = "abort"` for a bench profile.
 #[expect(
     clippy::disallowed_methods,
     reason = "a bench whose bed broke ends with a non-zero exit instead of hanging"
@@ -822,16 +943,18 @@ fn bench_generate_path(c: &mut Criterion) {
     let tokens = tokens_per_request();
     let metrics = metrics_on();
     let wire = Wire::from_env();
-    let bed = runtime.block_on(Bed::start(wire, tokens, metrics));
+    let stats = VllmStats::from_env();
+    let bed = runtime.block_on(Bed::start(wire, tokens, metrics, stats));
     let mut group = c.benchmark_group("generate_path");
     // Every row names its stream count. The mock answers in steps since the
     // rows of several streams came, so the one-stream row is a new series
     // too: `request_<tokens>_tokens_metrics_<label>` ended with the mock that
     // pushed from one task. The vLLM rows carry no wire suffix, the other
     // wires' rows carry theirs.
-    let suffix = match wire {
-        Wire::Vllm => String::new(),
-        other => format!("_{}", other.name()),
+    let suffix = match (wire, stats) {
+        (Wire::Vllm, VllmStats::None) => String::new(),
+        (Wire::Vllm, stats) => format!("_stats_{}", stats.name()),
+        (other, _) => format!("_{}", other.name()),
     };
     let metrics_label = if metrics { "on" } else { "off" };
     for streams in streams_per_loop() {

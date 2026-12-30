@@ -17,11 +17,8 @@ fn test_default_policy() {
 
 #[test]
 fn a_tool_listed_with_a_title_alone_keeps_the_default_decision() {
-    // The engine reads the entry's approval set, which a listing does not
-    // fill: a tool whose server declared no behaviour hint (a title alone)
-    // gets the default decision, not the refusal the spec's default for an
-    // absent destructive hint would mean. `from_yaml_config` registers no
-    // rule either, so this is the decision without an explicit policy.
+    // The engine reads the entry's approval set, which a listing does not fill, so a title-only
+    // tool gets the default decision, not the refusal an absent destructive hint would mean.
     use rmcp::model::{Tool, ToolAnnotations as RmcpToolAnnotations};
 
     let mut tool = Tool::new(

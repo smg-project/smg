@@ -1,7 +1,5 @@
-//! Match `tracing_appender`'s lossy queue limit without reserving 128,000 slots per idle sink.
-//! The unbounded std channel allocates and releases blocks of 31 slots as the queue grows and
-//! drains. Writer clones share the limit and drop count. Writes never wait for the sink.
-//! A full queue drops and counts the line. The sink writes whole lines and flushes on empty.
+//! Matches `tracing_appender`'s lossy queue limit without reserving 128,000 slots per idle sink; a
+//! full queue drops and counts the line.
 
 use std::{
     io::{self, Write},
@@ -46,16 +44,14 @@ struct Counts {
 pub(super) struct LossyWriter {
     lines: Sender<Msg>,
     counts: Arc<Counts>,
-    /// [`LINE_BOUND`], smaller in the unit cases.
     bound: usize,
 }
 
 #[derive(Clone)]
 pub(super) struct DroppedLines(Arc<Counts>);
 
-/// Match `tracing_appender`'s shutdown waits. After queuing shutdown, drop waits up to
-/// `SHUTDOWN_WAIT` for the writer to drain and flush earlier lines. If the queue stays full
-/// for `SLOT_WAIT`, drop prints the library diagnostic and returns without sending shutdown.
+/// If the queue stays full for `SLOT_WAIT`, drop prints the library diagnostic and returns without
+/// sending shutdown.
 pub(super) struct WriterGuard {
     lines: Sender<Msg>,
     ended: Receiver<()>,
@@ -63,11 +59,6 @@ pub(super) struct WriterGuard {
     bound: usize,
 }
 
-/// Run `sink` on `thread_name` with room for [`LINE_BOUND`] queued lines.
-///
-/// # Panics
-///
-/// Where the OS refuses the thread, as `tracing_appender`'s writer does.
 pub(super) fn lossy<W: Write + Send + 'static>(
     sink: W,
     thread_name: &str,

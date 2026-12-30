@@ -1,0 +1,28 @@
+shows: Under random over not-overloaded the gRPC worker whose pushed report states it overloaded takes none of thirty requests, and the two others share them.
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+  - name: c
+    wire: grpc
+
+script:
+  # Eight waiting requests reach the spec's load limit.
+  - state_load: { worker: a, load: { num_waiting_reqs: 8 } }
+  - until:
+      report_read: { worker: a, waiting: 8 }
+  # Decisions read a report a moment after the worker list shows it.
+  - wait: { ms: 200 }
+  - send: { as: draws, count: 30 }
+
+expect:
+  # Drawn among three, `a` would take a third. Either other worker misses
+  # all thirty draws with a chance near one in a billion.
+  - answers: { of: draws, status: 200, worker: { b: { min: 1 }, c: { min: 1 } } }
+  - received: { a: 0, b: { min: 1 }, c: { min: 1 } }
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: draw }
+      is: 30

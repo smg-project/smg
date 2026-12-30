@@ -1,13 +1,3 @@
-//! The protection, retry and breaker-transition families are on the first
-//! scrape, at zero, before any request, retry or breaker trip.
-//!
-//! Drives the recorder `start_prometheus` installs and the same baseline call
-//! the gateway makes right after it, and reads the families the way a scrape
-//! does, through the metrics HTTP server (the per-worker series render there,
-//! not in the exporter's handle). This file is its own test binary (process),
-//! so installing the global Prometheus recorder here does not collide with
-//! other suites.
-
 use std::sync::Arc;
 
 use smg::{
@@ -20,8 +10,6 @@ use smg::{
 };
 use smg_test_harness::test_app::scrape;
 
-/// The rendered sample of `family` whose label set contains every pair in
-/// `labels`, as `(line, value)`.
 fn sample<'a>(body: &'a str, family: &str, labels: &[(&str, &str)]) -> Option<(&'a str, f64)> {
     let prefix = format!("{family}{{");
     let line = body.lines().find(|line| {
@@ -87,6 +75,14 @@ async fn protection_retry_and_breaker_families_start_at_zero() {
             vec![("worker_type", "prefill"), ("endpoint", "responses")],
         ),
         (
+            "smg_worker_retries_total",
+            vec![("worker_type", "regular"), ("endpoint", "embeddings")],
+        ),
+        (
+            "smg_worker_retries_exhausted_total",
+            vec![("worker_type", "regular"), ("endpoint", "classify")],
+        ),
+        (
             "smg_worker_retry_backoff_seconds_count",
             vec![("attempt", "1")],
         ),
@@ -96,8 +92,6 @@ async fn protection_retry_and_breaker_families_start_at_zero() {
         assert_eq!(value, 0.0, "{line}");
     }
 
-    // A breaker trips long after start-up; its transition counters still
-    // exist from the moment its worker registers.
     let worker = "grpc://worker-a:50051";
     let registry = WorkerRegistry::new();
     registry

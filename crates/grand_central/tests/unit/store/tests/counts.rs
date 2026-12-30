@@ -1,6 +1,3 @@
-//! When a worker leaves, its outstanding leases still release the counts they currently book.
-//! This host counts by id. A host with worker objects counts a new registration on its new object.
-
 use super::*;
 
 #[test]
@@ -77,7 +74,6 @@ fn a_members_count_is_its_own_whoever_leaves_or_joins_beside_it() {
     }
 }
 
-/// The booking survives the refresh that gives the worker its first model.
 #[test]
 fn a_lease_on_a_member_in_no_pool_books_its_count() {
     let store = hosted(MemoryStore::new());
@@ -117,7 +113,6 @@ fn a_lease_books_on_a_standby_behind_a_followed_refresh() {
         .expect("ready");
     let standby = hosted(MemoryStore::new());
     assert!(standby.restore_from(leader.checkpoint()));
-    // The leader gives the member its first model and the standby follows.
     let unjournaled = Position::default();
     let refresh = leader.upsert(facts("http://b:1", 1));
     let row = leader.row(owed);
@@ -156,7 +151,6 @@ fn the_leases_of_a_member_that_left_end_on_the_count_they_booked() {
     assert_eq!(in_flight(&store), stand(0));
 }
 
-/// Listing the same lease twice on a restore page must leave just one booking.
 #[test]
 fn a_record_filed_over_one_on_file_gives_the_firsts_count_back() {
     let store = hosted(MemoryStore::new());
@@ -239,7 +233,6 @@ fn a_dispatch_on_another_target_of_the_pick_moves_the_leases_count() {
     );
 }
 
-/// A repeat dispatch cannot change the first dispatch's timestamp, target or booking.
 #[test]
 fn a_second_dispatch_on_a_third_target_of_the_pick_moves_nothing() {
     let store = hosted(MemoryStore::new());
@@ -316,7 +309,6 @@ fn a_dispatch_on_another_rank_of_the_leases_worker_moves_the_index_alone() {
     assert_eq!(filed.target_at(1), Some((a, 3)), "the rank dispatched to");
 }
 
-/// The decode places and pair marks must both agree with the independent map at each check.
 #[test]
 fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_other() {
     let store = hosted(MemoryStore::new());
@@ -340,7 +332,6 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
             assert_eq!(pair, filed.get(id).copied(), "{door}: lease {id}");
         }
     };
-    // A mark alone cannot make a single into a pair.
     leases.issue(booking(gateway, 1, p, now)).expect("free");
     issue_pair(leases, pair(2, p, &[d0], now)).expect("free");
     issue_pair(leases, pair(3, p, &[d0, d1], now)).expect("free");
@@ -359,7 +350,6 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
         leases.get(gateway, LeaseId(2)).expect("on file").decode,
         Some(DecodeMark)
     );
-    // The mark and decode side stay together until the last side ends.
     assert!(leases.dispatched(gateway, LeaseId(2), on(Side::Prefill, 0), now));
     assert!(leases.dispatched(gateway, LeaseId(3), on(Side::Decode, 1), now));
     read("a side's dispatch", &filed);
@@ -381,7 +371,6 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
     assert!(leases.released(gateway, LeaseId(10), None, gone));
     filed.remove(&10);
     read("a pair's release whole", &filed);
-    // A dispatched decode keeps its pair on file when the prefill times out.
     issue_pair(leases, pair(5, p, &[d0], now)).expect("free");
     issue_pair(leases, pair(6, p, &[d0], now)).expect("free");
     assert!(leases.dispatched(gateway, LeaseId(6), on(Side::Decode, 0), now));
@@ -390,13 +379,11 @@ fn a_decode_side_is_on_file_for_each_record_that_carries_the_mark_and_for_no_oth
     leases.expire(now + Duration::from_secs(2));
     filed.retain(|id, _| *id == 6);
     read("the dispatch deadline", &filed);
-    // A frame applied through a hand, by whoever holds the turn next.
     let hand = Hand::new(gateway);
     store.hand(&hand, LeaseId(6), Said::Completed(done(Side::Decode)));
     store.hand_back(hand);
     filed.remove(&6);
     read("a handed frame", &filed);
-    // These restore pages carry records alone, so a listed record replaces the pair with a single.
     issue_pair(leases, pair(7, p, &[d0], now)).expect("free");
     issue_pair(leases, pair(8, p, &[d0], now)).expect("free");
     filed.extend([(7, true), (8, true)]);

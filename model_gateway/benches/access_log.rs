@@ -1,8 +1,3 @@
-//! The access log's cost per request: the `http_request` span and its lines
-//! under the JSON line format, written to a sink, for a unary response and
-//! for a streamed one, with the record's optional fields off (the default)
-//! and all of them on. The reference case runs the same handlers without the
-//! access-log layer, so the difference is the log's own cost.
 #![expect(clippy::unwrap_used, clippy::expect_used, reason = "a benchmark")]
 
 use std::{hint::black_box, io, net::SocketAddr};
@@ -35,7 +30,6 @@ const REPLY: &str = r#"{"id":"chatcmpl-bench","object":"chat.completion","create
 const FRAME: &[u8] = b"data: {\"id\":\"chatcmpl-bench\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n";
 const FRAMES: usize = 16;
 
-/// A unary answer, routed: the worker header the routers set.
 async fn chat(body: Bytes) -> Response {
     black_box(body.len());
     let mut response = (
@@ -51,7 +45,6 @@ async fn chat(body: Bytes) -> Response {
     response
 }
 
-/// A streamed answer of [`FRAMES`] SSE frames.
 async fn stream(body: Bytes) -> Response {
     black_box(body.len());
     let frames =
@@ -68,8 +61,6 @@ async fn stream(body: Bytes) -> Response {
     response
 }
 
-/// The serving path's inner layers (auth, tenant resolution) around the two
-/// handlers, with the access-log layer outside them when `fields` is set.
 fn app(fields: Option<AccessLogFields>) -> Router {
     let config = RouterConfig::new(
         RoutingMode::Regular {
@@ -106,8 +97,7 @@ fn request(path: &str) -> Request<Body> {
 }
 
 fn bench_access_log(c: &mut Criterion) {
-    // The gateway's JSON lines, into a sink: the formatting is measured, the
-    // write is not.
+    // Gateway's JSON lines go to a sink: the formatting is measured, the write is not.
     let layer = tracing_subscriber::fmt::layer()
         .with_ansi(false)
         .with_file(true)

@@ -1,12 +1,12 @@
-//! Paused-clock tests cover task startup, load handovers and upkeep.
-
 use std::{
+    cell::RefCell,
     collections::HashMap,
     future::Future,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -46,6 +46,21 @@ mod publication_order;
 
 pub(in crate::engine::in_process) const MODEL: &str = "model-a";
 
+thread_local! {
+    /// Runs once in `Loads::keep`, right before it borrows the feed's report.
+    static AT_THE_BORROW: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+pub(super) fn run_at_the_borrow() {
+    if let Some(step) = AT_THE_BORROW.with(RefCell::take) {
+        step();
+    }
+}
+
+fn at_the_borrow(step: impl FnOnce() + 'static) {
+    AT_THE_BORROW.with(|at| *at.borrow_mut() = Some(Box::new(step)));
+}
+
 fn preset(name: &str) -> Arc<InProcess> {
     Arc::new(InProcess::new(stock(name, 1)))
 }
@@ -78,7 +93,6 @@ pub(in crate::engine::in_process) fn reports(
         .collect()
 }
 
-/// Mark the initial snapshot seen to simulate a subscription that starts after publication.
 pub(in crate::engine::in_process) fn monitor(
     reports: &HashMap<String, WorkerLoadResponse>,
 ) -> (TestFeed, LoadReceiver) {
@@ -86,6 +100,7 @@ pub(in crate::engine::in_process) fn monitor(
     let feed = TestFeed::attached_to(|loads| channel = loads);
     feed.publish(reports);
     let mut channel = channel.expect("the feed's channel");
+    // As if subscribed after the publication: the task must read it when it takes the channel.
     channel.mark_unchanged();
     (feed, channel)
 }
@@ -95,7 +110,13 @@ pub(in crate::engine::in_process) fn publish_reports(
     reports: &HashMap<String, WorkerLoadResponse>,
 ) {
     let (_feed, mut channel) = monitor(reports);
-    engine.keep_loads(&mut None, &mut SignalCells::default(), Some(&mut channel));
+    let feed_gen = engine.loads.feed.lock().1;
+    engine.keep_loads(
+        &mut None,
+        &mut SignalCells::default(),
+        feed_gen,
+        Some(&mut channel),
+    );
 }
 
 pub(in crate::engine::in_process) struct Asks<'a> {
@@ -153,12 +174,10 @@ pub(in crate::engine::in_process) fn picked(engine: &InProcess, asks: &Asks<'_>)
     pick.targets.first().expect("a target").position
 }
 
-/// Lets the task take what stands ready for it: no second passes.
 pub(in crate::engine::in_process) async fn settle() {
     sleep(Duration::from_millis(1)).await;
 }
 
-/// A task spawned as a host spawns the engine's, past its first step.
 pub(in crate::engine::in_process) async fn spawned(
     task: impl Future<Output = ()> + Send + 'static,
 ) -> JoinHandle<()> {
@@ -177,7 +196,6 @@ pub(in crate::engine::in_process) async fn running(engine: &Arc<InProcess>) -> J
 }
 
 /// Between millisecond boundaries, even an immediately due tick waits on the timer.
-/// One yield lets the task run without reaching that tick.
 async fn polled_once(engine: &Arc<InProcess>) -> (JoinHandle<()>, Arc<AtomicU64>) {
     advance(Duration::from_micros(500)).await;
     let runs = Arc::new(AtomicU64::new(0));
@@ -223,7 +241,6 @@ async fn the_task_takes_the_load_channel_at_its_first_poll() {
     task.abort();
 }
 
-/// The engine has no channel snapshot until the task runs. It keeps the last when the monitor ends.
 #[tokio::test(start_paused = true)]
 async fn the_task_keeps_the_newest_snapshot_for_a_request_that_gives_none() {
     let engine = preset("least_load");
@@ -257,7 +274,6 @@ async fn the_task_keeps_the_newest_snapshot_for_a_request_that_gives_none() {
     task.abort();
 }
 
-/// The host can start the task first. The next upkeep takes the channel within a second.
 #[tokio::test(start_paused = true)]
 async fn the_task_finds_a_channel_handed_after_its_start() {
     let engine = preset("least_load");
@@ -274,7 +290,6 @@ async fn the_task_finds_a_channel_handed_after_its_start() {
     task.abort();
 }
 
-/// The host supplies each replacement monitor's channel. The next upkeep takes the latest one.
 #[tokio::test(start_paused = true)]
 async fn a_later_hand_over_replaces_the_channel() {
     let engine = preset("least_load");
@@ -316,7 +331,6 @@ async fn a_requests_own_snapshot_is_read_ahead_of_the_engines() {
     task.abort();
 }
 
-/// `random` reads neither reports nor named signals, and none of its stages keep reports.
 #[tokio::test(start_paused = true)]
 async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
     let engine = preset("random");
@@ -326,10 +340,10 @@ async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
     let newest = Arc::clone(&channel.borrow());
     engine.set_loads(channel);
     let task = running(&engine).await;
-    assert!(engine.loads.feed.lock().1.is_some(), "the channel is kept");
+    assert!(engine.loads.feed.lock().2.is_some(), "the channel is kept");
     let kept = engine.loads.newest.load_full();
     let kept = kept.expect("and its newest snapshot");
-    assert!(Arc::ptr_eq(&kept, &newest), "the one its host published");
+    assert!(Arc::ptr_eq(&kept.1, &newest), "the one its host published");
     for seed in 0..256 {
         let _ = picked(&engine, &asks(seed, &members, None));
     }
@@ -338,7 +352,6 @@ async fn an_engine_whose_document_reads_no_report_reads_no_snapshot() {
     task.abort();
 }
 
-/// A new spec can use the last snapshot the task kept, even before the next upkeep.
 #[tokio::test(start_paused = true)]
 async fn a_channel_handed_once_serves_each_document_put_in_force_later() {
     let engine = preset("random");
@@ -349,7 +362,6 @@ async fn a_channel_handed_once_serves_each_document_put_in_force_later() {
     let task = running(&engine).await;
     assert!(engine.loads.newest().is_some(), "kept under the first");
 
-    // The task keeps the latest snapshot even when the active spec ignores it.
     feed.publish(&reports(4, 3));
     settle().await;
 
@@ -421,7 +433,6 @@ fn rooms(workers: usize, roomy: usize) -> HashMap<String, WorkerLoadResponse> {
         .collect()
 }
 
-/// For named signals, read reports from the request's snapshot or, if absent, the task's latest.
 #[tokio::test(start_paused = true)]
 async fn an_engine_whose_document_reads_a_signal_keeps_the_channel() {
     let engine = by_signals_alone();
@@ -447,7 +458,6 @@ async fn an_engine_whose_document_reads_a_signal_keeps_the_channel() {
     task.abort();
 }
 
-/// The caller lends `InProcess::place` neither a snapshot nor signal cells.
 #[tokio::test(start_paused = true)]
 async fn a_request_placed_with_one_call_reads_the_signals_the_task_keeps() {
     let engine: &'static Arc<InProcess> = Box::leak(Box::new(by_signals_alone()));
@@ -501,8 +511,6 @@ async fn the_task_runs_the_upkeep_with_no_call_of_its_host() {
     drop(first);
     let sessions = engine.standing_spec().engine().sessions();
     assert_eq!(sessions.len(), 1);
-    // The preset sweeps once a minute. Pins expire at the first sweep at or after four idle
-    // hours, and the task removes them within a minute of that sweep.
     sleep(Duration::from_secs(14_000)).await;
     assert_eq!(sessions.len(), 1, "inside the idle time");
     sleep(Duration::from_secs(600)).await;
@@ -533,7 +541,6 @@ async fn a_panic_in_the_upkeep_is_counted_and_the_task_goes_on() {
     task.abort();
 }
 
-/// Host-driven upkeep and task upkeep share a panic counter separate from decision faults.
 #[cfg(debug_assertions)]
 #[test]
 fn a_panic_in_a_hosts_upkeep_is_counted_and_the_call_returns() {
@@ -563,7 +570,6 @@ fn a_panic_in_a_hosts_upkeep_is_counted_and_the_call_returns() {
     assert_eq!(engine.faults(), 0, "no decision panicked");
 }
 
-/// A snapshot read cannot be made to panic here. Check that `reported` calls `held` by inspection.
 #[test]
 fn a_panic_under_the_tasks_catch_is_counted_and_its_caller_goes_on() {
     let engine = preset("least_load");
@@ -578,7 +584,6 @@ fn a_panic_under_the_tasks_catch_is_counted_and_its_caller_goes_on() {
     assert_eq!(engine.faults(), 0, "no decision panicked");
 }
 
-/// Date the single catch-up run at execution time.
 #[tokio::test(start_paused = true)]
 async fn the_upkeep_runs_once_for_the_seconds_a_stall_missed() {
     let engine = preset("least_load");
@@ -629,4 +634,246 @@ async fn the_task_outlives_its_monitor_and_reads_the_next_one() {
         assert_eq!(place, 3, "seed {seed}: the monitor built afterwards");
     }
     task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn newest_if_returns_none_before_first_publication_and_when_unread() {
+    let engine = preset("power_of_two");
+    assert!(engine.loads.newest_if(true).is_none());
+    assert!(engine.loads.newest_if(false).is_none());
+    let (_feed, channel) = monitor(&reports(2, 0));
+    engine.set_loads(channel);
+    let task = running(&engine).await;
+    assert!(engine.loads.newest_if(false).is_none());
+    assert!(engine.loads.newest_if(true).is_some());
+    task.abort();
+}
+
+#[test]
+fn newest_if_sees_first_publication_once_newest_does() {
+    let (_feed, mut channel) = monitor(&reports(2, 0));
+    let slots: Vec<super::Loads> = (0..50_000).map(|_| super::Loads::default()).collect();
+    let current = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                let loads = &slots[current.load(Ordering::Acquire)];
+                if loads.newest().is_some() {
+                    assert!(
+                        loads.newest_if(true).is_some_and(|guard| guard.is_some()),
+                        "newest() exposed the first snapshot while newest_if(true) still returned None"
+                    );
+                }
+            }
+        });
+        for (i, loads) in slots.iter().enumerate() {
+            current.store(i, Ordering::Release);
+            loads.keep(0, Some(&mut channel), |_| {});
+        }
+        done.store(true, Ordering::Release);
+    });
+}
+
+#[test]
+fn keep_publishes_newest_before_seen_published() {
+    use smg_worker::load::state::published_loads;
+
+    struct ExitGuard<'a>(&'a AtomicBool);
+    impl Drop for ExitGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    const SLOTS: usize = 2_000;
+    const STEP_TIMEOUT: Duration = Duration::from_secs(5);
+    let (feed, mut channel) = monitor(&reports(2, 0));
+    let slots: Vec<super::Loads> = (0..SLOTS)
+        .map(|_| {
+            let loads = super::Loads::default();
+            loads.hand_over(channel.clone());
+            loads.keep(1, Some(&mut channel), |_| {});
+            loads
+        })
+        .collect();
+    feed.publish(&reports(2, 1));
+    let target_pub = published_loads();
+    let ready = AtomicUsize::new(0);
+    let reader_exited = AtomicBool::new(false);
+    let observations = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let _guard = ExitGuard(&reader_exited);
+            for (i, loads) in slots.iter().enumerate() {
+                ready.store(i + 1, Ordering::Release);
+                let deadline = Instant::now() + STEP_TIMEOUT;
+                let mut spins = 0u32;
+                loop {
+                    let seen = loads.seen_published();
+                    if seen >= target_pub && seen != super::UNSEEN {
+                        observations.fetch_add(1, Ordering::Relaxed);
+                        let kept = loads.newest();
+                        let waiting = kept
+                            .as_deref()
+                            .and_then(|k| k.1.report(&url(1)))
+                            .map(|(r, _)| r.total_waiting_uncached_tokens());
+                        assert_eq!(
+                            waiting,
+                            Some(0),
+                            "seen_published advanced before newest published the new snapshot"
+                        );
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for slot {i} seen_published acknowledgment"
+                    );
+                    spins = spins.wrapping_add(1);
+                    if spins.is_multiple_of(1024) {
+                        thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        });
+        for (i, loads) in slots.iter().enumerate() {
+            let deadline = Instant::now() + STEP_TIMEOUT;
+            let mut spins = 0u32;
+            while ready.load(Ordering::Acquire) <= i {
+                if reader_exited.load(Ordering::Acquire) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for reader on slot {i}"
+                );
+                spins = spins.wrapping_add(1);
+                if spins.is_multiple_of(1024) {
+                    thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+            loads.keep(1, Some(&mut channel), |_| {});
+        }
+    });
+    assert_eq!(
+        observations.load(Ordering::Relaxed),
+        SLOTS,
+        "reader must observe every slot's seen_published update"
+    );
+}
+
+#[test]
+fn a_feed_replaced_right_before_the_borrow_is_not_told() {
+    let (feed1, mut rx1) = monitor(&reports(2, 0));
+    let (_feed2, rx2) = monitor(&reports(2, 1));
+    let loads = Arc::new(super::Loads::default());
+    loads.hand_over(rx1.clone());
+    loads.keep(1, Some(&mut rx1), |_| {});
+    let kept = loads.kept().expect("the first feed's report is kept");
+
+    // Right before the borrow the feed is replaced, and the retired feed publishes once more.
+    let replaced = Arc::clone(&loads);
+    at_the_borrow(move || {
+        replaced.hand_over(rx2);
+        feed1.publish(&reports(2, 1));
+    });
+    let mut told = false;
+    loads.keep(1, Some(&mut rx1), |_| told = true);
+    assert!(!told, "a feed replaced before the borrow is not told");
+    assert!(
+        Arc::ptr_eq(&loads.kept().expect("a kept report"), &kept),
+        "the kept report stays the one of the first keep"
+    );
+    assert_eq!(loads.seen_published(), super::UNSEEN);
+}
+
+#[test]
+fn hand_over_invalidates_seen_published_and_blocks_stale_keep() {
+    let (feed1, mut rx1) = monitor(&reports(2, 0));
+    let (_feed2, mut rx2) = monitor(&reports(2, 1));
+    let (_feed3, rx3) = monitor(&reports(2, 0));
+    let loads = super::Loads::default();
+    loads.hand_over(rx1.clone());
+    assert_eq!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "hand_over must invalidate seen_published"
+    );
+    loads.keep(1, Some(&mut rx1), |_| {});
+    let seen_after_first = loads.seen_published();
+    assert_ne!(seen_after_first, super::UNSEEN);
+    assert_ne!(seen_after_first, 0);
+
+    loads.hand_over(rx2.clone());
+    assert_eq!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "second hand_over must reset seen_published to UNSEEN"
+    );
+
+    // Stale keep from feed_gen 1 must neither run tell nor clobber newest/seen_published, also
+    // when the retired feed has published since the hand-over.
+    feed1.publish(&reports(2, 1));
+    let mut stale_told = false;
+    loads.keep(1, Some(&mut rx1), |_| stale_told = true);
+    assert!(
+        !stale_told,
+        "stale feed_gen keep must not run its tell callback"
+    );
+    assert!(
+        !rx1.has_changed().expect("the retired feed is alive"),
+        "a stale keep must borrow the retired feed before its generation check"
+    );
+    assert_eq!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "stale feed_gen keep must not acknowledge seen_published"
+    );
+
+    // Spec reload (handed_again) bumps step token without bumping feed_gen.
+    loads.handed_again();
+    loads.keep(2, Some(&mut rx2), |_| {});
+    assert_ne!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "current feed_gen keep must commit after handed_again"
+    );
+    let waiting = loads
+        .newest()
+        .as_deref()
+        .and_then(|k| k.1.report(&url(1)))
+        .map(|(r, _)| r.total_waiting_uncached_tokens());
+    assert_eq!(waiting, Some(0), "newest must hold second feed's snapshot");
+
+    // Concurrent hand_over during tell must still be rejected by the final feed_gen check.
+    loads.keep(2, Some(&mut rx2), |_| {
+        loads.hand_over(rx3.clone());
+    });
+    assert_eq!(
+        loads.seen_published(),
+        super::UNSEEN,
+        "concurrent hand_over during tell must prevent keep from committing"
+    );
+
+    #[cfg(feature = "controller")]
+    {
+        let mut rx3 = rx3;
+        loads.clear_kept();
+        assert_eq!(loads.seen_published(), super::UNSEEN);
+        let mut cleared_told = false;
+        loads.keep(3, Some(&mut rx3), |_| cleared_told = true);
+        assert!(
+            !cleared_told,
+            "keep from cleared feed_gen must not run its tell callback"
+        );
+        assert_eq!(
+            loads.seen_published(),
+            super::UNSEEN,
+            "keep from cleared feed_gen must be ignored"
+        );
+    }
 }

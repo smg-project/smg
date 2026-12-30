@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, sync::mpsc};
 use super::*;
 #[cfg(unix)]
 use crate::document::operator::test_support::pipe_at;
-use crate::document::operator::test_support::Logged;
+use crate::{document::operator::test_support::Logged, tests::logs::subscribe};
 
 impl SpecStore {
     /// Allow time for another test's child process to release an inherited lock file at exec.
@@ -27,7 +27,6 @@ fn at(generation: u64, format: Format) -> Persisted {
     Persisted { generation, format }
 }
 
-/// The names in `dir`, sorted, the store's own lock file apart.
 pub(crate) fn names(dir: &Path) -> BTreeSet<String> {
     fs::read_dir(dir)
         .expect("the directory reads")
@@ -77,7 +76,6 @@ fn a_start_reads_the_generations_on_file_and_removes_a_write_that_never_ended() 
     }
 
     let store = SpecStore::open(dir.path().to_owned()).expect("it opens");
-    // Directory order is arbitrary. Leave unrelated names alone.
     assert_eq!(store.kept, [at(3, YAML), at(10, Format::Json)]);
     let left = names(dir.path());
     assert!(!left.contains(&unended), "{left:?}");
@@ -106,7 +104,6 @@ fn two_names_under_one_number_and_a_path_to_no_directory_refuse_by_name() {
     assert_eq!(refused.to_string(), "generation 7 stands under two names");
 }
 
-/// Lock ownership depends on the open file. Create it empty and never truncate it on reopen.
 #[test]
 fn a_held_directory_refuses_a_second_store_until_its_holder_is_dropped() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -137,8 +134,6 @@ fn a_held_directory_refuses_a_second_store_until_its_holder_is_dropped() {
 struct Waiter {
     start: thread::JoinHandle<Result<SpecStore, StoreRefused>>,
     lines: Logged,
-    /// With just one subscriber, the first thread to reach a log site can decide if it logs.
-    _beside: tracing::Dispatch,
 }
 
 impl Waiter {
@@ -147,16 +142,14 @@ impl Waiter {
     /// Returns after the first wait message, with the directory open but no entries read.
     fn held_off(path: PathBuf) -> Self {
         let lines = Logged::default();
-        let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let writer = lines.clone();
         let start = thread::spawn(move || {
             let subscriber = tracing_subscriber::fmt()
                 .with_ansi(false)
                 .with_writer(move || writer.clone())
                 .finish();
-            tracing::subscriber::with_default(subscriber, || {
-                SpecStore::open_within(path, Self::ROOM)
-            })
+            let _kept = subscribe(subscriber);
+            SpecStore::open_within(path, Self::ROOM)
         });
         let asked = Instant::now();
         while Self::said(&lines) == 0 {
@@ -166,11 +159,7 @@ impl Waiter {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        Self {
-            start,
-            lines,
-            _beside: beside,
-        }
+        Self { start, lines }
     }
 
     fn said(lines: &Logged) -> usize {
@@ -180,13 +169,12 @@ impl Waiter {
     }
 }
 
-/// Wait for the lock before listing so writes during the wait are visible.
 #[test]
 fn a_waiting_start_reads_the_directory_once_its_holder_let_go() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut first = SpecStore::open(dir.path().to_owned()).expect("it opens");
     let waiter = Waiter::held_off(dir.path().to_owned());
-    // Allow several retries so repeated logging would show up.
+    // Let several retries pass, so a line logged at each retry would show.
     thread::sleep(3 * HELD_PACE);
     first.persist(at(1, YAML), b"first").expect("it persists");
     drop(first);
@@ -199,7 +187,6 @@ fn a_waiting_start_reads_the_directory_once_its_holder_let_go() {
     assert_eq!(Waiter::said(&waiter.lines), 1, "one line for the wait");
 }
 
-/// A new controller user may lack write access. Local locks can use a read-only descriptor.
 #[cfg(unix)]
 #[test]
 #[expect(
@@ -229,7 +216,6 @@ fn a_lock_file_its_user_may_not_write_locks_a_local_directory() {
     drop(first);
 }
 
-/// If the read-only fallback finds no lock file, report the original creation error.
 #[cfg(unix)]
 #[test]
 #[expect(
@@ -262,7 +248,6 @@ fn a_lock_file_that_may_not_be_made_refuses_the_start_in_the_makings_words() {
     );
 }
 
-/// The read-only fallback must reject a pipe without waiting and preserve the permission error.
 #[cfg(unix)]
 #[test]
 #[expect(
@@ -304,7 +289,6 @@ fn a_pipe_its_user_may_not_write_under_the_locks_name_holds_no_start() {
     );
 }
 
-/// Only permission and read-only filesystem errors allow the read-only fallback.
 #[cfg(unix)]
 #[test]
 fn a_write_refused_by_bits_or_a_read_only_mount_leaves_an_open_to_read() {
@@ -317,7 +301,6 @@ fn a_write_refused_by_bits_or_a_read_only_mount_leaves_an_open_to_read() {
     assert!(!SpecStore::read_serves(&refused(Errno::NOENT)));
 }
 
-/// Resolve the link once before waiting so a later swap cannot redirect the store.
 #[cfg(unix)]
 #[test]
 fn a_link_turned_under_a_waiting_start_leaves_it_the_directory_it_locked() {
@@ -415,7 +398,6 @@ fn a_write_under_a_path_through_a_file_is_refused_as_a_start_is() {
     assert_eq!(held, BTreeSet::from([name_of(1, "yaml")]));
 }
 
-/// Read bytes and times from the locked directory. Refuse writes while its path names another.
 #[cfg(unix)]
 #[test]
 fn a_directory_replaced_under_an_open_store_is_read_where_it_is_held() {
@@ -448,7 +430,6 @@ fn a_directory_replaced_under_an_open_store_is_read_where_it_is_held() {
     assert_eq!(refused.to_string(), MOVED);
 }
 
-/// After acquiring the lock, verify the resolved path still names the locked directory.
 #[cfg(unix)]
 #[test]
 fn a_directory_replaced_under_a_waiting_start_refuses_that_start() {
@@ -516,7 +497,6 @@ fn a_file_laid_under_a_waiting_start_refuses_it_as_a_new_start_is() {
     assert_eq!(new, StoreRefused::NotADirectory);
 }
 
-/// Both pruning and removing refused generations must stay in the locked directory.
 #[cfg(unix)]
 #[test]
 fn a_removal_under_a_path_that_leads_elsewhere_acts_on_the_directory_held() {
@@ -543,7 +523,6 @@ fn a_removal_under_a_path_that_leads_elsewhere_acts_on_the_directory_held() {
     assert!(!held.contains(&name_of(1, "yaml")), "the one under them");
 }
 
-/// After the path check, even collision checks and sync must use the locked directory.
 #[cfg(unix)]
 #[test]
 fn a_write_whose_path_turns_behind_its_check_lands_in_the_directory_held() {
@@ -575,7 +554,6 @@ fn a_write_whose_path_turns_behind_its_check_lands_in_the_directory_held() {
     assert_eq!(taken.to_string(), "generation 1 is on file already");
 }
 
-/// Cleanup must spare the replacement directory's file with the same number.
 #[cfg(unix)]
 #[test]
 fn a_back_out_under_a_path_that_turned_removes_the_writes_own_name() {
@@ -603,7 +581,6 @@ fn a_back_out_under_a_path_that_turned_removes_the_writes_own_name() {
     assert_eq!(store.kept, [at(1, YAML)]);
 }
 
-/// Even a writable pipe must be rejected as a nonregular file without blocking.
 #[cfg(unix)]
 #[test]
 fn a_pipe_under_the_locks_name_takes_no_lock() {
@@ -644,7 +621,6 @@ fn a_temporary_name_a_start_may_not_remove_is_left_in_place() {
     assert!(left.is_file(), "the name is left in place");
 }
 
-/// Startup may leave a temporary file only on permission or read-only filesystem errors.
 #[test]
 fn a_temporary_name_whose_removal_fails_otherwise_refuses_the_start() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -657,7 +633,6 @@ fn a_temporary_name_whose_removal_fails_otherwise_refuses_the_start() {
     );
 }
 
-/// Where locks fail to exclude a second writer, that writer may unlink its temp file first.
 #[test]
 fn a_temporary_name_gone_before_its_removal_is_taken_as_removed() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -665,7 +640,6 @@ fn a_temporary_name_gone_before_its_removal_is_taken_as_removed() {
     SpecStore::clear(&root, &format!("{WRITING}gone")).expect("taken as removed");
 }
 
-/// Permission errors can mask a directory under a temporary name. Check the entry's type.
 #[cfg(unix)]
 #[test]
 fn a_directory_under_a_temporary_name_refuses_the_start_behind_the_stores_bits() {
@@ -684,7 +658,6 @@ fn a_directory_under_a_temporary_name_refuses_the_start_behind_the_stores_bits()
     );
 }
 
-/// Check the link itself even when its target is a directory.
 #[cfg(unix)]
 #[test]
 fn a_link_to_a_directory_under_a_temporary_name_refuses_no_start() {
@@ -758,7 +731,6 @@ fn a_number_on_file_is_not_written_over() {
     assert_eq!(store.kept, [at(1, YAML)]);
 }
 
-/// The losing writer's cleanup must preserve the winner's complete file regardless of check order.
 #[test]
 fn two_stores_that_write_one_number_at_one_moment_land_one_file() {
     const ROUNDS: u64 = 100;
@@ -793,7 +765,6 @@ fn two_stores_that_write_one_number_at_one_moment_land_one_file() {
     assert_eq!(names(dir.path()), all);
 }
 
-/// If directory sync fails after linking, try to remove the link and sync the removal.
 #[test]
 fn a_write_the_directory_does_not_sync_leaves_no_name_behind() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -818,7 +789,6 @@ fn a_write_the_directory_does_not_sync_leaves_no_name_behind() {
         .expect("the number is free");
 }
 
-/// Report cleanup failure alongside the write failure because startup may run a file left behind.
 #[test]
 fn a_refused_generation_that_stays_on_file_is_told() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -846,7 +816,6 @@ fn a_refused_generation_that_stays_on_file_is_told() {
     assert_eq!(store.kept, []);
 }
 
-/// No caller receives the retry result. Log both failed removals and failed syncs after removal.
 #[test]
 fn a_second_try_that_fails_is_said_in_a_line() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -865,9 +834,7 @@ fn a_second_try_that_fails_is_said_in_a_line() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // Keep a second subscriber alive as in `Waiter`.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
     let said = |words: &str| {
         let text = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
         text.lines().filter(|line| line.contains(words)).count()
@@ -895,7 +862,6 @@ fn a_second_try_that_fails_is_said_in_a_line() {
     assert_eq!(names(dir.path()), on_file);
 }
 
-/// If another writer removed the link, a successful cleanup sync leaves only the write error.
 #[test]
 fn a_back_out_whose_linked_name_is_gone_says_the_writes_own_failure() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -918,7 +884,6 @@ fn a_back_out_whose_linked_name_is_gone_says_the_writes_own_failure() {
     assert!(!name.exists(), "the linked name is gone");
 }
 
-/// The other format's symlink resolves only after linking, simulating a concurrent write.
 #[cfg(unix)]
 #[test]
 fn a_write_that_backs_out_is_told_so_and_its_next_write_lands() {
@@ -943,7 +908,6 @@ fn a_write_that_backs_out_is_told_so_and_its_next_write_lands() {
     assert_eq!(store.kept, [at(1, YAML)]);
 }
 
-/// If syncing the removal fails, the linked name is gone but a crash may restore it.
 #[cfg(unix)]
 #[test]
 fn a_back_out_whose_removal_does_not_sync_is_told_so() {
@@ -964,7 +928,6 @@ fn a_back_out_whose_removal_does_not_sync_is_told_so() {
     assert_eq!(store.kept, []);
 }
 
-/// If each writer sees the other format's link, both may back out and free the number.
 #[test]
 fn two_stores_that_write_one_number_in_the_two_forms_do_not_both_land() {
     const ROUNDS: u64 = 100;
@@ -1007,7 +970,6 @@ fn two_stores_that_write_one_number_in_the_two_forms_do_not_both_land() {
     assert_eq!(left.len(), beside.kept.len());
 }
 
-/// Reject a pipe by type without reading it or waiting for a writer, as the spec file watch does.
 #[cfg(unix)]
 #[test]
 fn a_pipe_under_a_generations_name_is_refused_unread() {
@@ -1027,7 +989,6 @@ fn a_pipe_under_a_generations_name_is_refused_unread() {
     assert_eq!(refused.to_string(), "the path leads to no regular file");
 }
 
-/// Read content and timestamps only from regular files. Neither read may follow a symlink.
 #[cfg(unix)]
 #[test]
 fn only_a_regular_file_under_a_generations_name_is_read() {
@@ -1082,7 +1043,6 @@ fn a_refused_generation_gone_from_file_is_taken_as_removed() {
     assert_eq!(store.kept, [at(1, YAML)]);
 }
 
-/// Pruning treats a missing file as removed, so later applies need no retry for that generation.
 #[test]
 fn a_generation_gone_from_file_under_the_retained_ones_is_not_tried_again() {
     let dir = tempfile::tempdir().expect("a temp dir");

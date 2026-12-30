@@ -1,5 +1,5 @@
 # One live profile takes the two workers in turn under both bindings. The
-# first binding, for x-pin: shadowed, asks its shadow twin beside each
+# first binding, for x-pin: shadowed, asks its compare profile twin beside each
 # live decision; twin picks the first healthy worker and is only counted.
 apiVersion: smg.policy/v1
 view:
@@ -12,6 +12,6 @@ profiles:
 bindings:
   - match: { model: "*", header: { name: x-pin, values: [shadowed] } }
     profile: live
-    shadow: twin
+    compare: twin
   - match: { model: "*" }
     profile: live

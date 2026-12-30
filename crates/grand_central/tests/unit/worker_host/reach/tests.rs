@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering;
 use std::{
     ptr,
     sync::{Arc, Barrier},
@@ -77,7 +79,6 @@ impl Replica {
         assert!(removed.is_some());
     }
 
-    /// A registry entry without a row in the holder.
     fn register_stray(&self) {
         let stray = ready_worker(STRAY, MODEL);
         assert!(self.objects.registry().register(stray).is_some());
@@ -106,7 +107,6 @@ fn a_workers_reach_is_what_its_row_states() {
     assert_eq!(Reach::of(&RowRemainder::of(&row)), local(7, both));
 }
 
-/// Omitting wires skips the wire check even for a worker with no wires.
 #[test]
 fn a_list_is_whole_for_wires_every_worker_shares_one_of() {
     let both = HTTP.union(GRPC);
@@ -118,7 +118,6 @@ fn a_list_is_whole_for_wires_every_worker_shares_one_of() {
     assert!(!list.whole(Some(WireModes::ZMQ)));
     let all = both.union(WireModes::ZMQ);
     assert!(list.whole(Some(all)));
-    // A gateway advertising only unknown wires has an explicit empty set.
     assert!(!list.whole(Some(WireModes::NONE)));
 
     let silent = ListReach::new([any(HTTP), any(WireModes::NONE)]);
@@ -128,7 +127,6 @@ fn a_list_is_whole_for_wires_every_worker_shares_one_of() {
     assert_eq!(silent.worker_count(), 2);
 }
 
-/// Even the local worker's own gateway must check each worker individually.
 #[test]
 fn a_host_local_worker_ends_the_lists_wholeness() {
     let list = ListReach::new([any(HTTP), local(1, HTTP)]);
@@ -136,7 +134,6 @@ fn a_host_local_worker_ends_the_lists_wholeness() {
     assert!(!list.whole(Some(HTTP)));
 }
 
-/// Workers without a row appear in neither list. Equal reach still occupies separate positions.
 #[test]
 fn each_roles_reach_states_each_lent_worker_at_its_place() {
     let replica = Replica::new();
@@ -152,6 +149,8 @@ fn each_roles_reach_states_each_lent_worker_at_its_place() {
     replica.write(ENCODE, Role::Encode, any(GRPC));
     let generation = replica.generation();
     assert_eq!(generation.members().len(), 8);
+    let unstated_before = replica.objects.unstated();
+    assert!(unstated_before >= 1);
 
     let singles = [
         (SINGLE_0, any(HTTP)),
@@ -170,7 +169,7 @@ fn each_roles_reach_states_each_lent_worker_at_its_place() {
         replica.lent(&generation, Role::Encode),
         [(ENCODE, any(GRPC))]
     );
-    assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
+    assert_eq!(replica.objects.unstated(), unstated_before, "no cut on ask");
 
     let single = replica.objects.reach(&generation, Role::Single);
     assert!(!single.whole(None), "one gateway alone dials a single");
@@ -181,7 +180,6 @@ fn each_roles_reach_states_each_lent_worker_at_its_place() {
     assert!(ptr::eq(single, again), "cut once");
 }
 
-/// A generation's first read fixes both lists. A worker removed between reads stays in both.
 #[test]
 fn a_list_and_its_reach_are_of_one_pass_whichever_is_asked_first() {
     let replica = Replica::new();
@@ -191,11 +189,12 @@ fn a_list_and_its_reach_are_of_one_pass_whichever_is_asked_first() {
     assert_eq!(before.members().len(), 2);
 
     replica.remove(SINGLE_0);
-    let reach = replica.objects.reach(&before, Role::Single);
+    let lazy = Members::of(Arc::clone(before.members()));
+    let reach = replica.objects.reach(&lazy, Role::Single);
     assert_eq!(reach.workers.as_ref(), [local(3, HTTP)]);
     assert_eq!(replica.objects.unstated(), 1);
     let stood = [(SINGLE_1, local(3, HTTP))];
-    assert_eq!(replica.lent(&before, Role::Single), stood);
+    assert_eq!(replica.lent(&lazy, Role::Single), stood);
     assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
 
     let next = replica.generation();
@@ -207,7 +206,6 @@ fn a_list_and_its_reach_are_of_one_pass_whichever_is_asked_first() {
     assert_eq!(replica.objects.unstated(), 1, "one read of its rows");
 }
 
-/// This holder builds from rows, so changing gateways replaces the object in a new generation.
 #[test]
 fn a_built_holders_next_generation_states_a_reach_that_moved() {
     let replica = Replica::new();
@@ -230,8 +228,8 @@ fn a_built_holders_next_generation_states_a_reach_that_moved() {
 #[test]
 fn asks_of_a_list_and_of_its_reach_that_meet_cut_both_once() {
     let replica = Replica::new();
-    replica.register_stray();
     replica.write(SINGLE_0, Role::Single, local(3, HTTP));
+    replica.register_stray();
     let generation = replica.generation();
     let start = Barrier::new(8);
     let ask = |reach_first: bool| {
@@ -257,7 +255,6 @@ fn asks_of_a_list_and_of_its_reach_that_meet_cut_both_once() {
     assert_eq!(replica.objects.unstated(), 1, "one read of the rows");
 }
 
-/// Controller placement and the gateway's veto must agree on both reachability and shared wires.
 #[test]
 fn one_rule_says_what_a_gateway_takes_of_a_worker() {
     let (me, other) = (GatewayId(7), GatewayId(9));
@@ -277,7 +274,6 @@ fn one_rule_says_what_a_gateway_takes_of_a_worker() {
     assert_eq!(local(7, HTTP).taken_by(other, Some(HTTP)), Take::Unreached);
 }
 
-/// Only the substitute must be reachable by this gateway. It must cover every original wire.
 #[test]
 fn a_worker_stands_in_for_another_where_it_takes_every_frame_the_other_takes() {
     let me = GatewayId(7);
@@ -294,4 +290,95 @@ fn a_worker_stands_in_for_another_where_it_takes_every_frame_the_other_takes() {
     assert!(!local(9, both).stands_in_for(any(WireModes::NONE), me));
     assert!(any(HTTP).stands_in_for(local(7, HTTP), me));
     assert!(any(HTTP).stands_in_for(local(9, HTTP), me));
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn merged_projection_builds_outside_write_lock() {
+    let reach = ListReach::new([any(HTTP), any(HTTP), local(1, HTTP), local(2, HTTP)]);
+    let mut hold = None;
+    let first = reach.project(GatewayId(1), Some(HTTP), None, &mut hold);
+    assert!(matches!(first, super::Projected::Narrowed(&[0, 1, 2], 0)));
+    assert_eq!(reach.merges(), 1);
+
+    let local_reach = reach.local.as_ref().expect("host-local index");
+    let reader = local_reach.merged.read();
+    let started = Barrier::new(2);
+    let built_while_read_locked = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut other_hold = None;
+            started.wait();
+            let got = reach.project(GatewayId(2), Some(HTTP), None, &mut other_hold);
+            match got {
+                super::Projected::Narrowed(places, undialed) => (places.to_vec(), undialed),
+                other => panic!("expected narrowed places, got {other:?}"),
+            }
+        });
+        started.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while reach.merges() < 2 && std::time::Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let done = reach.merges() == 2;
+        drop(reader);
+        let (places, undialed) = worker.join().expect("worker panicked");
+        assert_eq!(places, [0, 1, 3]);
+        assert_eq!(undialed, 0);
+        done
+    });
+    assert!(
+        built_while_read_locked,
+        "merge_sorted must complete without holding the merged write lock"
+    );
+}
+
+#[cfg(feature = "controller")]
+impl ListReach {
+    pub(crate) fn published_wire_slice(
+        &self,
+        gateway: Option<GatewayId>,
+        wires: WireModes,
+    ) -> Option<&[u32]> {
+        let slices = match (&self.local, gateway) {
+            (None, None) => &self.by_wire,
+            (Some(local), None) => &local.any.index,
+            (Some(local), Some(gw)) => &local.owners.get(&gw)?.index,
+            (None, Some(_)) => return None,
+        };
+        let index = match slices {
+            super::cache::WireSlices::Staged(index) => index,
+            super::cache::WireSlices::Lazy(cell) => cell.get()?,
+        };
+        let slots = index.slots.as_deref()?;
+        let slice = &*slots[usize::from(wires.bits() & index.or.bits())];
+        (!slice.is_empty()).then_some(slice)
+    }
+
+    pub(crate) fn take_wire_index_builds() -> usize {
+        super::WIRE_INDEX_BUILDS.with(|n| n.replace(0))
+    }
+
+    pub(crate) fn merges(&self) -> u64 {
+        self.stats[0].load(Ordering::Acquire)
+    }
+
+    pub(crate) fn takes_calls(&self) -> u64 {
+        self.stats[1].load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn local_cache_stats(&self) -> (usize, usize) {
+        self.local.as_ref().map_or((0, 0), |local| {
+            let table = local.merged.read();
+            (table.entries.len(), table.places)
+        })
+    }
+
+    pub(crate) fn with_local_bounds(self, max_entries: usize, max_places: usize) -> Self {
+        if let Some(local) = &self.local {
+            let mut table = local.merged.write();
+            table.max_entries = max_entries;
+            table.max_places = max_places;
+        }
+        self
+    }
 }

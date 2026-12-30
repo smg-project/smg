@@ -1,5 +1,3 @@
-//! The generation a welcome states, each one that enters behind it, and a session's `SpecAck`.
-
 use super::*;
 
 async fn pushed(session: &mut Opened, seq: u64, generation: u64, document: &str) {
@@ -37,7 +35,6 @@ async fn a_welcome_states_the_generation_in_force_and_its_document_follows() {
     pushed(&mut session, 2, 1, &first).await;
 }
 
-/// With no initial spec, the pushes follow `Welcome` in generation order.
 #[tokio::test]
 async fn a_standing_session_is_pushed_each_generation_that_enters() {
     let mut bed = bed(PATIENT).await;
@@ -52,7 +49,6 @@ async fn a_standing_session_is_pushed_each_generation_that_enters() {
     pushed(&mut session, 3, 2, &second).await;
 }
 
-/// The gateway row keeps only the current session's latest answer, in frame order.
 #[tokio::test]
 async fn a_spec_ack_is_kept_with_the_seat_and_ends_nothing() {
     let mut bed = bed(PATIENT).await;
@@ -98,7 +94,6 @@ async fn a_spec_ack_is_kept_with_the_seat_and_ends_nothing() {
     assert_eq!(bed.shared.gateways.answers(), []);
 }
 
-/// On a generation wake, check the fence first. A closed fence sends `NotLeader` before the status.
 #[tokio::test]
 async fn a_generation_that_enters_under_a_closed_fence_ends_the_session() {
     let mut bed = bed(PATIENT).await;
@@ -113,7 +108,6 @@ async fn a_generation_that_enters_under_a_closed_fence_ends_the_session() {
     assert_eq!(session.status().await, (Code::Aborted, ENDED.to_owned()));
 }
 
-/// Once the door has the bytes, the session gets one push even if the source repeats the spec.
 #[tokio::test]
 async fn a_session_welcomed_ahead_of_its_documents_bytes_is_pushed_them_when_they_arrive() {
     let mut bed = bed(PATIENT).await;

@@ -1,15 +1,3 @@
-//! The classic retry-wire rows: a pool of regular workers, each with the
-//! runtime and the transport it registered and its state, and a list of
-//! requests, a retry among them stating the wire its retained plan was
-//! built for. A row holds the gateway's answer to each request: the workers
-//! it may be placed on, or its refusal.
-//!
-//! The rows replay on the hard demands' bed ([`Bed`]). A worker states its
-//! transport as its wire and its runtime as a number. A retry states its
-//! transport as the wire it speaks and its runtime as a hard demand
-//! ([`Demands`]). A refusal replays in the gateway's words for a pool
-//! ([`pool_refusal`]): no demand of this sheet has words of its own.
-
 use serde::Deserialize;
 use smg_grand_central::engine::{Constraints, DemandFacts, Demands};
 
@@ -17,8 +5,6 @@ use super::demand_bed::{
     self, pool_refusal, wire_of, Answer, Bed, Pooled, Replayed, Runtimes, State, Wire,
 };
 
-/// What these rows record, as a sheet's head names it: the wire a retry
-/// stays on.
 pub const POLICY: &str = "retry-wire";
 
 #[derive(Debug, Deserialize)]
@@ -37,7 +23,6 @@ struct Asked {
 #[derive(Debug, Deserialize)]
 pub struct Row {
     name: String,
-    /// Whether a pool over its thresholds on every worker is shed.
     shed: bool,
     workers: Vec<Worker>,
     requests: Vec<Asked>,
@@ -83,14 +68,10 @@ impl Replayed for Row {
     }
 }
 
-/// The rows of a sheet replayed: how many, and what did not replay.
 pub fn replay_rows(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Row>(text, source, POLICY)
 }
 
-/// The recorded sheet, whole: its rows are few. Each runtime's spelling is
-/// replaced by a token: the replay compares the spellings for equality and
-/// reads none, and the tokens keep the spellings' order.
 pub const INLINE: &str = r#"{
   "recorded_from": "a4935a5acd15151641b1988e234016a95fd172da",
   "policy": "retry-wire",

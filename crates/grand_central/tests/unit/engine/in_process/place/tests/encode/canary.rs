@@ -1,8 +1,5 @@
-//! The classic router has no canary. Here the first decision fixes whether the pair follows
-//! the canary, even if the tenant changes on the later decode call. For a request it takes,
-//! the canary chooses profiles only for sides it names, possibly just encode. The binding's
-//! own profiles cover omitted sides and all sides of requests the canary leaves.
-//! Placement labels identify the profiles that ran prefill and decode.
+//! The classic router has no canary. The first decision fixes whether the pair follows the canary,
+//! even if the tenant changes on the later decode call.
 
 use super::{
     super::pair::canary::{canaried_under, taking, CARRIED, NEXT, OWN},
@@ -19,7 +16,6 @@ fn canaried(named: [bool; 2], by: &str) -> &'static InProcess {
     canaried_on(named, false, by)
 }
 
-/// The binding picks encoder 1. Its optional canary encode profile picks encoder 0.
 fn canaried_on(named: [bool; 2], encode: bool, by: &str) -> &'static InProcess {
     let mut catalog = StageRegistry::builtin();
     let added = catalog.picker("takes-encode", taking("takes-encode", 1));
@@ -35,7 +31,6 @@ fn canaried_on(named: [bool; 2], encode: bool, by: &str) -> &'static InProcess {
         let mut twin = own.clone();
         twin.pick = NEXT_ENCODE.into();
         document.profiles.insert(NEXT_ENCODE.to_owned(), twin);
-        // `canaried_under` keeps the encode side and replaces the placeholder percentage with `by`.
         let side = serde_json::json!({ "profile": { "encode": NEXT_ENCODE }, "percent": 1 });
         document.bindings[0].canary = serde_json::from_value(side).ok();
         assert!(document.bindings[0].canary.is_some(), "the canary reads");
@@ -43,7 +38,6 @@ fn canaried_on(named: [bool; 2], encode: bool, by: &str) -> &'static InProcess {
     canaried_under(document, catalog, named, by)
 }
 
-/// Pair labels and the positions of prefill, decode and each item's encoder.
 type Shown = ([Option<&'static str>; 2], (usize, usize, Vec<usize>));
 
 fn shown(three: &Three, placement: &Placement<'_>) -> Shown {
@@ -121,7 +115,6 @@ fn an_encode_requests_item_is_its_canarys_where_the_canary_names_that_side() {
     }
 }
 
-/// For an unkeyed request the placement guard keeps the first decision's seed for the split.
 #[test]
 fn an_encode_requests_later_decode_follows_its_first_decision_under_a_share() {
     let engine = canaried([true; 2], r#""percent": 50"#);
@@ -225,7 +218,6 @@ fn an_encode_request_of_one_decision_is_its_canarys_on_both_sides() {
     assert_eq!((engine.faults(), engine.unheard()), (0, 0));
 }
 
-/// Models a plugin that sees all rows in its scope without filtering any out.
 #[derive(Debug)]
 struct Opens(Arc<AtomicU32>);
 
@@ -251,7 +243,6 @@ impl Filter for Opens {
     }
 }
 
-/// Only the canary profile on `OWN[side]` opens the counted scope.
 fn showing(side: usize) -> (&'static InProcess, Arc<AtomicU32>) {
     let opened = Arc::<AtomicU32>::default();
     let counted = Arc::clone(&opened);
@@ -278,7 +269,6 @@ fn showing(side: usize) -> (&'static InProcess, Arc<AtomicU32>) {
     )
 }
 
-/// For a request the canary takes, its scope reopens only on decode. Prefill has run.
 #[test]
 fn an_encode_request_its_canary_takes_opens_the_scope_of_a_profile_that_shows_its_rows() {
     let (carried, bare): (&dyn HeaderRead, &dyn HeaderRead) = (&CARRIED, &());

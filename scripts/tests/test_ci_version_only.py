@@ -101,7 +101,6 @@ BASE = {
     "crates/symphony/Cargo.toml": manifest("smg-symphony", "1.10.1"),
     "crates/symphony/src/lib.rs": "pub fn parse() {}\n",
     "bindings/python/Cargo.toml": manifest("smg-python", "1.14.0-rc.1"),
-    "bindings/golang/Cargo.toml": manifest("smg-golang", "1.14.0-rc.1"),
     "bindings/python/pyproject.toml": '[project]\nname = "smg"\nversion = "1.14.0-rc.1"\n',
     "bindings/python/src/smg/version.py": '__version__ = "1.14.0-rc.1"\n',
     "deploy/helm/smg/Chart.yaml": (
@@ -178,7 +177,7 @@ def verdict(mod, crv, tree: Tree, head: str):
 def test_the_carriers_are_the_checkers_files_the_root_manifest_and_the_lock(mod, crv) -> None:
     kinds = mod.carriers(crv)
     expected = {c.version_file for c in (*crv.CRATES, *crv.PACKAGES)} | {
-        m.file for m in crv.MIRRORS
+        m.file for m in (*crv.MIRRORS, *crv.RETIRED_MIRRORS)
     }
     assert set(kinds) == expected | {"Cargo.toml", "Cargo.lock"}
     assert kinds["Cargo.lock"] == "lock" and kinds["Cargo.toml"] == "workspace"
@@ -234,6 +233,19 @@ def test_a_version_line_splits_around_its_version(mod) -> None:
 def test_a_bump_of_the_gateway_and_its_mirrors_is_version_only(mod, crv, tree: Tree) -> None:
     done = verdict(mod, crv, tree, tree.head(GATEWAY_BUMP))
     assert done.version_only
+    assert done.reason == "7 file(s) move nothing but versions: 1.14.0-rc.1 -> 1.14.0-rc.2"
+
+
+def test_a_bump_on_a_release_line_that_still_carries_the_go_sdk_is_version_only(
+    mod, crv, tree: Tree
+) -> None:
+    go = "bindings/golang/Cargo.toml"
+    tree.put(go, manifest("smg-golang", "1.14.0-rc.1"))
+    tree.base = tree.commit("release/1.17's tree")
+    done = verdict(
+        mod, crv, tree, tree.head({**GATEWAY_BUMP, go: manifest("smg-golang", "1.14.0-rc.2")})
+    )
+    assert done.version_only, done.reason
     assert done.reason == "8 file(s) move nothing but versions: 1.14.0-rc.1 -> 1.14.0-rc.2"
 
 
@@ -413,7 +425,7 @@ def test_the_command_line_exits_0_for_version_only_1_for_not_and_2_when_it_canno
     assert done.returncode == 0, done.stderr
     assert (
         done.stdout
-        == "version-only: 8 file(s) move nothing but versions: 1.14.0-rc.1 -> 1.14.0-rc.2\n"
+        == "version-only: 7 file(s) move nothing but versions: 1.14.0-rc.1 -> 1.14.0-rc.2\n"
     )
     # the head defaults to HEAD: the checkout is at the bump
     assert run(tree, tree.base).returncode == 0
@@ -435,7 +447,6 @@ CARD_AREAS = (
     "embeddings",
     "realtime",
     "agentic",
-    "go-bindings",
 )
 
 
