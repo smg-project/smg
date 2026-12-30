@@ -3532,9 +3532,7 @@ fn assert_tojson_cache_separates(
     }
 }
 
-#[test]
-fn qwen4_template_translates_openai_efforts_and_reports_on_off_words() {
-    const QWEN4: &str = "\
+const QWEN4_TEST_TEMPLATE: &str = "\
 {%- set enable_thinking = enable_thinking | default(none) -%}\
 {%- set reasoning_effort = reasoning_effort | default(none) -%}\
 {%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
@@ -3551,7 +3549,9 @@ fn qwen4_template_translates_openai_efforts_and_reports_on_off_words() {
 {%- endif -%}\
 effort={{ effort }}:{{ messages[0]['content'] }}:<think>{% if effort == 'off' %}</think>{% endif %}";
 
-    let mut state = ChatTemplateState::new(Some(QWEN4.to_string())).unwrap();
+#[test]
+fn qwen4_template_translates_openai_efforts_and_reports_on_off_words() {
+    let mut state = ChatTemplateState::new(Some(QWEN4_TEST_TEMPLATE.to_string())).unwrap();
     assert_eq!(
         state.native_reasoning_effort_values(),
         &["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
@@ -3633,11 +3633,22 @@ effort={{ effort }}:{{ messages[0]['content'] }}:<think>{% if effort == 'off' %}
 #[test]
 fn qwen4_detector_requires_template_refusal_not_runtime_failure() {
     const BROKEN_MEDIUM: &str = "\
-{%- set reasoning_effort = reasoning_effort | default('high') -%}\
+{%- set enable_thinking = enable_thinking | default(none) -%}\
+{%- set reasoning_effort = reasoning_effort | default(none) -%}\
 {%- if reasoning_effort == 'medium' -%}{{ reasoning_effort | no_such_filter }}\
-{%- elif reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{%- elif reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
 {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}\
-{%- endif -%}effort={{ reasoning_effort }}";
+{%- endif -%}\
+{%- if enable_thinking is none -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- elif enable_thinking -%}\
+{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- else -%}\
+{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = 'off' -%}\
+{%- endif -%}\
+effort={{ effort }}:<think>{% if effort == 'off' %}</think>{% endif %}";
 
     let state = ChatTemplateState::new(Some(BROKEN_MEDIUM.to_string())).unwrap();
     assert!(state.native_reasoning_effort_values().is_empty());
@@ -3658,10 +3669,21 @@ fn qwen4_detector_requires_template_refusal_not_runtime_failure() {
 #[test]
 fn qwen4_detector_skips_templates_that_accept_ultra() {
     const WITH_ULTRA: &str = "\
-{%- set reasoning_effort = reasoning_effort | default('high') -%}\
-{%- if reasoning_effort not in ('ultra', 'xhigh', 'high', 'low', 'off') -%}\
+{%- set enable_thinking = enable_thinking | default(none) -%}\
+{%- set reasoning_effort = reasoning_effort | default(none) -%}\
+{%- if reasoning_effort is not none and reasoning_effort not in ('ultra', 'xhigh', 'high', 'low', 'off') -%}\
 {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}\
-{%- endif -%}effort={{ reasoning_effort }}";
+{%- endif -%}\
+{%- if enable_thinking is none -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- elif enable_thinking -%}\
+{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- else -%}\
+{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = 'off' -%}\
+{%- endif -%}\
+effort={{ effort }}:<think>{% if effort == 'off' %}</think>{% endif %}";
 
     let state = ChatTemplateState::new(Some(WITH_ULTRA.to_string())).unwrap();
     assert!(state.native_reasoning_effort_values().is_empty());
@@ -3678,8 +3700,164 @@ fn qwen4_detector_skips_templates_that_accept_ultra() {
                 },
             )
             .unwrap(),
-        "effort=ultra"
+        "effort=ultra:<think>"
     );
+}
+
+#[test]
+fn qwen4_detector_skips_effort_only_templates_without_thinking_toggle() {
+    const EFFORT_ONLY: &str = "\
+{%- set reasoning_effort = reasoning_effort | default('high') -%}\
+{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}\
+{%- endif -%}effort={{ reasoning_effort }}:<think>{% if reasoning_effort == 'off' %}</think>{% endif %}";
+
+    let state = ChatTemplateState::new(Some(EFFORT_ONLY.to_string())).unwrap();
+    assert_eq!(state.thinking_toggle(), ThinkingToggle::None);
+    assert!(state.native_reasoning_effort_values().is_empty());
+    assert!(state.native_reasoning_effort_off_values().is_empty());
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!("none"))]);
+    assert!(state
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                template_kwargs: Some(&kwargs),
+                ..Default::default()
+            },
+        )
+        .is_err());
+}
+
+#[test]
+fn qwen4_detector_skips_templates_where_effort_does_not_control_thinking() {
+    const DEFAULT_OFF: &str = "\
+{%- set enable_thinking = enable_thinking | default(false) -%}\
+{%- set reasoning_effort = reasoning_effort | default('high') -%}\
+{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}\
+{%- endif -%}effort={{ reasoning_effort }}:{% if enable_thinking %}<think>{% endif %}";
+    const DEFAULT_ON_INDEPENDENT: &str = "\
+{%- set enable_thinking = enable_thinking | default(true) -%}\
+{%- set reasoning_effort = reasoning_effort | default('high') -%}\
+{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}\
+{%- endif -%}effort={{ reasoning_effort }}:{% if enable_thinking %}<think>{% else %}<think></think>{% endif %}";
+
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!("high"))]);
+    for (source, thinking, expected) in [
+        (DEFAULT_OFF, Some(true), "effort=high:<think>"),
+        (
+            DEFAULT_ON_INDEPENDENT,
+            Some(false),
+            "effort=high:<think></think>",
+        ),
+    ] {
+        let state = ChatTemplateState::new(Some(source.to_string())).unwrap();
+        assert!(
+            state.native_reasoning_effort_values().is_empty(),
+            "{source}"
+        );
+        let rendered = state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&kwargs),
+                    thinking,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rendered, expected, "{source}");
+    }
+}
+
+#[test]
+fn qwen4_detector_requires_all_four_native_efforts_pairwise_distinct() {
+    const XHIGH_EQUALS_OFF: &str = "\
+{%- set enable_thinking = enable_thinking | default(none) -%}\
+{%- set reasoning_effort = reasoning_effort | default(none) -%}\
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}\
+{%- endif -%}\
+{%- if enable_thinking is none -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- elif enable_thinking -%}\
+{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- else -%}\
+{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = 'off' -%}\
+{%- endif -%}\
+{%- if effort in ('off', 'xhigh') -%}<think></think>{%- else -%}effort={{ effort }}:<think>{%- endif -%}";
+
+    let state = ChatTemplateState::new(Some(XHIGH_EQUALS_OFF.to_string())).unwrap();
+    assert!(state.native_reasoning_effort_values().is_empty());
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!("max"))]);
+    assert!(state
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                template_kwargs: Some(&kwargs),
+                ..Default::default()
+            },
+        )
+        .is_err());
+}
+
+#[test]
+fn qwen4_default_template_forwards_effort_switch_to_boolean_tool_use_template() {
+    let boolean_tool_use = "{%- if enable_thinking is defined and not enable_thinking -%}off{%- else -%}on{%- endif -%}";
+    let state = ChatTemplateState::from_config(ConfigChatTemplates {
+        default: Some(QWEN4_TEST_TEMPLATE.to_string()),
+        tool_use: Some(boolean_tool_use.to_string()),
+    })
+    .unwrap();
+    let messages = [serde_json::json!({"role": "user", "content": "hi"})];
+    let tools = [serde_json::json!({"type": "function", "function": {"name": "f"}})];
+    for (effort, thinking, expected) in [
+        ("minimal", Some(false), "on"),
+        ("none", None, "off"),
+        ("off", None, "off"),
+    ] {
+        let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!(effort))]);
+        let rendered = state
+            .apply(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    tools: Some(&tools),
+                    template_kwargs: Some(&kwargs),
+                    thinking,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(rendered, expected, "{effort}");
+    }
+    let reversed = ChatTemplateState::from_config(ConfigChatTemplates {
+        default: Some(boolean_tool_use.to_string()),
+        tool_use: Some(QWEN4_TEST_TEMPLATE.to_string()),
+    })
+    .unwrap();
+    let kwargs = HashMap::from([("reasoning_effort".to_string(), serde_json::json!("minimal"))]);
+    assert!(reversed
+        .apply(
+            &messages,
+            ChatTemplateParams {
+                add_generation_prompt: true,
+                tools: Some(&tools),
+                template_kwargs: Some(&kwargs),
+                thinking: Some(false),
+                ..Default::default()
+            },
+        )
+        .is_err());
 }
 
 #[test]

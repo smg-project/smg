@@ -6608,9 +6608,8 @@ pub struct ChatTemplateState {
     /// template's thinking ahead of its boolean switch (DeepSeek-V4.1's), as
     /// its renders show.
     thinking_mode_words: bool,
-    /// Whether the template accepts Qwen4's `reasoning_effort` words (`off`,
-    /// `low`, `high`, `xhigh`) and refuses the mapped OpenAI words (`none`,
-    /// `minimal`, `medium`, `max`, `ultra`).
+    /// Whether the template pairs `enable_thinking` with Qwen4's native efforts
+    /// (`off`/`low`/`high`/`xhigh`) and refuses conflicts and OpenAI aliases.
     qwen4_efforts: bool,
     /// Whether the template injects `<think>` in the generation prompt.
     think_in_prefill: bool,
@@ -7026,6 +7025,7 @@ impl ChatTemplateState {
             messages,
             params,
             switch,
+            self.qwen4_efforts,
             wide,
             force_continuation_fallback,
         )
@@ -7097,6 +7097,7 @@ impl ChatTemplateState {
         mut messages: Cow<'_, [serde_json::Value]>,
         params: ChatTemplateParams,
         switch: Option<bool>,
+        default_qwen4_efforts: bool,
         mut wide: WideOwnedMessage,
         force_continuation_fallback: bool,
     ) -> Result<(String, bool)> {
@@ -7189,21 +7190,18 @@ impl ChatTemplateState {
             });
         }
 
-        let mut params = params;
-        let mut mapped_kwargs = None;
+        let (mut params, mut switch, mut mapped_kwargs) = (params, switch, None);
         let sent_effort = params
             .template_kwargs
-            .filter(|_| self.qwen4_efforts)
+            .filter(|_| self.qwen4_efforts && default_qwen4_efforts)
             .and_then(|kwargs| kwargs.get("reasoning_effort"));
         if let Some(effort) = sent_effort.and_then(map_qwen4_effort) {
             // The effort outranks the typed toggle, matching parser arming.
+            switch = None;
             params.thinking = None;
             if sent_effort.and_then(JsonValue::as_str) != Some(effort) {
                 let mut kwargs = params.template_kwargs.cloned().unwrap_or_default();
-                kwargs.insert(
-                    "reasoning_effort".to_string(),
-                    JsonValue::String(effort.to_string()),
-                );
+                kwargs.insert("reasoning_effort".into(), effort.into());
                 mapped_kwargs = Some(kwargs);
             }
         }
@@ -8016,7 +8014,12 @@ impl ChatTemplateState {
                 self.enable_thinking_alias
                     .then(|| boolean("enable_thinking"))?
             }),
-            ThinkingKeyName::EnableThinking => boolean("enable_thinking"),
+            ThinkingKeyName::EnableThinking => boolean("enable_thinking").or_else(|| {
+                let v = self
+                    .qwen4_efforts
+                    .then(|| kwargs.get("reasoning_effort"))??;
+                Some(map_qwen4_effort(v)? != "off")
+            }),
             ThinkingKeyName::ReasoningEffort | ThinkingKeyName::ThinkingMode => None,
         })
     }
@@ -8259,45 +8262,51 @@ impl ChatTemplateState {
         })
     }
 
-    /// Probes whether the template accepts Qwen4's native efforts distinctly
-    /// and refuses the mapped OpenAI words through `raise_exception`.
+    /// Probes whether `enable_thinking` and Qwen4's native efforts match its contract.
     fn uses_qwen4_efforts(&self) -> bool {
-        if self.env.is_none() || !self.reads("reasoning_effort") {
+        let (et, re) = ("enable_thinking", "reasoning_effort");
+        if self.env.is_none()
+            || self.thinking_toggle != ThinkingToggle::DefaultOn
+            || self.thinking_key_name != Some(ThinkingKeyName::EnableThinking)
+            || !self.reads(re)
+        {
             return false;
         }
         let messages = [serde_json::json!({"role": "user", "content": "probe"})];
         let now = render_instant();
-        let render = |effort: &str| {
-            let kwargs = HashMap::from([(
-                "reasoning_effort".to_string(),
-                JsonValue::String(effort.to_string()),
-            )]);
-            let params = ChatTemplateParams {
-                add_generation_prompt: true,
-                template_kwargs: Some(&kwargs),
-                now: Some(now),
-                ..Default::default()
-            };
-            self.apply(&messages, params)
+        let render = |p: &[(&str, JsonValue)]| {
+            let kwargs: HashMap<_, _> = p.iter().map(|(k, v)| ((*k).into(), v.clone())).collect();
+            self.apply(
+                &messages,
+                ChatTemplateParams {
+                    add_generation_prompt: true,
+                    template_kwargs: Some(&kwargs),
+                    now: Some(now),
+                    ..Default::default()
+                },
+            )
         };
-        let Ok(off) = render("off") else {
+        let Ok(n) = ["off", "low", "high", "xhigh"]
+            .into_iter()
+            .map(|e| render(&[(re, e.into())]))
+            .collect::<Result<Vec<_>>>()
+        else {
             return false;
         };
-        let Ok(low) = render("low") else {
-            return false;
-        };
-        let Ok(high) = render("high") else {
-            return false;
-        };
-        let Ok(xhigh) = render("xhigh") else {
-            return false;
-        };
-        off != low
-            && low != high
-            && high != xhigh
+        let same = |p: &[(&str, JsonValue)], w: &str| render(p).is_ok_and(|out| out == w);
+        let refused = |p: &[(&str, JsonValue)]| render(p).is_err_and(|e| TemplateRefusal::is(&e));
+        (0..4).all(|i| (i + 1..4).all(|j| n[i] != n[j]))
+            && same(&[(et, false.into())], &n[0])
+            && same(&[(et, true.into())], &n[2])
+            && same(&[(et, true.into()), (re, "low".into())], &n[1])
+            && same(&[(et, true.into()), (re, "xhigh".into())], &n[3])
+            && refused(&[(et, true.into()), (re, "off".into())])
+            && ["low", "high", "xhigh"]
+                .into_iter()
+                .all(|e| refused(&[(et, false.into()), (re, e.into())]))
             && ["none", "minimal", "medium", "max", "ultra"]
                 .into_iter()
-                .all(|effort| render(effort).is_err_and(|err| TemplateRefusal::is(&err)))
+                .all(|e| refused(&[(re, e.into())]))
     }
 
     /// The answers read from the template's behaviour once its environment
