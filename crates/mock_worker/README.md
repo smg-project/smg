@@ -323,13 +323,44 @@ in any case; any other string is false. A worker that states neither entry
 passes the ask, as an engine without the cap does; no answer of the mock
 carries hidden states.
 
-**ZMQ** (`--zmq-handshake <ipc://…> --zmq-count N [--zmq-start-index I]`):
-mock vLLM `EngineCore` ranks on the `engine-zmq-client` wire. Unlike the HTTP
-and gRPC workers, which bind and are dialed, each rank dials the frontend's
-handshake address, registers, takes `EngineCoreRequest`s and pushes
-`EngineCoreOutputs` with the engine's load as `scheduler_stats`; the admin API
-sees it as worker `zmq:<index>`. In its handshake ready response, each rank
-states its own engine limits (`max_model_len` from `--context-length`,
+**ZMQ** (`--zmq-handshake <ipc://…> --zmq-count N [--zmq-start-index I] [--zmq-wire vllm|tokenspeed]`):
+mock `EngineCore` ranks on the `engine-zmq-client` wire (`--zmq-wire vllm` by
+default, speaking vLLM's `EngineCoreRequest`/`EngineCoreOutputs`; or
+`--zmq-wire tokenspeed`, speaking TokenSpeed `v0.1.1`'s msgpack wire). Unlike
+the HTTP and gRPC workers, which bind and are dialed, each rank dials the
+frontend's handshake address, registers, takes requests and pushes output
+batches; the admin API sees it as worker `zmq:<index>`.
+
+On `--zmq-wire tokenspeed`, each rank serves canned whole-request traffic
+following TokenSpeed `v0.1.1` (`zmq_msgpack.py` / `zmq_wire.py` /
+`io_struct.py`): it dials with its 2-byte little-endian `engine_index`
+(`HELLO` without `engine_count`, `READY`, then `EngineCoreReadyResponse` with
+`vllm_version = "tokenspeed-0.1.1"`, `dtype = bfloat16`, empty
+`positional_layouts` and `request_types`, and `block_size` — the shared struct
+key that `engine-zmq-client` aliases with `prefix_granularity`), decodes `0x00`
+`TokenizedGenerateReqInput` and `0x01` `Abort` (`list[str]`), drops `0x02`/
+`0x03` and malformed frames, and emits one base 14-slot `BatchTokenIDOutSlim`
+per token (plus a terminal `"stop"` batch, or `"abort"` for `n != 1` or an
+`Add` after shutdown) with cumulative `completion_tokens`, `cached_tokens = 0`
+and empty logprob lists. Following the canned vLLM rank rule (no stats until
+stated), every batch sends `kv_total_pages = 0` (along with zero running,
+waiting and active-page counts) so `TokenSpeedProtocol::decode_batch` reports
+no load (`None`) for the rank. A frontend `Abort` cancels the request silently
+with no output frame; `GET /admin/zmq/zmq:<index>` tracks pushed batch and
+output counts, and `POST /admin/zmq/zmq:<index>/engine-dead` sends
+`ENGINE_CORE_DEAD` and stops the rank. Because the canned rank runs no model,
+it ignores `return_logprob` and sampling fields beyond `max_new_tokens` and
+`n != 1` (and does not register with `/admin/load`, `/admin/script`,
+`/admin/fault`, or the canned `/admin/fleet` list, so those routes answer
+`404` for its name). Parse-time validation refuses `--zmq-lockstep`
+(TokenSpeed has no lockstep waves), `--engine realistic`, `--zmq-step-ms`,
+`--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`, `encode`),
+`--script`, and `--kv-events-zmq-base-port` on `--zmq-wire tokenspeed`.
+
+On the default `--zmq-wire vllm` wire, each rank takes `EngineCoreRequest`s and
+pushes `EngineCoreOutputs` with the engine's load as `scheduler_stats`. In its
+handshake ready response, each rank states its own engine limits (`max_model_len`
+from `--context-length`,
 `max_num_seqs` from `--max-running`, `block_size` from `--block-size`,
 `max_num_batched_tokens` from `--max-batched-tokens`, `kv_cache_size_tokens`
 from `--kv-tokens`/`--kv-blocks` after `--worker-kv-tokens`, and
