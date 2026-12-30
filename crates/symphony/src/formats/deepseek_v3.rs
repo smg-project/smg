@@ -616,7 +616,7 @@ mod tests {
             more["format"]["elements"][0],
             value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
         );
-        let more = &more["format"]["elements"][1]["elements"][0];
+        let more = &more["format"]["elements"][1];
         assert_eq!(more["type"], "tags_with_separator");
         assert_eq!(more["separator"], "");
         assert_eq!(more["tags"][0]["begin"], "<｜tool▁calls▁begin｜>");

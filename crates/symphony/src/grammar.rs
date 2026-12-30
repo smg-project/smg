@@ -533,10 +533,10 @@ fn block_of(ways_in: &[WayIn<'_>], content: Grammar, close: &str, count: Count<'
             };
             Grammar::Sequence(vec![
                 Grammar::Optional(Box::new(close)),
-                count.triggered(triggers, vec![tag(way)]),
+                count.triggered_calls(triggers, vec![tag(way)], false),
             ])
         }
-        _ => count.triggered(triggers, ways_in.iter().map(tag).collect()),
+        _ => count.triggered_calls(triggers, ways_in.iter().map(tag).collect(), false),
     }
 }
 
@@ -596,9 +596,18 @@ impl Count<'_> {
     }
 
     fn triggered(&self, triggers: Vec<String>, tags: Vec<Tag>) -> Grammar {
+        self.triggered_calls(triggers, tags, true)
+    }
+
+    fn triggered_calls(
+        &self,
+        triggers: Vec<String>,
+        tags: Vec<Tag>,
+        may_end_in_words: bool,
+    ) -> Grammar {
         // Several required calls in a table that says what its template writes between calls:
-        // the calls, then words or nothing. The words are read as content beside the calls, and
-        // hold no trigger, so no call follows them.
+        // one-call-a-block tables may end in words that hold no trigger; one-block tables stay
+        // closed to words after the block.
         if let (true, false, Some(between)) = (self.at_least_one, self.one, self.between) {
             let calls = if between.is_empty() {
                 self.separated(tags)
@@ -613,19 +622,21 @@ impl Count<'_> {
                     spacing,
                 ])))
             };
-            let words = |excludes| Grammar::Optional(Box::new(Grammar::AnyText { excludes }));
-            return if self.last.is_empty() {
-                Grammar::Sequence(vec![calls, words(triggers)])
-            } else {
-                // The turn's end follows the words, which do not hold it either.
+            if !may_end_in_words && self.last.is_empty() {
+                return calls;
+            }
+            let mut elements = vec![calls];
+            if may_end_in_words {
                 let mut excludes = triggers;
-                excludes.push(self.last.to_string());
-                Grammar::Sequence(vec![
-                    calls,
-                    words(excludes),
-                    Grammar::ConstString(self.last.to_string()),
-                ])
-            };
+                if !self.last.is_empty() {
+                    excludes.push(self.last.to_string());
+                }
+                elements.push(Grammar::Optional(Box::new(Grammar::AnyText { excludes })));
+            }
+            if !self.last.is_empty() {
+                elements.push(Grammar::ConstString(self.last.to_string()));
+            }
+            return Grammar::Sequence(elements);
         }
         let tags = tags
             .into_iter()
@@ -2196,8 +2207,7 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let blocks = value!({"format": payload["format"]["elements"][0]});
-        assert_eq!(begins(&blocks), ["<tool_calls:opensource>"]);
+        assert_eq!(begins(&payload), ["<tool_calls:opensource>"]);
     }
 
     fn begins(payload: &Value) -> Vec<String> {
@@ -5545,12 +5555,24 @@ mod tests {
         assert_eq!(
             count.triggered(vec!["<c>".to_string()], vec![tag.clone()]),
             Grammar::Sequence(vec![
-                count.separated(vec![tag]),
+                count.separated(vec![tag.clone()]),
                 Grammar::Optional(Box::new(Grammar::AnyText {
                     excludes: vec!["<c>".to_string(), "<end>".to_string()],
                 })),
                 Grammar::ConstString("<end>".to_string()),
             ])
+        );
+        assert_eq!(
+            count.triggered_calls(vec!["<c>".to_string()], vec![tag.clone()], false),
+            Grammar::Sequence(vec![
+                count.separated(vec![tag.clone()]),
+                Grammar::ConstString("<end>".to_string()),
+            ])
+        );
+        let open = Count { last: "", ..count };
+        assert_eq!(
+            open.triggered_calls(vec!["<c>".to_string()], vec![tag.clone()], false),
+            open.separated(vec![tag])
         );
     }
 
@@ -5561,37 +5583,26 @@ mod tests {
             close,
             rows: rows.to_vec(),
         };
-        // The blocks, then words that open none.
-        let blocks = |begins: &[&str], triggers: &[&str]| {
-            Grammar::Sequence(vec![
-                Grammar::TagsWithSeparator {
-                    tags: begins
-                        .iter()
-                        .map(|begin| Tag::new(*begin, call.clone(), "<end>"))
-                        .collect(),
-                    separator: String::new(),
-                    at_least_one: true,
-                    stop_after_first: false,
-                },
-                Grammar::Optional(Box::new(Grammar::AnyText {
-                    excludes: triggers.iter().map(|trigger| trigger.to_string()).collect(),
-                })),
-            ])
+        let blocks = |begins: &[&str]| Grammar::TagsWithSeparator {
+            tags: begins
+                .iter()
+                .map(|begin| Tag::new(*begin, call.clone(), "<end>"))
+                .collect(),
+            separator: String::new(),
+            at_least_one: true,
+            stop_after_first: false,
         };
-        let once = |close: Grammar, triggers: &[&str]| {
+        let once = |close: Grammar| {
             Grammar::Sequence(vec![
                 Grammar::Optional(Box::new(close)),
-                blocks(&["<open>"], triggers),
+                blocks(&["<open>"]),
             ])
         };
         for (what, ways_in, expected) in [
             (
                 "one close, then the one way in with none",
                 vec![way(None, &["<open>"]), way(Some("</think>"), &["<open>"])],
-                once(
-                    Grammar::ConstString("</think>".to_string()),
-                    &["<open>", "</think>"],
-                ),
+                once(Grammar::ConstString("</think>".to_string())),
             ),
             (
                 "two closes, each then the one way in with none",
@@ -5600,10 +5611,7 @@ mod tests {
                     way(Some("</think>"), &["<open>"]),
                     way(Some("</answer>"), &["<open>"]),
                 ],
-                once(
-                    words(&["</think>", "</answer>"]),
-                    &["<open>", "</think>", "</answer>"],
-                ),
+                once(words(&["</think>", "</answer>"])),
             ),
             (
                 "a close with rows of its own behind it",
@@ -5611,7 +5619,7 @@ mod tests {
                     way(None, &["<open>"]),
                     way(Some("</think>"), &["\n", "<open>"]),
                 ],
-                blocks(&["<open>", "</think>\n<open>"], &["<open>", "</think>"]),
+                blocks(&["<open>", "</think>\n<open>"]),
             ),
             (
                 "two ways in with no close",
@@ -5620,10 +5628,7 @@ mod tests {
                     way(None, &["<again>"]),
                     way(Some("</think>"), &["<open>"]),
                 ],
-                blocks(
-                    &["<open>", "<again>", "</think><open>"],
-                    &["<open>", "<again>", "</think>"],
-                ),
+                blocks(&["<open>", "<again>", "</think><open>"]),
             ),
         ] {
             let count = Count {

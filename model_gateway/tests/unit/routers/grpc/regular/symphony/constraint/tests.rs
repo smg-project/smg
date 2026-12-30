@@ -521,7 +521,7 @@ fn a_forced_call_on_the_kimi_k2_table_takes_its_tag_and_the_table_reads_the_answ
                 format["format"]["elements"][0],
                 json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
             );
-            &format["format"]["elements"][1]["elements"][0]
+            &format["format"]["elements"][1]
         };
         assert_eq!(
             format["type"],
@@ -606,7 +606,7 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
                 format["format"]["elements"][0],
                 json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
             );
-            &format["format"]["elements"][1]["elements"][0]
+            &format["format"]["elements"][1]
         };
         if one_call {
             assert_eq!(format["type"], "triggered_tags");
@@ -683,7 +683,7 @@ fn an_owed_call_behind_the_open_thought_takes_the_close_once_from_the_first_toke
 }
 
 #[test]
-fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_then_words_that_open_none() {
+fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_and_no_free_text() {
     let Ok(Prepared::Constraint {
         constraint: ToolConstraint::StructuralTag(tag),
         ..
@@ -709,11 +709,6 @@ fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_then_words_th
         json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
     );
     let format = &format["format"]["elements"][1];
-    assert_eq!(
-        format["elements"][1]["content"]["excludes"][0],
-        "<｜tool▁calls▁begin｜>"
-    );
-    let format = &format["elements"][0];
     assert_eq!(format["type"], "tags_with_separator");
     assert_eq!(format["separator"], "");
     assert_eq!(format["triggers"], Value::Null);
@@ -726,7 +721,7 @@ fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_then_words_th
 }
 
 #[test]
-fn several_required_calls_on_the_keyed_block_tables_take_their_blocks_then_words_that_open_none() {
+fn several_required_calls_on_the_keyed_block_tables_take_their_blocks_and_no_free_text() {
     for (table, begin, end) in [
         ("hy_v3", "<tool_calls>", "</tool_calls>"),
         ("hy4", "<tool_calls:opensource>", "</tool_calls:opensource>"),
@@ -750,11 +745,6 @@ fn several_required_calls_on_the_keyed_block_tables_take_their_blocks_then_words
         };
         let format = serde_json::from_str::<Value>(&tag).expect("JSON");
         let format = &format["format"];
-        assert_eq!(
-            format["elements"][1]["content"]["excludes"][0], begin,
-            "{table}"
-        );
-        let format = &format["elements"][0];
         assert_eq!(format["type"], "tags_with_separator", "{table}: {tag}");
         assert_eq!(format["separator"], "", "{table}");
         assert_eq!(format["triggers"], Value::Null, "{table}");

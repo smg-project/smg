@@ -827,7 +827,7 @@ mod tests {
             }})
         );
         let many = payload(&format, &[lookup()], options(true, false)).expect("a tag");
-        let blocks = &many["format"]["elements"][1]["elements"][0];
+        let blocks = &many["format"]["elements"][1];
         assert_eq!(
             blocks["tags"][0]["content"],
             value!({"type": "plus", "content": {"type": "or", "elements": [call(&lookup())]}})
@@ -847,7 +847,7 @@ mod tests {
             options(true, false),
         )
         .expect("a tag");
-        let blocks = &got["format"]["elements"][1]["elements"][0];
+        let blocks = &got["format"]["elements"][1];
         assert_eq!(blocks["type"], "tags_with_separator");
         let calls = &blocks["tags"][0]["content"]["content"]["elements"];
         assert_eq!(calls[0]["elements"][0]["value"], "@lookup\n<cf.lookup:");

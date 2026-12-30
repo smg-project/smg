@@ -1636,9 +1636,10 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_words_after_
                 },
             )
             .unwrap_or_else(|| panic!("{name}: no tag"));
-        let apart = if open.is_empty() { between } else { "" };
+        let one_call_per_block = open.is_empty();
+        let apart = if one_call_per_block { between } else { "" };
         let one = format!("{open}{call}{close}");
-        let closed_first = !open.is_empty()
+        let closed_first = !one_call_per_block
             && format
                 .grammar_for(
                     &tools,
@@ -1657,7 +1658,11 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_words_after_
                 "two calls",
             ),
             (format!("{one}{apart}{one}"), true, "two tags"),
-            (format!("{one}{apart}Done."), true, "words after the calls"),
+            (
+                format!("{one}{apart}Done."),
+                one_call_per_block,
+                "words after the calls",
+            ),
             (
                 format!("{one}{apart}Done.{one}"),
                 false,

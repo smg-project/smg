@@ -292,10 +292,9 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let blocks = &payload["format"]["elements"][0];
-        assert_eq!(blocks["type"], "tags_with_separator");
-        assert_eq!(blocks["separator"], "");
-        let block = &blocks["tags"][0];
+        assert_eq!(payload["format"]["type"], "tags_with_separator");
+        assert_eq!(payload["format"]["separator"], "");
+        let block = &payload["format"]["tags"][0];
         assert_eq!(block["begin"], "<ifm|tool_calls>");
         assert_eq!(block["end"], "</ifm|tool_calls>");
         let inside = block["content"]["elements"]
@@ -357,10 +356,9 @@ mod tests {
                 "value": "</ifm|think>",
             }})
         );
-        let blocks = &parts[2]["elements"][0];
-        assert_eq!(blocks["type"], "tags_with_separator");
-        assert_eq!(blocks["separator"], "");
-        assert_eq!(blocks["tags"][0]["begin"], "<ifm|tool_calls>");
+        assert_eq!(parts[2]["type"], "tags_with_separator");
+        assert_eq!(parts[2]["separator"], "");
+        assert_eq!(parts[2]["tags"][0]["begin"], "<ifm|tool_calls>");
     }
 
     #[test]
@@ -397,7 +395,7 @@ mod tests {
                 "value": "</think:opensource>",
             }})
         );
-        let block = &payload["format"]["elements"][2]["elements"][0];
+        let block = &payload["format"]["elements"][2];
         assert_eq!(block["type"], "tags_with_separator");
         assert_eq!(block["separator"], "");
         assert_eq!(block["tags"][0]["begin"], "<tool_calls:opensource>");
@@ -410,7 +408,7 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let block = &payload["format"]["elements"][0]["tags"][0];
+        let block = &payload["format"]["tags"][0];
         assert_eq!(block["begin"], "<tool_calls>");
         assert_eq!(block["end"], "</tool_calls>");
         let inside = block["content"]["elements"]
@@ -484,7 +482,7 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let format = &payload["format"]["elements"][0];
+        let format = &payload["format"];
         assert_eq!(format["type"], "tags_with_separator");
         assert_eq!(format["separator"], "");
         let tags = format["tags"].as_array().expect("one way in");
