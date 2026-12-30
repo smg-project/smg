@@ -28,8 +28,8 @@ mod vllm_cache_salt;
 
 pub use client::{
     connect_for_worker, connect_with_eos, is_own_report, kv_transfer_rejection_params, AtSend,
-    ManagedDecodeInput, ManagedExternalEncode, ObservedRankLoad, RankLoadSample, RankLoadsSnapshot,
-    ZmqDialect, ZmqEngineClient, ZmqModelInfo, ZmqServerInfo,
+    EngineLost, ManagedDecodeInput, ManagedExternalEncode, ObservedRankLoad, RankLoadSample,
+    RankLoadsSnapshot, ZmqDialect, ZmqEngineClient, ZmqModelInfo, ZmqServerInfo,
 };
 pub use embed::translate_embed_request;
 pub use engine_zmq_client::{

@@ -36,6 +36,7 @@ use smg_worker::{
         },
         http_client::STALE_POOL_TLS_POLICY,
     },
+    health::liveness,
     identity::{
         basic::{ConnectionModeExt, RuntimeType, Worker, WorkerTypeExt},
         builder,
@@ -1077,6 +1078,7 @@ pub(crate) enum EncodeDispatchFailure {
     Quoting {
         message: String,
         logged: String,
+        lost: Option<&'static str>,
     },
 }
 
@@ -1117,6 +1119,17 @@ impl EncodeDispatchFailure {
         Self::Quoting {
             message: format!("{failed}: {words}"),
             logged: format!("{failed}: {}", LogStatus(status)),
+            lost: status.connection_failure(),
+        }
+    }
+
+    pub(crate) fn cool_down_if_disconnected(&self, worker: &Arc<dyn Worker>) {
+        if let Some(cause) = match self {
+            Self::Status(status) => status.connection_failure(),
+            Self::Quoting { lost, .. } => *lost,
+            Self::Transport(_) | Self::LocalRefusal(_) | Self::Refused { .. } => None,
+        } {
+            liveness::on_request_transport_failure(worker, cause);
         }
     }
 

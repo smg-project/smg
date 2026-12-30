@@ -518,6 +518,10 @@ async fn only_a_connection_that_failed_is_a_connection_failure() {
     let deadline = RequestDeadline::after(Duration::from_secs(1));
     let mut unsent = tonic::Status::unavailable("refused before the send");
     unsent.set_source(std::sync::Arc::new(GrpcPolicyRefusal("a local policy")));
+    let mut zmq_lost = tonic::Status::unavailable("engine core dead");
+    zmq_lost.set_source(std::sync::Arc::new(
+        engine_zmq_adapter::EngineLost::default(),
+    ));
     let reset = call_ended(PeerEnd::ResetsTheStream).await;
     let goaway = call_ended(PeerEnd::RefusesByGoaway).await;
     assert!(is_transport_failure(&reset), "{reset:?}");
@@ -529,6 +533,8 @@ async fn only_a_connection_that_failed_is_a_connection_failure() {
             smg_grpc_client::keep_alive_timeout_status(),
             Some("keep-alive timeout"),
         ),
+        (zmq_lost, Some("engine lost")),
+        (tonic::Status::unavailable("engine input queue full"), None),
         (reset, None),
         (goaway, None),
         (unsent, None),

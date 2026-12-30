@@ -110,3 +110,161 @@ async fn a_call_that_cannot_reach_its_worker_takes_the_worker_out() {
         assert!(!worker.is_available(), "embeds {embeds}");
     }
 }
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "bounded test fixture; mock engine task is aborted before exit"
+)]
+async fn live_mock_client(
+    wire: mock_worker::config::SchedulerWire,
+    runtime: &str,
+) -> (BackendClient, tokio::task::JoinHandle<()>) {
+    use mock_worker::{config::Config as MockConfig, grpc::serve_with_listener, overrides};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock worker");
+    let port = listener.local_addr().expect("addr").port();
+    let config = Arc::new(MockConfig {
+        admin_port: None,
+        host: "127.0.0.1".to_owned(),
+        http_base_port: 0,
+        http_count: 0,
+        grpc_base_port: port,
+        grpc_count: 1,
+        grpc_wire: wire,
+        zmq_handshake: None,
+        zmq_count: 0,
+        zmq_start_index: 0,
+        model_id: "m".to_owned(),
+        tokenizer_path: "m".to_owned(),
+        gen_delay: Duration::ZERO,
+        output_tokens: 2,
+        realistic: false,
+        ..MockConfig::default()
+    });
+    overrides::fresh_for_port(port);
+    let task = tokio::spawn(serve_with_listener(config, listener));
+    let url = format!("http://127.0.0.1:{port}");
+    let client = GrpcClient::connect(&url, runtime).await.expect("connect");
+    (BackendClient::Grpc(client), task)
+}
+
+async fn dead_client_of(runtime: &str) -> BackendClient {
+    let address = RefusedAddress::reserve();
+    let listener = address.listen();
+    let url = format!("http://{}", address.addr());
+    let (client, accepted) = tokio::join!(GrpcClient::connect(&url, runtime), listener.accept());
+    drop((accepted.expect("a connection"), listener));
+    BackendClient::Grpc(client.expect("a client"))
+}
+
+#[tokio::test]
+async fn a_dead_pd_side_leaves_rotation_while_its_partner_stays() {
+    use mock_worker::config::SchedulerWire;
+    use smg_worker::{
+        identity::basic::{WorkerLoadGuard, WorkerType},
+        model_card::ModelCard,
+        runtime::StallReason,
+    };
+
+    use crate::routers::common::snapshot::WorkerRegistry;
+
+    for (name, runtime, rt_str, wire, connector) in [
+        (
+            "parallel sglang",
+            RuntimeType::Sglang,
+            "sglang",
+            SchedulerWire::Sglang,
+            None,
+        ),
+        (
+            "sequential vllm",
+            RuntimeType::Vllm,
+            "vllm",
+            SchedulerWire::Vllm,
+            Some("NixlConnector"),
+        ),
+    ] {
+        for kill_prefill in [true, false] {
+            let build = |url: &str, wt: WorkerType| -> Arc<dyn Worker> {
+                let mut b = BasicWorkerBuilder::new(url)
+                    .connection_mode(ConnectionMode::Grpc)
+                    .worker_type(wt)
+                    .runtime_type(runtime)
+                    .model(ModelCard::new("m"))
+                    .health_config(no_health_check());
+                if let Some(c) = connector {
+                    b = b.kv_connector(c);
+                }
+                Arc::new(b.build())
+            };
+            let prefill = build("grpc://p:30001", WorkerType::Prefill);
+            let decode = build("grpc://d:30002", WorkerType::Decode);
+            let registry = WorkerRegistry::new();
+            registry.register(Arc::clone(&prefill)).expect("reg p");
+            registry.register(Arc::clone(&decode)).expect("reg d");
+
+            let (live_client, live_task) = live_mock_client(wire, rt_str).await;
+            let dead_client = dead_client_of(rt_str).await;
+            let (prefill_client, decode_client) = if kill_prefill {
+                (dead_client, live_client)
+            } else {
+                (live_client, dead_client)
+            };
+            let mut clients = ClientSelection::Disaggregated {
+                prefill: prefill_client,
+                decode: decode_client,
+            };
+            let workers = WorkerSelection::Disaggregated {
+                encode_assignments: None,
+                prefill: Arc::clone(&prefill),
+                decode: Arc::clone(&decode).into(),
+                runtime_type: runtime,
+            };
+            let request = match runtime {
+                RuntimeType::Sglang => ProtoGenerateRequest::Sglang(Box::default()),
+                _ => ProtoGenerateRequest::Vllm(Box::default()),
+            };
+            let ledger = AttemptLedger::default();
+            let prefill_guard = PrefillLoadGuard::Unbounded {
+                _guard: WorkerLoadGuard::with_key(Arc::clone(&prefill), None),
+            };
+            let result = execute_pd_dispatch(
+                request,
+                &mut clients,
+                &workers,
+                "m",
+                SubRequestLoad(prefill_guard, CountAtSend::default(), Instant::now()),
+                &ledger,
+                None,
+                None,
+                None,
+                None,
+                false,
+                &registry,
+            )
+            .await;
+            live_task.abort();
+            assert!(result.is_err(), "{name} kill_prefill={kill_prefill}");
+            let (dead, partner) = if kill_prefill {
+                (&prefill, &decode)
+            } else {
+                (&decode, &prefill)
+            };
+            assert!(
+                !dead.is_available(),
+                "{name} kill_prefill={kill_prefill}: dead side must cool down"
+            );
+            assert_eq!(
+                dead.stall_reason(),
+                Some(StallReason::Unreachable),
+                "{name} kill_prefill={kill_prefill}"
+            );
+            assert!(
+                partner.is_available(),
+                "{name} kill_prefill={kill_prefill}: live partner must stay in"
+            );
+        }
+    }
+}

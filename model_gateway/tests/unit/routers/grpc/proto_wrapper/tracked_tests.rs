@@ -178,7 +178,7 @@ async fn a_tracked_streams_response_clears_a_failure_noted_through_another_handl
 }
 
 #[tokio::test]
-async fn a_connection_lost_under_a_stream_takes_its_regular_worker_out_once_as_it_is_read() {
+async fn a_connection_lost_under_a_stream_takes_its_worker_out_once_as_it_is_read() {
     use std::time::Duration;
 
     use smg_worker::{
@@ -198,8 +198,11 @@ async fn a_connection_lost_under_a_stream_takes_its_regular_worker_out_once_as_i
         (&lost, regular, true),
         (&reset, regular, false),
         (&report, regular, false),
-        (&lost, WorkerType::Prefill, false),
-        (&lost, WorkerType::Decode, false),
+        (&lost, WorkerType::Prefill, true),
+        (&lost, WorkerType::Decode, true),
+        (&lost, WorkerType::Encode, true),
+        (&reset, WorkerType::Prefill, false),
+        (&reset, WorkerType::Decode, false),
     ] {
         for ahead in [false, true] {
             let worker: Arc<dyn Worker> = Arc::new(

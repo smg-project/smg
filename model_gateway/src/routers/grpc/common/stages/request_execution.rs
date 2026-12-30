@@ -1287,6 +1287,7 @@ pub(super) fn launch_encode_dispatch(
             Err(EncodeDispatchFailure::Quoting {
                 message: join_err.to_string(),
                 logged: logged.to_string(),
+                lost: None,
             })
         }
     });
@@ -2041,6 +2042,8 @@ async fn execute_parallel_pd(
     });
     let mut counts = count.legs(2);
     let (prefill_count, decode_count) = (counts.next(), counts.next());
+    let prefill_cooled = prefill_worker.cloned();
+    let decode_cooled = workers.decode_worker().cloned();
     let mut prefill_dispatch: SideDispatch = Box::pin(dispatch_prefill_within(
         PrefillWait {
             bound: bound.clone(),
@@ -2049,9 +2052,13 @@ async fn execute_parallel_pd(
         Box::pin(async move {
             let count = prefill_count.unwrap_or_default();
             let sent = prefill_client.generate_with_cache_session(prefill_request, None, count);
-            let mut stream = sent.await?;
+            let mut stream = sent
+                .await
+                .inspect_err(|e| cool_down_if_disconnected(prefill_cooled.as_ref(), e))?;
             if let Some(tx) = prepared_prefill {
-                relay_prefill_layout(stream.next(), tx).await?;
+                relay_prefill_layout(stream.next(), tx)
+                    .await
+                    .inspect_err(|e| cool_down_if_disconnected(prefill_cooled.as_ref(), e))?;
             }
             if await_identity {
                 // This is a preprocessing control item, not a token or proof
@@ -2136,6 +2143,7 @@ async fn execute_parallel_pd(
         let count = decode_count.unwrap_or_default();
         let sent = decode_client.generate_with_cache_session(decode_request, None, count);
         sent.await
+            .inspect_err(|e| cool_down_if_disconnected(decode_cooled.as_ref(), e))
     });
 
     let handoff_to = bound.as_ref().and(prefill_worker);

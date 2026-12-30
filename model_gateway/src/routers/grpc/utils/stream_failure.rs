@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use smg_external_router::retry::REQUEST_TIMEOUT_CODE;
 use smg_grpc_client::{is_constraint_failure, is_constraint_refusal, is_request_timeout};
 use smg_worker::identity::{
-    basic::{ConnectionModeExt, Worker, WorkerType, WorkerTypeExt},
+    basic::{ConnectionModeExt, Worker, WorkerTypeExt},
     endpoint::Endpoint,
 };
 use tracing::{debug, error, warn};
@@ -124,13 +124,12 @@ impl UpstreamClass {
     }
 }
 
-/// Takes a regular worker out of routing when its connection failed under a call. Call it before
-/// the call's load guard drops.
+/// Takes a worker out of routing when its connection failed under a call. Call it before the
+/// call's load guard drops.
 pub(crate) fn cool_down_if_disconnected(worker: Option<&Arc<dyn Worker>>, status: &tonic::Status) {
     use smg_worker::health::liveness;
 
-    let regular = worker.filter(|worker| *worker.worker_type() == WorkerType::Regular);
-    if let (Some(worker), Some(cause)) = (regular, status.connection_failure()) {
+    if let (Some(worker), Some(cause)) = (worker, status.connection_failure()) {
         liveness::on_request_transport_failure(worker, cause);
     }
 }

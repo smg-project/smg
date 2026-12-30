@@ -259,6 +259,12 @@ impl TonicStatusExt for tonic::Status {
         }
         let mut cause = self.source();
         while let Some(error) = cause {
+            if error
+                .downcast_ref::<engine_zmq_adapter::EngineLost>()
+                .is_some()
+            {
+                return Some("engine lost");
+            }
             let fault = error.downcast_ref::<smg_grpc_client::h2::Error>();
             if fault.is_some_and(|fault| fault.is_io()) {
                 return Some("connection lost");
