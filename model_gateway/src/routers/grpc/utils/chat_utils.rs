@@ -2443,7 +2443,7 @@ where
     let history = view.is_none();
     let rendered = view
         .as_deref()
-        .map_or(request.as_ref(), std::borrow::Cow::as_ref);
+        .map_or_else(|| request.as_ref(), std::borrow::Cow::as_ref);
     let index_slice = message_index_map.map(|map| map.as_slice());
     if message_text_bytes(&rendered.messages) < RENDER_OFFLOAD_MIN_BYTES {
         return render_or_prepare_chat(
