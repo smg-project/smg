@@ -14,7 +14,7 @@ use crate::{
     inference_pool::{is_inference_pool_spec, InferencePoolKey, INFERENCE_POOL_LABEL},
     pd::pairing::{PdPairing, PdPairingMode},
     runtime::PoolRoutingSummary,
-    worker::ProviderType,
+    worker::{ProviderType, TagBackend},
     UNKNOWN_MODEL_ID,
 };
 
@@ -478,6 +478,39 @@ impl PoolMemberIndex {
     }
 }
 
+/// Combine two grammar backends, keeping the stricter non-xgrammar backend so neither side is
+/// handed a structural tag its engine cannot compile.
+pub fn merge_tag_backend(a: TagBackend, b: TagBackend) -> TagBackend {
+    match (a, b) {
+        (TagBackend::Llguidance, _) | (_, TagBackend::Llguidance) => TagBackend::Llguidance,
+        (TagBackend::Outlines, _) | (_, TagBackend::Outlines) => TagBackend::Outlines,
+        (TagBackend::Xgrammar, TagBackend::Xgrammar) => TagBackend::Xgrammar,
+    }
+}
+
+/// Workers that receive the request's grammar constraint: regular, decode, and PD prefill workers.
+fn receives_constraint(worker: &dyn Worker) -> bool {
+    matches!(
+        worker.worker_type(),
+        WorkerType::Regular | WorkerType::Decode | WorkerType::Prefill
+    )
+}
+
+/// Effective grammar backend across `workers`, including PD prefills that receive the constraint.
+pub fn tag_backend_of(workers: &[Arc<dyn Worker>]) -> TagBackend {
+    let mut backend = TagBackend::Xgrammar;
+    for worker in workers
+        .iter()
+        .filter(|worker| receives_constraint(worker.as_ref()))
+    {
+        backend = merge_tag_backend(backend, worker.metadata().decoding.backend);
+        if backend == TagBackend::Llguidance {
+            break;
+        }
+    }
+    backend
+}
+
 /// A generation's workers sorted into routing pools, with their counts, built whole before any
 /// request reads it.
 pub struct RoutingSnapshot {
@@ -492,6 +525,7 @@ pub struct RoutingSnapshot {
     empty: Workers,
     sglang_grpc: [usize; RoutingPool::COUNT],
     scoped: FxHashMap<InferencePoolKey, InferencePoolCounts>,
+    tag_backend: TagBackend,
     several_models: bool,
     // Filled only by `of_fleet`; `None` on per-model generations.
     provider_index: Option<Box<FleetProviderIndex>>,
@@ -518,8 +552,13 @@ impl Generation for RoutingSnapshot {
         let mut ranks: [FxHashMap<&str, Vec<_>>; RoutingPool::COUNT] = Default::default();
         let mut sglang_grpc = [0; RoutingPool::COUNT];
         let mut scoped = FxHashMap::<&str, InferencePoolCounts>::default();
+        let mut tag_backend = TagBackend::Xgrammar;
         for worker in members.iter() {
-            let spec = &worker.metadata().spec;
+            let meta = worker.metadata();
+            if receives_constraint(worker.as_ref()) {
+                tag_backend = merge_tag_backend(tag_backend, meta.decoding.backend);
+            }
+            let spec = &meta.spec;
             let pool = RoutingPool::of(worker.as_ref(), spec.runtime_type);
             let wire = Self::wire_of(worker.as_ref());
             let adapter = wire == (RuntimeType::Sglang, ConnectionMode::Grpc);
@@ -636,6 +675,7 @@ impl Generation for RoutingSnapshot {
             empty,
             sglang_grpc,
             scoped,
+            tag_backend,
             several_models,
             provider_index: None,
         }
@@ -693,6 +733,11 @@ impl RoutingSnapshot {
 
     pub fn pool(&self, pool: RoutingPool) -> &Workers {
         &self.pools[pool.index()]
+    }
+
+    /// Precomputed grammar backend across all constraint-receiving workers in this generation.
+    pub fn tag_backend(&self) -> TagBackend {
+        self.tag_backend
     }
 
     /// O(1) routing-state summary for `pool`, built once for this generation;
@@ -1389,6 +1434,62 @@ mod tests {
             .generation("m")
             .pool_summary(RoutingPool::GrpcPipelineRegular)
             .is_none());
+    }
+
+    #[test]
+    fn routing_snapshot_precomputes_tag_backend_including_pd_prefill_and_ignoring_encode() {
+        use std::collections::HashMap;
+
+        let mk = |url: &str, role: WorkerType, backend: Option<&str>| -> Arc<dyn Worker> {
+            let mut b = BasicWorkerBuilder::new(url)
+                .worker_type(role)
+                .connection_mode(ConnectionMode::Grpc)
+                .runtime_type(RuntimeType::Sglang);
+            if let Some(val) = backend {
+                b = b.labels(HashMap::from([(
+                    TagBackend::LABEL.to_string(),
+                    val.to_string(),
+                )]));
+            }
+            Arc::new(b.build())
+        };
+
+        assert_eq!(
+            RoutingSnapshot::of(Arc::from([])).tag_backend(),
+            TagBackend::Xgrammar
+        );
+        let xgr_dec = mk("grpc://d1:1", WorkerType::Decode, Some("xgrammar"));
+        let out_pre = mk("grpc://p1:1", WorkerType::Prefill, Some("outlines"));
+        let llg_pre = mk("grpc://p2:1", WorkerType::Prefill, Some("llguidance"));
+        let out_enc = mk("grpc://e1:1", WorkerType::Encode, Some("outlines"));
+        let llg_reg = mk("grpc://r1:1", WorkerType::Regular, Some("llguidance"));
+
+        assert_eq!(
+            RoutingSnapshot::of(Arc::from([Arc::clone(&xgr_dec), Arc::clone(&out_enc)]))
+                .tag_backend(),
+            TagBackend::Xgrammar,
+            "encode workers never constrain tokens"
+        );
+        assert_eq!(
+            RoutingSnapshot::of(Arc::from([Arc::clone(&xgr_dec), Arc::clone(&out_pre)]))
+                .tag_backend(),
+            TagBackend::Outlines,
+            "outlines PD prefill constrains effective backend to outlines"
+        );
+        assert_eq!(
+            RoutingSnapshot::of(Arc::from([
+                Arc::clone(&xgr_dec),
+                Arc::clone(&out_pre),
+                Arc::clone(&llg_pre),
+            ]))
+            .tag_backend(),
+            TagBackend::Llguidance,
+            "llguidance wins over outlines and xgrammar"
+        );
+        assert_eq!(
+            tag_backend_of(&[Arc::clone(&out_pre), Arc::clone(&llg_reg)]),
+            TagBackend::Llguidance
+        );
     }
 
     #[test]

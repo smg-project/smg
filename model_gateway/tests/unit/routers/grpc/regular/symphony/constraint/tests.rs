@@ -1756,6 +1756,7 @@ async fn messages_are_read_by_the_same_tables_and_their_tool_choice_forces_calls
             request: &message_request(json!({"tool_choice": {"type": "none"}})),
             continues: false,
             has_tools: true,
+            shared_tools: None,
         },
         None,
         PROMPT,
@@ -1850,13 +1851,13 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
     };
     let decided = |policy, start, turn: Option<ToolConstraint>| {
         worker_constraint(
-            WorkerDecoding {
+            WorkerDecoding::single(
                 policy,
                 start,
-                vocabulary: TagVocabulary::Current,
-                backend: TagBackend::Xgrammar,
-                strict_tools: false,
-            },
+                TagVocabulary::Current,
+                TagBackend::Xgrammar,
+                false,
+            ),
             Ok(Prepared::None),
             || Ok(turn),
             auto_tag,
@@ -1883,13 +1884,13 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
     for start in [FirstToken, AfterReasoning, Unknown] {
         for built_for_first_token in [true, false] {
             let prepared = worker_constraint(
-                WorkerDecoding {
-                    policy: Requested,
+                WorkerDecoding::single(
+                    Requested,
                     start,
-                    vocabulary: TagVocabulary::Current,
-                    backend: TagBackend::Xgrammar,
-                    strict_tools: false,
-                },
+                    TagVocabulary::Current,
+                    TagBackend::Xgrammar,
+                    false,
+                ),
                 Ok(Prepared::Constraint {
                     constraint: ToolConstraint::StructuralTag("prepared".to_string()),
                     first_token: built_for_first_token,
@@ -1936,13 +1937,13 @@ fn the_selected_workers_policy_decides_once() {
                   turn: Result<Option<ToolConstraint>, SymphonyError>| {
         let built = std::cell::RefCell::new(Vec::new());
         let decided = worker_constraint(
-            WorkerDecoding {
+            WorkerDecoding::single(
                 policy,
                 start,
-                vocabulary: TagVocabulary::Current,
-                backend: TagBackend::Xgrammar,
-                strict_tools: false,
-            },
+                TagVocabulary::Current,
+                TagBackend::Xgrammar,
+                false,
+            ),
             prepared,
             || {
                 built.borrow_mut().push("turn");
@@ -2078,13 +2079,13 @@ fn the_selected_workers_policy_decides_once() {
         );
     }
     let nothing = worker_constraint(
-        WorkerDecoding {
-            policy: Always,
-            start: AfterReasoning,
-            vocabulary: TagVocabulary::Current,
-            backend: TagBackend::Xgrammar,
-            strict_tools: false,
-        },
+        WorkerDecoding::single(
+            Always,
+            AfterReasoning,
+            TagVocabulary::Current,
+            TagBackend::Xgrammar,
+            false,
+        ),
         Ok(Prepared::None),
         || Ok(None),
         || AutoTag {
@@ -2140,13 +2141,13 @@ fn a_json_answers_tag_derives_for_the_selected_worker_and_the_worker_a_retry_tak
     };
     let decided = |start| {
         worker_constraint(
-            WorkerDecoding {
-                policy: ConstrainedDecoding::Requested,
+            WorkerDecoding::single(
+                ConstrainedDecoding::Requested,
                 start,
-                vocabulary: TagVocabulary::Current,
-                backend: TagBackend::Xgrammar,
-                strict_tools: false,
-            },
+                TagVocabulary::Current,
+                TagBackend::Xgrammar,
+                false,
+            ),
             Ok(Prepared::Answer(Arc::clone(&answer))),
             || panic!("requested: the whole turn is not asked"),
             || panic!("requested: the auto tag is not asked"),
@@ -2636,10 +2637,16 @@ fn the_models_workers_name_the_backend_when_one_compiles_no_tags() {
     assert_eq!(
         backend_of(&[
             worker(Regular, &[]),
-            worker(Prefill, &[(TagVocabulary::LABEL, "outlines")]),
             worker(Encode, &[(TagVocabulary::LABEL, "llguidance")]),
         ]),
         TagBackend::Xgrammar
+    );
+    assert_eq!(
+        backend_of(&[
+            worker(Decode, &[]),
+            worker(Prefill, &[(TagVocabulary::LABEL, "outlines")]),
+        ]),
+        TagBackend::Outlines
     );
 }
 
@@ -2676,12 +2683,14 @@ fn compiled_forced_calls_in_a_mixed_pool_work_on_xgrammar_and_refuse_on_outlines
             TagVocabulary::Current,
         )
     };
-    let decoding = |backend: TagBackend| WorkerDecoding {
-        policy: ConstrainedDecoding::Requested,
-        start: WorkerGrammarStart::FirstToken,
-        vocabulary: TagVocabulary::Current,
-        backend,
-        strict_tools: false,
+    let decoding = |backend: TagBackend| {
+        WorkerDecoding::single(
+            ConstrainedDecoding::Requested,
+            WorkerGrammarStart::FirstToken,
+            TagVocabulary::Current,
+            backend,
+            false,
+        )
     };
     let dummy_auto = || AutoTag {
         labels: Names::default(),
@@ -2755,7 +2764,7 @@ fn compiled_forced_calls_in_a_mixed_pool_work_on_xgrammar_and_refuse_on_outlines
     ));
     assert!(llg.pins_backend);
 
-    // decides_alike enforces matching backend under Requested and Always, and ignores Prefill.
+    // decides_alike enforces matching backend under Requested and Always, including PD Prefill.
     let w_xgr = BasicWorkerBuilder::new("grpc://xgr:50051")
         .label(WorkerGrammarStart::LABEL, "after_reasoning")
         .build();
@@ -2771,17 +2780,95 @@ fn compiled_forced_calls_in_a_mixed_pool_work_on_xgrammar_and_refuse_on_outlines
         .label(WorkerGrammarStart::LABEL, "first_token")
         .label(TagVocabulary::LABEL, TagVocabulary::LLGUIDANCE)
         .build();
-    let w_prefill = BasicWorkerBuilder::new("grpc://pre:50051")
+    let w_prefill_out = BasicWorkerBuilder::new("grpc://pre:50051")
         .worker_type(WorkerType::Prefill)
         .label(TagVocabulary::LABEL, TagVocabulary::OUTLINES)
+        .build();
+    let w_prefill_xgr = BasicWorkerBuilder::new("grpc://pre-xgr:50051")
+        .worker_type(WorkerType::Prefill)
         .build();
     assert!(decoding(TagBackend::Xgrammar).decides_alike(&w_xgr));
     assert!(!decoding(TagBackend::Xgrammar).decides_alike(&w_out_first));
     assert!(!decoding(TagBackend::Xgrammar).decides_alike(&w_llg));
-    assert!(decoding(TagBackend::Xgrammar).decides_alike(&w_prefill));
+    assert!(!decoding(TagBackend::Xgrammar).decides_alike(&w_prefill_out));
+    assert!(decoding(TagBackend::Xgrammar).decides_alike(&w_prefill_xgr));
     assert!(decoding(TagBackend::Outlines).decides_alike(&w_out_first));
     assert!(!decoding(TagBackend::Outlines).decides_alike(&w_out_after));
     assert!(!decoding(TagBackend::Outlines).decides_alike(&w_xgr));
+
+    // CompiledCallTag shares the unfiltered request's Arc<[Tool]> and Unknown tags reuse on AfterReasoning.
+    let prepared_unknown = constraint_for(
+        &read,
+        Asks::Chat(&req),
+        &tools,
+        None,
+        true,
+        false,
+        false,
+        true,
+        symphony::GrammarStart::Unknown,
+        TagBackend::Xgrammar,
+        TagVocabulary::Current,
+    )
+    .expect("prepared unknown");
+    let Prepared::CompiledCall { call, .. } = prepared_unknown else {
+        panic!("expected CompiledCall");
+    };
+    assert!(
+        Arc::ptr_eq(&call.tools, req.tools.as_ref().expect("request tools")),
+        "unfiltered compiled call shares request Arc<[Tool]> without cloning tools"
+    );
+    assert!(
+        !call.starts_at_once(),
+        "qwen3 has no opened_call_grammar, so starts_at_once stays false even with answer_opened"
+    );
+    let sentinel = ToolConstraint::StructuralTag("PREPARED_UNKNOWN_TAG".to_string());
+    let reused = worker_constraint(
+        WorkerDecoding::single(
+            ConstrainedDecoding::Requested,
+            WorkerGrammarStart::AfterReasoning,
+            TagVocabulary::Current,
+            TagBackend::Xgrammar,
+            false,
+        ),
+        Ok(Prepared::CompiledCall {
+            constraint: Some(sentinel.clone()),
+            prepared_start: symphony::GrammarStart::Unknown,
+            first_token: false,
+            call: Arc::clone(&call),
+        }),
+        || Ok(None),
+        dummy_auto,
+    )
+    .expect("after_reasoning reuses Unknown-pool tag");
+    assert_eq!(
+        reused.constraint.map(|c| c.to_tuple()),
+        Some(sentinel.to_tuple()),
+        "Unknown-pool tag must be reused on AfterReasoning without rebuilding"
+    );
+    let rebuilt = worker_constraint(
+        WorkerDecoding::single(
+            ConstrainedDecoding::Requested,
+            WorkerGrammarStart::FirstToken,
+            TagVocabulary::Current,
+            TagBackend::Xgrammar,
+            false,
+        ),
+        Ok(Prepared::CompiledCall {
+            constraint: Some(sentinel),
+            prepared_start: symphony::GrammarStart::Unknown,
+            first_token: false,
+            call,
+        }),
+        || Ok(None),
+        dummy_auto,
+    )
+    .expect("first_token rebuilds from Unknown");
+    assert_ne!(
+        rebuilt.constraint.map(|c| c.to_tuple().1),
+        Some("PREPARED_UNKNOWN_TAG".to_string()),
+        "FirstToken must rebuild instead of reusing an Unknown-pool tag"
+    );
 
     // Mixed FirstToken Xgrammar + AfterReasoning Outlines pool (GrammarStart::Either): compiled
     // forced call with open thought derives for the selected worker's FirstToken start (mandatory
@@ -2958,13 +3045,13 @@ fn the_older_registrys_constraint_is_not_the_tables() {
         ToolConstraint::StructuralTag("{}".to_string()),
     ] {
         let decided = worker_constraint(
-            WorkerDecoding {
-                policy: Requested,
-                start: Unknown,
-                vocabulary: TagVocabulary::Current,
-                backend: TagBackend::Xgrammar,
-                strict_tools: false,
-            },
+            WorkerDecoding::single(
+                Requested,
+                Unknown,
+                TagVocabulary::Current,
+                TagBackend::Xgrammar,
+                false,
+            ),
             Ok(Prepared::from(Some(constraint.clone()))),
             || panic!("requested: the whole turn is not asked"),
             || panic!("requested: the auto tag is not asked"),

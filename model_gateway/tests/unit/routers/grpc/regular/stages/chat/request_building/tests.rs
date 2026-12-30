@@ -384,4 +384,93 @@ async fn build_plan_on_sglang_keeps_required_call_schema_over_json_format_and_pr
         "client's explicit structural_tag response_format must be preserved: {:?}",
         req_tag.structural_tag()
     );
+    assert!(
+        req_tag.json_schema().is_none(),
+        "SGLang must not emit forced json_schema alongside client structural_tag"
+    );
+    let ResponseSpec::Chat(spec_tag) = built_tag.spec else {
+        panic!("a chat spec");
+    };
+    assert_eq!(
+        spec_tag.symphony.forcing, None,
+        "reader must not force tool arguments when SGLang preserves client structural_tag"
+    );
+    let mut events = ::symphony::Events::new();
+    let mut flushed = symphony::Delta::default();
+    let mut reader = symphony::Reader::new(
+        &spec_tag.symphony,
+        chat_tag.tools.clone().unwrap_or_default(),
+        &mut events,
+    )
+    .expect("reader");
+    reader
+        .tail(
+            "<x>{\"q\":\"a\"}</x>".to_string(),
+            &mut flushed,
+            &mut events,
+        )
+        .expect("tail");
+    reader
+        .end(
+            ::symphony::EngineFinish::Stop,
+            symphony::telemetry::Who {
+                request_id: "req-1",
+                model: MODEL,
+                choice: 0,
+            },
+            &mut events,
+        )
+        .expect("end");
+    let choice = ::symphony::adapt::chat::message(0, &events);
+    assert!(
+        choice.message.tool_calls.is_none(),
+        "client structural_tag output must not be read as broken lookup tool arguments: {:?}",
+        choice.message.tool_calls
+    );
+    assert_eq!(
+        choice.message.content.as_deref(),
+        Some("<x>{\"q\":\"a\"}</x>")
+    );
+
+    // 3. Same request on vLLM: vLLM overrides response_format with tool json_schema, so the reader
+    // keeps ForcedCall::Arguments for `lookup`.
+    let (vllm_client, vllm_engine) = mock_backend_client(MODEL).await;
+    let named_schema_vllm = reading::forced_call_schema(
+        &chat_tag.effective_tool_list(),
+        chat_tag.tool_choice.as_ref().expect("named choice"),
+    )
+    .expect("schema")
+    .expect("named schema");
+    let mut ctx_vllm =
+        RequestContext::for_chat(Arc::clone(&chat_tag), None, MODEL.to_string(), components());
+    ctx_vllm.state.clients = Some(ClientSelection::Single {
+        client: vllm_client,
+    });
+    ctx_vllm.state.preparation = Some(PreparationOutput::Chat {
+        token_ids: vec![1, 2, 3],
+        processed_messages: ProcessedMessages {
+            text: "<prompt>".to_string(),
+            unbilled_prompt_tokens: 0,
+            continued_final_message: false,
+            generation_prompt: true,
+        },
+        tool_constraints: Ok(symphony::Prepared::from(Some(named_schema_vllm))),
+    });
+    let built_vllm = stage
+        .build_plan(&mut ctx_vllm)
+        .await
+        .map_err(|refusal| refusal.status())
+        .expect("vllm plan built");
+    vllm_engine.abort();
+    let ExecutionPlan::Single(ProtoRequest::Generate(req_vllm)) = built_vllm.plan else {
+        panic!("a single generate plan")
+    };
+    assert!(
+        req_vllm.json_schema().is_some(),
+        "vLLM overrides response_format with forced tool json_schema"
+    );
+    let ResponseSpec::Chat(spec_vllm) = built_vllm.spec else {
+        panic!("a chat spec");
+    };
+    assert_eq!(spec_vllm.symphony.forcing.as_deref(), Some("lookup"));
 }

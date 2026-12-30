@@ -144,6 +144,7 @@ impl BuildStage for MessageRequestBuildingStage {
                 request: &messages_request,
                 continues: messages_request.continues_final_assistant(),
                 has_tools: spec.has_tools,
+                shared_tools: Some(&spec.chat_tools),
             },
             &spec.chat_tools,
             &processed_messages.text,

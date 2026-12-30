@@ -164,6 +164,10 @@ impl ModelWorkerSnapshot {
         self.aliased
     }
 
+    pub(crate) fn tag_backend(&self) -> openai_protocol::worker::TagBackend {
+        self.routing.tag_backend()
+    }
+
     /// Filled once a generation for each `(hinted, detailed)` by its first caller, so `offer`
     /// may read only what a worker holds from its construction and those two flags.
     pub(crate) fn encode_columns(

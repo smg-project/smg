@@ -414,22 +414,10 @@ pub(crate) fn vocabulary_of(workers: &[Arc<dyn Worker>]) -> TagVocabulary {
     }
 }
 
-/// A non-xgrammar backend wins when any generating worker runs it, so preparation never emits a
-/// structural tag that worker cannot compile.
+/// A non-xgrammar backend wins when any constraint-receiving worker (including PD prefill) runs it,
+/// so preparation never emits a structural tag that worker cannot compile.
 pub(crate) fn backend_of(workers: &[Arc<dyn Worker>]) -> TagBackend {
-    let mut outlines = false;
-    for worker in workers.iter().filter(|worker| generates(worker.as_ref())) {
-        match worker.metadata().decoding.backend {
-            TagBackend::Llguidance => return TagBackend::Llguidance,
-            TagBackend::Outlines => outlines = true,
-            TagBackend::Xgrammar => {}
-        }
-    }
-    if outlines {
-        TagBackend::Outlines
-    } else {
-        TagBackend::Xgrammar
-    }
+    smg_worker::registry::tag_backend_of(workers)
 }
 
 #[derive(Clone, Copy)]
@@ -441,6 +429,7 @@ pub(crate) enum Asks<'a> {
         /// The route takes the tools out of a request it still owns, so the request's own `tools`
         /// field reads `None` past the route; this records whether it declared any.
         has_tools: bool,
+        shared_tools: Option<&'a Arc<[Tool]>>,
     },
 }
 
@@ -451,6 +440,14 @@ impl<'a> Asks<'a> {
             request,
             continues,
             has_tools: request.tools.is_some(),
+            shared_tools: None,
+        }
+    }
+
+    fn shared_tools(self) -> Option<&'a Arc<[Tool]>> {
+        match self {
+            Self::Chat(request) => request.tools.as_ref(),
+            Self::Messages { shared_tools, .. } => shared_tools,
         }
     }
 
@@ -492,6 +489,12 @@ impl<'a> Asks<'a> {
             ),
             Self::Messages { .. } => false,
         }
+    }
+
+    /// Whether the request carries a non-JSON client constraint (`structural_tag`, `regex`, or
+    /// `ebnf`) that `set_aside_for` preserves over a forced-call JSON-schema fallback.
+    pub(crate) fn client_overrides_forced_schema(self) -> bool {
+        self.own_structural_tag() || self.constrains_outside_the_format()
     }
 
     pub(super) fn answer_schema(self) -> Option<Cow<'a, Value>> {
@@ -793,16 +796,22 @@ pub(crate) fn constraint_for(
     }
     let continues = asks.continues();
     if let Some(one_call) = asks.forced_call(tools) {
-        let compiled_tag = || {
+        let share_tools = || -> Arc<[Tool]> {
+            asks.shared_tools()
+                .filter(|arc| std::ptr::eq(tools, &***arc))
+                .map_or_else(|| Arc::from(tools), Arc::clone)
+        };
+        let compiled_tag = |starts_opened: bool| {
             Arc::new(CompiledCallTag {
                 format: Arc::clone(&format),
                 model: asks.model().to_string(),
-                tools: tools.to_vec(),
+                tools: share_tools(),
                 one_call,
                 reasoning_open,
                 model_opens_thought,
                 thought_closed,
                 answer_opened,
+                starts_opened,
                 continues,
             })
         };
@@ -815,11 +824,13 @@ pub(crate) fn constraint_for(
                     asks.model()
                 )));
             }
+            let starts_opened =
+                answer_opened && format.opened_call_grammar(tools, one_call).is_some();
             return Ok(Prepared::CompiledCall {
                 constraint: None,
                 prepared_start: start,
                 first_token: false,
-                call: compiled_tag(),
+                call: compiled_tag(starts_opened),
             });
         }
         // Compiled response-template calls spell for xgrammar at preparation so one non-xgrammar
@@ -830,24 +841,25 @@ pub(crate) fn constraint_for(
         } else {
             backend
         };
-        let wrap_compiled = |built: Prepared, p_start: GrammarStart| -> Prepared {
-            if !compiled {
-                return built;
-            }
-            match built {
-                Prepared::Constraint {
-                    constraint,
-                    first_token,
-                    ..
-                } => Prepared::CompiledCall {
-                    constraint: Some(constraint),
-                    prepared_start: p_start,
-                    first_token,
-                    call: compiled_tag(),
-                },
-                other => other,
-            }
-        };
+        let wrap_compiled =
+            |built: Prepared, p_start: GrammarStart, starts_opened: bool| -> Prepared {
+                if !compiled {
+                    return built;
+                }
+                match built {
+                    Prepared::Constraint {
+                        constraint,
+                        first_token,
+                        ..
+                    } => Prepared::CompiledCall {
+                        constraint: Some(constraint),
+                        prepared_start: p_start,
+                        first_token,
+                        call: compiled_tag(starts_opened),
+                    },
+                    other => other,
+                }
+            };
         let key_of = |answer_opened: bool| ForcedCallKey {
             table: Arc::downgrade(&format),
             compiled,
@@ -867,6 +879,7 @@ pub(crate) fn constraint_for(
                 return Ok(wrap_compiled(
                     Prepared::of_kept(call, GrammarStart::FirstToken),
                     GrammarStart::FirstToken,
+                    true,
                 ));
             }
             if let Some(grammar) = format.opened_call_grammar(tools, one_call) {
@@ -882,12 +895,12 @@ pub(crate) fn constraint_for(
                 if let (Some(calls), Some(call)) = (kept, built.to_keep()) {
                     calls.keep(key, call);
                 }
-                return Ok(wrap_compiled(built, GrammarStart::FirstToken));
+                return Ok(wrap_compiled(built, GrammarStart::FirstToken, true));
             }
         }
         let kept = kept.map(|calls| (calls, key_of(false)));
         if let Some(call) = kept.as_ref().and_then(|(calls, key)| calls.get(key)) {
-            return Ok(wrap_compiled(Prepared::of_kept(call, start), start));
+            return Ok(wrap_compiled(Prepared::of_kept(call, start), start, false));
         }
         let built = calls_tag(
             &format,
@@ -910,7 +923,7 @@ pub(crate) fn constraint_for(
                 calls.keep(key, call);
             }
         }
-        return Ok(wrap_compiled(built, start));
+        return Ok(wrap_compiled(built, start, false));
     }
     Ok(match asks.answer_schema() {
         Some(schema) => {
@@ -1161,12 +1174,13 @@ impl From<Option<ToolConstraint>> for Prepared {
 pub(crate) struct CompiledCallTag {
     format: Arc<Format>,
     model: String,
-    tools: Vec<Tool>,
+    tools: Arc<[Tool]>,
     one_call: bool,
     reasoning_open: bool,
     model_opens_thought: bool,
     thought_closed: bool,
     answer_opened: bool,
+    starts_opened: bool,
     continues: bool,
 }
 
@@ -1229,7 +1243,7 @@ impl TagForStart for CompiledCallTag {
     }
 
     fn starts_at_once(&self) -> bool {
-        self.answer_opened
+        self.starts_opened
     }
 }
 
@@ -1401,6 +1415,7 @@ impl AutoTag {
                     request,
                     continues: *continues,
                     has_tools: *has_tools,
+                    shared_tools: Some(tools),
                 },
                 Cow::Borrowed(&tools[..]),
             ),
@@ -1570,11 +1585,15 @@ pub(crate) fn worker_constraint(
                     grammar_backend_from(backend)
                 )));
             }
+            let reuses = prepared_start == start
+                || (prepared_start == GrammarStart::Unknown
+                    && start == GrammarStart::AfterReasoning)
+                || call.starts_at_once();
             let (constraint, first_token) = match constraint {
-                Some(c) if prepared_start == start || call.answer_opened => (Some(c), first_token),
+                Some(c) if reuses => (Some(c), first_token),
                 _ => {
                     let tag = call.for_start(start, backend, vocabulary)?;
-                    let ft = call.answer_opened || derived_for_first_token(&tag);
+                    let ft = call.starts_at_once() || derived_for_first_token(&tag);
                     (tag, ft)
                 }
             };

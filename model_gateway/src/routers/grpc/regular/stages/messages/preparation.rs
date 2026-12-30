@@ -155,6 +155,7 @@ impl MessagePreparationStage {
                 request,
                 continues: request.continues_final_assistant(),
                 has_tools: spec.has_tools,
+                shared_tools: Some(&spec.chat_tools),
             },
             &filtered_tools,
             forced_calls.as_deref(),
