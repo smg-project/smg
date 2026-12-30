@@ -64,7 +64,7 @@ impl std::error::Error for Unspelled {}
 
 impl Grammar {
     /// The grammar spelled for `backend`: a structural tag in `vocabulary` for xgrammar, a JSON
-    /// schema alone for outlines; `Unspelled` where the backend has no spelling for it.
+    /// schema alone for outlines and llguidance; `Unspelled` where the backend has no spelling.
     pub fn spelled(
         self,
         backend: GrammarBackend,
@@ -75,11 +75,10 @@ impl Grammar {
                 TagVocabulary::Current => self.payload_text(),
                 TagVocabulary::Older => self.in_older_vocabulary().payload_text(),
             })),
-            GrammarBackend::Outlines => self
+            GrammarBackend::Outlines | GrammarBackend::Llguidance => self
                 .json_schema_alone()
                 .map(Spelling::JsonSchema)
                 .ok_or(Unspelled { backend }),
-            GrammarBackend::Llguidance => Err(Unspelled { backend }),
         }
     }
 

@@ -205,8 +205,8 @@ def test_structural_tag_vocabulary_is_older_below_the_first_release_with_the_nod
 def test_structural_tag_vocabulary_applies_to_the_backends_that_run_xgrammar():
     # xgrammar by name, vLLM's auto (xgrammar for a structural tag) and a
     # backend the launcher could not resolve (the engines default to xgrammar
-    # where one runs); another backend has a vocabulary of its own, and
-    # `none` enforces nothing: nothing is said for them.
+    # where one runs); outlines/lm-format-enforcer report `outlines`,
+    # llguidance/guidance report `llguidance`, and `none` enforces nothing.
     for backend in ("xgrammar", " XGrammar ", "xgrammar:disable-any-whitespace", "auto", ""):
         assert cd.structural_tag_vocabulary(backend, "0.1.32") == "older", backend
         current = "xgrammar-0.2.7" if backend else ""

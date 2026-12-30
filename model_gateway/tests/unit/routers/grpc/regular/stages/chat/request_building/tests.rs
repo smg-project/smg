@@ -223,14 +223,90 @@ fn the_set_aside_follows_what_the_constraint_answers() {
         response_format,
         grammar,
     };
-    assert_eq!(set_aside_for(true, Some(&tag), false), aside(true, false));
-    assert_eq!(set_aside_for(true, Some(&tag), true), aside(true, true));
-    assert_eq!(set_aside_for(false, None, true), aside(true, true));
-
-    assert_eq!(set_aside_for(false, Some(&tag), false), aside(false, false));
     assert_eq!(
-        set_aside_for(true, Some(&schema), false),
+        set_aside_for(true, Some(&tag), false, false),
+        aside(true, false)
+    );
+    assert_eq!(
+        set_aside_for(true, Some(&tag), false, true),
+        aside(true, true)
+    );
+    assert_eq!(set_aside_for(false, None, false, true), aside(true, true));
+
+    assert_eq!(
+        set_aside_for(false, Some(&tag), false, false),
         aside(false, false)
     );
-    assert_eq!(set_aside_for(true, None, false), aside(false, false));
+    assert_eq!(
+        set_aside_for(true, Some(&schema), false, false),
+        aside(false, false)
+    );
+    // Forced-call JSON-schema fallback sets aside response_format so the call schema wins.
+    assert_eq!(
+        set_aside_for(true, Some(&schema), true, false),
+        aside(true, false)
+    );
+    assert_eq!(set_aside_for(true, None, true, false), aside(false, false));
+    assert_eq!(set_aside_for(true, None, false, false), aside(false, false));
+}
+
+#[tokio::test]
+async fn a_forced_call_schema_fallback_sets_aside_response_format_in_the_emitted_proto() {
+    let (client, engine) = mock_backend_client(MODEL).await;
+    let chat: Arc<ChatCompletionRequest> = Arc::new(
+        serde_json::from_value(json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": "required",
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+                },
+            }],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "out", "schema": {"type": "object"}},
+            },
+        }))
+        .expect("chat request"),
+    );
+    let call_schema = ("json_schema".to_string(), r#"{"type":"array"}"#.to_string());
+    let set_aside = set_aside_for(true, Some(&call_schema), true, false);
+    assert!(set_aside.response_format);
+    let mut ctx =
+        RequestContext::for_chat(Arc::clone(&chat), None, MODEL.to_string(), components());
+    ctx.state.clients = Some(ClientSelection::Single { client });
+    let (plan, _) = build_chat_backed_plan(
+        &mut ctx,
+        &chat,
+        ProviderProfile::for_model(MODEL),
+        "<prompt>".to_string(),
+        true,
+        false,
+        vec![1, 2, 3],
+        Some(call_schema),
+        set_aside,
+        None,
+        false,
+        Vec::new(),
+        "chatcmpl-",
+        PlanSettings {
+            inject_pd_metadata: false,
+            plan_kind: ExecutionPlanKind::Single,
+        },
+    )
+    .await
+    .map_err(|refusal| refusal.status())
+    .expect("built");
+    engine.abort();
+    let ExecutionPlan::Single(ProtoRequest::Generate(request)) = plan else {
+        panic!("a single generate plan")
+    };
+    assert_eq!(
+        request.json_schema(),
+        Some(r#"{"type":"array"}"#),
+        "forced call schema must win over response_format"
+    );
 }

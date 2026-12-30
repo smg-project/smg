@@ -624,8 +624,9 @@ What the table says beyond the others:
   its text over and drops the bytes, a quoted thinking marker opens a thought, a quoted close
   ends the message early, and a quoted close inside a call's arguments ends the call there. The
   family's own parsers keep such spellings under their JSON mode, in the answer and in a call's
-  arguments alike, and the table reads the same under `Engine::reads_json_answer`, which the
-  gateway sets from the request's response format (`docs/engine.md`): the quote state is read
+  arguments alike, and the table reads the same under `Engine::reads_json_answer` (which the
+  gateway sets from the request's response format) or, for call arguments alone,
+  `Engine::reads_json_calls` (`docs/engine.md`): the quote state is read
   over the answer's text and over a call's arguments (a named-JSON call is one JSON value), a
   marker inside a string takes no row, and a frame outside the strings is a call as before, its
   arguments whole when they quote a spelling. The cases are the parsers' own, in the table's
@@ -1058,8 +1059,8 @@ the output as it comes, a marker where its state has a row for it and a block ob
   calls, where that parser read the list's own objects alone.
 - **`<|END_ACTION|>` inside a string argument ends the block there**, where that parser read on
   to the next one. A reader that follows the strings of the JSON keeps the marker as the
-  string's text, as that parser did: the forced variants, and the JSON-answer option
-  (`Engine::reads_json_answer`) inside a call.
+  string's text, as that parser did: the forced variants, `Engine::reads_json_answer`, and
+  `Engine::reads_json_calls` inside a call.
 - **Whitespace.** Whitespace alone between one part's close and the next part's opener is the
   template's wrapping and is dropped, where that parser kept it inside the text it joined.
   Whitespace alone inside an action block is content, where that parser dropped the block. The

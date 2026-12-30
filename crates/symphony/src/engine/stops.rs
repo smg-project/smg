@@ -758,7 +758,7 @@ impl Engine {
         if self.pending.is_some() || self.state >= 64 {
             return false;
         }
-        let quoted = (self.json_answer || self.json_calls_quoted) && {
+        let quoted = self.json_answer && {
             let mut quoted = self.quoted;
             quoted.advance(unread);
             quoted.in_string && self.in_json()

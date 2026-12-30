@@ -183,6 +183,7 @@ impl ChatRequestBuildingStage {
         let format_set_aside = set_aside_for(
             chat_request.response_format.is_some(),
             tool_constraints.as_ref(),
+            assignment.forcing.is_some(),
             whole_turn,
         );
         let generation_prompt = processed_messages.generation_prompt;
@@ -242,10 +243,11 @@ impl ChatRequestBuildingStage {
 fn set_aside_for(
     names_a_format: bool,
     tool_constraints: Option<&(String, String)>,
+    forced_call: bool,
     whole_turn: bool,
 ) -> FormatSetAside {
-    let answered =
-        names_a_format && tool_constraints.is_some_and(|(kind, _)| kind == "structural_tag");
+    let answered = names_a_format
+        && tool_constraints.is_some_and(|(kind, _)| kind == "structural_tag" || forced_call);
     FormatSetAside {
         response_format: answered || whole_turn,
         grammar: whole_turn,
