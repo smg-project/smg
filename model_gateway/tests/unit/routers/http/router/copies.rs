@@ -342,6 +342,16 @@ async fn answered(router: &Router, headers: &HeaderMap) -> (StatusCode, String) 
     (status, text)
 }
 
+/// The status and response headers of a live answer, after draining its streamed body cleanly.
+async fn answered_headers(router: &Router, headers: &HeaderMap) -> (StatusCode, HeaderMap) {
+    let answer = chat(router, headers).await;
+    let status = answer.status();
+    let response_headers = answer.headers().clone();
+    let body = tokio::time::timeout(Duration::from_secs(10), answer.into_body().collect()).await;
+    let _ = body.expect("the live answer ends").expect("the live body");
+    (status, response_headers)
+}
+
 async fn until(what: &str, holds: impl Fn() -> bool) {
     for _ in 0..2_000 {
         if holds() {
@@ -1829,10 +1839,9 @@ fn a_gateway_issued_session_id_reaches_the_copy_and_keeps_the_session_pinned() {
         let hold_a = WorkerLoadGuard::with_key(Arc::clone(&wa), None);
         let mut first_headers = HeaderMap::new();
         first_headers.insert(&OWN_REQUEST_ID, HeaderValue::from_static("talk-1"));
-        let first = chat(&router, &first_headers).await;
-        assert_eq!(first.status(), StatusCode::OK);
-        let issued = first
-            .headers()
+        let (status, first_resp_headers) = answered_headers(&router, &first_headers).await;
+        assert_eq!(status, StatusCode::OK);
+        let issued = first_resp_headers
             .get(SESSION)
             .expect("gateway issues session id")
             .clone();
@@ -1846,7 +1855,7 @@ fn a_gateway_issued_session_id_reaches_the_copy_and_keeps_the_session_pinned() {
         let hold_b = WorkerLoadGuard::with_key(Arc::clone(&wb), None);
         let mut follow = HeaderMap::new();
         follow.insert(SESSION, issued);
-        assert_eq!(chat(&router, &follow).await.status(), StatusCode::OK);
+        assert_eq!(answered(&router, &follow).await.0, StatusCode::OK);
         until("follow-up copy finished", || {
             trial_a.seen() + trial_b.seen() == 2 && free(copies_of(&router)).0 == 1024
         })
@@ -1889,15 +1898,15 @@ fn a_gateway_issued_session_id_reaches_the_copy_and_keeps_the_session_pinned() {
                 &OWN_REQUEST_ID,
                 HeaderValue::from_str(&format!("talk-{i}")).expect("id"),
             );
-            let first = chat(&router, &h1).await;
-            assert_eq!(first.status(), StatusCode::OK);
-            let id = first.headers().get(SESSION).expect("issued").clone();
+            let (status, first_resp_headers) = answered_headers(&router, &h1).await;
+            assert_eq!(status, StatusCode::OK);
+            let id = first_resp_headers.get(SESSION).expect("issued").clone();
             until("turn 1 settled", || free(copies_of(&router)).0 == 1024).await;
             let got1 = trial.seen() - before;
 
             let mut h2 = HeaderMap::new();
             h2.insert(SESSION, id);
-            assert_eq!(chat(&router, &h2).await.status(), StatusCode::OK);
+            assert_eq!(answered(&router, &h2).await.0, StatusCode::OK);
             until("turn 2 settled", || free(copies_of(&router)).0 == 1024).await;
             let got2 = trial.seen() - before - got1;
 
@@ -2003,10 +2012,9 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
         let hold_a = WorkerLoadGuard::with_key(Arc::clone(&wa), None);
         let mut h1 = HeaderMap::new();
         h1.insert(&OWN_REQUEST_ID, HeaderValue::from_static("talk-trace"));
-        let first = chat(&router, &h1).await;
-        assert_eq!(first.status(), StatusCode::OK);
-        let issued = first
-            .headers()
+        let (status, first_resp_headers) = answered_headers(&router, &h1).await;
+        assert_eq!(status, StatusCode::OK);
+        let issued = first_resp_headers
             .get("tracestate")
             .expect("issued under tracestate")
             .clone();
@@ -2038,7 +2046,7 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
         let hold_b = WorkerLoadGuard::with_key(Arc::clone(&wb), None);
         let mut h2 = HeaderMap::new();
         h2.insert("tracestate", issued);
-        assert_eq!(chat(&router, &h2).await.status(), StatusCode::OK);
+        assert_eq!(answered(&router, &h2).await.0, StatusCode::OK);
         until("turn 2 pinned on trial_b", || {
             trial_a.seen() + trial_b.seen() == 2 && free(copies_of(&router)).0 == 1024
         })
@@ -2051,7 +2059,7 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
         copy_facts.lock().clear();
         let mut h3 = HeaderMap::new();
         h3.insert("tracestate", HeaderValue::from_static("k=v"));
-        assert_eq!(chat(&router, &h3).await.status(), StatusCode::OK);
+        assert_eq!(answered(&router, &h3).await.0, StatusCode::OK);
         until("turn 3 copied", || {
             trial_a.seen() + trial_b.seen() == 3 && free(copies_of(&router)).0 == 1024
         })
@@ -2113,10 +2121,9 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
         let hold_a = WorkerLoadGuard::with_key(Arc::clone(&wa), None);
         let mut first_headers = HeaderMap::new();
         first_headers.insert(&OWN_REQUEST_ID, HeaderValue::from_static("talk-proto"));
-        let first = chat(&router, &first_headers).await;
-        assert_eq!(first.status(), StatusCode::OK);
-        let issued = first
-            .headers()
+        let (status, first_resp_headers) = answered_headers(&router, &first_headers).await;
+        assert_eq!(status, StatusCode::OK);
+        let issued = first_resp_headers
             .get("anthropic-version")
             .expect("issued under anthropic-version")
             .clone();
@@ -2132,7 +2139,7 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
         let hold_b = WorkerLoadGuard::with_key(Arc::clone(&wb), None);
         let mut follow = HeaderMap::new();
         follow.insert("anthropic-version", issued);
-        assert_eq!(chat(&router, &follow).await.status(), StatusCode::OK);
+        assert_eq!(answered(&router, &follow).await.0, StatusCode::OK);
         until("follow-up pinned on trial_b", || {
             trial_a.seen() + trial_b.seen() == 2 && free(copies_of(&router)).0 == 1024
         })
@@ -2173,7 +2180,7 @@ fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
         );
         let mut hdr = HeaderMap::new();
         hdr.insert(&OWN_REQUEST_ID, HeaderValue::from_static("0"));
-        assert_eq!(chat(&router, &hdr).await.status(), StatusCode::OK);
+        assert_eq!(answered(&router, &hdr).await.0, StatusCode::OK);
         until("targeted copy settled", || {
             free(copies_of(&router)).0 == 1024
         })
