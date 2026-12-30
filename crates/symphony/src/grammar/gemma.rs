@@ -1,6 +1,7 @@
 //! Gemma's calls, written from the table's markers as Gemma 4's `format_argument` macro writes
 //! them; open objects, open lists and untyped values admit nested containers to [`OPEN_DEPTH`]
-//! levels before falling back to a string or a bare literal, since structural tags cannot recurse.
+//! levels, fewer where the object around them would pass `NODES`, before falling back to a string
+//! or a bare literal, since structural tags cannot recurse.
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
@@ -30,6 +31,7 @@ struct Walk {
     expanding: Vec<String>,
     depth: usize,
     values: usize,
+    open: usize,
 }
 
 impl Walk {
@@ -38,6 +40,7 @@ impl Walk {
             expanding: Vec::new(),
             depth: DEPTH,
             values: VALUES,
+            open: OPEN_DEPTH,
         }
     }
 }
@@ -74,15 +77,22 @@ struct Ends<'a> {
 }
 
 impl Ends<'_> {
-    /// Sorted ignoring case, as the template's `dictsort` does; past [`NODES`] (estimated before
-    /// [`joined`] copies the pairs) the object takes any pairs.
+    /// Sorted ignoring case, as the template's `dictsort` does. Past [`NODES`] (estimated before
+    /// [`joined`] copies the pairs) the pairs are written again with open values a level
+    /// shallower, each try from the same budget of values, and only past it at no level does the
+    /// object take any pairs. A map without named members takes its values' own schema.
     fn members(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
         let target = definitions.target_of(schema);
         let properties = keyword(schema, target, "properties")
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return self.any_members(OPEN_DEPTH);
+            return match keyword(schema, target, "additionalProperties") {
+                Some(values) if values.is_object() => {
+                    any_pairs(self.value(values, definitions, walk))
+                }
+                _ => any_pairs(self.any_value(walk.open)),
+            };
         };
         let required: Vec<&str> = keyword(schema, target, "required")
             .and_then(Value::as_array)
@@ -91,25 +101,30 @@ impl Ends<'_> {
         let required = Required::from(required);
         let mut sorted: Vec<(&String, &Value)> = properties.iter().collect();
         sorted.sort_by_cached_key(|(key, _)| key.to_lowercase());
-        let pairs: Vec<(Grammar, bool)> = sorted
-            .into_iter()
-            .map(|(key, property)| {
-                let pair = Grammar::Sequence(vec![
-                    Grammar::ConstString(format!("{key}:")),
-                    self.value(property, definitions, walk),
-                ]);
-                (pair, required.holds(key))
-            })
-            .collect();
-        let weights: Vec<(usize, bool)> = pairs
-            .iter()
-            .map(|(pair, required)| (pair.nodes(), *required))
-            .collect();
-        if joined_nodes(&weights) <= NODES {
-            joined(&pairs, ",")
-        } else {
-            self.any_members(OPEN_DEPTH)
+        let (values, open) = (walk.values, walk.open);
+        for depth in (0..=open).rev() {
+            (walk.values, walk.open) = (values, depth);
+            let pairs: Vec<(Grammar, bool)> = sorted
+                .iter()
+                .map(|(key, property)| {
+                    let pair = Grammar::Sequence(vec![
+                        Grammar::ConstString(format!("{key}:")),
+                        self.value(property, definitions, walk),
+                    ]);
+                    (pair, required.holds(key))
+                })
+                .collect();
+            let weights: Vec<(usize, bool)> = pairs
+                .iter()
+                .map(|(pair, required)| (pair.nodes(), *required))
+                .collect();
+            if joined_nodes(&weights) <= NODES {
+                walk.open = open;
+                return joined(&pairs, ",");
+            }
         }
+        walk.open = open;
+        any_pairs(self.any_value(open))
     }
 
     fn value(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
@@ -167,7 +182,7 @@ impl Ends<'_> {
                     Some(self.typed(&single, definitions, walk))
                 })
                 .collect();
-            return one_of(branches, || self.any_value(OPEN_DEPTH));
+            return one_of(branches, || self.any_value(walk.open));
         }
         for union in ["anyOf", "oneOf"] {
             if let Some(members) = keyword(schema, target, union).and_then(Value::as_array) {
@@ -175,7 +190,7 @@ impl Ends<'_> {
                     .iter()
                     .map(|member| self.value(member, definitions, walk))
                     .collect();
-                return one_of(branches, || self.any_value(OPEN_DEPTH));
+                return one_of(branches, || self.any_value(walk.open));
             }
         }
         if let Some(options) = keyword(schema, target, "enum").and_then(Value::as_array) {
@@ -205,7 +220,7 @@ impl Ends<'_> {
             Some(("array", _)) => self.list(schema, definitions, walk),
             Some(("null", _)) => Grammar::ConstString(self.spelling.null.to_string()),
             Some((_, value)) => value,
-            None => self.any_value(OPEN_DEPTH),
+            None => self.any_value(walk.open),
         }
     }
 
@@ -213,7 +228,7 @@ impl Ends<'_> {
         let target = definitions.target_of(schema);
         let item = match keyword(schema, target, "items") {
             Some(items) if items.is_object() => self.value(items, definitions, walk),
-            _ => self.any_value(OPEN_DEPTH),
+            _ => self.any_value(walk.open),
         };
         Grammar::Sequence(vec![
             Grammar::ConstString("[".to_string()),
@@ -242,7 +257,7 @@ impl Ends<'_> {
         if let Some(below) = depth.checked_sub(1) {
             choices.push(Grammar::Sequence(vec![
                 Grammar::ConstString("{".to_string()),
-                self.any_members(below),
+                any_pairs(self.any_value(below)),
                 Grammar::ConstString("}".to_string()),
             ]));
             choices.push(Grammar::Sequence(vec![
@@ -254,15 +269,6 @@ impl Ends<'_> {
         Grammar::Or(choices)
     }
 
-    fn any_members(&self, depth: usize) -> Grammar {
-        let pair = Grammar::Sequence(vec![
-            Grammar::Regex(KEY.to_string()),
-            Grammar::ConstString(":".to_string()),
-            self.any_value(depth),
-        ]);
-        Grammar::Optional(Box::new(repeated(pair, ",")))
-    }
-
     fn excluding(&self, texts: &[&str]) -> Vec<String> {
         texts
             .iter()
@@ -270,6 +276,15 @@ impl Ends<'_> {
             .map(|text| text.to_string())
             .collect()
     }
+}
+
+fn any_pairs(value: Grammar) -> Grammar {
+    let pair = Grammar::Sequence(vec![
+        Grammar::Regex(KEY.to_string()),
+        Grammar::ConstString(":".to_string()),
+        value,
+    ]);
+    Grammar::Optional(Box::new(repeated(pair, ",")))
 }
 
 fn is_of_type(option: &Value, one: &str) -> bool {
@@ -320,9 +335,22 @@ mod tests {
                 {"type": "const_string", "value": ":"},
                 item,
             ]});
-            let list = |one: Value| value!({"type": "optional", "content": {"type": "sequence", "elements": [one, {"type": "star", "content": then(one)}]}});
-            choices.push(value!({"type": "sequence", "elements": [{"type": "const_string", "value": "{"}, list(pair), {"type": "const_string", "value": "}"}]}));
-            choices.push(value!({"type": "sequence", "elements": [{"type": "const_string", "value": "["}, list(item), {"type": "const_string", "value": "]"}]}));
+            let list = |one: Value| {
+                value!({"type": "optional", "content": {"type": "sequence", "elements": [
+                    one,
+                    {"type": "star", "content": then(one)},
+                ]}})
+            };
+            choices.push(value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": "{"},
+                list(pair),
+                {"type": "const_string", "value": "}"},
+            ]}));
+            choices.push(value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": "["},
+                list(item),
+                {"type": "const_string", "value": "]"},
+            ]}));
         }
         value!({"type": "or", "elements": choices})
     }
@@ -804,6 +832,69 @@ mod tests {
         });
         let grammar = ends.members(&heavy, Definitions::of(&heavy), &mut Walk::new());
         assert_eq!(grammar.to_json(), any_pairs());
+    }
+
+    #[test]
+    fn open_values_lose_depth_before_an_object_loses_its_names_and_a_map_keeps_its_values() {
+        let ends = Ends {
+            call_exits: &["<tool_call|>"],
+            spelling: Spelling::GEMMA4,
+        };
+        let members = |schema: &Value, open| {
+            let mut walk = Walk {
+                open,
+                ..Walk::new()
+            };
+            ends.members(schema, Definitions::of(schema), &mut walk)
+        };
+        let object = |count, value: &Value| {
+            let properties: serde_json::Map<String, Value> = (0..count)
+                .map(|at| (format!("k{at:02}"), value.clone()))
+                .collect();
+            value!({"type": "object", "properties": properties})
+        };
+        let open = value!({"type": "object"});
+        let http = value!({"type": "object", "required": ["url"], "properties": {
+            "url": {"type": "string"},
+            "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"]},
+            "headers": open, "params": open, "body": open, "cookies": open,
+        }});
+        let items = value!({"type": "object", "properties": {"a": open, "b": open, "c": open}});
+        let rows = value!({"type": "object", "required": ["rows"], "properties": {
+            "rows": {"type": "array", "items": items},
+        }});
+        // Each keeps its names at the deepest open level that fits.
+        for (schema, name, fits) in [
+            (&http, "url:", 1),
+            (&rows, "a:", 1),
+            (&object(8, &open), "k07:", 0),
+        ] {
+            let grammar = members(schema, OPEN_DEPTH);
+            let written = serde_json::to_string(&grammar.to_json()).expect("JSON");
+            assert!(
+                grammar.nodes() <= NODES && written.contains(name),
+                "{written}"
+            );
+            assert_eq!(grammar, members(schema, fits), "{name}");
+        }
+        // An open member after one that went shallower, or took any pairs, keeps its own depth.
+        let alone = members(
+            &value!({"type": "object", "properties": {"z": open}}),
+            OPEN_DEPTH,
+        );
+        let z = alone.to_json()["content"]["elements"][0].to_string();
+        for child in [object(5, &open), object(30, &value!({"type": "string"}))] {
+            let parent = value!({"type": "object", "properties": {"big": child, "z": open}});
+            assert!(members(&parent, OPEN_DEPTH)
+                .to_json()
+                .to_string()
+                .contains(&z));
+        }
+        let map = value!({"type": "object", "additionalProperties": {
+            "type": ["string", "number", "boolean", "null"],
+        }});
+        let written = members(&map, OPEN_DEPTH).to_json().to_string();
+        assert!(!written.contains(r#""value":"[""#) && !written.contains(r#""value":"{""#));
     }
 
     #[test]
