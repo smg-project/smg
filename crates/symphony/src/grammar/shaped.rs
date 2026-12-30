@@ -287,7 +287,7 @@ impl<'l> Parameters<'l> {
             if limited && after.is_empty() {
                 return None;
             }
-            let value = values.of(property, definitions);
+            let value = values.of(property, &definitions);
             pairs.push((sequence(vec![text(&before), value, text(&after)]), required));
         }
         if !self.separator.is_empty() && !limited {
@@ -370,7 +370,7 @@ impl Values {
         }
     }
 
-    fn of(&self, property: &Value, definitions: Definitions<'_>) -> Grammar {
+    fn of(&self, property: &Value, definitions: &Definitions<'_>) -> Grammar {
         let python = self.spellings.words == Words::Python;
         let words = |json: &[&str], spelled: &[&str]| {
             let words = if python { spelled } else { json };

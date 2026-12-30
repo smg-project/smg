@@ -65,7 +65,7 @@ impl Budget {
         })
     }
 
-    fn fragment_cost(&mut self, schema: &Value, definitions: Definitions<'_>) -> Option<usize> {
+    fn fragment_cost(&mut self, schema: &Value, definitions: &Definitions<'_>) -> Option<usize> {
         let key = std::ptr::from_ref(schema) as usize;
         if let Some(known) = self.fragment_bytes.get(&key) {
             return known.filter(|cost| *cost <= self.leaf_bytes);
@@ -179,7 +179,7 @@ impl Writer<'_> {
             format!("{}{}{name}\">", self.separator, markers.call_open),
             self.members(
                 parameters,
-                definitions,
+                &definitions,
                 markers.call_close,
                 DEPTH,
                 &mut budget,
@@ -193,7 +193,7 @@ impl Writer<'_> {
     fn members(
         &self,
         schema: &Value,
-        definitions: Definitions<'_>,
+        definitions: &Definitions<'_>,
         close: &str,
         depth: usize,
         budget: &mut Budget,
@@ -256,7 +256,7 @@ impl Writer<'_> {
 
     /// `None` for a schema typed `null`, written as nothing; the one place that decides, for
     /// counting an object's writing properties and for the writing itself.
-    fn how(schema: &Value, definitions: Definitions<'_>, depth: usize) -> Option<Writes> {
+    fn how(schema: &Value, definitions: &Definitions<'_>, depth: usize) -> Option<Writes> {
         let Some(depth) = depth.checked_sub(1) else {
             return Some(Writes::AnyText);
         };
@@ -270,7 +270,7 @@ impl Writer<'_> {
     fn value(
         &self,
         schema: &Value,
-        definitions: Definitions<'_>,
+        definitions: &Definitions<'_>,
         close: &str,
         writes: Writes,
         budget: &mut Budget,
@@ -316,7 +316,7 @@ impl Writer<'_> {
     fn items(
         &self,
         items: &Value,
-        definitions: Definitions<'_>,
+        definitions: &Definitions<'_>,
         depth: usize,
         budget: &mut Budget,
     ) -> Grammar {
@@ -594,6 +594,29 @@ mod tests {
                     "value": format!("{SEP}<item>{SEP}</item>"),
                 }}),
             )
+        );
+        let nl44k = value!({
+            "type": "object",
+            "properties": {"n": {"type": "integer", "not": {"const": "\n".repeat(44_000)}}},
+            "required": ["n"],
+        });
+        let nl_tool = Tool {
+            tool_type: "function".to_string(),
+            function: openai_protocol::common::Function {
+                name: "f".to_string(),
+                description: None,
+                parameters: Some(nl44k),
+                strict: None,
+                extra: Default::default(),
+            },
+        };
+        let nl_g = formats::minimax_m3()
+            .grammar(&[nl_tool], true, false)
+            .expect("minimax grammar")
+            .payload_text();
+        assert!(
+            nl_g.contains(r#""type":"json_schema""#),
+            "44k-newline integer constraint (88 KB) must stay json_schema under LEAF_BYTES"
         );
     }
 

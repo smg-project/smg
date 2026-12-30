@@ -56,7 +56,7 @@ pub(super) fn calls(
             let parameters = tool.function.parameters_schema();
             Tag::new(
                 format!("{}call:{}{{", markers.call_open, tool.function.name),
-                ends.members(parameters, Definitions::of(parameters), &mut Walk::new()),
+                ends.members(parameters, &Definitions::of(parameters), &mut Walk::new()),
                 format!("}}{}", markers.call_close),
             )
         })
@@ -74,7 +74,7 @@ struct Ends<'a> {
 impl Ends<'_> {
     /// Sorted ignoring case, as the template's `dictsort` does; past [`NODES`] (estimated before
     /// [`joined`] copies the pairs) the object takes any pairs.
-    fn members(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
+    fn members(&self, schema: &Value, definitions: &Definitions<'_>, walk: &mut Walk) -> Grammar {
         let target = definitions.target_of(schema);
         let properties = keyword(schema, target, "properties")
             .and_then(Value::as_object)
@@ -110,7 +110,7 @@ impl Ends<'_> {
         }
     }
 
-    fn value(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
+    fn value(&self, schema: &Value, definitions: &Definitions<'_>, walk: &mut Walk) -> Grammar {
         let (Some(depth), Some(values)) = (walk.depth.checked_sub(1), walk.values.checked_sub(1))
         else {
             return self.any_value();
@@ -132,7 +132,7 @@ impl Ends<'_> {
         grammar
     }
 
-    fn typed(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
+    fn typed(&self, schema: &Value, definitions: &Definitions<'_>, walk: &mut Walk) -> Grammar {
         let target = definitions.target_of(schema);
         if let Some(types) = keyword(schema, target, "type").and_then(Value::as_array) {
             // A type no `enum` member has admits nothing, since `enum` constrains every value, and
@@ -207,7 +207,7 @@ impl Ends<'_> {
         }
     }
 
-    fn list(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
+    fn list(&self, schema: &Value, definitions: &Definitions<'_>, walk: &mut Walk) -> Grammar {
         let target = definitions.target_of(schema);
         let item = match keyword(schema, target, "items") {
             Some(items) if items.is_object() => self.value(items, definitions, walk),
@@ -527,7 +527,7 @@ mod tests {
         };
         let definitions = Definitions::of(&root);
         assert_eq!(
-            ends.value(&root["properties"]["unit"], definitions, &mut Walk::new())
+            ends.value(&root["properties"]["unit"], &definitions, &mut Walk::new())
                 .to_json(),
             value!({"type": "or", "elements": [
                 {"type": "const_string", "value": "<|\"|>c<|\"|>"},
@@ -535,7 +535,7 @@ mod tests {
             ]})
         );
         assert_eq!(
-            ends.value(&root["properties"]["count"], definitions, &mut Walk::new())
+            ends.value(&root["properties"]["count"], &definitions, &mut Walk::new())
                 .to_json(),
             value!({"type": "json_schema", "json_schema": {
                 "$ref": "#/$defs/Count",
@@ -543,7 +543,7 @@ mod tests {
             }})
         );
         assert_eq!(
-            ends.value(&value!({"type": "array"}), definitions, &mut Walk::new())
+            ends.value(&value!({"type": "array"}), &definitions, &mut Walk::new())
                 .to_json()["elements"][1]["content"]["elements"][0],
             untyped()
         );
@@ -574,7 +574,9 @@ mod tests {
             spelling: Spelling::GEMMA4,
         };
         let definitions = Definitions::of(&root);
-        let members = ends.members(&root, definitions, &mut Walk::new()).to_json();
+        let members = ends
+            .members(&root, &definitions, &mut Walk::new())
+            .to_json();
         let members = members["elements"].as_array().expect("four pairs");
         let node = value!({"type": "sequence", "elements": [
             {"type": "const_string", "value": "{"},
@@ -640,7 +642,7 @@ mod tests {
         };
         let written = serde_json::to_string(
             &ends
-                .members(&chain, Definitions::of(&chain), &mut Walk::new())
+                .members(&chain, &Definitions::of(&chain), &mut Walk::new())
                 .to_json(),
         )
         .expect("JSON");
@@ -669,7 +671,7 @@ mod tests {
             "$defs": defs,
         });
         let mut walk = Walk::new();
-        let grammar = ends.members(&wide, Definitions::of(&wide), &mut walk);
+        let grammar = ends.members(&wide, &Definitions::of(&wide), &mut walk);
         assert_eq!(walk.values, 0, "the budget is spent");
         assert!(grammar.nodes() <= NODES, "{} nodes", grammar.nodes());
 
@@ -686,7 +688,7 @@ mod tests {
         }
         let two_levels = value!({"type": "object", "properties": outer});
         let mut walk = Walk::new();
-        let grammar = ends.members(&two_levels, Definitions::of(&two_levels), &mut walk);
+        let grammar = ends.members(&two_levels, &Definitions::of(&two_levels), &mut walk);
         assert_eq!(
             walk.values,
             VALUES - 110,
@@ -709,7 +711,7 @@ mod tests {
         ]});
         let nullable = value!({"type": ["string", "null"], "enum": ["F", "C", null]});
         assert_eq!(
-            ends.value(&nullable, definitions, &mut Walk::new())
+            ends.value(&nullable, &definitions, &mut Walk::new())
                 .to_json(),
             value!({"type": "or", "elements": [
                 strings,
@@ -718,13 +720,13 @@ mod tests {
         );
         let not_null = value!({"type": ["string", "null"], "enum": ["F", "C"]});
         assert_eq!(
-            ends.value(&not_null, definitions, &mut Walk::new())
+            ends.value(&not_null, &definitions, &mut Walk::new())
                 .to_json(),
             strings
         );
         let repeated = value!({"type": ["null", "null", "null", "string", "unknown"]});
         assert_eq!(
-            ends.value(&repeated, definitions, &mut Walk::new())
+            ends.value(&repeated, &definitions, &mut Walk::new())
                 .to_json(),
             value!({"type": "or", "elements": [
                 {"type": "const_string", "value": "null"},
@@ -748,12 +750,12 @@ mod tests {
             spelling: Spelling::GEMMA4,
         };
         let fits = strings(29);
-        let grammar = ends.members(&fits, Definitions::of(&fits), &mut Walk::new());
+        let grammar = ends.members(&fits, &Definitions::of(&fits), &mut Walk::new());
         assert_eq!(grammar.nodes(), 3_859);
         let written = serde_json::to_string(&grammar.to_json()).expect("JSON");
         assert_eq!(written.matches("\"k07:\"").count(), 8, "{written}");
         let past = strings(30);
-        let grammar = ends.members(&past, Definitions::of(&past), &mut Walk::new());
+        let grammar = ends.members(&past, &Definitions::of(&past), &mut Walk::new());
         assert_eq!(grammar.to_json(), any_pairs());
 
         let mut properties = serde_json::Map::new();
@@ -765,7 +767,7 @@ mod tests {
             "properties": properties,
             "$defs": {"Big": {"type": "integer", "enum": (0..2000).collect::<Vec<i32>>()}},
         });
-        let grammar = ends.members(&heavy, Definitions::of(&heavy), &mut Walk::new());
+        let grammar = ends.members(&heavy, &Definitions::of(&heavy), &mut Walk::new());
         assert_eq!(grammar.to_json(), any_pairs());
     }
 
@@ -779,7 +781,7 @@ mod tests {
             call_exits: &["<tool_call|>"],
             spelling: Spelling::GEMMA4,
         };
-        let grammar = ends.members(&schema, Definitions::of(&schema), &mut Walk::new());
+        let grammar = ends.members(&schema, &Definitions::of(&schema), &mut Walk::new());
         let written = serde_json::to_string(&grammar.to_json()).expect("JSON");
         assert_eq!(written.matches("\"n:\"").count(), DEPTH + 1, "{written}");
         let untyped = serde_json::to_string(&pair("n", untyped())).expect("JSON");
