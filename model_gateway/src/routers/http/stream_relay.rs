@@ -120,6 +120,7 @@ where
     let end = if good_head {
         end
     } else {
+        source.end_mirror("error");
         drop(end);
         RequestEnd::default()
     };
@@ -142,6 +143,7 @@ where
             tokio::pin!(client_gone);
             let mut owes_success = sampled_at_end;
             let mut ended_cleanly = false;
+            let mut client_cut = false;
             loop {
                 tokio::select! {
                     chunk = stream.next() => {
@@ -187,6 +189,7 @@ where
                                     }
                                 }
                                 if client_left {
+                                    client_cut = true;
                                     break;
                                 }
                                 // Drop the upstream so the engine can cancel work after
@@ -203,6 +206,7 @@ where
                                 }
                             }
                             Some(Err(e)) => {
+                                source.cool_down_if_disconnected(&e);
                                 let mut tail = mode.finish();
                                 if let Some(observer) = usage.as_mut() {
                                     tail = observer.behind(tail);
@@ -246,6 +250,7 @@ where
                                 let tail_sent =
                                     tail.is_empty() || tx.send(Ok(tail)).await.is_ok();
                                 end.report(status.as_u16(), || true);
+                                client_cut = !tail_sent;
                                 ended_cleanly = tail_sent && !mode.stopped();
                                 break;
                             }
@@ -255,6 +260,7 @@ where
                         if let ChunkMode::Rechunk(rechunker) = &mut mode {
                             let tail = rechunker.flush_due();
                             if !tail.is_empty() && tx.send(Ok(tail)).await.is_err() {
+                                client_cut = true;
                                 break;
                             }
                         }
@@ -265,11 +271,14 @@ where
                     }
                     // Also with no chunk in flight, so the upstream drops and the engine can abort
                     // a long prefill or a stall.
-                    () = &mut client_gone => break,
+                    () = &mut client_gone => { client_cut = true; break; }
                 }
             }
             if good_head && upstream_sse && ended_cleanly {
                 source.record_times(usage.as_ref().and_then(StreamUsageObserver::output_tokens));
+            }
+            if !client_cut {
+                source.end_mirror(if good_head && ended_cleanly { "ok" } else { "error" });
             }
             if let Some(observer) = usage {
                 if ended_cleanly {

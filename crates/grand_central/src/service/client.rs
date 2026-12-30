@@ -70,6 +70,12 @@ pub(crate) fn reads_names(protocol: u32) -> bool {
     (NAMES_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol)
 }
 
+const MIRROR_PROTOCOL: u32 = 4;
+
+pub(crate) fn reads_mirror(protocol: u32) -> bool {
+    (MIRROR_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol)
+}
+
 type Stub = GrandCentralClient<InterceptedService<Channel, Principal>>;
 
 /// Why a call of the client failed.
@@ -733,8 +739,12 @@ impl Client {
     }
 
     /// State a hard demand only where [`Client::welcome`] chose protocol 2 or later, as an older
-    /// controller would decide among the workers the demand rules out.
+    /// controller would decide among the workers the demand rules out. A `mirror` ask below
+    /// protocol 4 is refused unsent with [`Error::OutOfRange`].
     pub async fn decide(&mut self, mut request: DecideRequest) -> Result<Answer, Error> {
+        if request.mirror && !reads_mirror(self.welcome.protocol) {
+            return Err(Error::OutOfRange("mirror"));
+        }
         if !self.welcome.supports_tried_engines && !request.tried_engines.is_empty() {
             return Err(Error::OutOfRange("tried_engines"));
         }

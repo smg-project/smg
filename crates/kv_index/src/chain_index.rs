@@ -294,7 +294,7 @@ impl<'a> RunState<'a> {
 }
 
 enum Walk {
-    Done,
+    Done(usize),
     Restart,
     NoParent,
     /// The count is the leading blocks placed before the cap (the locked walk returns it as 0), and
@@ -412,6 +412,31 @@ struct Compared {
     conflicts: usize,
     /// The next block has its engine hash in the run, with another content.
     mismatch: bool,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkPoint {
+    AfterDescend,
+    BeforeInsertChild,
+}
+
+#[cfg(test)]
+type WalkHook = Box<dyn FnMut(WalkPoint)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static WALK_HOOK: std::cell::RefCell<Option<WalkHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn hit_walk_hook(point: WalkPoint) {
+    WALK_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(point);
+        }
+    });
 }
 
 #[inline]
@@ -1495,7 +1520,7 @@ impl ChainIndex {
         };
         loop {
             match self.store_walk(worker, blocks, origin, map) {
-                Walk::Done => return Ok(()),
+                Walk::Done(_) => return Ok(()),
                 Walk::Restart => {}
                 Walk::NoParent => return Err(ApplyError::ParentBlockNotFound),
                 Walk::AtCap(placed) => {
@@ -1517,6 +1542,12 @@ impl ChainIndex {
         let outcome = self.store_walk_locked(worker, blocks, origin, map, &mut pending);
         if self.write_placements(worker, blocks, pending.as_slice(), map) {
             return Walk::AtCap(0);
+        }
+        if let Walk::Done(mismatches) | Walk::AtCap(mismatches) = outcome {
+            if mismatches != 0 {
+                self.landing_mismatches
+                    .fetch_add(mismatches, Ordering::Relaxed);
+            }
         }
         match outcome {
             Walk::AtCap(_) => Walk::AtCap(
@@ -1673,7 +1704,7 @@ impl ChainIndex {
             match plan {
                 Plan::InsertAt(at) => {
                     if !self.arena.array_fits(capacity_for(remaining.len())) {
-                        return Walk::AtCap(0);
+                        return Walk::AtCap(mismatches);
                     }
                     // Nothing is published until pair and run are taken: at the end of the arena
                     // or the slab the store is declined as at a cap, with what it took given back.
@@ -1682,7 +1713,7 @@ impl ChainIndex {
                         remaining.iter().map(|stored| stored.seq_hash.0),
                         capacity_for(remaining.len()),
                     ) else {
-                        return Walk::AtCap(0);
+                        return Walk::AtCap(mismatches);
                     };
                     let Some(new_id) = self.slab.alloc(
                         0,
@@ -1698,9 +1729,11 @@ impl ChainIndex {
                         },
                     ) else {
                         self.arena.pair_release(block, engine);
-                        return Walk::AtCap(0);
+                        return Walk::AtCap(mismatches);
                     };
                     set(self.slab.coverage(new_id), worker);
+                    #[cfg(test)]
+                    hit_walk_hook(WalkPoint::BeforeInsertChild);
                     match self.insert_child(run_id, new_id, at, head, version) {
                         Claim::Inserted => {
                             mismatches += mismatch_of(found);
@@ -1713,7 +1746,7 @@ impl ChainIndex {
                             });
                             self.credit(worker, remaining.len());
                             self.distinct_add(worker, remaining.len());
-                            return self.finish_walk(mismatches);
+                            return Walk::Done(mismatches);
                         }
                         Claim::Exists(child, generation) => {
                             #[cfg(test)]
@@ -1743,17 +1776,22 @@ impl ChainIndex {
                         conflicts,
                     });
                     if matched == remaining.len() {
-                        return self.finish_walk(mismatches);
+                        return Walk::Done(mismatches);
                     }
                     remaining = &remaining[matched..];
                     offset += matched;
                     found = None;
                 }
                 Plan::Descend(child, generation) => {
-                    mismatches += mismatch_of(found.take());
+                    let mismatch = mismatch_of(found.take());
+                    mismatches += mismatch;
                     run_id = child;
                     expected = generation;
                     offset = 0;
+                    #[cfg(test)]
+                    if mismatch != 0 {
+                        hit_walk_hook(WalkPoint::AfterDescend);
+                    }
                 }
                 Plan::Lock => {
                     let mut meta = writer.meta.lock();
@@ -1778,7 +1816,7 @@ impl ChainIndex {
                         None => InRun::Continue(remaining),
                     };
                     let next = match in_run {
-                        InRun::Done => return self.finish_walk(mismatches),
+                        InRun::Done => return Walk::Done(mismatches),
                         InRun::Again => continue,
                         InRun::Continue(rest) => {
                             remaining = rest;
@@ -1823,8 +1861,8 @@ impl ChainIndex {
                             expected = generation;
                             offset = 0;
                         }
-                        Ok(None) => return self.finish_walk(mismatches),
-                        Err(AtCap) => return Walk::AtCap(0),
+                        Ok(None) => return Walk::Done(mismatches),
+                        Err(AtCap) => return Walk::AtCap(mismatches),
                     }
                 }
             }
@@ -1858,9 +1896,8 @@ impl ChainIndex {
     }
 
     /// `found` for the same life of the run, now in array `block` and ending at `end`; `None` where it
-    /// was cut or has another array. An array's contents below its run's end are never rewritten,
-    /// and a run never returns to an array: one it outgrew is too small, one it was cut off in is
-    /// its parent's too.
+    /// was cut or has another array. A run that can append (`forwards == NONE`) is never cut, so its
+    /// contents in `0..before` never change even across reallocations, and `block` is checked below.
     #[inline]
     fn still_compared(
         &self,
@@ -1884,14 +1921,6 @@ impl ChainIndex {
             conflicts: found.conflicts + more.conflicts,
             ..more
         })
-    }
-
-    fn finish_walk(&self, mismatches: usize) -> Walk {
-        if mismatches != 0 {
-            self.landing_mismatches
-                .fetch_add(mismatches, Ordering::Relaxed);
-        }
-        Walk::Done
     }
 
     #[inline]

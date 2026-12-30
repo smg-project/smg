@@ -582,7 +582,7 @@ at the keepalive timeout (pings every `30 s`, answered within `10 s`—faster pi
 | `smg_kv_index_arena_chunk_bytes` | Whole `8 MiB` chunks held from the allocator (retained once taken) |
 | `smg_kv_index_slab_bytes` | Bytes `RunSlab` holds from the allocator |
 | `smg_kv_index_moved_hashes` | Cumulative stores that moved a held engine hash to another place in `ChainIndex` |
-| `smg_kv_index_engine_conflicts` | Cumulative stored blocks whose engine hash differed from the one `ChainIndex` held for that block |
+| `smg_kv_index_engine_conflicts` | Cumulative stored blocks whose engine hash differed from the one `ChainIndex` held for that block (can overcount when a concurrent walk restarts) |
 | `smg_kv_index_cap_refusals` | Stores declined because a run's child table or hash array would outgrow an arena chunk, or the arena or run slab is at its end |
 
 #### Event stream and liveness

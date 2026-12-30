@@ -1445,10 +1445,10 @@ pub fn usage() -> String {
                                 advertises the role in its server info (disaggregation_mode; kv_role and\n\
                                 ec_role behind their connectors on the vllm wire)\n\
        --kv-connector <mooncake|nixl|moriio>  KV transfer connector for disaggregated HTTP\n\
-                                prefill hand-off and vLLM gRPC server info (default mooncake;\n\
-                                also takes MooncakeConnector|NixlConnector|MoRIIOConnector;\n\
-                                needs --worker-type prefill or decode; gRPC/ZMQ prefill do not\n\
-                                emit kv_transfer_params yet; overridden by --server-arg\n\
+                                and vLLM gRPC prefill hand-off and vLLM gRPC server info (default\n\
+                                mooncake; also takes MooncakeConnector|NixlConnector|MoRIIOConnector;\n\
+                                needs --worker-type prefill or decode; ZMQ prefill does not emit\n\
+                                kv_transfer_params yet; overridden by --server-arg\n\
                                 kv_connector=... and POST /admin/info/{port})\n\
        --encode-ms-per-item <ms>  how long an encode worker takes for each media reference it\n\
                                 encodes (default 0): an admitted request's answer waits that\n\

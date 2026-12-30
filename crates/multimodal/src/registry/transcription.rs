@@ -48,6 +48,11 @@ pub static FAMILIES: &[&dyn TranscriptionFamily] = &[
     &nemotron_transcribe::transcription::NemotronTranscribe,
 ];
 
+pub(crate) fn has_ascii_ci(h: &str, n: &str) -> bool {
+    let (hb, nb) = (h.as_bytes(), n.as_bytes());
+    nb.is_empty() || hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 /// A caller prompt exceeded the family's prompt byte cap.
 #[derive(Debug, PartialEq, Eq)]
 pub struct PromptTooLong {
