@@ -329,11 +329,11 @@ pub struct VllmInProcessServicer {
 }
 
 impl VllmInProcessServicer {
-    /// Build a servicer from `config`, whose `metrics_bind_address` is ignored and whose
-    /// `media_processor` is refused. `kv_relay` replaces the relay that `config` describes, and the
-    /// handshake keeps it where it covers every connected rank. It is refused over `tcp://`, where
-    /// the handshake alone builds the relay, and with two sources for one rank, whose batches a
-    /// subscriber could not tell apart.
+    /// Build a servicer from `config`, ignoring `metrics_bind_address` and refusing
+    /// `media_processor` and `otlp_traces_endpoint`. `kv_relay` replaces the relay `config`
+    /// describes, and the handshake keeps it where it covers every connected rank. It is refused
+    /// over `tcp://` (where the handshake builds the relay), with a rank outside `0..=65535`, or
+    /// with two sources for one rank.
     pub fn new(
         mut config: VllmServicerConfig,
         kv_relay: Option<Arc<KvEventRelay>>,
@@ -342,17 +342,21 @@ impl VllmInProcessServicer {
         if config.media_processor.is_some() {
             return refuse("in-process servicer does not support media_processor");
         }
+        if config.model.otlp_traces_endpoint.is_some() {
+            return refuse("in-process servicer does not support otlp_traces_endpoint");
+        }
         if let Some(relay) = &kv_relay {
             if config.servicer.ipc_base_url.starts_with("tcp://") {
                 return refuse("a supplied KV event relay needs an ipc:// ipc_base_url");
             }
             let mut ranks = HashSet::new();
-            if !relay
-                .sources()
-                .iter()
-                .all(|source| ranks.insert(source.rank))
-            {
-                return refuse("a supplied KV event relay has two sources for one rank");
+            for source in relay.sources() {
+                let Ok(rank) = u16::try_from(source.rank) else {
+                    return refuse("a supplied KV event relay has a rank outside 0..=65535");
+                };
+                if !ranks.insert(rank) {
+                    return refuse("a supplied KV event relay has two sources for one rank");
+                }
             }
         }
         config.servicer.metrics_bind_address = None;
@@ -518,6 +522,7 @@ impl VllmInProcessServicer {
         );
         let graceful = servicer::grpc_server_builder()
             .add_routes(self.routes)
+            // Not the shutdown: tonic could break on it without polling incoming and keep the listener.
             .serve_with_incoming_shutdown(incoming, std::future::pending());
         let result = servicer::serve_with_grace(graceful, shutdown).await;
         let deadline = Instant::now() + RELEASE_BOUND;

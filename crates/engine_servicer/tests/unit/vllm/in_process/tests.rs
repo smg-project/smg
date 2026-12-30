@@ -51,7 +51,7 @@ use zeromq::{prelude::*, PubSocket};
 
 use super::*;
 use crate::{
-    kv_events::{golden, RankSource, RelayConfig, DEFAULT_LOAD_TICK},
+    kv_events::{golden, RankSource, RelayConfig, DEFAULT_LOAD_TICK, RELAY_START_ENV},
     requests::CancelReason,
     servicer::KvRelayState,
     testing::{handshake_address, servicer_config, thread_logs, Bounded},
@@ -384,6 +384,9 @@ async fn bound_publisher(path: &Path) -> (PubSocket, String) {
 
 /// Publishes the first batch until the relay has it: a subscription misses what precedes it.
 async fn publish_until_relayed(publisher: &mut PubSocket, relay: &KvEventRelay) {
+    if std::env::var(RELAY_START_ENV).is_ok_and(|value| value.trim().eq_ignore_ascii_case("lazy")) {
+        relay.start();
+    }
     let batch = golden::bytes(golden::BATCH1);
     async {
         let mut turn = 0u32;
@@ -589,6 +592,29 @@ fn new_refuses_a_relay_with_two_publishers_for_one_rank() {
     }
     let servicer = VllmInProcessServicer::new(sockets.config(), relay(&[0, 1]));
     servicer.expect("one publisher for each rank");
+}
+
+#[test]
+fn new_refuses_otlp_traces_endpoint() {
+    let sockets = Sockets::new();
+    let mut config = sockets.config();
+    config.model.otlp_traces_endpoint = Some("http://127.0.0.1:4317".to_string());
+    assert!(refusal(config, None).contains("otlp_traces_endpoint"));
+}
+
+#[test]
+fn new_refuses_a_relay_with_a_rank_outside_u16() {
+    let sockets = Sockets::new();
+    let over_max = i32::from(u16::MAX) + 1;
+    for ranks in [&[-1, 0][..], &[0, -1], &[over_max], &[0, over_max]] {
+        let refused = refusal(sockets.config(), Some(idle_relay(ranks)));
+        assert!(refused.contains("0..=65535"), "{refused}");
+    }
+    let servicer = VllmInProcessServicer::new(
+        sockets.config(),
+        Some(idle_relay(&[0, i32::from(u16::MAX)])),
+    );
+    servicer.expect("ranks at the u16 bounds");
 }
 
 #[tokio::test]
