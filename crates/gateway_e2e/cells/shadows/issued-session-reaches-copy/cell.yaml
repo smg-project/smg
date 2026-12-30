@@ -1,4 +1,4 @@
-shows: A session id issued by the gateway for a keyless live request reaches its copy, so later turns carrying that id stay pinned on the shadow side even when another trial worker is lighter.
+shows: Under a partial shadow share (50%), an included gateway-issued session copies and pins from its keyless first turn through returning turns, while an excluded issued session sends no copies on either turn.
 
 workers:
   - name: live
@@ -10,6 +10,7 @@ workers:
     joins: later
 
 script:
+  # Included session (talk-1 -> 2f71dd44c957e00d25919300e5b72a1c, draw 16 < 50).
   - send:
       as: first
       headers: { x-request-id: talk-1 }
@@ -17,6 +18,16 @@ script:
   - until:
       metric: { name: smg_worker_requests_total, labels: { worker: "${trial-a}" }, is: 1 }
   - join: trial-b
+  # Excluded session (talk-2 -> dfaa2a82a3237ab0ae6a0e93229c0cd9, draw 96 >= 50): neither turn copies.
+  - send:
+      as: skip-first
+      headers: { x-request-id: talk-2 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: skip-back
+      count: 2
+      headers: { x-session-id: dfaa2a82a3237ab0ae6a0e93229c0cd9 }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
   # Hold one slow copy in flight on trial-a so least-requests prefers trial-b for unpinned work.
   - send:
       as: hold
@@ -46,7 +57,14 @@ expect:
       worker: { live: 1 }
       headers:
         x-session-id: "2f71dd44c957e00d25919300e5b72a1c"
+  - answers:
+      of: skip-first
+      status: 200
+      worker: { live: 1 }
+      headers:
+        x-session-id: "dfaa2a82a3237ab0ae6a0e93229c0cd9"
+  - answers: { of: skip-back, status: 200, worker: { live: 2 } }
   - answers: { of: hold, status: 200, worker: { live: 1 } }
   - answers: { of: back, status: 200, worker: { live: 3 } }
   - answers: { of: other, status: 200, worker: { live: 2 } }
-  - received: { live: 7, trial-a: 5, trial-b: 2 }
+  - received: { live: 10, trial-a: 5, trial-b: 2 }

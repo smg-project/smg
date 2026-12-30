@@ -47,7 +47,6 @@ pub(crate) struct RequestCopy {
     pub(crate) model: String,
     pub(crate) route: &'static str,
     pub(crate) headers: HeaderMap,
-    pub(crate) issued_session: Option<placement::IssuedHeader>,
     pub(crate) body: Bytes,
     pub(crate) routing: RoutingDerivatives,
     pub(crate) rid: Option<String>,
@@ -141,24 +140,14 @@ impl RequestCopy {
         bytes: SemaphorePermit<'static>,
     ) -> Result<(), &'static str> {
         use crate::routers::http::stream_failure::UpstreamCut;
-        // The client's key may be the live worker's, and the trace is the live request's.
-        for left_out in [AUTHORIZATION.as_str(), "traceparent", "tracestate"] {
-            self.headers.remove(left_out);
-        }
-        // Keep a gateway-issued session id in placement inputs only; forward original headers.
-        let with_issued = self
-            .issued_session
-            .take()
-            .map(|placement::IssuedHeader(name, value)| {
-                let mut headers = self.headers.clone();
-                headers.insert(name, value);
-                headers
-            });
-        let placed_headers = Some(with_issued.as_ref().unwrap_or(&self.headers));
+        // The client's key may be the live worker's; keep other headers intact for placement so
+        // the copies' engine sees the same view as the live engine (including `tracestate`).
+        self.headers.remove(AUTHORIZATION);
+        let headers = Some(&self.headers);
         let inputs = PlacementInputs {
             text: self.routing.text.as_deref(),
             tokens: self.routing.tokens.as_deref(),
-            headers: placed_headers,
+            headers,
             rid_key: self.routing.rid_key.as_deref(),
             rid: self.rid.as_deref(),
             cache_namespace: self.routing.cache_namespace,
@@ -190,8 +179,8 @@ impl RequestCopy {
         if !basic::is_tls_policy_current(worker.as_ref()) {
             return Err("stale_tls");
         }
-        let _load = placed.guard_keeping_end(policies.sticky_key(placed_headers, inputs.rid_key));
-        drop((with_issued, self.routing, self.rid));
+        let _load = placed.guard_keeping_end(policies.sticky_key(headers, inputs.rid_key));
+        drop((self.routing, self.rid));
         let outbound = Outbound::worker(worker.as_ref(), self.route);
         let request = outbound.client().post(outbound.url());
         let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -200,6 +189,10 @@ impl RequestCopy {
             _bytes: bytes,
         };
         let request = attach_sized_body(request, Bytes::from_owner(body));
+        // The trace is the live request's: strip it only after placement, before forwarding.
+        for left_out in ["traceparent", "tracestate"] {
+            self.headers.remove(left_out);
+        }
         let request =
             apply_forwarded_request_headers(request, Some(&self.headers), worker.api_key());
         drop(self.headers);

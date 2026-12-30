@@ -472,7 +472,6 @@ fn copy_for(model: &str) -> RequestCopy {
         model: model.to_owned(),
         route: "/v1/chat/completions",
         headers: HeaderMap::new(),
-        issued_session: None,
         body: Bytes::from_static(b"{}"),
         routing: RoutingDerivatives::default(),
         rid: None,
@@ -1213,11 +1212,147 @@ fn a_gateway_issued_session_id_reaches_the_copy_and_keeps_the_session_pinned() {
         drop(hold_b);
         assert_eq!((trial_a.seen(), trial_b.seen()), (0, 2));
     }));
+
+    // Partial share (percent: 50): for every session, Turn 1 (keyless, issued id) and Turn 2
+    // (returning with that issued id) are copied together or skipped together, and both included
+    // and excluded sessions appear.
+    drop(page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "headers": [SESSION],
+                "routing_key": { "sources": [{ "header": SESSION }] },
+                "labels": ["lane=live", "lane=trial"]
+            },
+            "profiles": { "p": { "filter": ["healthy"], "pick": "round-robin" } },
+            "sessions": { "sticky": { "issue_session_id": true } },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "sessions": "sticky",
+                "shadow": { "labels": ["lane=trial"], "percent": 50 }
+            }]
+        });
+        let doc: PolicySpec = serde_json::from_value(written).expect("half spec");
+        let router = router_under(
+            &doc,
+            vec![worker(&live.url, "live"), worker(&trial.url, "trial")],
+        );
+        let (mut included, mut excluded) = (0_u32, 0_u32);
+        for i in 0..24 {
+            let before = trial.seen();
+            let mut h1 = HeaderMap::new();
+            h1.insert(
+                &OWN_REQUEST_ID,
+                HeaderValue::from_str(&format!("talk-{i}")).expect("id"),
+            );
+            let first = chat(&router, &h1).await;
+            assert_eq!(first.status(), StatusCode::OK);
+            let id = first.headers().get(SESSION).expect("issued").clone();
+            until("turn 1 settled", || free(copies_of(&router)).0 == 1024).await;
+            let got1 = trial.seen() - before;
+
+            let mut h2 = HeaderMap::new();
+            h2.insert(SESSION, id);
+            assert_eq!(chat(&router, &h2).await.status(), StatusCode::OK);
+            until("turn 2 settled", || free(copies_of(&router)).0 == 1024).await;
+            let got2 = trial.seen() - before - got1;
+
+            assert_eq!(
+                got1, got2,
+                "talk-{i}: first and returning turns must share copy decision"
+            );
+            if got1 == 1 {
+                included += 1;
+            } else {
+                excluded += 1;
+            }
+        }
+        assert!(
+            included > 0 && excluded > 0,
+            "need both included ({included}) and excluded ({excluded})"
+        );
+    }));
 }
 
 #[test]
 fn issued_session_stays_in_placement_and_x_smg_request_id_stays_targetable() {
     use smg_worker::identity::basic::WorkerLoadGuard;
+
+    // With tracestate as the session source (and tracing off), Turn 1 pins via
+    // PlaceRequest.issued_session without exposing a synthetic header, Turn 2 keeps its real
+    // tracestate through placement so it stays on trial_b, and neither turn forwards tracestate.
+    drop(page_of(async {
+        let (live, trial_a, trial_b) = (
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+            stub(Does::Answers).await,
+        );
+        let written = json!({
+            "apiVersion": "smg.policy/v1",
+            "view": {
+                "headers": ["tracestate"],
+                "routing_key": { "sources": [{ "header": "tracestate" }] },
+                "labels": ["lane=live", "lane=trial"]
+            },
+            "profiles": {
+                "p": { "filter": ["healthy"], "score": ["least-requests"], "pick": "best" }
+            },
+            "sessions": { "sticky": { "issue_session_id": true } },
+            "bindings": [{
+                "labels": ["lane=live"],
+                "profile": "p",
+                "sessions": "sticky",
+                "shadow": { "labels": ["lane=trial"], "percent": 100 }
+            }]
+        });
+        let doc: PolicySpec = serde_json::from_value(written).expect("tracestate spec");
+        let router = router_under(
+            &doc,
+            vec![
+                worker(&live.url, "live"),
+                worker(&trial_a.url, "trial"),
+                worker(&trial_b.url, "trial"),
+            ],
+        );
+        let wa = router.worker_registry.get_by_url(&trial_a.url).expect("a");
+        let wb = router.worker_registry.get_by_url(&trial_b.url).expect("b");
+        let hold_a = WorkerLoadGuard::with_key(Arc::clone(&wa), None);
+        let mut h1 = HeaderMap::new();
+        h1.insert(&OWN_REQUEST_ID, HeaderValue::from_static("talk-trace"));
+        let first = chat(&router, &h1).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let issued = first
+            .headers()
+            .get("tracestate")
+            .expect("issued under tracestate")
+            .clone();
+        until("turn 1 pinned on trial_b", || {
+            trial_b.seen() == 1 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        drop(hold_a);
+
+        // Returning turn carries tracestate: placement must read it (staying on trial_b even with
+        // load on trial_b), and forwarding must still strip tracestate from outbound headers.
+        let hold_b = WorkerLoadGuard::with_key(Arc::clone(&wb), None);
+        let mut h2 = HeaderMap::new();
+        h2.insert("tracestate", issued);
+        assert_eq!(chat(&router, &h2).await.status(), StatusCode::OK);
+        until("turn 2 pinned on trial_b", || {
+            trial_a.seen() + trial_b.seen() == 2 && free(copies_of(&router)).0 == 1024
+        })
+        .await;
+        drop(hold_b);
+        assert_eq!((trial_a.seen(), trial_b.seen()), (0, 2));
+        for sent in trial_b.seen.lock().iter() {
+            assert!(
+                sent.get("tracestate").is_none(),
+                "tracestate must be stripped before forwarding to trial worker"
+            );
+        }
+    }));
 
     // Issuing under a protocol header (anthropic-version) pins the copy without forwarding the
     // synthetic 32-hex value to the trial worker.

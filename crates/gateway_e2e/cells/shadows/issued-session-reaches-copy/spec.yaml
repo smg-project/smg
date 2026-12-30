@@ -1,5 +1,6 @@
-# A binding with issue_session_id and a shadow: a keyless first turn gets
-# x-session-id from the gateway and pins that id on the shadow side too.
+# A binding with issue_session_id and a partial shadow share (50 percent):
+# an included session's keyless first turn and returning turns are all copied
+# and pinned on the shadow side; an excluded session's turns are never copied.
 apiVersion: smg.policy/v1
 view:
   headers: [x-session-id]
@@ -21,4 +22,4 @@ bindings:
     labels: [max_model_len=65536]
     profile: current
     sessions: sticky
-    shadow: { labels: [max_model_len=32768], percent: 100 }
+    shadow: { labels: [max_model_len=32768], percent: 50 }
