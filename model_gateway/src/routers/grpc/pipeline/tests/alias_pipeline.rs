@@ -27,6 +27,8 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
 
     const OLD_CANONICAL: &str = "Qwen/Qwen3-ASR-0.6B";
     const CROSS_FAMILY_OLD: &str = "nvidia/Nemotron-3.5-Transcribe";
+    const LABEL_ONLY_OLD: &str = "asr-prod";
+    const SERVED_CHAT: &str = "chat-prod";
     const REPLACEMENT: &str = "Qwen/Qwen3-ASR-1.7B";
 
     let assert_model_not_found = |resp: &Response, label: &str| {
@@ -46,7 +48,8 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
         .model(
             ModelCard::new(REPLACEMENT)
                 .with_alias(OLD_CANONICAL)
-                .with_alias(CROSS_FAMILY_OLD),
+                .with_alias(CROSS_FAMILY_OLD)
+                .with_alias(LABEL_ONLY_OLD),
         )
         .health_config(HealthCheckConfig {
             disable_health_check: true,
@@ -54,9 +57,20 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
         })
         .build();
     worker_registry.register(Arc::new(worker)).unwrap();
+    let chat_worker = BasicWorkerBuilder::new("grpc://127.0.0.1:2")
+        .worker_type(WorkerType::Regular)
+        .connection_mode(ConnectionMode::Grpc)
+        .runtime_type(RuntimeType::Sglang)
+        .model(ModelCard::new(SERVED_CHAT))
+        .health_config(HealthCheckConfig {
+            disable_health_check: true,
+            ..Default::default()
+        })
+        .build();
+    worker_registry.register(Arc::new(chat_worker)).unwrap();
 
     let tokenizer_registry = Arc::new(TokenizerRegistry::new());
-    for name in [OLD_CANONICAL, CROSS_FAMILY_OLD, REPLACEMENT] {
+    for name in [OLD_CANONICAL, CROSS_FAMILY_OLD, LABEL_ONLY_OLD, REPLACEMENT] {
         let tok = Arc::new(MockTokenizer::new()) as Arc<dyn Tokenizer>;
         tokenizer_registry
             .load(name, name, "test", || async move { Ok(tok) })
@@ -188,6 +202,11 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
             CROSS_FAMILY_OLD,
             json!({"model": CROSS_FAMILY_OLD, "language": "sw"}),
         ),
+        (
+            "transcription-label-only",
+            LABEL_ONLY_OLD,
+            json!({"model": LABEL_ONLY_OLD}),
+        ),
     ] {
         let tx_req: TranscriptionRequest = serde_json::from_value(body).unwrap();
         let resp = transcription_pipe
@@ -204,6 +223,25 @@ async fn non_chat_pipelines_do_not_reresolve_repointed_canonical_model() {
             .await;
         assert_model_not_found(&resp, label);
     }
+    let non_asr_req: TranscriptionRequest =
+        serde_json::from_value(json!({"model": SERVED_CHAT})).unwrap();
+    let non_asr_resp = transcription_pipe
+        .execute_transcription(
+            Arc::new(non_asr_req),
+            Arc::clone(&audio),
+            None,
+            SERVED_CHAT.to_owned(),
+            Arc::clone(&components),
+            None,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(non_asr_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        extract_error_code_from_response(&non_asr_resp),
+        "audio_transcription_model_not_supported"
+    );
 }
 
 fn register_pd_worker(registry: &WorkerRegistry, url: &str, worker_type: WorkerType) {

@@ -35,12 +35,15 @@ pub(crate) fn resolve_family(
     worker_registry: &WorkerRegistry,
     model_id: &str,
 ) -> Option<&'static dyn TranscriptionFamily> {
-    let canonical = worker_registry.canonical_generation(model_id);
+    let canonical = worker_registry.canonical_model_generation(model_id);
+    let workers = canonical
+        .as_deref()
+        .map_or(&[][..], |g| g.members().as_ref());
     FAMILIES.iter().copied().find(|family| {
         if family.is_identifier(model_id) {
             return true;
         }
-        canonical.members().iter().any(|worker| {
+        workers.iter().any(|worker| {
             let metadata = worker.metadata();
             family.is_identifier(metadata.model_id())
                 || metadata.spec.labels.iter().any(|(key, value)| {

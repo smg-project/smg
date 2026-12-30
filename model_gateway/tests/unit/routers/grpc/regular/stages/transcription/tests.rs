@@ -62,6 +62,29 @@ fn resolves_family_from_model_identity_labels_only() {
 }
 
 #[test]
+fn resolve_family_for_unknown_model_reads_only_wildcard_workers() {
+    use openai_protocol::UNKNOWN_MODEL_ID;
+
+    let registry = WorkerRegistry::new();
+    let wildcard = Arc::new(
+        BasicWorkerBuilder::new("http://nemotron-wildcard:9000")
+            .label("model_path", "/models/Nemotron-3.5-Transcribe")
+            .build(),
+    );
+    registry.register(wildcard).unwrap();
+    registry
+        .register(labeled_worker(
+            "http://qwen:9000",
+            "Qwen/Qwen3-ASR-1.7B",
+            &[],
+        ))
+        .unwrap();
+
+    let family = resolve_family(&registry, UNKNOWN_MODEL_ID).expect("wildcard family");
+    assert_eq!(family.name(), FAMILIES[1].name());
+}
+
+#[test]
 fn parse_response_format_accepts_json_text_rejects_timestamps() {
     assert!(matches!(
         parse_response_format(None).unwrap(),
