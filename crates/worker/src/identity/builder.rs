@@ -7,8 +7,8 @@ use tokio::sync::mpsc;
 use super::basic::ExplicitCardFields;
 use super::{
     basic::{
-        shared_card_provider, BasicWorker, CardIndex, ConnectionMode, RuntimeType, WorkerMetadata,
-        WorkerRuntime, WorkerType, ZmqRankDiscovery,
+        BasicWorker, CardIndex, ConnectionMode, RuntimeType, WorkerMetadata, WorkerRuntime,
+        WorkerType, ZmqRankDiscovery,
     },
     endpoint::Endpoint,
     metadata::{resolved_bootstrap_port, DecodingLabels, SpecCardIndex, WorkerKeyCheck},
@@ -35,8 +35,8 @@ use crate::{
     registry::event::WorkerSignal,
     settings::DEFAULT_ZMQ_STARTUP_TIMEOUT_SECS,
     worker::{
-        ConstrainedDecoding, HealthCheckConfig, OverloadUpdate, ProviderType, WorkerModels,
-        WorkerSpec, WorkerStatus,
+        ConstrainedDecoding, HealthCheckConfig, OverloadUpdate, WorkerModels, WorkerSpec,
+        WorkerStatus,
     },
 };
 
@@ -75,7 +75,7 @@ pub struct BasicWorkerBuilder<D = NoConnector> {
     overload_defaults: OverloadThresholds,
     discovered_labels: HashMap<String, String>,
     discovered_models: bool,
-    declared_provider: Option<Option<ProviderType>>,
+    declared_provider: Option<String>,
     /// Card fields set by hand at registration; carried by `carrying`, cleared by `from_spec` and
     /// by `models`/`model` when the model id or shape changes. Set after `.model(...)`/`.models(...)`.
     #[cfg(feature = "workflow")]
@@ -439,10 +439,10 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         self
     }
 
-    /// The models the operator declared, for [`Worker::registered_provider`] where discovered ones
-    /// took their place.
+    /// The models the operator declared, where discovered ones take their place.
     pub fn declared_models(mut self, declared: &WorkerModels) -> Self {
-        self.declared_provider = Some(shared_card_provider(declared.all()).cloned());
+        let p = super::basic::shared_card_provider(declared.all());
+        self.declared_provider = Some(p.map_or("", |p| p.as_str()).to_owned());
         self
     }
 
@@ -468,24 +468,12 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
 
         use tokio::sync::OnceCell;
 
-        // A registration decides the label; a rebuild and a mesh import keep what the spec carries.
-        if let Some(declared) = self.declared_provider.take() {
-            let labels = &mut self.spec.labels;
-            if self.discovered_models {
-                let name = declared
-                    .as_ref()
-                    .map_or("", ProviderType::as_str)
-                    .to_owned();
-                labels.insert(DECLARED_PROVIDER_LABEL.to_owned(), name);
-            } else {
-                labels.remove(DECLARED_PROVIDER_LABEL);
-            }
-        } else if self.discovered_models {
-            // Discovered cards are no declaration.
-            let labels = &mut self.spec.labels;
-            labels
-                .entry(DECLARED_PROVIDER_LABEL.to_owned())
-                .or_default();
+        let (key, labels) = (DECLARED_PROVIDER_LABEL, &mut self.spec.labels);
+        match (self.declared_provider.take(), self.discovered_models) {
+            (Some(mark), true) => _ = labels.insert(key.into(), mark),
+            (Some(_), false) => _ = labels.remove(key),
+            (None, true) => _ = labels.entry(key.into()).or_default(),
+            (None, false) => {}
         }
         let candidate_connector = self.engine_connector.or_else(D::default_connector);
         let supports_tls = candidate_connector
@@ -1328,6 +1316,8 @@ mod tests {
 
     #[test]
     fn carrying_keeps_the_declared_cards_provider_until_the_cards_change() {
+        use crate::worker::ProviderType;
+
         let card = |id: &str, provider| ModelCard::new(id).with_provider(provider);
         let declared = WorkerModels::from(vec![card("claude-x", ProviderType::Anthropic)]);
         let found = vec![ModelCard::new("claude-x"), ModelCard::new("local")];

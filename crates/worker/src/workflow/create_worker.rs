@@ -221,7 +221,6 @@ impl<H: WorkflowHost> StepExecutor<WorkerRegistrationWorkflowData<H>> for Create
             .map(|dp| {
                 let mut builder: BasicWorkerBuilder = BasicWorkerBuilder::from_spec(spec.clone())
                     .model(model_card.clone())
-                    // The registration decides the declared-provider mark; none is sent along.
                     .declared_models(&config.models)
                     .connection_mode(*connection_mode)
                     .engine_connector(host.engine_connector())

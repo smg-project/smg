@@ -781,11 +781,10 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
         shared_card_provider(self.metadata().spec.models.all())
     }
 
-    /// The provider this worker was registered for: its own, else the one all its declared cards
-    /// share. Discovered cards name none, and a later refresh of its models changes nothing here.
+    /// Provider registered for: own, else shared by declared cards (discovered cards name none).
     fn registered_provider(&self) -> Option<&ProviderType> {
-        let declared = self.metadata().spec_card_index.declared_provider();
-        self.default_provider().or(declared)
+        self.default_provider()
+            .or_else(|| self.metadata().spec_card_index.declared_provider())
     }
 
     /// Check if this worker supports a specific model.

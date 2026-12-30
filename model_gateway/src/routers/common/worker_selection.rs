@@ -79,8 +79,8 @@ fn model_inventory_unavailable() -> Response {
 }
 
 /// `router.takes`, not `RoutingSnapshot::eligible_for_model`, even in a one-provider fleet: the caller's key
-/// reaches every worker returned and must not reach another provider. When `keyless`, each worker is asked with
-/// its own key alone, so the fallback for a worker that names no provider holds too.
+/// reaches every worker returned and must not reach another provider.
+/// When `keyless`, each worker is asked with its own key, so a providerless fallback still holds.
 fn router_takes(router: Option<&ExternalRouterSpec>, w: &Arc<dyn Worker>, keyless: bool) -> bool {
     router.is_none_or(|r| {
         r.takes(w.registered_provider()) || (keyless && r.takes(w.default_provider()))

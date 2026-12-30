@@ -19,8 +19,8 @@ use crate::{
 };
 
 /// Name index over the spec it was built from. The `Weak` pins that allocation, so a replaced
-/// `WorkerMetadata::spec` never shares its address and `find` falls back to a scan. The declared
-/// provider outlives the spec's cards when discovered ones replaced them.
+/// `WorkerMetadata::spec` never shares its address and `find` falls back to a scan.
+/// The declared provider outlives the spec's cards when discovered ones replaced them.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SpecCardIndex(
     std::sync::Weak<WorkerSpec>,
