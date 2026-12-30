@@ -1548,9 +1548,20 @@ impl Router {
             .collect();
 
         let mut stream = stream::iter(futures).buffer_unordered(32);
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Rank {
+            NotFound,
+            Failure,
+            Refusal,
+        }
         // The answers come in any order. A worker that refuses, or that could not be asked or
         // read, may hold the call, so neither gives way to a 404 of another.
-        let (mut refusal, mut failure, mut not_found) = (None, None, None);
+        let mut fallback: Option<(Rank, Response)> = None;
+        let mut keep = |rank: Rank, response: Response| {
+            if fallback.as_ref().is_none_or(|&(held, _)| rank >= held) {
+                fallback = Some((rank, response));
+            }
+        };
 
         while let Some(result) = stream.next().await {
             match result {
@@ -1575,7 +1586,7 @@ impl Router {
                         }
                         Err(unread) if status.is_success() => unread,
                         Err(unread) => {
-                            failure = Some(unread);
+                            keep(Rank::Failure, unread);
                             continue;
                         }
                     };
@@ -1584,22 +1595,23 @@ impl Router {
                     if status.is_success() {
                         return answer;
                     }
-                    if status == StatusCode::NOT_FOUND {
-                        not_found = Some(answer);
+                    let rank = if status == StatusCode::NOT_FOUND {
+                        Rank::NotFound
                     } else {
-                        refusal = Some(answer);
-                    }
+                        Rank::Refusal
+                    };
+                    keep(rank, answer);
                 }
                 Err(e) => {
-                    failure = Some(e);
+                    keep(Rank::Failure, e);
                 }
             }
         }
 
-        refusal
-            .or(failure)
-            .or(not_found)
-            .unwrap_or_else(|| error::bad_gateway("no_worker_response", "No worker response"))
+        fallback.map_or_else(
+            || error::bad_gateway("no_worker_response", "No worker response"),
+            |(_, response)| response,
+        )
     }
 
     async fn route_multipart_transcription(
