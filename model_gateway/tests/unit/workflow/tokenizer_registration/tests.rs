@@ -1,8 +1,4 @@
-use std::{
-    future::{poll_fn, Future},
-    pin::pin,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use openai_protocol::{
     model_card::ModelCard,
@@ -16,11 +12,13 @@ use smg_grpc_client::{
     },
 };
 use smg_worker::{
+    jobs::WorkerJobAsker,
     registry::RemoteWorkerState,
     test_support::no_health_check,
     worker::{WorkerModels, WorkerSpec},
+    workflow::WorkerKind,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tonic::{Request, Response, Status};
 use tracing::Level;
 use wfaas::WorkflowInstanceId;
@@ -31,9 +29,13 @@ use crate::{
     config::RouterConfig,
     observability::logging::test_support::{test_subscriber, LinesAtWarnOrAbove, TestSubscriber},
     routers::grpc::{
-        backend_client::{BackendConnector, BasicWorkerBuilder},
+        backend_client::BasicWorkerBuilder,
         multimodal::{HubEnv, RegistryTokenizer},
         test_engine::serve_on_loopback,
+    },
+    workflow::{
+        create_worker_workflow_data, steps::local::SubmitTokenizerJobStep, Job, JobQueue,
+        JobQueueConfig, WorkerRegistrationMode, WorkflowEngines,
     },
 };
 
@@ -495,62 +497,24 @@ fn worker_naming(url: &str, source: &str, template: Option<&str>) -> Arc<dyn Wor
     )
 }
 
-/// A load that waited behind another one takes the source and template its worker names by then.
-/// It does not try the old source, which would ask the worker for its bundle.
-#[tokio::test]
-async fn a_queued_load_takes_what_its_replaced_worker_names_now() {
-    let dir = test_support::tokenizer_dir();
-    let source = dir.path().to_str().unwrap();
-    let templates = ["old", "new"].map(|name| {
-        let path = dir.path().join(format!("{name}.jinja"));
-        std::fs::write(&path, name).unwrap();
-        path.to_str().unwrap().to_owned()
-    });
-    let [old_template, new_template] = templates.each_ref().map(|path| Some(path.as_str()));
-    let calls = Arc::new(AtomicUsize::new(0));
-    let (addr, server) = spawn_tokenizer_engine(Arc::clone(&calls), None, None).await;
-    let url = format!("grpc://{addr}");
-
-    for (old_source, old_template) in [("/no/such/source", new_template), (source, old_template)] {
-        let workers = WorkerRegistry::new();
-        let id = workers
-            .register(worker_naming(&url, old_source, old_template))
-            .unwrap();
-        let app_context = app_context(workers);
-        let mut submitted = request("m", std::path::Path::new(old_source));
-        submitted.chat_template_path = old_template.map(str::to_owned);
-        submitted.for_worker = true;
-
-        let (fail, failed) = oneshot::channel::<()>();
-        let ahead = app_context
-            .tokenizer_registry
-            .load("ahead", "m", "ahead", || async {
-                let _ = failed.await;
-                Err("the load ahead fails".to_owned())
-            });
-        let replaced = async {
-            let replacement = worker_naming(&url, source, new_template);
-            assert!(app_context.worker_registry.replace(&id, replacement));
-            fail.send(()).unwrap();
-        };
-        let (ahead, entry, ()) =
-            tokio::join!(biased; ahead, registered(&app_context, submitted), replaced);
-
-        assert!(ahead.is_err());
-        assert_eq!(entry.source, source);
-        assert_eq!(rendered(&entry), "new");
-    }
-    server.abort();
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+fn queued_app(router_config: RouterConfig, workers: WorkerRegistry) -> Arc<AppContext> {
+    let app = app_context_for_tests(router_config, Arc::new(workers));
+    let queue = JobQueue::new(JobQueueConfig::default(), Arc::downgrade(&app));
+    app.worker_job_queue.set(queue).ok();
+    app.workflow_engines
+        .set(WorkflowEngines::new(&app.router_config))
+        .ok();
+    app
 }
 
-/// A load already running when its worker is replaced in place publishes nothing of it: neither
-/// the tokenizer nor the multimodal config. No other job loads the new source here, as none does
-/// after an update of the worker's labels.
-#[tokio::test]
-async fn a_running_load_takes_the_source_its_replaced_worker_names_now() {
-    let dir = test_support::tokenizer_dir();
-    let source = dir.path().to_str().unwrap();
+async fn serve_gated_bundle(
+    dir: &tempfile::TempDir,
+) -> (
+    String,
+    mpsc::UnboundedReceiver<usize>,
+    Arc<Notify>,
+    tokio::task::JoinHandle<()>,
+) {
     let served = bundle_of([
         (
             "tokenizer.json",
@@ -558,130 +522,370 @@ async fn a_running_load_takes_the_source_its_replaced_worker_names_now() {
         ),
         ("config.json", r#"{"model_type": "replaced"}"#.to_owned()),
     ]);
-    let (asked, mut asked_for) = mpsc::unbounded_channel();
+    let (asked, rx) = mpsc::unbounded_channel();
+    let gate = Arc::new(Notify::new());
     let (addr, server) = serve(CountingTokenizerEngine {
         calls: Arc::default(),
         bundle: Some(Arc::new(served)),
         expected_api_key: None,
         never_answers: None,
         recorded_id: Some((0, asked)),
+        hold: Some(Arc::clone(&gate)),
     })
     .await;
-    let url = format!("grpc://{addr}");
-
-    for replace in [false, true] {
-        let workers = WorkerRegistry::new();
-        let id = workers
-            .register(worker_naming(&url, "/no/such/source", None))
-            .unwrap();
-        let app_context = app_context(workers);
-        let replaced = async {
-            asked_for.recv().await.unwrap();
-            assert!(!app_context.tokenizer_registry.contains("m"));
-            if replace {
-                let replacement = worker_naming(&url, source, None);
-                assert!(app_context.worker_registry.replace(&id, replacement));
-            }
-        };
-        tokio::join!(
-            load(&app_context, "t", "m", "/no/such/source", true),
-            replaced
-        );
-
-        let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
-        let config = app_context.multimodal_config_registry.get("t");
-        if replace {
-            assert_eq!(entry.source, source);
-            assert!(config.is_none(), "the replaced worker's config is dropped");
-        } else {
-            assert_eq!(entry.source, "/no/such/source");
-            assert!(config.is_some(), "the bundle brings a config");
-        }
-        assert!(app_context.worker_loaded_tokenizers.contains("t"));
-    }
-    server.abort();
+    (format!("grpc://{addr}"), rx, gate, server)
 }
 
-/// The check behind a load looks for an imported worker's template on the disk. A worker replaced
-/// during that look is read again: its old handle still names the source that was loaded.
+fn import_worker(app: &AppContext, worker_id: &str, url: &str, source: &str, tpl: Option<&str>) {
+    let mut spec = WorkerSpec::new(url);
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.runtime_type = RuntimeType::TokenSpeed;
+    let mut card = ModelCard::new("m");
+    card.chat_template = tpl.map(str::to_owned);
+    spec.models = WorkerModels::Single(Box::new(card));
+    spec.labels
+        .insert("tokenizer_path".to_owned(), source.to_owned());
+    app.worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: worker_id.to_owned(),
+            model_id: "m".to_owned(),
+            url: url.to_owned(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&spec).unwrap(),
+        });
+}
+
+async fn submit_worker_load(app: &AppContext, source: &str, tpl: Option<&str>) -> String {
+    let mut cfg = request("m", std::path::Path::new(source));
+    cfg.chat_template_path = tpl.map(str::to_owned);
+    cfg.for_worker = true;
+    let id = cfg.id.clone();
+    app.worker_job_queue
+        .get()
+        .unwrap()
+        .submit(Job::AddTokenizer {
+            config: Box::new(cfg),
+        })
+        .await
+        .unwrap();
+    id
+}
+
+async fn wait_for(mut cond: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("condition reached");
+}
+
+/// A queued load behind another one skips its obsolete source and requeues the worker's new one.
 #[tokio::test]
-async fn a_worker_replaced_during_the_last_check_is_read_again() {
+async fn a_queued_load_takes_what_its_replaced_worker_names_now() {
     let dir = test_support::tokenizer_dir();
     let source = dir.path().to_str().unwrap();
-    let template = dir.path().join("card.jinja");
-    std::fs::write(&template, "card").unwrap();
-    let tokenizer = std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap();
-    let config = r#"{"model_type": "replaced"}"#.to_owned();
-    let served = bundle_of([("tokenizer.json", tokenizer), ("config.json", config)]);
-    let (addr, server) = spawn_tokenizer_engine(Arc::default(), Some(Arc::new(served)), None).await;
+    let templates = ["old", "new"].map(|name| {
+        let p = dir.path().join(format!("{name}.jinja"));
+        std::fs::write(&p, name).unwrap();
+        p.to_str().unwrap().to_owned()
+    });
+    let [old_tpl, new_tpl] = templates.each_ref().map(|p| Some(p.as_str()));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = spawn_tokenizer_engine(Arc::clone(&calls), None, None).await;
     let url = format!("grpc://{addr}");
-    let import = |app_context: &AppContext, version: u64, source: &str| {
-        let mut spec = WorkerSpec::new(&url);
-        spec.connection_mode = ConnectionMode::Grpc;
-        spec.runtime_type = RuntimeType::TokenSpeed;
-        let mut card = ModelCard::new("m");
-        card.chat_template = Some(template.to_str().unwrap().to_owned());
-        spec.models = WorkerModels::Single(Box::new(card));
-        spec.labels
-            .insert("tokenizer_path".to_owned(), source.to_owned());
-        let state = RemoteWorkerState {
-            worker_id: "imported".to_owned(),
-            model_id: "m".to_owned(),
-            url: url.clone(),
-            health: true,
-            version,
-            spec: serde_json::to_vec(&spec).unwrap(),
-        };
-        app_context.worker_registry.on_remote_worker_state(&state);
-    };
 
-    // The disk may answer before the load has to wait for it: such a round proves nothing.
-    let mut replaced = false;
-    for _ in 0..100 {
-        let workers = WorkerRegistry::new().with_engine_connector(BackendConnector::shared());
-        let app_context = app_context(workers);
-        import(&app_context, 1, "/no/such/source");
-        let mut submitted = request("m", std::path::Path::new("/no/such/source"));
-        submitted.chat_template_path = template.to_str().map(str::to_owned);
-        submitted.for_worker = true;
-        let id = submitted.id.clone();
-        let mut load = pin!(registered(&app_context, submitted));
-        let entry = poll_fn(|cx| {
-            let polled = load.as_mut().poll(cx);
-            // The config is there once the load is done, so only the check behind it waits.
-            let loaded = app_context.multimodal_config_registry.get(&id).is_some();
-            if polled.is_pending() && loaded && !replaced {
-                import(&app_context, 2, source);
-                replaced = true;
-            }
-            polled
+    for (old_src, old_t) in [("/no/such/source", new_tpl), (source, old_tpl)] {
+        let workers = WorkerRegistry::new();
+        let wid = workers
+            .register(worker_naming(&url, old_src, old_t))
+            .unwrap();
+        let app = queued_app(RouterConfig::default(), workers);
+        let ((held_tx, held_rx), (fail_tx, fail_rx)) =
+            (oneshot::channel(), oneshot::channel::<()>());
+        let ahead = app
+            .tokenizer_registry
+            .load("ahead", "m", "ahead", || async {
+                let _ = held_tx.send(());
+                let _ = fail_rx.await;
+                Err("ahead fails".to_owned())
+            });
+        let drive = async {
+            held_rx.await.unwrap();
+            submit_worker_load(&app, old_src, old_t).await;
+            assert!(app
+                .worker_registry
+                .replace(&wid, worker_naming(&url, source, new_tpl)));
+            fail_tx.send(()).unwrap();
+        };
+        let (ahead, ()) = tokio::join!(ahead, drive);
+        assert!(ahead.is_err());
+
+        wait_for(|| {
+            app.tokenizer_registry.contains("m")
+                && app.tokenizer_load_failures.in_flight_count("m") == 0
         })
         .await;
-        assert_eq!(entry.source == source, replaced, "{}", entry.source);
-        if replaced {
-            break;
-        }
+        let entry = app.tokenizer_registry.get_by_name("m").unwrap();
+        assert_eq!(entry.source, source);
+        assert_eq!(rendered(&entry), "new");
     }
-    assert!(replaced, "no check waited for the disk");
     server.abort();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
-/// A load whose worker is gone keeps a source another worker names, else it takes that worker's.
+/// A running load drops its old bundle and multimodal config on replacement, requeues the new
+/// source, and leaves a failing replacement at `TokenizerLoadFailure::Failed`.
+#[tokio::test]
+async fn a_running_load_takes_the_source_its_replaced_worker_names_now() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+    let (url, mut asked, gate, server) = serve_gated_bundle(&dir).await;
+    let (dead_addr, dead_server) = spawn_tokenizer_engine(Arc::default(), None, None).await;
+    let dead_url = format!("grpc://{dead_addr}");
+
+    for mode in ["keep", "valid", "failing"] {
+        let workers = WorkerRegistry::new();
+        let wid = workers
+            .register(worker_naming(&url, "/no/such/source", None))
+            .unwrap();
+        let app = queued_app(RouterConfig::default(), workers);
+        let old_id = submit_worker_load(&app, "/no/such/source", None).await;
+        asked.recv().await.unwrap();
+        assert!(!app.tokenizer_registry.contains("m"));
+
+        match mode {
+            "keep" => {}
+            "valid" => assert!(app
+                .worker_registry
+                .replace(&wid, worker_naming(&url, source, None))),
+            _ => {
+                app.worker_registry.remove(&wid);
+                app.worker_registry
+                    .register(worker_naming(&dead_url, "/no/such/other", None))
+                    .unwrap();
+            }
+        }
+        gate.notify_one();
+
+        if mode == "failing" {
+            wait_for(|| app.tokenizer_load_failures.get("m").is_some()).await;
+            assert!(matches!(
+                app.tokenizer_load_failures.get("m"),
+                Some(TokenizerLoadFailure::Failed(_))
+            ));
+            assert!(app.tokenizer_registry.get_by_name("m").is_none());
+            assert!(app.multimodal_config_registry.get(&old_id).is_none());
+            continue;
+        }
+        wait_for(|| {
+            app.tokenizer_registry.contains("m")
+                && app.tokenizer_load_failures.in_flight_count("m") == 0
+        })
+        .await;
+        let entry = app.tokenizer_registry.get_by_name("m").unwrap();
+        let expected = if mode == "valid" {
+            source
+        } else {
+            "/no/such/source"
+        };
+        assert_eq!(entry.source, expected);
+        assert_eq!(
+            app.multimodal_config_registry.get(&old_id).is_some(),
+            mode == "keep"
+        );
+        assert_eq!(
+            app.worker_loaded_tokenizers.contains(&old_id),
+            mode == "keep"
+        );
+        assert!(app.worker_loaded_tokenizers.contains(&entry.id));
+    }
+    server.abort();
+    dead_server.abort();
+}
+
+/// A load whose worker is gone keeps a source a peer names, else requeues what the peer names.
 #[tokio::test]
 async fn a_load_whose_worker_is_gone_takes_what_the_others_name() {
     let (dir, other) = (test_support::tokenizer_dir(), test_support::tokenizer_dir());
-    let [source, other_source] = [&dir, &other].map(|dir| dir.path().to_str().unwrap());
+    let [source, other_source] = [&dir, &other].map(|d| d.path().to_str().unwrap());
     for peers in [&[other_source, source][..], &[other_source]] {
         let workers = WorkerRegistry::new();
         for (n, named) in peers.iter().enumerate() {
-            let url = format!("grpc://peer-{n}:1");
-            workers.register(worker_naming(&url, named, None)).unwrap();
+            workers
+                .register(worker_naming(&format!("grpc://peer-{n}:1"), named, None))
+                .unwrap();
         }
-        let app_context = app_context(workers);
-        load(&app_context, "t", "m", source, true).await;
-        let entry = app_context.tokenizer_registry.get_by_name("m").unwrap();
-        assert_eq!(entry.source, *peers.last().unwrap());
+        let app = queued_app(RouterConfig::default(), workers);
+        submit_worker_load(&app, source, None).await;
+        wait_for(|| {
+            app.tokenizer_registry.contains("m")
+                && app.tokenizer_load_failures.in_flight_count("m") == 0
+        })
+        .await;
+        assert_eq!(
+            app.tokenizer_registry.get_by_name("m").unwrap().source,
+            *peers.last().unwrap()
+        );
     }
+}
+
+/// Removing a local worker mid-load and registering a replacement under a new ID publishes the
+/// replacement's source and drops the old config. An imported worker is left out of the scan.
+#[tokio::test]
+async fn a_worker_removed_and_replaced_under_a_new_id_gets_its_new_source() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+    let (url, mut asked, gate, server) = serve_gated_bundle(&dir).await;
+
+    let workers = WorkerRegistry::new();
+    let old_wid = workers
+        .register(worker_naming(&url, "/no/such/source", None))
+        .unwrap();
+    let app = queued_app(RouterConfig::default(), workers);
+    let old_id = submit_worker_load(&app, "/no/such/source", None).await;
+    asked.recv().await.unwrap();
+
+    assert!(app.worker_registry.remove(&old_wid).is_some());
+    let new_wid = app
+        .worker_registry
+        .register(worker_naming("grpc://replacement:30001", source, None))
+        .unwrap();
+    assert_ne!(old_wid, new_wid);
+    // An imported peer naming the old source does not keep it alive against the local worker.
+    import_worker(
+        &app,
+        "imported-1",
+        "grpc://imported:30002",
+        "/no/such/source",
+        None,
+    );
+    gate.notify_one();
+
+    wait_for(|| {
+        app.tokenizer_registry.contains("m")
+            && app.tokenizer_load_failures.in_flight_count("m") == 0
+    })
+    .await;
+    assert_eq!(
+        app.tokenizer_registry.get_by_name("m").unwrap().source,
+        source
+    );
+    assert!(app.multimodal_config_registry.get(&old_id).is_none());
+    server.abort();
+}
+
+/// After a load is superseded, `active_candidates` retires the old source and tracks the new job.
+#[tokio::test]
+async fn a_superseded_load_retires_its_old_candidate_and_tracks_the_replacement() {
+    let dir = test_support::tokenizer_dir();
+    let (url_a, mut rx_a, gate_a, srv_a) = serve_gated_bundle(&dir).await;
+    let (url_b, mut rx_b, gate_b, srv_b) = serve_gated_bundle(&dir).await;
+    let workers = WorkerRegistry::new();
+    let wid = workers
+        .register(worker_naming(&url_a, "/no/such/a", None))
+        .unwrap();
+    let app = queued_app(RouterConfig::default(), workers);
+    submit_worker_load(&app, "/no/such/a", None).await;
+    rx_a.recv().await.unwrap();
+
+    app.worker_registry.remove(&wid);
+    app.worker_registry
+        .register(worker_naming(&url_b, "/no/such/b", None))
+        .unwrap();
+    gate_a.notify_one();
+
+    rx_b.recv().await.unwrap();
+    wait_for(|| app.tokenizer_load_failures.in_flight_count("m") == 1).await;
+    assert!(!app
+        .tokenizer_load_failures
+        .should_submit_reconcile("m", "/no/such/b", None, None));
+    assert!(app
+        .tokenizer_load_failures
+        .should_submit_reconcile("m", "/no/such/a", None, None));
+
+    gate_b.notify_one();
+    wait_for(|| app.tokenizer_registry.contains("m")).await;
+    assert_eq!(
+        app.tokenizer_registry.get_by_name("m").unwrap().source,
+        "/no/such/b"
+    );
+    srv_a.abort();
+    srv_b.abort();
+}
+
+/// Dropping an unpublished load guard removes its multimodal configuration; a published one stays.
+#[test]
+fn dropping_an_unpublished_load_cleans_up_its_multimodal_config() {
+    let app = app_context(WorkerRegistry::new());
+    let cfg = Arc::new(MultimodalModelConfig::new(
+        serde_json::json!({"model_type": "test"}),
+        llm_multimodal::PreProcessorConfig::default(),
+        None,
+    ));
+    app.multimodal_config_registry
+        .insert("dropped".to_owned(), Arc::clone(&cfg));
+    app.multimodal_config_registry
+        .insert("kept".to_owned(), cfg);
+    drop(UnpublishedConfig(&app, "dropped", false));
+    drop(UnpublishedConfig(&app, "kept", true));
+    assert!(app.multimodal_config_registry.get("dropped").is_none());
+    assert!(app.multimodal_config_registry.get("kept").is_some());
+}
+
+/// `SubmitTokenizerJobStep` and `LoadTokenizerStep` agree on a local worker's card template.
+#[tokio::test]
+async fn submit_tokenizer_job_and_load_agree_on_a_workers_chat_template() {
+    let dir = test_support::tokenizer_dir();
+    let source = dir.path().to_str().unwrap();
+    let [card_tpl, router_tpl] = ["card", "router"].map(|name| {
+        let p = dir.path().join(format!("{name}.jinja"));
+        std::fs::write(&p, name).unwrap();
+        p.to_str().unwrap().to_owned()
+    });
+    let workers = WorkerRegistry::new();
+    let card = ModelCard::new("m").with_chat_template(&card_tpl);
+    let worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://local-tpl:30000")
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .model(card.clone())
+            .label("tokenizer_path", source)
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    workers.register(worker.clone()).unwrap();
+    let app = queued_app(
+        RouterConfig {
+            chat_template: Some(router_tpl),
+            ..Default::default()
+        },
+        workers,
+    );
+    let mut spec = WorkerSpec::new("grpc://local-tpl:30000");
+    spec.models = WorkerModels::Single(Box::new(card));
+    let mut data = create_worker_workflow_data(
+        spec,
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&app),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Grpc);
+    data.actual_workers = Some(vec![worker]);
+    data.final_labels
+        .insert("tokenizer_path".to_owned(), source.to_owned());
+    let mut ctx = WorkflowContext::new(WorkflowInstanceId::new(), data);
+    SubmitTokenizerJobStep.execute(&mut ctx).await.unwrap();
+
+    wait_for(|| app.tokenizer_registry.contains("m")).await;
+    assert_eq!(
+        rendered(&app.tokenizer_registry.get_by_name("m").unwrap()),
+        "card"
+    );
 }
 
 /// A failed job keeps the fetch error: it names the first failure, not
@@ -1252,6 +1456,7 @@ struct CountingTokenizerEngine {
     /// Set for an engine that takes `GetTokenizer`, says so here and never answers.
     never_answers: Option<mpsc::UnboundedSender<()>>,
     recorded_id: Option<(usize, mpsc::UnboundedSender<usize>)>,
+    hold: Option<Arc<Notify>>,
 }
 
 #[tonic::async_trait]
@@ -1341,6 +1546,9 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
         if let Some((id, tx)) = &self.recorded_id {
             let _ = tx.send(*id);
         }
+        if let Some(gate) = &self.hold {
+            gate.notified().await;
+        }
         if let Some(asked) = &self.never_answers {
             let _ = asked.send(());
             return std::future::pending().await;
@@ -1382,6 +1590,7 @@ async fn spawn_tokenizer_engine(
         expected_api_key,
         never_answers: None,
         recorded_id: None,
+        hold: None,
     })
     .await
 }
@@ -1422,6 +1631,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
             expected_api_key: None,
             never_answers: (status == Ready).then(|| asked.clone()),
             recorded_id: None,
+            hold: None,
         })
         .await;
         servers.push(server);
@@ -1686,6 +1896,7 @@ async fn run_retry_rotation_scenario(
             expected_api_key: None,
             never_answers: stalled.then(|| stalled_tx.clone()),
             recorded_id: Some((idx, asked_tx.clone())),
+            hold: None,
         })
         .await;
         servers.push(server);

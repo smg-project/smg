@@ -2,12 +2,8 @@
 //! events for a worker with no workflow here: one imported from a mesh peer,
 //! or one a controller's worker list told (`--grand-central-address`).
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Weak},
-};
+use std::sync::{Arc, Weak};
 
-use openai_protocol::model_card::ModelCard;
 use smg_worker::{
     identity::basic::Worker,
     registry::{event::WorkerEvent, worker_model_ids, WorkerId, WorkerOrigin},
@@ -189,7 +185,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
 /// Whether no workflow here registered the worker: a mesh peer's import, and
 /// every worker of a gateway under a controller, whose list alone writes the
 /// registry.
-fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
+pub(super) fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
     context.follows_controller()
         || context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh)
 }
@@ -207,34 +203,6 @@ fn is_standing_ready_import(
             .is_some_and(|standing| {
                 Arc::ptr_eq(&standing, worker) && standing.status() == WorkerStatus::Ready
             })
-}
-
-/// The source and chat template a tokenizer load for the worker takes under `model_id`.
-pub(super) async fn tokenizer_candidate(
-    context: &AppContext,
-    worker_id: &WorkerId,
-    labels: &HashMap<String, String>,
-    cards: &[ModelCard],
-    model_id: &str,
-) -> (Option<String>, Option<String>) {
-    let config = &context.router_config;
-    let imported = registered_by_no_workflow(context, worker_id);
-    let card = cards.iter().find(|c| c.id == model_id);
-    // An imported card's template is a path on the owner's node: it is the model's own
-    // where the file stands here too; where not, this node's template is first.
-    let tpl = match card.and_then(|c| c.chat_template.clone()) {
-        Some(path) if !imported || tokio::fs::try_exists(&path).await.unwrap_or(false) => {
-            Some(path)
-        }
-        card => config.chat_template.clone().or(card),
-    };
-    let source = tokenizer_source(
-        labels,
-        config.tokenizer_path.as_deref(),
-        config.model_path.as_deref(),
-        card.filter(|_| imported).map(|_| model_id),
-    );
-    (source.map(str::to_owned), tpl)
 }
 
 /// Submits tokenizer jobs a local registration's step would, for a worker
@@ -255,19 +223,33 @@ async fn load_tokenizer_of_import(
         return;
     };
     let spec = &worker.metadata().spec;
+    // The card's template is a path on the owner's node: it is the model's own
+    // where the file stands here too; where not, this node's template is first.
     let cards = worker.models();
     for model_id in worker_model_ids(worker) {
         if context.tokenizer_registry.contains(&model_id) {
             continue;
         }
-        let (source, tpl) =
-            tokenizer_candidate(context, worker_id, &spec.labels, &cards, &model_id).await;
+        let card = cards.iter().find(|c| c.id == model_id);
+        let tpl = match card.and_then(|c| c.chat_template.clone()) {
+            Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
+            card => context.router_config.chat_template.clone().or(card),
+        };
+        let fb = card.map(|_| model_id.as_str());
         if matches!(mode, ImportLoadMode::ReadyRecovery)
             && !is_standing_ready_import(context, worker_id, worker)
         {
             continue;
         }
-        let submit_now = match (mode, source.as_deref()) {
+        let submit_now = match (
+            mode,
+            tokenizer_source(
+                &spec.labels,
+                context.router_config.tokenizer_path.as_deref(),
+                context.router_config.model_path.as_deref(),
+                fb,
+            ),
+        ) {
             (ImportLoadMode::Direct, _) => true,
             (ImportLoadMode::ReadyRecovery, None) => false,
             (ImportLoadMode::Reconcile, None) => !context
@@ -300,8 +282,7 @@ async fn load_tokenizer_of_import(
                 ),
         };
         if submit_now {
-            let source = source.as_deref();
-            submit_tokenizer_job(context, job_queue, &model_id, &spec.labels, tpl, source).await;
+            submit_tokenizer_job(context, job_queue, &model_id, &spec.labels, tpl, fb).await;
         }
     }
 }
