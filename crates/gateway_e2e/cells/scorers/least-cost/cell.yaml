@@ -22,12 +22,13 @@ script:
   - until:
       gateway_reads: { worker: b, running: 1, waiting: 5 }
   - send:
+      path: /v1/completions
       as: local
       open: true
       headers: { x-pin: b }
-      body: { model: mock-model, max_tokens: 6000, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 6000, prompt: hello }
   # Active KV or no KV picks a. Dropping the queue or the credit picks c.
-  - send: { as: burst, count: 10 }
+  - send: { as: burst, count: 10, path: /v1/completions, body: { model: mock-model, prompt: hello, max_tokens: 4 } }
 
 expect:
   - answers:

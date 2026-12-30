@@ -8,9 +8,10 @@ workers:
 script:
   # Until the load limit counts the worker: see the README (#11676).
   - send:
+      path: /v1/completions
       as: prime
       headers: { x-smg-priority: bulk }
-      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 1, prompt: hello }
   - until:
       metric:
         name: smg_policy_admission_load_limit_workers
@@ -22,9 +23,10 @@ script:
         labels: { admission: gate }
         is: 0
   - send:
+      path: /v1/completions
       as: ahead
       open: true
-      body: { model: mock-model, max_tokens: 12, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 12, prompt: hello }
   # The engine's own count, not the worker's report, says the limit is full.
   - until:
       metric:
@@ -33,8 +35,9 @@ script:
         is: 1
   # Not open: the script reads this stream to its end, so it reached the worker.
   - send:
+      path: /v1/completions
       as: streamed
-      body: { model: mock-model, max_tokens: 4, stream: true, messages: [{ role: user, content: hello }] }
+      body: { model: mock-model, max_tokens: 4, stream: true, prompt: hello }
 
 expect:
   - answers:
