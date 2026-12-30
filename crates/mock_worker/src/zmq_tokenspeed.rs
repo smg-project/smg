@@ -36,6 +36,12 @@ use crate::{
 };
 
 const WIRE_VERSION: &str = "tokenspeed-0.1.1";
+const OUTPUT_CHANNEL_CAPACITY: usize = 64;
+
+enum Inbound {
+    Add(Box<TokenizedGenerateReqInput>),
+    Abort(Vec<String>),
+}
 
 fn ready_response(cfg: &Config, idx: u32, name: &str) -> EngineCoreReadyResponse {
     let p = cfg.engine_params_for(name);
@@ -81,15 +87,63 @@ fn slim_batch(
     }
 }
 
+fn decode_inbound(idx: u32, frames: &[Bytes]) -> Option<Inbound> {
+    let Some((ty, body)) = frames.first().zip(frames.get(1)) else {
+        tracing::warn!(
+            "zmq tokenspeed {idx}: dropping short message ({} frames)",
+            frames.len()
+        );
+        return None;
+    };
+    match TokenSpeedRequestType::from_frame(ty) {
+        Some(TokenSpeedRequestType::Add) => match decode_msgpack::<TokenizedGenerateReqInput>(body)
+        {
+            Ok(req) => Some(Inbound::Add(Box::new(req))),
+            Err(error) => {
+                tracing::warn!("zmq tokenspeed {idx}: dropping malformed add: {error}");
+                None
+            }
+        },
+        Some(TokenSpeedRequestType::Abort) => match decode_msgpack::<Vec<String>>(body) {
+            Ok(rids) => Some(Inbound::Abort(rids)),
+            Err(error) => {
+                tracing::warn!("zmq tokenspeed {idx}: dropping malformed abort: {error}");
+                None
+            }
+        },
+        other => {
+            tracing::warn!("zmq tokenspeed {idx}: dropping unsupported frame {other:?}");
+            None
+        }
+    }
+}
+
+fn cancel_live(
+    rid: &str,
+    live: &mut HashMap<String, u64>,
+    inflight: &mut HashMap<String, AbortHandle>,
+) {
+    live.remove(rid);
+    if let Some(handle) = inflight.remove(rid) {
+        handle.abort();
+    }
+}
+
 async fn push_batch(
+    idx: u32,
     output: &mut MockEngineOutput,
     counts: &OutputCounts,
     batch: &BatchTokenIDOutSlim,
 ) -> bool {
-    let Ok(bytes) = encode_msgpack(batch) else {
-        return false;
+    let bytes = match encode_msgpack(batch) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::warn!("zmq tokenspeed {idx}: output encode failed: {error}");
+            return false;
+        }
     };
-    if output.send_frames(vec![Bytes::from(bytes)]).await.is_err() {
+    if let Err(error) = output.send_frames(vec![Bytes::from(bytes)]).await {
+        tracing::warn!("zmq tokenspeed {idx}: output send failed: {error}");
         return false;
     }
     counts.batch_messages.fetch_add(1, Ordering::Relaxed);
@@ -109,13 +163,19 @@ pub(crate) fn run_rank_until(
     // Boxed so the vLLM rank future in `zmq.rs` stays under clippy's size threshold.
     Box::pin(async move {
         let name = format!("zmq:{idx}");
-        let bad = u16::try_from(idx).is_err()
-            || cfg.context_length == 0
-            || cfg.engine_params_for(&name).block_size == 0
-            || kv.is_some()
-            || cfg.check_tokenspeed_zmq_rank().is_err();
-        if bad {
-            tracing::error!("zmq tokenspeed {idx}: invalid or unserved rank configuration");
+        let refused = if u16::try_from(idx).is_err() {
+            Err("engine_index exceeds u16::MAX".to_string())
+        } else if cfg.context_length == 0 {
+            Err("--context-length must be at least 1".to_string())
+        } else if cfg.engine_params_for(&name).block_size == 0 {
+            Err("--block-size must be at least 1".to_string())
+        } else if kv.is_some() {
+            Err("a pre-bound KV-event publisher is not served on --zmq-wire tokenspeed".to_string())
+        } else {
+            cfg.check_tokenspeed_zmq_rank()
+        };
+        if let Err(why) = refused {
+            tracing::error!("zmq tokenspeed {idx}: {why}");
             close_kv(kv).await;
             return;
         }
@@ -131,7 +191,7 @@ pub(crate) fn run_rank_until(
                 break;
             }
             if round == DIAL_ROUNDS {
-                tracing::error!("zmq tokenspeed {idx} dial failed");
+                tracing::error!("zmq tokenspeed {idx}: dial failed");
                 retire_live_rank(&name, die_rx);
                 return;
             }
@@ -144,7 +204,7 @@ pub(crate) fn run_rank_until(
             res = async { hello_in_group(&hs, id, None).await?.ready(ready).await } => match res {
                 Ok(m) => m,
                 Err(e) => {
-                    tracing::error!("zmq tokenspeed {idx} handshake: {e}");
+                    tracing::error!("zmq tokenspeed {idx}: handshake failed: {e}");
                     retire_live_rank(&name, die_rx);
                     return;
                 }
@@ -164,7 +224,7 @@ async fn serve_connected(
 ) {
     let (mut input, mut output) = mock.split();
     let counts = output_counts(name);
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<(u64, BatchTokenIDOutSlim)>();
+    let (out_tx, mut out_rx) = mpsc::channel::<(u64, BatchTokenIDOutSlim)>(OUTPUT_CHANNEL_CAPACITY);
     let (mut stopped, mut next_seq, mut dead, mut closed) = (false, 0u64, false, false);
     let (mut forwarders, mut inflight) = (JoinSet::new(), HashMap::<String, AbortHandle>::new());
     let mut live: HashMap<String, u64> = HashMap::new();
@@ -177,48 +237,57 @@ async fn serve_connected(
         tokio::select! {
             biased;
             () = wait_dead(&mut die_rx) => { dead = true; break; }
+            () = &mut shutdown, if !stopped => stopped = true,
             received = input.recv_frames() => match received {
                 Err(Error::HandshakeTimeout { .. }) => {}
-                Err(_) => { closed = true; break; }
-                Ok(frames) => {
-                    let Some((ty, body)) = frames.first().zip(frames.get(1)) else { continue; };
-                    match TokenSpeedRequestType::from_frame(ty) {
-                        Some(TokenSpeedRequestType::Add) => {
-                            let Ok(req) = decode_msgpack::<TokenizedGenerateReqInput>(body) else { continue; };
-                            let prompt = u32::try_from(req.input_ids.len()).unwrap_or(u32::MAX);
-                            if stopped || req.sampling_params.n != 1 {
-                                let b = slim_batch(idx, &req.rid, None, "abort", prompt, 0);
-                                if !push_batch(&mut output, &counts, &b).await { closed = true; break; }
-                                continue;
-                            }
-                            inflight.retain(|_, h| !h.is_finished());
-                            let (seq, rid) = (next_seq, req.rid);
-                            next_seq = next_seq.wrapping_add(1);
-                            let max_new = req.sampling_params.max_new_tokens.unwrap_or(cfg.output_tokens);
-                            live.insert(rid.clone(), seq);
-                            let (guard, c, tx, r) = (InFlight::enter(), Arc::clone(&cfg), out_tx.clone(), rid.clone());
-                            let h = forwarders.spawn(async move {
-                                let _guard = guard;
-                                for i in 0..max_new {
-                                    if !c.gen_delay.is_zero() { tokio::time::sleep(c.gen_delay).await; }
-                                    let tok = c.engine.output_prefix.get(i as usize).copied().unwrap_or(100 + i);
-                                    if tx.send((seq, slim_batch(idx, &r, Some(tok), "", prompt, i + 1))).is_err() { return; }
-                                }
-                                let _ = tx.send((seq, slim_batch(idx, &r, None, "stop", prompt, max_new)));
-                            });
-                            if let Some(old) = inflight.insert(rid, h) { old.abort(); }
-                        }
-                        Some(TokenSpeedRequestType::Abort) => {
-                            if let Ok(rids) = decode_msgpack::<Vec<String>>(body) {
-                                for rid in rids {
-                                    live.remove(&rid);
-                                    if let Some(h) = inflight.remove(&rid) { h.abort(); }
-                                }
-                            }
-                        }
-                        other => tracing::warn!("zmq tokenspeed {idx}: dropping frame {other:?}"),
-                    }
+                Err(error) => {
+                    tracing::info!("zmq tokenspeed {idx}: input closed: {error}");
+                    closed = true;
+                    break;
                 }
+                Ok(frames) => match decode_inbound(idx, &frames) {
+                    Some(Inbound::Add(req)) => {
+                        let prompt = u32::try_from(req.input_ids.len()).unwrap_or(u32::MAX);
+                        if stopped || req.sampling_params.n != 1 {
+                            cancel_live(&req.rid, &mut live, &mut inflight);
+                            let b = slim_batch(idx, &req.rid, None, "abort", prompt, 0);
+                            if !push_batch(idx, &mut output, &counts, &b).await {
+                                closed = true;
+                                break;
+                            }
+                            continue;
+                        }
+                        inflight.retain(|_, h| !h.is_finished());
+                        let (seq, rid) = (next_seq, req.rid);
+                        next_seq = next_seq.wrapping_add(1);
+                        let max_new = req.sampling_params.max_new_tokens.unwrap_or(cfg.output_tokens);
+                        live.insert(rid.clone(), seq);
+                        let (guard, c, tx, r) = (InFlight::enter(), Arc::clone(&cfg), out_tx.clone(), rid.clone());
+                        let h = forwarders.spawn(async move {
+                            let _guard = guard;
+                            for i in 0..max_new {
+                                if !c.gen_delay.is_zero() {
+                                    tokio::time::sleep(c.gen_delay).await;
+                                }
+                                let tok = c.engine.output_prefix.get(i as usize).copied().unwrap_or(100 + i);
+                                let b = slim_batch(idx, &r, Some(tok), "", prompt, i + 1);
+                                if tx.send((seq, b)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = tx.send((seq, slim_batch(idx, &r, None, "stop", prompt, max_new))).await;
+                        });
+                        if let Some(old) = inflight.insert(rid, h) {
+                            old.abort();
+                        }
+                    }
+                    Some(Inbound::Abort(rids)) => {
+                        for rid in rids {
+                            cancel_live(&rid, &mut live, &mut inflight);
+                        }
+                    }
+                    None => {}
+                },
             },
             Some((seq, batch)) = out_rx.recv() => {
                 let rid = batch.rids.first().map_or("", FrameStr::as_str);
@@ -226,12 +295,16 @@ async fn serve_connected(
                     if batch.finished_reasons.first().is_some_and(|r| !r.is_empty()) {
                         live.remove(rid);
                     }
-                    if !push_batch(&mut output, &counts, &batch).await { closed = true; break; }
+                    if !push_batch(idx, &mut output, &counts, &batch).await {
+                        closed = true;
+                        break;
+                    }
                 }
             }
-            () = &mut shutdown, if !stopped => stopped = true,
             joined = forwarders.join_next(), if stopped || !forwarders.is_empty() => {
-                if joined.is_none() { break; }
+                if joined.is_none() {
+                    break;
+                }
             }
         }
     }
@@ -242,9 +315,12 @@ async fn serve_connected(
     if dead {
         forwarders.abort_all();
         while forwarders.join_next().await.is_some() {}
-        let _ = output
+        if let Err(error) = output
             .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
-            .await;
+            .await
+        {
+            tracing::warn!("zmq tokenspeed {idx}: dead-frame send failed: {error}");
+        }
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else if !closed {
         drop(out_tx);
@@ -258,7 +334,7 @@ async fn serve_connected(
                 {
                     live.remove(rid);
                 }
-                if !push_batch(&mut output, &counts, &batch).await {
+                if !push_batch(idx, &mut output, &counts, &batch).await {
                     break;
                 }
             }

@@ -687,7 +687,6 @@ async fn tokenspeed_abort_drops_already_queued_outputs() {
     .await
     .expect("send flood");
 
-    // Zero gen_delay means the forwarder queues all `asked` batches in one poll before this arrives.
     let first_msg = timeout(TIMEOUT, transport.output_socket.recv())
         .await
         .expect("first flood frame timeout")
@@ -710,6 +709,20 @@ async fn tokenspeed_abort_drops_already_queued_outputs() {
     )
     .await
     .expect("send abort");
+    // A rejected n=2 Add writes directly to output ahead of out_rx, fencing the abort point.
+    let mut fence = ts_request("fence", vec![1], Some(1));
+    fence.sampling_params.n = 2;
+    let (fence_payload, fence_aux) =
+        TokenSpeedProtocol::encode_add(&fence, &layout).expect("encode fence");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(fence_payload),
+        fence_aux,
+    )
+    .await
+    .expect("send fence");
     let (after_payload, after_aux) =
         TokenSpeedProtocol::encode_add(&ts_request("after", vec![9], Some(0)), &layout)
             .expect("encode after");
@@ -723,6 +736,8 @@ async fn tokenspeed_abort_drops_already_queued_outputs() {
     .await
     .expect("send after");
 
+    let mut saw_fence = false;
+    let mut flood_after_fence = 0u32;
     timeout(TIMEOUT, async {
         loop {
             let msg = transport
@@ -733,15 +748,19 @@ async fn tokenspeed_abort_drops_already_queued_outputs() {
                 .into_vec();
             let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode batch");
             for item in batch.outputs {
-                if item.request_id.as_str() == "flood" {
-                    flood_tokens += item.output_ids.len() as u32;
-                    if item.finish_reason.is_some() {
-                        flood_finish = item.finish_reason;
+                match item.request_id.as_str() {
+                    "flood" => {
+                        flood_tokens += item.output_ids.len() as u32;
+                        if saw_fence {
+                            flood_after_fence += 1;
+                        }
+                        if item.finish_reason.is_some() {
+                            flood_finish = item.finish_reason;
+                        }
                     }
-                } else if item.request_id.as_str() == "after"
-                    && item.finish_reason.as_deref() == Some("stop")
-                {
-                    return;
+                    "fence" => saw_fence = true,
+                    "after" if item.finish_reason.as_deref() == Some("stop") => return,
+                    _ => {}
                 }
             }
         }
@@ -749,10 +768,15 @@ async fn tokenspeed_abort_drops_already_queued_outputs() {
     .await
     .expect("after finish timeout");
 
+    assert!(saw_fence, "fence must arrive ahead of after");
+    assert_eq!(
+        flood_after_fence, 0,
+        "abort must drop queued outputs in out_rx after fence"
+    );
     assert_eq!(flood_finish, None, "aborted request must never finish");
     assert!(
         flood_tokens < asked,
-        "abort must drop queued outputs: delivered {flood_tokens} of {asked}"
+        "abort must stop generation: delivered {flood_tokens} of {asked}"
     );
 
     let _ = stop_tx.send(());
@@ -962,7 +986,21 @@ async fn tokenspeed_duplicate_live_rid_supersedes_old_request_and_drops_stale_ou
     )
     .await
     .expect("send dup2");
+    let mut fence = ts_request("fence", vec![1], Some(1));
+    fence.sampling_params.n = 2;
+    let (pf, af) = TokenSpeedProtocol::encode_add(&fence, &layout).expect("encode fence");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(pf),
+        af,
+    )
+    .await
+    .expect("send fence");
 
+    let mut saw_fence = false;
+    let mut stale_after_fence = 0u32;
     let mut new_tokens = Vec::new();
     let mut new_completions = Vec::new();
     timeout(TIMEOUT, async {
@@ -975,9 +1013,16 @@ async fn tokenspeed_duplicate_live_rid_supersedes_old_request_and_drops_stale_ou
                 .into_vec();
             let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode dup");
             for item in batch.outputs {
+                if item.request_id.as_str() == "fence" {
+                    saw_fence = true;
+                    continue;
+                }
                 assert_eq!(item.request_id.as_str(), "dup");
                 if item.prompt_tokens == 2 {
                     old_tokens += item.output_ids.len() as u32;
+                    if saw_fence {
+                        stale_after_fence += 1;
+                    }
                     if item.finish_reason.is_some() {
                         old_finish = item.finish_reason;
                     }
@@ -995,8 +1040,10 @@ async fn tokenspeed_duplicate_live_rid_supersedes_old_request_and_drops_stale_ou
     .await
     .expect("new dup finish timeout");
 
+    assert!(saw_fence, "fence must arrive before new dup completes");
+    assert_eq!(stale_after_fence, 0, "stale queued batches must be dropped");
     assert_eq!(old_finish, None, "superseded request must never finish");
-    assert!(old_tokens < asked, "stale queued outputs must be dropped");
+    assert!(old_tokens < asked, "superseded request must stop early");
     assert_eq!(new_tokens, vec![100, 101]);
     assert_eq!(new_completions, vec![1, 2, 2]);
 
@@ -1004,5 +1051,323 @@ async fn tokenspeed_duplicate_live_rid_supersedes_old_request_and_drops_stale_ou
     timeout(TIMEOUT, rank)
         .await
         .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn tokenspeed_rejected_duplicate_add_invalidates_prior_live_request() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let index = 269u32;
+    let asked = 20_000u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        ts_config(index, asked, Duration::ZERO),
+        hs.clone(),
+        index,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("handshake timeout")
+        .expect("handshake ok");
+    let engine_id = transport.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+
+    let (p1, a1) =
+        TokenSpeedProtocol::encode_add(&ts_request("dup", vec![1, 2], Some(asked)), &layout)
+            .expect("encode dup1");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(p1),
+        a1,
+    )
+    .await
+    .expect("send dup1");
+
+    let first_msg = timeout(TIMEOUT, transport.output_socket.recv())
+        .await
+        .expect("first frame timeout")
+        .expect("first frame ok")
+        .into_vec();
+    let first = TokenSpeedProtocol::decode_batch(&first_msg, &layout).expect("decode first");
+    assert_eq!(first.outputs[0].request_id.as_str(), "dup");
+
+    let mut bad_dup = ts_request("dup", vec![1, 2, 3], Some(2));
+    bad_dup.sampling_params.n = 2;
+    let (p2, a2) = TokenSpeedProtocol::encode_add(&bad_dup, &layout).expect("encode bad dup");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(p2),
+        a2,
+    )
+    .await
+    .expect("send bad dup");
+
+    let (pa, aa) = TokenSpeedProtocol::encode_add(&ts_request("after", vec![9], Some(0)), &layout)
+        .expect("encode after");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(pa),
+        aa,
+    )
+    .await
+    .expect("send after");
+
+    let mut saw_abort = false;
+    let mut after_abort_frames = 0u32;
+    timeout(TIMEOUT, async {
+        loop {
+            let msg = transport
+                .output_socket
+                .recv()
+                .await
+                .expect("recv ok")
+                .into_vec();
+            let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode batch");
+            for item in batch.outputs {
+                if item.request_id.as_str() == "dup" {
+                    if saw_abort {
+                        after_abort_frames += 1;
+                    } else if item.finish_reason.as_deref() == Some("abort") {
+                        saw_abort = true;
+                    }
+                } else if item.request_id.as_str() == "after"
+                    && item.finish_reason.as_deref() == Some("stop")
+                {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("after timeout");
+
+    assert!(saw_abort, "rejected duplicate Add must emit abort");
+    assert_eq!(
+        after_abort_frames, 0,
+        "no stale frames may follow terminal abort for the same rid"
+    );
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn tokenspeed_abort_interrupts_huge_zero_delay_request() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let index = 270u32;
+    let huge = u32::MAX;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        ts_config(index, 1, Duration::ZERO),
+        hs.clone(),
+        index,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("handshake timeout")
+        .expect("handshake ok");
+    let engine_id = transport.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+
+    let (p1, a1) =
+        TokenSpeedProtocol::encode_add(&ts_request("huge", vec![1], Some(huge)), &layout)
+            .expect("encode huge");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(p1),
+        a1,
+    )
+    .await
+    .expect("send huge");
+
+    let first_msg = timeout(TIMEOUT, transport.output_socket.recv())
+        .await
+        .expect("first huge timeout")
+        .expect("first huge ok")
+        .into_vec();
+    let first = TokenSpeedProtocol::decode_batch(&first_msg, &layout).expect("decode first huge");
+    assert_eq!(first.outputs[0].request_id.as_str(), "huge");
+
+    let abort_payload = TokenSpeedProtocol::encode_abort("huge").expect("encode abort");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::abort_frame(),
+        Bytes::from(abort_payload),
+        Vec::new(),
+    )
+    .await
+    .expect("send abort");
+    let (pa, aa) = TokenSpeedProtocol::encode_add(&ts_request("done", vec![2], Some(0)), &layout)
+        .expect("encode done");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(pa),
+        aa,
+    )
+    .await
+    .expect("send done");
+
+    let mut huge_finish = None;
+    timeout(TIMEOUT, async {
+        loop {
+            let msg = transport
+                .output_socket
+                .recv()
+                .await
+                .expect("recv")
+                .into_vec();
+            let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
+            for item in batch.outputs {
+                if item.request_id.as_str() == "huge" && item.finish_reason.is_some() {
+                    huge_finish = item.finish_reason;
+                } else if item.request_id.as_str() == "done"
+                    && item.finish_reason.as_deref() == Some("stop")
+                {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("done timeout");
+    assert_eq!(huge_finish, None);
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn tokenspeed_shutdown_not_starved_by_backlogged_outputs() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let index = 271u32;
+    let hold_tokens = 50_000u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let (taken_tx, taken_rx) = oneshot::channel::<u64>();
+    let rank = spawn_rank(zmq::serve_until(
+        ts_config(index, 1, Duration::ZERO),
+        hs.clone(),
+        index,
+        async move {
+            let _ = stop_rx.await;
+            let at_taken =
+                zmq::rank_output_counts(&format!("zmq:{index}")).map_or(0, |c| c.read().0);
+            let _ = taken_tx.send(at_taken);
+        },
+    ));
+
+    let mut transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("handshake timeout")
+        .expect("handshake ok");
+    let engine_id = transport.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+
+    let (ph, ah) =
+        TokenSpeedProtocol::encode_add(&ts_request("hold", vec![1], Some(hold_tokens)), &layout)
+            .expect("encode hold");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(ph),
+        ah,
+    )
+    .await
+    .expect("send hold");
+    let first_msg = timeout(TIMEOUT, transport.output_socket.recv())
+        .await
+        .expect("first hold timeout")
+        .expect("first hold ok")
+        .into_vec();
+    let first = TokenSpeedProtocol::decode_batch(&first_msg, &layout).expect("decode hold");
+    assert_eq!(first.outputs[0].request_id.as_str(), "hold");
+
+    let counts = zmq::rank_output_counts(&format!("zmq:{index}")).expect("counts");
+    let pushed_before = counts.read().0;
+    assert!(
+        pushed_before < u64::from(hold_tokens),
+        "backlog already drained before shutdown ({pushed_before})"
+    );
+    let _ = stop_tx.send(());
+    let pushed_at_taken = timeout(TIMEOUT, taken_rx)
+        .await
+        .expect("shutdown taken timeout")
+        .expect("shutdown taken");
+    let delta = pushed_at_taken.saturating_sub(pushed_before);
+    assert!(
+        delta <= 1,
+        "shutdown was starved behind queued outputs (pushed {delta} batches before taking shutdown; before={pushed_before}, after={pushed_at_taken})"
+    );
+
+    let (pl, al) = TokenSpeedProtocol::encode_add(&ts_request("late", vec![2], Some(2)), &layout)
+        .expect("encode late");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(pl),
+        al,
+    )
+    .await
+    .expect("send late");
+
+    let mut hold_done = false;
+    let mut late_finish = None;
+    timeout(TIMEOUT, async {
+        while !hold_done || late_finish.is_none() {
+            let msg = transport
+                .output_socket
+                .recv()
+                .await
+                .expect("recv")
+                .into_vec();
+            let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
+            for item in batch.outputs {
+                match item.request_id.as_str() {
+                    "hold" if item.finish_reason.as_deref() == Some("stop") => hold_done = true,
+                    "late" => {
+                        assert!(item.output_ids.is_empty());
+                        late_finish = item.finish_reason;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("drain timeout");
+    assert_eq!(late_finish.as_deref(), Some("abort"));
+
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank exit")
         .expect("rank join");
 }
