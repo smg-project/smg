@@ -680,7 +680,9 @@ impl Turned {
         next
     }
 
-    pub(crate) fn current_wake(&self) -> Arc<Notify> {
+    /// Call under `Tickets::file` after listing the work it wakes for: `attach_turned` swaps the
+    /// notifier and re-checks standing work under that lock, so no wake read here is lost.
+    fn wake(&self) -> Arc<Notify> {
         Arc::clone(&self.wake.lock().wake)
     }
 
@@ -700,7 +702,7 @@ impl Turned {
 
     #[cfg(test)]
     pub(crate) async fn told(&self) {
-        self.current_wake().notified().await;
+        self.wake().notified().await;
     }
 
     /// `handed_on` is checked under the list's lock, which a starting session takes to relist the
@@ -733,11 +735,11 @@ impl Turned {
         let _ = self.take_named();
     }
 
-    /// Notifies only while `wake` is still current, so a superseded session polled after its
-    /// successor attached does not double-wake the successor.
+    /// Notifies only while `wake` is still current; in production `turned_for_session` wakes an
+    /// attached successor on its own notifier, so a superseded session never double-wakes it.
     #[cfg(feature = "controller")]
     pub(crate) fn again_for(&self, wake: &Arc<Notify>) {
-        let current = self.current_wake();
+        let current = self.wake();
         if Arc::ptr_eq(&current, wake) {
             current.notify_one();
         }
@@ -2214,7 +2216,7 @@ impl File {
             if let Some(place) = ticket.place(id) {
                 let list = turned.gateways.entry(ticket.gateway).or_default();
                 list.list(place);
-                turned.wakes.push(WakeOne::Turned(list.current_wake()));
+                turned.wakes.push(WakeOne::Turned(list.wake()));
             }
         }
     }
@@ -2226,9 +2228,7 @@ impl File {
         let Some(turned) = self.turned.get(&gateway).filter(|t| t.name(lease)) else {
             return false;
         };
-        self.turned
-            .wakes
-            .push(WakeOne::Turned(turned.current_wake()));
+        self.turned.wakes.push(WakeOne::Turned(turned.wake()));
         true
     }
 
@@ -3844,7 +3844,7 @@ impl Tickets {
                 };
                 wake
             }
-            None => turned.current_wake(),
+            None => turned.wake(),
         };
         let theirs = gateway != GatewayId::LOCAL;
         let stands = |(&id, ticket): (&u64, &Ticket)| {
@@ -3866,7 +3866,7 @@ impl Tickets {
         self.attach_turned(gateway, None).0
     }
 
-    #[cfg(any(test, feature = "controller"))]
+    #[cfg(feature = "controller")]
     pub(crate) fn turned_for_session(
         &self,
         gateway: GatewayId,

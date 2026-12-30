@@ -734,3 +734,57 @@ fn a_replacement_attach_with_standing_work_wakes_the_new_session_once() {
         "unpolled predecessor stole zero wakes"
     );
 }
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_deferred_wake_from_before_attach_does_not_double_wake_the_successor() {
+    use std::{
+        pin::pin,
+        sync::atomic::AtomicUsize,
+        task::{Context, Wake, Waker},
+    };
+
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let tickets = Tickets::default();
+    let north = GatewayId(7);
+    let (turns, old_wake) = tickets.turned_for_session(north, 1);
+    let _old = old_wake.expect("session 1 attaches");
+
+    // Queue a lease through production `File::name_out`, keeping its deferred wake across attach.
+    let mut file = tickets.file.lock();
+    assert!(file.name_out(north, 41));
+    let deferred = file.into_wakes();
+
+    let (_, wake2) = tickets.turned_for_session(north, 2);
+    let wake2 = wake2.expect("session 2 attaches");
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(Arc::clone(&count));
+    let mut cx = Context::from_waker(&waker);
+    let mut standing = pin!(wake2.notified());
+    assert!(standing.as_mut().poll(&mut cx).is_ready());
+    assert_eq!(turns.take_named(), [41]);
+
+    let mut waiting = pin!(wake2.notified());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    count.0.store(0, Ordering::SeqCst);
+
+    drop(deferred);
+    assert_eq!(
+        count.0.load(Ordering::SeqCst),
+        0,
+        "stale deferred wake must not wake successor"
+    );
+    assert!(
+        waiting.as_mut().poll(&mut cx).is_pending(),
+        "no extra permit from stale wake"
+    );
+}

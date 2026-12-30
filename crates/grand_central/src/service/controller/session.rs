@@ -580,6 +580,7 @@ async fn session(
         leases_restored,
         pins_restored,
         vetoes_restored: u32::try_from(vetoes_restored).unwrap_or(u32::MAX),
+        supports_tried_engines: false,
     };
     let (mut sizes_told, mut total, mut bytes) = (0, 0, welcome.encoded_len());
     if let Some(tables) = shared.objects.kv_tables() {
@@ -800,8 +801,8 @@ fn handed_on(turns: Option<(&Turned, &Arc<Notify>)>, replaced: bool) -> bool {
     replaced
 }
 
-/// If a newer session took the seat, this one writes nothing, wakes the list and returns `false`,
-/// so no turn is left on a dead stream.
+/// If a newer session took the seat, this one writes nothing and returns `false` so no turn goes
+/// to a dead stream; the successor's own `turned_for_session` attach wakes it for standing turns.
 async fn tell_turns(
     turns: Option<(&Turned, &Arc<Notify>)>,
     replaced: impl FnOnce() -> bool,
