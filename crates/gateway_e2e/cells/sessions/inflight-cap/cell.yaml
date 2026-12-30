@@ -11,10 +11,14 @@ script:
   # The first request pins the key; it is still in flight when the second
   # comes, which under the default cap of 2 would follow the pin.
   - send:
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 4 }
       as: first
       open: true
       headers: { x-session-id: talk-1 }
   - send:
+      path: /v1/completions
+      body: { model: mock-model, prompt: hello, max_tokens: 4 }
       as: second
       open: true
       headers: { x-session-id: talk-1 }

@@ -27,8 +27,8 @@ use tower::ServiceExt;
 
 use super::{
     holds::{
-        asking, counted_alike, engine_rows, holding_worker, line as load_limit_usage, place_ahead,
-        rows_of, streamed, streamed_chat, with_rows, worker_of,
+        asking, counted_alike, engine_rows, holding_worker, line as load_limit_usage, opaque_chat,
+        place_ahead, rows_of, streamed, streamed_chat, with_rows, worker_of,
     },
     tests::{
         router_holding_model_a_to_gold, streamed_request, streaming_router, two_counting_workers,
@@ -925,7 +925,8 @@ async fn a_streamed_chat_whose_worker_edits_the_body_goes_back_unshed() {
 #[tokio::test]
 async fn a_streamed_chat_is_sent_on_to_an_overloaded_worker_where_the_gateway_does_not_shed() {
     let (router, taken) = overloaded_fleet(false, &health_only()).await;
-    let streamed = router.route_streaming_request(streamed_chat(), "/v1/chat/completions", false);
+    let streamed =
+        router.route_streaming_request(opaque_chat(streamed_chat()), "/v1/chat/completions", false);
     let answer = streamed.await.expect("answered on the streamed path");
     assert_eq!(answer.status(), StatusCode::OK);
     let read = answer.into_body().collect().await;
@@ -1107,7 +1108,9 @@ async fn an_igw_layer_on_an_untagged_fleet_buffers_generate_and_streams_chat() {
     assert_eq!(taken.load(Ordering::SeqCst), 0);
 
     let (answer, rows) = with_rows("smg_", async {
-        app.oneshot(streamed_chat()).await.expect("streamed chat")
+        app.oneshot(opaque_chat(streamed_chat()))
+            .await
+            .expect("streamed chat")
     })
     .await;
     assert_eq!(answer.status(), StatusCode::OK);
@@ -1214,7 +1217,7 @@ async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_prio
         )
         .route_layer(StreamBodyState::new(gateway, Arc::clone(&ctx)).layer());
 
-    let mut low_req = streamed_chat();
+    let mut low_req = opaque_chat(streamed_chat());
     low_req
         .extensions_mut()
         .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
@@ -1232,7 +1235,7 @@ async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_prio
     })
     .await;
 
-    let mut high_req = streamed_chat();
+    let mut high_req = opaque_chat(streamed_chat());
     high_req
         .headers_mut()
         .insert("x-smg-priority", HeaderValue::from_static("interactive"));
@@ -1273,7 +1276,31 @@ async fn a_streamed_igw_request_is_preempted_before_first_byte_for_a_higher_prio
 }
 
 #[tokio::test]
-async fn a_non_igw_http_gateway_streams_to_an_external_worker_without_double_charging() {
+async fn chat_validation_advances_classic_round_robin_once_per_request() {
+    use super::tests::{fixed_status_upstream, plain_worker};
+
+    let paths = ["/v1/chat/completions"];
+    let (a, first) = fixed_status_upstream(&paths, StatusCode::OK).await;
+    let (b, second) = fixed_status_upstream(&paths, StatusCode::OK).await;
+    let mut router = streaming_router(
+        PolicyConfig::RoundRobin,
+        1024,
+        vec![plain_worker(&a), plain_worker(&b)],
+    );
+    router.retry_config.max_retries = 1;
+    let app = layered(&Arc::new(router));
+    let mut chat = asking("hello", false);
+    chat.model = UNKNOWN_MODEL_ID.to_owned();
+    for _ in 0..2 {
+        let response = app.clone().oneshot(streamed(&chat)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert_eq!(first.load(Ordering::SeqCst), 1);
+    assert_eq!(second.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_non_igw_http_gateway_buffers_chat_for_an_external_worker_without_double_charging() {
     use crate::{
         app_context::testing::app_context_for_tests,
         config::{RetryConfig, RoutingMode},
@@ -1358,12 +1385,12 @@ async fn a_non_igw_http_gateway_streams_to_an_external_worker_without_double_cha
     assert_eq!(
         answer.status(),
         StatusCode::OK,
-        "single-router gateway must stream without double-charging requests_per_minute"
+        "the buffered chat must not double-charge requests_per_minute"
     );
     assert_eq!(taken.load(Ordering::SeqCst), 1);
     assert_eq!(
         rows_of(&rows, "smg_router_request_body_path_total{"),
-        [r#"smg_router_request_body_path_total{path="streamed",reason="pure_forward"} 1"#]
+        [r#"smg_router_request_body_path_total{path="buffered",reason="chat_validation"} 1"#]
     );
 }
 
@@ -1478,7 +1505,7 @@ async fn an_sse_stream_preempted_after_upstream_200_head_and_before_first_byte_a
         .layer(HttpMetricsLayer::new(InFlightRequestTracker::new()));
 
     let sse_chat = || {
-        let mut req = streamed(&asking("hello", true));
+        let mut req = opaque_chat(streamed(&asking("hello", true)));
         req.extensions_mut()
             .insert(TenantRequestMeta::new(TenantKey::new("test-tenant")));
         req
