@@ -1,6 +1,8 @@
 //! What one gateway may take of one worker list; a veto names its worker by the store's id, so over
 //! records that carry an address's fingerprint none finds its worker.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     cmp::{Ordering, Reverse},
     collections::hash_map::Entry,
@@ -8,6 +10,11 @@ use std::{
     sync::{Arc, Weak},
     time::Instant,
 };
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INLINE_VETO_DIGEST_CALLS: Cell<u32> = const { Cell::new(0) };
+}
 
 use rustc_hash::FxHashMap;
 
@@ -607,6 +614,10 @@ impl GatewayPlaces {
             && !use_cached_index
             && matches!(track, Some(StalledTrack::TotalOnly { .. }));
         if !use_cached_index && !use_kept_total {
+            #[cfg(test)]
+            if track.is_some() {
+                INLINE_VETO_DIGEST_CALLS.with(|n| n.set(n.get().saturating_add(1)));
+            }
             if let Some(StalledTrack::ByEngine {
                 by_engine,
                 places_by_engine,

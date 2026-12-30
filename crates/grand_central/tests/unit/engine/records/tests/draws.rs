@@ -3990,7 +3990,13 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
         let mut f_fresh = single();
         f_fresh.session_key = Identity::plain("sess-fresh-overloaded");
         f_fresh.now_micros = live.now_micros();
+        RECORDS_WRITTEN.with(|n| n.set(0));
         let all_overloaded = decide(spec.engine(), &pool, &workers, &live, &mut f_fresh, &cx_pin);
+        let ov_writes = RECORDS_WRITTEN.with(Cell::get);
+        assert!(
+            ov_writes <= size as u32,
+            "lifted overload session fallback must reuse populated rows without a second scan (wrote {ov_writes})"
+        );
         let ov_pick = all_overloaded
             .pick()
             .expect("AllVetoed::Steer picks least-in-flight non-excluded row");
@@ -4018,6 +4024,72 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
             ),
             "fresh key must remain unpinned after lifted overload pick"
         );
+
+        // All non-excluded workers NotReady sheds in a single pool scan.
+        for (idx, worker) in workers.iter().enumerate() {
+            if idx as u32 != first_pos {
+                worker.set_status(WorkerStatus::NotReady);
+            }
+        }
+        let mut f_shed = single();
+        f_shed.session_key = Identity::plain("sess-fresh-shed");
+        f_shed.now_micros = live.now_micros();
+        RECORDS_WRITTEN.with(|n| n.set(0));
+        let shed_dec = decide(spec.engine(), &pool, &workers, &live, &mut f_shed, &cx_pin);
+        let shed_writes = RECORDS_WRITTEN.with(Cell::get);
+        assert!(
+            matches!(shed_dec, Decision::Shed(_)),
+            "all non-excluded NotReady must shed"
+        );
+        assert!(
+            shed_writes <= size as u32,
+            "shedding session hard retry must scan once, not twice (wrote {shed_writes})"
+        );
+        for worker in &workers {
+            worker.set_status(WorkerStatus::Ready);
+        }
+
+        // Sparse ready hard-retry pool keeps fallback round-robin turn across distinct fresh keys.
+        {
+            let workers = fleet(16);
+            for worker in &workers[3..] {
+                worker.set_status(WorkerStatus::NotReady);
+            }
+            let pool = PoolRecords::new(&workers, &spec, &clock);
+            let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+            let hard0 = HardExclusions {
+                places: &[0],
+                ..HardExclusions::default()
+            };
+            let cx0 = Constraints {
+                hard_excluded: Some(&hard0),
+                ..Constraints::default()
+            };
+            let mut f1 = single();
+            f1.session_key = Identity::plain("sess-sparse-1");
+            f1.now_micros = live.now_micros();
+            let d1 = decide(spec.engine(), &pool, &workers, &live, &mut f1, &cx0);
+            let p1 = d1.pick().expect("first sparse pick");
+            assert_eq!(p1.targets.first().expect("t").position, 1);
+            assert!(matches!(p1.session_verdict, SessionVerdict::Claimed(_)));
+
+            let mut f2 = single();
+            f2.session_key = Identity::plain("sess-sparse-2");
+            f2.now_micros = live.now_micros();
+            RECORDS_WRITTEN.with(|n| n.set(0));
+            let d2 = decide(spec.engine(), &pool, &workers, &live, &mut f2, &cx0);
+            let p2 = d2.pick().expect("second sparse pick");
+            assert_eq!(
+                p2.targets.first().expect("t").position,
+                2,
+                "fresh keyed hard retry must advance to row 2 instead of repeating row 1"
+            );
+            assert!(matches!(p2.session_verdict, SessionVerdict::Claimed(_)));
+            assert!(
+                RECORDS_WRITTEN.with(Cell::get) <= 16,
+                "second sparse pick must not scan the pool twice"
+            );
+        }
     }
 
     // Soft `not-tried` restoring `cx.excluded` resolves existing pin A before claiming B.
@@ -4070,28 +4142,34 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
         assert_eq!(pin_a.targets.first().expect("t").position, 1);
         workers[2].set_status(WorkerStatus::Ready);
 
-        // Both surviving rows 1 (pin A) and 2 (B) are in soft `cx.excluded`; restoring both must
-        // keep pin A (`Pinned`) rather than claiming B.
+        // Both surviving rows 1 (pin A) and 2 (B) are in soft `cx.excluded`; repeating the
+        // identical restoration must keep pin A (`Pinned`) on every turn rather than claiming B.
         let soft_excl = [pool.fixed()[1].id, pool.fixed()[2].id];
-        let restored_dec = decide(
-            latest_spec.engine(),
-            &pool,
-            &workers,
-            &live,
-            &mut f,
-            &Constraints {
-                excluded: &soft_excl,
-                hard_excluded: Some(&hard0),
-                ..Constraints::default()
-            },
-        );
-        let restored = restored_dec.pick().expect("restored pick");
-        assert_eq!(restored.targets.first().expect("t").position, 1);
-        assert_eq!(
-            restored.session_verdict,
-            SessionVerdict::Pinned,
-            "soft not-tried restoration must preserve existing pin A without claiming B"
-        );
+        for turn in 0..2 {
+            let restored_dec = decide(
+                latest_spec.engine(),
+                &pool,
+                &workers,
+                &live,
+                &mut f,
+                &Constraints {
+                    excluded: &soft_excl,
+                    hard_excluded: Some(&hard0),
+                    ..Constraints::default()
+                },
+            );
+            let restored = restored_dec.pick().expect("restored pick");
+            assert_eq!(
+                restored.targets.first().expect("t").position,
+                1,
+                "turn {turn} must stay pinned to A"
+            );
+            assert_eq!(
+                restored.session_verdict,
+                SessionVerdict::Pinned,
+                "soft not-tried restoration turn {turn} must preserve pin A without claiming B"
+            );
+        }
     }
 
     // Part C: canary session-keyed hard retries honor implicit Healthy and session pins.

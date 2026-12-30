@@ -5,7 +5,7 @@ use smg_worker::identity::basic::Worker;
 use super::{keep_left, vetoes, with_buffers, Buffers, Live, PoolRecords, Singly};
 use crate::engine::{
     decision::{Decision, Target},
-    framework::{AloneProfile, Drawn, Engine, RetryDraw, Scratch, DRAW_FROM},
+    framework::{AloneProfile, Drawn, Engine, HardClaimOutcome, RetryDraw, Scratch, DRAW_FROM},
     view::{Candidate, Constraints, HardExclusions, PoolFacts, RequestFacts},
 };
 
@@ -286,8 +286,10 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         rows: &mut Vec<Candidate>,
         scratch: &mut Scratch,
-    ) -> Option<Decision> {
-        let places = self.places.by_id()?;
+    ) -> HardClaimOutcome {
+        let Some(places) = self.places.by_id() else {
+            return HardClaimOutcome::ScanPool;
+        };
         if rows.len() < self.len() {
             rows.resize(self.len(), Candidate::default());
         }
@@ -626,10 +628,22 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
                 }
             } else if cx.has_hard_exclusions() {
                 if cx.places.is_none() || engine.can_draw_hard_places(drawn, pool.len(), cx) {
-                    if let Some(decision) = pool.claim_hard::<AGAIN>(
+                    match pool.claim_hard::<AGAIN>(
                         engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                     ) {
-                        return decision;
+                        HardClaimOutcome::Decided(decision) => return decision,
+                        HardClaimOutcome::ReuseRows { reported } => {
+                            let pool_facts = PoolFacts { reported, ..unsaid };
+                            return pool.pass::<ASKED, true>(
+                                engine,
+                                facts,
+                                &pool_facts,
+                                &mut rows[..pool.len()],
+                                cx,
+                                scratch,
+                            );
+                        }
+                        HardClaimOutcome::ScanPool => {}
                     }
                 }
             } else if !cx.is_restricted() {
@@ -773,10 +787,23 @@ fn by_canary_as<const VETOED: bool>(
                     }
                 } else if cx.has_hard_exclusions() {
                     if cx.places.is_none() || engine.can_draw_hard_places(drawn, pool.len(), cx) {
-                        if let Some(decision) = pool.claim_hard::<false>(
+                        match pool.claim_hard::<false>(
                             engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
                         ) {
-                            return decision;
+                            HardClaimOutcome::Decided(decision) => return decision,
+                            HardClaimOutcome::ReuseRows { reported } => {
+                                let pool_facts = PoolFacts { reported, ..unsaid };
+                                return by_canary_hard_rows::<VETOED>(
+                                    engine,
+                                    pool,
+                                    facts,
+                                    &pool_facts,
+                                    &mut rows[..pool.len()],
+                                    cx,
+                                    scratch,
+                                );
+                            }
+                            HardClaimOutcome::ScanPool => {}
                         }
                     }
                 } else if !cx.is_restricted() {
@@ -823,6 +850,20 @@ fn by_canary_hard<const VETOED: bool>(
         }
         _ => buffers.write_whole(pool, workers, live),
     };
+    by_canary_hard_rows::<VETOED>(engine, pool, facts, &pool_facts, rows, cx, scratch)
+}
+
+#[cold]
+#[inline(never)]
+fn by_canary_hard_rows<const VETOED: bool>(
+    engine: &Engine,
+    pool: &PoolRecords,
+    facts: &RequestFacts<'_>,
+    pool_facts: &PoolFacts<'_>,
+    rows: &mut [Candidate],
+    cx: &Constraints<'_>,
+    scratch: &mut Scratch,
+) -> Decision {
     let mut refreshed_hard = HardExclusions::default();
     let refreshed_cx;
     let cx = if cx.has_hard_exclusions() {
@@ -856,5 +897,5 @@ fn by_canary_hard<const VETOED: bool>(
     } else {
         cx
     };
-    engine.decide_by_canary(facts, &pool_facts, rows, cx, scratch)
+    engine.decide_by_canary(facts, pool_facts, rows, cx, scratch)
 }

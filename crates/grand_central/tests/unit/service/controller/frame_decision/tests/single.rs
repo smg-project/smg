@@ -2208,11 +2208,11 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
     };
 
     use crate::{
-        engine::framework::HARD_CANDIDATE_READS,
         service::controller::{
             decision_slots::tests::written_ready, frame_decision::TAKEN_OF_MEMBERS_CALLS,
+            gateway_places::INLINE_VETO_DIGEST_CALLS,
         },
-        store::{MembershipChange, Registrant, WorkerFacts},
+        store::{MembershipChange, Position, Registrant, WorkerFacts},
     };
 
     let pcm16k = RealtimeAudioFormat {
@@ -2307,10 +2307,12 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
     );
     MemoryStore::set_term(&store, 1);
 
+    let other_gateway = GatewayId(GATEWAY.0 + 1);
     let now = Instant::now();
     store.gateway_veto(GATEWAY, worker0, Some(now + Duration::from_secs(60)));
-    store.gateway_veto(GATEWAY, other0, Some(now + Duration::from_secs(60)));
+    store.gateway_veto(other_gateway, other0, Some(now + Duration::from_secs(60)));
     let _hand = open(&store, GATEWAY);
+    let _other_hand = open(&store, other_gateway);
     let (mut frames, own) = (FrameBuffers::default(), Part::default());
     let loads = Arc::new(LoadSnapshot::default());
 
@@ -2337,9 +2339,9 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
         ..proto::Demands::default()
     });
     let other_req = Checked::new(other_frame).expect("other native retry frame");
-    let other_taken = taken_at(&other_req, GATEWAY, (now, now), None);
+    let other_taken = taken_at(&other_req, other_gateway, (now, now), None);
 
-    // Warm the join cache before resizing worker0.
+    // Warm both whole-run join caches before resizing worker0.
     let stale_world = store.snapshot();
     let warm_pick = decide(
         &store,
@@ -2359,6 +2361,24 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
     .expect("target")
     .id;
     assert!(warm_pick == worker2 || warm_pick == worker3);
+    let warm_other = decide(
+        &store,
+        &stale_world,
+        &objects,
+        &other_taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("warm other decides")
+    .0
+    .pick()
+    .expect("warm other pick")
+    .targets
+    .first()
+    .expect("target")
+    .id;
+    assert_eq!(warm_other, other2);
 
     // Resize worker0 in place from rank 1 to rank 0.
     let mut resized = WorkerFacts {
@@ -2371,9 +2391,40 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
         .insert(REALTIME_NATIVE_CAPABILITIES_LABEL.to_owned(), caps_dp1);
     let change = objects.upsert(&store, resized, Registrant::Control);
     assert_eq!(change, Some(MembershipChange::Resized { id: worker0 }));
+    assert_eq!(objects.last_resized_worker(), worker0.0);
+
+    // A same-rank standby relabel of a store-only worker (absent from `objects`) must not
+    // overwrite `last_resized_worker` when `store.rank_epoch()` does not advance.
+    let store_only_facts = make_native("grpc://store-only:50051", "store-only", 1, 0, &caps_other);
+    let store_only_id = match store.upsert(store_only_facts) {
+        MembershipChange::Registered { id } => id,
+        other => panic!("expected store-only registration, got {other:?}"),
+    };
+    let mut relabel_row = store.row(store_only_id).expect("store-only row");
+    relabel_row.revision += 1;
+    let rank_epoch_before = store.rank_epoch();
+    let next_epoch = store.epoch() + 1;
+    let followed = objects.follow_at(
+        &store,
+        Position {
+            term: 1,
+            seq: next_epoch,
+        },
+        next_epoch,
+        MembershipChange::Relabelled { id: store_only_id },
+        Some(relabel_row),
+    );
+    assert!(followed);
+    assert_eq!(store.rank_epoch(), rank_epoch_before);
+    assert_eq!(
+        objects.last_resized_worker(),
+        worker0.0,
+        "same-rank relabel must not overwrite last_resized_worker"
+    );
 
     // Ordinary requests and retries holding the stale world must never trigger taken_of_members.
     TAKEN_OF_MEMBERS_CALLS.with(|n| n.set(0));
+    INLINE_VETO_DIGEST_CALLS.with(|n| n.set(0));
     let _ = decide(
         &store,
         &stale_world,
@@ -2389,9 +2440,10 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
         0,
         "rank-only resize must not trigger membership scans for ordinary requests"
     );
+    assert_eq!(INLINE_VETO_DIGEST_CALLS.with(Cell::get), 0);
 
     // Unrelated model keeps using cached ExpiryTotals even while holding stale_world.
-    HARD_CANDIDATE_READS.with(|r| r.set(0));
+    INLINE_VETO_DIGEST_CALLS.with(|n| n.set(0));
     let other_pick = decide(
         &store,
         &stale_world,
@@ -2411,9 +2463,14 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
     .id;
     assert_eq!(other_pick, other2);
     assert_eq!(TAKEN_OF_MEMBERS_CALLS.with(Cell::get), 0);
-    assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10);
+    assert_eq!(
+        INLINE_VETO_DIGEST_CALLS.with(Cell::get),
+        0,
+        "unrelated model must keep using cached ExpiryTotals without inline recomputation"
+    );
 
     // Affected model holding stale_world computes inline digest without taken_of_members.
+    INLINE_VETO_DIGEST_CALLS.with(|n| n.set(0));
     let stale_pick = decide(
         &store,
         &stale_world,
@@ -2433,6 +2490,11 @@ fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
     .id;
     assert!(stale_pick == worker2 || stale_pick == worker3);
     assert_eq!(TAKEN_OF_MEMBERS_CALLS.with(Cell::get), 0);
+    assert_eq!(
+        INLINE_VETO_DIGEST_CALLS.with(Cell::get),
+        1,
+        "affected model holding stale_world must recompute inline digest"
+    );
 
     // Fresh worlds carry the rekeyed ExpiryTotals and match a renewed veto without splitting rotation.
     let pick_fresh = |frames: &mut FrameBuffers| {

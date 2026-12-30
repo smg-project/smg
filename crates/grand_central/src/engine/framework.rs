@@ -4617,6 +4617,17 @@ fn run_whole_hard_turns(
     })
 }
 
+#[cfg(feature = "in-process")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "returned by value on the cold claim_hard path to avoid boxing Decision"
+)]
+pub(crate) enum HardClaimOutcome {
+    Decided(Decision),
+    ScanPool,
+    ReuseRows { reported: bool },
+}
+
 #[inline]
 fn valid_places(candidates_len: usize, places: &[u32]) -> &[u32] {
     let end = places.partition_point(|&p| (p as usize) < candidates_len);
@@ -6054,6 +6065,7 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
                 continue;
             };
             if !cx.admits_place(src.position, src.engine) {
+                row.id = src.id;
                 row.position = src.position;
                 row.engine = src.engine;
                 continue;
@@ -6069,6 +6081,7 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
         let mut reported = true;
         for (row, fixed) in rows.iter_mut().zip(fixed) {
             if skip_cx.is_some_and(|cx| !cx.admits_place(fixed.position, fixed.engine)) {
+                row.id = fixed.id;
                 row.position = fixed.position;
                 row.engine = fixed.engine;
                 continue;
@@ -10864,20 +10877,28 @@ impl Engine {
         on_fallback: &mut dyn FnMut(),
         cx: &Constraints<'_>,
         scratch: &mut Scratch,
-    ) -> Option<Decision> {
+    ) -> HardClaimOutcome {
         use super::view::contains_sorted_u32;
 
-        let hard = cx.hard_excluded?;
+        let Some(hard) = cx.hard_excluded else {
+            return HardClaimOutcome::ScanPool;
+        };
         let at = usize::from(drawn.index);
-        let tests = self.row_tests[at]?.with_healthy();
+        let Some(tests) = self.row_tests[at].map(RowTests::with_healthy) else {
+            return HardClaimOutcome::ScanPool;
+        };
         if self.marks[at].session_affinity() {
-            return None;
+            return HardClaimOutcome::ScanPool;
         }
         if cx.places.is_some() && !self.can_draw_hard_places(drawn, fixed.len(), cx) {
-            return None;
+            return HardClaimOutcome::ScanPool;
         }
-        let (entry, ..) = self.resolve_lent(facts)?;
-        let rule = entry.binding.sessions.as_ref()?;
+        let Some((entry, ..)) = self.resolve_lent(facts) else {
+            return HardClaimOutcome::ScanPool;
+        };
+        let Some(rule) = entry.binding.sessions.as_ref() else {
+            return HardClaimOutcome::ScanPool;
+        };
         let key = facts.session();
         let allowed_places = cx.places.map(|p| valid_places(fixed.len(), p));
         let row_admitted = |head: &Candidate| {
@@ -10886,6 +10907,30 @@ impl Engine {
         };
         let row_kept = |row: &Candidate| {
             row_admitted(row) && tests.keeps(facts, row, cx) && !cx.masks(row.position)
+        };
+        let pinned_pick = |c: Candidate, survivors: Survivors| {
+            let mut targets = Targets::new();
+            targets.push(Target {
+                position: c.position,
+                id: c.id,
+                dp_rank: c.dp_rank,
+                pair: None,
+            });
+            targets.by_rule(rule.rule_placed);
+            let mut trace = Trace {
+                profile: drawn.index,
+                survivors,
+                seed: facts.seed,
+                generation: pool.generation,
+                ..Trace::default()
+            };
+            trace.top[0] = (c.id, 1.0);
+            trace.top_len = 1;
+            Decision::Pick(Pick {
+                targets,
+                trace,
+                session_verdict: SessionVerdict::Pinned,
+            })
         };
 
         let peek_pins = self.sessions.pins_at(key, facts.now_micros);
@@ -10905,7 +10950,9 @@ impl Engine {
             if !row_admitted(head) || cx.masks(pos) {
                 continue;
             }
-            let row = rows.get_mut(pos as usize)?;
+            let Some(row) = rows.get_mut(pos as usize) else {
+                return HardClaimOutcome::ScanPool;
+            };
             write(head, row);
             let saved = *row;
             if cached_len < cached_pins.len() {
@@ -10914,7 +10961,7 @@ impl Engine {
             }
             if row_kept(&saved) {
                 if Self::at_cap(rule, &saved) {
-                    return None;
+                    return HardClaimOutcome::ScanPool;
                 }
                 eligible_pin = Some(saved);
                 break;
@@ -10926,30 +10973,9 @@ impl Engine {
                 if rule.ttl_micros.is_none() && pins == [WorkerId(0); 2] {
                     self.sessions.unplaced(key, pins, facts.now_micros);
                 }
-                return None;
+                return HardClaimOutcome::ScanPool;
             }
-            let mut targets = Targets::new();
-            targets.push(Target {
-                position: c.position,
-                id: c.id,
-                dp_rank: c.dp_rank,
-                pair: None,
-            });
-            targets.by_rule(rule.rule_placed);
-            let mut trace = Trace {
-                profile: drawn.index,
-                survivors: Survivors::NOT_COUNTED,
-                seed: facts.seed,
-                generation: pool.generation,
-                ..Trace::default()
-            };
-            trace.top[0] = (c.id, 1.0);
-            trace.top_len = 1;
-            return Some(Decision::Pick(Pick {
-                targets,
-                trace,
-                session_verdict: SessionVerdict::Pinned,
-            }));
+            return HardClaimOutcome::Decided(pinned_pick(c, Survivors::NOT_COUNTED));
         }
 
         let mut once = |head: &Candidate, row: &mut Candidate| {
@@ -10974,21 +11000,55 @@ impl Engine {
             cx,
             scratch,
         );
-        // Only claim directly on a clean bounded draw; lifted vetoes, soft-filter restorations,
-        // and sheds hand off to `decide_with_session` before touching session state.
         let Decision::Pick(pick) = &mut decision else {
-            return None;
+            return HardClaimOutcome::Decided(decision);
         };
-        if !pick.trace.drew_first() || pick.trace.lifted != LiftedVeto::None {
-            return None;
+        if pick.trace.lifted != LiftedVeto::None {
+            return HardClaimOutcome::ReuseRows {
+                reported: scratch.single.fallback_reported,
+            };
         }
-        let &first_target = pick.targets.first()?;
+        let drew_first = pick.trace.drew_first();
+        if !drew_first {
+            let restored_pin = peek_pins
+                .iter()
+                .filter(|p| **p != WorkerId(0))
+                .find_map(|p| scratch.single.kept_id(rows, Some(places), *p, true));
+            if let Some(i) = restored_pin {
+                let c = rows[i as usize];
+                if Self::at_cap(rule, &c) {
+                    return HardClaimOutcome::ReuseRows {
+                        reported: scratch.single.fallback_reported,
+                    };
+                }
+                let pins = self.sessions.lookup(key, facts.now_micros, rule);
+                if pins != peek_pins {
+                    if rule.ttl_micros.is_none() && pins == [WorkerId(0); 2] {
+                        self.sessions.unplaced(key, pins, facts.now_micros);
+                    }
+                    return HardClaimOutcome::ReuseRows {
+                        reported: scratch.single.fallback_reported,
+                    };
+                }
+                return HardClaimOutcome::Decided(pinned_pick(c, scratch.single.survivors()));
+            }
+        }
+        let bail = if drew_first {
+            HardClaimOutcome::ScanPool
+        } else {
+            HardClaimOutcome::ReuseRows {
+                reported: scratch.single.fallback_reported,
+            }
+        };
+        let Some(&first_target) = pick.targets.first() else {
+            return bail;
+        };
         let pins = self.sessions.lookup(key, facts.now_micros, rule);
         if pins != peek_pins {
             if rule.ttl_micros.is_none() && pins == [WorkerId(0); 2] {
                 self.sessions.unplaced(key, pins, facts.now_micros);
             }
-            return None;
+            return bail;
         }
         let first = first_target.id;
         pick.session_verdict = SessionVerdict::Pinned;
@@ -10999,34 +11059,42 @@ impl Engine {
             Claim::Made(id) => pick.session_verdict = SessionVerdict::Claimed(id),
             Claim::NoRoom => pick.session_verdict = SessionVerdict::None,
             Claim::Standing(owner, _) => {
-                if let Some(&pos) = places.get(&owner) {
-                    if let Some(head) = fixed.get(pos as usize) {
-                        if row_admitted(head) {
-                            let row = rows.get_mut(pos as usize)?;
-                            if !scratch.single.keeps(pos) {
-                                once(head, row);
-                            }
-                            let saved = *row;
-                            if row_kept(&saved) {
-                                if Self::at_cap(rule, &saved) {
-                                    return None;
-                                }
-                                if owner != first {
-                                    pick.targets.lead(Target {
-                                        position: saved.position,
-                                        id: saved.id,
-                                        dp_rank: saved.dp_rank,
-                                        pair: None,
-                                    });
-                                }
-                                Self::drop_alternates_at_cap(rule, rows, &mut pick.targets);
-                            }
+                let stands = if drew_first {
+                    places.get(&owner).and_then(|&pos| {
+                        let head = fixed.get(pos as usize)?;
+                        if !row_admitted(head) {
+                            return None;
                         }
+                        let row = rows.get_mut(pos as usize)?;
+                        if !scratch.single.keeps(pos) {
+                            once(head, row);
+                        }
+                        let saved = *row;
+                        row_kept(&saved).then_some(saved)
+                    })
+                } else {
+                    scratch
+                        .single
+                        .kept_id(rows, Some(places), owner, true)
+                        .map(|i| rows[i as usize])
+                };
+                if let Some(saved) = stands {
+                    if Self::at_cap(rule, &saved) {
+                        return bail;
                     }
+                    if owner != first {
+                        pick.targets.lead(Target {
+                            position: saved.position,
+                            id: saved.id,
+                            dp_rank: saved.dp_rank,
+                            pair: None,
+                        });
+                    }
+                    Self::drop_alternates_at_cap(rule, rows, &mut pick.targets);
                 }
             }
         }
-        Some(decision)
+        HardClaimOutcome::Decided(decision)
     }
 
     /// Mirrors `drawn_as` and the draw arms of `decide_as` and `shadow_as`: they change together. A

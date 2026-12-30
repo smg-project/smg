@@ -81,6 +81,8 @@ impl<G: Generation> Objects<G> {
                     OldLife::Ends
                 };
                 #[cfg(feature = "controller")]
+                let prev_store_rank_epoch = store.rank_epoch();
+                #[cfg(feature = "controller")]
                 let rank_changed = in_place
                     && before
                         .as_ref()
@@ -97,7 +99,7 @@ impl<G: Generation> Objects<G> {
                 let resumed = landed && self.mark_followed_live();
                 if landed {
                     #[cfg(feature = "controller")]
-                    if rank_changed {
+                    if rank_changed && store.rank_epoch() != prev_store_rank_epoch {
                         self.last_resized_worker.store(row.id.0, Release);
                     }
                     self.put(&row, built, old);
