@@ -5424,7 +5424,7 @@ mod tests {
     )]
     fn serve_returns_a_plain_error_when_host_refuses_runtime_worker_threads() {
         use std::{
-            process::{Command, Stdio},
+            process::{Command, Output, Stdio},
             time::{Duration, Instant},
         };
 
@@ -5489,29 +5489,37 @@ mod tests {
             "--test-threads=1",
             "--nocapture",
         ];
-        let run_case = |label: &str, mut cmd: Command| {
-            let mut child = cmd
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let exited = loop {
-                if let Some(status) = child.try_wait().unwrap() {
-                    break Some(status);
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let wait_child =
+            |mut cmd: Command, read_on_timeout: bool| -> io::Result<(bool, Option<Output>)> {
+                let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+                let deadline = Instant::now() + TIMEOUT;
+                let exited = loop {
+                    if child.try_wait()?.is_some() {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                };
+                if !exited && !read_on_timeout {
+                    let _ = child.wait();
+                    return Ok((false, None));
                 }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(25));
+                Ok((exited, Some(child.wait_with_output()?)))
             };
-            let output = child.wait_with_output().unwrap();
+        let run_case = |label: &str, cmd: Command| {
+            let (exited, output) = wait_child(cmd, true).unwrap();
+            let output = output.unwrap();
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let Some(status) = exited else {
-                panic!("{label}: child hung past 10s\nstdout:\n{stdout}\nstderr:\n{stderr}");
-            };
+            assert!(
+                exited,
+                "{label}: child hung past 10s\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            let status = output.status;
             assert!(
                 status.success(),
                 "{label}: child failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
@@ -5530,16 +5538,18 @@ mod tests {
         };
 
         let mut ran = 0usize;
-        let has_scope = Command::new("systemd-run")
+        let mut probe = Command::new("systemd-run");
+        probe
             .args(["--user", "--scope", "--quiet", "-p", "TasksMax=8", "--"])
             .args([
                 "sh",
                 "-c",
                 r#"cat "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/pids.max""#,
-            ])
-            .stderr(Stdio::null())
-            .output()
-            .is_ok_and(|o| o.status.success() && o.stdout.trim_ascii() == b"8");
+            ]);
+        let has_scope = wait_child(probe, false)
+            .ok()
+            .and_then(|(exited, output)| output.filter(|_| exited))
+            .is_some_and(|o| o.status.success() && o.stdout.trim_ascii() == b"8");
         if has_scope {
             let mut cmd = Command::new("systemd-run");
             cmd.args(["--user", "--scope", "--quiet", "-p", "TasksMax=8", "--"])
