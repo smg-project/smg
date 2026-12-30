@@ -256,3 +256,309 @@ fn an_answer_nobody_read_has_its_whole_time_alone() {
         assert!(AnswerTimes::sent_now(route, false).is_none(), "{route}");
     }
 }
+
+/// Previous materializing `states_failure` kept here as the parity oracle.
+fn reference_states_failure(answer: &[u8]) -> bool {
+    use memchr::memmem;
+    use serde::Deserialize;
+    use serde_json::Value;
+
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct RefSaid {
+        error: Value,
+        object: Value,
+        r#type: Value,
+        finish_reason: Value,
+        meta_info: Option<Box<RefSaid>>,
+        choices: Option<Vec<RefSaid>>,
+    }
+
+    impl RefSaid {
+        fn fails(&self) -> bool {
+            let holds = |m: &Value| {
+                !m.is_null() && *m != "" && m.as_array().is_none_or(|items| !items.is_empty())
+            };
+            let reason = &self.finish_reason;
+            let reason = reason.as_str().or_else(|| reason["type"].as_str());
+            matches!(reason, Some("error" | "abort" | "failed"))
+                || self.object == "error"
+                || self.r#type == "error"
+                || holds(&self.error)
+                || self.meta_info.iter().any(|info| info.fails())
+                || self.choices.iter().flatten().any(Self::fails)
+        }
+    }
+
+    let marks = ["\"error\"", "\"abort\"", "\"failed\"", "\\u006", "\\u007"];
+    let marked = |mark: &str| memmem::find(answer, mark.as_bytes()).is_some();
+    if !marks.into_iter().any(marked) {
+        return false;
+    }
+    let batch = serde_json::from_slice::<Vec<RefSaid>>(answer);
+    let said = batch.or_else(|_| serde_json::from_slice(answer).map(|one| vec![one]));
+    said.map_or(true, |said| said.iter().any(RefSaid::fails))
+}
+
+#[test]
+fn states_failure_matches_reference_across_corpus() {
+    let long = "a".repeat(100_000);
+    let deep_ok_meta = format!(
+        "{}{{\"text\":\"error\"}}{}",
+        "{\"meta_info\":".repeat(48),
+        "}".repeat(48)
+    );
+    let deep_fail_meta = format!(
+        "{}{{\"error\":\"boom\"}}{}",
+        "{\"meta_info\":".repeat(48),
+        "}".repeat(48)
+    );
+    let deep_ok_choices = format!(
+        "{}{{\"text\":\"error\"}}{}",
+        "{\"choices\":[".repeat(32),
+        "]}".repeat(32)
+    );
+    let deep_fail_choices = format!(
+        "{}{{\"finish_reason\":\"abort\"}}{}",
+        "{\"choices\":[".repeat(32),
+        "]}".repeat(32)
+    );
+    let too_deep = format!(
+        "{}{{\"text\":\"error\"}}{}",
+        "{\"meta_info\":".repeat(200),
+        "}".repeat(200)
+    );
+    let long_ok_val = format!(r#"{{"text":"{long} \"error\"","finish_reason":"stop"}}"#);
+    let long_err_val = format!(r#"{{"error":"{long}"}}"#);
+    let long_key = format!(r#"{{"{long}":"error","finish_reason":"stop"}}"#);
+    let long_obj = format!(r#"{{"object":"{long}","text":"error"}}"#);
+    let long_reason = format!(r#"{{"finish_reason":"{long}","text":"error"}}"#);
+    let cut_source =
+        r#"{"choices":[{"text":"error","meta_info":{"finish_reason":{"type":"abort"}}}]}"#;
+
+    let mut cases: Vec<String> = [
+        // Unmarked (fast path: valid and malformed)
+        r#"{"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}"#,
+        "{}",
+        "[]",
+        "not json without mark",
+        // Single objects: every error JSON type (falsy vs truthy)
+        r#"{"error":null}"#,
+        r#"{"error":""}"#,
+        r#"{"error":[]}"#,
+        r#"{"error":[null]}"#,
+        r#"{"error":[1]}"#,
+        r#"{"error":{}}"#,
+        r#"{"error":{"message":"oom","code":500}}"#,
+        r#"{"error":false}"#,
+        r#"{"error":true}"#,
+        r#"{"error":0}"#,
+        r#"{"error":-1}"#,
+        r#"{"error":1.5}"#,
+        r#"{"error":"boom"}"#,
+        // object / type
+        r#"{"object":"error"}"#,
+        r#"{"object":"chat.completion","text":"error"}"#,
+        r#"{"type":"error"}"#,
+        r#"{"type":"message","text":"error"}"#,
+        // finish_reason strings and objects
+        r#"{"finish_reason":"error"}"#,
+        r#"{"finish_reason":"abort"}"#,
+        r#"{"finish_reason":"failed"}"#,
+        r#"{"finish_reason":"stop","text":"error"}"#,
+        r#"{"finish_reason":{"type":"error"}}"#,
+        r#"{"finish_reason":{"type":"abort","message":"cancelled"}}"#,
+        r#"{"finish_reason":{"type":"failed"}}"#,
+        r#"{"finish_reason":{"type":"stop","message":"error"}}"#,
+        r#"{"finish_reason":{"message":"error"}}"#,
+        // Batch arrays
+        r#"[{"text":"error"},{}]"#,
+        r#"[{},{"error":"x"}]"#,
+        r#"[{},{"choices":[{"finish_reason":"failed"}]}]"#,
+        r#"[{"meta_info":{"finish_reason":{"type":"abort"}}},{}]"#,
+        r#"[{"error":null},{"object":"ok","text":"abort"}]"#,
+        // Nested choices and meta_info
+        r#"{"choices":null,"text":"error"}"#,
+        r#"{"choices":[],"text":"error"}"#,
+        r#"{"meta_info":null,"text":"error"}"#,
+        r#"{"meta_info":{},"text":"error"}"#,
+        r#"{"choices":[{"meta_info":{"error":"x"}}]}"#,
+        r#"{"meta_info":{"choices":[{"finish_reason":"error"}]}}"#,
+        r#"{"choices":[{"choices":[{"type":"error"}]}]}"#,
+        // Escapes in keys and values
+        r#"{"\u0065rror":"x"}"#,
+        r#"{"\u0065rror":null}"#,
+        r#"{"object":"\u0065rror"}"#,
+        r#"{"type":"er\u0072or"}"#,
+        r#"{"\u0066inish_reason":"\u0061bor\u0074"}"#,
+        r#"{"finish_reason":{"\u0074ype":"fai\u006Ced"}}"#,
+        r#"{"choices":[{"text":"\u0065rror \u00e9","finish_reason":"stop"}]}"#,
+        // Duplicate keys (known Said keys, unknown keys, duplicate "type" in finish_reason)
+        r#"{"error":"x","error":null}"#,
+        r#"{"error":null,"error":null}"#,
+        r#"{"object":"ok","object":"ok","text":"error"}"#,
+        r#"{"type":"ok","type":"ok","text":"error"}"#,
+        r#"{"finish_reason":"stop","finish_reason":"stop","text":"error"}"#,
+        r#"{"meta_info":{},"meta_info":{},"text":"error"}"#,
+        r#"{"choices":[],"choices":[],"text":"error"}"#,
+        r#"{"unknown":1,"unknown":2,"text":"error"}"#,
+        r#"{"finish_reason":{"type":"error","type":"stop"}}"#,
+        r#"{"finish_reason":{"type":"stop","type":"error"}}"#,
+        r#"{"finish_reason":{"other":1,"other":2,"type":"stop","note":"error"}}"#,
+        // Non-string types where strings are expected
+        r#"{"object":123,"text":"error"}"#,
+        r#"{"object":true,"text":"error"}"#,
+        r#"{"object":[],"text":"error"}"#,
+        r#"{"object":{},"text":"error"}"#,
+        r#"{"type":0,"text":"error"}"#,
+        r#"{"type":[1,2],"text":"error"}"#,
+        r#"{"type":{"a":1},"text":"error"}"#,
+        r#"{"finish_reason":42,"text":"error"}"#,
+        r#"{"finish_reason":true,"text":"error"}"#,
+        r#"{"finish_reason":[],"text":"error"}"#,
+        r#"{"finish_reason":{"type":123},"text":"error"}"#,
+        r#"{"finish_reason":{"type":[]},"text":"error"}"#,
+        r#"{"finish_reason":{"type":{}},"text":"error"}"#,
+        r#"{"finish_reason":{"type":null},"text":"error"}"#,
+        // Malformed / wrong-shape marked bodies (must fail closed)
+        r#""error""#,
+        r#"["error"]"#,
+        r#"[{"text":"error"},null]"#,
+        r#"[{"text":"error"},1]"#,
+        r#"{"choices":123,"text":"error"}"#,
+        r#"{"choices":{},"text":"error"}"#,
+        r#"{"choices":"error"}"#,
+        r#"{"choices":[null],"text":"error"}"#,
+        r#"{"choices":[1],"text":"error"}"#,
+        r#"{"meta_info":123,"text":"error"}"#,
+        r#"{"meta_info":"error"}"#,
+        r#"{"meta_info":true,"text":"error"}"#,
+        r#"{"text":"error"} trailing"#,
+        r#"[{"text":"error"}] trailing"#,
+        r#"{"text":"error","bad":@}"#,
+        r#"{"text":"error""#,
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+
+    cases.extend([
+        deep_ok_meta,
+        deep_fail_meta,
+        deep_ok_choices,
+        deep_fail_choices,
+        too_deep,
+        long_ok_val,
+        long_err_val,
+        long_key,
+        long_obj,
+        long_reason,
+    ]);
+    // Every cut point across a marked nested body.
+    for cut in [1, 5, 12, 24, 35, 48, 60, cut_source.len() - 1] {
+        cases.push(cut_source[..cut].to_owned());
+    }
+
+    for (idx, body) in cases.iter().enumerate() {
+        let got = states_failure(body.as_bytes());
+        let expected = reference_states_failure(body.as_bytes());
+        let preview = &body[..body.len().min(120)];
+        assert_eq!(
+            got,
+            expected,
+            "case {idx} disagreed (len={}): {preview}",
+            body.len()
+        );
+    }
+
+    // Documented disagreements where `#[derive(Deserialize)]` on the old struct accepted a JSON
+    // array as positional struct fields; the streaming check requires a JSON object and fails closed.
+    for body in [
+        r#"[{"text":"error"},[]]"#,
+        r#"{"meta_info":[],"text":"error"}"#,
+        r#"{"choices":[[]],"text":"error"}"#,
+    ] {
+        assert!(!reference_states_failure(body.as_bytes()), "{body}");
+        assert!(states_failure(body.as_bytes()), "{body}");
+    }
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn states_failure_checks_large_batches_and_error_values_within_fixed_allocation() {
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let mut batch_fail = String::with_capacity(61_000);
+    batch_fail.push_str(r#"[{"error":"x"}"#);
+    for _ in 0..20_000 {
+        batch_fail.push_str(",{}");
+    }
+    batch_fail.push(']');
+
+    let mut batch_ok = String::with_capacity(61_000);
+    batch_ok.push_str(r#"[{"choices":[{"text":"error","finish_reason":"stop"}]}"#);
+    for _ in 0..20_000 {
+        batch_ok.push_str(",{}");
+    }
+    batch_ok.push(']');
+
+    let mut big_error_array = String::with_capacity(110_000);
+    big_error_array.push_str(r#"{"error":[0"#);
+    for _ in 0..50_000 {
+        big_error_array.push_str(",0");
+    }
+    big_error_array.push_str("]}");
+
+    let mut big_error_object = String::with_capacity(120_000);
+    big_error_object.push_str(r#"{"error":{"k0":0"#);
+    for i in 1..10_000 {
+        use std::fmt::Write as _;
+        let _ = write!(big_error_object, r#","k{i}":0"#);
+    }
+    big_error_object.push_str("}}");
+
+    let big_error_string = format!(r#"{{"error":"{}"}}"#, "a".repeat(128 << 10));
+
+    let mut big_choices = String::with_capacity(65_000);
+    big_choices.push_str(r#"{"choices":[{"finish_reason":"abort"}"#);
+    for _ in 0..20_000 {
+        big_choices.push_str(",{}");
+    }
+    big_choices.push_str("]}");
+
+    // Sanity check: the old materializing implementation allocates multi-MiB on these inputs.
+    assert!(
+        bytes_allocated_during(|| assert!(reference_states_failure(batch_fail.as_bytes())))
+            > (1 << 20),
+        "reference must allocate >1 MiB on 20k batch"
+    );
+    assert!(
+        bytes_allocated_during(|| assert!(reference_states_failure(big_error_array.as_bytes())))
+            > (1 << 20),
+        "reference must allocate >1 MiB on 50k error array"
+    );
+
+    const LIMIT: u64 = 4096;
+    for (name, body, expected) in [
+        ("20k_fail_batch", batch_fail.as_bytes(), true),
+        ("20k_ok_batch", batch_ok.as_bytes(), false),
+        ("50k_error_array", big_error_array.as_bytes(), true),
+        ("10k_error_object", big_error_object.as_bytes(), true),
+        ("128k_error_string", big_error_string.as_bytes(), true),
+        ("20k_choices", big_choices.as_bytes(), true),
+    ] {
+        // Warm once so thread-local allocator state is steady, then measure the steady call.
+        assert_eq!(states_failure(body), expected, "{name}");
+        let allocated = bytes_allocated_during(|| {
+            assert_eq!(states_failure(body), expected, "{name}");
+        });
+        assert!(
+            allocated <= LIMIT,
+            "{name}: states_failure allocated {allocated} B (limit {LIMIT} B)"
+        );
+    }
+}
