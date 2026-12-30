@@ -134,9 +134,9 @@ built from the table's markers that text may follow each call, once or twice (be
 and before the turn ends), nothing else may, and the terminal that ends the turn comes last where
 the table has one; in the tag written from the layout that text stands between two calls and the
 layout's `after_calls` follows the last. A table that says no such text keeps the tag that opens
-in free text, unless its calls all go in one block (a JSON list, Python's calls, an XML block):
-then it takes that block once, the tag stops after it (`stop_after_first`), and several calls go
-inside it. In a block syntax the text between two calls is written inside the block, and none
+in free text, unless it writes its calls as a JSON list, Python's calls or MiniMax M3's XML
+block: then it takes that block once, the tag stops after it (`stop_after_first`), and several
+calls go inside it. In a block syntax the text between two calls is written inside the block, and none
 stands between two blocks.
 
 `Format::answer_grammar` is the tag for an answer that is JSON a schema accepts, the
