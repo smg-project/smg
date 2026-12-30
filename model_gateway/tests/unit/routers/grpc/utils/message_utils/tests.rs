@@ -2623,11 +2623,6 @@ fn inline_settings_apply_before_prompt_rendering() {
         ],
         "tool_choice":{"type":"tool","name":"lookup"}
     })).unwrap();
-    let tokenizer = llm_tokenizer::MockTokenizer::new().with_json_chat_template();
-    assert!(matches!(
-        process_messages_with_encoding(&request, &tokenizer, None),
-        Err(error) if error.contains("Inline controls")
-    ));
     let mut count: CountMessageTokensRequest =
         serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
     apply_inline_settings(
@@ -2660,6 +2655,22 @@ fn inline_settings_apply_before_prompt_rendering() {
         serde_json::to_value(request.chat_tools()).unwrap(),
         serde_json::to_value(count.chat_tools()).unwrap()
     );
+}
+
+#[test]
+fn a_prepared_tool_list_cannot_override_an_inline_removal() {
+    let request: CreateMessageRequest = serde_json::from_value(json!({
+        "model":"m","max_tokens":64,"tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+        "messages":[{"role":"user","content":"q"},{"role":"system","content":[
+            {"type":"tool_removal","tool":{"type":"tool_reference","name":"lookup"}}
+        ]}]
+    }))
+    .unwrap();
+    let tokenizer = llm_tokenizer::MockTokenizer::new().with_json_chat_template();
+    assert!(matches!(
+        process_messages_with_encoding(&request, &tokenizer, Some(&request.chat_tools())),
+        Err(error) if error.contains("Inline controls")
+    ));
 }
 
 #[test]

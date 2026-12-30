@@ -263,7 +263,20 @@ fn inline_tool_choice_uses_the_declared_definition() {
     history["messages"].as_array_mut().expect("messages").insert(2,json!({
         "role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"lookup"}}]
     }));
+    let removal = history["messages"][2]["content"][0].clone();
+    let mut addition = removal.clone();
+    addition["type"] = json!("tool_addition");
+    history["messages"][2]["content"] = json!([removal, addition, removal]);
     assert_eq!(round_trip(&history)["messages"], history["messages"]);
+    for target in [
+        json!({"type":"tool_reference","name":"unknown"}),
+        json!({"type":"mcp_tool_reference","server_name":"missing"}),
+    ] {
+        let mut bad = history.clone();
+        bad["messages"][2]["content"][0]["tool"] = target;
+        let request: CreateMessageRequest = serde_json::from_value(bad).expect("request");
+        assert!(request.validate().is_err());
+    }
     let request: CreateMessageRequest = serde_json::from_value(expired).expect("request");
     assert!(request.validate().is_err());
     let reference = json!({"type":"tool_reference","name":"lookup"});

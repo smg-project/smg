@@ -1821,14 +1821,18 @@ pub fn resolve_inline_tools(
 
     // Retain inactive definitions for later references and preserve prompt order.
     let mut catalog: Option<indexmap::IndexMap<Key, (Tool, bool)>> = None;
+    // A past temporary definition can satisfy references within its own turn.
+    // Only its name is needed, never its schema or caller permissions.
+    let mut temporary = HashSet::new();
     let last_user = messages.iter().rposition(|m| m.role == Role::User);
     for (index, message) in messages.iter().enumerate() {
+        if message.role == Role::User {
+            temporary.clear();
+        }
         let InputContent::Blocks(blocks) = &message.content else {
             continue;
         };
-        if message.expired(index, last_user) {
-            continue;
-        }
+        let expired = message.expired(index, last_user);
         for (position, block) in blocks.iter().enumerate() {
             let (change, enabled) = match block {
                 InputContentBlock::ToolAddition(change) => (change, true),
@@ -1841,13 +1845,6 @@ pub fn resolve_inline_tools(
                     format!("messages.{index}.content.{position}: invalid or undeclared tool"),
                 )
             };
-            let entries = catalog.get_or_insert_with(|| {
-                tools
-                    .iter()
-                    .enumerate()
-                    .map(|(i, tool)| (key(tool, i), (tool.clone(), true)))
-                    .collect()
-            });
             let tool = change.get("tool").ok_or_else(malformed)?;
             let field = |key: &str| {
                 tool.get(key)
@@ -1855,7 +1852,7 @@ pub fn resolve_inline_tools(
                     .filter(|s| !s.is_empty())
                     .ok_or_else(malformed)
             };
-            match field("type")? {
+            let (id, definition, member) = match field("type")? {
                 "tool_definition" if enabled => {
                     let definition =
                         Tool::deserialize(tool.get("definition").ok_or_else(malformed)?)
@@ -1868,40 +1865,56 @@ pub fn resolve_inline_tools(
                     {
                         return Err(malformed());
                     }
-                    let id = key(&definition, entries.len());
+                    let id = key(
+                        &definition,
+                        catalog
+                            .as_ref()
+                            .map_or(tools.len(), indexmap::IndexMap::len),
+                    );
                     if matches!(&id, Key::Named(name) | Key::Server(name) if name.is_empty()) {
                         return Err(malformed());
                     }
-                    entries.insert(id, (definition, true));
-                }
-                "tool_reference" => {
-                    let id = Key::Named(field("name")?.to_owned());
-                    match entries.get_mut(&id) {
-                        Some((_, active)) => *active = enabled,
-                        None if enabled => return Err(malformed()),
-                        None => continue, // A removal may refer to an expired definition.
-                    }
-                }
-                kind @ ("mcp_tool_reference" | "mcp_toolset_reference") => {
-                    let id = Key::Server(field("server_name")?.to_owned());
-                    let Some((Tool::McpToolset(set), active)) = entries.get_mut(&id) else {
-                        if enabled {
-                            return Err(malformed());
-                        }
+                    if expired {
+                        temporary.insert(id);
                         continue;
-                    };
-                    if kind == "mcp_toolset_reference" {
-                        *active = enabled;
-                    } else {
-                        let name = field("name")?;
-                        set.configs
-                            .get_or_insert_with(HashMap::new)
-                            .entry(name.to_owned())
-                            .or_default()
-                            .enabled = Some(enabled);
                     }
+                    temporary.remove(&id);
+                    (id, Some(definition), None)
                 }
+                "tool_reference" => (Key::Named(field("name")?.to_owned()), None, None),
+                "mcp_toolset_reference" => {
+                    (Key::Server(field("server_name")?.to_owned()), None, None)
+                }
+                "mcp_tool_reference" => (
+                    Key::Server(field("server_name")?.to_owned()),
+                    None,
+                    Some(field("name")?),
+                ),
                 _ => return Err(malformed()),
+            };
+            if expired || temporary.contains(&id) {
+                continue;
+            }
+            let entries = catalog.get_or_insert_with(|| {
+                tools
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tool)| (key(tool, i), (tool.clone(), true)))
+                    .collect()
+            });
+            if let Some(definition) = definition {
+                entries.insert(id, (definition, true));
+                continue;
+            }
+            let (target, active) = entries.get_mut(&id).ok_or_else(malformed)?;
+            if let (Some(name), Tool::McpToolset(set)) = (member, target) {
+                set.configs
+                    .get_or_insert_with(HashMap::new)
+                    .entry(name.to_owned())
+                    .or_default()
+                    .enabled = Some(enabled);
+            } else {
+                *active = enabled;
             }
         }
     }
