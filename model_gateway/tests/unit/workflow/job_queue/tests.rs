@@ -478,7 +478,8 @@ async fn a_cancelled_registration_cleans_up_for_the_delete_and_a_failed_one_for_
         let job = Job::AddWorker {
             config: Box::new(WorkerSpec::new(url)),
             registration_mode: WorkerRegistrationMode::CreateOnly,
-            asker: WorkerJobAsker::Discovery,
+            // Only a POST's registration (Api) is cancelled by a DELETE.
+            asker: expected.clone(),
             expected_pool_tls_digest: None,
         };
         let marks = DashSet::new();
@@ -1131,6 +1132,111 @@ async fn a_delete_of_a_released_id_ends_no_registration_at_its_address() {
         released_then_standing,
     );
     assert!(result.is_err(), "the cancelled registration fails");
+}
+
+/// Registers a posted two-rank group at `base` and queues an InferencePool `CreateOnly` pass over
+/// it.
+async fn pool_registration_over_a_group(context: &AppContext, base: &str) -> WorkerId {
+    let id = context.worker_registry.reserve_id_for_url(base);
+    register_two_ranks(context, base);
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let (spec, mode) = (WorkerSpec::new(base), WorkerRegistrationMode::CreateOnly);
+    let pool = queue.add_worker(spec, mode, WorkerJobAsker::Discovery);
+    assert_eq!(pool.await, Ok(true), "the pool's registration is queued");
+    id
+}
+
+#[tokio::test]
+async fn a_pool_registration_that_fails_over_a_group_leaves_the_group_its_id() {
+    use http::StatusCode;
+    use serde_json::json;
+
+    use crate::app_context::testing::live_app_context;
+    let info = || (StatusCode::OK, json!({ "dp_size": 2 }));
+    let (base, _) = engine_whose_server_info_turns(info(), info()).await;
+    let context = live_app_context();
+    let id = pool_registration_over_a_group(&context, &base).await;
+    wait_for_the_jobs_at(&context, &base).await;
+    let queue = context.worker_job_queue.get().expect("the queue");
+    let status = queue.get_status(&base).expect("the pool's failed status");
+    assert_eq!(status.status, "failed");
+    assert!(
+        status
+            .message
+            .as_deref()
+            .is_some_and(|msg| msg.contains("already exists")),
+        "{status:?}"
+    );
+    assert_eq!(
+        context.worker_registry.get_url_by_id(&id).as_deref(),
+        Some(base.as_str()),
+        "the group keeps its id"
+    );
+    assert!(
+        queue.get_status(id.as_str()).is_none(),
+        "no failure is kept under the group's id"
+    );
+    let deleted = context.worker_service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+    wait_for_the_jobs_at(&context, &base).await;
+    assert_eq!(standing_at(&context, &base), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_delete_of_a_group_during_a_pool_registration_removes_the_group_and_not_that_run() {
+    use axum::{routing::get, Json};
+    use http::StatusCode;
+    use serde_json::json;
+    use tokio::sync::{watch, Notify};
+
+    use crate::{
+        app_context::testing::live_app_context,
+        workflow::steps::local::test_support::{json_router, serve_router},
+    };
+    let reached = Arc::new(Notify::new());
+    let (release_tx, release_rx) = watch::channel(false);
+    let hold_server_info = {
+        let reached = Arc::clone(&reached);
+        move || {
+            let reached = Arc::clone(&reached);
+            let mut rx = release_rx.clone();
+            async move {
+                reached.notify_one();
+                let _ = rx.wait_for(|&go| go).await;
+                (StatusCode::OK, Json(json!({ "dp_size": 2 })))
+            }
+        }
+    };
+    let router = json_router(vec![
+        ("/health", StatusCode::OK, json!({"status": "ok"})),
+        (
+            "/v1/models",
+            StatusCode::OK,
+            json!({"data": [{"id": "m", "owned_by": "sglang"}]}),
+        ),
+        (
+            "/model_info",
+            StatusCode::OK,
+            json!({"model_path": "m", "is_generation": true}),
+        ),
+    ])
+    .route("/server_info", get(hold_server_info));
+    let base = serve_router(router).await;
+    let context = live_app_context();
+    let id = pool_registration_over_a_group(&context, &base).await;
+    tokio::time::timeout(Duration::from_secs(30), reached.notified())
+        .await
+        .expect("the pool's registration reaches metadata discovery");
+    let deleted = context.worker_service.delete_worker(id.as_str()).await;
+    assert!(deleted.is_ok(), "{deleted:?}");
+    let still = registrations_running(&context).await;
+    assert_eq!(still, 1, "the pool's registration is not cancelled");
+    let _ = release_tx.send(true);
+    wait_for_the_jobs_at(&context, &base).await;
+    assert_eq!(standing_at(&context, &base), Vec::<String>::new());
+    assert_eq!(context.worker_registry.get_url_by_id(&id), None);
+    let queue = context.worker_job_queue.get().expect("the queue");
+    assert!(!QueueTest::state(queue).cancelled_before_start.contains(&id));
 }
 
 #[tokio::test]

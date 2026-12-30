@@ -342,13 +342,12 @@ async fn cancel_registration_states(
     }
     let mut cancelled = 0;
     for state in states {
-        if state.context.data.config.url != worker_url {
+        // Only a `POST`'s run is the id's: a discovery pass's run at the URL is left to its end.
+        let data = &state.context.data;
+        if data.config.url != worker_url || data.asker != WorkerJobAsker::Api {
             continue;
         }
-        if !matches!(
-            state.context.data.registration_mode,
-            WorkerRegistrationMode::CreateOnly
-        ) {
+        if !matches!(data.registration_mode, WorkerRegistrationMode::CreateOnly) {
             continue;
         }
         match state.status {
@@ -373,13 +372,14 @@ async fn cancel_registration_states(
 }
 
 /// A `POST`'s job reads the id from the URL's mapping itself, since the reservation has no worker
-/// behind it yet; other kinds own none, so a job of another kind at the URL cannot take the mark
-/// a `DELETE` left for the `POST`'s job.
+/// behind it yet. Other jobs own none, discovery's `CreateOnly` included: one at the URL neither
+/// takes the mark a `DELETE` left for the `POST`'s job nor gives the id back when it fails.
 fn own_mark_id(job: &Job, registry: &WorkerRegistry) -> Option<WorkerId> {
     match job {
         Job::AddWorker {
             config,
             registration_mode: WorkerRegistrationMode::CreateOnly,
+            asker: WorkerJobAsker::Api,
             ..
         } => registry.get_id_by_url_or_reservation(&config.url),
         _ => None,
@@ -540,6 +540,7 @@ impl JobHost for AppContext {
         if let Job::AddWorker {
             config,
             registration_mode: WorkerRegistrationMode::CreateOnly,
+            asker: WorkerJobAsker::Api,
             ..
         } = job
         {
