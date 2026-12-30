@@ -448,15 +448,18 @@ neither the late rank nor its surviving siblings complete a lockstep step. Each
 surviving rank still declares `--zmq-count` in its `HELLO`, so a frontend that
 takes the count from `HELLO` still waits for the failed rank, and so does a
 frontend given `--zmq-count` itself (the gateway's `dp_size`); only one told to
-expect the survivors' count is served. Only a `StartDpWave` from the frontend
-arms a lockstep rank's step timer; if a delayed add (`--zmq-add-delay-ms`) lands
-after its group has parked and is still live, the rank requests a new wave via
-`StartWave` (`DpControlMessage::StartWave(wave)`), at most once per parked wave,
-so a delay beyond the frontend connector's re-wake budget still wakes the whole
-group. In `GET /admin/zmq/{worker}`, `wakes` counts only `StartDpWave` messages
-that take a rank out of the parked state (a wave start obeyed while the rank is
-already running raises `wave` without incrementing `wakes`, so `parks == wakes`
-whenever the rank is parked). Lockstep `StartWave` limits relative to vLLM: (1) `POST
+expect the survivors' count is served. While a lockstep rank is accepting input,
+only a `StartDpWave` from the frontend arms its step timer (after its input
+closes on stop or disconnect, a parked rank with queued output arms its own step
+to drain it); if a delayed add (`--zmq-add-delay-ms`) lands after its group has
+parked and is still live, the rank requests a new wave via `StartWave`
+(`DpControlMessage::StartWave(wave)`), at most once per parked wave, so a delay
+beyond the frontend connector's re-wake budget still wakes the whole group. In
+`GET /admin/zmq/{worker}`, `wakes` counts each transition out of the parked
+state — a `StartDpWave` obeyed while parked, or the self-armed drain start after
+input closes (a wave start obeyed while the rank is already running raises
+`wave` without incrementing `wakes`, so `parks == wakes` whenever the rank is
+parked, both before and after a stop). Lockstep `StartWave` limits relative to vLLM: (1) `POST
 /admin/fault/{worker}/pause` does not suppress `StartWave` (a delayed add on a
 paused lockstep rank behaves like an add without delay, whereas vLLM sends no
 `start_wave` while its scheduler is paused); (2) the mock sends `StartWave` only

@@ -1346,13 +1346,12 @@ async fn run_rank_until_with_kv(
             // Once the reader has closed its control channel (drain or closed input), no further
             // StartDpWave will arrive; arm the step for any queued output so sync finishes as
             // siblings arrive or leave.
-            if lockstep.is_some()
-                && !gate.controls_open()
-                && next_step_at.is_none()
-                && gate.has_queued()
-            {
-                if let Some(period) = gate.step_period() {
-                    next_step_at = Some(Instant::now() + period);
+            if let Some(group) = lockstep.as_ref() {
+                if !gate.controls_open() && next_step_at.is_none() && gate.has_queued() {
+                    if let Some(period) = gate.step_period() {
+                        counts.woken(group.wave);
+                        next_step_at = Some(Instant::now() + period);
+                    }
                 }
             }
             let due = async {
@@ -12941,65 +12940,93 @@ mod tests {
         let (mut in1_send, _in1_recv) = in1.split();
 
         let eng0 = within(find_rank_engine("zmq:4770"), "eng0").await;
-        arm_fault(&eng0, 503, 0, None, false, 1);
-        send_raw_add(&mut in0_send, &id0, &layout0, "drain-parked", &[1, 2, 3], 2).await;
-        send_raw_wave(&mut in0_send, &id0, 0).await;
-        send_raw_wave(&mut in1_send, &id1, 0).await;
+        // Retry across waves if a process freeze lets a delayed fault finish inside its wave so
+        // the post-stop drain check always runs on a parked rank with a queued batch.
+        let mut next_wave = 0u64;
+        let mut parked_req: Option<String> = None;
+        for attempt in 0..8u32 {
+            let req_id = format!("drain-parked-{attempt}");
+            arm_fault(&eng0, 503, 0, None, false, 1);
+            send_raw_add(&mut in0_send, &id0, &layout0, &req_id, &[1, 2, 3], 2).await;
+            send_raw_wave(&mut in0_send, &id0, next_wave).await;
+            send_raw_wave(&mut in1_send, &id1, next_wave).await;
 
-        let mut delivered = false;
-        within(
-            async {
-                loop {
-                    match recv_within(&mut out0, Duration::from_secs(10), "drain out0").await {
-                        EngineCoreOutputs::RequestBatch(b) => {
-                            if b.outputs.iter().any(|o| {
-                                o.request_id.as_str() == "drain-parked"
-                                    && o.finish_reason == Some(EngineCoreFinishReason::Error)
-                            }) {
-                                delivered = true;
-                            }
-                        }
-                        EngineCoreOutputs::DpControl(c) => match c.control {
-                            DpControlMessage::WaveComplete(_) => {
-                                let _ =
-                                    recv_within(&mut out1, Duration::from_secs(10), "out1").await;
-                                if delivered {
-                                    return;
+            let mut delivered_in_wave = false;
+            let mut saw_start_wave = false;
+            within(
+                async {
+                    loop {
+                        match recv_within(&mut out0, Duration::from_secs(10), "drain out0").await {
+                            EngineCoreOutputs::RequestBatch(b) => {
+                                if b.outputs.iter().any(|o| {
+                                    o.request_id.as_str() == req_id
+                                        && o.finish_reason == Some(EngineCoreFinishReason::Error)
+                                }) {
+                                    delivered_in_wave = true;
                                 }
                             }
-                            DpControlMessage::StartWave(_) => return,
-                        },
-                        EngineCoreOutputs::Utility(_) => {}
+                            EngineCoreOutputs::DpControl(c) => match c.control {
+                                DpControlMessage::WaveComplete(w) => {
+                                    let _ = recv_within(&mut out1, Duration::from_secs(10), "out1")
+                                        .await;
+                                    next_wave = w + 1;
+                                    if delivered_in_wave {
+                                        return;
+                                    }
+                                }
+                                DpControlMessage::StartWave(_) => {
+                                    assert!(
+                                        !delivered_in_wave,
+                                        "StartWave must arrive before any terminal for {req_id}"
+                                    );
+                                    saw_start_wave = true;
+                                    return;
+                                }
+                            },
+                            EngineCoreOutputs::Utility(_) => {}
+                        }
                     }
-                }
-            },
-            "wait StartWave or delivery before stop",
-        )
-        .await;
+                },
+                "wait parked StartWave before stop",
+            )
+            .await;
+            if saw_start_wave {
+                parked_req = Some(req_id);
+                break;
+            }
+        }
+        let req_id = parked_req.expect("delayed fault must land after a park within 8 waves");
+        let (parks_before, wakes_before, wave_before) = output_counts("zmq:4770").waves();
+        assert!(parks_before >= 1, "rank 0 must have parked before stop");
+        assert_eq!(
+            parks_before, wakes_before,
+            "parks == wakes while rank 0 is parked before stop"
+        );
 
         // Stop both ranks without answering StartWave with StartDpWave.
         let _ = stop.send(true);
-        if !delivered {
-            loop {
-                if let EngineCoreOutputs::RequestBatch(b) =
-                    recv_within(&mut out0, DRAIN_BOUND, "drain delivers queued batch").await
-                {
-                    if b.outputs.iter().any(|o| {
-                        o.request_id.as_str() == "drain-parked"
-                            && o.finish_reason == Some(EngineCoreFinishReason::Error)
-                    }) {
-                        delivered = true;
-                        break;
-                    }
+        loop {
+            if let EngineCoreOutputs::RequestBatch(b) =
+                recv_within(&mut out0, DRAIN_BOUND, "drain delivers queued batch").await
+            {
+                if b.outputs.iter().any(|o| {
+                    o.request_id.as_str() == req_id
+                        && o.finish_reason == Some(EngineCoreFinishReason::Error)
+                }) {
+                    break;
                 }
             }
         }
-        assert!(delivered, "queued terminal must be put on the socket");
         while let Some(res) = tokio::time::timeout(DRAIN_BOUND, workers.join_next())
             .await
             .expect("stopped rank tasks must finish within drain bound")
         {
             res.expect("clean stop");
         }
+        assert_eq!(
+            output_counts("zmq:4770").waves(),
+            (parks_before, wakes_before + 1, wave_before),
+            "self-armed drain step counts as one wake and exits after pushing the last queued batch"
+        );
     }
 }
