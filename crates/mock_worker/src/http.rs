@@ -474,23 +474,27 @@ fn vllm_handoff_request(parsed: &Value) -> Option<&serde_json::Map<String, Value
     (params.get("do_remote_decode") == Some(&Value::Bool(true))).then_some(params)
 }
 
+fn is_u32_id_list(items: &[Value]) -> bool {
+    !items.is_empty()
+        && items
+            .iter()
+            .all(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some())
+}
+
 fn vllm_prefill_prompt_len(endpoint: Endpoint, parsed: &Value, fallback: usize) -> usize {
     if matches!(endpoint, Endpoint::Completions) {
         if let Some(items) = parsed.get("prompt").and_then(Value::as_array) {
-            if !items.is_empty()
-                && items
-                    .iter()
-                    .all(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()).is_some())
-            {
+            if is_u32_id_list(items) {
                 return items.len();
+            }
+            if let [Value::Array(single)] = items.as_slice() {
+                if is_u32_id_list(single) {
+                    return single.len();
+                }
             }
         }
     }
     fallback
-}
-
-fn parse_port_str(raw: &str) -> Option<u16> {
-    raw.parse::<u16>().ok().filter(|&p| p != 0)
 }
 
 fn parse_port_value(value: &Value) -> Option<u16> {
@@ -498,7 +502,7 @@ fn parse_port_value(value: &Value) -> Option<u16> {
         .as_u64()
         .and_then(|n| u16::try_from(n).ok())
         .filter(|&p| p != 0)
-        .or_else(|| value.as_str().and_then(parse_port_str))
+        .or_else(|| value.as_str().and_then(crate::config::parse_port))
 }
 
 fn resolve_moriio_port(
@@ -510,7 +514,11 @@ fn resolve_moriio_port(
     info_overrides
         .get(key)
         .and_then(parse_port_value)
-        .or_else(|| server_args.get(key).and_then(|s| parse_port_str(s)))
+        .or_else(|| {
+            server_args
+                .get(key)
+                .and_then(|s| crate::config::parse_port(s))
+        })
         .unwrap_or(default)
 }
 
@@ -5805,27 +5813,45 @@ mod tests {
             None,
             "http:prefill-nixl-ids",
         );
-        let id_prompt = json!({
-            "model": "mock-model",
-            "prompt": [11, 12, 13],
-            "max_tokens": 1,
-            "stream": false,
-            "kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false},
-        });
-        let id_answer = json_of(
-            handle(
-                Route::Completions,
-                token_id_prefill,
-                Bytes::from(id_prompt.to_string()),
+        for (prompt, want_prompt) in [
+            (json!([11, 12, 13]), 3u64),
+            (json!([[11, 12, 13]]), 3u64),
+            (json!([]), 0u64),
+            (json!([[]]), 0u64),
+            (json!([["a", "b"]]), 0u64),
+            (json!([[4_294_967_296u64]]), 0u64),
+            (json!([[11, 12], [13, 14]]), 0u64),
+        ] {
+            let id_prompt = json!({
+                "model": "mock-model",
+                "prompt": prompt,
+                "max_tokens": 1,
+                "stream": false,
+                "kv_transfer_params": {"do_remote_decode": true, "do_remote_prefill": false},
+            });
+            let id_answer = json_of(
+                handle(
+                    Route::Completions,
+                    Arc::clone(&token_id_prefill),
+                    Bytes::from(id_prompt.to_string()),
+                )
+                .await,
             )
-            .await,
-        )
-        .await;
-        assert_eq!(
-            id_answer["usage"],
-            json!({"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4})
-        );
-        assert_eq!(id_answer["kv_transfer_params"]["remote_num_tokens"], 3);
+            .await;
+            assert_eq!(
+                id_answer["usage"],
+                json!({
+                    "prompt_tokens": want_prompt,
+                    "completion_tokens": 1,
+                    "total_tokens": want_prompt + 1,
+                }),
+                "prompt={prompt}"
+            );
+            assert_eq!(
+                id_answer["kv_transfer_params"]["remote_num_tokens"], want_prompt,
+                "prompt={prompt}"
+            );
+        }
 
         let moriio_no_id = vllm_role_state(
             Role::Prefill,
@@ -6165,8 +6191,8 @@ mod tests {
         });
         let overrides = crate::overrides::fresh_for_port(65493);
         let mut server_args = BTreeMap::new();
-        server_args.insert("moriio_handshake_port".to_string(), "7301".to_string());
-        server_args.insert("moriio_notify_port".to_string(), "7302".to_string());
+        server_args.insert("moriio_handshake_port".to_string(), " 7301 ".to_string());
+        server_args.insert("moriio_notify_port".to_string(), " 7302 ".to_string());
         let cfg = Arc::new(Config {
             role: Some(Role::Prefill),
             kv_connector: KvConnector::MoriIo,
@@ -6205,8 +6231,8 @@ mod tests {
         assert_eq!(resp["kv_transfer_params"]["remote_handshake_port"], 8301);
         assert_eq!(resp["kv_transfer_params"]["remote_notify_port"], 8302);
 
-        patch.insert("moriio_handshake_port".to_string(), json!("9301"));
-        patch.insert("moriio_notify_port".to_string(), json!("9302"));
+        patch.insert("moriio_handshake_port".to_string(), json!(" 9301 "));
+        patch.insert("moriio_notify_port".to_string(), json!(" 9302 "));
         overrides.patch_info(&patch);
         let resp = json_of(
             handle(

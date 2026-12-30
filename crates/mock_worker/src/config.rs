@@ -143,6 +143,10 @@ impl KvConnector {
     }
 }
 
+pub(crate) fn parse_port(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|&port| port != 0)
+}
+
 impl std::str::FromStr for KvConnector {
     type Err = String;
 
@@ -752,6 +756,15 @@ impl Config {
                  --worker-type prefill or decode"
                     .to_string(),
             );
+        }
+        for key in ["moriio_handshake_port", "moriio_notify_port"] {
+            if let Some(text) = cfg.server_args.get(key) {
+                if parse_port(text).is_none() {
+                    return Err(format!(
+                        "--server-arg {key} must be a port in 1-65535, got {text}"
+                    ));
+                }
+            }
         }
         if cfg.role == Some(Role::Prefill) && cfg.zmq_count > 0 && cfg.bootstrap_base_port.is_none()
         {
@@ -3600,6 +3613,26 @@ mod tests {
         assert_eq!(cfg.effective_kv_connector(&patch), None);
         cfg.server_args.clear();
         assert_eq!(cfg.effective_kv_connector(&patch), Some(KvConnector::Nixl));
+
+        for key in ["moriio_handshake_port", "moriio_notify_port"] {
+            for valid in ["7301", " 7301 "] {
+                let arg = format!("{key}={valid}");
+                assert!(
+                    parse(&["--http-count", "1", "--server-arg", &arg]).is_ok(),
+                    "{arg}"
+                );
+            }
+            for invalid in ["0", "70000", "", "abc"] {
+                let arg = format!("{key}={invalid}");
+                let err = parse(&["--http-count", "1", "--server-arg", &arg]).expect_err(&arg);
+                assert!(
+                    err.contains(&format!(
+                        "--server-arg {key} must be a port in 1-65535, got {invalid}"
+                    )),
+                    "{arg}: {err}"
+                );
+            }
+        }
         let http = ["--http-base-port", "18000", "--http-count", "2"];
         let http_prefill = parse(
             &[

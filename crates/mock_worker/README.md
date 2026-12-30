@@ -1055,8 +1055,9 @@ rendezvous, so there is none to read. The encode role stays the gRPC wire's.
   `bootstrap_room`: one token (`"x"`), `finish_reason: "length"`, usage
   `prompt_tokens + 1`, and top-level `kv_transfer_params` for NIXL (port 5600)
   or MoRI-IO (ports `moriio_handshake_port` / `moriio_notify_port` resolved
-  from `POST /admin/info/{port}`, then `--server-arg`, then defaults
-  6301/61005, passing over non-port values; omitted when the request lacks
+  from `POST /admin/info/{port}` passing over non-port values, then
+  `--server-arg` validated at startup as a port in 1–65535 with whitespace
+  trimmed, then defaults 6301/61005; omitted when the request lacks
   `transfer_id`), omitting `kv_transfer_params` for Mooncake and under
   `finish=error`. Known limits: the hand-off echoes the request's pinned
   `remote_dp_rank` and `remote_dp_size` (vLLM reports its own rank), uses
