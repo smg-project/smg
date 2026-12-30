@@ -159,7 +159,7 @@ impl Named {
     }
 
     fn tells_release(&self) -> bool {
-        self.releases.iter().any(|release| versioned(release))
+        self.releases.iter().all(|release| versioned(release))
     }
 
     fn tells_other_vendor(&self, vendor: ProviderProfile) -> bool {
@@ -172,8 +172,8 @@ impl Named {
 
     fn contradicts(&self, loaded: &str) -> bool {
         let vendor = ProviderProfile::from_model_segments(loaded);
-        let other_release =
-            || self.tells_release() && versioned(loaded) && !self.releases.contains(&loaded);
+        let told = self.releases.iter().any(|release| versioned(release));
+        let other_release = || told && versioned(loaded) && !self.releases.contains(&loaded);
         vendor.is_vendor_contract() && (self.tells_other_vendor(vendor) || other_release())
     }
 }
@@ -211,7 +211,7 @@ impl ProviderProfile {
 
     /// Record what the workers of each model tell of it, in place of what they told before. An
     /// empty [`ServedModel`] forgets the model. A version in the model's own name comes before the
-    /// checkpoints, as does, where that names no vendor, one in a configured alias of it
+    /// checkpoints, as do, where that names no vendor, its configured aliases where each tells one
     /// ([`Self::register_model_aliases`]). An alias is judged as the route judges it.
     pub fn set_served_models(told: &BTreeMap<&str, &ServedModel>) {
         if told.is_empty() {
@@ -497,9 +497,12 @@ mod tests {
     fn a_release_in_the_name_and_a_configured_alias_come_before_the_checkpoint() {
         const CONFIGURED: &str = "served-order/foo";
         const FAMILY: &str = "served-order/bar";
+        const BOTH: &str = "served-order/baz";
         ProviderProfile::register_model_aliases([
             ("served-order/MiniMax-M3", CONFIGURED),
             ("served-order/kimi-fast", FAMILY),
+            ("served-order/kimi-k3", BOTH),
+            ("served-order/kimi-prod", BOTH),
         ]);
         set(CONFIGURED, &told(["kimi-k3"], []));
         assert_eq!(
@@ -508,6 +511,8 @@ mod tests {
         );
         for (model, checkpoint, follows) in [
             (FAMILY, "kimi-k3", true),
+            (BOTH, "kimi-k3", true),
+            (BOTH, "kimi-k3.1", false),
             ("served-order/kimi-prod-2", "kimi-k3", true),
             ("served-order/kimi-k2-prod", "kimi-k3", false),
             ("served-order/minimax-prod-2", "minimax-m3.1-flash", true),
