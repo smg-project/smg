@@ -133,12 +133,15 @@ pub(crate) fn prepare(
                     format!("Invalid tool configuration: {e}"),
                 )
             })?;
-            if let Some(schema) = &constraint {
-                if !symphony::keeps_references(schema, tools) {
-                    return Err(error::bad_request(
-                        "invalid_tool_configuration",
-                        "Invalid tool configuration: the forced call's JSON schema loses a                          reference target",
-                    ));
+            if !matches!(tool_choice, ToolChoice::Function { .. }) {
+                if let Some(schema) = &constraint {
+                    if !symphony::keeps_references(schema, tools) {
+                        return Err(error::bad_request(
+                            "invalid_tool_configuration",
+                            "Invalid tool configuration: the forced call's JSON schema loses a \
+                             reference target",
+                        ));
+                    }
                 }
             }
             Ok(symphony::Prepared::from(constraint))
@@ -2471,6 +2474,48 @@ mod tests {
         .expect_err("dangling #/definitions ref must be refused");
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
 
+        // Named tool forwards parameters verbatim, so even a local `$anchor` + `$ref: "#place"`
+        // stays valid and must not be rejected by the wrapped-list relocation check.
+        let anchor_req: Arc<ChatCompletionRequest> = Arc::new(
+            serde_json::from_value(json!({
+                "model": SERVED,
+                "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "lookup",
+                        "parameters": {
+                            "type": "object",
+                            "$defs": {"city": {"$anchor": "place", "type": "string"}},
+                            "properties": {"place": {"$ref": "#place"}},
+                        },
+                    },
+                }],
+            }))
+            .expect("anchor chat request"),
+        );
+        let anchor_tools = anchor_req.tools.clone().unwrap_or_default();
+        let ctx_anchor = RequestContext::for_chat(
+            Arc::clone(&anchor_req),
+            None,
+            SERVED.into(),
+            Arc::clone(&outlines),
+        );
+        let anchor_prepared = prepare(
+            &ctx_anchor,
+            Asks::Chat(&anchor_req),
+            &anchor_tools,
+            None,
+            "<|im_start|>assistant\n",
+            false,
+            &tokenizer,
+            "test",
+        )
+        .map_err(|response| response.status())
+        .expect("named tool with local $anchor ref must succeed");
+        assert!(anchor_prepared.json_schema);
+
         // Named tool passes parameters directly without wrapping, so references stay intact.
         let named = req(json!({"type": "function", "function": {"name": "lookup"}}));
         let ctx = RequestContext::for_chat(
@@ -2678,5 +2723,64 @@ mod tests {
             .build();
         assert!(decided_on.decides_alike(&peer_xgr));
         assert!(!decided_on.decides_alike(&peer_out));
+
+        // Optional framing (MiniMax M3 adaptive prompt starting in content) keeps bare-JSON
+        // fallback on Outlines and LLGuidance instead of returning HTTP 400.
+        for vocab in [
+            utils::TagVocabulary::OUTLINES,
+            utils::TagVocabulary::LLGUIDANCE,
+        ] {
+            let minimax = pool_of(
+                ModelCard::new(SERVED)
+                    .with_tool_parser("minimax_m3")
+                    .with_reasoning_parser("minimax_m3"),
+                &[
+                    (WorkerGrammarStart::LABEL, "first_token"),
+                    (utils::TagVocabulary::LABEL, vocab),
+                ],
+            );
+            let mut ctx_mm = RequestContext::for_chat(
+                Arc::clone(&chat),
+                None,
+                SERVED.into(),
+                Arc::clone(&minimax),
+            );
+            let prompt_mm = "]~b]user\nhi[e~[\n]~b]ai\n";
+            let prep_mm = prepare(
+                &ctx_mm,
+                Asks::Chat(&chat),
+                &[],
+                None,
+                prompt_mm,
+                false,
+                &tokenizer,
+                "test",
+            )
+            .map_err(|response| response.status())
+            .expect("minimax prepared");
+            let worker = minimax
+                .worker_registry
+                .get_all()
+                .into_iter()
+                .next()
+                .expect("worker");
+            ctx_mm.state.workers = Some(WorkerSelection::Single {
+                worker: worker.into(),
+            });
+            decide(
+                &mut ctx_mm,
+                Asks::Chat(&chat),
+                &[],
+                prompt_mm,
+                prep_mm.constraint,
+                |_| Auto {
+                    request: AutoRequest::Chat(Arc::clone(&chat), ProviderProfile::Generic),
+                    reasoning_open: false,
+                    thought_closed: false,
+                },
+            )
+            .map_err(|response| response.status())
+            .expect("optional framing on MiniMax M3 keeps bare JSON fallback");
+        }
     }
 }

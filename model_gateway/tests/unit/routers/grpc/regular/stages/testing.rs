@@ -131,6 +131,14 @@ pub(crate) async fn mock_backend_client(model_id: &str) -> (BackendClient, JoinH
     (BackendClient::Grpc(GrpcClient::Vllm(client)), engine)
 }
 
+pub(crate) async fn mock_sglang_client(model_id: &str) -> (BackendClient, JoinHandle<()>) {
+    let (url, engine) = mock_engine(model_id).await;
+    let client = smg_grpc_client::SglangSchedulerClient::connect(&url)
+        .await
+        .expect("connect the mock SGLang scheduler");
+    (BackendClient::Grpc(GrpcClient::Sglang(client)), engine)
+}
+
 pub(crate) const FORCED_CALL_TAG: &str = r#"{"type":"structural_tag","format":{"type":"triggered_tags","triggers":["<tool_call>"],"tags":[]}}"#;
 
 pub(crate) fn assert_fixed_request_plan(

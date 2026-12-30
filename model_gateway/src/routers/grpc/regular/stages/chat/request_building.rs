@@ -182,8 +182,12 @@ impl ChatRequestBuildingStage {
         )?;
         let format_set_aside = set_aside_for(
             chat_request.response_format.is_some(),
+            ChatResponseSpec::json_mode_of(&chat_request),
             tool_constraints.as_ref(),
-            assignment.forcing.is_some(),
+            chat_request
+                .tool_choice
+                .as_ref()
+                .is_some_and(openai_protocol::common::ToolChoice::forces_call),
             whole_turn,
         );
         let generation_prompt = processed_messages.generation_prompt;
@@ -242,12 +246,15 @@ impl ChatRequestBuildingStage {
 /// competing constraints.
 fn set_aside_for(
     names_a_format: bool,
+    json_response: bool,
     tool_constraints: Option<&(String, String)>,
     forced_call: bool,
     whole_turn: bool,
 ) -> FormatSetAside {
-    let answered = names_a_format
-        && tool_constraints.is_some_and(|(kind, _)| kind == "structural_tag" || forced_call);
+    let answered = tool_constraints.is_some_and(|(kind, _)| {
+        (names_a_format && kind == "structural_tag")
+            || (json_response && forced_call && kind == "json_schema")
+    });
     FormatSetAside {
         response_format: answered || whole_turn,
         grammar: whole_turn,

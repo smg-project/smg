@@ -7,7 +7,8 @@ use crate::routers::grpc::{
     multimodal::{single_image_intermediate, MultimodalIntermediate},
     proto_wrapper::ProtoRequest,
     regular::stages::testing::{
-        assert_fixed_request_plan, components, mock_backend_client, FORCED_CALL_TAG,
+        assert_fixed_request_plan, components, mock_backend_client, mock_sglang_client,
+        FORCED_CALL_TAG,
     },
     ProcessedMessages,
 };
@@ -224,89 +225,163 @@ fn the_set_aside_follows_what_the_constraint_answers() {
         grammar,
     };
     assert_eq!(
-        set_aside_for(true, Some(&tag), false, false),
+        set_aside_for(true, true, Some(&tag), false, false),
         aside(true, false)
     );
     assert_eq!(
-        set_aside_for(true, Some(&tag), false, true),
+        set_aside_for(true, true, Some(&tag), false, true),
         aside(true, true)
     );
-    assert_eq!(set_aside_for(false, None, false, true), aside(true, true));
-
     assert_eq!(
-        set_aside_for(false, Some(&tag), false, false),
+        set_aside_for(false, false, None, false, true),
+        aside(true, true)
+    );
+    assert_eq!(
+        set_aside_for(false, false, Some(&tag), false, false),
         aside(false, false)
     );
     assert_eq!(
-        set_aside_for(true, Some(&schema), false, false),
+        set_aside_for(true, true, Some(&schema), false, false),
         aside(false, false)
     );
-    // Forced-call JSON-schema fallback sets aside response_format so the call schema wins.
+    // Forced-call JSON-schema fallback sets aside JSON response_format, never a client tag.
     assert_eq!(
-        set_aside_for(true, Some(&schema), true, false),
+        set_aside_for(true, true, Some(&schema), true, false),
         aside(true, false)
     );
-    assert_eq!(set_aside_for(true, None, true, false), aside(false, false));
-    assert_eq!(set_aside_for(true, None, false, false), aside(false, false));
+    assert_eq!(
+        set_aside_for(true, false, Some(&schema), true, false),
+        aside(false, false)
+    );
+    assert_eq!(
+        set_aside_for(true, true, None, true, false),
+        aside(false, false)
+    );
+    assert_eq!(
+        set_aside_for(true, true, None, false, false),
+        aside(false, false)
+    );
 }
 
 #[tokio::test]
-async fn a_forced_call_schema_fallback_sets_aside_response_format_in_the_emitted_proto() {
-    let (client, engine) = mock_backend_client(MODEL).await;
+async fn build_plan_on_sglang_keeps_required_call_schema_over_json_format_and_preserves_client_tag()
+{
+    let stage = ChatRequestBuildingStage::new(PlanSettings {
+        inject_pd_metadata: false,
+        plan_kind: ExecutionPlanKind::Single,
+    });
+    let tools_json = json!([{
+        "type": "function",
+        "function": {
+            "name": "lookup",
+            "parameters": {
+                "type": "object",
+                "properties": {"q": {"type": "string"}},
+                "required": ["q"],
+            },
+        },
+    }]);
+
+    // 1. tool_choice: "required" + JSON response_format on SGLang -> call-array schema wins.
+    let (client, engine) = mock_sglang_client(MODEL).await;
     let chat: Arc<ChatCompletionRequest> = Arc::new(
         serde_json::from_value(json!({
             "model": MODEL,
             "messages": [{"role": "user", "content": "hi"}],
             "tool_choice": "required",
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "lookup",
-                    "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
-                },
-            }],
+            "tools": tools_json,
             "response_format": {
                 "type": "json_schema",
                 "json_schema": {"name": "out", "schema": {"type": "object"}},
             },
         }))
-        .expect("chat request"),
+        .expect("required chat request"),
     );
-    let call_schema = ("json_schema".to_string(), r#"{"type":"array"}"#.to_string());
-    let set_aside = set_aside_for(true, Some(&call_schema), true, false);
-    assert!(set_aside.response_format);
+    let call_schema = reading::forced_call_schema(
+        &chat.effective_tool_list(),
+        chat.tool_choice.as_ref().expect("required choice"),
+    )
+    .expect("schema")
+    .expect("forced schema");
     let mut ctx =
         RequestContext::for_chat(Arc::clone(&chat), None, MODEL.to_string(), components());
     ctx.state.clients = Some(ClientSelection::Single { client });
-    let (plan, _) = build_chat_backed_plan(
-        &mut ctx,
-        &chat,
-        ProviderProfile::for_model(MODEL),
-        "<prompt>".to_string(),
-        true,
-        false,
-        vec![1, 2, 3],
-        Some(call_schema),
-        set_aside,
-        None,
-        false,
-        Vec::new(),
-        "chatcmpl-",
-        PlanSettings {
-            inject_pd_metadata: false,
-            plan_kind: ExecutionPlanKind::Single,
+    ctx.state.preparation = Some(PreparationOutput::Chat {
+        token_ids: vec![1, 2, 3],
+        processed_messages: ProcessedMessages {
+            text: "<prompt>".to_string(),
+            unbilled_prompt_tokens: 0,
+            continued_final_message: false,
+            generation_prompt: true,
         },
-    )
-    .await
-    .map_err(|refusal| refusal.status())
-    .expect("built");
+        tool_constraints: Ok(symphony::Prepared::from(Some(call_schema))),
+    });
+    let built = stage
+        .build_plan(&mut ctx)
+        .await
+        .map_err(|refusal| refusal.status())
+        .expect("required plan built");
     engine.abort();
-    let ExecutionPlan::Single(ProtoRequest::Generate(request)) = plan else {
+    let ExecutionPlan::Single(ProtoRequest::Generate(request)) = built.plan else {
         panic!("a single generate plan")
     };
-    assert_eq!(
-        request.json_schema(),
-        Some(r#"{"type":"array"}"#),
-        "forced call schema must win over response_format"
+    let emitted = request
+        .json_schema()
+        .expect("SGLang emitted forced call schema");
+    assert!(
+        emitted.contains("\"lookup\"") && emitted.contains("\"array\""),
+        "required call-list schema must win over JSON response_format on SGLang: {emitted}"
+    );
+
+    // 2. Named tool + explicit structural_tag response_format on SGLang -> client tag preserved.
+    let (client, engine) = mock_sglang_client(MODEL).await;
+    let chat_tag: Arc<ChatCompletionRequest> = Arc::new(
+        serde_json::from_value(json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+            "tools": tools_json,
+            "response_format": {
+                "type": "structural_tag",
+                "structures": [{"begin": "<x>", "schema": {"type": "object"}, "end": "</x>"}],
+                "triggers": ["<x>"],
+            },
+        }))
+        .expect("structural_tag chat request"),
+    );
+    let named_schema = reading::forced_call_schema(
+        &chat_tag.effective_tool_list(),
+        chat_tag.tool_choice.as_ref().expect("named choice"),
+    )
+    .expect("schema")
+    .expect("named schema");
+    let mut ctx_tag =
+        RequestContext::for_chat(Arc::clone(&chat_tag), None, MODEL.to_string(), components());
+    ctx_tag.state.clients = Some(ClientSelection::Single { client });
+    ctx_tag.state.preparation = Some(PreparationOutput::Chat {
+        token_ids: vec![1, 2, 3],
+        processed_messages: ProcessedMessages {
+            text: "<prompt>".to_string(),
+            unbilled_prompt_tokens: 0,
+            continued_final_message: false,
+            generation_prompt: true,
+        },
+        tool_constraints: Ok(symphony::Prepared::from(Some(named_schema))),
+    });
+    let built_tag = stage
+        .build_plan(&mut ctx_tag)
+        .await
+        .map_err(|refusal| refusal.status())
+        .expect("structural_tag plan built");
+    engine.abort();
+    let ExecutionPlan::Single(ProtoRequest::Generate(req_tag)) = built_tag.plan else {
+        panic!("a single generate plan")
+    };
+    assert!(
+        req_tag
+            .structural_tag()
+            .is_some_and(|tag| tag.contains("<x>")),
+        "client's explicit structural_tag response_format must be preserved: {:?}",
+        req_tag.structural_tag()
     );
 }
