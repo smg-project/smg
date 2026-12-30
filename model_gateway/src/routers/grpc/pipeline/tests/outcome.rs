@@ -1,20 +1,14 @@
-//! For single-worker Grand Central placements, the stream reports 200 on success, a timeout
-//! when the deadline expires or the circuit breaker's status on a sampled failure.
-//! If no stream opens, the execution stage reports the sampled failure or timeout.
-//! Unsampled failures and clients leaving before completion supply no worker status.
-
 use super::*;
 use crate::{
     config::types::RetryConfig,
     routers::{
-        common::placement::tests::{hearing_engine_on, Heard},
+        common::placement::tests::{engine_registry, hearing_engine_on, placing, Heard},
         grpc::common::stages::request_execution::tests::bears_untold_end,
     },
 };
 
 const NO_DEADLINE: Duration = Duration::from_secs(60);
 
-/// The stub's completion pipeline with a Grand Central stage that records each lease's events.
 async fn hearing(
     scheduler: GatedScheduler,
     request_timeout: Duration,
@@ -24,7 +18,7 @@ async fn hearing(
     Arc<SharedComponents>,
     Arc<dyn Worker>,
 ) {
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     let heard = hearing_engine_on(&policies);
     let (pipeline, components, worker) = placed_by(policies, scheduler, request_timeout).await;
     (pipeline, heard, components, worker)
@@ -93,7 +87,6 @@ fn lease(end: &str) -> Vec<String> {
         .to_vec()
 }
 
-/// For whole responses the completion mark must pass through the reporting layer to the stream.
 #[tokio::test]
 async fn the_engine_hears_an_answer_read_whole_by_its_status() {
     let aborted = Arc::new(Mutex::new(Vec::new()));
@@ -107,7 +100,7 @@ async fn the_engine_hears_an_answer_read_whole_by_its_status() {
 
     assert_eq!(response.status(), http::StatusCode::OK);
     assert_eq!(said(&heard), lease("completed Ok 200 in 2 out 1"));
-    // A stream dropped unmarked sends its abort off the reader's task.
+    // A stream dropped unmarked sends its abort off the reader's task: wait before checking.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let aborted = aborted.lock().unwrap_or_else(PoisonError::into_inner);
     assert!(
@@ -211,7 +204,6 @@ async fn the_engine_hears_a_failed_call_before_its_retrys_backoff() {
     assert_eq!(said(&heard)[3..], lease("completed Ok 200 in 2 out 1"));
 }
 
-/// The stub's mid-stream internal error counts as 500 even on a streamed HTTP 200 response.
 #[tokio::test]
 async fn the_engine_hears_a_failed_stream_by_the_status_the_breaker_samples() {
     for stream in [false, true] {
@@ -234,7 +226,7 @@ async fn the_engine_hears_a_failed_stream_by_the_status_the_breaker_samples() {
 
         assert_eq!(
             said_after(&heard, 3).await,
-            lease("completed ServerError 500"),
+            lease("completed ServerError 500 in 2 out 1"),
             "stream: {stream}"
         );
     }
@@ -265,7 +257,6 @@ async fn the_engine_hears_the_requests_deadline_as_a_timeout() {
     }
 }
 
-/// A constraint failure says nothing about the worker, so the lease ends without a status.
 #[tokio::test]
 async fn the_engine_hears_no_status_of_a_failure_the_breaker_does_not_sample() {
     let scheduler = GatedScheduler {
@@ -294,10 +285,12 @@ async fn the_engine_hears_a_client_that_left_as_cancelled() {
     first_response_read(&worker).await;
     client.abort();
 
-    assert_eq!(said_after(&heard, 3).await, lease("completed Cancelled"));
+    assert_eq!(
+        said_after(&heard, 3).await,
+        lease("completed Cancelled in 2 out 1")
+    );
 }
 
-/// The batch reports 200 only if all streams succeed. The first failure wins even after a success.
 #[tokio::test]
 async fn the_engine_hears_a_batch_as_its_one_placement() {
     let batch = |stream: bool| -> Arc<CompletionRequest> {
@@ -332,7 +325,7 @@ async fn the_engine_hears_a_batch_as_its_one_placement() {
     let (pipeline, heard, components, _worker) = hearing(later, NO_DEADLINE).await;
     let response = complete(&pipeline, &components, batch(false), None).await;
     assert_eq!(response.status(), http::StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(said(&heard), lease("completed ServerError 500 in 2 out 1"));
+    assert_eq!(said(&heard), lease("completed ServerError 500 in 3 out 2"));
 
     let scheduler = GatedScheduler {
         fail_first: true,
@@ -344,7 +337,6 @@ async fn the_engine_hears_a_batch_as_its_one_placement() {
     assert_eq!(said(&heard), lease("completed ServerError 503"));
 }
 
-/// The stage removes `UntoldEnd` from the failed response and reports it once through its plan.
 #[tokio::test]
 async fn the_answer_that_leaves_the_stage_bears_no_end_owed() {
     let scheduler = GatedScheduler {
@@ -360,23 +352,23 @@ async fn the_answer_that_leaves_the_stage_bears_no_end_owed() {
     assert!(!bears_untold_end(&response));
 }
 
-/// Classic placements owe Grand Central no outcome.
 #[tokio::test]
-async fn a_classic_requests_failed_answer_bears_no_end_owed() {
+async fn a_failed_answer_under_a_stock_spec_bears_no_end_owed() {
     let scheduler = GatedScheduler {
         fail_always: true,
         ..Default::default()
     };
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let calls = Arc::clone(&scheduler.started);
+    let policies = Arc::new(placing("round_robin"));
     let (pipeline, components, _worker) = placed_by(policies, scheduler, NO_DEADLINE).await;
 
     let response = complete(&pipeline, &components, completion_request(false), None).await;
 
     assert_eq!(response.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the worker was asked");
     assert!(!bears_untold_end(&response));
 }
 
-/// The earlier stream drops unread, leaving the stage to report the later call's failure.
 #[tokio::test]
 async fn the_engine_hears_a_batch_whose_later_call_failed_once_by_its_status() {
     let scheduler = GatedScheduler {

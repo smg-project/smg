@@ -1,0 +1,125 @@
+shows: A gateway replaced under a new name keeps its old leases counted after Hello, then drops them back to what is in flight once the grace period ends.
+
+not_under:
+  - file: not-under-no-overload-block.yaml
+    why: Without the overload block the veto falls back to the capped worker, so during-grace requests and capped-again are served instead of shed.
+
+controller: { replicas: [lead] }
+gateways: [g1, g2]
+
+gateway:
+  args: [--grand-central-answer-wait-ms, "50"]
+
+workers:
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # Hold one request on g2 (stays in flight) and one on g1 (fills the cap of 2).
+  - send:
+      as: kept
+      via: g2
+      open: true
+      body: { model: mock-model, max_tokens: 240, messages: [{ role: user, content: hello }] }
+  - send:
+      as: gone
+      via: g1
+      open: true
+      body: { model: mock-model, max_tokens: 240, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Replacing g1 on a new port gives it a new name; the old name's lease stays counted until grace ends.
+  - kill: g1
+  - replace: g1
+  - send:
+      as: during-grace-g1
+      via: g1
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - send:
+      as: during-grace-g2
+      via: g2
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  # After the 10 s grace period (exact expiry boundary tested in grand_central gateways/tests.rs:242), the old lease drops.
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
+      within_ms: 25000
+  - send:
+      as: after-grace
+      via: g1
+      body: { model: mock-model, max_tokens: 2, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
+  - send:
+      as: refill
+      via: g1
+      open: true
+      body: { model: mock-model, max_tokens: 240, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        of: lead
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 1
+  - send:
+      as: capped-again
+      via: g1
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: during-grace-g1
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: { min: 1 } }
+  - answers:
+      of: during-grace-g2
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: { min: 1 } }
+  - answers:
+      of: after-grace
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: capped-again
+      status: 503
+      code: worker_overload_protection_shed
+      headers: { retry-after: { min: 1 } }
+  - received: { a: 4 }
+  - metric:
+      of: g1
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 2
+  - metric:
+      of: g2
+      name: smg_worker_selection_total
+      labels: { policy: controller }
+      is: 1
+  - metric:
+      of: g1
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 2
+  - metric:
+      of: g2
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
+  - metric:
+      of: lead
+      name: smg_policy_sheds_total
+      labels: { reason: saturated, name: not-overloaded }
+      is: 3

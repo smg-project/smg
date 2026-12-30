@@ -1,4 +1,3 @@
-//! Matched default/opt-in decode measurements; see decode/README.md.
 #![expect(
     clippy::expect_used,
     clippy::print_stdout,
@@ -68,7 +67,6 @@ fn measure(
                     barrier.wait();
                     let start = Instant::now();
                     let mut calls = 0;
-                    // Amortize clock overhead for empty and one-token inputs.
                     loop {
                         for _ in 0..32 {
                             black_box(call());

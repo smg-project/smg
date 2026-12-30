@@ -5,7 +5,6 @@ use serde_json::json;
 
 use super::*;
 
-/// Canonicalization ignores nested object order without mutating either input.
 #[test]
 fn fingerprint_is_canonical_and_borrowed() {
     let model = json!({"z": [{"b": 1, "a": 2}], "a": [3, 4]});
@@ -22,7 +21,6 @@ fn fingerprint_is_canonical_and_borrowed() {
     assert_eq!(before, (model.to_string(), config.to_string()));
 }
 
-/// Typed framing preserves distinctions that JSON serialization previously made.
 #[test]
 fn fingerprint_distinguishes_types_and_boundaries() {
     let values = [
@@ -65,7 +63,6 @@ fn fingerprint_distinguishes_types_and_boundaries() {
     );
 }
 
-/// Each supplied metadata value, tokenizer, and borrowed model participates in cache identity.
 #[test]
 fn fingerprint_keeps_all_cache_identity_fields() {
     let config = json!({
@@ -97,7 +94,6 @@ fn fingerprint_keeps_all_cache_identity_fields() {
     );
 }
 
-/// The last buffered bytes participate even around buffer boundaries and large writes.
 #[test]
 fn fingerprint_includes_long_string_tails() {
     for length in [4095, 4096, 4097, 512 * 1024] {
@@ -302,8 +298,6 @@ fn pixel_cache_evicts_lru_when_over_budget() {
     assert!(cache.current_bytes() <= budget);
 }
 
-/// The series a sample is on, as `(bytes, entries, evictions)`; `None`
-/// until every one of the three families is rendered.
 fn exported(handle: &metrics_exporter_prometheus::PrometheusHandle) -> Option<(f64, f64, f64)> {
     let body = handle.render();
     let sample = |family: &str| -> Option<f64> {
@@ -318,8 +312,6 @@ fn exported(handle: &metrics_exporter_prometheus::PrometheusHandle) -> Option<(f
     ))
 }
 
-/// What the cache holds and what it has dropped are on `/metrics`: at
-/// zero from the moment the cache exists, then after every insert.
 #[test]
 fn occupancy_and_evictions_are_exported() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
@@ -333,13 +325,11 @@ fn occupancy_and_evictions_are_exported() {
         cache.insert(pixel_cache_key("b"), pixel_cache_item(2, 4096));
         assert_eq!(exported(&handle), Some((entry * 2.0, 2.0, 0.0)));
 
-        // The third entry pushes the first one out.
         cache.insert(pixel_cache_key("c"), pixel_cache_item(3, 4096));
         assert_eq!(exported(&handle), Some((entry * 2.0, 2.0, 1.0)));
         assert!(cache.get(&pixel_cache_key("a")).is_none());
 
-        // An entry the whole budget cannot hold is bypassed, not counted
-        // as an eviction.
+        // An entry the whole budget cannot hold is bypassed, not counted as an eviction.
         cache.insert(pixel_cache_key("huge"), pixel_cache_item(4, 1 << 20));
         assert_eq!(exported(&handle), Some((entry * 2.0, 2.0, 1.0)));
     });

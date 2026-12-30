@@ -7,7 +7,7 @@ workers:
 
 script:
   # `a` runs four, over its room of one, with no queue. `b` runs none,
-  # and its eight waiting reach the default overload threshold. `c` passes both.
+  # and its eight waiting reach the spec's load limit. `c` passes both.
   - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 0 } }
   - state_load: { worker: b, load: { num_running_reqs: 0, num_waiting_reqs: 8 } }
   - state_load: { worker: c, load: { num_running_reqs: 0, num_waiting_reqs: 0 } }

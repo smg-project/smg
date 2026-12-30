@@ -172,6 +172,20 @@ def v41_vision(hf_config: Any) -> tuple[int, int] | None:
     return patch_size, ratio
 
 
+def v41_image_tokens(height: int, width: int, downsample_ratio: int) -> int:
+    """How many prompt positions SGLang's DeepSeek-V4.1 model fills for one ViT
+    patch grid: a start token, each downsampled row's tokens plus a newline,
+    and an end token."""
+    lines = (height + downsample_ratio - 1) // downsample_ratio
+    tokens_per_line = (width + downsample_ratio - 1) // downsample_ratio
+    return lines * (tokens_per_line + 1) + 2
+
+
+def v41_patch_row_values(patch_size: int) -> int:
+    """Number of scalar values in one flattened RGB patch row (``3 * p * p``)."""
+    return 3 * patch_size * patch_size
+
+
 class EngineConfigView:
     """``ServerArgs`` and, when given, ``ModelConfig`` through the sections the
     servicers read, each read on first use."""

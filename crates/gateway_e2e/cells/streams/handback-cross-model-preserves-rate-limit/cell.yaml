@@ -1,0 +1,176 @@
+shows: A held streamed chat handed back when a second model joins resolves to that second model under the same wildcard admission without double-charging its one-request rate limit, while still obeying the second model's load limit and scheduler queue, and leaves a second request refused with 429.
+
+gateway:
+  args: [--trust-tenant-header]
+
+workers:
+  - name: a
+  - name: other
+    joins: later
+    args: [--model, other-model]
+
+script:
+  # Warm the load limit for mock-model in another tenant and band so caller's
+  # 1-RPM budget and band 0 counts stay untouched.
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk, x-smg-tenant-id: prime }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate, model: mock-model }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, model: mock-model }
+        is: 0
+  # Hold `a` at its load limit so `behind` enters the streamed path while
+  # model_count() == 1 and waits in the scheduler queue under mock-model.
+  - state_load: { worker: a, load: { num_running_reqs: 1 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, model: mock-model }
+        is: 1
+  - mark: start
+  - send:
+      as: behind
+      open: true
+      held: true
+      headers: { x-smg-tenant-id: caller }
+      body: { model: other-model, max_tokens: 2, messages: [{ role: user, content: hello }], stream: true }
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 1
+  # Join `other` so model_count() > 1, then warm and saturate other-model's own
+  # load limit before waking `behind` on `a`.
+  - join: other
+  - send:
+      as: prime-other
+      headers: { x-smg-priority: bulk, x-smg-tenant-id: prime-other }
+      body: { model: other-model, max_tokens: 1, messages: [{ role: user, content: hello }], stream: true }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate, model: other-model }
+        is: 1
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, model: other-model }
+        is: 0
+  - state_load: { worker: other, load: { num_running_reqs: 1 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, model: other-model }
+        is: 1
+  # Wake `behind` on `a`: it hands back on model_ambiguous, drops `a`'s booking,
+  # resolves its body to other-model without re-charging `gate`, and holds on
+  # other-model's own scheduler queue.
+  - state_load: { worker: a, load: { num_running_reqs: 0 } }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+  # Both `prime-other` (sent after `join: other`) and `behind` enter buffered
+  # under model_ambiguous.
+  - until:
+      metric:
+        name: smg_router_request_body_path_total
+        labels: { path: buffered, reason: model_ambiguous }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, model: mock-model }
+        is: 0
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 1
+  # Release other-model's load limit so `behind` wakes on `other` and streams 200.
+  - state_load: { worker: other, load: { num_running_reqs: 0 } }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 2
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 3
+  - until:
+      metric:
+        name: smg_worker_requests_total
+        labels: { worker: "${a}" }
+        is: 1
+  - until:
+      metric:
+        name: smg_worker_requests_total
+        labels: { worker: "${other}" }
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate, model: other-model }
+        is: 0
+  # A second request from `caller` finds its 1-RPM budget already spent once.
+  - send:
+      as: second
+      headers: { x-smg-tenant-id: caller }
+      body: { model: other-model, max_tokens: 1, messages: [{ role: user, content: second }], stream: true }
+
+expect:
+  - answers:
+      of: prime
+      status: 200
+      worker: { a: 1 }
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: prime-other
+      status: 200
+      worker: { other: 1 }
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: second
+      status: 429
+      code: policy_rate_limit_exceeded
+      headers:
+        retry-after: { min: 60, max: 60, less_seconds_since: start }
+  - answers:
+      of: second
+      status: 429
+      headers:
+        retry-after: { min: 1 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 2
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, rate_limit: "0", result: passed }
+      is: 3
+  - metric:
+      name: smg_policy_admission_rate_limit_requests_total
+      labels: { admission: gate, rate_limit: "0", result: refused, amount: requests }
+      is: 1

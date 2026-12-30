@@ -34,6 +34,7 @@ use crate::{
 mod apply;
 mod ends;
 mod lag;
+mod rejoin;
 mod stream;
 mod sync_ends;
 mod takes;
@@ -53,6 +54,30 @@ impl Lag {
     }
 }
 
+impl Follower {
+    pub(in crate::service::controller::replication) fn place_with_take(
+        &self,
+    ) -> (Position, Option<Take>) {
+        self.log.place_with_take()
+    }
+
+    pub(in crate::service::controller::replication) fn note_restored(
+        &self,
+        at: Position,
+        batch: &proto::ReplicationBatch,
+    ) {
+        if batch.acquired_term == at.term {
+            if let Some((take, _)) = Take::stated(
+                batch.acquired_by.clone(),
+                batch.acquired_at_micros,
+                batch.acquired_term,
+            ) {
+                self.log.note_take(at.term, Some(at), true, take);
+            }
+        }
+    }
+}
+
 impl LagWriter {
     pub(in crate::service::controller) fn follow_take(&self, take: &Take, term: u64) {
         self.lag.turning(|takes| {
@@ -61,7 +86,6 @@ impl LagWriter {
         });
     }
 
-    /// Match the stream and lease takes so all readers can count the frames.
     pub(in crate::service::controller) fn of_one_take(&self) {
         let take = Take {
             holder: "leader@case".to_owned(),
@@ -78,13 +102,11 @@ impl LagWriter {
 
 type Replica = (Arc<MemoryStore>, Arc<Log>);
 
-/// Each run under the shared lease draws its own starting log position.
 fn replica() -> Replica {
     let (store, log, _) = journaled(&LeasePlace::File("shared".into()), 1);
     (store, log)
 }
 
-/// A standby with no applied entries resumes just before the first write.
 fn start(log: &Log) -> Position {
     log.first().expect("every write is retained")
 }
@@ -120,12 +142,22 @@ fn entries(log: &Log, mut place: Position) -> Vec<Entry> {
     }
 }
 
-/// Treat this single entry as the head of the leader's log.
 fn batch(entry: &Entry) -> proto::ReplicationBatch {
     batch_of(std::slice::from_ref(entry), entry.at.seq)
 }
 
-/// Supply a nonempty batch from one term. The leader's head may lie beyond the batch.
+fn stamped(
+    mut batch: proto::ReplicationBatch,
+    holder: &str,
+    stamp: u64,
+    term: u64,
+) -> proto::ReplicationBatch {
+    batch.acquired_by = holder.to_owned();
+    batch.acquired_at_micros = stamp;
+    batch.acquired_term = term;
+    batch
+}
+
 fn batch_of(entries: &[Entry], head: u64) -> proto::ReplicationBatch {
     proto::ReplicationBatch {
         first_seq: entries[0].at.seq,
@@ -150,7 +182,6 @@ fn follow(follower: &Follower, leader: &Log, now: Instant) {
     }
 }
 
-/// Position, epoch, rows and store term, excluding timestamps.
 type Held = (
     Position,
     u64,
@@ -164,7 +195,6 @@ fn stated(cut: StoreCheckpoint, store: &MemoryStore) -> Held {
     (cut.at, cut.epoch, rows.collect(), store.term())
 }
 
-/// The leader's own store entries retain its rows.
 fn held(store: &MemoryStore) -> Held {
     stated(store.checkpoint(), store)
 }

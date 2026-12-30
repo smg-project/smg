@@ -1,13 +1,3 @@
-//! Three processes share one Kubernetes `Lease` on the parent's HTTP stand-in.
-//! A candidate can take over after observing an unchanged record for a lease duration.
-//! The resource version lets only one store the next term. The old fence must close
-//! before the winner leads, and the former holder's late renewal must fail.
-//!
-//! In the delayed and refused release tests, a pause past the lease duration can
-//! allow takeover before the controller handles its stop or retries a release.
-//! The stored changes alone cannot distinguish losing the lease first from failing
-//! to release it. If no release was stored, stop the successor alone so only its
-//! own release can clear the holder.
 #![expect(
     clippy::expect_used,
     reason = "the cell's helpers run inside the test and its child processes; a failure there is the test's failure"
@@ -47,10 +37,8 @@ const NAME: &str = "controller";
 const HOLDER: &str = "a@cell:1";
 const CANDIDATES: [&str; 2] = ["b@cell:2", "c@cell:3"];
 const TAKE: &str = "Acquired { term: 2 }";
-/// Bound waits for election events while allowing late starts to shift those events.
 const BROKEN: Duration = Duration::from_secs(10);
 
-/// Keep the timing order and use whole seconds for the duration stored in the Lease.
 fn settings() -> ElectionSettings {
     let mut settings = ElectionSettings::default();
     settings.duration = Duration::from_secs(1);
@@ -76,12 +64,9 @@ fn deadline_micros() -> u64 {
 struct Store {
     object: Option<Lease>,
     version: u64,
-    /// Every stored change of holder or term as `holder@term`, in order.
     changes: Vec<String>,
-    /// Delay storage to model a release that outlasts listener shutdown.
     release_delay: Duration,
     release_refusals: u32,
-    /// When each release arrived, refused or stored.
     releases: Vec<Instant>,
     reads_stall: bool,
 }
@@ -118,7 +103,6 @@ fn store(store: &mut Store, mut object: Lease) -> Lease {
 async fn get_lease(State(shared): State<Shared>) -> Response {
     let stalls = shared.lock().reads_stall;
     if stalls {
-        // The client's own timeout ends the round trip.
         std::future::pending::<()>().await;
     }
     match &shared.lock().object {
@@ -166,7 +150,6 @@ async fn replace_lease(State(shared): State<Shared>, Json(object): Json<Lease>) 
     Json(stored).into_response()
 }
 
-/// Returns once the stand-in is listening.
 fn serve(shared: Shared) -> SocketAddr {
     let (ready, listening) = mpsc::channel();
     thread::spawn(move || {
@@ -194,8 +177,6 @@ fn serve(shared: Shared) -> SocketAddr {
     });
     listening.recv().expect("the address")
 }
-
-// The children.
 
 /// Drop the elector before the runtime its client blocks on.
 struct Candidate {
@@ -225,8 +206,6 @@ fn log(line: &str) {
     writeln!(file, "{line}").expect("a log line");
 }
 
-/// The tick's instant precedes the wall reading. A fence it opens closes between
-/// `before` and `before` plus the renew deadline, in wall-clock microseconds.
 fn step(candidate: &mut Candidate, identity: &str) -> TickOutcome {
     let now = Instant::now();
     let before = wall_micros();
@@ -235,7 +214,6 @@ fn step(candidate: &mut Candidate, identity: &str) -> TickOutcome {
     tick
 }
 
-/// Align both candidates to quarter seconds so their takes can race at the server.
 fn sleep_to_grid() {
     let period = 250_000;
     let now = wall_micros();
@@ -296,8 +274,6 @@ fn taker(url: &str, identity: &str) {
     }
 }
 
-// The parent.
-
 fn spawn(url: &str, role: &str, log: &Path) -> Child {
     Command::new(env::current_exe().expect("this binary"))
         .args([TEST, "--exact", "--nocapture", "--test-threads", "1"])
@@ -318,7 +294,6 @@ fn finished(output: &Output, identity: &str) {
     );
 }
 
-/// The logged ticks of one child: (wall before, wall after, the tick's text).
 fn ticks(log: &Path, identity: &str) -> Vec<(u64, u64, String)> {
     fs::read_to_string(log)
         .expect("the child's log")
@@ -458,8 +433,6 @@ fn lease_transitions_count_acquisitions_even_when_terms_jump() {
     }
 }
 
-// The binary over the stand-in.
-
 #[cfg(feature = "controller")]
 #[expect(
     dead_code,
@@ -468,7 +441,6 @@ fn lease_transitions_count_acquisitions_even_when_terms_jump() {
 #[path = "../common/replicas.rs"]
 mod replicas;
 
-/// As in a pod, the client configuration supplies the namespace. No flag names it.
 #[cfg(feature = "controller")]
 fn client_configuration(kubeconfig: &Path, url: &str) {
     fs::write(
@@ -551,7 +523,6 @@ async fn a_future_gateway_floor_leaves_the_kubernetes_leader_serving() {
     record.check().expect("one leader per term");
 }
 
-/// If it still holds the Lease, the leader awaits delayed release even after listeners close.
 #[cfg(feature = "controller")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_binaries_elect_over_the_lease_object_and_hand_over_at_a_stop() {
@@ -639,16 +610,12 @@ async fn two_binaries_elect_over_the_lease_object_and_hand_over_at_a_stop() {
     record.check().expect("the election's promise holds");
 }
 
-/// Only a witnessed delay of at least one renew period permits retrying a `Late` failure.
-/// The final attempt stands regardless of delay.
 #[cfg(feature = "controller")]
 const TRIES: u32 = 3;
 
-/// A missing success log for a stored release can mean the reply missed the leader's deadline.
 #[cfg(feature = "controller")]
 struct Late(String);
 
-/// Unwind with `Late` without invoking the panic hook so the test can report the failure.
 #[cfg(feature = "controller")]
 macro_rules! bound {
     ($met:expr, $($said:tt)+) => {
@@ -659,7 +626,6 @@ macro_rules! bound {
     };
 }
 
-/// A host pause affecting the whole process also delays this thread and the stand-in.
 #[cfg(feature = "controller")]
 struct Witness {
     end: mpsc::Sender<()>,
@@ -670,7 +636,6 @@ struct Witness {
 impl Witness {
     fn start() -> Self {
         let (end, ended) = mpsc::channel();
-        // Cover thread startup and leave no gaps between naps.
         let mut began = Instant::now();
         let naps = thread::spawn(move || {
             let nap = Duration::from_millis(5);
@@ -678,7 +643,6 @@ impl Witness {
             loop {
                 let over = ended.recv_timeout(nap) != Err(mpsc::RecvTimeoutError::Timeout);
                 let woke = Instant::now();
-                // Count the final nap too. The test may end before the witness wakes.
                 longest = longest.max(woke.duration_since(began).saturating_sub(nap));
                 if over {
                     return longest;
@@ -698,7 +662,6 @@ impl Witness {
 #[cfg(feature = "controller")]
 #[test]
 fn a_refused_release_is_written_again_a_renew_period_later() {
-    // The renew period the try runs at, read without a second timings line.
     let room = replicas::timings(settings(), &mut std::io::sink()).renew_period;
     for tried in 1..=TRIES {
         let witness = Witness::start();
@@ -730,8 +693,6 @@ fn a_refused_release_is_written_again_a_renew_period_later() {
     }
 }
 
-/// Check the election after every attempt, including retries. `SMG_REPLICAS_TIMINGS_MS`
-/// overrides `settings`. A timing row needs a stored release and a successor to time.
 #[cfg(feature = "controller")]
 async fn a_refused_release(record: &mut replicas::Record) {
     use replicas::{Lease as Place, Replica, ROOM};
@@ -750,9 +711,8 @@ async fn a_refused_release(record: &mut replicas::Record) {
     shared.lock().release_refusals = 1;
     let start = |id: &str| Replica::start(id, place, settings, 0).expect("the replica starts");
     let mut replicas = vec![start("replica-a"), start("replica-b")];
-    // The first release starts after the signal. Its retry must wait a renew period
-    // from that start. A pause can only delay it, so check this floor before any
-    // failure that could trigger a retry.
+    // The first release starts after the signal. Its retry must wait a renew period from that
+    // start; a pause only delays it, so check this before any `bound!` that retries the case.
     let floor = |earlier: usize, signalled: Instant| {
         let releases = shared.lock().releases[earlier..].to_vec();
         if let Some(second) = releases.get(1) {
@@ -861,11 +821,9 @@ async fn a_refused_release(record: &mut replicas::Record) {
     }
 }
 
-/// Outlast the test's wait so a release deferred until after settling would miss it.
 #[cfg(feature = "controller")]
 const LONG_SETTLE_SECS: u64 = 2 * replicas::ROOM.as_secs();
 
-/// After release, `Leader` must still answer with `is_leader` false during the settle window.
 #[cfg(feature = "controller")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stopped_leader_releases_while_its_listeners_still_answer() {
@@ -922,12 +880,10 @@ async fn a_stopped_leader_releases_while_its_listeners_still_answer() {
     record.check().expect("the election's promise holds");
 }
 
-/// The line a failed election step logs, once a streak.
 #[cfg(feature = "controller")]
 const FAILED_STEP: &str =
     "an election step failed; the fence closes at the renew deadline unless a later step lands";
 
-/// The renew deadline limits the read timeout. Client defaults could stall election for minutes.
 #[cfg(feature = "controller")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_look_the_lease_store_never_answers_fails_at_the_renew_deadline() {

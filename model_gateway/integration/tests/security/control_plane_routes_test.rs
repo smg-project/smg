@@ -1,7 +1,3 @@
-//! The API document's source lists must match the control-plane methods and paths.
-//! Check RL separately. The gateway mounts `/v1/rl` under the same control-plane
-//! authentication only with RL enabled.
-
 use std::collections::BTreeSet;
 
 use axum::http::StatusCode;
@@ -52,7 +48,6 @@ const SERVER_SOURCE: &str = include_str!("../../../src/server.rs");
 
 const RL_SOURCE: &str = include_str!("../../../../crates/rl/src/lib.rs");
 
-/// Include the start marker and exclude the end marker.
 #[expect(
     clippy::panic,
     reason = "test helper: a missing marker in a source is a test bug, named in the panic"
@@ -71,7 +66,6 @@ fn source_between(start_marker: &str, end_marker: &str) -> &'static str {
     between(SERVER_SOURCE, start_marker, end_marker)
 }
 
-/// Ignore commented-out routes while preserving `//` in quoted paths.
 fn without_line_comments(source: &str) -> String {
     let mut kept = String::with_capacity(source.len());
     for line in source.lines() {
@@ -136,7 +130,6 @@ fn gated_group_routes() -> BTreeSet<(String, String)> {
     routes_in(source_between("fn gated_control_plane_routes()", "\n}\n"))
 }
 
-/// Map the RL handlers' parameter names to the ones clients see in the API document.
 const RL_PARAMETER_NAMES: &[(&str, &str)] = &[("{id}", "{worker_id}"), ("{*path}", "{path}")];
 
 fn rl_router_routes() -> BTreeSet<(String, String)> {
@@ -202,8 +195,6 @@ fn every_route_the_gated_group_registers_is_listed() {
 
 #[test]
 fn every_route_the_table_registers_is_listed() {
-    // The gated group lies outside `registered_routes`. Its separate equality test lets
-    // `GATED_ROUTES` stand in for it here.
     let mut registered = registered_routes();
     registered.extend(
         GATED_ROUTES

@@ -1,6 +1,3 @@
-//! A pair's decode side over an engine of several ranks, each rank a worker
-//! object of its own, where Grand Central places the pair.
-
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     engine::{Candidate, RequestFacts, Scorer, TieBand},
@@ -8,17 +5,14 @@ use smg_grand_central::{
 };
 
 use super::*;
-use crate::routers::common::placement::tests::engine_on;
+use crate::routers::common::placement::tests::{engine_on, engine_registry};
 
 const MODEL: &str = "test-model-ranks";
 
-/// The ranks of the decode engine below.
 const RANKS: usize = 4;
 
-/// The case's stage, as its table and its document name it.
 const STAGE: &str = "wants-a-rank";
 
-/// A scorer that puts first the row whose rank the case wants next.
 #[derive(Debug)]
 struct WantsRank(Arc<AtomicUsize>);
 
@@ -45,7 +39,6 @@ impl Scorer for WantsRank {
     }
 }
 
-/// A gRPC worker of `MODEL` in `role`, at `url`.
 fn grpc_worker(url: &str, role: WorkerType) -> BasicWorkerBuilder {
     BasicWorkerBuilder::new(url)
         .model(ModelCard::new(MODEL))
@@ -54,13 +47,6 @@ fn grpc_worker(url: &str, role: WorkerType) -> BasicWorkerBuilder {
         .health_config(no_health_check())
 }
 
-/// A decode engine of four ranks stands in the registry as four worker
-/// objects, one a rank, behind one address. The engine picks a row, and the
-/// decode worker the pair stage hands on is that row: each selection names
-/// the rank its scorer put first, in an order no turn over the ranks gives.
-/// The request execution sends each side with its worker's own rank
-/// (`tokenspeed_parallel_pd_forwards_selected_ranks_without_changing_the_room`),
-/// so that rank is the one on the wire.
 #[test]
 fn the_pair_stage_hands_on_the_rank_row_the_engine_picked() {
     let registry = Arc::new(WorkerRegistry::new());
@@ -87,7 +73,7 @@ fn the_pair_stage_hands_on_the_rank_row_the_engine_picked() {
     side.score = vec![STAGE.into()];
     side.pick = "best".into();
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policies = Arc::new(engine_registry());
     engine_on(&policies, spec.expect("the table holds the stage"));
     let stage =
         WorkerSelectionStage::new(registry, policies, WorkerSelectionMode::PrefillDecode, None);

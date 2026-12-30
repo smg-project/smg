@@ -201,6 +201,24 @@ gateway's request schema.
 - The tokenizer wrapper stores both the template string and its detected content format so callers
   can pre-transform message content correctly.
 
+### Encoder or template
+
+Where the tokenizer has a port of a model's own prompt encoder (DeepSeek V3.2, V4 and V4.1,
+Kimi K2.5 and K3, Inkling2, GLM-5.3), `config.json`'s architecture selects it, whatever chat
+template the checkpoint ships or the operator gives: for DeepSeek's checkpoints that is the
+prompt DeepSeek's API serves. GLM-5.3 is the exception: its encoder is selected only while the
+active template is GLM-5.3's own, so a `--chat-template` of another kind renders a GLM-5.3
+checkpoint through that template. Mistral v15 is selected by `tekken.json`'s
+`config.version == "v15"` (`encoders/mistral_v15.rs`, with `[MODEL_SETTINGS]` built from
+`model_settings_builder`), and only when no chat template is shipped, given at load or set later:
+NemoChonk ships none, while Mistral Medium 3.5, Small 4 and Large 4 render through theirs. Kimi K2.5's encoder wraps the request's tools and renders
+through the chat template, so it needs one. Every other checkpoint renders through its chat
+template.
+
+A DeepSeek V4-architecture checkpoint that ships a template of its own (`HuggingFaceTB/nanowhale-100m`
+writes DeepSeek-V3's turns there) renders with the V4 encoder, as vLLM's and SGLang's servers
+render it, and the load logs a warning.
+
 ### Python chat renderer fallback
 
 For text requests to `/v1/chat/completions`, SMG selects the renderer when
@@ -351,12 +369,12 @@ line and exit without them; `encode_cost` (`ENCODE_BENCH_TOKENIZERS`, `ENCODE_BE
 `RUSTFLAGS="-C llvm-args=-enable-machine-outliner=never -C llvm-args=-align-all-functions=6"` (every function on a 64-byte
 boundary, the placement rule the gate file describes), so a pair built without them can read differently. On a pull request
 the workflow builds the pull request's bench binary and the base branch's (the merge commit's first parent) with
-`scripts/bench_gate.py build --gates .github/bench-gates/tokenizer.toml --out <binary> -- cargo bench -p smg --bench tokenizer_benchmark --no-run`
+`scripts/bench_gate.py build --gates .github/bench-gates/tokenizer.toml --out <binary> -- cargo bench -p smg-gateway-benches --bench tokenizer_benchmark --no-run`
 (`--out` is the path the built executable is copied to; the base with `--sources-from <head>`, so the two differ in the
 measured code alone), then runs them interleaved and compares them with
 `scripts/bench_gate.py run --gates .github/bench-gates/tokenizer.toml --base <binary> --pr <binary> --out <dir> --cwd model_gateway`
 (`--out` is the directory for `results.json` and `gate.md`); the job fails on a gated regression. A push to `main`, the
-weekly schedule and a manual dispatch run the single `cargo bench -p smg --bench tokenizer_benchmark`
+weekly schedule and a manual dispatch run the single `cargo bench -p smg-gateway-benches --bench tokenizer_benchmark`
 without the gate. Both are the default build, so the encode rows measure the encoder a default build ships; with the
 `tokenizers-v1` feature the opt-in pipeline would serve this bench's encodes. Every encode row encodes one text again
 and again, so it measures that encoder's warm road (behind the first call its per-thread piece cache answers the pieces

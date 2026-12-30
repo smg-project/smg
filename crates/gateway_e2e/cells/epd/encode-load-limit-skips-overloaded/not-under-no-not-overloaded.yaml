@@ -1,0 +1,27 @@
+# Without not-overloaded on encode_side, round-robin sends half the burst to the overloaded encoder.
+apiVersion: smg.policy/v1
+view: { headers: [x-setup] }
+admissions:
+  worker_load:
+    load_limits:
+      encode:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  encode_side:
+    filter: [healthy]
+    pick: round-robin
+  setup_e:
+    pick: round-robin
+  prefill_side:
+    pick: round-robin
+  decode_side:
+    pick: round-robin
+bindings:
+  - match: { model: "*", header: { name: x-setup, values: ["on"] } }
+    plan: epd
+    profile: { encode: setup_e, prefill: prefill_side, decode: decode_side }
+    admission: worker_load
+  - match: { model: "*" }
+    plan: epd
+    profile: { encode: encode_side, prefill: prefill_side, decode: decode_side }
+    admission: worker_load

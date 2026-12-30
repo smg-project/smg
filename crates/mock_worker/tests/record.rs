@@ -1,8 +1,5 @@
-//! A recorded engine replays without it: the recorder (`--record-upstream`
-//! with `--record`) between a caller and a worker that stands for the engine,
-//! then the record file alone under `--script`. A test binary of its own: a
-//! recorded line in the process's store changes what a miss reads on every
-//! gRPC worker of the process.
+//! A test binary of its own: a recorded line in the process's store changes what a miss reads on
+//! every gRPC worker of the process.
 
 use std::{
     io,
@@ -25,7 +22,6 @@ use tokio::net::TcpListener;
 mod common;
 use common::generate;
 
-/// A canned worker with no tokenizer files: a text answer cannot be encoded.
 fn config(replay: ReplayConfig) -> Config {
     Config {
         model_id: "record-test".to_string(),
@@ -36,8 +32,6 @@ fn config(replay: ReplayConfig) -> Config {
     }
 }
 
-/// Serve `cfg` as a gRPC worker on a free port: the caller's client and the
-/// port.
 async fn start(cfg: Config) -> anyhow::Result<(TokenSpeedSchedulerClient, u16)> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -78,14 +72,10 @@ fn request(
     }
 }
 
-/// What the workers of a test log while a guard of [`Logged::capture`]
-/// stands: the test's runtime drives them on its own thread, whose
-/// subscriber the guard is.
 #[derive(Clone, Default)]
 struct Logged(Arc<Mutex<Vec<u8>>>);
 
 impl Logged {
-    /// Capture this thread's events until the guard drops.
     fn capture(&self) -> tracing::subscriber::DefaultGuard {
         let writer = self.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -95,7 +85,6 @@ impl Logged {
         tracing::subscriber::set_default(subscriber)
     }
 
-    /// The captured lines that contain `needle`, oldest first.
     fn lines_containing(&self, needle: &str) -> Vec<String> {
         let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         String::from_utf8_lossy(&bytes)
@@ -120,11 +109,8 @@ impl io::Write for Logged {
     }
 }
 
-/// What a call read: the frames it delivered, and the status it ended with
-/// where it failed.
 type Told = (Vec<ts::GenerateResponse>, Option<(tonic::Code, String)>);
 
-/// Send `req` and read the response to its end.
 async fn delivered(client: &TokenSpeedSchedulerClient, req: ts::GenerateRequest) -> Told {
     let ended = |status: tonic::Status| Some((status.code(), status.message().to_string()));
     let mut stream = match client.generate(req).await {
@@ -142,8 +128,6 @@ async fn delivered(client: &TokenSpeedSchedulerClient, req: ts::GenerateRequest)
     (frames, None)
 }
 
-/// The logprobs of each completion the SGLang worker on `port` answers `req`
-/// with.
 async fn scored(
     port: u16,
     req: sg::GenerateRequest,
@@ -164,10 +148,6 @@ async fn scored(
     Ok(completions)
 }
 
-/// One recording and its replay: the engine at `engine` says `answers` to
-/// `asks` through a recorder that writes `lines` lines, and a replay of the
-/// file alone is asked in `order`. Every call reads at the replay what it read
-/// at the recording, which is returned.
 async fn round(
     record: std::path::PathBuf,
     engine: u16,
@@ -223,7 +203,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
     let dir = tempfile::tempdir().expect("temp dir");
     let record = dir.path().join("session.jsonl");
 
-    // The engine: a worker whose queue holds what it says, in the order asked.
     let (_, engine) = start(config(ReplayConfig::default()))
         .await
         .expect("the engine starts");
@@ -244,8 +223,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         .expect("the engine's model info through the recorder");
     let (replay, _) = start(Config {
         model_id: "another-model".to_string(),
-        // The start flag seeds the entry the admin API patches: the
-        // recorded answer stands over it as well.
         supports_vision: Some(true),
         ..config(ReplayConfig {
             script: Some(info_only),
@@ -259,9 +236,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
     assert_eq!(replayed.served_model_name, "record-test");
     assert!(!recorded.supports_vision, "the engine's own answer");
     assert!(!replayed.supports_vision, "the recorded answer stands");
-    // The session left a record file with no line. It is a recording all the
-    // same: a request finds nothing in it and fails, where it would read the
-    // worker's own answer under the engine's model info.
     let missed = match replay
         .generate(request("unrecorded", &[8, 8], false, false, 1))
         .await
@@ -302,7 +276,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
     }))
     .await
     .expect("the recorder starts");
-    // One prompt asked two ways, a request for two choices, and a refusal.
     let asks = [
         request("streamed", &[1, 2, 3], true, true, 1),
         request("whole", &[1, 2, 3], false, false, 1),
@@ -322,8 +295,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         Ok(_) => panic!("the engine refuses a text it cannot encode"),
     };
     assert_eq!(refusal.code(), tonic::Code::FailedPrecondition, "{refusal}");
-    // A refusal whose trailers say what kind of failure it is: a gateway
-    // answers its client by them.
     let undecodable = request("undecodable", &[7], false, false, 1);
     let said_why = |status: &tonic::Status| {
         ["smg-media-code", "smg-media-fault"].map(|name| {
@@ -373,7 +344,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         }
     }
 
-    // The replay: the record file alone, no engine behind it.
     let (replay, _) = start(config(ReplayConfig {
         script: Some(record.clone()),
         ..ReplayConfig::default()
@@ -403,9 +373,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         (fault.code(), fault.message(), said_why(&fault))
     );
 
-    // Two requests of one prompt that differ in one field that shapes the
-    // answer (the stop is trimmed, or kept) are two keys: the one recorded
-    // second reads its own answer when it is asked first.
     let trimmed = request("trimmed", &[8, 8], false, false, 1);
     let mut kept = request("kept", &[8, 8], false, false, 1);
     kept.sampling_params = Some(ts::SamplingParams {
@@ -427,8 +394,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
     .await
     .expect("a recording of the two stops");
 
-    // A stream whose one token was the stop the engine trimmed: an empty
-    // chunk opens the choice and the completion counts the token.
     let opened = round(
         dir.path().join("opened.jsonl"),
         engine,
@@ -454,11 +419,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         .collect();
     assert_eq!(counts, [Some(0), Some(1)], "an empty chunk, then the count");
 
-    // Two equal calls for two choices; the engine fails the first after one
-    // frame of its first choice. The failed call keeps a line for each choice
-    // it asked, so the second call reads its own two; and the failed call
-    // replays the frame it delivered ahead of its status, with the prompt and
-    // the cached tokens that frame stated: no completion came to state them.
     let failed = json!({"code": 13, "message": "the engine failed"});
     let pair = request("pair", &[8, 10], true, false, 2);
     let pairs = round(
@@ -493,8 +453,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
     );
     assert_eq!((pairs[1].0.len(), &pairs[1].1), (4, &None));
 
-    // A prefill-only scoring request on the SGLang wire: the scores of the
-    // token ids it asked are its answer, and the replay hands them back.
     let sglang = |replay: ReplayConfig| Config {
         grpc_wire: SchedulerWire::Sglang,
         ..config(replay)
@@ -563,7 +521,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         [Some(row)]
     );
 
-    // A request the recording does not hold fails with the key it missed.
     let log = Logged::default();
     let logging = log.capture();
     let missed = match replay
@@ -579,8 +536,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         missed.message().contains("not in the record file"),
         "{missed}"
     );
-    // With no line of the prompt to read an ask beside, the worker's error
-    // log line ends at the status's words.
     let lines = log.lines_containing(missed.message());
     let [line] = lines.as_slice() else {
         panic!("one log line of the miss: {lines:?}");
@@ -589,9 +544,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         line.ends_with(missed.message()),
         "a prompt the file does not hold logs no ask: {line}"
     );
-    // A recorded prompt asked another way fails too, and the status says
-    // that the file holds the prompt: the caller compares what it asks with
-    // `recorded.asked` of those lines.
     let mut otherwise = request("otherwise", &[1, 2, 3], false, false, 1);
     otherwise.sampling_params = Some(ts::SamplingParams {
         n: 1,
@@ -612,10 +564,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
             .contains("this prompt is recorded, asked otherwise"),
         "{missed}"
     );
-    // The worker's error log says the status's words and, behind them, what
-    // the request asked, as a record file states it: beside `recorded.asked`
-    // of the prompt's line asked whole it holds one name more, the one this
-    // request set.
     let lines = log.lines_containing(missed.message());
     let [line] = lines.as_slice() else {
         panic!("one log line of the miss: {lines:?}");
@@ -625,7 +573,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         panic!("the log line says what the request asked: {line}");
     };
     let mut asked: serde_json::Value = serde_json::from_str(asked).expect("the ask's text");
-    // The status names the key that ask folds to, and says no ask.
     let keyed = script::Answer::parse(
         &json!({"input_ids": [1, 2, 3], "output_ids": [1], "recorded": {"asked": asked}}),
     )
@@ -652,8 +599,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
         .expect("the prompt's line asked whole");
     assert_eq!(asked, whole["recorded"]["asked"]);
 
-    // The line holds the ask up to a bound: behind a longer one it says how
-    // many bytes it leaves out.
     let mut long = request("long", &[1, 2, 3], false, false, 1);
     long.sampling_params = Some(ts::SamplingParams {
         n: 1,
@@ -691,10 +636,6 @@ async fn a_recorded_engine_replays_frame_for_frame_without_it() {
     );
 }
 
-/// One streamed call of `prompt` through a recording and its replay, where
-/// the engine holds the output (ids 7, 8 and 9) in its completion alone,
-/// behind the chunks of no tokens `cuts` states: what the caller read at
-/// both, as whether each frame is a chunk and the ids it holds.
 async fn completion_alone(
     id: &str,
     prompt: &[u32],
@@ -726,8 +667,6 @@ async fn completion_alone(
         .collect()
 }
 
-/// An engine that answered a streamed call with its completion alone: the
-/// replay streams no chunk ahead of the completion either.
 #[tokio::test]
 async fn a_streamed_call_answered_by_the_completion_alone_replays_with_no_chunk(
 ) -> anyhow::Result<()> {
@@ -736,8 +675,6 @@ async fn a_streamed_call_answered_by_the_completion_alone_replays_with_no_chunk(
     Ok(())
 }
 
-/// A chunk of no tokens ahead of a completion that holds the output: the
-/// replay sends the empty chunk, then the completion with the ids.
 #[tokio::test]
 async fn a_chunk_of_no_tokens_ahead_of_the_output_replays_as_the_engine_sent_it(
 ) -> anyhow::Result<()> {
@@ -746,11 +683,6 @@ async fn a_chunk_of_no_tokens_ahead_of_the_output_replays_as_the_engine_sent_it(
     Ok(())
 }
 
-/// A call of two choices that the engine failed behind the completion of the
-/// first, where that completion states the reason `error` itself, with ids
-/// or with none: the replay sends that completion ahead of the status, to a
-/// call that streams and to one that does not, and none for the choice the
-/// engine left open.
 #[tokio::test]
 async fn a_completion_that_states_error_replays_ahead_of_the_status() -> anyhow::Result<()> {
     use ts::generate_response::Response as Piece;

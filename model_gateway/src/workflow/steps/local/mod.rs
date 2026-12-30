@@ -40,28 +40,8 @@ use crate::{
     workflow::data::{WorkerRemovalWorkflowData, WorkerUpdateWorkflowData},
 };
 
-/// Create a worker removal workflow definition: the worker crate's removal
-/// ([`worker_removal_workflow`]) with this gateway's two steps after it.
-///
-/// DAG structure:
-/// ```text
-///     find_workers_to_remove
-///              │
-///         drain_workers
-///              │
-///     remove_from_worker_registry
-///                  │
-///       +----------+----------+
-///       │                     │
-///       v                     v
-///  remove_from_policy_registry   release_tokenizer
-/// ```
-/// Cache cleanup removes only departed tenants, so surviving workers do not
-/// need the previous full-policy reinitialization pass. The tokenizer release
-/// waits on the registry step alone: it reads the worker registry and the
-/// record of worker-loaded entries, both settled there, and a policy cleanup
-/// that fails or times out must not keep a departed model's tokenizer
-/// resident (a failed step's dependents are never scheduled).
+/// Returns the worker removal workflow: [`worker_removal_workflow`], then removal from the policy
+/// registry and the release of tokenizers no worker serves any more.
 pub fn create_worker_removal_workflow() -> WorkflowDefinition<WorkerRemovalWorkflowData> {
     worker_removal_workflow(RemovalOrder::Registry)
         .add_step(
@@ -83,23 +63,12 @@ pub fn create_worker_removal_workflow() -> WorkflowDefinition<WorkerRemovalWorkf
             )
             .with_timeout(Duration::from_secs(10))
             .with_retry(single_attempt())
-            // On the registry step, not the policy cleanup: the release reads
-            // what that step settled, and a cleanup that fails or times out
-            // must not hold it back (a failed step's dependents never run).
+            // On the registry step, not the policy cleanup: a cleanup that fails or times out must
+            // not hold the release back (a failed step's dependents never run).
             .depends_on(&[REMOVE_FROM_WORKER_REGISTRY_STEP]),
         )
 }
 
-/// Create a worker update workflow definition.
-///
-/// DAG structure:
-/// ```text
-///     find_worker_to_update
-///              │
-///     update_worker_properties
-///              │
-///     update_policies_for_worker
-/// ```
 pub fn create_worker_update_workflow() -> WorkflowDefinition<WorkerUpdateWorkflowData> {
     WorkflowDefinition::new("worker_update", "Update worker properties")
         .add_step(
@@ -148,7 +117,7 @@ pub fn create_worker_update_workflow() -> WorkflowDefinition<WorkerUpdateWorkflo
         )
 }
 
-/// Helper to create initial workflow data for worker removal
+/// Returns the data a removal of the workers at `url` starts from, with nothing found yet.
 pub fn create_worker_removal_workflow_data(
     url: String,
     expected_revisions: Option<std::collections::HashMap<String, Option<u64>>>,
@@ -171,7 +140,7 @@ pub fn create_worker_removal_workflow_data(
     }
 }
 
-/// Helper to create initial workflow data for worker update
+/// Returns the data an update of the workers at `worker_url` starts from, with nothing found yet.
 pub fn create_worker_update_workflow_data(
     worker_url: String,
     update_config: WorkerUpdateRequest,

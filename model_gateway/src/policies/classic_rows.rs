@@ -1,22 +1,7 @@
-//! The recorder of the classic power-of-two outcomes: each row is a pool of
-//! workers, the reports the policy has of them, one request shape and what
-//! the classic policy picked for it. The Grand Central crate replays the
-//! rows through its own decision (`crates/grand_central/tests/classic_rows.rs`).
-//!
-//! This file is an ignored test of the gateway crate, kept beside the code
-//! it runs. It records from the checkout it is built in and writes the sheet
-//! under `CLASSIC_ROWS_OUT`, naming `CLASSIC_ROWS_COMMIT` as the commit it
-//! recorded from. The sheets the Grand Central crate replays are in
-//! `crates/grand_central/tests/classic/sheets`; to record this one again:
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib policies::classic_rows -- --ignored --nocapture
-//! ```
-//!
-//! A sequence row is recorded twenty times from a fresh policy and must
-//! come out the same each time; a drawn row records the count of each
-//! worker over its draws, each draw from a fresh policy.
+//! Records the classic power-of-two outcomes that Grand Central replays
+//! (`crates/grand_central/tests/classic_rows.rs`). Run: `CLASSIC_ROWS_OUT=<dir>
+//! CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib policies::classic_rows -- --ignored
+//! --nocapture`.
 
 use std::{collections::HashMap, fs, path::PathBuf, sync::Arc, thread, time::Duration};
 
@@ -27,9 +12,7 @@ use smg_worker::{identity::basic::Worker, load::state::TestFeed};
 use super::{LoadBalancingPolicy, PowerOfTwoPolicy, SelectWorkerInfo};
 use crate::{config::PowerOfTwoLoadMetric, policies::test_support::make_worker};
 
-/// What a worker's report says: running and waiting requests, the resident
-/// context tokens when the engine counts them, the token-work of its queue,
-/// the tokens per second it drains (`0`: unknown) and its KV-cache usage.
+/// `throughput` is the tokens per second the worker drains, `0` meaning unknown.
 #[derive(Clone, Copy, Serialize)]
 struct Report {
     running: u32,
@@ -40,43 +23,34 @@ struct Report {
     kv_usage_permille: u16,
 }
 
-/// One worker of a row: the requests the router holds on it and its report,
-/// if the policy has one.
 #[derive(Clone, Copy, Serialize)]
 struct WorkerState {
     in_flight: u32,
     report: Option<Report>,
 }
 
-/// One step of a sequence row.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// One decision; the picked worker then holds one more request.
     Pick,
-    /// A new report of every worker (`None`: no report of it), sampled
-    /// after the picks before it.
+    /// `None` means no report of that worker; sampled after the picks before it.
     Report(Vec<Option<Report>>),
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
-    /// The worker each `Pick` step chose, in order.
     Sequence(Vec<usize>),
-    /// How often each worker was chosen over `draws` single decisions.
     Counts { draws: u32, counts: Vec<u32> },
 }
 
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
-    /// The load metric in its command-line spelling.
     metric: &'static str,
     workers: Vec<WorkerState>,
     /// The request's prompt size; `None` is a request of unknown size.
     prompt_tokens: Option<u32>,
-    /// The steps of a sequence row; empty for a drawn row.
     steps: Vec<Step>,
     outcome: Outcome,
 }
@@ -116,7 +90,6 @@ fn loads_of(reports: impl Iterator<Item = Option<Report>>) -> HashMap<String, Wo
         .collect()
 }
 
-/// A fresh policy over a fresh pool in the row's starting state.
 struct Bed {
     policy: PowerOfTwoPolicy,
     feed: TestFeed,
@@ -145,7 +118,6 @@ impl Bed {
         }
     }
 
-    /// One decision and its dispatch: the picked worker holds one more.
     fn pick(&self, prompt: Option<&[u32]>) -> usize {
         let info = SelectWorkerInfo {
             tokens: prompt,
@@ -215,7 +187,6 @@ fn reported(in_flight: u32, running: u32, resident_tokens: u32) -> WorkerState {
     }
 }
 
-/// A worker whose report holds queued requests beside the running ones.
 fn queued(in_flight: u32, running: u32, queued: u32, resident_tokens: u32) -> WorkerState {
     WorkerState {
         in_flight,
@@ -230,7 +201,6 @@ fn queued(in_flight: u32, running: u32, queued: u32, resident_tokens: u32) -> Wo
     }
 }
 
-/// A worker whose report does not count resident tokens.
 fn uncounted(in_flight: u32, running: u32) -> WorkerState {
     WorkerState {
         in_flight,
@@ -245,8 +215,6 @@ fn uncounted(in_flight: u32, running: u32) -> WorkerState {
     }
 }
 
-/// A worker that runs one request, drains 100 tokens a second and reports
-/// `waiting_tokens` of queued token-work: its expected wait is its queue.
 fn queueing(in_flight: u32, waiting_tokens: u32) -> WorkerState {
     WorkerState {
         in_flight,
@@ -261,8 +229,6 @@ fn queueing(in_flight: u32, waiting_tokens: u32) -> WorkerState {
     }
 }
 
-/// A worker whose report runs `running` requests and drains `throughput`
-/// tokens a second (`0`: no rate), with no queue and no KV pressure.
 fn rated(in_flight: u32, running: u32, throughput: u32) -> WorkerState {
     WorkerState {
         in_flight,
@@ -346,7 +312,6 @@ fn rows() -> Vec<Row> {
     released.push(same_reports(&pair));
     released.extend(picks(3));
     let mut rows = vec![
-        // The resident-token form: the least resident work over every worker.
         sequence_row(
             "resident-tokens-alone-the-fewest-tokens-win",
             "resident_tokens:0",
@@ -382,9 +347,8 @@ fn rows() -> Vec<Row> {
             Some(1_000),
             picks(6),
         ),
-        // 8,000 tokens over two running and two queued price the one request
-        // in transit at 2,000: 15,000 against 16,000. Over the running alone
-        // it would be 17,000.
+        // 8,000 tokens over two running and two queued price the one request in transit at 2,000:
+        // 15,000 against 16,000.
         sequence_row(
             "resident-tokens-the-mean-context-counts-the-queued-requests-with-the-running",
             "resident_tokens:1000",
@@ -425,8 +389,6 @@ fn rows() -> Vec<Row> {
             vec![reported(2, 2, 6_000), dark(0)],
             Some(1_000),
         ),
-        // Two reporting peers of different work: the peer an unreported
-        // worker is priced at is the best one.
         drawn_row(
             "resident-tokens-an-idle-worker-with-no-report-ties-with-the-best-of-two-peers",
             "resident_tokens:1000",
@@ -447,9 +409,6 @@ fn rows() -> Vec<Row> {
             vec![reported(2, 2, 6_000), reported(1, 1, 0)],
             Some(1_000),
         ),
-        // A worker whose report read idle while the router holds requests
-        // on it, in each kind of fleet: every engine counts resident
-        // tokens, none does, one does.
         drawn_row(
             "resident-tokens-every-worker-counts-them-and-the-idle-one-takes-the-request",
             "resident_tokens:1000",
@@ -525,8 +484,6 @@ fn rows() -> Vec<Row> {
             Some(1_000),
             picks(3),
         ),
-        // The count forms and the default, on a pool with no report: the
-        // in-flight count decides.
         sequence_row(
             "least-requests-the-fewest-in-flight-over-every-worker",
             "least_requests",
@@ -558,8 +515,6 @@ fn rows() -> Vec<Row> {
             vec![dark(1), dark(1), dark(1), dark(1), dark(1)],
             None,
         ),
-        // The count forms against reports that say otherwise: the count
-        // comes first, the expected wait decides between equal counts.
         sequence_row(
             "expected-wait-the-shorter-queue-beats-fewer-in-flight",
             "expected_wait",
@@ -605,14 +560,9 @@ fn rows() -> Vec<Row> {
     rows
 }
 
-/// The count forms' rows: three pools, each under the three forms that
-/// compare a count or a wait. Every row is drawn.
 fn count_form_rows() -> Vec<Row> {
-    // A holds one request and reports one running at 100 tokens a second; B
-    // holds one and has no report; C holds five and reports five running.
     let fast_peer = || vec![rated(1, 1, 100), dark(1), rated(5, 5, 100_000)];
     let slow_peer = || vec![rated(1, 1, 100), dark(1), rated(5, 5, 100)];
-    // A reports no rate, B reports 100 a second, C holds five and drains fast.
     let no_rate = || vec![rated(1, 1, 0), rated(1, 1, 100), rated(5, 5, 100_000)];
     vec![
         drawn_row(
@@ -692,6 +642,4 @@ fn record_the_classic_power_of_two_rows() {
     println!("{} rows -> {}", sheet.rows.len(), path.display());
 }
 
-/// The least-load policy's rows by its tally of sends, two of them past
-/// the tally's bound, on a sheet of their own.
 mod classic_least_load_rows;

@@ -270,8 +270,6 @@ async fn control_url_without_a_client_is_reported_not_routed() {
     assert!(message.contains("bad CA bundle"), "{message}");
 }
 
-/// The control deadline is applied per request, so it holds even when
-/// the worker's client carries no client-level timeout of its own.
 #[tokio::test]
 async fn control_timeout_is_applied_per_request_on_the_worker_client() {
     let slow_engine = FakeEngine::start(StatusCode::OK, json!({}), 1500).await;
@@ -361,10 +359,6 @@ async fn large_json_bodies_are_truncated_and_flagged() {
     assert!(body["body"].as_str().unwrap().len() <= BODY_CAP);
 }
 
-/// A worker with no control app whose engine connection carries the
-/// calls is driven over it: the route is the call's method, its JSON body
-/// the argument, the control deadline the wait, and the ranks' replies
-/// come back in the route's own shape and status.
 #[tokio::test]
 async fn a_worker_without_a_control_app_is_driven_over_its_engine_connection() {
     let calls = FakeCalls::succeeding(2);
@@ -391,8 +385,6 @@ async fn a_worker_without_a_control_app_is_driven_over_its_engine_connection() {
     );
     assert_eq!(seen[0].2, Duration::from_secs(7));
 
-    // A route without a body is a call without an argument; a rank's
-    // refusal is the route's 400 with the engine's words.
     let refused = FakeCalls::answering(Ok(vec![RankReply {
         success: false,
         message: "a pause is already in progress".to_string(),
@@ -411,7 +403,6 @@ async fn a_worker_without_a_control_app_is_driven_over_its_engine_connection() {
     assert_eq!(body["body"]["message"], "a pause is already in progress");
     assert_eq!(refused.seen()[0].1, None);
 
-    // `{}`, which callers send to bodyless routes, is no argument either.
     let flushed = FakeCalls::succeeding(1);
     let app = router::<()>(state(vec![zmq_worker("z4", flushed.clone())], 7));
     let resp = app
@@ -430,9 +421,6 @@ async fn a_worker_without_a_control_app_is_driven_over_its_engine_connection() {
     );
 }
 
-/// The engine connection carries POST operations named by one route
-/// segment, with an object body; anything else is refused before any call,
-/// and a call that times out or cannot be made maps as an HTTP one does.
 #[tokio::test]
 async fn what_the_engine_connection_cannot_carry_is_refused() {
     let calls = FakeCalls::succeeding(1);
@@ -495,7 +483,6 @@ async fn what_the_engine_connection_cannot_carry_is_refused() {
     }
 }
 
-/// A control app the operator names wins over the engine connection.
 #[tokio::test]
 async fn a_labelled_control_app_wins_over_the_engine_connection() {
     let control_app = FakeEngine::start(StatusCode::OK, json!({"success": true}), 0).await;
@@ -516,9 +503,6 @@ async fn a_labelled_control_app_wins_over_the_engine_connection() {
     assert!(calls.seen().is_empty());
 }
 
-/// When `control_dial_url` is set (e.g. an SNI-pinned backend), discovery
-/// keeps reporting the canonical `control_url` while the proxy dials
-/// `control_dial_url`.
 #[tokio::test]
 async fn control_dial_url_overrides_proxy_target_without_changing_discovery_control_url() {
     let dial_target = FakeEngine::start(StatusCode::OK, json!({"ok": true}), 0).await;

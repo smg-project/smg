@@ -1,10 +1,3 @@
-//! Opt-in: the one-shot decode of real vocabularies against the `tokenizers`
-//! crate's own decode. `SMG_DECODE_PARITY_DIRS` = comma-separated
-//! `<name>=<directory with tokenizer.json>`; per vocabulary, the ids of a
-//! long mixed text (the whole, and windows of it), random id sequences over
-//! the vocabulary (byte tokens, specials and pieces mixed), under both
-//! special-token settings; one line per vocabulary and a total; the test
-//! fails on any difference and does nothing when the variable is unset.
 #![expect(
     clippy::print_stdout,
     reason = "the harness reports per vocabulary on purpose"

@@ -1,10 +1,3 @@
-//! Cases of a document a gateway is given beside its routing settings:
-//! which document is in force, and where the two disagree. The generation
-//! numbers the document and is no part of the comparison. Beside settings
-//! that state a policy, a kind in an otherwise equal document is refused
-//! by name. A given document is compared with the document of many
-//! routers and with a pair mode's two bindings too.
-
 use super::*;
 
 #[test]
@@ -108,9 +101,40 @@ fn a_side_policy_that_says_something_else_is_refused_with_both_values() {
 }
 
 #[test]
+fn a_document_may_state_the_default_lifetime_that_the_flags_leave_out() {
+    // The settings of the first case write no index entry.
+    for (kind, default, max_tree_size) in [
+        (IndexKind::Tree, 86_400, 67_108_864),
+        (IndexKind::Tree, 86_400, 1_000_000),
+        (IndexKind::Hash, 180, 67_108_864),
+    ] {
+        let mut policy = cache_aware(0.4, 32, 1.1, 120, max_tree_size);
+        if let PolicySettings::CacheAware {
+            cache_index,
+            cache_boundaries,
+            ..
+        } = &mut policy
+        {
+            *cache_index = kind;
+            *cache_boundaries = vec![512];
+        }
+        let mut settings = config(policy);
+        let said = settings.policy_document().expect("the flags' document");
+        let mut agrees = |ttl_s| {
+            let mut stated = said.clone();
+            stated.index.entry("*".to_owned()).or_default().ttl_s = Some(ttl_s);
+            settings.policy_spec = Some(stated.clone());
+            settings.policy_document_in_force(&defaults()) == Ok(stated)
+        };
+        assert!(agrees(default), "{kind:?}, {max_tree_size}");
+        assert!(!agrees(default + 1), "{kind:?}, {max_tree_size}");
+    }
+}
+
+#[test]
 fn a_part_one_side_lacks_reads_nothing() {
     let document = edited(preset("round_robin"), |form| {
-        form["bindings"][0]["shadow"] = json!("round_robin");
+        form["bindings"][0]["compare"] = json!("round_robin");
     });
     let mut config = RoutingSettings {
         policy_spec: Some(document),
@@ -119,7 +143,7 @@ fn a_part_one_side_lacks_reads_nothing() {
     assert_eq!(
         config.policy_document_in_force(&defaults()),
         Err(RoutingSettingsError::Disagreement {
-            at: "bindings[0].shadow".to_owned(),
+            at: "bindings[0].compare".to_owned(),
             flags: "nothing".to_owned(),
             document: r#""round_robin""#.to_owned(),
         }),
@@ -160,7 +184,6 @@ fn a_kind_in_an_otherwise_equal_document_is_refused_by_name() {
 fn a_given_document_is_compared_with_the_document_of_many_routers() {
     let given = preset("round_robin");
     for mode in [ModeSettings::Regular, pair_mode(None, None)] {
-        // No routing setting is set: the given document is in force.
         let unset = many_routers(RoutingSettings {
             mode: mode.clone(),
             policy_spec: Some(given.clone()),
@@ -171,8 +194,6 @@ fn a_given_document_is_compared_with_the_document_of_many_routers() {
             Ok(given.clone())
         );
 
-        // A setting that says another document is refused, and one that
-        // says the given document is not.
         let set = many_routers(RoutingSettings {
             mode,
             ..config(PolicySettings::RoundRobin)
@@ -194,11 +215,6 @@ fn a_given_document_is_compared_with_the_document_of_many_routers() {
     }
 }
 
-/// A pair mode of one router says two bindings, so a given document is
-/// compared with both. Beside a stated policy, the pair's own document
-/// is refused at the single request's profile, which it lacks, and the
-/// document of two bindings is in force. Where no routing setting is
-/// set, the pair's own document is in force.
 #[test]
 fn a_given_document_is_compared_with_the_two_bindings_of_a_pair_mode() {
     let stated = round_robin_pairs_under(at_flag_defaults("least_load"));

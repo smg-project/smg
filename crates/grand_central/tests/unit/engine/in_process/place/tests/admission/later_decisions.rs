@@ -1,7 +1,3 @@
-//! After an unsuccessful first decision, `hold_to_rule` restricts later picks to
-//! the places the rule accepts. A held set is reused even if the rule changes its
-//! answer on a pick.
-
 use super::*;
 
 #[test]
@@ -28,8 +24,6 @@ fn the_one_worker_a_rule_takes_in_a_long_list_is_found_by_the_second_decision() 
     assert_eq!(heard.lock().as_slice(), said);
 }
 
-/// Like classic selection, the tried filter yields when no alternative remains.
-/// An overloaded sole candidate triggers the binding's all-vetoed fallback or shed.
 #[test]
 fn the_rules_only_worker_is_placed_though_tried_or_overloaded() {
     let engine = hosted(preset("passthrough"));
@@ -74,7 +68,6 @@ fn the_rules_only_worker_is_placed_though_tried_or_overloaded() {
     assert_eq!(reason, ShedReason::Saturated);
 }
 
-/// Keep each accepted place once in list order, including unready workers.
 #[test]
 fn the_places_a_rule_takes_are_ascending_and_hold_every_later_pick() {
     let engine = hosted(preset("random"));
@@ -107,8 +100,6 @@ fn the_places_a_rule_takes_are_ascending_and_hold_every_later_pick() {
     assert!(placed.len() > 1, "more than one of the rule's workers");
 }
 
-/// Refusal leaves the owner intact for unruled requests. Here sessions offer only the pin,
-/// so refusal triggers a list check. On the ring it takes four refusals, owner included.
 #[test]
 fn a_keyed_request_whose_owner_the_rule_refuses_stays_on_one_worker() {
     for policy in ["manual", "consistent_hashing"] {
@@ -149,8 +140,6 @@ fn a_keyed_request_whose_owner_the_rule_refuses_stays_on_one_worker() {
     }
 }
 
-/// If commit rejects every target, it must release the fresh claim so the worker
-/// that serves the key can become its pin.
 #[test]
 fn a_fresh_key_keeps_no_pin_of_a_worker_its_rule_refused() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
@@ -158,7 +147,7 @@ fn a_fresh_key_keeps_no_pin_of_a_worker_its_rule_refused() {
     let rule = document.rule_mut(0);
     rule.expect("the stock rule").assignment = Assignment::MinLoad;
     let engine = hosted(engine_of(&document));
-    // Four idle workers and a busier one: the first decision names the four.
+    // Four idle workers, a decision's `MAX_TARGETS`, ahead of the busy one.
     let list = pool(5);
     list[4].increment_load();
     let members = PublishedList::new(Arc::clone(&list));
@@ -181,8 +170,6 @@ fn a_fresh_key_keeps_no_pin_of_a_worker_its_rule_refused() {
     assert_eq!(next.id(), busy, "the pin is the worker that served the key");
 }
 
-/// Without a hold ahead, the first decision gets the whole budget. Exhaustion stops
-/// further decisions. A zero budget means no limit and needs no clock.
 #[test]
 fn a_later_decision_is_given_what_the_call_has_left_of_the_budget() {
     let slow = |list: &Arc<[Arc<dyn Worker>]>| {
@@ -234,7 +221,6 @@ fn a_later_decision_is_given_what_the_call_has_left_of_the_budget() {
     );
 }
 
-/// With no alternative the next decision can name the refused worker again.
 #[test]
 fn a_rule_that_changes_its_answer_places_no_request_on_a_refused_pick() {
     let (engine, heard) = in_order(false);
@@ -259,8 +245,6 @@ fn a_rule_that_changes_its_answer_places_no_request_on_a_refused_pick() {
     );
 }
 
-/// Unready picks tell us nothing about the rule. Without a hold, three decisions
-/// of four targets could miss the ready thirteenth worker.
 #[test]
 fn a_call_whose_first_picks_are_not_ready_is_held_to_the_rules_workers() {
     let (engine, heard) = in_order(false);
@@ -304,7 +288,6 @@ fn a_call_whose_first_picks_are_not_ready_is_held_to_the_rules_workers() {
     assert_eq!(heard.lock().as_slice(), three.concat());
 }
 
-/// Give up the rejected lease by name before calling the rule on the list, in case it panics.
 #[test]
 fn a_rule_that_panics_at_the_list_leaves_no_lease_behind() {
     let (engine, heard) = in_order(false);
@@ -327,7 +310,6 @@ fn a_rule_that_panics_at_the_list_leaves_no_lease_behind() {
     assert_eq!(engine.unheard(), 0);
 }
 
-/// Missed targets rule out a plain ask. Later asks reuse the first ask's prompt hashes.
 #[test]
 fn an_ask_is_made_of_what_its_call_handed_on() {
     let engine = preset("cache_aware");

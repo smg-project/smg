@@ -74,7 +74,6 @@ fn test_success_rate() {
     let metrics = McpMetrics::new();
     let tool = QualifiedToolName::new("server", "tool");
 
-    // 3 successful, 1 failed = 75%
     for _ in 0..3 {
         metrics.record_call_start(&tool);
         metrics.record_call_end(&tool, true, 100);

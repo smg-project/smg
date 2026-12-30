@@ -1,7 +1,7 @@
 use std::fmt::Display;
 
 use axum::{
-    http::{HeaderValue, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
 use smg_data_connector::StorageFailure;
+use tracing::{debug, warn};
 
 #[derive(Serialize)]
 struct ErrorResponse<'a> {
@@ -30,6 +31,7 @@ pub const HEADER_X_SMG_ERROR_CODE: &str = "X-SMG-Error-Code";
 pub const POLICY_RATE_LIMIT_CODE: &str = "policy_rate_limit_exceeded";
 pub const HOLD_FULL_CODE: &str = "policy_hold_full";
 pub const HOLD_TIMEOUT_CODE: &str = "policy_hold_timeout";
+pub const WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE: &str = "worker_overload_protection_shed";
 
 /// Policy admission codes stay the same when a refusal block changes the status.
 pub fn is_admission_refusal(code: &str) -> bool {
@@ -39,16 +41,23 @@ pub fn is_admission_refusal(code: &str) -> bool {
     )
 }
 
-/// Gateway-minted error code, carried as a process-local response extension.
-///
-/// Keep metrics independent of client-visible headers: only [`create_error`]
-/// and [`attach_gateway_error_code`] add this extension.
 #[derive(Clone)]
 struct GatewayErrorCode(String);
 
-/// Attach SMG's gateway-minted error metadata (`X-SMG-Error-Code` header and
-/// the process-local `GatewayErrorCode` extension) to a gateway-generated
-/// response without imposing an OpenAI JSON envelope.
+#[derive(Clone, Copy)]
+struct ClientFault;
+
+/// Marks a non-400 error response (such as 424 for an unknown MCP server label) as a client fault.
+pub fn mark_client_fault<B>(response: &mut Response<B>) {
+    response.extensions_mut().insert(ClientFault);
+}
+
+pub fn is_client_fault<B>(response: &Response<B>) -> bool {
+    response.extensions().get::<ClientFault>().is_some()
+}
+
+/// Attach the gateway error code to `response` as a local extension and, when it is a valid header
+/// value, as `X-SMG-Error-Code`.
 pub fn attach_gateway_error_code<B>(response: &mut Response<B>, code: impl Into<String>) {
     let code_str = code.into();
     if let Ok(val) = HeaderValue::from_str(&code_str) {
@@ -97,13 +106,8 @@ pub fn method_not_allowed(code: impl Into<String>, message: impl Into<String>) -
     create_error(StatusCode::METHOD_NOT_ALLOWED, code, message)
 }
 
-/// The answer to a failed history store call. A store that is not available
-/// (a call that exceeded the store's bound, no connection to be had, the
-/// connection gone or timed out, the server shutting down or refusing
-/// connections) is a `503 storage_unavailable`: the client may retry and the
-/// metric label names the dependency. Any other failure (the store's own
-/// refusal, a hook's rejection, a record that cannot be decoded, an invalid
-/// chain) keeps the endpoint's own 500 `code`. `context` opens the message.
+/// Only history store outages or timeouts become a retryable 503 `storage_unavailable`; other
+/// failures keep the endpoint's 500 `code`.
 pub fn storage_failure(
     code: &str,
     context: impl Display,
@@ -140,14 +144,8 @@ pub fn create_error(
     response
 }
 
-/// The `error.type` of the OpenAI-shaped envelope for a status.
-///
-/// The public API's vocabulary, which clients switch on to decide between
-/// fixing the request, re-authenticating, backing off and retrying: a 4xx is
-/// an `invalid_request_error` (the public API files its 404s there too, the
-/// detail in `code`, e.g. `model_not_found`, and its 401s, with the code
-/// `invalid_api_key`), except the two statuses with a word of their own;
-/// every 5xx is a `server_error`.
+/// The OpenAI `error.type` for `status`: `permission_error` for 403, `rate_limit_error` for 429,
+/// `server_error` for 5xx, else `invalid_request_error`.
 pub fn error_type_for_status(status: StatusCode) -> &'static str {
     match status {
         StatusCode::FORBIDDEN => "permission_error",
@@ -165,11 +163,8 @@ pub fn model_not_found(model: &str) -> Response {
     )
 }
 
-/// Error-code metric label for a response.
-///
-/// Reads only the `GatewayErrorCode` extension set by [`create_error`] or
-/// [`attach_gateway_error_code`], never the client-visible `X-SMG-Error-Code`
-/// header.
+/// Never trust the client-visible `X-SMG-Error-Code` header for the metric label; only the
+/// process-local extension counts, else `""`.
 pub fn extract_error_code_from_response<B>(response: &Response<B>) -> &str {
     response
         .extensions()
@@ -191,11 +186,75 @@ static ORG_ID_RE: Lazy<Regex> = Lazy::new(|| {
 static PROJ_ID_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)\s*\bproject proj_\S+").expect("static regex pattern is valid"));
 
-/// Sanitize upstream error response bodies to prevent leaking internal identifiers.
-/// - Strips org-ID patterns (`org-xxx`)
-/// - Strips project-ID patterns (`proj_xxx`)
-/// - Replaces `invalid_image_url` error messages
-/// - Non-JSON bodies pass through unchanged
+/// The error type and code an upstream's error names. Its message may quote the request, so a log
+/// line above DEBUG takes these and never the body.
+pub(crate) fn error_type_and_code(payload: &Value) -> (Option<String>, Option<String>) {
+    const SHOWN: usize = 64;
+    let error = payload.get("error").unwrap_or(payload);
+    let field = |name| match error.get(name)? {
+        Value::String(text) => Some(text.chars().take(SHOWN).collect()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    };
+    (field("type"), field("code"))
+}
+
+/// The request field an upstream's error names, without the path below it, which may hold names the
+/// caller chose.
+fn error_param(payload: &Value) -> Option<&str> {
+    let path = payload
+        .get("error")
+        .unwrap_or(payload)
+        .get("param")?
+        .as_str()?;
+    let field = path.split(['.', '[']).next()?;
+    let is_a_field = (1..=64).contains(&field.len())
+        && field.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    is_a_field.then_some(field)
+}
+
+/// The ID a provider gave the request, for its support: OpenAI's header, then Anthropic's.
+pub(crate) fn upstream_request_id(headers: &HeaderMap) -> Option<&str> {
+    ["x-request-id", "request-id"].iter().find_map(|name| {
+        let id = headers.get(*name)?.to_str().ok()?;
+        (1..=SHOWN_BYTES).contains(&id.len()).then_some(id)
+    })
+}
+
+/// A name or an ID that a model or provider wrote, cut to a length a log line can hold.
+#[cfg(any(feature = "anthropic", feature = "openai"))]
+pub(crate) fn shown(text: &str) -> &str {
+    &text[..text.floor_char_boundary(SHOWN_BYTES)]
+}
+
+const SHOWN_BYTES: usize = 128;
+
+/// The most of an upstream's error body that one DEBUG line holds.
+const DEBUG_BODY_BYTES: usize = 8 * 1024;
+
+pub(crate) fn warn_upstream_error(
+    model: &str,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body: &str,
+) {
+    let payload: Value = serde_json::from_str(body).unwrap_or_default();
+    let (error_type, error_code) = error_type_and_code(&payload);
+    warn!(
+        model = %model,
+        status = %status,
+        error_type,
+        error_code,
+        error_param = error_param(&payload),
+        upstream_request_id = upstream_request_id(headers),
+        body_bytes = body.len(),
+        "Upstream error"
+    );
+    let shown = &body[..body.floor_char_boundary(DEBUG_BODY_BYTES)];
+    debug!(model = %model, body = shown, "Upstream error body");
+}
+
+/// Returns the original body if parsing or reserialization fails.
 pub fn sanitize_error_body(body: &str) -> String {
     let mut json: Value = match serde_json::from_str(body) {
         Ok(v) => v,

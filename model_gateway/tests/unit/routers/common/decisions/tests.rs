@@ -175,11 +175,6 @@ async fn upstream_validation_errors_remain_errors_with_useful_messages() {
     }
 }
 
-/// A worker's own error answer, re-minted under its code (or the
-/// relay's), carries the worker's status as the error counter's reason:
-/// its 500 reads as the engine's internal fault, its 404 as the model
-/// not found, its 400 as the request's own fault, never as the gateway's
-/// own processing.
 #[tokio::test]
 async fn a_relayed_worker_error_names_the_workers_status_reason() {
     use crate::{
@@ -221,9 +216,6 @@ async fn a_relayed_worker_error_names_the_workers_status_reason() {
     }
 }
 
-/// The converted answer stands on the worker's own parts. So a mark the
-/// router left on the worker's answer is still on the converted one,
-/// whether the adapter mapped the answer or refused it as malformed.
 #[tokio::test]
 async fn a_converted_answer_keeps_the_marks_of_the_workers_answer() {
     use crate::routers::common::attempt_ledger::mark_upstream_answer;
@@ -244,9 +236,6 @@ async fn a_converted_answer_keeps_the_marks_of_the_workers_answer() {
     }
 }
 
-/// The gateway's own failed send or body read reaches the adapter as an
-/// error without the worker's answer marker: its code keeps naming the
-/// reason (a transport fault stays one), the status does not take over.
 #[tokio::test]
 async fn a_gateway_own_error_keeps_the_reason_of_its_code() {
     use crate::{

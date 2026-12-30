@@ -1,0 +1,15 @@
+# A random pick over the workers under the load limit of 8 waiting requests.
+apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
+profiles:
+  draw:
+    filter: [healthy, not-overloaded]
+    pick: random
+bindings:
+  - match: { model: "*" }
+    profile: draw
+    admission: worker_load

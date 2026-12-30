@@ -1,10 +1,4 @@
-//! Replay the gateway's minimum-tokens policy through the worker crate's rank cache.
-//! One object represents the whole worker or one pinned rank. The cache books estimated
-//! tokens on the chosen rank. A null pick means it found no rank.
-//!
-//! The engine has no rank option or rank choice after a pick. With separate rank objects
-//! its profile chooses among them. These rows do not test that choice. Routing settings
-//! requesting minimum-tokens rank selection produce no spec (see `refuse_unsupported`).
+//! A null pick means the cache found no rank.
 
 use std::time::Instant;
 
@@ -19,8 +13,6 @@ use super::load_bed::{paused, Bed, Laid, STEP};
 
 pub const POLICY: &str = "minimum_tokens";
 
-/// Token counts per rank. The rank cache reads used cache tokens. Resident tokens count
-/// the context of held requests where reported.
 #[derive(Clone, Copy, Debug, Deserialize)]
 struct Figures {
     used: u32,
@@ -31,13 +23,9 @@ struct Figures {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// Rank order, with `None` for an omitted rank.
     Poll(Vec<Option<Figures>>),
-    /// A poll that failed.
     Failed,
-    /// The worker leaves the ready set and its loads are dropped.
     Evict,
-    /// A request of `cost` estimated tokens asks for a rank.
     Pick { cost: u32 },
 }
 
@@ -49,9 +37,7 @@ struct Outcome {
 #[derive(Debug, Deserialize)]
 struct Row {
     name: String,
-    /// The worker's data-parallel ranks.
     ranks: u16,
-    /// The worker's own rank where it stands for one rank of its engine.
     pinned: Option<u16>,
     steps: Vec<Step>,
     outcome: Outcome,

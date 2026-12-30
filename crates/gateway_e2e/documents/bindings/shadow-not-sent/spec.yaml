@@ -1,0 +1,9 @@
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current: { pick: round-robin }
+bindings:
+  - labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial] }

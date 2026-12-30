@@ -1,7 +1,3 @@
-//! MCP configuration types and utilities.
-//!
-//! Defines configuration structures for MCP servers, transports, proxies, and inventory.
-
 use std::{collections::HashMap, fmt, time::Duration};
 
 pub use rmcp::model::{Prompt, Resource, Tool};
@@ -12,71 +8,49 @@ pub const DEFAULT_CALL_TIMEOUT_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct McpConfig {
-    /// Static MCP servers (loaded at startup)
     pub servers: Vec<McpServerConfig>,
 
-    /// Connection pool settings
     #[serde(default)]
     pub pool: McpPoolConfig,
 
-    /// Global MCP proxy configuration (default for all servers)
-    /// Can be overridden per-server
     #[serde(default)]
     pub proxy: Option<McpProxyConfig>,
 
-    /// Pre-warm these connections at startup
     #[serde(default)]
     pub warmup: Vec<WarmupServer>,
 
-    /// Tool inventory refresh settings
     #[serde(default)]
     pub inventory: InventoryConfig,
 
-    /// Approval policy configuration
-    /// Default: allow all tools
     #[serde(default)]
     pub policy: PolicyConfig,
 }
 
-/// Policy configuration for tool approval decisions.
-///
-/// Evaluation order:
-/// 1. Explicit tool policies (server:tool → decision)
-/// 2. Server policies with trust levels
-/// 3. Default policy (fallback)
+/// Explicit `server:tool` decisions come first. A server-step `deny` is final, as is `allow`
+/// from a `Trusted` server. Annotations, then the global default, decide everything else.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct PolicyConfig {
-    /// Default policy when no other rules match.
-    /// Default: "allow"
     #[serde(default)]
     pub default: PolicyDecisionConfig,
 
-    /// Per-server policies with trust levels.
     #[serde(default)]
     pub servers: HashMap<String, ServerPolicyConfig>,
 
-    /// Explicit per-tool policies (qualified name: "server:tool").
     #[serde(default)]
     pub tools: HashMap<String, PolicyDecisionConfig>,
 }
 
-/// Server-level policy configuration.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ServerPolicyConfig {
-    /// Trust level for this server.
-    /// - trusted: Allow all tools unconditionally
-    /// - standard: Use default policy (default)
-    /// - untrusted: Deny destructive operations
-    /// - sandboxed: Only allow read-only, no external access
     #[serde(default)]
     pub trust_level: TrustLevelConfig,
 
-    /// Default policy for tools on this server.
     #[serde(default)]
     pub default: PolicyDecisionConfig,
 }
 
-/// Trust level for an MCP server.
+/// At the server policy step, `Trusted` allows all tools and `Standard` (the default) uses the
+/// server default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustLevelConfig {
@@ -87,13 +61,11 @@ pub enum TrustLevelConfig {
     Sandboxed,
 }
 
-/// Policy decision configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PolicyDecisionConfig {
     #[default]
     Allow,
     Deny,
-    /// Deny with a specific reason message.
     DenyWithReason(String),
 }
 
@@ -154,62 +126,31 @@ pub struct McpServerConfig {
     #[serde(flatten)]
     pub transport: McpTransport,
 
-    /// Per-server proxy: a mapping here replaces the global proxy for this
-    /// server. A missing field and `null` both inherit the global proxy; to
-    /// keep a server's host off the global proxy, name the host in the
-    /// global proxy's `no_proxy` list.
+    /// A mapping replaces the global proxy. Omission and `null` inherit it.
+    /// To bypass the global proxy for a host, add it to the global `no_proxy` list.
     #[serde(default)]
     pub proxy: Option<McpProxyConfig>,
 
-    /// Whether this server is required for router startup
-    /// - true: Router startup fails if this server cannot be reached
-    /// - false: Log warning but continue (default)
     #[serde(default)]
     pub required: bool,
 
-    /// Tool-level configuration (aliases, response formats, arg mappings)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<HashMap<String, ToolConfig>>,
 
-    /// Built-in tool type this server handles.
-    ///
-    /// When set, requests with `{"type": "web_search_preview"}` (or other built-in types)
-    /// will be routed to this MCP server instead of being passed to the model.
-    ///
-    /// Example:
-    /// ```yaml
-    /// servers:
-    ///   - name: brave
-    ///     protocol: sse
-    ///     url: "https://mcp.brave.com/sse"
-    ///     builtin_type: web_search_preview
-    ///     builtin_tool_name: brave_web_search
-    /// ```
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin_type: Option<BuiltinToolType>,
 
-    /// Which tool on this server to call for the built-in type.
-    ///
-    /// Required when `builtin_type` is set. This is the actual MCP tool name
-    /// to invoke (e.g., "brave_web_search", "execute", "search").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin_tool_name: Option<String>,
 
-    /// Whether tools from this server should be hidden from standard client-visible output.
-    ///
-    /// Limitation: `internal: true` does not currently redact or block live streaming
-    /// Server-Sent Events (SSE) tool events. Internal tool activity may still appear in
-    /// real-time streams until streaming redaction is implemented.
+    /// Hide this server's tools from standard client output. Live SSE tool events are
+    /// neither blocked nor redacted by this flag and may still reveal internal activity.
     #[serde(default)]
     pub internal: bool,
 }
 
 impl McpServerConfig {
-    /// Validate the server configuration.
-    ///
-    /// Returns an error if:
-    /// - `builtin_type` is set but `builtin_tool_name` is not
-    /// - `builtin_tool_name` is set but `builtin_type` is not
+    /// Fails when only one of `builtin_type` and `builtin_tool_name` is set.
     pub fn validate(&self) -> Result<(), ConfigValidationError> {
         match (&self.builtin_type, &self.builtin_tool_name) {
             (Some(_), None) => Err(ConfigValidationError::MissingBuiltinToolName {
@@ -224,14 +165,12 @@ impl McpServerConfig {
     }
 }
 
-/// Configuration validation error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigValidationError {
     /// `builtin_type` is set but `builtin_tool_name` is missing.
     MissingBuiltinToolName { server: String },
     /// `builtin_tool_name` is set but `builtin_type` is missing.
     MissingBuiltinType { server: String, tool_name: String },
-    /// Multiple servers configured for the same `builtin_type`.
     DuplicateBuiltinType {
         builtin_type: BuiltinToolType,
         first_server: String,
@@ -270,30 +209,20 @@ impl fmt::Display for ConfigValidationError {
 
 impl std::error::Error for ConfigValidationError {}
 
-/// Built-in tool types that can be routed to MCP servers.
-///
-/// When a request includes `{"type": "web_search_preview"}`, and an MCP server
-/// is configured with `builtin_type: web_search_preview`, the gateway routes
-/// the tool call to that MCP server instead of passing it to the model.
+/// OpenAI tool types for [`McpServerConfig::builtin_type`], serialized in snake case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuiltinToolType {
-    /// Web search tool (OpenAI: web_search_preview)
     WebSearchPreview,
-    /// Code interpreter tool (OpenAI: code_interpreter)
     CodeInterpreter,
-    /// File search tool (OpenAI: file_search)
     FileSearch,
-    /// Image generation tool (OpenAI: image_generation)
     ImageGeneration,
 }
 
 impl BuiltinToolType {
-    /// Every builtin tool type. The exhaustive `match` makes a new variant
-    /// fail to compile until it is added here, so callers that enumerate all
-    /// builtins (e.g. session builtin classification) cannot silently miss it.
+    /// The exhaustive match makes new variants a compile error here. Add each to the array
+    /// too so session classification sees every type.
     pub fn all() -> [BuiltinToolType; 4] {
-        // The match exists solely for its exhaustiveness check.
         let _exhaustive = |t: BuiltinToolType| match t {
             BuiltinToolType::WebSearchPreview => (),
             BuiltinToolType::CodeInterpreter => (),
@@ -308,7 +237,6 @@ impl BuiltinToolType {
         ]
     }
 
-    /// Get the corresponding response format for this built-in type.
     pub fn response_format(self) -> ResponseFormatConfig {
         match self {
             BuiltinToolType::WebSearchPreview => ResponseFormatConfig::WebSearchCall,
@@ -330,30 +258,21 @@ impl fmt::Display for BuiltinToolType {
     }
 }
 
-/// Configuration for a specific tool on an MCP server.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ToolConfig {
-    /// Optional alias name (e.g., "web_search" for "brave_web_search")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
 
-    /// Response format for transformation.
-    ///
-    /// `None` means "use whatever the surrounding context decides" — for a
-    /// builtin-routed tool that becomes the builtin's hosted format, otherwise
-    /// it falls through to `Passthrough`. `Some(Passthrough)` is an *explicit*
-    /// passthrough request and overrides the builtin default. This distinction
-    /// lets users add an `alias` or `arg_mapping` to a builtin tool without
-    /// silently disabling its hosted-format wire shape.
+    /// `None` keeps the hosted format for built-in routes even with an alias or argument map,
+    /// and uses `Passthrough` otherwise. Explicit `Passthrough` overrides the built-in format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_format: Option<ResponseFormatConfig>,
 
-    /// Argument mapping configuration
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arg_mapping: Option<ArgMappingConfig>,
 }
 
-/// Response format configuration (mirrors ResponseFormat but for config).
+/// How a tool's output reaches the client: unchanged, or as the item of an OpenAI built-in tool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseFormatConfig {
@@ -368,19 +287,18 @@ pub enum ResponseFormatConfig {
 /// Argument mapping configuration for tool aliases.
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct ArgMappingConfig {
-    /// Rename arguments: from -> to
     #[serde(default)]
     pub renames: HashMap<String, String>,
 
-    /// Default values for arguments
     #[serde(default)]
     pub defaults: HashMap<String, serde_json::Value>,
 
-    /// Values that override model-provided arguments
     #[serde(default)]
     pub overrides: HashMap<String, serde_json::Value>,
 }
 
+/// For SSE and Streamable, `token` is the Authorization bearer token.
+/// The pool hashes it with all additional headers, including custom credentials, for the key.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "protocol", rename_all = "lowercase")]
 pub enum McpTransport {
@@ -393,21 +311,15 @@ pub enum McpTransport {
     },
     Sse {
         url: String,
-        /// Bearer token for Authorization header
         #[serde(skip_serializing_if = "Option::is_none")]
         token: Option<String>,
-        /// Additional headers (e.g., X-API-Key, custom auth)
-        /// These affect connection identity and will be hashed for pool keying
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         headers: HashMap<String, String>,
     },
     Streamable {
         url: String,
-        /// Bearer token for Authorization header
         #[serde(skip_serializing_if = "Option::is_none")]
         token: Option<String>,
-        /// Additional headers (e.g., X-API-Key, custom auth)
-        /// These affect connection identity and will be hashed for pool keying
         #[serde(default, skip_serializing_if = "HashMap::is_empty")]
         headers: HashMap<String, String>,
     },
@@ -453,17 +365,12 @@ impl fmt::Debug for McpTransport {
 /// MCP-specific proxy configuration (does NOT affect LLM API traffic)
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct McpProxyConfig {
-    /// HTTP proxy URL (e.g., `http://proxy.internal:8080`)
     pub http: Option<String>,
 
-    /// HTTPS proxy URL
     pub https: Option<String>,
 
-    /// Comma-separated hosts to exclude from proxying
-    /// Example: "localhost,127.0.0.1,*.internal,10.*"
     pub no_proxy: Option<String>,
 
-    /// Custom proxy authentication (if needed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
 
@@ -471,61 +378,46 @@ pub struct McpProxyConfig {
     pub password: Option<String>,
 }
 
-/// Connection pool configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct McpPoolConfig {
-    /// Maximum cached connections per server URL
+    /// Maximum cached connections across the pool (default 100, minimum effective limit 1).
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
 
-    /// Idle timeout before closing connection (seconds)
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout: u64,
 
-    /// Upper bound for a single tool call (seconds).
-    ///
-    /// A call that exceeds it fails with an unknown outcome and is never
-    /// retried, because the server may still have executed it. `0` disables
-    /// the bound.
+    /// Seconds per tool call (default 120, `0` disables the limit). A timed-out call fails
+    /// with an unknown outcome and is never retried because the server may have executed it.
     #[serde(default = "default_call_timeout")]
     pub call_timeout: u64,
 }
 
-/// Tool inventory refresh configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct InventoryConfig {
-    /// Enable automatic tool inventory refresh
     #[serde(default = "default_true")]
     pub enable_refresh: bool,
 
-    /// Tool cache TTL (seconds) - how long tools are considered fresh
     #[serde(default = "default_tool_ttl")]
     pub tool_ttl: u64,
 
-    /// Background refresh interval (seconds) - proactive refresh
     #[serde(default = "default_refresh_interval")]
     pub refresh_interval: u64,
 
-    /// Refresh on tool call failure (try refreshing if tool not found)
     #[serde(default = "default_true")]
     pub refresh_on_error: bool,
 }
 
-/// Pre-warm server connections at startup
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WarmupServer {
-    /// Server URL
     pub url: String,
 
-    /// Server label/name
     pub label: String,
 
-    /// Optional authentication token
     #[serde(skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
 }
 
-// Default value functions
 fn default_max_connections() -> usize {
     100
 }
@@ -550,7 +442,6 @@ fn default_refresh_interval() -> u64 {
     60 // 1 minute
 }
 
-// Default implementations
 impl Default for McpPoolConfig {
     fn default() -> Self {
         Self {
@@ -573,7 +464,7 @@ impl Default for InventoryConfig {
 }
 
 impl McpProxyConfig {
-    /// Load proxy config from standard environment variables
+    /// Reads the proxy from `MCP_HTTP(S)_PROXY` or `HTTP(S)_PROXY`, or `None` when neither is set.
     pub fn from_env() -> Option<Self> {
         let http = std::env::var("MCP_HTTP_PROXY")
             .ok()
@@ -607,29 +498,25 @@ impl McpConfig {
         (self.pool.call_timeout > 0).then(|| Duration::from_secs(self.pool.call_timeout))
     }
 
-    /// The bound of one attempt of a server's recovery cycle: the call bound
-    /// and no less than its default, also where the call bound is disabled.
-    /// A cycle runs on a task no call owns, so an attempt that never answers
-    /// has to end by itself.
+    /// No call owns the recovery task, so each attempt must time out on its own.
+    /// Use the call timeout, floored at its default even when disabled.
     pub(crate) fn reconnect_attempt_timeout(&self) -> Duration {
         Duration::from_secs(self.pool.call_timeout.max(default_call_timeout()))
     }
 
-    /// Load configuration from a YAML file
+    /// Load configuration from a YAML file.
     pub async fn from_file(path: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let content = tokio::fs::read_to_string(path).await?;
         let config: Self = serde_yaml::from_str(&content)?;
         Ok(config)
     }
 
-    /// Load configuration from environment variables (optional)
+    /// Always returns `None`.
     pub fn from_env() -> Option<Self> {
-        // This could be expanded to read from env vars
-        // For now, return None to indicate env config not implemented
         None
     }
 
-    /// Merge with environment-based proxy config
+    /// Takes the proxy from the environment when the configuration sets none.
     pub fn with_env_proxy(mut self) -> Self {
         if self.proxy.is_none() {
             self.proxy = McpProxyConfig::from_env();
@@ -637,19 +524,13 @@ impl McpConfig {
         self
     }
 
-    /// Validate the entire configuration.
-    ///
-    /// Checks:
-    /// - Each server's builtin_type/builtin_tool_name pairing
-    /// - No duplicate builtin_type across servers
+    /// Runs [`McpServerConfig::validate`] and rejects duplicate `builtin_type` values.
     pub fn validate(&self) -> Result<(), ConfigValidationError> {
         let mut builtin_types: HashMap<BuiltinToolType, &str> = HashMap::new();
 
         for server in &self.servers {
-            // Validate individual server config
             server.validate()?;
 
-            // Check for duplicate builtin_type
             if let Some(builtin_type) = &server.builtin_type {
                 if let Some(first_server) = builtin_types.get(builtin_type) {
                     return Err(ConfigValidationError::DuplicateBuiltinType {
@@ -666,9 +547,6 @@ impl McpConfig {
     }
 }
 
-/// Server configurations the crate's tests build: an SSE server with the
-/// defaults every test shares; a test that differs writes its difference as
-/// a struct update over it.
 #[cfg(test)]
 #[path = "../../tests/unit/core/config/test_support.rs"]
 pub(crate) mod test_support;

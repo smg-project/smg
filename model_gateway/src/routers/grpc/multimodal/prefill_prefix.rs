@@ -1,7 +1,5 @@
-//! Content identity for the classic gRPC Prefill token tree.
-
 use super::{MediaBatch, MultimodalIntermediate, PlaceholderRange};
-use crate::policies::PrefillImagePrefix;
+use crate::routers::common::cache_namespace::PrefillImagePrefix;
 
 // Bit 31 is reserved for cache namespaces. Real ids must stay below bit 30
 // before synthetic ids can use it without aliasing the model vocabulary.

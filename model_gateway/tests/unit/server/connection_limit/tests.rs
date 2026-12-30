@@ -11,7 +11,6 @@ use tokio::{
 use super::*;
 use crate::server::{connection_timeouts::ConnectionTimeouts, http_acceptor};
 
-/// How long a test waits for a close, or for a permit to return.
 const WINDOW: Duration = Duration::from_secs(5);
 
 fn test_app() -> Router {
@@ -29,9 +28,6 @@ fn test_app() -> Router {
     )
 }
 
-/// Serves the test app through the production acceptors under
-/// `max_connections` on a loopback port, runs `check` against it and
-/// returns the bound's counters.
 async fn with_server<F, Fut>(max_connections: usize, check: F) -> Arc<ConnectionLimitStats>
 where
     F: FnOnce(SocketAddr, Arc<ConnectionLimitStats>) -> Fut,
@@ -65,7 +61,6 @@ async fn connect(addr: SocketAddr) -> TcpStream {
     TcpStream::connect(addr).await.expect("connect")
 }
 
-/// Sends a keep-alive GET and reads the whole response.
 async fn get_ok(stream: &mut TcpStream) {
     stream
         .write_all(b"GET /ok HTTP/1.1\r\nHost: test\r\n\r\n")
@@ -88,10 +83,6 @@ async fn get_ok(stream: &mut TcpStream) {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
 }
 
-/// Sends a request on a connection the server may already have closed,
-/// then waits up to `within` for the close: the bytes that arrived
-/// before it, or `None` while the connection is still open at the end
-/// of the window. A reset counts as the close it is.
 async fn request_then_closed_within(stream: &mut TcpStream, within: Duration) -> Option<usize> {
     let _ = stream
         .write_all(b"GET /ok HTTP/1.1\r\nHost: test\r\n\r\n")
@@ -109,7 +100,6 @@ async fn request_then_closed_within(stream: &mut TcpStream, within: Duration) ->
     }
 }
 
-/// Waits up to `within` for the bound's open count to reach `open`.
 async fn open_settles_at(stats: &ConnectionLimitStats, open: usize, within: Duration) {
     let deadline = Instant::now() + within;
     while stats.open() != Some(open) {
@@ -131,8 +121,6 @@ async fn a_connection_beyond_the_bound_is_closed_at_once_and_its_slot_returns_wi
         get_ok(&mut second).await;
         assert_eq!(stats.open(), Some(2));
 
-        // The third connection is closed with nothing written on it, the
-        // request it sent unanswered.
         let mut third = connect(addr).await;
         assert_eq!(
             request_then_closed_within(&mut third, WINDOW).await,
@@ -140,11 +128,9 @@ async fn a_connection_beyond_the_bound_is_closed_at_once_and_its_slot_returns_wi
             "the refused connection got bytes, or stayed open"
         );
         assert_eq!(stats.rejected(), 1);
-        // The two within the bound are untouched and still served.
         get_ok(&mut first).await;
         get_ok(&mut second).await;
 
-        // A close returns its permit, and the next connection is served.
         drop(first);
         open_settles_at(&stats, 1, WINDOW).await;
         let mut fourth = connect(addr).await;
@@ -156,10 +142,6 @@ async fn a_connection_beyond_the_bound_is_closed_at_once_and_its_slot_returns_wi
     assert_eq!(stats.max_connections(), Some(2));
 }
 
-/// The WARN is admitted for the first refusal and then once per
-/// [`WARN_INTERVAL`], the refusals in between counted as suppressed on
-/// the next line: the stats' throttle is wired with that limit and
-/// window (its boundaries are the throttle's own tests' business).
 #[test]
 fn a_refusal_is_logged_at_warn_once_per_interval() {
     let stats = ConnectionLimitStats::new(BoundedListener::Data, 1);
@@ -180,9 +162,6 @@ fn a_refusal_is_logged_at_warn_once_per_interval() {
     );
 }
 
-/// A refusal's words name the listener and its flag, per listener, and
-/// the refusing listener comes back from the bound so the closed
-/// connection's error carries the same words.
 #[test]
 fn a_refusal_names_the_listener_and_its_flag() {
     assert_eq!(
@@ -219,10 +198,6 @@ async fn without_a_bound_every_connection_is_served_and_nothing_is_counted() {
     assert_eq!(stats.rejected(), 0);
 }
 
-/// An upgraded connection keeps its permit for as long as the upgraded
-/// stream lives, not only until its service is done: with a bound of
-/// one, a WebSocket holds the bound against a second connection and
-/// releases it when it closes.
 #[tokio::test]
 async fn an_upgraded_connection_holds_its_permit_until_the_stream_closes() {
     let stats = with_server(1, |addr, stats| async move {
@@ -241,8 +216,7 @@ async fn an_upgraded_connection_holds_its_permit_until_the_stream_closes() {
             .expect("the upgrade response did not arrive")
             .expect("read");
         assert_eq!(&head, b"HTTP/1.1 101");
-        // The service of the upgraded connection is done; the stream is
-        // not, and the bound is still held.
+        // Time for the upgrade's service to end; the stream stays open and must keep the bound.
         sleep(Duration::from_millis(200)).await;
         assert_eq!(stats.open(), Some(1));
         let mut second = connect(addr).await;

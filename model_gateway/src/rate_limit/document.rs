@@ -1,27 +1,20 @@
-//! The tenant rate-limit policy as a control-plane document: what a dry run
-//! and an application say about a document against the one in force.
-
 use std::collections::HashMap;
 
 use serde::Serialize;
 
 use super::config::{RateLimitYaml, TenantPolicySpec};
 
-/// The shape of a document.
+/// The tenant and model-rule counts and the default limits of a rate-limit document.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PolicySummary {
-    /// Tenants with a policy of their own.
     pub tenants: usize,
-    /// Model rules over every policy, the default's included.
     pub model_rules: usize,
-    /// The default policy's token budget per minute.
     pub default_tokens_per_minute: u32,
-    /// The default policy's request budget per minute.
     pub default_requests_per_minute: u32,
 }
 
 impl PolicySummary {
-    /// The shape of `document`.
+    /// The summary of `document`.
     pub fn of(document: &RateLimitYaml) -> Self {
         Self {
             tenants: document.tenants.len(),
@@ -40,20 +33,16 @@ impl PolicySummary {
 /// What a document changes against the one in force, by tenant key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PolicyChanges {
-    /// Tenants the document names and the live one does not.
     pub tenants_added: Vec<String>,
-    /// Tenants the live document names and this one does not: they fall to
-    /// the default policy.
+    /// Removed tenants fall to the default policy.
     pub tenants_removed: Vec<String>,
-    /// Tenants both name whose policy differs.
     pub tenants_changed: Vec<String>,
-    /// Whether the default policy differs.
     pub default_changed: bool,
 }
 
 impl PolicyChanges {
-    /// The changes `next` makes against `live`: the added and changed
-    /// tenants in `next`'s order, the removed ones in `live`'s.
+    /// The changes `next` makes against `live`: the added and changed tenants in `next`'s order,
+    /// the removed ones in `live`'s.
     pub fn between(live: &RateLimitYaml, next: &RateLimitYaml) -> Self {
         let before: HashMap<&str, &TenantPolicySpec> = keyed(live).collect();
         let after: HashMap<&str, &TenantPolicySpec> = keyed(next).collect();
@@ -77,7 +66,6 @@ impl PolicyChanges {
     }
 }
 
-/// The tenant policies of `document` by key, in the document's order.
 fn keyed(document: &RateLimitYaml) -> impl Iterator<Item = (&str, &TenantPolicySpec)> {
     document
         .tenants

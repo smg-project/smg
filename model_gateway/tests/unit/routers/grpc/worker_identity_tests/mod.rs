@@ -1,8 +1,3 @@
-//! The gateway's cases over a worker and the gateway's own engine clients: a
-//! ZMQ worker's connect, its probe and its admin calls through the ZMQ client,
-//! the manager's flush over such workers, and a dispatch's booking on the
-//! state a worker's door answers.
-
 mod dispatch_on_the_door;
 
 use std::{
@@ -25,10 +20,6 @@ use crate::routers::grpc::backend_client::{
     backend_client_if_initialized, BackendClient, BasicWorkerBuilder,
 };
 
-/// What the engine declared at its handshake is read through the backend
-/// peek, never through a method of its own: a direct-ZMQ worker whose
-/// engine declared a bootstrap address answers it once the connect landed,
-/// and nothing before (the peek never drives the connect).
 #[tokio::test]
 async fn the_declared_bootstrap_is_read_through_the_backend_peek() {
     use engine_zmq_client::{
@@ -85,14 +76,14 @@ async fn the_declared_bootstrap_is_read_through_the_backend_peek() {
     assert_eq!(backend.declared_bootstrap(), Some(("10.0.0.7", 8998)));
 }
 
-/// A ZMQ client whose engine dies must be evicted by the health probe (the
-/// connection can't reconnect in place — liveness is latched), and the
-/// handshake guard reset so a later probe rebinds the sockets for a
-/// replacement engine. A live client stays cached across probes.
+/// The connection can't reconnect in place because liveness is latched, so the probe evicts a dead
+/// client and resets the handshake guard.
 #[tokio::test]
 async fn zmq_health_check_evicts_a_dead_client_and_resets_the_guard() {
     use engine_zmq_client::{
+        codec::encode_msgpack,
         mock_engine::{connect_to_frontend, default_ready_response},
+        protocol::vllm::output::{EngineCoreOutputs, RequestBatchOutputs},
         EngineId, ENGINE_CORE_DEAD_SENTINEL,
     };
 
@@ -127,16 +118,45 @@ async fn zmq_health_check_evicts_a_dead_client_and_resets_the_guard() {
         .health_config(no_health_check())
         .build();
 
-    // Inject a completed connect and mark the one-shot guard as set.
     let cell = worker.engine_connection.load_full();
     cell.set(Arc::new(BackendClient::Zmq(client)))
         .ok()
         .expect("cell empty");
     worker.zmq_connect_started.store(true, Ordering::SeqCst);
 
-    // A live client stays cached and reports healthy.
     assert!(worker.zmq_health_check());
     assert!(worker.engine_connection.load_full().get().is_some());
+
+    let connection = cell.get().unwrap();
+    assert_eq!(
+        connection
+            .subscribe_load_records()
+            .await
+            .err()
+            .unwrap()
+            .code(),
+        tonic::Code::Unimplemented
+    );
+    let idle = EngineCoreOutputs::RequestBatch(RequestBatchOutputs {
+        scheduler_stats: Some(Default::default()),
+        ..Default::default()
+    });
+    engine
+        .send_output(vec![bytes::Bytes::from(encode_msgpack(&idle).unwrap())])
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(5), async {
+        loop {
+            let report = connection.get_loads().await.unwrap();
+            if let Some(row) = report.loads.first() {
+                assert!(report.sampled_at.is_none() && row.sampled_at.is_none());
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 
     let replacement = BasicWorkerBuilder::new(ep("ts0.ipc"))
         .connection_mode(ConnectionMode::Zmq)
@@ -146,7 +166,6 @@ async fn zmq_health_check_evicts_a_dead_client_and_resets_the_guard() {
     worker.abort_background_tasks();
     assert!(replacement.zmq_health_check());
 
-    // Kill the engine and wait for the dispatcher to latch the client closed.
     engine
         .send_output(vec![bytes::Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
         .await
@@ -171,8 +190,6 @@ async fn zmq_health_check_evicts_a_dead_client_and_resets_the_guard() {
         "client never observed ENGINE_CORE_DEAD"
     );
 
-    // The next probe evicts the dead client and resets the guard so a later
-    // probe re-runs the handshake for a replacement engine.
     assert!(!worker.zmq_health_check());
     assert!(
         worker.engine_connection.load_full().get().is_none(),
@@ -188,8 +205,6 @@ async fn zmq_health_check_evicts_a_dead_client_and_resets_the_guard() {
     );
 }
 
-/// A probe launched on an earlier registry handle can finish after a new
-/// worker's handshake. The registered worker must still start its next one.
 #[tokio::test]
 async fn a_replacement_reconnects_after_a_retired_workers_probe() {
     use engine_zmq_client::{
@@ -254,16 +269,12 @@ async fn a_replacement_reconnects_after_a_retired_workers_probe() {
     .await
     .expect("the registered worker must rebind after its peer evicts");
     assert!(wait_for(|| new.zmq_health_check()).await);
-    // A second probe read the dead cell before eviction and resumes now.
     old.engine_connection.evict(&first_cell);
     let current = new.engine_connection.load_full();
     assert!(!Arc::ptr_eq(&first_cell, &current));
     assert!(Arc::ptr_eq(&current, &old.engine_connection.load_full()));
 }
 
-/// A ZMQ worker's health check is its probe's answer, as the checker reads
-/// it: no client yet fails the check, a live one passes it. The probe's own
-/// cases call the probe.
 #[tokio::test]
 async fn a_zmq_workers_health_check_is_its_probes_answer() {
     use engine_zmq_client::mock_engine::default_ready_response;
@@ -271,8 +282,6 @@ async fn a_zmq_workers_health_check_is_its_probes_answer() {
     let dir = tempfile::tempdir().unwrap();
     let (connected, _engine) =
         zmq_worker_on_a_mock_rank(dir.path(), default_ready_response()).await;
-    // The same address with its check on, and its connect marked as started
-    // so the probe starts no driver of its own.
     let worker = BasicWorkerBuilder::new(connected.url())
         .connection_mode(ConnectionMode::Zmq)
         .build();
@@ -341,7 +350,39 @@ async fn zmq_worker_on_a_mock_rank(
     (worker, engine)
 }
 
-/// The handshake of a rank whose wire carries control calls.
+#[tokio::test]
+async fn a_closed_zmq_client_fails_the_load_stream_resubscription_and_poll() {
+    use engine_zmq_client::{mock_engine::default_ready_response, ENGINE_CORE_DEAD_SENTINEL};
+    use futures::StreamExt;
+    use tonic::Code;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (worker, mut engine) =
+        zmq_worker_on_a_mock_rank(dir.path(), default_ready_response()).await;
+    let client = worker.engine_connection_if_initialized().unwrap();
+    let mut stream = client.subscribe_load_records().await.unwrap();
+    assert!(futures::poll!(stream.next()).is_pending());
+
+    engine
+        .send_output(vec![bytes::Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
+        .await
+        .unwrap();
+    let error = time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .expect("engine shutdown wakes a pending subscriber")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code(), Code::Unavailable);
+    assert_eq!(
+        client.subscribe_load_records().await.err().unwrap().code(),
+        Code::Unavailable
+    );
+    assert_eq!(
+        client.get_loads().await.unwrap_err().code(),
+        Code::Unavailable
+    );
+}
+
 fn control_ready() -> EngineCoreReadyResponse {
     EngineCoreReadyResponse {
         positional_layouts: std::collections::BTreeMap::from([(
@@ -355,8 +396,6 @@ fn control_ready() -> EngineCoreReadyResponse {
     }
 }
 
-/// Answer the one control call a rank receives with `success` and
-/// `message`; the call's method and arguments, for the test to check.
 async fn answer_control_call(
     engine: &mut engine_zmq_client::mock_engine::MockEngine,
     success: bool,
@@ -387,9 +426,6 @@ async fn answer_control_call(
     (method, args)
 }
 
-/// A direct-ZMQ worker whose engine declared no control reply has no
-/// admin call to take: its cache flush and both profiler operations are
-/// refused by name before anything is sent.
 #[tokio::test]
 async fn a_zmq_workers_admin_operations_are_refused_without_the_control_reply() {
     use engine_zmq_client::mock_engine::default_ready_response;
@@ -415,11 +451,6 @@ async fn a_zmq_workers_admin_operations_are_refused_without_the_control_reply() 
     }
 }
 
-/// A direct-ZMQ worker's cache flush and profiler ride its engine's
-/// control wire when the handshake declared the control reply: each
-/// operation is one control call named after it (the flush with its
-/// timeout, the start with its options and a stamped profile id, the stop
-/// with nothing), and the rank's reply is the operation's outcome.
 #[tokio::test]
 async fn a_zmq_workers_admin_operations_ride_its_control_wire() {
     use engine_zmq_client::codec::OpaqueValue;
@@ -473,11 +504,6 @@ async fn a_zmq_workers_admin_operations_ride_its_control_wire() {
     assert!(error.to_string().contains("nothing is running"), "{error}");
 }
 
-/// A fleet-wide cache flush fans out to the direct-ZMQ workers whose
-/// engine wire carries control calls and skips the others, counted apart
-/// so that `total = http + grpc + zmq` holds; a fleet of nothing but
-/// skipped workers answers with the skip named. (Beside the worker rather
-/// than the manager: the injected backend needs the worker's own cell.)
 #[tokio::test]
 async fn a_fleet_flush_skips_the_zmq_workers_without_control_calls_and_counts_them() {
     use engine_zmq_client::mock_engine::default_ready_response;
@@ -542,7 +568,6 @@ fn unattended_zmq_worker(dir: &std::path::Path) -> (BasicWorker, std::path::Path
     (worker, dir.join("ts0.ipc-in.sock"))
 }
 
-/// Poll `cond` until it holds, up to five seconds.
 async fn wait_for(cond: impl Fn() -> bool) -> bool {
     time::timeout(Duration::from_secs(5), async {
         while !cond() {
@@ -553,9 +578,8 @@ async fn wait_for(cond: impl Fn() -> bool) -> bool {
     .is_ok()
 }
 
-/// The ZMQ handshake can run as long as a model load, so acquisition on a
-/// request or load-monitor path must hand it to the background driver and
-/// fail fast instead of awaiting it inline.
+/// The ZMQ handshake can run as long as a model load, so acquisition must hand it to the background
+/// driver and fail fast instead of awaiting it inline.
 #[tokio::test]
 async fn zmq_get_backend_client_hands_the_handshake_to_the_background_driver() {
     let base = tempfile::tempdir().unwrap();
@@ -600,10 +624,8 @@ async fn zmq_get_backend_client_hands_the_handshake_to_the_background_driver() {
     worker.abort_background_tasks();
 }
 
-/// The driver holds the ipc data-plane and TCP handshake binds until it
-/// lands, so worker removal/replacement must abort it — otherwise a
-/// same-URL re-registration collides with an orphan for up to the connect
-/// timeout.
+/// The driver holds the ipc data-plane and TCP handshake binds until it lands, so worker removal or
+/// replacement must abort it, or a same-URL re-registration collides with an orphan.
 #[tokio::test]
 async fn abort_background_tasks_cancels_the_zmq_handshake_driver() {
     let base = tempfile::tempdir().unwrap();

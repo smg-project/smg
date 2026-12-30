@@ -1,12 +1,3 @@
-//! Opt-in parity of a tokenizer built from a checkpoint's `vocab.json` +
-//! `merges.txt` (no `tokenizer.json`) with the reference ids the Python
-//! `transformers` tokenizer gives on the same files.
-//!
-//! Run with `VOCAB_MERGES_PARITY=<dir>=<cases.jsonl>[,<dir>=<cases.jsonl>...]`
-//! and `--ignored`: each `dir` holds the checkpoint's tokenizer files and each
-//! cases file has one JSON object per line with `text` and `ids`, the ids
-//! `AutoTokenizer` on `dir` encodes `text` to with `add_special_tokens=False`.
-
 use std::{
     fs::File,
     io::{BufRead, BufReader},

@@ -1,14 +1,8 @@
-//! The priority scheduler's caps are read once, by a start's check of its
-//! spec (`AppContextBuilder::spec_checked`). The maker of later specs and
-//! the watch of the spec's file take them from there and read no file.
-
 use std::{collections::BTreeMap, path::Path};
 
 use super::*;
 use crate::config::PolicyConfig;
 
-/// A gateway under Grand Central whose scheduler file caps `auth:acme` at
-/// `bulk`, by a rotation so that its settings differ from the defaults'.
 fn capping(file: &Path) -> RouterConfig {
     let text = "tenant_policies:\n  \"auth:acme\":\n    max_class: bulk\n";
     std::fs::write(file, text).expect("the file's text");
@@ -20,8 +14,6 @@ fn capping(file: &Path) -> RouterConfig {
     }
 }
 
-/// A spec a worker's label rebuilds holds the caps the start read, though
-/// the scheduler's file is gone since.
 #[test]
 fn a_spec_rebuilt_after_the_start_holds_the_caps_the_start_read() {
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -37,9 +29,6 @@ fn a_spec_rebuilt_after_the_start_holds_the_caps_the_start_read() {
     assert_eq!(rebuilt.tenants["auth:acme"].max_priority, Some(-100));
 }
 
-/// An edit of a watched spec file is checked with the caps the start read:
-/// the spec this configuration printed is taken again once the scheduler's
-/// file is gone.
 #[test]
 fn an_edit_is_checked_with_the_caps_the_start_read() {
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -57,8 +46,6 @@ fn an_edit_is_checked_with_the_caps_the_start_read() {
     assert_eq!(document.tenants["auth:acme"].max_priority, Some(-100));
 }
 
-/// A spec this configuration printed is taken back at the start, though the
-/// scheduler's file holds a tenant key that no request can reach.
 #[test]
 fn a_printed_spec_is_taken_back_beside_a_key_no_request_reaches() {
     let dir = tempfile::tempdir().expect("a temporary directory");

@@ -8,11 +8,14 @@ keeps one GitHub issue per active check under the ``ci-node-health`` label. Slac
 the GitHub Slack app subscribed to that label, so the only notifications are
 "issue opened" and "issue closed".
 
-Runs on the in-cluster ``k8s-runner-cpu`` runner, which reaches Prometheus over
-its ClusterIP without auth. Needs no kubeconfig and no secret beyond GITHUB_TOKEN.
+The GitHub queue and runner-status scope runs on a GitHub-hosted runner so it
+keeps alerting during self-hosted runner outages; the Prometheus scope runs on
+the in-cluster CPU runner set to reach Prometheus over its ClusterIP without
+auth. Needs no kubeconfig and no secret beyond GITHUB_TOKEN.
 
 Usage:
-    ci_node_health.py [--dry-run] [--prom-url URL] [--repo OWNER/NAME]
+    ci_node_health.py [--dry-run] [--scope {all,github-and-runners,prometheus}]
+                      [--prom-url URL] [--repo OWNER/NAME]
 
 Environment:
     GITHUB_TOKEN         required to write issues (reads work without it)
@@ -26,6 +29,7 @@ Environment:
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import statistics
@@ -36,11 +40,19 @@ import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 ISSUE_LABEL = "ci-node-health"
-H100_LABELS = ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100")
-RUNNER_POOLS = (*H100_LABELS, "k8s-runner-cpu")
+REPOSITORY_H100_LABELS = ("1-gpu-h100", "2-gpu-h100", "4-gpu-h100")
+ORGANIZATION_H100_LABELS = tuple(f"smg-org-{label}" for label in REPOSITORY_H100_LABELS)
+H100_LABELS = (*REPOSITORY_H100_LABELS, *ORGANIZATION_H100_LABELS)
+REPOSITORY_RUNNER_POOLS = (*REPOSITORY_H100_LABELS, "k8s-runner-cpu", "k8s-runner-review")
+# Organization pools can serve other repositories, so they report counts without examples.
+ORGANIZATION_RUNNER_POOLS = (*ORGANIZATION_H100_LABELS, "smg-org-ci-cpu", "smg-org-review")
+RUNNER_POOLS = (*REPOSITORY_RUNNER_POOLS, *ORGANIZATION_RUNNER_POOLS)
 RUNNER_FAILURE_CHECKS = {"runner_failed", "runner_monitor_blind"}
+GITHUB_CHECK_KEYS: frozenset[str] = frozenset({"runner_starved", "queue_wait", "stale_queued_runs"})
+SCOPES = ("all", "github-and-runners", "prometheus")
 CLOSE_AFTER = timedelta(minutes=90)
 COMMENT_EVERY = timedelta(hours=24)
 EVENT_REOPEN_GRACE = timedelta(hours=1)  # the gpu_xid lookback window
@@ -163,6 +175,18 @@ CHECKS: dict[str, Check] = {
             "`kubectl -n monitoring get pods | grep prometheus`. The monitor recovers on its own.",
         ),
         Check(
+            "node_discovery_gap",
+            "WARN",
+            "H100 node left 8-GPU discovery",
+            "An H100 node with an open state alert disappeared from 8-GPU discovery (for example "
+            "it now exposes fewer than 8 GPUs or was replaced). Its open issues are held open "
+            "because the monitor cannot confirm they cleared.",
+            "Check `kubectl get node <node>` and its GPU capacity. If the node was removed or "
+            "replaced, close the held issues named in the Detail column (not this gap issue) "
+            "only once every node listed in each held issue is resolved or retired; this gap "
+            "issue then closes on its own.",
+        ),
+        Check(
             "node_cordoned",
             "WARN",
             "H100 node cordoned",
@@ -229,11 +253,16 @@ class Prom:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 payload = json.load(resp)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise PromError(f"prometheus query failed: {exc}") from exc
-        if payload.get("status") != "success":
-            raise PromError(f"prometheus error: {payload.get('error', payload)}")
-        return payload["data"]["result"]
+        if not isinstance(payload, dict) or payload.get("status") != "success":
+            err = payload.get("error", payload) if isinstance(payload, dict) else payload
+            raise PromError(f"prometheus error: {err}")
+        data_block = payload.get("data")
+        result = data_block.get("result") if isinstance(data_block, dict) else None
+        if not isinstance(result, list):
+            raise PromError(f"prometheus error: malformed result in {payload}")
+        return result
 
 
 def node_of(metric: dict) -> str:
@@ -316,22 +345,41 @@ PROM_CHECKS: tuple[PromCheck, ...] = (
 )
 
 
+PROM_CHECK_KEYS: frozenset[str] = frozenset(pc.check.key for pc in PROM_CHECKS)
+PROM_SCOPE_CHECK_KEYS: frozenset[str] = PROM_CHECK_KEYS | {"monitor_blind", "node_discovery_gap"}
+
+
 def h100_nodes(prom: Prom) -> set[str]:
     """Nodes that expose 8 GPUs, which is the H100 shape in this cluster."""
-    return {node_of(s["metric"]) for s in prom.query(H100_NODES_QUERY)}
+    nodes = {node for s in prom.query(H100_NODES_QUERY) if (node := node_of(s["metric"]))}
+    if not nodes:
+        raise PromError("node discovery returned no H100 nodes")
+    return nodes
 
 
-def prom_findings(prom: Prom, nodes: set[str]) -> list[Finding]:
-    """Run every PromQL check and keep the samples that belong to H100 nodes."""
+def _query_prom_samples(prom: Prom) -> list[tuple[PromCheck, list[dict]]]:
+    """Run every PromQL check and retain raw result vectors until node filtering."""
+    return [(pc, prom.query(pc.promql)) for pc in PROM_CHECKS]
+
+
+def _filter_prom_findings(
+    raw: list[tuple[PromCheck, list[dict]]], nodes: set[str]
+) -> list[Finding]:
+    """Keep samples that belong to ``nodes`` and convert them into findings."""
     findings: list[Finding] = []
-    for pc in PROM_CHECKS:
-        for sample in prom.query(pc.promql):
+    for pc, samples in raw:
+        for sample in samples:
             node = node_of(sample["metric"])
             if node not in nodes:
                 continue
             value = float(sample["value"][1])
             findings.append(Finding(pc.check, node, pc.detail(sample["metric"], value)))
     return findings
+
+
+def prom_findings(prom: Prom, nodes: set[str]) -> list[Finding]:
+    """Run every PromQL check and keep the samples that belong to H100 nodes."""
+    return _filter_prom_findings(_query_prom_samples(prom), nodes)
 
 
 # --- runner status supplied by the read-only cluster trigger -----------------
@@ -347,15 +395,16 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
             raise ValueError("snapshot must be an object")
         if data.get("error"):
             raise ValueError(str(data["error"])[:200])
+        # Snapshots run in collection order (job concurrency group), so age is the only check.
         checked_at = datetime.fromisoformat(data["checked_at"])
         if checked_at.tzinfo is None or not -timedelta(minutes=5) <= now - checked_at <= timedelta(
             hours=2
         ):
             raise ValueError("runner snapshot is stale or has an invalid timestamp")
         pools = data["pools"]
-        if not isinstance(pools, list) or len(pools) != len(RUNNER_POOLS):
-            raise ValueError("runner snapshot must cover all repository pools")
-        if {p["name"] for p in pools} != set(RUNNER_POOLS):
+        if not isinstance(pools, list):
+            raise ValueError("runner snapshot pools must be a list")
+        if sorted(p["name"] for p in pools) != sorted(RUNNER_POOLS):
             raise ValueError("runner snapshot contains missing, duplicate, or unknown pools")
         findings = []
         for pool in pools:
@@ -363,7 +412,13 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
             if type(count) is not int or count < 0:
                 raise ValueError("failed runner count must be a nonnegative integer")
             examples = pool["examples"]
-            if not isinstance(examples, list) or len(examples) > 3 or (count and not examples):
+            shared = pool["name"] in ORGANIZATION_RUNNER_POOLS
+            if (
+                not isinstance(examples, list)
+                or len(examples) > 3
+                or (shared and examples)
+                or (count and not shared and not examples)
+            ):
                 raise ValueError("runner error examples are missing or invalid")
             details = []
             for example in examples:
@@ -378,7 +433,7 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
                     Finding(
                         CHECKS["runner_failed"],
                         pool["name"],
-                        f"{count} Failed runner(s) occupy pool slots; " + "; ".join(details),
+                        "; ".join([f"{count} Failed runner(s) occupy pool slots", *details]),
                     )
                 )
         return findings, RUNNER_FAILURE_CHECKS.copy()
@@ -391,8 +446,31 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
 # --- GitHub ------------------------------------------------------------------
 
 
+ERROR_BODY_LIMIT = 200
+
+
 class GitHubError(RuntimeError):
     """The GitHub API was unreachable or returned an error."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _read_error_body(exc: urllib.error.HTTPError, limit: int = ERROR_BODY_LIMIT) -> bytes:
+    """Read at most ``limit`` bytes of an HTTP error body without propagating read errors."""
+    try:
+        raw = exc.read(limit)
+    except (OSError, ValueError, http.client.HTTPException) as read_exc:
+        return f"<unreadable error body: {read_exc}>".encode()[:limit]
+    finally:
+        try:
+            exc.close()
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+    if isinstance(raw, bytes):
+        return raw[:limit]
+    return str(raw).encode()[:limit]
 
 
 class GitHub:
@@ -403,7 +481,15 @@ class GitHub:
         self.token = token
         self.timeout = timeout
 
-    def _request(self, method: str, path: str, params: dict | None, body: dict | None):
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: dict | None,
+        body: dict | None,
+        *,
+        parse_response: bool = True,
+    ) -> Any:
         url = f"{self.base}/{path}"
         if params:
             url += "?" + urllib.parse.urlencode(params)
@@ -419,23 +505,26 @@ class GitHub:
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return json.load(resp)
+                return json.load(resp) if parse_response else None
         except urllib.error.HTTPError as exc:
-            raise GitHubError(f"{method} {path} -> {exc.code}: {exc.read()[:200]!r}") from exc
-        except (OSError, ValueError) as exc:
+            snippet = _read_error_body(exc)
+            raise GitHubError(
+                f"{method} {path} -> {exc.code}: {snippet!r}", status=exc.code
+            ) from exc
+        except (OSError, ValueError, http.client.HTTPException) as exc:
             raise GitHubError(f"{method} {path} failed: {exc}") from exc
 
-    def get(self, path: str, params: dict | None = None):
+    def get(self, path: str, params: dict | None = None) -> Any:
         """GET a repository-relative path."""
         return self._request("GET", path, params, None)
 
-    def post(self, path: str, body: dict):
+    def post(self, path: str, body: dict) -> None:
         """POST a JSON body to a repository-relative path."""
-        return self._request("POST", path, None, body)
+        self._request("POST", path, None, body, parse_response=False)
 
-    def patch(self, path: str, body: dict):
+    def patch(self, path: str, body: dict) -> None:
         """PATCH a JSON body to a repository-relative path."""
-        return self._request("PATCH", path, None, body)
+        self._request("PATCH", path, None, body, parse_response=False)
 
     def paginate(
         self, path: str, key: str | None, params: dict | None = None, max_pages: int = 3
@@ -692,15 +781,20 @@ def plan_ops(
     docs_url: str = "",
     evaluated: set[str] | None = None,
     recently_closed: dict[str, dict[str, datetime]] | None = None,
+    evaluated_nodes: set[str] | None = None,
 ) -> list[Op]:
     """Diff active findings against open issues and return the issue operations.
 
     ``evaluated`` lists the check keys that actually ran this time; issues for
     other keys are left alone rather than closed (a Prometheus outage must not
-    "resolve" a disk-full issue). ``recently_closed`` maps a check key to the
-    scopes of its closed issues and when each was closed; an event finding for
-    a scope closed less than EVENT_REOPEN_GRACE ago is not recreated, since the
-    lookback still sees the same event. A new scope always opens an issue.
+    "resolve" a disk-full issue). ``evaluated_nodes`` lists the H100 nodes that
+    discovery returned for Prometheus checks; any open Prometheus issue whose
+    tracked nodes are not all in ``evaluated_nodes`` is preserved instead of
+    closed, and omitted nodes stay on active updates. ``recently_closed`` maps
+    a check key to the scopes of its closed issues and when each was closed; an
+    event finding for a scope closed less than EVENT_REOPEN_GRACE ago is not
+    recreated, since the lookback still sees the same event. A new scope always
+    opens an issue.
     """
     ops: list[Op] = []
     by_key = {s.key: s for s in open_states}
@@ -732,7 +826,23 @@ def plan_ops(
             )
             continue
         state.last_seen = now
-        state.nodes = {scope: state.nodes.get(scope, now) for scope in _scopes(findings)}
+        current_scopes = set(_scopes(findings))
+        carried_scopes: list[str] = []
+        carried_detail = ""
+        if check.event:
+            carried_scopes = sorted(s for s in state.nodes if s not in current_scopes)
+            carried_detail = "earlier event (unacknowledged)"
+        elif key in PROM_CHECK_KEYS and evaluated_nodes is not None:
+            carried_scopes = sorted(
+                s for s in state.nodes if s not in evaluated_nodes and s not in current_scopes
+            )
+            carried_detail = "not evaluated (omitted from H100 node discovery)"
+        all_scopes = sorted(current_scopes | set(carried_scopes))
+        state.nodes = {scope: state.nodes.get(scope, now) for scope in all_scopes}
+        rendered_findings = [
+            *findings,
+            *(Finding(check, scope, carried_detail) for scope in carried_scopes),
+        ]
         comment = check.event and (
             state.last_comment is None or now - state.last_comment >= COMMENT_EVERY
         )
@@ -743,8 +853,8 @@ def plan_ops(
                 "update",
                 state.number,
                 key,
-                render_title(check, findings),
-                render_body(check, findings, state, now, run_url, docs_url),
+                render_title(check, rendered_findings),
+                render_body(check, rendered_findings, state, now, run_url, docs_url),
             )
         )
         if comment:
@@ -765,6 +875,12 @@ def plan_ops(
             continue
         if evaluated is not None and state.key not in evaluated:
             continue
+        if (
+            evaluated_nodes is not None
+            and state.key in PROM_CHECK_KEYS
+            and (not evaluated_nodes or not set(state.nodes).issubset(evaluated_nodes))
+        ):
+            continue
         if now - state.last_seen >= CLOSE_AFTER:
             body = (
                 f"Resolved: clear for two consecutive runs as of {_fmt(now)} "
@@ -778,23 +894,39 @@ def plan_ops(
 
 def apply_ops(gh: GitHub, ops: list[Op], dry_run: bool) -> None:
     """Perform (or, in dry-run mode, print) the planned issue operations."""
+    errors: list[str] = []
+    failed_updates: set[int] = set()
     for op in ops:
         label = f"{op.kind} #{op.number}" if op.number else op.kind
         mode = "dry-run" if dry_run else "apply"
+        if not dry_run and op.kind == "comment" and op.number in failed_updates:
+            print(f"::warning::{label} {op.key}: skipped because its issue update failed")
+            continue
         print(f"[{mode}] {label} {op.key}: {op.title or op.body[:80]!r}")
         if dry_run:
             continue
-        if op.kind == "create":
-            gh.post("issues", {"title": op.title, "body": op.body, "labels": [ISSUE_LABEL]})
-        elif op.kind == "update":
-            gh.patch(f"issues/{op.number}", {"title": op.title, "body": op.body})
-        elif op.kind == "comment":
-            gh.post(f"issues/{op.number}/comments", {"body": op.body})
-        elif op.kind == "close":
-            gh.patch(
-                f"issues/{op.number}",
-                {"body": op.body, "state": "closed", "state_reason": "completed"},
-            )
+        try:
+            if op.kind == "create":
+                gh.post("issues", {"title": op.title, "body": op.body, "labels": [ISSUE_LABEL]})
+            elif op.kind == "update":
+                gh.patch(f"issues/{op.number}", {"title": op.title, "body": op.body})
+            elif op.kind == "comment":
+                gh.post(f"issues/{op.number}/comments", {"body": op.body})
+            elif op.kind == "close":
+                gh.patch(
+                    f"issues/{op.number}",
+                    {"body": op.body, "state": "closed", "state_reason": "completed"},
+                )
+        except GitHubError as exc:
+            if op.kind == "update" and op.number is not None:
+                failed_updates.add(op.number)
+            msg = f"{label} {op.key}: {exc}"
+            print(f"::error::{msg}")
+            errors.append(msg)
+    if errors:
+        raise GitHubError(
+            f"{len(errors)} of {len(ops)} issue operation(s) failed: {'; '.join(errors)}"
+        )
 
 
 def ensure_label(gh: GitHub, dry_run: bool) -> None:
@@ -811,7 +943,7 @@ def ensure_label(gh: GitHub, dry_run: bool) -> None:
             },
         )
     except GitHubError as exc:
-        if "422" not in str(exc):
+        if exc.status != 422:
             raise
 
 
@@ -877,15 +1009,25 @@ FLEET_QUERIES: dict[str, str] = {
 }
 
 
-def fleet_rows(prom: Prom, nodes: set[str]) -> list[dict]:
-    """One summary row per H100 node; missing metrics stay None."""
+def _query_fleet_samples(prom: Prom) -> dict[str, list[dict]]:
+    """Run every fleet-summary query and retain raw result vectors until node filtering."""
+    return {column: prom.query(promql) for column, promql in FLEET_QUERIES.items()}
+
+
+def _build_fleet_rows(raw: dict[str, list[dict]], nodes: set[str]) -> list[dict]:
+    """One summary row per node in ``nodes``; missing metrics stay None."""
     rows = {node: {"node": node, **{k: None for k in FLEET_QUERIES}} for node in sorted(nodes)}
-    for column, promql in FLEET_QUERIES.items():
-        for sample in prom.query(promql):
+    for column, samples in raw.items():
+        for sample in samples:
             node = node_of(sample["metric"])
             if node in rows:
                 rows[node][column] = float(sample["value"][1])
     return list(rows.values())
+
+
+def fleet_rows(prom: Prom, nodes: set[str]) -> list[dict]:
+    """One summary row per H100 node; missing metrics stay None."""
+    return _build_fleet_rows(_query_fleet_samples(prom), nodes)
 
 
 def _cell(value: float | None, fmt: str = "{:.0f}") -> str:
@@ -905,37 +1047,50 @@ def _p95(values: list[float]) -> float:
 
 
 def render_summary(
-    rows: list[dict], stats: QueueStats, findings: list[Finding], now: datetime
+    rows: list[dict] | None,
+    stats: QueueStats | None,
+    findings: list[Finding],
+    now: datetime,
+    *,
+    scope: str = "all",
 ) -> str:
     """Markdown for the job summary: fleet table, queue numbers, active findings."""
-    lines = [
-        f"## H100 CI node health · {_fmt(now)}",
-        "",
-        "| Node | Ready | Cordoned | GPUs | NPD true | NPD unknown | root | /raid | "
-        "runner pods | XID 24h | OOM 24h |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
-    ]
-    for r in rows:
-        lines.append(
-            f"| {r['node']} | {'yes' if r['ready'] else 'NO'} | {'yes' if r['cordoned'] else '-'} | "
-            f"{_cell(r['gpus'])} | {_cell(r['npd_true'])} | {_cell(r['npd_unknown'])} | "
-            f"{_pct(r['root_pct'])} | {_pct(r['raid_pct'])} | {_cell(r['runner_pods'])} | "
-            f"{_cell(r['xid_24h'])} | {_cell(r['oom_24h'])} |"
-        )
-    lines.append("")
-    if stats.waits_min:
-        lines.append(
-            f"Runner queue wait, last 2h ({len(stats.waits_min)} H100 jobs): "
-            f"p50 {statistics.median(stats.waits_min):.0f} min, "
-            f"p95 {_p95(stats.waits_min):.0f} min. Queued now: {stats.queued_h100}."
-        )
-    else:
-        lines.append(f"No H100 jobs started in the last 2h. Queued now: {stats.queued_h100}.")
-    lines.append(
-        f"Wait statistics from {stats.sampled_runs} recent runs (cap {MAX_RECENT_RUNS}); "
-        f"{stats.active_runs} queued or in-progress runs scanned for starvation."
+    heading = (
+        f"## H100 CI node health ({scope}) · {_fmt(now)}"
+        if scope != "all"
+        else f"## H100 CI node health · {_fmt(now)}"
     )
-    lines.append("")
+    lines = [heading, ""]
+    if rows is not None:
+        lines.extend(
+            [
+                "| Node | Ready | Cordoned | GPUs | NPD true | NPD unknown | root | /raid | "
+                "runner pods | XID 24h | OOM 24h |",
+                "|---|---|---|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for r in rows:
+            lines.append(
+                f"| {r['node']} | {'yes' if r['ready'] else 'NO'} | {'yes' if r['cordoned'] else '-'} | "
+                f"{_cell(r['gpus'])} | {_cell(r['npd_true'])} | {_cell(r['npd_unknown'])} | "
+                f"{_pct(r['root_pct'])} | {_pct(r['raid_pct'])} | {_cell(r['runner_pods'])} | "
+                f"{_cell(r['xid_24h'])} | {_cell(r['oom_24h'])} |"
+            )
+        lines.append("")
+    if stats is not None:
+        if stats.waits_min:
+            lines.append(
+                f"Runner queue wait, last 2h ({len(stats.waits_min)} H100 jobs): "
+                f"p50 {statistics.median(stats.waits_min):.0f} min, "
+                f"p95 {_p95(stats.waits_min):.0f} min. Queued now: {stats.queued_h100}."
+            )
+        else:
+            lines.append(f"No H100 jobs started in the last 2h. Queued now: {stats.queued_h100}.")
+        lines.append(
+            f"Wait statistics from {stats.sampled_runs} recent runs (cap {MAX_RECENT_RUNS}); "
+            f"{stats.active_runs} queued or in-progress runs scanned for starvation."
+        )
+        lines.append("")
     if findings:
         lines.append("### Active findings")
         for f in sorted(findings, key=lambda f: (f.check.severity, f.check.key, f.scope)):
@@ -971,60 +1126,123 @@ def _write_summary(text: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run every check once and reconcile the issues. Exit 1 if Prometheus was down, 2 on GitHub errors."""
+    """Run checks for the selected scope and reconcile issues.
+
+    Exit 1 on Prometheus/gap/runner errors, 2 on GitHub errors.
+    """
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--dry-run", action="store_true", help="print issue ops, write nothing")
+    parser.add_argument(
+        "--scope",
+        choices=SCOPES,
+        default="all",
+        help="checks to evaluate: all, github-and-runners, or prometheus (default: all)",
+    )
     parser.add_argument("--prom-url", default=os.environ.get("PROM_URL", DEFAULT_PROM_URL))
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
     args = parser.parse_args(argv)
     if not args.repo:
         parser.error("--repo or GITHUB_REPOSITORY is required")
 
+    run_prom = args.scope in ("all", "prometheus")
+    run_github = args.scope in ("all", "github-and-runners")
+    run_runners = args.scope in ("all", "github-and-runners")
+
     now = datetime.now(UTC)
     run_url = _run_url()
-    prom = Prom(args.prom_url)
     gh = GitHub(args.repo, os.environ.get("GITHUB_TOKEN"))
 
     findings: list[Finding] = []
-    rows: list[dict] = []
-    evaluated = set(CHECKS) - RUNNER_FAILURE_CHECKS
-    runner_findings, runner_evaluated = runner_failure_findings(
-        os.environ.get("RUNNER_FAILURES_JSON", ""), now
-    )
-    findings.extend(runner_findings)
-    evaluated |= runner_evaluated
-    runner_ok = not any(f.check.key == "runner_monitor_blind" for f in runner_findings)
-    prom_ok = True
-    try:
-        nodes = h100_nodes(prom)
-        findings.extend(prom_findings(prom, nodes))
-        rows = fleet_rows(prom, nodes)
-    except PromError as exc:
-        prom_ok = False
-        evaluated -= {pc.check.key for pc in PROM_CHECKS}
-        print(f"::error::{exc}")
-        findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
+    rows: list[dict] | None = [] if run_prom else None
+    evaluated: set[str] = set()
+    runner_ok = True
+    if run_runners:
+        runner_findings, runner_evaluated = runner_failure_findings(
+            os.environ.get("RUNNER_FAILURES_JSON", ""), now
+        )
+        findings.extend(runner_findings)
+        evaluated |= runner_evaluated
+        runner_ok = not any(f.check.key == "runner_monitor_blind" for f in runner_findings)
 
+    discovered_nodes: set[str] | None = None
+    raw_prom: list[tuple[PromCheck, list[dict]]] = []
+    raw_fleet: dict[str, list[dict]] | None = None
+    prom_ok = True
+    if run_prom:
+        prom = Prom(args.prom_url)
+        evaluated |= PROM_SCOPE_CHECK_KEYS
+        try:
+            discovered_nodes = h100_nodes(prom)
+            raw_prom = _query_prom_samples(prom)
+            try:
+                raw_fleet = _query_fleet_samples(prom)
+            except PromError as exc:
+                prom_ok = False
+                print(f"::error::fleet summary failed: {exc}")
+        except PromError as exc:
+            prom_ok = False
+            discovered_nodes = None
+            evaluated -= PROM_CHECK_KEYS | {"node_discovery_gap"}
+            print(f"::error::{exc}")
+            findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
+
+    stats: QueueStats | None = None
     try:
-        gh_findings, stats = github_findings(gh, now)
-        findings.extend(gh_findings)
+        if run_github:
+            gh_findings, stats = github_findings(gh, now)
+            findings.extend(gh_findings)
+            evaluated |= GITHUB_CHECK_KEYS
         ensure_label(gh, args.dry_run)
         open_states, recently_closed = issue_states(gh)
-        ops = plan_ops(
-            open_states,
-            group_by_check(findings),
-            now,
-            run_url,
-            docs_url=_docs_url(args.repo),
-            evaluated=evaluated,
-            recently_closed=recently_closed,
-        )
-        apply_ops(gh, ops, args.dry_run)
     except GitHubError as exc:
         print(f"::error::{exc}")
         return 2
 
-    _write_summary(render_summary(rows, stats, findings, now))
+    if discovered_nodes is not None:
+        open_prom_nodes = {
+            node for state in open_states if state.key in PROM_CHECK_KEYS for node in state.nodes
+        }
+        query_nodes = discovered_nodes | open_prom_nodes
+        prom_res = _filter_prom_findings(raw_prom, query_nodes)
+        findings.extend(prom_res)
+        if raw_fleet is not None:
+            rows = _build_fleet_rows(raw_fleet, query_nodes)
+        live_prom = {(f.check.key, f.scope) for f in prom_res}
+        held_by_node: dict[str, set[tuple[int, str]]] = {}
+        for state in open_states:
+            if state.key not in PROM_CHECK_KEYS or CHECKS[state.key].event:
+                continue
+            for node in state.nodes:
+                if node not in discovered_nodes and (state.key, node) not in live_prom:
+                    held_by_node.setdefault(node, set()).add((state.number, state.key))
+        for node, held in sorted(held_by_node.items()):
+            prom_ok = False
+            refs = ", ".join(f"#{number} {key}" for number, key in sorted(held))
+            detail = f"omitted from 8-GPU discovery; open alert(s) held: {refs}"
+            print(f"::error::{node}: {detail}")
+            findings.append(Finding(CHECKS["node_discovery_gap"], node, detail))
+
+    ops = plan_ops(
+        open_states,
+        group_by_check(findings),
+        now,
+        run_url,
+        docs_url=_docs_url(args.repo),
+        evaluated=evaluated,
+        recently_closed=recently_closed,
+        evaluated_nodes=discovered_nodes,
+    )
+
+    write_ok = True
+    try:
+        apply_ops(gh, ops, args.dry_run)
+    except GitHubError as exc:
+        write_ok = False
+        print(f"::error::{exc}")
+
+    _write_summary(render_summary(rows, stats, findings, now, scope=args.scope))
+    if not write_ok:
+        return 2
     return 0 if prom_ok and runner_ok else 1
 
 

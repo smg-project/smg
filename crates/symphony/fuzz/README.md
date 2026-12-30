@@ -4,7 +4,7 @@ Coverage-guided fuzz targets for the engine, built with [cargo-fuzz](https://git
 on libFuzzer. A target feeds the fuzzer's bytes to an engine as an output cut into deltas and
 asserts the crate's contract on every input; libFuzzer mutates the bytes towards new code paths,
 so the shapes it composes are not limited to what a recording or a seeded scramble has shown. The
-checks are in `src/lib.rs`, whose module doc lists them: no failed `feed` and no panic;
+checks are in `src/lib.rs`: no failed `feed` and no panic;
 conservation of every byte; what the parser says not depending on the cuts; well-formed call
 streams with whole JSON arguments when a call ends (at a terminal's close or at the stream's end)
 unless a `Malformed` event came while it was open; and the adapters rendering any sequence, the

@@ -81,11 +81,31 @@ def test_rewrites_touch_only_the_version(mod):
 
 
 def test_bump_level_follows_conventional_commits(mod):
-    assert mod.bump_level([("fix(a): x", ""), ("refactor: y", "")]) == "patch"
-    assert mod.bump_level([("fix: x", ""), ("feat(a): y", "")]) == "minor"
-    assert mod.bump_level([("feat(a)!: y", "")]) == "major"
-    assert mod.bump_level([("fix: x", "body\n\nBREAKING CHANGE: z")]) == "major"
-    assert mod.bump_level([]) == "patch"
+    assert mod.bump_level([("fix(a): x", ""), ("refactor: y", "")], "1.2.0") == "patch"
+    assert mod.bump_level([("fix: x", ""), ("feat(a): y", "")], "1.2.0") == "minor"
+    assert mod.bump_level([("feat(a)!: y", "")], "1.2.0") == "major"
+    assert mod.bump_level([("fix: x", "body\n\nBREAKING CHANGE: z")], "1.2.0") == "major"
+    assert mod.bump_level([("feat(a): y", "body\n\nBREAKING CHANGE: z")], "1.2.0") == "major"
+    assert mod.bump_level([("fix(a)!: z", ""), ("feat(a): y", "")], "1.2.0") == "major"
+    assert mod.bump_level([("feat(a): y", ""), ("fix(a)!: z", "")], "1.2.0") == "major"
+    assert mod.bump_level([], "1.2.0") == "patch"
+    # below 1.0, breaking commits step by breaking_level (0.y -> minor, 0.0.z -> patch),
+    # while feat always asks at least minor
+    assert mod.bump_level([("feat(a)!: y", "")], "0.1.0") == "minor"
+    assert mod.bump_level([("fix: x", "body\n\nBREAKING CHANGE: z")], "0.1.0") == "minor"
+    assert mod.bump_level([("feat(a): y", "body\n\nBREAKING CHANGE: z")], "0.1.0") == "minor"
+    assert mod.bump_level([("fix(a)!: y", "")], "0.0.3") == "patch"
+    assert mod.bump_level([("fix: x", "body\n\nBREAKING CHANGE: z")], "0.0.3") == "patch"
+    assert mod.bump_level([("feat(a)!: y", "")], "0.0.3") == "minor"
+    assert mod.bump_level([("feat(a): y", "body\n\nBREAKING CHANGE: z")], "0.0.3") == "minor"
+    assert mod.bump_level([("feat(a): y", ""), ("fix(a)!: z", "")], "0.0.3") == "minor"
+    assert mod.bump_level([("fix(a)!: z", ""), ("feat(a): y", "")], "0.0.3") == "minor"
+    assert mod.bump_level([("feat(a)!: y", "")], "0.4.0-rc.1") == "minor"
+    assert mod.bump_level([("fix(a)!: y", "")], "0.0.3-rc.1") == "patch"
+    assert mod.bump_level([("feat(a)!: y", "")], "0.0.3-rc.1") == "minor"
+    assert mod.bump_level([("feat(a)!: y", "")], "1.2.0-rc.1") == "major"
+    with pytest.raises(mod.Fatal):
+        mod.bump_level([("feat(a)!: y", "")], "1.2")
 
 
 def test_bumped_versions(mod):
@@ -1534,14 +1554,14 @@ def test_a_renamed_wire_file_does_not_hide_an_older_lines_copy(mod, tmp_path):
         git(root, "add", "-A")
         git(root, "commit", "-q", "-m", subject)
 
-    def check():
+    def check(mode="check"):
         crates = (
             mod.crate("smg", "model_gateway"),
             mod.crate("wire", "crates/wire", "wire", wire=("crates/wire/proto/",)),
         )
         stream = io.StringIO()
         code = mod.run(
-            root, "v1.0.0", "check", None, mod.Out(stream), crates=crates, packages=(), mirrors=()
+            root, "v1.0.0", mode, None, mod.Out(stream), crates=crates, packages=(), mirrors=()
         )
         return code, stream.getvalue()
 
@@ -1570,3 +1590,438 @@ def test_a_renamed_wire_file_does_not_hide_an_older_lines_copy(mod, tmp_path):
     code, out = check()
     assert code == 1, out
     assert "but v0.2.3 is inside ^0.2.1 [minor]" in out
+
+    # A newer line publishes 0.2.4 differing only by that pure rename: back at 0.2.3 over v1.0.0's
+    # files, ^0.2.3 overlaps 0.2.4 first, but 0.2.4 has zero non-rename file changes and must not
+    # hide v0.9.1's incompatible 0.2.1.
+    git(root, "checkout", "-q", "-b", "rename_line")
+    put(root, "Cargo.toml", root_manifest({"wire": "0.2.4"}))
+    put(root, "crates/wire/Cargo.toml", manifest("wire", "0.2.4"))
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "chore(wire): 0.2.4 with renamed proto")
+    git(root, "tag", "v1.1.0")
+    git(root, "checkout", "-q", "main")
+    git(root, "mv", "crates/wire/proto/renamed.proto", "crates/wire/proto/common.proto")
+    git(root, "commit", "-q", "-m", "chore(wire): restore common.proto")
+    code, out = check()
+    assert code == 1, out
+    assert "but v0.2.3 is inside ^0.2.1 [minor]" in out
+    code, out = check("fix")
+    assert code == 0, out
+    assert mod.read_version("cargo", (root / "crates/wire/Cargo.toml").read_text(), "") == "0.3.0"
+    code, out = check()
+    assert code == 0, out
+    assert "All versions consistent." in out
+
+
+def test_breaking_commits_step_by_breaking_level(mod, tmp_path):
+    """A breaking commit (! or BREAKING CHANGE) steps a component by breaking_level(version):
+    0.y.z at minor, 0.0.z at patch (or minor for a breaking feat), 1.x at major. A crate below
+    1.0 reaches 1.0.0 only when bumped there by hand, and dependents carrying a 0.x crate still
+    move when its step leaves their published caret."""
+    root = tmp_path / "breaking"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    pins = {
+        "zy_bang": "0.1.0",
+        "zy_footer": "0.1.0",
+        "zz_bang": "0.0.3",
+        "zz_footer": "0.0.3",
+        "zz_feat": "0.0.3",
+        "one_bang": "1.2.0",
+        "one_footer": "1.2.0",
+        "promoted": "0.1.0",
+        "dep_y": "0.2.0",
+        "dep_z": "0.0.5",
+    }
+    put(root, "Cargo.toml", root_manifest(pins))
+    for name in (
+        "zy_bang",
+        "zy_footer",
+        "zz_bang",
+        "zz_footer",
+        "zz_feat",
+        "one_bang",
+        "one_footer",
+        "promoted",
+    ):
+        put(root, f"crates/{name}/Cargo.toml", manifest(name, pins[name]))
+        put(root, f"crates/{name}/src/lib.rs", "pub struct Thing;\n")
+    put(
+        root,
+        "crates/dep_y/Cargo.toml",
+        manifest("dep_y", "0.2.0") + "\n[dependencies]\nzy_bang = { workspace = true }\n",
+    )
+    put(root, "crates/dep_y/src/lib.rs", "pub use zy_bang::Thing;\n")
+    put(
+        root,
+        "crates/dep_z/Cargo.toml",
+        manifest("dep_z", "0.0.5") + "\n[dependencies]\nzz_bang = { workspace = true }\n",
+    )
+    put(root, "crates/dep_z/src/lib.rs", "pub use zz_bang::Thing;\n")
+    put(root, "model_gateway/Cargo.toml", manifest("smg", "1.0.0"))
+    put(root, "model_gateway/src/main.rs", "fn main() {}\n")
+    put(root, "zpkg/pyproject.toml", '[project]\nname = "zpkg"\nversion = "0.1.0"\n')
+    put(root, "zpkg/pkg.py", "x = 1\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "chore: initial")
+    git(root, "tag", "v1.0.0")
+
+    changes = (
+        ("crates/zy_bang/src/lib.rs", "feat(zy_bang)!: breaking api"),
+        ("crates/zy_footer/src/lib.rs", "fix(zy_footer): drop field\n\nBREAKING CHANGE: removed"),
+        ("crates/zz_bang/src/lib.rs", "fix(zz_bang)!: breaking api"),
+        ("crates/zz_footer/src/lib.rs", "fix(zz_footer): drop field\n\nBREAKING CHANGE: removed"),
+        ("crates/zz_feat/src/lib.rs", "feat(zz_feat)!: breaking feature"),
+        ("crates/one_bang/src/lib.rs", "feat(one_bang)!: breaking api"),
+        ("crates/one_footer/src/lib.rs", "fix(one_footer): drop field\n\nBREAKING CHANGE: removed"),
+        ("zpkg/pkg.py", "feat(zpkg)!: breaking api"),
+    )
+    for path, message in changes:
+        put(root, path, "pub struct Thing; // changed\n" if path.endswith(".rs") else "x = 2\n")
+        git(root, "add", path)
+        git(root, "commit", "-q", "-m", message)
+
+    # Explicit choice to promote a 0.x crate to 1.0.0 is accepted.
+    put(root, "crates/promoted/src/lib.rs", "pub struct Thing; // 1.0\n")
+    put(root, "crates/promoted/Cargo.toml", manifest("promoted", "1.0.0"))
+    pins["promoted"] = "1.0.0"
+    put(root, "Cargo.toml", root_manifest(pins))
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "feat(promoted)!: stabilize 1.0")
+
+    crates = (
+        mod.crate("smg", "model_gateway"),
+        *(mod.crate(name, f"crates/{name}", name) for name in pins),
+    )
+    packages = (mod.package("zpkg", "zpkg", "zpkg/pyproject.toml"),)
+
+    def check(mode="check"):
+        stream = io.StringIO()
+        code = mod.run(
+            root,
+            "v1.0.0",
+            mode,
+            None,
+            mod.Out(stream),
+            crates=crates,
+            packages=packages,
+            mirrors=(),
+        )
+        return code, stream.getvalue()
+
+    code, out = check()
+    assert code == 1, out
+    for name, version, level in (
+        ("zy_bang", "0.1.0", "minor"),
+        ("zy_footer", "0.1.0", "minor"),
+        ("zz_bang", "0.0.3", "patch"),
+        ("zz_footer", "0.0.3", "patch"),
+        ("zz_feat", "0.0.3", "minor"),
+        ("one_bang", "1.2.0", "major"),
+        ("one_footer", "1.2.0", "major"),
+    ):
+        assert (
+            f"  ! {name} (crates/{name}/) — 1 file(s) changed but version not bumped"
+            f" (v{version}) [{level}]" in out
+        ), out
+    assert "  ! zpkg (zpkg/) — 1 file(s) changed but version not bumped (v0.1.0) [minor]" in out
+    assert "  ✓ promoted (crates/promoted/) — v0.1.0 → v1.0.0 (1 file(s) changed)" in out
+    assert (
+        "  ! dep_y (crates/dep_y/) — unchanged, but its published requirement zy_bang ^0.1.0"
+        " does not accept v0.2.0, carried in its public API [minor]" in out
+    )
+    assert (
+        "  ! dep_z (crates/dep_z/) — unchanged, but its published requirement zz_bang ^0.0.3"
+        " does not accept v0.0.4, carried in its public API [patch]" in out
+    )
+
+    code, out = check("plan")
+    assert code == 0, out
+    for line in (
+        "  minor zy_bang v0.1.0 → v0.2.0 (crates/zy_bang/Cargo.toml)",
+        "  minor zy_footer v0.1.0 → v0.2.0 (crates/zy_footer/Cargo.toml)",
+        "  patch zz_bang v0.0.3 → v0.0.4 (crates/zz_bang/Cargo.toml)",
+        "  patch zz_footer v0.0.3 → v0.0.4 (crates/zz_footer/Cargo.toml)",
+        "  minor zz_feat v0.0.3 → v0.1.0 (crates/zz_feat/Cargo.toml)",
+        "  major one_bang v1.2.0 → v2.0.0 (crates/one_bang/Cargo.toml)",
+        "  major one_footer v1.2.0 → v2.0.0 (crates/one_footer/Cargo.toml)",
+        "  minor dep_y v0.2.0 → v0.3.0 (crates/dep_y/Cargo.toml)",
+        "  patch dep_z v0.0.5 → v0.0.6 (crates/dep_z/Cargo.toml)",
+        "  minor zpkg v0.1.0 → v0.2.0 (zpkg/pyproject.toml)",
+    ):
+        assert line in out, out
+
+    code, out = check("fix")
+    assert code == 0, out
+    root_toml = (root / "Cargo.toml").read_text()
+    for name, expected in (
+        ("zy_bang", "0.2.0"),
+        ("zy_footer", "0.2.0"),
+        ("zz_bang", "0.0.4"),
+        ("zz_footer", "0.0.4"),
+        ("zz_feat", "0.1.0"),
+        ("one_bang", "2.0.0"),
+        ("one_footer", "2.0.0"),
+        ("promoted", "1.0.0"),
+        ("dep_y", "0.3.0"),
+        ("dep_z", "0.0.6"),
+    ):
+        assert (
+            mod.read_version("cargo", (root / f"crates/{name}/Cargo.toml").read_text(), "")
+            == expected
+        ), name
+        assert mod.workspace_dep_version(root_toml, name) == expected, name
+    assert mod.read_version("pyproject", (root / "zpkg/pyproject.toml").read_text(), "") == "0.2.0"
+
+    code, out = check()
+    assert code == 0, out
+    assert "All versions consistent." in out
+
+
+def test_a_wire_bump_skips_published_carets_with_other_wire_files(mod, tmp_path):
+    """When another release line already published the target minor with different wire files,
+    --fix must step past that published caret rather than picking a patch inside it that --check
+    immediately rejects. A published version carrying the same wire files still steps by patch."""
+    root = tmp_path / "wire_skip"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    proto_a = "message A { int32 a = 1; }\n"
+    proto_b = "message A { int32 a = 1; int32 b = 2; }\n"
+    proto_c = "message A { int32 a = 1; int32 c = 3; }\n"
+    proto_d = "message A { int32 a = 1; int32 d = 4; }\n"
+    pins = {"wire": "0.1.0", "same": "0.1.0", "multi": "0.1.0", "user": "0.3.0"}
+    put(root, "Cargo.toml", root_manifest(pins))
+    for name in ("wire", "same", "multi"):
+        put(root, f"crates/{name}/Cargo.toml", manifest(name, "0.1.0"))
+        put(root, f"crates/{name}/src/lib.rs", "pub struct Thing;\n")
+        put(root, f"crates/{name}/proto/common.proto", proto_a)
+    put(
+        root,
+        "crates/user/Cargo.toml",
+        manifest("user", "0.3.0") + "\n[dependencies]\nwire = { workspace = true }\n",
+    )
+    put(root, "crates/user/src/lib.rs", "pub use wire::Thing;\n")
+    put(root, "model_gateway/Cargo.toml", manifest("smg", "1.0.0"))
+    put(root, "model_gateway/src/main.rs", "fn main() {}\n")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "chore: initial")
+    git(root, "tag", "v1.0.0")
+
+    # Another release line publishes 0.2.0 with proto_b for all three wire crates, then 0.3.0
+    # with proto_d for multi.
+    git(root, "checkout", "-q", "-b", "line")
+    for name in ("wire", "same", "multi"):
+        pins[name] = "0.2.0"
+        put(root, f"crates/{name}/Cargo.toml", manifest(name, "0.2.0"))
+        put(root, f"crates/{name}/proto/common.proto", proto_b)
+    put(root, "Cargo.toml", root_manifest(pins))
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "feat(wire)!: line 0.2.0")
+    git(root, "tag", "v1.1.0")
+
+    pins["multi"] = "0.3.0"
+    put(root, "crates/multi/Cargo.toml", manifest("multi", "0.3.0"))
+    put(root, "crates/multi/proto/common.proto", proto_d)
+    put(root, "Cargo.toml", root_manifest(pins))
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "feat(multi)!: line 0.3.0")
+    git(root, "tag", "v1.2.0")
+
+    # Back on main at v1.0.0 (all three held at 0.1.0): wire and multi get proto_c (different
+    # from v1.1.0's proto_b and v1.2.0's proto_d); same picks proto_b (matching v1.1.0) plus a
+    # code edit.
+    git(root, "checkout", "-q", "main")
+    put(root, "crates/wire/proto/common.proto", proto_c)
+    git(root, "add", "crates/wire/proto/common.proto")
+    git(root, "commit", "-q", "-m", "feat(wire)!: main wire change")
+
+    put(root, "crates/multi/proto/common.proto", proto_c)
+    git(root, "add", "crates/multi/proto/common.proto")
+    git(root, "commit", "-q", "-m", "feat(multi)!: main wire change")
+
+    put(root, "crates/same/proto/common.proto", proto_b)
+    put(root, "crates/same/src/lib.rs", "pub struct Thing; // extra\n")
+    git(root, "add", "crates/same/")
+    git(root, "commit", "-q", "-m", "feat(same)!: match line proto")
+
+    crates = (
+        mod.crate("smg", "model_gateway"),
+        mod.crate("wire", "crates/wire", "wire", wire=("crates/wire/proto/",)),
+        mod.crate("same", "crates/same", "same", wire=("crates/same/proto/",)),
+        mod.crate("multi", "crates/multi", "multi", wire=("crates/multi/proto/",)),
+        mod.crate("user", "crates/user", "user"),
+    )
+
+    def check(mode="check"):
+        stream = io.StringIO()
+        code = mod.run(
+            root, "v1.0.0", mode, None, mod.Out(stream), crates=crates, packages=(), mirrors=()
+        )
+        return code, stream.getvalue()
+
+    code, out = check("plan")
+    assert code == 0, out
+    assert (
+        "  minor wire v0.1.0 → v0.3.0 (crates/wire/Cargo.toml;"
+        " ^0.2.0 is v1.2.0's with other wire files)" in out
+    ), out
+    assert "  minor same v0.1.0 → v0.2.1 (crates/same/Cargo.toml; v0.2.0 is v1.2.0's)" in out, out
+    assert (
+        "  minor multi v0.1.0 → v0.4.0 (crates/multi/Cargo.toml;"
+        " ^0.2.0 is v1.1.0's with other wire files,"
+        " ^0.3.0 is v1.2.0's with other wire files)" in out
+    ), out
+    assert "  minor user v0.3.0 → v0.4.0 (crates/user/Cargo.toml)" in out, out
+
+    code, out = check("fix")
+    assert code == 0, out
+    root_toml = (root / "Cargo.toml").read_text()
+    for name, expected in (
+        ("wire", "0.3.0"),
+        ("same", "0.2.1"),
+        ("multi", "0.4.0"),
+        ("user", "0.4.0"),
+    ):
+        assert (
+            mod.read_version("cargo", (root / f"crates/{name}/Cargo.toml").read_text(), "")
+            == expected
+        ), name
+        assert mod.workspace_dep_version(root_toml, name) == expected, name
+
+    # A single --fix must leave --check clean immediately.
+    code, out = check()
+    assert code == 0, out
+    assert "All versions consistent." in out
+
+
+def test_a_wire_bump_skips_published_versions_accepted_by_the_proposals_caret(mod, tmp_path):
+    """When conflicting releases exist at 0.2.0 and 0.3.1 (no 0.3.0), proposing 0.3.0 would let
+    new dependents pinned at ^0.3.0 resolve to v0.3.1's incompatible wire files. Both --check
+    and --fix must check caret overlap in both directions and step past 0.3.x to 0.4.0."""
+    root = tmp_path / "wire_reverse"
+    root.mkdir()
+    git(root, "init", "-q", "-b", "main")
+    proto_a = "message A { int32 a = 1; }\n"
+    proto_b = "message A { int32 a = 1; int32 b = 2; }\n"
+    proto_c = "message A { int32 a = 1; int32 c = 3; }\n"
+    proto_d = "message A { int32 a = 1; int32 d = 4; }\n"
+
+    def write(version, proto, subject):
+        put(root, "Cargo.toml", root_manifest({"wire": version}))
+        put(root, "crates/wire/Cargo.toml", manifest("wire", version))
+        put(root, "crates/wire/proto/common.proto", proto)
+        git(root, "add", "-A")
+        git(root, "commit", "-q", "-m", subject)
+
+    put(root, "crates/wire/src/lib.rs", "pub struct Thing;\n")
+    put(root, "model_gateway/Cargo.toml", manifest("smg", "1.0.0"))
+    put(root, "model_gateway/src/main.rs", "fn main() {}\n")
+    write("0.1.0", proto_a, "chore: initial")
+    git(root, "tag", "v1.0.0")
+
+    git(root, "checkout", "-q", "-b", "line")
+    write("0.2.0", proto_b, "feat(wire)!: line 0.2.0")
+    git(root, "tag", "v1.1.0")
+    write("0.3.1", proto_d, "feat(wire)!: line 0.3.1")
+    git(root, "tag", "v1.2.0")
+
+    git(root, "checkout", "-q", "main")
+    put(root, "crates/wire/proto/common.proto", proto_c)
+    git(root, "add", "crates/wire/proto/common.proto")
+    git(root, "commit", "-q", "-m", "feat(wire)!: main wire change")
+
+    crates = (
+        mod.crate("smg", "model_gateway"),
+        mod.crate("wire", "crates/wire", "wire", wire=("crates/wire/proto/",)),
+    )
+
+    def check(mode="check"):
+        stream = io.StringIO()
+        code = mod.run(
+            root, "v1.0.0", mode, None, mod.Out(stream), crates=crates, packages=(), mirrors=()
+        )
+        return code, stream.getvalue()
+
+    code, out = check("plan")
+    assert code == 0, out
+    assert (
+        "  minor wire v0.1.0 → v0.4.0 (crates/wire/Cargo.toml;"
+        " ^0.2.0 is v1.1.0's with other wire files,"
+        " ^0.3.0 accepts v0.3.1 (v1.2.0's) with other wire files)" in out
+    ), out
+
+    code, out = check("fix")
+    assert code == 0, out
+    assert mod.read_version("cargo", (root / "crates/wire/Cargo.toml").read_text(), "") == "0.4.0"
+    assert mod.workspace_dep_version((root / "Cargo.toml").read_text(), "wire") == "0.4.0"
+    code, out = check()
+    assert code == 0, out
+    assert "All versions consistent." in out
+
+    # A manual 0.3.0 whose caret ^0.3.0 accepts v1.2.0's 0.3.1 must also fail --check.
+    put(root, "crates/wire/Cargo.toml", manifest("wire", "0.3.0"))
+    put(root, "Cargo.toml", root_manifest({"wire": "0.3.0"}))
+    code, out = check()
+    assert code == 1, out
+    assert "but ^0.3.0 accepts v0.3.1 [minor]" in out
+    code, out = check("fix")
+    assert code == 0, out
+    assert mod.read_version("cargo", (root / "crates/wire/Cargo.toml").read_text(), "") == "0.4.0"
+    code, out = check()
+    assert code == 0, out
+    assert "All versions consistent." in out
+
+    assert mod.wire_caret_overlaps("0.3.1", "0.3.0")
+    assert mod.wire_caret_overlaps("1.2.0", "1.0.0")
+    assert not mod.wire_caret_overlaps("0.3.1", "0.4.0")
+    assert not mod.wire_caret_overlaps("0.0.4", "0.0.3")
+    assert not mod.wire_caret_overlaps("0.3.1-rc.1", "0.3.0")
+    assert not mod.wire_caret_overlaps("0.3.1", "0.3.0-dev")
+
+
+def test_a_malformed_manifest_version_is_refused_before_any_write(mod, repo):
+    """A malformed version in any component manifest (such as 1.18.x on the gateway) must raise
+    Fatal before --fix propagates it to mirrors or --check reports success."""
+    mirrors = (
+        "bindings/Cargo.toml",
+        "bindings/pyproject.toml",
+        "bindings/smg/version.py",
+        "chart/Chart.yaml",
+        "wf.yml",
+    )
+    before = {path: (repo / path).read_text() for path in mirrors}
+    put(repo, "model_gateway/Cargo.toml", manifest("smg", "1.18.x"))
+    for mode in ("check", "fix", "plan"):
+        with pytest.raises(
+            mod.Fatal, match=r"model_gateway/Cargo\.toml: invalid version '1\.18\.x'"
+        ):
+            run(mod, repo, mode=mode, tag="v1.0.0")
+    assert {path: (repo / path).read_text() for path in mirrors} == before
+
+    # Restore valid gateway version, then verify non-wire crate and package manifests also fail.
+    put(repo, "model_gateway/Cargo.toml", manifest("smg", "1.18.0-dev"))
+    put(repo, "crates/beta/Cargo.toml", manifest("beta", "1.2"))
+    with pytest.raises(mod.Fatal, match=r"crates/beta/Cargo\.toml: invalid version '1\.2'"):
+        run(mod, repo, mode="check", tag="v1.0.0")
+
+    put(repo, "crates/beta/Cargo.toml", manifest("beta", "1.0.0"))
+    put(repo, "pkg/pyproject.toml", '[project]\nname = "pkg"\nversion = "0.1.x"\n')
+    with pytest.raises(mod.Fatal, match=r"pkg/pyproject\.toml: invalid version '0\.1\.x'"):
+        run(mod, repo, mode="check", tag="v1.0.0")
+
+    # Gateway-only malformed version with zero changed files since the tag is also refused.
+    put(repo, "pkg/pyproject.toml", '[project]\nname = "pkg"\nversion = "0.1.0"\n')
+    put(repo, "model_gateway/Cargo.toml", manifest("smg", "1.0.0"))
+    assert run(mod, repo, mode="fix", tag="v1.0.0")[0] == 0
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "chore(release): v2.0.0")
+    git(repo, "tag", "v2.0.0")
+    before_clean = {path: (repo / path).read_text() for path in mirrors}
+    put(repo, "model_gateway/Cargo.toml", manifest("smg", "2.1.x"))
+    for mode in ("check", "fix"):
+        with pytest.raises(
+            mod.Fatal, match=r"model_gateway/Cargo\.toml: invalid version '2\.1\.x'"
+        ):
+            run(mod, repo, mode=mode, tag="v2.0.0")
+    assert {path: (repo / path).read_text() for path in mirrors} == before_clean

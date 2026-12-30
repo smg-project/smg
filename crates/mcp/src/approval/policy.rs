@@ -1,5 +1,3 @@
-//! Policy engine for MCP tool approval decisions.
-
 use std::{collections::HashMap, sync::Arc};
 
 use regex::Regex;
@@ -143,7 +141,6 @@ impl RulePattern {
     }
 }
 
-/// Condition for policy rules.
 #[derive(Debug, Clone)]
 pub enum RuleCondition {
     Always,
@@ -247,7 +244,7 @@ impl PolicyEngine {
         self
     }
 
-    /// Evaluate a tool execution request and return a decision.
+    /// Decides whether a tool call may run and records the decision in the audit log.
     pub fn evaluate(
         &self,
         server_key: &str,
@@ -258,7 +255,6 @@ impl PolicyEngine {
     ) -> PolicyDecision {
         let qualified = QualifiedToolName::new(server_key, tool_name);
 
-        // 1. Check explicit tool policy
         if let Some(policy) = self.tool_policies.get(&qualified) {
             self.log_decision(
                 &qualified,
@@ -270,7 +266,6 @@ impl PolicyEngine {
             return policy.decision.clone();
         }
 
-        // 2. Check server policy + trust level
         if let Some(server_policy) = self.server_policies.get(server_key) {
             let decision =
                 Self::evaluate_with_trust(server_policy.trust_level, hints, &server_policy.default);
@@ -288,7 +283,6 @@ impl PolicyEngine {
             }
         }
 
-        // 3. Evaluate pattern-based rules in order
         for rule in &self.rules {
             if let Some(decision) = rule.evaluate(server_key, tool_name, hints) {
                 self.log_decision(
@@ -302,7 +296,6 @@ impl PolicyEngine {
             }
         }
 
-        // 4. Apply annotation-based defaults
         let decision = self.annotation_based_decision(hints);
         self.log_decision(
             &qualified,
@@ -396,7 +389,6 @@ impl Default for PolicyEngine {
     }
 }
 
-// Conversions from config types
 use crate::core::config::{
     PolicyConfig, PolicyDecisionConfig, ServerPolicyConfig, TrustLevelConfig,
 };
@@ -434,7 +426,7 @@ impl From<ServerPolicyConfig> for ServerPolicy {
 }
 
 impl PolicyEngine {
-    /// Create a PolicyEngine from YAML configuration.
+    /// Builds an engine from the parsed policy section of the MCP configuration.
     pub fn from_yaml_config(config: &PolicyConfig, audit_log: Arc<AuditLog>) -> Self {
         let mut engine = Self {
             default_policy: config.default.clone().into(),
@@ -448,7 +440,6 @@ impl PolicyEngine {
             audit_log,
         };
 
-        // Add explicit tool policies
         for (qualified_str, decision) in &config.tools {
             if let Some((server, tool)) = qualified_str.split_once(':') {
                 engine.tool_policies.insert(

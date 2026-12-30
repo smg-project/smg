@@ -1,5 +1,3 @@
-//! The decode profile in force at call time determines whether the call's own number matters.
-
 use std::{sync::atomic::Ordering, time::Duration};
 
 use super::{
@@ -18,10 +16,8 @@ use crate::{
     tracking::lease::{LeaseId, Side, DISPATCH_TTL},
 };
 
-/// The plain hash ring reads the worker number.
 const RING: &str = "consistent_hashing";
 
-/// A ring on either side adds its target source to the view.
 fn pair_spec(prefill: &str, decode: &str, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(prefill, decode).expect("presets of this build");
     document.generation = generation;
@@ -76,7 +72,6 @@ async fn held_later(bed: &mut Bed, id: u8, number: Option<u32>) -> u64 {
     held(bed, frame).await
 }
 
-/// Pass a frame with deferred decode. Returns its lease ID after prefill dispatch.
 async fn held(bed: &mut Bed, frame: proto::DecideRequest) -> u64 {
     let answer = bed.ask(frame).await;
     let lease = sides_of(&answer).first().expect("the prefill's lease").0;
@@ -87,7 +82,6 @@ async fn held(bed: &mut Bed, frame: proto::DecideRequest) -> u64 {
     lease
 }
 
-/// The host keys by binding. Prompts of eight or more tokens use the first binding.
 fn rings_by_size(generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
     document.generation = generation;
@@ -160,7 +154,6 @@ async fn a_named_pairs_later_decode_stands_chosen_past_the_dispatch_deadline() {
     assert_eq!(booked(&bed, [decode]), before.map(|held| held + 1));
 }
 
-/// The ring refuses a numbered call and leaves the side chosen. Round robin ignores the number.
 #[tokio::test]
 async fn a_decode_call_that_names_its_worker_is_judged_by_the_spec_in_force_at_the_call() {
     let (mut bed, _) = rings_bed();
@@ -192,7 +185,6 @@ async fn a_decode_call_that_names_its_worker_is_judged_by_the_spec_in_force_at_t
     assert_eq!(counted, 2, "each refusal at its reason");
 }
 
-/// An out-of-range number sheds this pair. Either binding can decide an unnumbered decode again.
 #[tokio::test]
 async fn a_pairs_first_frame_and_its_decode_call_each_state_their_own_number() {
     let (mut bed, [prefills, decodes]) = rings_bed();
@@ -227,9 +219,6 @@ async fn a_pairs_first_frame_and_its_decode_call_each_state_their_own_number() {
     decided(&bed.ask(sized(call(9, third), 8)).await, third);
 }
 
-/// The ring preset supplies the view's target source. Both sides default to `own`.
-/// The first binding allows overrides. With `by_size`, prompts below eight tokens
-/// use a second binding that locks the profile.
 fn rings_allowed(own: &str, by_size: bool, generation: u64) -> AppliedSpec {
     let mut document = PolicySpec::pair_presets(RING, RING).expect("presets of this build");
     document.generation = generation;
@@ -260,7 +249,6 @@ fn named_to(mut frame: proto::DecideRequest, name: &str) -> proto::DecideRequest
     frame
 }
 
-/// `key` is the ring's routing value.
 fn keyed_by(mut frame: proto::DecideRequest, key: u64) -> proto::DecideRequest {
     let facts = frame.facts.as_mut().expect("the case's frame has facts");
     facts.session_key = Some(proto::Identity {
@@ -276,7 +264,6 @@ fn refusal(answer: &proto::DecideAnswer) -> Option<Reason> {
     }
 }
 
-/// A permitted override controls whether the decode call reads the number.
 #[tokio::test]
 async fn a_decode_call_that_names_a_profile_is_judged_under_that_profile() {
     for by_size in [false, true] {

@@ -1,0 +1,63 @@
+shows: A gRPC worker whose pushed reports reached its limit of four stays closed at three and reopens at two, half of it.
+
+workers:
+  - name: a
+    wire: grpc
+
+script:
+  # Until the load limit counts the worker: see the README (#11676).
+  - send: { as: prime, headers: { x-smg-priority: bulk } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: gate }, is: 1 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: gate }, is: 0 }
+  - state_load: { worker: a, load: { num_running_reqs: 4 } }
+  - until:
+      report_read: { worker: a, running: 4 }
+  # Counted and full, 1 - 1; with no worker counted the use alone reads 1.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  - send: { as: behind, open: true, held: true }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+  # Three of four is 75 percent: open again under the default, closed here.
+  - state_load: { worker: a, load: { num_running_reqs: 3 } }
+  - until:
+      report_read: { worker: a, running: 3 }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="gate"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.25
+  - wait: { ms: 1000 }
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 1 }
+      within_ms: 500
+  # Two of four is half: the worker reopens and `behind` is placed.
+  - state_load: { worker: a, load: { num_running_reqs: 2 } }
+  - until:
+      report_read: { worker: a, running: 2 }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 3000
+  - until:
+      metric: { name: smg_policy_admission_held, labels: { admission: gate }, is: 0 }
+  # `prime` and `behind` are answered to their end.
+  - until:
+      metric:
+        name: smg_http_responses_total
+        labels: { path: /v1/chat/completions, status_code: "200", error_code: "" }
+        is: 2
+
+expect:
+  - answers: { of: prime, status: 200 }
+  - metric:
+      name: smg_policy_admission_requests_total
+      labels: { admission: gate, band: "0", result: held }
+      is: 1

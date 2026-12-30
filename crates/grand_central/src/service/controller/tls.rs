@@ -1,8 +1,3 @@
-//! The listeners' TLS: the process crypto provider, installed once before
-//! the first listener (the gateway, the servicer and the mock worker install
-//! the same one), and a listener's material, read once at bind and never
-//! per connection.
-
 use std::path::{Path, PathBuf};
 
 use rustls::{
@@ -13,13 +8,11 @@ use tonic::transport::{Certificate, ClientTlsConfig, Identity, ServerTlsConfig};
 
 use super::{config::Tls, principal::certificate_names};
 
-/// Installs the process crypto provider (ring) where none is installed yet:
-/// whichever caller comes first installs it, and the others find it.
+/// Whichever caller comes first installs the provider, and the others find it.
 pub(crate) fn install_crypto_provider() {
     let _ = ring::default_provider().install_default();
 }
 
-/// A listener's TLS material, read.
 pub(crate) struct Material {
     cert: Vec<u8>,
     key: Vec<u8>,
@@ -27,10 +20,7 @@ pub(crate) struct Material {
 }
 
 impl Material {
-    /// Reads the files [`Tls`] names and checks each holds what it should:
-    /// a certificate block, a private-key block, a certificate block for the
-    /// authority. The chain and the key are parsed by the transport when the
-    /// listener is built.
+    /// The chain and the key are parsed by the transport when the listener is built.
     pub(crate) async fn read(tls: &Tls) -> Result<Self, TlsError> {
         let cert = read(&tls.cert).await?;
         if !has_block(&cert, CERTIFICATE_BLOCKS) {
@@ -57,7 +47,6 @@ impl Material {
         })
     }
 
-    /// Whether the listener asks every client for a certificate.
     pub(crate) fn mutual(&self) -> bool {
         self.client_ca.is_some()
     }
@@ -76,8 +65,6 @@ impl Material {
         })
     }
 
-    /// The transport's server configuration: the identity, and with a
-    /// client authority a required client certificate.
     pub(crate) fn server_config(&self) -> ServerTlsConfig {
         let config = ServerTlsConfig::new().identity(self.identity());
         match &self.client_ca {
@@ -87,7 +74,6 @@ impl Material {
     }
 }
 
-/// The PEM labels a certificate file may carry.
 const CERTIFICATE_BLOCKS: &[&str] = &["-----BEGIN CERTIFICATE-----"];
 /// The PEM labels a private-key file may carry, each written in two halves so
 /// the repository's private-key hook reads no key marker in this source.
@@ -116,19 +102,14 @@ async fn read(path: &Path) -> Result<Vec<u8>, TlsError> {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TlsError {
-    /// The file could not be read.
     #[error("reading {path}: {source}")]
     Read {
-        /// The file.
         path: PathBuf,
-        /// The read error.
         #[source]
         source: std::io::Error,
     },
-    /// A certificate file with no `CERTIFICATE` block.
     #[error("{0} holds no certificate")]
     NoCertificate(PathBuf),
-    /// A key file with no private-key block.
     #[error("{0} holds no private key")]
     NoPrivateKey(PathBuf),
 }

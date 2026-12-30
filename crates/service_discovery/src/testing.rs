@@ -1,5 +1,3 @@
-//! Shared test fixtures for the discovery modules.
-
 #[cfg(feature = "kubernetes")]
 use std::collections::BTreeMap;
 use std::{
@@ -24,24 +22,15 @@ use smg_worker::{
 
 use super::host::DiscoveryHost;
 
-/// The credential [`TestHost`] stamps on a spec discovery registers.
 pub const STAMPED_API_KEY: &str = "host-key";
-/// The budget of connection attempts [`TestHost`] stamps beside it.
 pub const STAMPED_ATTEMPTS: u32 = 7;
 
-/// A host for the crate's cases and for those of a crate that hosts
-/// discovery: a registry of its own, a stamp a case can read back, and a job
-/// queue that records what a pass asks of it.
 pub struct TestHost {
-    /// The registry the host answers from: a case registers workers in it and
-    /// reads back what a pass left there.
     pub registry: Arc<WorkerRegistry>,
     jobs: Option<Arc<RecordedJobs>>,
 }
 
 impl TestHost {
-    /// A host whose job queue does not stand yet: a pass defers what it
-    /// finds.
     pub fn without_a_queue() -> Arc<Self> {
         Arc::new(Self {
             registry: Arc::new(WorkerRegistry::new()),
@@ -49,14 +38,10 @@ impl TestHost {
         })
     }
 
-    /// A host whose queue records each job and runs none.
     pub fn recording() -> (Arc<Self>, Arc<RecordedJobs>) {
         Self::over(Arc::new(WorkerRegistry::new()), RecordedJobs::default())
     }
 
-    /// A host whose queue records each job and applies it to the host's
-    /// registry: an addition registers its worker and a removal takes its
-    /// workers out.
     pub fn applying() -> (Arc<Self>, Arc<RecordedJobs>) {
         let registry = Arc::new(WorkerRegistry::new());
         let jobs = RecordedJobs {
@@ -97,7 +82,6 @@ impl DiscoveryHost for TestHost {
     }
 }
 
-/// One job the queue took from a pass.
 #[derive(Debug, Clone)]
 pub enum Queued {
     Add {
@@ -113,13 +97,9 @@ pub enum Queued {
     },
 }
 
-/// What holds an address in the queue.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hold {
-    /// A registration: the address's addition is refused.
     Registration,
-    /// A removal or a re-read of labels: the queue still takes the address's
-    /// addition.
     AnotherJob,
 }
 
@@ -133,11 +113,7 @@ struct Queue {
     waiting: Vec<(WorkerSpec, WorkerRegistrationMode)>,
 }
 
-/// A job queue that records the jobs it took, in order, and the additions it
-/// refused. An address a case holds reads as in flight. Its addition is
-/// refused under a registration's hold and taken under another job's, as the
-/// job port says of a host's queue. In one place it is not a host's queue:
-/// its removal takes each worker a guard names whatever its revision, where
+/// Unlike a host's queue, its removal takes each worker a guard names whatever its revision, where
 /// a host's queue takes it at the guard's revision alone.
 #[derive(Default)]
 pub struct RecordedJobs {
@@ -146,25 +122,18 @@ pub struct RecordedJobs {
 }
 
 impl RecordedJobs {
-    /// Every job the queue took, in order.
     pub fn queued(&self) -> Vec<Queued> {
         self.queue.lock().queued.clone()
     }
 
-    /// The address of every addition the queue refused, in order.
     pub fn refused(&self) -> Vec<String> {
         self.queue.lock().refused.clone()
     }
 
-    /// A registration holds `url` from now on, until [`Self::release`]: the
-    /// address reads as in flight and its addition is refused.
     pub fn hold(&self, url: &str) {
         self.hold_as(url, Hold::Registration);
     }
 
-    /// A removal or a re-read of labels holds `url` from now on, until
-    /// [`Self::release`]: the address reads as in flight, and the queue still
-    /// takes its addition.
     pub fn hold_for_another_job(&self, url: &str) {
         self.hold_as(url, Hold::AnotherJob);
     }
@@ -173,20 +142,14 @@ impl RecordedJobs {
         self.queue.lock().held.insert(url.to_string(), hold);
     }
 
-    /// Another registration takes `url` right after the queue is next asked
-    /// about it: that answer is "not in flight", and the address is held from
-    /// then on.
     pub fn hold_after_the_next_read(&self, url: &str) {
         self.queue.lock().held_after_a_read.insert(url.to_string());
     }
 
-    /// The next registration of `url` is slow: the queue takes it, the
-    /// address is held, and the worker registers at [`Self::release`].
     pub fn register_at_release(&self, url: &str) {
         self.queue.lock().slow.insert(url.to_string());
     }
 
-    /// End the hold on `url`. A slow registration of it lands now.
     pub fn release(&self, url: &str) {
         let landed: Vec<(WorkerSpec, WorkerRegistrationMode)> = {
             let mut queue = self.queue.lock();
@@ -302,8 +265,6 @@ impl WorkerJobs for RecordedJobs {
     }
 }
 
-/// A running, ready pod named `name` at `ip`, carrying `labels`: the shape
-/// the Kubernetes watchers' tests feed to their label selectors.
 #[cfg(feature = "kubernetes")]
 pub fn make_labeled_pod(name: &str, ip: &str, labels: &[(&str, &str)]) -> Pod {
     let mut label_map = BTreeMap::new();

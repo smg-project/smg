@@ -1,7 +1,3 @@
-//! The guarded stream: a response body's stream that owns an RAII guard
-//! (the worker's load guard, a rate-limit reservation's safety net) and
-//! drops it with the body, however the body ends.
-
 use std::{
     pin::Pin,
     task::{Context, Poll},
@@ -9,16 +5,8 @@ use std::{
 
 use futures_util::Stream;
 
-/// A response body's stream that owns an RAII guard.
-///
-/// A streaming handler returns at once and keeps producing from a task, so
-/// what it holds for the request (the worker's load guard, a rate-limit
-/// reservation's safety net) must live as long as the response body does,
-/// however the body ends: read to its end, dropped when the client leaves,
-/// or consumed by another handler in-process. The guard rides in the body's
-/// own stream and is dropped with it, after the stream. No wrapper goes
-/// over the body for it: a body wrapper is a boxed `poll_frame` more on
-/// every frame out.
+/// The guard lives as long as the response body and is dropped with its stream, after it; no body
+/// wrapper is used, as it adds a boxed `poll_frame` on every frame.
 pub struct GuardedStream<S, G> {
     inner: S,
     _guard: G,

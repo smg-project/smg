@@ -1,9 +1,5 @@
 use super::*;
 
-/// The type's list of every kind, held to the order of the bits. The
-/// match names each, so a new kind does not compile until it has its
-/// place here, which is its place in [`EventKind::ALL`]: the one list
-/// that the set of every kind, the set's print and the cases read.
 fn kinds() -> [EventKind; 6] {
     let kinds = EventKind::EVERY;
     for (at, kind) in kinds.into_iter().enumerate() {
@@ -15,16 +11,11 @@ fn kinds() -> [EventKind; 6] {
             EventKind::Membership => 4,
             EventKind::Signal => 5,
         };
-        // Its place in the list is its bit.
         assert_eq!((place, EventSet::of([kind]).0), (at, 1 << at), "{kind:?}");
     }
     kinds
 }
 
-/// A load word made by its call states no named value. It takes a
-/// report's values whole and keeps every other field. Two words of one
-/// row are two where their values are. A word of another kind takes no
-/// value.
 #[test]
 fn a_load_word_is_made_with_no_value_and_takes_its_reports_values() {
     use crate::load::SignalCell;
@@ -73,8 +64,6 @@ fn an_event_set_holds_the_kinds_it_was_made_of_and_no_other() {
     }
 }
 
-/// A set prints the kinds it holds by name, in the order of the bits: a
-/// row in a log line or a failing case names what the row lists.
 #[test]
 fn an_event_set_prints_the_kinds_it_holds_by_name() {
     let two = EventSet::of([EventKind::Signal, EventKind::Completed]);
@@ -104,9 +93,6 @@ fn a_pair_books_one_lease_per_side_on_its_own_target() {
     assert_eq!(decode.kind, LeaseKind::Reservation);
 }
 
-/// An outcome made by its constructor states the status and the class
-/// it was given and nothing else: every measure is zero, and it names
-/// no side and no served worker. It is the literal it stands for.
 #[test]
 fn an_outcome_reported_states_its_end_and_no_measure() {
     let reported = Outcome::reported(503, TransportClass::ServerError);
@@ -124,17 +110,11 @@ fn an_outcome_reported_states_its_end_and_no_measure() {
     assert_eq!(reported, literal);
 }
 
-/// The record holds its cached count in the bytes it had: the count lies
-/// where the record's padding lay, and the record is 32 bytes as before.
 #[test]
 fn an_outcome_holds_its_cached_count_in_the_bytes_it_had() {
     assert_eq!(size_of::<Outcome>(), 32);
 }
 
-/// A completion's frame carries the cached part of the outcome's input as
-/// it stands. The frame of an outcome that states none holds no such field:
-/// its bytes are the ones a frame held before the count, and a stated count
-/// rides behind them.
 #[cfg(any(feature = "follower", feature = "controller"))]
 #[test]
 fn a_completions_frame_carries_the_cached_count_behind_the_bytes_it_held_before() {
@@ -151,9 +131,6 @@ fn a_completions_frame_carries_the_cached_count_behind_the_bytes_it_held_before(
     assert_eq!(frame.encode_to_vec(), stated);
 }
 
-/// A completion's frame carries the outcome's two token counts as they
-/// stand: a gateway's client sends a controller the frame, and a plugin's
-/// host shows it.
 #[cfg(any(feature = "follower", feature = "controller"))]
 #[test]
 fn a_completions_frame_carries_the_outcomes_two_token_counts() {

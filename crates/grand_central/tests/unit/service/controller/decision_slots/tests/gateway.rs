@@ -1,5 +1,3 @@
-//! The asking gateway's vetoes and wire limits also apply to alternate targets.
-
 use super::*;
 use crate::service::controller::gateways::SessionPlace;
 
@@ -19,7 +17,6 @@ async fn held_back_for_its_gateway_alone(bed: &mut Bed, vetoed: WorkerId) {
     held_back_under(bed, MODEL, vetoed).await;
 }
 
-/// Replay identical seeds for `OTHER` to isolate the veto's scope.
 async fn held_back_under(bed: &mut Bed, model: &str, vetoed: WorkerId) {
     let mut theirs = Vec::new();
     for (id, seed) in (1..=48).zip(1..) {
@@ -71,7 +68,6 @@ async fn a_gateways_veto_on_a_worker_that_just_joined_holds_it_back() {
     held_back_for_its_gateway_alone(&mut bed, late).await;
 }
 
-/// A session reports an open breaker through the presence table's veto path.
 #[tokio::test]
 async fn a_veto_frame_on_a_worker_that_just_joined_holds_it_back() {
     let mut bed = leading([]);
@@ -83,7 +79,6 @@ async fn a_veto_frame_on_a_worker_that_just_joined_holds_it_back() {
     held_back_for_its_gateway_alone(&mut bed, late).await;
 }
 
-/// `Hello` restores each veto through the same store path as a session frame.
 #[tokio::test]
 async fn a_hellos_veto_on_a_worker_that_just_joined_holds_it_back() {
     let mut bed = leading([]);
@@ -95,7 +90,6 @@ async fn a_hellos_veto_on_a_worker_that_just_joined_holds_it_back() {
     held_back_for_its_gateway_alone(&mut bed, late).await;
 }
 
-/// Write the vetoed worker last so its registration alone must list it for the added model.
 #[tokio::test]
 async fn a_veto_on_a_worker_given_one_more_model_in_place_holds_it_back_there() {
     const ADDED: &str = "model-b";
@@ -143,7 +137,6 @@ async fn a_pool_behind_the_gateways_open_breakers_is_refused_and_one_it_doubts_i
         veto(worker, BREAKER, Some(until));
     }
     assert_eq!(shed_at(&bed.ask(frame(2, 2)).await), at_health);
-    // One breaker closes: its worker is doubted alone.
     let doubted = workers[1];
     veto(doubted, BREAKER, None);
     for (id, seed) in (3..=10).zip(3..) {
@@ -163,7 +156,6 @@ fn targets(answer: &proto::DecideAnswer) -> Vec<WorkerId> {
     }
 }
 
-/// Counts in worker ID order, omitting workers never picked.
 fn turns(mut picked: Vec<WorkerId>) -> Vec<usize> {
     picked.sort_unstable();
     picked
@@ -172,7 +164,6 @@ fn turns(mut picked: Vec<WorkerId>) -> Vec<usize> {
         .collect()
 }
 
-/// A positive hint neither filters nor names a stage. An unknown wire alone cannot match.
 #[tokio::test]
 async fn a_gateway_is_answered_no_member_it_cannot_dial_and_none_under_a_hint_of_0() {
     const SPOKEN: &str = "model-http";
@@ -214,7 +205,6 @@ async fn a_gateway_is_answered_no_member_it_cannot_dial_and_none_under_a_hint_of
             None => assert_eq!(targets(&answer), [first], "{cell}"),
         }
     }
-    // A zero hint leaves no candidates for the wire filter to count.
     assert_eq!(bed.counts.undialed(), 4);
     ready(
         &store,
@@ -242,11 +232,9 @@ async fn a_gateway_is_answered_no_member_it_cannot_dial_and_none_under_a_hint_of
     assert_eq!(bed.counts.undialed(), 4 + 32);
 }
 
-/// A gateway stating no wires imposes no wire limit. A worker stating none matches no wire.
 #[tokio::test]
 async fn a_gateways_wires_narrow_its_decision_to_the_members_that_share_one() {
     let mut bed = leading([]);
-    // The fleet's three members state no wire.
     let answer = bed.ask(constrained(frame(1, 1), 0b111, None)).await;
     let shed = declined(proto::ShedReason::NoEndpoints, "wires");
     assert_eq!(outcome(&answer), &shed);
