@@ -17,7 +17,7 @@ use smg_worker::{
         WorkerJob, WorkerJobAsker,
     },
     registry::WorkerId,
-    workflow::find_workers_by_url,
+    workflow::{find_workers_by_url, WorkerRemovalRequest},
 };
 use tracing::{debug, info, warn};
 use wfaas::{
@@ -390,18 +390,26 @@ async fn queue_removal(
     context: &Arc<AppContext>,
     url: &str,
     entries: HashMap<String, u64>,
+    group: Option<&WorkerId>,
     asker: WorkerJobAsker,
 ) -> Result<CleanupRemoval, String> {
     let queue = context
         .worker_job_queue
         .get()
         .ok_or_else(|| "Worker job queue not initialized".to_string())?;
+    let group_pins = group.into_iter().flat_map(|id| {
+        [
+            (WorkerRemovalRequest::group_pin(id), None),
+            (id.as_str().to_string(), None),
+        ]
+    });
     let job = Job::RemoveWorker {
         url: url.to_string(),
         expected_revisions: Some(
             entries
                 .into_iter()
                 .map(|(id, revision)| (id, Some(revision)))
+                .chain(group_pins)
                 .collect(),
         ),
         asker,
@@ -675,11 +683,24 @@ impl JobHost for AppContext {
                         if state.status == WorkflowStatus::Cancelled {
                             run.ended_by_delete.store(true, Ordering::Relaxed);
                         }
+                        let reg = &context.worker_registry;
+                        let group = run.own_id.filter(|id| {
+                            reg.get(id).is_none()
+                                && reg.get_id_by_url_or_reservation(&config.url).as_ref()
+                                    == Some(*id)
+                        });
+                        let keep_group = |queued| {
+                            let keep = queued || !find_workers_by_url(reg, &config.url).is_empty();
+                            if group.is_some() && keep {
+                                run.keep_id.store(true, Ordering::Relaxed);
+                            }
+                        };
                         // A worker registered or replaced since is not this job's to remove, and
                         // the step record alone can be read before the step's end.
                         let entries = registered_entries(&context.worker_registry, &state);
                         Err(if entries.is_empty() {
                             if registered_in(&state) {
+                                keep_group(false);
                                 format!(
                                     "{failure}; its workers were registered and are no longer \
                                     the entries under their URLs (removed or replaced since)"
@@ -693,7 +714,10 @@ impl JobHost for AppContext {
                             } else {
                                 asker.clone()
                             };
-                            match queue_removal(context, &config.url, entries, asker).await {
+                            let queued =
+                                queue_removal(context, &config.url, entries, group, asker).await;
+                            keep_group(queued.is_ok());
+                            match queued {
                                 Ok(CleanupRemoval::Queued) => format!(
                                     "{failure}; its workers were registered and leave through \
                                     a queued removal"
