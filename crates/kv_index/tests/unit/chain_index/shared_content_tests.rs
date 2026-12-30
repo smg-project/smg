@@ -1,0 +1,659 @@
+//! Stores whose engine hashes and contents disagree, against `ReferenceIndexer`: a worker shares a
+//! run up to the first other content, and what one worker sends never moves another's scores.
+
+use std::{
+    ops::Range,
+    sync::{atomic::AtomicBool, mpsc, Barrier},
+    time::{Duration, Instant},
+};
+
+use super::*;
+use crate::churn::Rng;
+
+struct Both {
+    index: ChainIndex,
+    reference: ReferenceIndexer,
+    maps: Vec<ChainBlockMap>,
+}
+
+impl Both {
+    fn new(workers: u32) -> Self {
+        let index = ChainIndex::with_max_workers(8);
+        for worker in 0..workers {
+            assert_eq!(index.intern_worker(&format!("w{worker}")), Ok(worker));
+        }
+        Self {
+            index,
+            reference: ReferenceIndexer::new(),
+            maps: (0..workers).map(|_| ChainBlockMap::default()).collect(),
+        }
+    }
+
+    fn try_store(
+        &mut self,
+        worker: u32,
+        blocks: &[StoredBlock],
+        parent: Option<SequenceHash>,
+    ) -> bool {
+        let map = &mut self.maps[worker as usize];
+        let indexed = self.index.apply_stored(worker, blocks, parent, map);
+        let referred = self.reference.apply_stored(worker, blocks, parent);
+        indexed.is_ok() && referred.is_ok()
+    }
+
+    fn store(&mut self, worker: u32, blocks: &[StoredBlock], parent: Option<SequenceHash>) {
+        assert!(
+            self.try_store(worker, blocks, parent),
+            "a store was refused"
+        );
+    }
+
+    fn remove(&mut self, worker: u32, hashes: &[SequenceHash]) {
+        let map = &mut self.maps[worker as usize];
+        self.index.apply_removed(worker, hashes, map);
+        self.reference.apply_removed(worker, hashes);
+    }
+
+    fn score(&self, worker: u32, prompt: &[ContentHash]) -> u32 {
+        let found = self.index.find_matches(prompt, false).scores;
+        found.get(&worker).copied().unwrap_or(0)
+    }
+
+    fn mismatches(&self) -> usize {
+        self.index.landing_mismatches.load(Ordering::Relaxed)
+    }
+
+    fn conflicts(&self) -> usize {
+        self.index.engine_conflicts.load(Ordering::Relaxed)
+    }
+}
+
+fn chain(stream: u64, len: usize) -> Vec<ContentHash> {
+    (0..len).map(|p| content(stream, p)).collect()
+}
+
+/// `blocks` under their right engine hashes, those of `wrong` with contents of `stream`.
+fn with_wrong(blocks: &[StoredBlock], wrong: Range<usize>, stream: u64) -> Vec<StoredBlock> {
+    let mut blocks = blocks.to_vec();
+    for at in wrong {
+        blocks[at].content_hash = content(stream, at);
+    }
+    blocks
+}
+
+fn contents(blocks: &[StoredBlock]) -> Vec<ContentHash> {
+    blocks.iter().map(|block| block.content_hash).collect()
+}
+
+const FAULTY: u32 = 0;
+const HONEST: u32 = 1;
+
+#[test]
+fn leading_same_contents_end_at_the_first_other_one() {
+    let blocks = blocks_of(&chain(1, 26));
+    for len in 0..=blocks.len() {
+        for first_other in 0..=len {
+            for slots in [len, blocks.len()] {
+                let slots: Vec<AtomicU64> = (0..slots)
+                    .map(|at| {
+                        let other = at == first_other && at < len;
+                        AtomicU64::new(if other { 0 } else { blocks[at].content_hash.0 })
+                    })
+                    .collect();
+                assert_eq!(leading_same_contents(&blocks[..len], &slots), first_other);
+                assert_eq!(leading_same_contents(&blocks, &slots[..len]), first_other);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wrong_middle_block_moves_only_its_senders_score_in_either_order() {
+    let mut found = Vec::new();
+    for (len, wrong) in [(3, 1), (88, 43)] {
+        let prompt = chain(1, len);
+        let right = blocks_of(&prompt);
+        let faulty = with_wrong(&right, wrong..wrong + 1, 2);
+        for faulty_first in [true, false] {
+            let mut both = Both::new(2);
+            if faulty_first {
+                both.store(FAULTY, &faulty, None);
+                both.store(HONEST, &right, None);
+            } else {
+                both.store(HONEST, &right, None);
+                both.store(FAULTY, &faulty, None);
+            }
+            found.push([both.score(HONEST, &prompt), both.score(FAULTY, &prompt)]);
+            let own = contents(&faulty);
+            found.push([both.score(HONEST, &own), both.score(FAULTY, &own)]);
+            found.push([u32::from(both.index.debug_blocks() == both.reference.blocks()); 2]);
+        }
+    }
+    let three = [[3, 1], [1, 3], [1, 1]];
+    let long = [[88, 43], [43, 88], [1, 1]];
+    assert_eq!(found, [three, three, long, long].concat());
+}
+
+#[test]
+fn a_wrong_block_leaves_no_claim_on_the_right_one_after_the_honest_worker() {
+    let prompt = chain(1, 3);
+    let right = blocks_of(&prompt);
+    let mut both = Both::new(2);
+    both.store(HONEST, &right, None);
+    both.store(FAULTY, &with_wrong(&right, 1..2, 2), None);
+    both.remove(
+        HONEST,
+        &right.iter().map(|b| b.seq_hash).collect::<Vec<_>>(),
+    );
+    assert_eq!(both.score(FAULTY, &prompt), 1);
+    assert_eq!(both.index.debug_blocks(), both.reference.blocks());
+}
+
+/// The 24 children the last loop hangs at one place make their table grow four times.
+#[test]
+fn a_wrong_block_inside_a_run_is_counted_once_for_any_sender() {
+    const LEN: usize = 21;
+    let mut both = Both::new(3);
+    let (mut stream, mut other) = (100, Vec::new());
+    for wrong in 1..LEN {
+        for held in [0, 1, wrong, LEN] {
+            for (has_child, from_root) in
+                [(false, true), (false, false), (true, true), (true, false)]
+            {
+                stream += 3;
+                let right = blocks_of(&chain(stream, LEN));
+                both.store(HONEST, &right, None);
+                if has_child {
+                    both.store(2, &with_wrong(&right, LEN - 1..LEN, stream + 1), None);
+                }
+                if held > 0 {
+                    both.store(FAULTY, &right[..held], None);
+                }
+                let from = if from_root || held == 0 {
+                    0
+                } else {
+                    held.min(wrong)
+                };
+                let sent = with_wrong(&right, wrong..wrong + 1, stream + 2);
+                // The second time its child is there already.
+                for again in [false, true] {
+                    let before = both.mismatches();
+                    let parent = (from > 0).then(|| right[from - 1].seq_hash);
+                    both.store(FAULTY, &sent[from..], parent);
+                    let counted = both.mismatches() - before;
+                    if counted != 1 {
+                        other.push((wrong, held, has_child, from_root, again, counted));
+                    }
+                }
+            }
+        }
+    }
+    assert!(other.is_empty(), "of 640 stores: {other:?}");
+    let right = blocks_of(&chain(1, LEN));
+    both.store(HONEST, &right, None);
+    for sibling in 0..24 {
+        let before = both.mismatches();
+        both.store(FAULTY, &with_wrong(&right, 5..6, 2 + sibling), None);
+        assert_eq!(both.mismatches() - before, 1, "child {sibling}");
+    }
+    assert_eq!(both.index.debug_blocks(), both.reference.blocks());
+}
+
+/// What `store_in_run` makes of a compare that was made before the run changed.
+#[test]
+fn a_compare_holds_while_its_run_keeps_its_array_and_is_not_cut() {
+    const NEWCOMER: u32 = 2;
+    let prompt = chain(1, 40);
+    let right = blocks_of(&prompt);
+    let mut sent = right[..10].to_vec();
+    for block in &mut sent {
+        block.seq_hash.0 ^= 0x5bd1_e995;
+    }
+    let mut parted = right[..10].to_vec();
+    parted[9].content_hash = content(2, 9);
+    // The run of 8 grows to `Some` length, two of it in its own array, or is cut before its sixth block.
+    let cases = [
+        (Some(8), &sent[..], Some((8, 8)), 0),
+        (Some(9), &sent[..], Some((9, 9)), 0),
+        (Some(10), &sent[..], Some((10, 10)), 0),
+        (Some(10), &parted[..], Some((9, 0)), 1),
+        (Some(9), &parted[..], Some((9, 0)), 0),
+        (Some(40), &sent[..], None, 0),
+        (None, &sent[..], None, 0),
+    ];
+    for (case, (grown, sent, expected, mismatches)) in cases.into_iter().enumerate() {
+        let mut both = Both::new(3);
+        both.store(HONEST, &right[..8], None);
+        let run_id = both.maps[HONEST as usize]
+            .get(right[0].seq_hash)
+            .expect("a run")
+            .run;
+        let index = &both.index;
+        let (run, writer) = index.slab.run_and_writer(run_id);
+        let (window, _) = run.snapshot_full(writer);
+        let found = index.match_run(sent, &window, 0);
+        assert_eq!((found.matched, found.mismatch), (8, false), "case {case}");
+        match grown {
+            Some(to) if to > 8 => both.store(HONEST, &right[8..to], Some(right[7].seq_hash)),
+            Some(_) => {}
+            None => both.remove(HONEST, &[right[5].seq_hash]),
+        }
+        let index = &both.index;
+        let (run, writer, coverage) = index.slab.run_writer_and_coverage(run_id);
+        let mut pending = PendingRuns::Empty;
+        let end = index.store_in_run(
+            NEWCOMER,
+            run_id,
+            run,
+            coverage,
+            &mut writer.meta.lock(),
+            0,
+            sent,
+            Some(found),
+            0,
+            &mut pending,
+        );
+        let placed = pending
+            .as_slice()
+            .first()
+            .map(|placed| (placed.count, placed.conflicts));
+        assert_eq!(
+            matches!(end, InRun::Again),
+            expected.is_none(),
+            "case {case}"
+        );
+        assert_eq!(placed, expected, "case {case}");
+        assert_eq!(both.mismatches(), mismatches, "case {case}");
+    }
+}
+
+/// `HONEST` holds the run whose id this gives.
+fn long_run(right: &[StoredBlock]) -> (ChainIndex, u32) {
+    let index = ChainIndex::with_max_workers(8);
+    for worker in 0..3 {
+        assert_eq!(index.intern_worker(&format!("w{worker}")), Ok(worker));
+    }
+    let mut map = ChainBlockMap::default();
+    index
+        .apply_stored(HONEST, right, None, &mut map)
+        .expect("a store");
+    let run_id = map.get(right[0].seq_hash).expect("a run").run;
+    (index, run_id)
+}
+
+/// The run's lock is held here until the store has compared all of it.
+#[test]
+fn a_store_compares_a_run_once_and_without_its_lock() {
+    const LEN: usize = 4096;
+    let right = blocks_of(&chain(1, LEN));
+    let (index, run_id) = long_run(&right);
+    let writer = index.slab.writer(run_id);
+    let compared = || index.arena.compared.load(Ordering::Relaxed);
+    let mut found = Vec::new();
+    for held in [0, 1, LEN / 2] {
+        let mut map = ChainBlockMap::default();
+        if held > 0 {
+            index
+                .apply_stored(FAULTY, &right[..held], None, &mut map)
+                .expect("a store");
+        }
+        let before = compared();
+        let meta = writer.meta.lock();
+        let without_lock = std::thread::scope(|scope| {
+            let store = scope.spawn(|| index.apply_stored(FAULTY, &right, None, &mut map));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while compared() - before < LEN && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let without_lock = compared() - before;
+            drop(meta);
+            store.join().expect("a thread").expect("the store");
+            without_lock
+        });
+        found.push((without_lock, compared() - before));
+        index.apply_cleared(FAULTY, &mut map);
+    }
+    assert_eq!(found, [(LEN, LEN); 3]);
+}
+
+/// The locks of the root and of the run are held here until the stores are done: one of held blocks,
+/// one that parts from a run that has a child, and the same again, whose child is there by then.
+#[test]
+fn a_store_that_only_reads_a_run_waits_for_no_lock() {
+    let right = blocks_of(&chain(1, 20));
+    let mut both = Both::new(3);
+    both.store(HONEST, &right, None);
+    both.store(2, &with_wrong(&right, 19..20, 2), None);
+    both.store(FAULTY, &right[..10], None);
+    let parted = with_wrong(&right[..11], 10..11, 3);
+    let run_id = both.maps[HONEST as usize]
+        .get(right[0].seq_hash)
+        .expect("a run")
+        .run;
+    let (index, map) = (&both.index, &mut both.maps[FAULTY as usize]);
+    let root = root_id(index.root_for(right[0].content_hash.0));
+    let locks = [root, run_id].map(|id| index.run_and_writer(id).1.meta.lock());
+    let (done, finished) = mpsc::channel();
+    let without_lock = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            for blocks in [&right[..10], &parted, &parted] {
+                index
+                    .apply_stored(FAULTY, blocks, None, map)
+                    .expect("a store");
+                done.send(()).expect("the test waits");
+            }
+        });
+        let limit = Duration::from_secs(10);
+        let stores = (0..3)
+            .take_while(|_| finished.recv_timeout(limit).is_ok())
+            .count();
+        drop(locks);
+        stores
+    });
+    assert_eq!(without_lock, 3);
+}
+
+/// A worker tells the 4,096 blocks it holds while another stores and removes the first four, each time
+/// a change of the run. Goes on until 100 of the stores had one while they ran.
+#[test]
+fn a_store_of_held_blocks_compares_them_once_however_often_the_run_changes() {
+    const LEN: usize = 4096;
+    let right = blocks_of(&chain(1, LEN));
+    let names: Vec<SequenceHash> = right[..4].iter().map(|block| block.seq_hash).collect();
+    let (index, run_id) = long_run(&right);
+    let (run, stop) = (index.slab.run(run_id), AtomicBool::new(false));
+    let mut map = ChainBlockMap::default();
+    index
+        .apply_stored(FAULTY, &right, None, &mut map)
+        .expect("a store");
+    let before = index.arena.compared.load(Ordering::Relaxed);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (mut stores, mut met) = (0, 0);
+    let small = std::thread::scope(|scope| {
+        let other = scope.spawn(|| {
+            let (mut map, mut stores) = (ChainBlockMap::default(), 0);
+            while !stop.load(Ordering::Relaxed) {
+                index
+                    .apply_stored(2, &right[..4], None, &mut map)
+                    .expect("a store");
+                index.apply_removed(2, &names, &mut map);
+                stores += 1;
+            }
+            stores
+        });
+        while met < 100 && Instant::now() < deadline {
+            let version = run.version.load(Ordering::Acquire);
+            let told = index.apply_stored(FAULTY, &right, None, &mut map);
+            met += usize::from(run.version.load(Ordering::Acquire) != version);
+            stores += 1;
+            if told.is_err() {
+                break;
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        other.join().expect("the other worker")
+    });
+    let compared = index.arena.compared.load(Ordering::Relaxed) - before;
+    assert!(
+        met >= 100,
+        "only {met} of {stores} stores had a change of the run"
+    );
+    assert_eq!(
+        compared,
+        stores * LEN + small * 4,
+        "{stores} and {small} stores"
+    );
+}
+
+/// A second worker's store parts from a run of 12 in every way: its contents differ from `from` up to
+/// `to` and come back, its engine hashes differ from `names` on.
+#[test]
+fn names_and_contents_that_part_anywhere_are_placed_by_content() {
+    const LEN: usize = 12;
+    let mut both = Both::new(2);
+    let (mut wrong, mut met, mut stream) = (Vec::new(), [0usize; 4], 1000);
+    for from in 0..=LEN {
+        for to in from + 1..=LEN + usize::from(from == LEN) {
+            for names in 0..=LEN {
+                stream += 2;
+                let right = blocks_of(&chain(stream, LEN + 1));
+                both.store(HONEST, &right, None);
+                both.store(FAULTY, &right[..1], None);
+                let mut other = with_wrong(&right[1..], from..to.min(LEN), stream + 1);
+                for block in &mut other[names..] {
+                    block.seq_hash.0 ^= 0x5bd1_e995;
+                }
+                let before = (both.mismatches(), both.conflicts());
+                both.store(FAULTY, &other, Some(right[0].seq_hash));
+                let counted = (both.mismatches() - before.0, both.conflicts() - before.1);
+                let known_name = from < names;
+                // A known name on another content, with the run's contents again before the names end;
+                // the same without; an own name on the run's content; both part at one block.
+                let case = match (known_name && from < LEN, names < from) {
+                    (true, _) if to < names => 0,
+                    (true, _) => 1,
+                    (_, true) => 2,
+                    _ => 3,
+                };
+                met[case] += 1;
+                let own = [&right[..1], &other].concat();
+                let scores = [
+                    both.score(HONEST, &contents(&right)),
+                    both.score(FAULTY, &contents(&right)),
+                    both.score(HONEST, &contents(&own)),
+                    both.score(FAULTY, &contents(&own)),
+                ];
+                let (whole, shared) = (LEN as u32 + 1, from as u32 + 1);
+                let expected = (
+                    usize::from(known_name && from < LEN),
+                    from.saturating_sub(names),
+                );
+                if scores != [whole, shared, shared, whole] || counted != expected {
+                    wrong.push((from, to, names));
+                }
+            }
+        }
+    }
+    assert_eq!(met, [286, 364, 298, 79], "stores that meet each case");
+    assert!(
+        wrong.is_empty(),
+        "{} of 1,027 stores: {wrong:?}",
+        wrong.len()
+    );
+    assert_eq!(both.index.debug_blocks(), both.reference.blocks());
+}
+
+/// 40 events: workers below `faulty` put wrong contents under right engine hashes, and the last has
+/// hashes of its own. Whether the others' scores and blocks were the reference's, how many of their
+/// stores met another content under a hash they sent, how many shared three blocks under others.
+fn others_keep_their_scores(seed: u64, faulty: u32) -> (bool, [usize; 2]) {
+    const WORKERS: u32 = 4;
+    let mut rng = Rng::new(seed);
+    let mut both = Both::new(WORKERS);
+    let mut held: Vec<BTreeSet<SequenceHash>> = vec![BTreeSet::new(); WORKERS as usize];
+    let mut prompts: Vec<Vec<ContentHash>> = Vec::new();
+    for stream in 0..6 {
+        let mut prompt = Vec::new();
+        if !prompts.is_empty() {
+            let from = &prompts[rng.below(prompts.len())];
+            prompt.extend_from_slice(&from[..rng.below(from.len() + 1)]);
+        }
+        let len = prompt.len().max(1 + rng.below(24));
+        prompt.extend((prompt.len()..len).map(|p| content(stream, p)));
+        prompts.push(prompt);
+    }
+    let mut asked = prompts.clone();
+    let (mut right, mut met) = (true, [0; 2]);
+    for _ in 0..40 {
+        let worker = rng.below(WORKERS as usize) as u32;
+        let names = &mut held[worker as usize];
+        if rng.below(4) == 0 && !names.is_empty() {
+            let gone: Vec<SequenceHash> = names
+                .iter()
+                .copied()
+                .filter(|_| rng.below(3) == 0)
+                .collect();
+            names.retain(|name| !gone.contains(name));
+            both.remove(worker, &gone);
+        } else {
+            let prompt = &prompts[rng.below(prompts.len())];
+            let to = 1 + rng.below(prompt.len());
+            let mut blocks = blocks_of(&prompt[..to]);
+            if worker == WORKERS - 1 {
+                for block in &mut blocks {
+                    block.seq_hash.0 ^= 0x5bd1_e995;
+                }
+            }
+            if worker < faulty && rng.below(2) == 0 {
+                let at = rng.below(to);
+                blocks = with_wrong(&blocks, at..at + 1, 100 + rng.below(3) as u64);
+                asked.push(contents(&blocks));
+            }
+            let after = (1..to)
+                .rev()
+                .find(|&at| names.contains(&blocks[at - 1].seq_hash));
+            let from = after.filter(|_| rng.below(2) == 0).unwrap_or(0);
+            let parent = (from > 0).then(|| blocks[from - 1].seq_hash);
+            names.extend(blocks[from..].iter().map(|block| block.seq_hash));
+            let before = (both.mismatches(), both.conflicts());
+            if !both.try_store(worker, &blocks[from..], parent) {
+                // One hash for two blocks can cost its sender a parent: the program ends there.
+                assert!(
+                    worker < faulty,
+                    "program {seed}: an honest store was refused"
+                );
+                break;
+            }
+            if worker >= faulty {
+                met[0] += usize::from(both.mismatches() > before.0);
+                met[1] += usize::from(both.conflicts() >= before.1 + 3);
+            }
+        }
+        for prompt in &asked {
+            let expected = both.reference.find_matches(prompt);
+            let found = both.index.find_matches(prompt, false).scores;
+            right &= (faulty..WORKERS).all(|w| found.get(&w) == expected.get(&w));
+        }
+    }
+    let of_others = |blocks: BTreeSet<(u32, usize, ContentHash, SequenceHash)>| {
+        blocks
+            .into_iter()
+            .filter(|block| block.0 >= faulty)
+            .collect::<Vec<_>>()
+    };
+    right &= of_others(both.index.debug_blocks()) == of_others(both.reference.blocks());
+    (right, met)
+}
+
+#[test]
+fn wrong_contents_of_one_or_two_workers_never_move_the_scores_of_the_others() {
+    let (mut wrong, mut met) = (Vec::new(), [[0; 2]; 2]);
+    for faulty in [1, 2] {
+        for seed in 1..=100 {
+            let (right, stores) = others_keep_their_scores(seed, faulty);
+            for (programs, stores) in met[faulty as usize - 1].iter_mut().zip(stores) {
+                *programs += usize::from(stores > 0);
+            }
+            if !right {
+                wrong.push((faulty, seed));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} of 200 programs: {wrong:?}",
+        wrong.len()
+    );
+    let enough = met.iter().all(|met| met[0] >= 20 && met[1] >= 50);
+    assert!(
+        enough,
+        "of 100 programs each, {met:?} met a wrong content, other hashes"
+    );
+}
+
+/// Lane 0 sends one wrong content a prompt, the others none; all store, cut and leave the same eight.
+/// What the others do must not show in a lane's score or its blocks at the end. Goes on until 100
+/// honest stores had another lane take a block out of their prompt while they ran.
+#[test]
+fn four_threads_that_share_cut_and_leave_runs_keep_their_own_scores() {
+    const LEN: usize = 64;
+    const ENOUGH: usize = 100;
+    let right: Vec<Vec<StoredBlock>> = (0..8).map(|p| blocks_of(&chain(p, LEN))).collect();
+    let faulty: Vec<Vec<StoredBlock>> = (0..8)
+        .map(|p| with_wrong(&right[p], 7 * p + 5..7 * p + 6, 100))
+        .collect();
+    let sent = |lane: u32| if lane == FAULTY { &faulty } else { &right };
+    let index = ChainIndex::with_max_workers(8);
+    for lane in 0..4 {
+        assert_eq!(index.intern_worker(&format!("w{lane}")), Ok(lane));
+    }
+    let cuts: Vec<AtomicUsize> = (0..8).map(|_| AtomicUsize::new(0)).collect();
+    let (met, wrong) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let start = Barrier::new(4);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let ledgers: Vec<[[bool; LEN]; 8]> = std::thread::scope(|scope| {
+        let lanes: Vec<_> = (0..4)
+            .map(|lane| {
+                let (index, cuts, met, wrong, start) = (&index, &cuts, &met, &wrong, &start);
+                let sent = sent(lane);
+                scope.spawn(move || {
+                    let mut rng = Rng::new(u64::from(lane) + 1);
+                    let (mut map, mut ledger) = (ChainBlockMap::default(), [[false; LEN]; 8]);
+                    start.wait();
+                    for round in 0.. {
+                        let enough = met.load(Ordering::Relaxed) >= ENOUGH;
+                        if round >= 200 && (enough || Instant::now() > deadline) {
+                            break;
+                        }
+                        let prompt = rng.below(8);
+                        let (blocks, held) = (&sent[prompt], &mut ledger[prompt]);
+                        let len = [LEN, 1 + rng.below(LEN)][rng.below(2)];
+                        let before = cuts[prompt].load(Ordering::Acquire);
+                        index
+                            .apply_stored(lane, &blocks[..len], None, &mut map)
+                            .expect("a store from the root");
+                        if lane != FAULTY && cuts[prompt].load(Ordering::Acquire) != before {
+                            met.fetch_add(1, Ordering::Relaxed);
+                        }
+                        held[..len].fill(true);
+                        let own = held.iter().take_while(|&&held| held).count() as u32;
+                        let found = index.find_matches(&contents(blocks), false).scores;
+                        if found.get(&lane) != Some(&own) {
+                            wrong.fetch_add(1, Ordering::Relaxed);
+                        }
+                        let from = rng.below(len);
+                        let gone = [from..from + 1, 0..LEN][rng.below(2)].clone();
+                        for at in gone {
+                            if std::mem::take(&mut held[at]) {
+                                index.apply_removed(lane, &[blocks[at].seq_hash], &mut map);
+                                cuts[prompt].fetch_add(1, Ordering::Release);
+                            }
+                        }
+                    }
+                    ledger
+                })
+            })
+            .collect();
+        lanes
+            .into_iter()
+            .map(|lane| lane.join().expect("a lane"))
+            .collect()
+    });
+    let (met, wrong) = (met.into_inner(), wrong.into_inner());
+    assert!(
+        met >= ENOUGH,
+        "only {met} stores had a block of their prompt go while they ran"
+    );
+    assert_eq!(wrong, 0, "scores that another lane moved");
+    // The index names a block by the hash its contents reach, not by its engine's.
+    let mut expected = BTreeSet::new();
+    for (lane, ledger) in (0..).zip(&ledgers) {
+        for (blocks, held) in sent(lane).iter().zip(ledger) {
+            let reached = blocks_of(&contents(blocks));
+            for (at, block) in reached.iter().enumerate().filter(|&(at, _)| held[at]) {
+                expected.insert((lane, at, block.content_hash, block.seq_hash));
+            }
+        }
+    }
+    assert_eq!(index.debug_blocks(), expected);
+}

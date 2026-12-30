@@ -35,9 +35,9 @@
 //! per worker, so one engine reusing a hash cannot corrupt another worker's view. The index carries
 //! one engine hash per distinct block (the first holder's) in an array parallel to the content
 //! hashes. The engine hash is a chain hash (of the parent's hash and the block's content), so a
-//! store walk matches a run by one engine hash at the end of its window (`match_run`); the
-//! content hash at the landing is still checked, and a store that fails it
-//! (`landing_mismatches`) is placed by content, block by block. A worker whose engine names the
+//! store could match a run by one hash; a wrong content under a right one would then move other
+//! workers' scores, so `match_run` compares every content. A store that meets such a content in
+//! a run (`landing_mismatches`) is placed by content from there on. A worker whose engine names the
 //! same content by other hashes (`engine_conflicts` in the stats) is matched by content too; its
 //! own hashes key its lane map.
 //!
@@ -319,6 +319,8 @@ enum Claim {
 
 enum InRun<'b> {
     Done,
+    /// The run was not compared as it is now: look again, without its lock.
+    Again,
     Continue(&'b [StoredBlock]),
     ContinueAt(&'b [StoredBlock], usize),
     MoveTo(u32, u32),
@@ -397,6 +399,32 @@ impl<T: Copy> InlineTwo<T> {
             }
         }
     }
+}
+
+/// What a store's compare with a run found, from the store's place in it to `end`, in array `block`.
+#[derive(Clone, Copy)]
+struct Compared {
+    block: u32,
+    end: u32,
+    matched: usize,
+    /// How many of the matched blocks have other engine hashes in the run.
+    conflicts: usize,
+    /// The next block has its engine hash in the run, with another content.
+    mismatch: bool,
+}
+
+#[inline]
+fn leading_same_contents(stored: &[StoredBlock], slots: &[AtomicU64]) -> usize {
+    let same = |(block, slot): (&StoredBlock, &AtomicU64)| {
+        block.content_hash.0 == slot.load(Ordering::Relaxed)
+    };
+    let steps = stored.as_chunks::<8>().0.iter();
+    let whole = 8 * steps
+        .zip(slots.as_chunks::<8>().0)
+        .take_while(|(blocks, slots)| blocks.iter().zip(*slots).all(same))
+        .count();
+    let rest = stored[whole..].iter().zip(&slots[whole..]);
+    whole + rest.take_while(|&pair| same(pair)).count()
 }
 
 fn engine_conflicts(stored: &[StoredBlock], engines: &[AtomicU64]) -> usize {
@@ -1515,6 +1543,8 @@ impl ChainIndex {
         map: &mut ChainBlockMap,
         pending: &mut PendingRuns,
     ) -> Walk {
+        // Kept until the walk moves: others can change a run faster than it is compared.
+        let mut found: Option<Compared> = None;
         let (mut run_id, mut offset, mut expected) = match origin {
             None => {
                 let root = self.root_for(blocks[0].content_hash.0);
@@ -1546,43 +1576,27 @@ impl ChainIndex {
                 return Walk::Restart;
             }
             let block_start = blocks.len() - remaining.len();
-            let plan = if force_lock {
-                force_lock = false;
-                Plan::Lock
-            } else if let Some(coverage) = coverage.filter(|_| offset != len) {
-                let held = self.held_in(coverage, &window, worker);
-                if held < offset {
-                    Plan::Lock
-                } else if held == offset {
-                    let head = remaining[0].content_hash.0;
-                    if offset != 0
-                        && self
-                            .arena
-                            .word(window.block + window.base + offset as u32)
-                            .load(Ordering::Relaxed)
-                            != head
-                    {
-                        self.plan_child(&window, offset, head)
-                    } else {
-                        Plan::Lock
-                    }
-                } else {
-                    let data = window.block + window.base + offset as u32;
-                    let hashes = self.arena.words(data, len - offset);
-                    let engines = self
-                        .arena
-                        .words(window.engine + window.base + offset as u32, len - offset);
-                    let (matched, conflicts) = self.match_run(hashes, engines, remaining, false);
-                    if matched > 0 && offset + matched <= held {
-                        Plan::Skip(matched, conflicts)
-                    } else if matched == 0 && offset > 0 {
-                        self.plan_child(&window, offset, remaining[0].content_hash.0)
-                    } else {
-                        Plan::Lock
-                    }
+            let head = remaining[0].content_hash.0;
+            let held = coverage
+                .filter(|_| offset != len)
+                .map(|coverage| self.held_in(coverage, &window, worker));
+            found = held.filter(|&held| held >= offset).map(|_| {
+                found
+                    .and_then(|found| {
+                        self.still_compared(found, window.block, len, || window, offset, remaining)
+                    })
+                    .unwrap_or_else(|| self.match_run(remaining, &window, offset))
+            });
+            let plan = match (held, found) {
+                _ if std::mem::take(&mut force_lock) => Plan::Lock,
+                (None, _) => self.plan_root_or_child(run_id, &window, len, head),
+                (_, Some(found)) if found.matched == 0 && offset > 0 => {
+                    self.plan_child(&window, offset, head)
                 }
-            } else {
-                self.plan_root_or_child(run_id, &window, len, remaining[0].content_hash.0)
+                (Some(held), Some(found)) if (1..=held - offset).contains(&found.matched) => {
+                    Plan::Skip(found.matched, found.conflicts)
+                }
+                _ => Plan::Lock,
             };
             if !run.confirm(version) {
                 continue;
@@ -1592,7 +1606,6 @@ impl ChainIndex {
                     if !self.arena.array_fits(capacity_for(remaining.len())) {
                         return Walk::AtCap(0);
                     }
-                    let head = remaining[0].content_hash.0;
                     // Nothing is published until pair and run are taken: at the end of the arena
                     // or the slab the store is declined as at a cap, with what it took given back.
                     let Some((block, engine)) = self.arena.alloc_pair(
@@ -1621,6 +1634,7 @@ impl ChainIndex {
                     set(self.slab.coverage(new_id), worker);
                     match self.insert_child(run_id, new_id, at, head, version) {
                         Claim::Inserted => {
+                            self.count_mismatch(found);
                             pending.push(Placed {
                                 run: new_id,
                                 offset: 0,
@@ -1633,6 +1647,7 @@ impl ChainIndex {
                             return Walk::Done;
                         }
                         Claim::Exists(child, generation) => {
+                            self.count_mismatch(found.take());
                             self.discard_run(new_id, worker);
                             run_id = child;
                             expected = generation;
@@ -1661,8 +1676,10 @@ impl ChainIndex {
                     }
                     remaining = &remaining[matched..];
                     offset += matched;
+                    found = None;
                 }
                 Plan::Descend(child, generation) => {
+                    self.count_mismatch(found.take());
                     run_id = child;
                     expected = generation;
                     offset = 0;
@@ -1677,11 +1694,11 @@ impl ChainIndex {
                             worker,
                             run_id,
                             run,
-                            writer,
                             coverage,
                             &mut meta,
                             offset,
                             remaining,
+                            found,
                             block_start,
                             pending,
                         ),
@@ -1689,6 +1706,7 @@ impl ChainIndex {
                     };
                     let next = match in_run {
                         InRun::Done => return Walk::Done,
+                        InRun::Again => continue,
                         InRun::Continue(rest) => {
                             remaining = rest;
                             let end = run.len();
@@ -1727,6 +1745,7 @@ impl ChainIndex {
                     drop(meta);
                     match next {
                         Ok(Some((child, generation))) => {
+                            found = None;
                             run_id = child;
                             expected = generation;
                             offset = 0;
@@ -1739,53 +1758,66 @@ impl ChainIndex {
         }
     }
 
-    /// An engine hash is a chain hash, so the match is decided by the engine hash at the window's
-    /// end, bisecting on a mismatch; content checks fall back to per-block compare.
-    fn match_run(
-        &self,
-        contents: &[AtomicU64],
-        engines: &[AtomicU64],
-        remaining: &[StoredBlock],
-        count: bool,
-    ) -> (usize, usize) {
-        let window = remaining.len().min(contents.len()).min(engines.len());
-        if window == 0 {
-            return (0, 0);
-        }
-        let engine_eq = |at: usize| remaining[at].seq_hash.0 == engines[at].load(Ordering::Relaxed);
-        let content_eq =
-            |at: usize| remaining[at].content_hash.0 == contents[at].load(Ordering::Relaxed);
-        let matched = if engine_eq(window - 1) {
-            window
-        } else {
-            let (mut low, mut high) = (0usize, window - 1);
-            while low < high {
-                let mid = low + (high - low) / 2;
-                if engine_eq(mid) {
-                    low = mid + 1;
-                } else {
-                    high = mid;
-                }
-            }
-            low
+    /// How many leading blocks of `stored` the run holds from `offset`, which is below its end. Engine
+    /// hashes are chain hashes: where the last of them is the run's, all are.
+    fn match_run(&self, stored: &[StoredBlock], window: &Window, offset: usize) -> Compared {
+        let left = window.len as usize - offset;
+        let slots = |array: u32| {
+            let first = array + window.base + offset as u32;
+            self.arena.words(first, left)
         };
-        let landing_holds = matched == 0 || content_eq(matched - 1);
-        let same_content_after = matched < window && content_eq(matched);
-        if landing_holds && !same_content_after {
-            return (matched, 0);
+        let names = slots(window.engine);
+        let matched = leading_same_contents(stored, slots(window.block));
+        #[cfg(test)]
+        self.arena.compared.fetch_add(matched, Ordering::Relaxed);
+        let same_name = |at: usize| stored[at].seq_hash.0 == names[at].load(Ordering::Relaxed);
+        Compared {
+            block: window.block,
+            end: window.len,
+            matched,
+            conflicts: if matched == 0 || same_name(matched - 1) {
+                0
+            } else {
+                engine_conflicts(&stored[..matched], names)
+            },
+            mismatch: matched < stored.len().min(names.len()) && same_name(matched),
         }
-        if !landing_holds && count {
+    }
+
+    /// `found` for the same life of the run, now in array `block` and ending at `end`; `None` where it
+    /// was cut or has another array. An array's contents below its run's end are never rewritten,
+    /// and a run never returns to an array: one it outgrew is too small, one it was cut off in is
+    /// its parent's too.
+    #[inline]
+    fn still_compared(
+        &self,
+        found: Compared,
+        block: u32,
+        end: usize,
+        window: impl FnOnce() -> Window,
+        offset: usize,
+        remaining: &[StoredBlock],
+    ) -> Option<Compared> {
+        let (before, matched) = (found.end as usize, found.matched);
+        if end < before || block != found.block {
+            return None;
+        }
+        if end == before {
+            return Some(found);
+        }
+        let more = self.match_run(&remaining[matched..], &window(), offset + matched);
+        Some(Compared {
+            matched: matched + more.matched,
+            conflicts: found.conflicts + more.conflicts,
+            ..more
+        })
+    }
+
+    /// For a store that leaves a run where `found` ended.
+    fn count_mismatch(&self, found: Option<Compared>) {
+        if found.is_some_and(|found| found.mismatch) {
             self.landing_mismatches.fetch_add(1, Ordering::Relaxed);
         }
-        let matched = remaining
-            .iter()
-            .zip(contents)
-            .take_while(|(stored, slot)| stored.content_hash.0 == slot.load(Ordering::Relaxed))
-            .count();
-        (
-            matched,
-            engine_conflicts(&remaining[..matched], &engines[..matched]),
-        )
     }
 
     #[inline]
@@ -1835,11 +1867,11 @@ impl ChainIndex {
         worker: u32,
         run_id: u32,
         run: &Run,
-        writer: &RunWriter,
         coverage: Coverage<'_>,
         meta: &mut RunMeta,
         offset: usize,
         remaining: &'b [StoredBlock],
+        found: Option<Compared>,
         block_start: usize,
         pending: &mut PendingRuns,
     ) -> InRun<'b> {
@@ -1865,14 +1897,26 @@ impl ChainIndex {
             }
             return InRun::MoveTo(suffix, self.slab.run(suffix).generation());
         }
-        let base = run.base.load(Ordering::Relaxed) + offset as u32;
-        let data = run.block.load(Ordering::Relaxed) + base;
-        let available = len - offset;
-        let hashes = self.arena.words(data, available);
-        let engines = self
-            .arena
-            .words(writer.engine.load(Ordering::Relaxed) + base, available);
-        let (matched, conflicts) = self.match_run(hashes, engines, remaining, true);
+        let block = run.block.load(Ordering::Relaxed);
+        let window = || run.snapshot_full(self.slab.writer(run_id)).0;
+        // Under the lock no more is compared than the run grew by.
+        let Some(found) = found
+            .and_then(|found| self.still_compared(found, block, len, window, offset, remaining))
+        else {
+            return InRun::Again;
+        };
+        let (matched, conflicts) = (found.matched, found.conflicts);
+        debug_assert_eq!(
+            matched,
+            leading_same_contents(
+                remaining,
+                self.arena.words(
+                    block + run.base.load(Ordering::Relaxed) + offset as u32,
+                    len - offset
+                ),
+            ),
+            "a compare without the lock holds under it"
+        );
         let reach = offset + matched;
         if reach > held {
             debug_assert!(!matches!(current, Holding::Full));
@@ -1895,7 +1939,8 @@ impl ChainIndex {
             self.cap_prefix_holders(run_id, run, meta, run.partials.load(Ordering::Relaxed));
             return InRun::Done;
         }
-        if matched != available {
+        if reach != len {
+            self.count_mismatch(Some(found));
             return InRun::ContinueAt(&remaining[matched..], reach);
         }
         InRun::Continue(&remaining[matched..])

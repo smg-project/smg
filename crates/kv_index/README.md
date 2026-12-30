@@ -124,9 +124,9 @@ or new child).
   and published with a release store, so a new chain takes no lock on the root.
 - **Retry on split:** a walk whose plan is invalidated by a concurrent split gives up and restarts
   from the parent block.
-- **Window matching:** a run is matched by the engine hash at the end of a window, bisecting to the
-  first differing position on mismatch; the content hash at landing is checked, and a store failing
-  it falls back to placing by content, block by block.
+- **Matching by content:** a store shares a run's blocks up to the first whose content hash differs
+  and continues in a child run from there, whatever engine hashes the blocks carry. A wrong content
+  under a known engine hash therefore changes only its sender's scores.
 - **Lock-free recycling and size classes:** dead run headers, reference-counted hash arrays (shared
   across runs left by a split), and child tables return to lock-free free lists. Run IDs carry a
   generation so stale pointers to reused IDs are recognized. Hash arrays use size classes a quarter
