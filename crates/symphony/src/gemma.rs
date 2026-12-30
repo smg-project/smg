@@ -733,6 +733,10 @@ impl crate::engine::CallAssembler for Assembler {
         text.len()
     }
 
+    fn reopens(&self) -> bool {
+        self.started && self.stage == Stage::Closed && !self.released
+    }
+
     /// Gemma 4's closing marker is the call's own, carried by its end.
     fn close(self: Box<Self>, terminal: &str, out: &mut Events) -> bool {
         (*self).close(terminal, out);

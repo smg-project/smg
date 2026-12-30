@@ -554,10 +554,11 @@ impl Format {
             "{}: a canonical row already reads {on} in {from}",
             self.name
         );
+        let is_args = |state| self.emits(state) == Emits::Arguments;
         assert!(
-            self.emits(row.from) != Emits::Arguments && self.emits(row.to) != Emits::Arguments,
-            "{}: a recovery row may not touch an arguments state ({from} + {on} = {to}); the \
-             engine reads a call's rows from the canonical table alone",
+            row.from == row.to || (!is_args(row.from) && !is_args(row.to)),
+            "{}: a recovery row may only touch an arguments state to reopen it ({from} + {on} = \
+             {to})",
             self.name
         );
         self.recovery_transitions.push(row);

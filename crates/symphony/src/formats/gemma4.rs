@@ -19,6 +19,7 @@ pub fn gemma4() -> Format {
         .transition("content", "call_open", "call")
         .transition("reasoning", "call_open", "call")
         .transition("call", "call_close", "content")
+        .recovery_transition("call", "call_open", "call")
         .calls(CallSyntax::Gemma(Spelling::GEMMA4))
         .opens_turn("<|turn>model")
         .with_layout(super::calls_layout(""))
@@ -142,6 +143,36 @@ mod tests {
             Event::ToolCallEnd { index: 1, source, .. } if source.text == "<tool_call|>"
         )));
         assert!(malformed(&events).is_empty());
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), "<|tool_call>call:play{artist:<|\"|>a<|\"|>}<|tool_call>call:play{artist:<|\"|>b<|\"|>}<tool_call|>");
+        assert_eq!((s.calls.len(), s.content.as_str()), (2, ""));
+        assert_eq!(s.calls[1].1, r#"{"artist": "b"}"#);
+        let s = the_same_at_every_cut(
+            |p| run(PROMPT, p),
+            "<|tool_call>call:play{artist:<|\"|>a <|tool_call> b<|\"|>}<tool_call|>",
+        );
+        assert_eq!(s.calls[0].1, r#"{"artist": "a <|tool_call> b"}"#);
+        for one_call in [
+            "<|tool_call>call:play{artist:a <|tool_call>call:play{artist:<|\"|>b<|\"|>}}<tool_call|>",
+            "<|tool_call>call:play{a<|tool_call>call:play{artist:<|\"|>b<|\"|>}:<|\"|>x<|\"|>}<tool_call|>",
+            "<|tool_call>call:play{nested:{a:<|\"|>x<|\"|>}<|tool_call>call:play{artist:<|\"|>y<|\"|>}}<tool_call|>",
+            "<|tool_call>call:play{artist:<|\"|>a<|\"|>} Use <|tool_call> to open.<tool_call|>",
+        ] {
+            assert_eq!(
+                the_same_at_every_cut(|p| run(PROMPT, p), one_call).calls.len(),
+                1
+            );
+        }
+        assert_eq!(
+            chat::message(0, &run(PROMPT, &["<|tool_call>call:play{artist:<|\"|>a<|\"|>} Use <|tool_call> to open.<tool_call|>"])).message.content.as_deref(),
+            Some("Use <|tool_call> to open.")
+        );
+        let s = the_same_at_every_cut(
+            |p| run(PROMPT, p),
+            "<|tool_call>call:bad name{<|tool_call>call:play{artist:<|\"|>b<|\"|>}<tool_call|>",
+        );
+        assert!(s.calls.is_empty());
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), "<|tool_call>call:play{artist:<|\"|>a<|\"|>} \n<|tool_call>call:play{artist:<|\"|>b<|\"|>}<tool_call|>");
+        assert_eq!(s.calls.len(), 2);
     }
 
     #[test]

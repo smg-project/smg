@@ -14,6 +14,7 @@ pub fn function_gemma() -> Format {
         .state("call", Emits::Arguments)
         .transition("content", "call_open", "call")
         .transition("call", "call_close", "content")
+        .recovery_transition("call", "call_open", "call")
         .calls(CallSyntax::Gemma(Spelling::FUNCTION_GEMMA))
         .opens_turn("<start_of_turn>model")
         .with_layout(super::calls_layout(""))
@@ -96,6 +97,13 @@ mod tests {
             ]
         );
         assert_eq!(finish(&events), (FinishReason::Stop, 2));
+        let u = run(PROMPT, "<start_function_call>call:get_weather{city:<escape>a<escape>}<start_function_call>call:get_stock_price{ticker:<escape>b<escape>}<end_function_call>");
+        assert_eq!((calls(&u).len(), content(&u).as_str()), (2, ""));
+        assert_eq!(calls(&u)[1].1, r#"{"ticker": "b"}"#);
+        let v = run(PROMPT, "<start_function_call>call:get_weather{city:<escape>a <start_function_call> b<escape>}<end_function_call>");
+        assert_eq!(calls(&v)[0].1, r#"{"city": "a <start_function_call> b"}"#);
+        let w = run(PROMPT, "<start_function_call>call:get_weather{city:<escape>a<escape>} Use <start_function_call> to open.<end_function_call>");
+        assert_eq!(calls(&w).len(), 1);
     }
 
     #[test]

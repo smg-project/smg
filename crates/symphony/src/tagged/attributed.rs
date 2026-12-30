@@ -1195,6 +1195,10 @@ impl crate::engine::CallAssembler for Assembler {
         text.len()
     }
 
+    fn reopens(&self) -> bool {
+        matches!(self.stage, Stage::Between) && !self.released && self.scanner.held().is_empty()
+    }
+
     fn close(self: Box<Self>, terminal: &str, out: &mut Events) -> bool {
         if terminal == self.invoke_close() || !self.started() {
             (*self).close(terminal, out);

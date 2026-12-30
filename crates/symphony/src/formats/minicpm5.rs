@@ -20,6 +20,7 @@ pub fn minicpm5() -> Format {
         .transition("content", "function_open", "function")
         .transition("reasoning", "function_open", "function")
         .transition("function", "function_close", "content")
+        .recovery_transition("function", "function_open", "function")
         .calls(CallSyntax::Attributed(attributed::Tags::MINICPM5))
         .opens_turn("<|im_start|>assistant")
         .with_layout(super::thought_layout("</think>", "\n\n", "\n"))
@@ -297,6 +298,33 @@ mod tests {
             r#"{"artist": "Maroon 5", "duration": 15}"#
         );
         assert!(malformed(&events).is_empty());
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), "<function name=\"spotify_play\"><param name=\"artist\">a</param><function name=\"spotify_play\"><param name=\"artist\">b</param></function>");
+        assert_eq!(s.calls.len(), 2);
+        assert_eq!(s.calls[1].1, r#"{"artist": "b"}"#);
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), "<function name=\"spotify_play\"><param name=\"artist\"><![CDATA[a <function name=\"x\"> b]]></param></function>");
+        assert_eq!(s.calls[0].1, r#"{"artist": "a <function name=\"x\"> b"}"#);
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), "<function name=\"spotify_play\"><param name=\"artist\">a <function name=\"x\"> b</param></function>");
+        assert_eq!(s.calls[0].1, r#"{"artist": "a <function name=\"x\"> b"}"#);
+        for one_call in [
+            "<function name=\"spotify_play\" <function name=\"x\"><param name=\"artist\">b</param></function>",
+            "<function name=\"spotify_play\"><param name=\"a<function name=\"x\">b</param></function>",
+            "<function name=\"spotify_play\"><param name=\"artist\" <function name=\"x\">b</param></function>",
+            "<function name=\"spotify_play\"><param name=\"artist\">a</param> Note: <function name=\"x\"> opens a call.</function>",
+            "<function name=\"spotify_play\"><param name=\"artist\">a</param> <param<function name=\"x\"><param name=\"artist\">b</param></function>",
+        ] {
+            let s = the_same_at_every_cut(|p| run(PROMPT, p), one_call);
+            assert_eq!((s.calls.len(), s.calls[0].0.as_str()), (1, "spotify_play"));
+        }
+        let s = the_same_at_every_cut(
+            |p| run(PROMPT, p),
+            "<function name=\"<function name=\"x\"><param name=\"artist\">b</param></function>",
+        );
+        assert_eq!(
+            (s.calls.len(), s.calls[0].0.as_str()),
+            (1, "<function name=")
+        );
+        let s = the_same_at_every_cut(|p| run(PROMPT, p), "<function name=\"spotify_play\"><param name=\"artist\">a</param>\n<function name=\"spotify_play\"><param name=\"artist\">b</param></function>");
+        assert_eq!(s.calls.len(), 2);
     }
 
     #[test]

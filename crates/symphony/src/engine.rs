@@ -241,6 +241,13 @@ pub(crate) trait CallAssembler: std::fmt::Debug + Send + Sync + Copied {
         true
     }
 
+    /// Whether the opener of another call, met here through a recovery row, ends this call: only
+    /// where nothing but whitespace follows the call's own end, so prose that names the opener
+    /// stays text.
+    fn reopens(&self) -> bool {
+        false
+    }
+
     fn trailing_whitespace(&mut self) -> String {
         String::new()
     }
@@ -674,10 +681,16 @@ impl Engine {
             return header_bytes(moved);
         }
         if let Piece::Marker(index) = piece {
-            let leaves = self.format.next(self.state, index).is_some();
-            if leaves && self.emits() == Emits::Arguments {
-                let terminal = self.format.terminal_text(index).to_string();
-                if !self.call_closes(&terminal) {
+            if let Some(call) = self.call.as_mut() {
+                if self.format.next(self.state, index).is_some() {
+                    let terminal = self.format.terminal_text(index).to_string();
+                    if !call.closes(&terminal) {
+                        self.text(Cow::Owned(terminal), out);
+                        return header_bytes(moved);
+                    }
+                } else if self.format.recovery_next(self.state, index).is_some() && !call.reopens()
+                {
+                    let terminal = self.format.terminal_text(index).to_string();
                     self.text(Cow::Owned(terminal), out);
                     return header_bytes(moved);
                 }
@@ -725,10 +738,6 @@ impl Engine {
                 }
             }
         }
-    }
-
-    fn call_closes(&mut self, terminal: &str) -> bool {
-        self.call.as_mut().is_none_or(|call| call.closes(terminal))
     }
 
     fn call_holds_markers(&self) -> bool {
