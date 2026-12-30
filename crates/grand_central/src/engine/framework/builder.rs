@@ -1,6 +1,4 @@
-//! [`Engine::builder`] fixes the stage table number and the view's load report age limit
-//! at the start of a build. The stages' report reader and the engine's rank decisions
-//! must use the same limit in milliseconds.
+//! [`Engine::builder`] fixes the stage table number at the start of a build.
 
 use std::sync::Arc;
 
@@ -10,33 +8,42 @@ use crate::{
     tracking::dispatch_credit::{DispatchCredit, SentSettings},
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SentOf {
+    None(bool),
+    Credit(usize, bool),
+}
+
+const _: () = assert!(size_of::<SentOf>() == size_of::<Option<usize>>());
+
+impl SentOf {
+    pub(super) const fn credit(self) -> Option<usize> {
+        match self {
+            Self::Credit(at, _) => Some(at),
+            Self::None(_) => None,
+        }
+    }
+}
+
 pub(crate) struct EngineBuilder {
     profiles: Vec<Profile>,
-    max_report_age_ms: Option<u64>,
-    /// One count per pair of send settings, in order of first use.
     sent_credits: Vec<Arc<DispatchCredit>>,
-    /// In spec order alongside `profiles`. Index into `sent_credits` if a stage asked for a count.
-    sent_of: Vec<Option<usize>>,
+    sent_of: Vec<SentOf>,
     #[cfg(feature = "in-process")]
     stage_table: u64,
 }
 
 impl EngineBuilder {
-    fn new(max_report_age_ms: Option<u64>, stage_table: u64) -> Self {
+    fn new(stage_table: u64) -> Self {
         #[cfg(not(feature = "in-process"))]
         let _ = stage_table;
         Self {
             profiles: Vec::new(),
-            max_report_age_ms,
             sent_credits: Vec::new(),
             sent_of: Vec::new(),
             #[cfg(feature = "in-process")]
             stage_table,
         }
-    }
-
-    pub(crate) fn max_report_age_ms(&self) -> Option<u64> {
-        self.max_report_age_ms
     }
 
     /// Reuse the count for matching settings. The engine reports each counted send to
@@ -46,8 +53,6 @@ impl EngineBuilder {
         counts.find(|count| count.settings == settings).cloned()
     }
 
-    /// Admission load limits reuse a count with matching settings ([`Self::sent_under`])
-    /// or start one if no earlier reader requested it.
     #[cfg(feature = "in-process")]
     pub(crate) fn count_sent(&mut self, settings: SentSettings) -> Arc<DispatchCredit> {
         let count = self.sent_under(settings);
@@ -62,8 +67,7 @@ impl EngineBuilder {
         self.profiles.len()
     }
 
-    /// Pass the count the stages requested, reusing the same `Arc` for matching settings.
-    pub(crate) fn push(&mut self, profile: Profile, asked: Option<Arc<DispatchCredit>>) {
+    pub(crate) fn push(&mut self, p: Profile, asked: Option<Arc<DispatchCredit>>, sizes: bool) {
         let read = asked.map(|asked| {
             let listed = |count: &Arc<DispatchCredit>| Arc::ptr_eq(count, &asked);
             match self.sent_credits.iter().position(listed) {
@@ -74,31 +78,45 @@ impl EngineBuilder {
                 }
             }
         });
-        self.sent_of.push(read);
-        self.profiles.push(profile);
+        self.sent_of
+            .push(read.map_or(SentOf::None(sizes), |a| SentOf::Credit(a, sizes)));
+        self.profiles.push(p);
     }
 }
 
 impl Engine {
-    pub(crate) fn builder(max_report_age_ms: Option<u64>, stage_table: u64) -> EngineBuilder {
-        EngineBuilder::new(max_report_age_ms, stage_table)
+    pub(crate) fn builder(stage_table: u64) -> EngineBuilder {
+        EngineBuilder::new(stage_table)
     }
 
-    /// Rank decisions use the build's report age limit, if any. [`Self::new`] sets none.
-    /// A spec build vouches for its stage table's pickers and scorers. A hand-built
-    /// engine cannot infer picker kind or which scorers to skip from names alone
-    /// ([`Self::made_by_a_catalog`], [`Self::leave_unasked`]).
-    ///
-    /// In process, the stock table (zero) has no reader of per-row report ages, so rows
-    /// need no age stamp. Host stages and plugins give their tables nonzero numbers.
+    /// In process, the stock table (zero) has no reader of per-row report ages, so rows need no age
+    /// stamp; host stages and plugins use nonzero numbers.
     pub(crate) fn built(
         build: EngineBuilder,
         bindings: Vec<Binding>,
         generation: u64,
         needs: Needs,
     ) -> Self {
+        use crate::tracking::lease::EventSet;
         let mut engine = Self::new(build.profiles, bindings, generation, needs);
-        engine.max_report_age_ms = build.max_report_age_ms;
+        for (named, &sent) in engine.named_by.iter_mut().zip(&build.sent_of) {
+            named.sizes_sends = matches!(sent, SentOf::None(true) | SentOf::Credit(_, true));
+        }
+        if engine.stages_hear.intersects(EventSet::LEASE) {
+            let mut ids = Vec::new();
+            for p in &engine.profiles {
+                p.sized_plugins(&mut |id| {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                });
+            }
+            for (p, n) in engine.profiles.iter().zip(&mut engine.named_by) {
+                for f in p.filters.iter().filter(|_| !ids.is_empty()) {
+                    f.plugins_of(&mut |id, s| n.sizes_sends |= s && ids.contains(&id));
+                }
+            }
+        }
         engine.sent_credits = build.sent_credits;
         engine.count_sends();
         engine.made_by_a_catalog();

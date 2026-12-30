@@ -1,12 +1,3 @@
-//! On the first ask, `PoolMembers::pick_retry` may answer an otherwise plain retry
-//! without making the request. The attempt, tried IDs, route rule and a demand met
-//! by the entire list need not prevent a pick.
-//! With `not-tried`, the pick skips tried workers before checking the rule. It can
-//! ask the rule up to `MAX_TARGETS` times. The call rechecks an accepted pick.
-//! If the pick keeps nobody, the whole decision can reuse a tried worker when
-//! no alternative remains. Sampling forces a whole decision for comparison.
-//! Paired lists share addresses and therefore worker IDs. Ranges use (start, count).
-
 use super::{super::target::Counted, *};
 use crate::engine::in_process::single::tests::engines;
 
@@ -38,7 +29,6 @@ fn retry<'a>(
     }
 }
 
-/// A host picker with passthrough order and no rotation. Only whole decisions record budgets.
 #[derive(Debug)]
 struct FirstKept {
     budgets: Budgets,
@@ -108,7 +98,6 @@ fn first_kept() -> (&'static InProcess, Budgets) {
     (hosted(engine), budgets)
 }
 
-/// Round robin needs a whole decision to rotate the remaining set.
 #[test]
 fn a_document_says_whether_one_pick_may_answer_a_retry() {
     for (name, picks) in [
@@ -163,8 +152,6 @@ fn a_plain_retry_is_picked_off_the_workers_it_tried() {
     }
 }
 
-/// With all workers ready, passthrough takes the first untried worker or, if all
-/// were tried, falls back to the first worker.
 #[test]
 fn the_places_picked_for_a_retry_are_the_places_its_decision_answers() {
     let picking = shown("passthrough");
@@ -283,8 +270,7 @@ fn a_profile_that_lists_no_tried_filter_keeps_the_workers_tried() {
     }
 }
 
-/// Scanning 256 tried workers is intended to outlast 1 µs. The fallback decision
-/// still belongs to the first ask and gets the full budget.
+/// Scanning 256 tried workers is intended to outlast 1 µs.
 #[test]
 fn a_budget_sheds_no_decision_behind_a_retrys_pick() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -330,7 +316,6 @@ fn a_retry_is_picked_among_the_workers_its_rule_takes() {
     assert_eq!(placed(&ids[2..3], &[2]), (2, true), "no other is left");
 }
 
-/// If the last allowed rule call also refuses, the whole decision takes over.
 #[test]
 fn a_retrys_pick_asks_its_rule_of_a_decisions_count_of_workers() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -360,8 +345,6 @@ fn a_retrys_pick_asks_its_rule_of_a_decisions_count_of_workers() {
     }
 }
 
-/// A route rule's panic belongs to the caller, even during a pick. Propagate it
-/// unchanged without counting an engine fault or continuing the retry.
 #[test]
 fn a_rule_that_panics_at_a_retrys_pick_reaches_its_caller() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -390,8 +373,6 @@ fn a_rule_that_panics_at_a_retrys_pick_reaches_its_caller() {
     assert_eq!(shown.every.get(), 0, "no request is made behind it");
 }
 
-/// If the rule changes its answer, passthrough continues without checking tried IDs.
-/// All tried IDs must precede this pick. Random draws have no such walk.
 #[test]
 fn a_ruled_retry_is_picked_in_order_behind_the_workers_it_tried() {
     let list = pool(4);
@@ -433,8 +414,6 @@ fn a_ruled_retry_is_picked_in_order_behind_the_workers_it_tried() {
     assert!(picked > 0, "no drawn retry was picked ahead of its worker");
 }
 
-/// On recheck the rule may reject its first choice. A draw then needs a new decision
-/// that still avoids tried workers while a sendable alternative remains.
 #[test]
 fn a_rule_that_turns_on_a_retrys_pick_hands_it_no_worker_it_tried() {
     let list = pool(3);
@@ -472,7 +451,6 @@ fn a_rule_that_turns_on_a_retrys_pick_hands_it_no_worker_it_tried() {
     for _ in 0..32 {
         let (at, made) = placed(drawn, &ids[1..2]);
         assert_ne!(at, 1, "the worker tried");
-        // If all draws hit the tried worker, only the decision's target sees the rule.
         if turned.get() {
             let refused = first
                 .get()
@@ -524,8 +502,6 @@ fn the_places_picked_under_a_rule_are_the_places_its_decision_answers() {
     }
 }
 
-/// A refusal allows another draw until the pick runs out of draws or rule calls.
-/// Either limit leaves an unsuccessful pick to the whole decision.
 #[test]
 fn a_drawn_retry_is_drawn_among_the_workers_its_rule_takes() {
     let engine = hosted(engine_of(&shown("random")));
@@ -562,8 +538,6 @@ fn a_drawn_retry_is_drawn_among_the_workers_its_rule_takes() {
     );
 }
 
-/// The retry stays on the first attempt's runtime. Unless the list records show all
-/// workers match, a whole decision must restrict this retry to matching workers.
 #[test]
 fn a_retry_is_picked_where_every_worker_meets_its_demand() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -592,8 +566,6 @@ fn a_retry_is_picked_where_every_worker_meets_its_demand() {
     }
 }
 
-/// On a ranked list, excluding a tried worker requires a whole decision because
-/// the pick cannot identify its engine's other ranks. Naming nobody avoids that check.
 #[test]
 fn a_retry_over_an_engines_ranks_is_made_and_leaves_the_engine() {
     let engine = hosted(engine_of(&shown("passthrough")));
@@ -612,8 +584,6 @@ fn a_retry_over_an_engines_ranks_is_made_and_leaves_the_engine() {
     }
 }
 
-/// A host picker that can place a first attempt alone gives no guarantee that
-/// its standalone retry pick would agree with its whole decision.
 #[test]
 fn a_retry_under_a_hosts_own_picker_is_its_whole_decisions() {
     let (engine, budgets) = first_kept();

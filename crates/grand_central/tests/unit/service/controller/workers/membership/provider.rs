@@ -1,12 +1,5 @@
-//! The cases of a provider's writes through the replica's own writer: the
-//! checks every membership writer passes, the facts a row may state there,
-//! a write where the replica leads and where it does not, what a label
-//! refresh writes of a row, and the answer the two doors give of one row.
-
 use super::*;
 
-/// A standby builds its rows from the log. A fact the log's row does not
-/// carry would leave it another row than its leader holds.
 #[test]
 fn a_fact_the_log_does_not_carry_is_refused_by_its_name_and_nothing_is_written() {
     use super::super::super::worker_wire;
@@ -27,7 +20,6 @@ fn a_fact_the_log_does_not_carry_is_refused_by_its_name_and_nothing_is_written()
                 ..PairingDescriptor::default()
             }));
         }),
-        // An empty connector, which the wire's row reads as none.
         ("row.encode", |facts| {
             facts.encode = EncodeOffer {
                 handoff: EncodeHandoff::Push,
@@ -36,7 +28,6 @@ fn a_fact_the_log_does_not_carry_is_refused_by_its_name_and_nothing_is_written()
                 ..EncodeOffer::default()
             };
         }),
-        // A connector's one bound is the row's.
         ("row", |facts| {
             facts.encode = EncodeOffer {
                 handoff: EncodeHandoff::Push,
@@ -63,12 +54,6 @@ fn a_fact_the_log_does_not_carry_is_refused_by_its_name_and_nothing_is_written()
     }
     assert_eq!((store.by_key(URL), store.epoch()), (None, epoch));
 
-    // What the log carries is taken, and a standby reads it back whole:
-    // what the worker states for a request's hard demands among it,
-    // whether it takes images, its end of the encode handoff, its priority
-    // and a drain window of its own. The offer's connector is the store's
-    // text, held to no rule of its words: one that holds a blank and a
-    // control character, past a name's bound.
     let stated = DemandFacts {
         runtime: 7,
         references: true,
@@ -106,9 +91,8 @@ fn a_fact_the_log_does_not_carry_is_refused_by_its_name_and_nothing_is_written()
     assert_eq!(back.map(|back| back.facts), Ok(row.facts));
 }
 
-/// The store reads a row as host-local by its reach alone: a row of the
-/// host-local wire that names no gateway would stand in every gateway's
-/// pool. A store held in process serves one gateway.
+/// The store reads a row as host-local by its reach alone: a row of the host-local wire that names
+/// no gateway would stand in every gateway's pool.
 #[test]
 fn a_host_local_wire_names_its_gateway_at_the_controllers_door() {
     let stated = |wire: WireModes, from: Reachability| {
@@ -131,7 +115,6 @@ fn a_host_local_wire_names_its_gateway_at_the_controllers_door() {
     }
     assert_eq!((store.by_key(URL), store.epoch()), (None, epoch));
 
-    // A row that names its gateway is in that gateway's pool alone.
     let one = Reachability::Gateway(GatewayId(7));
     hosted
         .found_one(&maker, URL, &stated(WireModes::ZMQ, one))
@@ -243,9 +226,6 @@ fn a_providers_write_on_a_replica_that_does_not_lead_is_refused_and_writes_nothi
     assert_eq!(hosted.door.place(), at);
 }
 
-/// A provider's write on the replica that leads is made in the door's
-/// turn: the fence is read and the row's facts are stated while the turn
-/// is held, and the call holds it no more once it answers.
 #[test]
 fn a_providers_write_on_the_replica_that_leads_is_made_in_the_doors_turn() {
     let (_, door) = door();
@@ -357,10 +337,6 @@ fn the_two_doors_answer_one_row_alike() {
     assert_eq!(local.epoch(), replica.epoch());
 }
 
-/// The controller's door reads a built worker's facts alone. Its log
-/// carries no pairing descriptor and its room test refuses a row that
-/// states one. So a worker that reports a transport and a version is
-/// registered here, and its row states no descriptor.
 #[test]
 fn a_worker_that_reports_pairing_facts_is_laid_with_no_descriptor() {
     const HTTP: &str = "http://10.0.0.6:8000";

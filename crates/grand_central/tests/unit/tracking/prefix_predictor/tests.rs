@@ -1,5 +1,3 @@
-//! Prefix lookup, eviction order, worker removal, and randomized checks against a reference record.
-
 use std::collections::{BTreeSet, HashMap};
 
 use super::*;
@@ -16,6 +14,44 @@ fn request(head: &[u64], tail: &[u64]) -> Vec<u64> {
 
 thread_local! {
     static TICK: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+    static REPLAY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPLAY_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPLAY_MAX_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WALK_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn note_walk_steps(steps: usize) {
+    WALK_STEPS.with(|s| s.set(s.get() + steps));
+}
+
+pub(crate) fn reset_walk_steps() {
+    WALK_STEPS.with(|s| s.set(0));
+}
+
+pub(crate) fn walk_steps() -> usize {
+    WALK_STEPS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn note_replay_window(built: bool, work: usize) {
+    REPLAY_CALLS.with(|c| c.set(c.get() + 1));
+    if built {
+        REPLAY_BUILT.with(|c| c.set(c.get() + 1));
+    }
+    REPLAY_MAX_WORK.with(|m| m.set(m.get().max(work)));
+}
+
+pub(crate) fn reset_replay_window_stats() {
+    REPLAY_CALLS.with(|c| c.set(0));
+    REPLAY_BUILT.with(|c| c.set(0));
+    REPLAY_MAX_WORK.with(|m| m.set(0));
+}
+
+pub(crate) fn replay_window_stats() -> (usize, usize, usize) {
+    (
+        REPLAY_CALLS.with(std::cell::Cell::get),
+        REPLAY_BUILT.with(std::cell::Cell::get),
+        REPLAY_MAX_WORK.with(std::cell::Cell::get),
+    )
 }
 
 /// Advance one tick per write so the fixtures preserve recency order.
@@ -42,7 +78,6 @@ fn keys(seed: u64, hashes: &[u64]) -> Vec<u64> {
     keys
 }
 
-/// What a read finds: how deep, and the holders' ids ascending.
 fn read(predictor: &PrefixPredictor, hashes: &[u64]) -> (u32, Vec<u64>) {
     let found = predictor.deepest_by(SEED, hashes);
     let mut holders: Vec<u64> = found.holders().map(|worker| worker.0).collect();
@@ -51,10 +86,6 @@ fn read(predictor: &PrefixPredictor, hashes: &[u64]) -> (u32, Vec<u64>) {
 }
 
 impl PrefixPredictor {
-    /// The rules every state keeps: counts match the entries; a block's followers are the blocks
-    /// behind it; a live holder holds the block's parent; every end is on a list; the ends list
-    /// holds no waiting block, the waiting list only waiting ones; each list reads the same both
-    /// ways.
     fn check(&self) {
         let mut followers: HashMap<u32, u32> = HashMap::new();
         let (mut placements, mut blocks, mut listed) = (0, 0, 0);
@@ -147,11 +178,9 @@ fn a_request_grown_by_a_turn_reads_its_old_depth_and_adds_its_new_blocks() {
     predictor.sent_by(SEED, &next, worker(1));
     assert_eq!(read(&predictor, &next), (6, vec![1]));
     assert_eq!((predictor.len(), predictor.blocks()), (6, 6));
-    // A leading part of what was sent reads whole; a request that parts ways reads what it shares.
     assert_eq!(read(&predictor, &turn), (4, vec![1]));
     assert_eq!(read(&predictor, &[11, 12, 99, 14]), (2, vec![1]));
     assert_eq!(read(&predictor, &[99, 12, 13, 14]), (0, vec![]));
-    // The same blocks at other places are another prefix.
     assert_eq!(read(&predictor, &[12, 11]), (0, vec![]));
     predictor.check();
 }
@@ -208,7 +237,6 @@ fn a_namespace_keeps_the_same_blocks_apart() {
     predictor.check();
 }
 
-/// A shared two-block head makes the first path cost five placements and each later path three.
 fn three_paths(bound: usize) -> (PrefixPredictor, [Vec<u64>; 3]) {
     let mut predictor = PrefixPredictor::new(bound);
     let paths = [31, 41, 51].map(|tail| vec![1, 2, tail, tail + 1, tail + 2]);
@@ -222,8 +250,6 @@ fn three_paths(bound: usize) -> (PrefixPredictor, [Vec<u64>; 3]) {
 #[test]
 fn the_oldest_path_leaves_first_from_its_deep_end() {
     let (mut predictor, [first, second, third]) = three_paths(11);
-    // A fourth path needs three placements: the first path's three blocks behind the head leave,
-    // and the head stays for the paths behind it.
     let fourth = [1, 2, 61, 62, 63];
     predictor.sent_by(SEED, &fourth, worker(1));
     assert_eq!((predictor.len(), predictor.dropped()), (11, 0));
@@ -255,18 +281,14 @@ fn a_block_a_later_request_ended_at_outlives_the_older_paths_behind_it() {
     let (first, second) = ([1, 2, 31, 32], [1, 2, 41, 42]);
     predictor.sent_by(SEED, &first, worker(1));
     predictor.sent_by(SEED, &second, worker(1));
-    // A request of the head alone ends inside both paths, after them.
     predictor.sent_by(SEED, &[1, 2], worker(1));
     assert_eq!(predictor.len(), 6);
-    // Four placements for a path of its own: both tails leave, the oldest first, and the head stays
-    // whole, the newest of what is left.
     let apart = [91, 92, 93, 94];
     predictor.sent_by(SEED, &apart, worker(1));
     assert_eq!((predictor.len(), predictor.dropped()), (6, 0));
     assert_eq!(read(&predictor, &first), (2, vec![1]));
     assert_eq!(read(&predictor, &second), (2, vec![1]));
     assert_eq!(read(&predictor, &apart), (4, vec![1]));
-    // The head is the oldest now: its deep end leaves next.
     predictor.sent_by(SEED, &[81], worker(1));
     assert_eq!(read(&predictor, &[1, 2]), (1, vec![1]));
     assert_eq!(read(&predictor, &apart), (4, vec![1]));
@@ -280,7 +302,6 @@ fn a_write_past_the_bound_is_cut_at_its_deep_end_and_counted() {
     predictor.sent_by(SEED, &hashes, worker(1));
     assert_eq!((predictor.len(), predictor.dropped()), (3, 2));
     assert_eq!(read(&predictor, &hashes), (3, vec![1]));
-    // A repeat at the bound has no other path to evict.
     predictor.sent_by(SEED, &hashes, worker(1));
     assert_eq!((predictor.len(), predictor.dropped()), (3, 4));
     assert_eq!(read(&predictor, &hashes), (3, vec![1]));
@@ -296,8 +317,6 @@ fn a_write_past_the_bound_is_cut_at_its_deep_end_and_counted() {
 fn a_request_takes_room_from_older_paths_and_never_from_itself() {
     let mut predictor = PrefixPredictor::new(6);
     let (old, turn) = ([9, 8], [1, 2, 3, 4]);
-    // The request's own path was sent first: its next turn makes it the newest, and the path sent
-    // after it is the one that leaves.
     predictor.sent_by(SEED, &turn, worker(1));
     predictor.sent_by(SEED, &old, worker(1));
     let next = [1, 2, 3, 4, 5, 6];
@@ -305,7 +324,6 @@ fn a_request_takes_room_from_older_paths_and_never_from_itself() {
     assert_eq!((predictor.len(), predictor.dropped()), (6, 0));
     assert_eq!(read(&predictor, &next), (6, vec![1]));
     assert_eq!(read(&predictor, &old), (0, vec![]));
-    // Nothing older is left: the next turn's blocks are dropped, and the request keeps what it had.
     predictor.sent_by(SEED, &request(&next, &[7, 8]), worker(1));
     assert_eq!((predictor.len(), predictor.dropped()), (6, 2));
     assert_eq!(read(&predictor, &request(&next, &[7, 8])), (6, vec![1]));
@@ -320,7 +338,6 @@ fn a_worker_that_left_is_not_read_and_a_shallower_holder_is() {
     predictor.sent_by(SEED, &long[..5], worker(2));
     predictor.forget(worker(1));
     predictor.forget(worker(9));
-    // The read skips the worker at once; its placements wait for the sweep.
     assert_eq!(read(&predictor, &long), (5, vec![2]));
     assert_eq!((predictor.len(), predictor.blocks()), (15, 10));
     predictor.check();
@@ -336,8 +353,6 @@ fn a_worker_that_left_is_not_read_and_a_shallower_holder_is() {
     assert_eq!((predictor.len(), predictor.blocks()), (5, 5));
     assert_eq!(predictor.sweep(usize::MAX), 0);
     predictor.check();
-    // The places of the two workers that left are other workers' now, and none of their placements
-    // came with them.
     predictor.sent_by(SEED, &[50, 51], worker(3));
     predictor.sent_by(SEED, &[52], worker(5));
     assert_eq!(
@@ -386,7 +401,6 @@ fn a_block_holds_as_many_workers_as_were_sent_it() {
     predictor.sweep(usize::MAX);
     assert_eq!((predictor.len(), predictor.blocks()), (0, 0));
     predictor.check();
-    // What the sweep freed is used again: entries, groups and places.
     for id in 11..=13 {
         predictor.sent_by(SEED, &head, worker(id));
     }
@@ -429,7 +443,6 @@ fn a_worker_past_the_places_a_block_can_name_is_dropped_and_counted() {
     predictor.sent_by(SEED, &[most, most], worker(most));
     assert_eq!((predictor.len() as u64, predictor.dropped()), (most, 2));
     assert_eq!(read(&predictor, &[most, most]), (0, vec![]));
-    // A worker that leaves makes the place free once a pass has run.
     predictor.forget(worker(0));
     predictor.sweep(usize::MAX);
     predictor.sent_by(SEED, &[most, most], worker(most));
@@ -443,8 +456,6 @@ fn a_block_that_gains_a_follower_is_an_end_no_longer() {
     for turn in [2, 4, 6] {
         predictor.sent_by(SEED, &path[..turn], worker(1));
     }
-    // The two earlier turns' ends left the list as they were grown past: the sweep takes a step a
-    // block, none to pass a block over.
     predictor.set_bound(0);
     assert_eq!(predictor.sweep(usize::MAX), 6);
     assert_eq!((predictor.len(), predictor.blocks()), (0, 0));
@@ -457,13 +468,9 @@ fn a_block_no_worker_is_left_of_stays_while_a_write_stands_on_it() {
     predictor.sent_by(SEED, &[1, 2, 3], worker(1));
     predictor.sent_by(SEED, &[1, 2, 3, 4], worker(1));
     predictor.sent_by(SEED, &[1, 2], worker(2));
-    // The first worker leaves, and the pass stops before its last block: the third block has no
-    // worker, the fourth still the one that left.
     predictor.forget(worker(1));
     assert_eq!(predictor.sweep(3), 3);
     assert_eq!((predictor.len(), predictor.blocks()), (3, 4));
-    // A write that stands on the third block takes the fourth for room. The third stays, with the
-    // path behind it, and the write is made as far as the room goes.
     predictor.set_bound(3);
     predictor.sent_by(SEED, &[1, 2, 3, 5, 6], worker(2));
     assert_eq!((predictor.len(), predictor.dropped()), (3, 2));
@@ -476,8 +483,6 @@ fn a_write_takes_a_bounded_count_of_steps_at_the_old_end() {
     let mut predictor = PrefixPredictor::new(11);
     let path: Vec<u64> = (1..=11).collect();
     predictor.sent_by(SEED, &path, worker(1));
-    // Ten requests end inside the path, then the path again: ten blocks that others follow stand
-    // older on the list than the path's end.
     for blocks in 1..=10 {
         predictor.sent_by(SEED, &path[..blocks], worker(1));
     }
@@ -501,13 +506,11 @@ fn a_path_no_worker_is_left_of_leaves_a_block_a_step_of_the_sweep() {
     let path: Vec<u64> = (1..=40).collect();
     predictor.sent_by(SEED, &path, worker(1));
     predictor.forget(worker(1));
-    // The pass empties the 39 blocks ahead of the last, an entry a step. At the last block no
-    // worker is left of the path, and the call has four steps left: four blocks leave, from the
-    // deep end.
+    // The pass empties the 39 blocks ahead of the last, an entry a step; at the last block four
+    // steps are left, so four blocks leave from the deep end.
     assert_eq!(predictor.sweep(43), 43);
     assert_eq!((predictor.len(), predictor.blocks()), (0, 36));
     predictor.check();
-    // The rest leaves a block a step: each waits once none follows it.
     let mut calls = 0;
     while predictor.blocks() != 0 {
         let held = predictor.blocks();
@@ -528,14 +531,9 @@ fn a_writes_room_takes_out_as_many_blocks_as_it_has_steps() {
     predictor.sent_by(SEED, &path, worker(1));
     predictor.sent_by(SEED, &[900], worker(2));
     predictor.sent_by(SEED, &[902], worker(2));
-    // The first worker leaves, and the pass stops before the path's last block: no worker is left
-    // of the 39 before it.
     predictor.forget(worker(1));
     assert_eq!(predictor.sweep(39), 39);
     assert_eq!((predictor.len(), predictor.blocks()), (3, 42));
-    // A write of one block has ten steps, and the path's end is the oldest. Ten blocks of the path
-    // leave, which frees one placement, and no step is left for the room the write still needs: it
-    // is dropped and counted, and the blocks of the second worker stay.
     predictor.set_bound(2);
     predictor.sent_by(SEED, &[901], worker(2));
     assert_eq!((predictor.len(), predictor.blocks()), (2, 32));
@@ -554,11 +552,8 @@ fn a_block_no_worker_is_left_of_leaves_though_a_request_ended_there() {
     let mut predictor = PrefixPredictor::new(1_000);
     predictor.sent_by(SEED, &[1, 2, 3], worker(1));
     predictor.sent_by(SEED, &[7], worker(2));
-    // A later request ends at the second block: it stands newest on the list, third behind it.
     predictor.sent_by(SEED, &[1, 2], worker(1));
     predictor.forget(worker(1));
-    // Three visits empty the path and take its third block out. The second waits then, off the list
-    // where the request ended, and two steps take it and the first. The last visit ends the pass.
     assert_eq!(predictor.sweep(usize::MAX), 3 + 2 + 1);
     assert_eq!((predictor.len(), predictor.blocks()), (1, 1));
     assert_eq!(read(&predictor, &[1, 2, 3]), (0, vec![]));
@@ -573,14 +568,9 @@ fn a_write_on_a_block_no_worker_is_left_of_still_takes_older_paths_for_room() {
     predictor.sent_by(SEED, &[1, 2, 3, 4], worker(1));
     predictor.sent_by(SEED, &[8], worker(2));
     predictor.sent_by(SEED, &[9], worker(2));
-    // The first worker leaves, and the pass stops before its last block: no worker is left of the
-    // three before it.
     predictor.forget(worker(1));
     assert_eq!(predictor.sweep(3), 3);
     assert_eq!((predictor.len(), predictor.blocks()), (3, 6));
-    // A write of five blocks stands on the third. Its room takes the fourth, which leaves the third
-    // with no follower. The third stays newest, so the two older paths behind it are taken too, and
-    // three blocks of the write are made.
     predictor.set_bound(3);
     predictor.sent_by(SEED, &[1, 2, 3, 6, 7], worker(2));
     assert_eq!(
@@ -597,7 +587,6 @@ fn a_list_of_workers_keeps_no_room_for_the_workers_that_left() {
     let room =
         |predictor: &PrefixPredictor| -> usize { predictor.groups.iter().map(Vec::capacity).sum() };
     let mut predictor = PrefixPredictor::new(10_000);
-    // Repeatedly shrink a forty-holder group to one to catch pooled capacity growing across rounds.
     for round in 0..20u64 {
         predictor.sent_by(SEED, &[1_000 + round], worker(1));
         for id in 0..39 {
@@ -612,7 +601,6 @@ fn a_list_of_workers_keeps_no_room_for_the_workers_that_left() {
     assert!(room(&predictor) <= POOLED, "{} places", room(&predictor));
     assert_eq!(read(&predictor, &[1_010]), (1, vec![1]));
     predictor.check();
-    // A list left with two of its forty workers gives the spare room back.
     predictor.sent_by(SEED, &[2_000], worker(1));
     predictor.sent_by(SEED, &[2_000], worker(2));
     for id in 0..38 {
@@ -625,8 +613,6 @@ fn a_list_of_workers_keeps_no_room_for_the_workers_that_left() {
     assert!(room(&predictor) <= 2 * 2, "{} places", room(&predictor));
     assert_eq!(read(&predictor, &[2_000]), (1, vec![1, 2]));
     predictor.check();
-    // A block that forty workers were sent leaves at the bound, and its list keeps no room of forty
-    // for the next block.
     for id in 0..40 {
         predictor.sent_by(SEED, &[3_000], worker(9_000 + id));
     }
@@ -640,7 +626,6 @@ fn a_list_of_workers_keeps_no_room_for_the_workers_that_left() {
 #[test]
 fn a_block_no_worker_is_left_of_waits_again_behind_a_write_it_gave_no_room() {
     let mut predictor = PrefixPredictor::new(1_000);
-    // A path of twelve that a request ended at every block of, then two blocks of a leaving worker.
     let path: Vec<u64> = (1..=12).collect();
     predictor.sent_by(SEED, &path, worker(2));
     for blocks in 1..=12 {
@@ -648,11 +633,8 @@ fn a_block_no_worker_is_left_of_waits_again_behind_a_write_it_gave_no_room() {
     }
     predictor.sent_by(SEED, &[500, 501], worker(1));
     predictor.forget(worker(1));
-    // Stop just after 501 leaves so its parent 500 is waiting.
     assert_eq!(predictor.sweep(14), 14);
     assert_eq!((predictor.len(), predictor.blocks()), (12, 13));
-    // A write of that block at the bound stands on it, spends its ten steps passing over the path's
-    // blocks and gets no room. The block waits again, and the next step takes it.
     predictor.set_bound(12);
     predictor.sent_by(SEED, &[500], worker(2));
     assert_eq!(
@@ -668,8 +650,6 @@ fn a_block_no_worker_is_left_of_waits_again_behind_a_write_it_gave_no_room() {
 #[test]
 fn a_block_that_waits_leaves_though_a_held_block_became_the_oldest_end() {
     let mut predictor = PrefixPredictor::new(1_000);
-    // A path of twelve that a request ended at eleven blocks of, and a block of the second worker
-    // that a path of the first follows.
     let path: Vec<u64> = (1..=12).collect();
     predictor.sent_by(SEED, &path, worker(2));
     for blocks in 1..=11 {
@@ -680,13 +660,9 @@ fn a_block_that_waits_leaves_though_a_held_block_became_the_oldest_end() {
     predictor.sent_by(SEED, &[600, 601, 602], worker(1));
     predictor.sent_by(SEED, &[700, 701], worker(1));
     predictor.sent_by(SEED, &path, worker(2));
-    // The first worker leaves, and the pass stops before its last block, 701: the visit of 602
-    // takes it out, and 601 waits.
     predictor.forget(worker(1));
     assert_eq!(predictor.sweep(16), 16);
     assert_eq!((predictor.len(), predictor.blocks()), (14, 16));
-    // A third worker's write stands on 601 at the bound. Eleven of its twelve steps pass over the
-    // path's blocks and the last takes 701: 700 waits too, and the write gets no room.
     predictor.set_bound(13);
     predictor.sent_by(SEED, &[600, 601], worker(3));
     assert_eq!(
@@ -694,8 +670,6 @@ fn a_block_that_waits_leaves_though_a_held_block_became_the_oldest_end() {
         (13, 15, 2)
     );
     predictor.check();
-    // 601 leaves, and 600 before it, which the second worker holds, is the oldest end. 700 leaves
-    // all the same, and a last step ends the pass.
     assert_eq!(predictor.sweep(usize::MAX), 3);
     assert_eq!((predictor.len(), predictor.blocks()), (13, 13));
     assert_eq!(read(&predictor, &[600, 601]), (1, vec![2]));
@@ -710,15 +684,12 @@ fn a_write_with_room_on_a_block_that_waits_makes_it_the_newest() {
     predictor.sent_by(SEED, &[500, 501], worker(1));
     predictor.sent_by(SEED, &[8], worker(2));
     predictor.sent_by(SEED, &[9], worker(2));
-    // Stop after the leaf is evicted and its parent is waiting.
     predictor.forget(worker(1));
     assert_eq!(predictor.sweep(2), 2);
     assert_eq!((predictor.len(), predictor.blocks()), (2, 3));
-    // A third worker is sent that block, with room: the block is held again, the newest end.
     predictor.sent_by(SEED, &[500], worker(3));
     assert_eq!((predictor.len(), predictor.blocks()), (3, 3));
     predictor.check();
-    // One step over the bound takes the oldest path, not the written one.
     predictor.set_bound(2);
     assert_eq!(predictor.sweep(1), 1);
     assert_eq!(read(&predictor, &[500]), (1, vec![3]));
@@ -733,11 +704,9 @@ fn a_block_another_follows_keeps_its_place_behind_a_write_it_gave_no_room() {
     let path: Vec<u64> = (1..=20).collect();
     predictor.sent_by(SEED, &path, worker(2));
     predictor.sent_by(SEED, &[500, 501], worker(1));
-    // Stop after 500 loses its holder but before its follower 501 does.
     predictor.forget(worker(1));
     assert_eq!(predictor.sweep(21), 21);
     assert_eq!((predictor.len(), predictor.blocks()), (21, 22));
-    // Lower the bound enough that ten successful evictions still leave no room.
     predictor.set_bound(1);
     predictor.sent_by(SEED, &[500], worker(2));
     assert_eq!(
@@ -745,7 +714,6 @@ fn a_block_another_follows_keeps_its_place_behind_a_write_it_gave_no_room() {
         (11, 12, 1)
     );
     predictor.check();
-    // The next sweep step must evict the next path block without spending a step on 500.
     assert_eq!(predictor.sweep(1), 1);
     assert_eq!((predictor.len(), predictor.blocks()), (10, 11));
     assert_eq!(read(&predictor, &path), (9, vec![2]));
@@ -755,14 +723,10 @@ fn a_block_another_follows_keeps_its_place_behind_a_write_it_gave_no_room() {
 #[test]
 fn the_sweep_spends_no_step_on_a_block_another_follows() {
     let mut predictor = PrefixPredictor::new(1_000);
-    // A request ends at the first block, then one at the second: the first stands oldest on the
-    // list, with the second behind it.
     predictor.sent_by(SEED, &[1, 2], worker(1));
     predictor.sent_by(SEED, &[1], worker(1));
     predictor.sent_by(SEED, &[1, 2], worker(1));
     predictor.forget(worker(1));
-    // Two visits, then the one block that waits: no step passes over the first block while the
-    // second follows it.
     assert_eq!(predictor.sweep(usize::MAX), 3);
     assert_eq!((predictor.len(), predictor.blocks()), (0, 0));
     predictor.check();
@@ -773,12 +737,9 @@ fn a_block_whose_follower_waits_stays_while_a_write_stands_on_it() {
     let mut predictor = PrefixPredictor::new(1_000);
     predictor.sent_by(SEED, &[1, 2, 3], worker(1));
     predictor.sent_by(SEED, &[8], worker(2));
-    // Stop with the second block waiting, so the first still has a follower.
     predictor.forget(worker(1));
     assert_eq!(predictor.sweep(3), 3);
     assert_eq!((predictor.len(), predictor.blocks()), (1, 3));
-    // A write of the first block alone stands on it at the bound. Its room takes the second block,
-    // then the other path: the first block stays where the write stands, and the write is made.
     predictor.set_bound(1);
     predictor.sent_by(SEED, &[1], worker(2));
     assert_eq!(
@@ -790,7 +751,6 @@ fn a_block_whose_follower_waits_stays_while_a_write_stands_on_it() {
     predictor.check();
 }
 
-/// The cases' draws: the same requests on every run.
 struct Draws(u64);
 
 impl Draws {
@@ -805,15 +765,12 @@ impl Draws {
         self.next() % bound
     }
 
-    /// A request of `most` blocks at most, each one of three hashes: requests often share heads,
-    /// and a block's content stands at many places.
     fn request(&mut self, most: u64) -> Vec<u64> {
         let blocks = 1 + self.below(most);
         (0..blocks).map(|_| 1 + self.below(3)).collect()
     }
 }
 
-/// Reference log of sent requests, dropping all entries for a departed worker.
 #[derive(Default)]
 struct Record {
     sent: Vec<(Vec<u64>, u64)>,
@@ -845,8 +802,6 @@ impl Record {
     }
 }
 
-/// Drawn writes, leavers, sweeps and reads against the record. Under `bound` the predictor forgets,
-/// so a read may say no more than the record: no deeper, and only workers sent that deep.
 fn drawn(seed: u64, bound: Option<usize>, steps: usize) {
     let mut draws = Draws(seed);
     let mut predictor = PrefixPredictor::new(bound.unwrap_or(usize::MAX));
@@ -885,7 +840,6 @@ fn drawn(seed: u64, bound: Option<usize>, steps: usize) {
         }
     }
     predictor.check();
-    // A sweep run dry leaves no block that no worker is left of.
     predictor.sweep(usize::MAX);
     predictor.check();
     for at in 0..predictor.span {
@@ -927,8 +881,6 @@ fn a_read_writes_nothing() {
     predictor.check();
 }
 
-/// The block a write ends at is fresh at the write's tick and at no other. A longer request's read
-/// ends at the same block: it reads fresh too, and says fewer blocks than its keys.
 #[test]
 fn an_end_is_fresh_at_the_tick_it_was_written() {
     let mut predictor = PrefixPredictor::new(64);
@@ -984,13 +936,11 @@ fn a_requests_keys_are_its_folds_under_its_seed() {
     assert_eq!(keys(SEED, &hashes[..3]), folded[..3]);
     let other = keys(SEED + 1, &hashes);
     assert!(folded.iter().zip(&other).all(|(a, b)| a != b));
-    // The buffer is the caller's: a second fold takes its place.
     let mut buffer = folded.clone();
     PrefixPredictor::fold_into(&mut buffer, SEED, &hashes[..2]);
     assert_eq!(buffer, folded[..2]);
 }
 
-/// A caller may build a long request by recording a prefix and then the whole request.
 #[test]
 fn a_write_in_two_parts_leaves_what_one_write_leaves() {
     let hashes: Vec<u64> = (1..=64).collect();
@@ -1003,14 +953,11 @@ fn a_write_in_two_parts_leaves_what_one_write_leaves() {
     parts.check();
 }
 
-/// A block the sweep moves on its list keeps its last-use tick: only a write's end takes a new one.
 #[test]
 fn a_swept_block_keeps_its_tick() {
     let mut predictor = PrefixPredictor::new(2);
     let first = keys(SEED, &[1, 2]);
     predictor.record(&first, worker(1), 4);
-    // A third placement at the bound takes the deep block out, and the block before it stands on
-    // the list of ends in its place.
     predictor.record(&keys(SEED, &[9]), worker(1), 6);
     let left = predictor.deepest(&first[..1]);
     assert_eq!(
@@ -1026,7 +973,6 @@ fn the_first_piece_doubles_with_its_blocks_to_a_whole_piece() {
     let hashes: Vec<u64> = (0..=CHUNK as u64).collect();
     let mut room = 64;
     while room < CHUNK {
-        // A full piece holds its blocks; the next block doubles it.
         for (blocks, want) in [(room, room), (room + 1, room * 2)] {
             predictor.sent_by(SEED, &hashes[..blocks], worker(1));
             assert_eq!(predictor.chunks[0].len(), want, "{blocks} blocks");
@@ -1039,7 +985,6 @@ fn the_first_piece_doubles_with_its_blocks_to_a_whole_piece() {
     predictor.check();
 }
 
-/// Compare full predictor state after writes with correct and arbitrary depth hints.
 #[test]
 fn a_write_handed_a_depth_leaves_what_a_searching_write_leaves() {
     let mut draws = Draws(0x5EED_1234);
@@ -1066,28 +1011,20 @@ fn a_write_handed_a_depth_leaves_what_a_searching_write_leaves() {
     handed.check();
 }
 
-/// A write that meets a block of another prefix under its key keeps its own blocks on the lists:
-/// the record's rules hold behind it. The keys are given folded, so two unrelated prefixes collide.
 #[test]
 fn a_write_that_meets_another_prefixs_block_keeps_its_own_on_the_lists() {
     let mut predictor = PrefixPredictor::new(64);
-    // The second request's third key is the first request's only key.
     predictor.record(&[30], worker(1), 1);
     predictor.record(&[10, 20, 30, 40], worker(1), 2);
     predictor.check();
-    // The third request ends at that key, so its read finds the block.
     predictor.record(&[50, 60, 30], worker(2), 3);
     predictor.check();
-    // The block it meets may wait: the worker of [30, 31] left, 31 went and 30 waits. The write
-    // gives 30 a worker and goes on behind it.
     let mut predictor = PrefixPredictor::new(64);
     predictor.record(&[30, 31], worker(1), 1);
     predictor.forget(worker(1));
     assert_eq!(predictor.sweep(2), 2);
     predictor.record(&[10, 20, 30, 40], worker(2), 2);
     predictor.check();
-    // The block it meets may be the request's deepest while its worker was sent another: room is
-    // not made out of that one, here under a bound lowered below what is held.
     let mut predictor = PrefixPredictor::new(64);
     predictor.record(&[10], worker(1), 1);
     predictor.record(&[20], worker(2), 2);
@@ -1096,9 +1033,6 @@ fn a_write_that_meets_another_prefixs_block_keeps_its_own_on_the_lists() {
     predictor.check();
 }
 
-/// A write under a time stamps each block it makes and the block it ends at: a request that shares
-/// a leading part reads a block stamped within the time, and past it no longer. A block no stamp
-/// was written for reads as stamped at no time, and a record no write stamps holds no stamp.
 #[test]
 fn a_stamped_write_stamps_each_block_it_makes() {
     let mut predictor = PrefixPredictor::new(64);
@@ -1108,7 +1042,7 @@ fn a_stamped_write_stamps_each_block_it_makes() {
     assert!(predictor.stamps.is_empty(), "no stamp, no column");
     assert!(!predictor.deepest(&folded).stamped_within(1_000, 1 << 30));
     let other = keys(SEED, &[9, 8, 7]);
-    predictor.record_stamped(&other, 0, worker(1), 2, 1_000, false);
+    predictor.record_stamped(&other, other.len(), 0, worker(1), 2, (1_000, &[]));
     for depth in 1..=3 {
         let part = predictor.deepest(&other[..depth]);
         assert_eq!(part.blocks() as usize, depth);
@@ -1123,16 +1057,14 @@ fn a_stamped_write_stamps_each_block_it_makes() {
     assert!(!never.stamped_within(1_000, u32::MAX));
 }
 
-/// A worker newly sent blocks that another worker holds moves their stamp, for both workers: the
-/// stamp is the block's, not a worker's.
 #[test]
 fn a_worker_added_to_a_block_moves_its_stamp() {
     let mut predictor = PrefixPredictor::new(64);
     let head: Vec<u64> = (1..=4).collect();
     let first = keys(SEED, &request(&head, &[5, 6]));
-    predictor.record_stamped(&first, 0, worker(1), 1, 1_000, false);
+    predictor.record_stamped(&first, first.len(), 0, worker(1), 1, (1_000, &[]));
     let second = keys(SEED, &request(&head, &[7, 8]));
-    predictor.record_stamped(&second, 0, worker(2), 2, 500_000, false);
+    predictor.record_stamped(&second, second.len(), 0, worker(2), 2, (500_000, &[]));
     let sibling = keys(SEED, &request(&head, &[9]));
     let found = predictor.deepest(&sibling);
     assert_eq!(found.blocks(), 4);
@@ -1140,23 +1072,20 @@ fn a_worker_added_to_a_block_moves_its_stamp() {
     let mut holders: Vec<u64> = found.holders().map(|worker| worker.0).collect();
     holders.sort_unstable();
     assert_eq!(holders, [1, 2]);
-    // The first worker's own tail keeps the stamp it was made at.
     assert!(!predictor.deepest(&first).stamped_within(500_100, 200));
 }
 
-/// Among blocks the worker already holds, only its deepest gets a new stamp.
 #[test]
 fn a_write_stamps_the_block_it_starts_behind() {
     let mut predictor = PrefixPredictor::new(64);
     let head: Vec<u64> = (1..=4).collect();
     let folded = keys(SEED, &head);
-    predictor.record_stamped(&folded, 0, worker(1), 1, 1_000, false);
-    // Exercise both a supplied depth and the write's own search.
+    predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (1_000, &[]));
     let longer = keys(SEED, &request(&head, &[5, 6]));
     for known in [4, 0] {
         let mut predictor = PrefixPredictor::new(64);
-        predictor.record_stamped(&folded, 0, worker(1), 1, 1_000, false);
-        predictor.record_stamped(&longer, known, worker(1), 2, 500_000, false);
+        predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (1_000, &[]));
+        predictor.record_stamped(&longer, longer.len(), known, worker(1), 2, (500_000, &[]));
         let part = |depth: usize| {
             let found = predictor.deepest(&longer[..depth]);
             found.stamped_within(500_100, 200)
@@ -1168,9 +1097,8 @@ fn a_write_stamps_the_block_it_starts_behind() {
             "known {known}: the shallower keep theirs"
         );
     }
-    // Sent again whole, later still: the last block's stamp alone moves.
-    predictor.record_stamped(&longer, 0, worker(1), 2, 500_000, false);
-    predictor.record_stamped(&longer, 6, worker(1), 3, 900_000, false);
+    predictor.record_stamped(&longer, longer.len(), 0, worker(1), 2, (500_000, &[]));
+    predictor.record_stamped(&longer, longer.len(), 6, worker(1), 3, (900_000, &[]));
     let later = |depth: usize| {
         let found = predictor.deepest(&longer[..depth]);
         found.stamped_within(900_100, 200)
@@ -1180,19 +1108,17 @@ fn a_write_stamps_the_block_it_starts_behind() {
     predictor.check();
 }
 
-/// The stamp column catches up after unstamped allocation, preserving old stamps and leaving the
-/// gaps unstamped.
 #[test]
 fn the_stamps_column_follows_the_blocks_pieces() {
     let mut predictor = PrefixPredictor::new(1 << 20);
     let first = keys(SEED, &[1, 2]);
-    predictor.record_stamped(&first, 0, worker(1), 1, 1_000, false);
+    predictor.record_stamped(&first, first.len(), 0, worker(1), 1, (1_000, &[]));
     let long: Vec<u64> = (100..5_100).collect();
     let unstamped = keys(SEED, &long);
     predictor.record(&unstamped, worker(1), 2);
     assert!(!predictor.deepest(&unstamped).stamped_within(1_100, 200));
     let last = keys(SEED, &[7, 7, 7]);
-    predictor.record_stamped(&last, 0, worker(2), 3, 2_000, false);
+    predictor.record_stamped(&last, last.len(), 0, worker(2), 3, (2_000, &[]));
     assert!(predictor.deepest(&last).stamped_within(2_100, 200));
     assert!(predictor.deepest(&first).stamped_within(1_100, 200));
     assert!(!predictor.deepest(&unstamped).stamped_within(2_100, 200));
@@ -1206,10 +1132,10 @@ fn the_stamps_column_follows_the_blocks_pieces() {
 /// clock holds above them, and a block stamped a whole range ago reads as stamped now.
 #[test]
 fn a_stamp_reads_across_the_wrap_of_its_clock() {
-    const RANGE: u32 = 1 << 31;
+    const RANGE: u64 = 1 << 31;
     let mut predictor = PrefixPredictor::new(64);
     let folded = keys(SEED, &[1, 2]);
-    predictor.record_stamped(&folded, 0, worker(1), 1, RANGE - 50, false);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (RANGE - 50, &[]));
     let found = predictor.deepest(&folded);
     assert!(
         found.stamped_within(RANGE + 100, 200),
@@ -1217,51 +1143,44 @@ fn a_stamp_reads_across_the_wrap_of_its_clock() {
     );
     assert!(!found.stamped_within(RANGE + 151, 200));
     assert!(found.stamped_within(RANGE - 50, 0));
-    assert!(found.stamped_within(u32::MAX - 49, 0), "a whole range on");
+    assert!(
+        found.stamped_within(u64::from(u32::MAX) - 49, 0),
+        "a whole range on"
+    );
 }
 
-/// A write its caller kept past its instant moves no later stamp back: a block another write
-/// stamped since keeps that stamp, and a block none stamped since takes the kept one. A kept write
-/// that is the later of the two moves the stamp on.
 #[test]
 fn a_kept_write_moves_no_later_stamp_back() {
     let mut predictor = PrefixPredictor::new(64);
     let head: Vec<u64> = (1..=4).collect();
     let folded = keys(SEED, &head);
-    // A write at 1,100 stands. A write kept since 1,000 gives each block of it another worker: the
-    // later stamp stays.
-    predictor.record_stamped(&folded, 0, worker(1), 1, 1_100, false);
-    predictor.record_stamped(&folded, 0, worker(2), 2, 1_000, true);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (1_100, &[]));
+    predictor.record_stamped(&folded, folded.len(), 0, worker(2), 2, (1_000, &[]));
     let found = predictor.deepest(&folded);
     assert_eq!(found.holders().count(), 2);
     assert!(found.stamped_within(1_300, 200), "by the later stamp");
     assert!(!found.stamped_within(1_301, 200));
-    // A kept write that goes on past the head starts behind its last block, which keeps the later
-    // stamp, and makes two blocks of its own: they take its stamp.
     let longer = keys(SEED, &request(&head, &[5, 6]));
-    predictor.record_stamped(&longer, 0, worker(2), 3, 1_050, true);
+    predictor.record_stamped(&longer, longer.len(), 0, worker(2), 3, (1_050, &[]));
     assert!(predictor.deepest(&folded).stamped_within(1_300, 200));
     let tail = predictor.deepest(&longer);
     assert!(tail.stamped_within(1_250, 200) && !tail.stamped_within(1_251, 200));
-    predictor.record_stamped(&folded, 0, worker(3), 4, 1_200, true);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(3), 4, (1_200, &[]));
     assert!(predictor.deepest(&folded).stamped_within(1_400, 200));
-    // A stamp more than half the clock's range behind reads as one ahead. A kept write leaves it. A
-    // write made at its own instant takes its place: a block stamped long ago is stamped again by
-    // its next send.
-    let far = 1_200 + (1 << 30) + 5;
-    predictor.record_stamped(&folded, 4, worker(1), 5, far, true);
-    assert!(!predictor.deepest(&folded).stamped_within(far, 200));
-    predictor.record_stamped(&folded, 4, worker(1), 6, far, false);
+    let far = 1_200 + (1u64 << 30) + 5;
+    predictor.record_stamped(&folded, folded.len(), 4, worker(1), 5, (far, &[]));
     assert!(predictor.deepest(&folded).stamped_within(far, 200));
+    predictor.record_stamped(&folded, folded.len(), 4, worker(1), 6, (far - 100, &[]));
+    assert!(predictor.deepest(&folded).stamped_within(far + 200, 200));
+    assert!(!predictor.deepest(&folded).stamped_within(far + 201, 200));
     predictor.check();
 }
 
-/// A bound of one forces slot reuse and checks that the stamp is cleared before an unstamped write.
 #[test]
 fn a_block_made_in_a_place_that_left_keeps_no_stamp() {
     let mut predictor = PrefixPredictor::new(1);
     let first = keys(SEED, &[1]);
-    predictor.record_stamped(&first, 0, worker(1), 1, 1_000, false);
+    predictor.record_stamped(&first, first.len(), 0, worker(1), 1, (1_000, &[]));
     assert!(predictor.deepest(&first).stamped_within(1_100, 200));
     let second = keys(SEED, &[2]);
     predictor.record(&second, worker(1), 2);
@@ -1269,7 +1188,484 @@ fn a_block_made_in_a_place_that_left_keeps_no_stamp() {
     let found = predictor.deepest(&second);
     assert_eq!(found.blocks(), 1);
     assert!(!found.stamped_within(1_100, 200), "no write stamped it");
-    predictor.record_stamped(&first, 0, worker(1), 3, 5_000, false);
+    predictor.record_stamped(&first, first.len(), 0, worker(1), 3, (5_000, &[]));
     assert!(predictor.deepest(&first).stamped_within(5_100, 200));
     predictor.check();
+}
+
+#[test]
+fn a_delayed_fresh_write_moves_no_later_stamp_back() {
+    const RANGE: u64 = 1 << 31;
+    let mut predictor = PrefixPredictor::new(64);
+    let folded = keys(SEED, &[1, 2, 3, 4]);
+    let other = keys(SEED, &[9, 8, 7]);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (1_100, &[]));
+    predictor.record_stamped(&folded, folded.len(), 0, worker(2), 2, (1_000, &[]));
+    let found = predictor.deepest(&folded);
+    assert_eq!(found.holders().count(), 2);
+    assert!(found.stamped_within(1_300, 200), "by the later stamp");
+    assert!(!found.stamped_within(1_301, 200));
+
+    predictor.record_stamped(&other, other.len(), 0, worker(1), 3, (RANGE - 50, &[]));
+    predictor.record_stamped(&folded, folded.len(), 4, worker(1), 4, (RANGE + 50, &[]));
+    predictor.record_stamped(&folded, folded.len(), 4, worker(2), 5, (RANGE - 20, &[]));
+    assert!(predictor.deepest(&folded).stamped_within(RANGE + 250, 200));
+    assert!(!predictor.deepest(&folded).stamped_within(RANGE + 251, 200));
+
+    predictor.record_stamped(&other, other.len(), 3, worker(1), 6, (RANGE - 20, &[]));
+    assert!(predictor.deepest(&other).stamped_within(RANGE + 180, 200));
+    assert!(!predictor.deepest(&other).stamped_within(RANGE + 181, 200));
+
+    let stale = keys(SEED, &[5, 6]);
+    predictor.record_stamped(&stale, stale.len(), 0, worker(1), 7, (10, &[]));
+    assert!(!predictor.deepest(&stale).stamped_within(RANGE + 50, 200));
+
+    let jumped = RANGE + 50 + (1 << 30) + 5;
+    predictor.record_stamped(&other, other.len(), 3, worker(1), 8, (jumped, &[]));
+    assert!(predictor.deepest(&other).stamped_within(jumped + 200, 200));
+    assert!(!predictor.deepest(&other).stamped_within(jumped + 201, 200));
+    predictor.check();
+}
+
+#[test]
+fn carried_prefix_ends_stamp_below_and_above_held_depth() {
+    let mut predictor = PrefixPredictor::new(64);
+    let head: Vec<u64> = (1..=3).collect();
+    let three = keys(SEED, &head);
+    let four = keys(SEED, &request(&head, &[4]));
+    assert_eq!(
+        predictor.record_stamped(&three, three.len(), 0, worker(1), 1, (1_000, &[])),
+        3
+    );
+    assert!(predictor.holds_key(three[2], worker(1)));
+    assert!(!predictor.holds_key(four[3], worker(1)));
+    assert!(!predictor.holds_key(three[2], worker(2)));
+    assert_eq!(
+        predictor.record_stamped(
+            &four,
+            four.len(),
+            0,
+            worker(1),
+            2,
+            (1_220, &[(2, Some(1_210))]),
+        ),
+        4
+    );
+    assert!(predictor.holds_key(four[3], worker(1)));
+    assert!(predictor.deepest(&four[..2]).stamped_within(1_410, 200));
+    assert!(!predictor.deepest(&four[..2]).stamped_within(1_411, 200));
+    assert!(predictor.deepest(&four[..3]).stamped_within(1_420, 200));
+    assert!(predictor.deepest(&four).stamped_within(1_420, 200));
+    assert!(!predictor.deepest(&four[..1]).stamped_within(1_201, 200));
+
+    let fresh = keys(SEED, &[10, 20, 30, 40]);
+    assert_eq!(
+        predictor.record_stamped(
+            &fresh,
+            fresh.len(),
+            0,
+            worker(1),
+            3,
+            (2_000, &[(2, Some(2_100))]),
+        ),
+        4
+    );
+    assert!(predictor.deepest(&fresh[..1]).stamped_within(2_300, 200));
+    assert!(predictor.deepest(&fresh[..2]).stamped_within(2_300, 200));
+    assert!(!predictor.deepest(&fresh[..2]).stamped_within(2_301, 200));
+    assert!(predictor.deepest(&fresh[..3]).stamped_within(2_200, 200));
+    assert!(!predictor.deepest(&fresh[..3]).stamped_within(2_201, 200));
+    assert!(predictor.deepest(&fresh).stamped_within(2_200, 200));
+    assert!(!predictor.deepest(&fresh).stamped_within(2_201, 200));
+    predictor.check();
+}
+
+#[test]
+fn an_intermediate_slice_keeps_held_end_stamp_unless_carried() {
+    let mut predictor = PrefixPredictor::new(64);
+    let path: Vec<u64> = (1..=6).collect();
+    let folded = keys(SEED, &path);
+    predictor.record_stamped(&folded, folded.len(), 0, worker(1), 1, (1_000, &[]));
+    assert_eq!(
+        predictor.record_stamped(&folded, 4, 0, worker(1), 2, (1_500, &[])),
+        4
+    );
+    assert!(!predictor.deepest(&folded[..4]).stamped_within(1_500, 200));
+    assert_eq!(
+        predictor.record_stamped(&folded, 4, 0, worker(1), 2, (1_500, &[(4, Some(1_400))])),
+        4
+    );
+    assert!(predictor.deepest(&folded[..4]).stamped_within(1_600, 200));
+    assert!(!predictor.deepest(&folded[..4]).stamped_within(1_601, 200));
+    predictor.check();
+}
+
+#[test]
+fn an_intermediate_slice_stamps_held_end_when_next_key_is_unheld() {
+    let mut predictor = PrefixPredictor::new(64);
+    let path: Vec<u64> = (1..=18).collect();
+    let eighteen = keys(SEED, &path);
+    predictor.record_stamped(&eighteen[..16], 16, 0, worker(1), 1, (1_000, &[]));
+    assert_eq!(
+        predictor.record_stamped(&eighteen, 16, 0, worker(1), 2, (1_250, &[])),
+        16
+    );
+    assert_eq!(
+        predictor.record_stamped(&eighteen[..17], 17, 0, worker(1), 2, (1_100, &[])),
+        17
+    );
+    assert_eq!(
+        predictor.record_stamped(&eighteen, 18, 16, worker(1), 2, (1_250, &[])),
+        18
+    );
+    assert!(predictor
+        .deepest(&eighteen[..16])
+        .stamped_within(1_350, 200));
+    assert!(predictor
+        .deepest(&eighteen[..16])
+        .stamped_within(1_450, 200));
+    assert!(!predictor
+        .deepest(&eighteen[..16])
+        .stamped_within(1_451, 200));
+    predictor.check();
+}
+
+#[test]
+fn replay_window_accounts_for_protected_prefixes_and_earlier_evictions() {
+    let mut predictor = PrefixPredictor::new(6);
+    let four = keys(SEED, &[1, 2, 3, 4]);
+    let other = keys(SEED + 1, &[10, 11]);
+    predictor.record(&four, worker(2), 1);
+    predictor.record(&four[..2], worker(1), 1);
+
+    let mut without_evict = predictor
+        .replay_window(
+            [four.as_slice()].into_iter(),
+            &[],
+            64,
+            PrefixPredictor::REPLAY_WINDOW_CAP,
+        )
+        .expect("within replay window cap");
+    without_evict.check();
+    without_evict.record_behind(&four, 0, worker(1), 2);
+    without_evict.check();
+    assert!(!without_evict.holds_key(four[2], worker(1)));
+
+    let mut with_evict = predictor
+        .replay_window(
+            [other.as_slice(), four.as_slice()].into_iter(),
+            &[],
+            128,
+            PrefixPredictor::REPLAY_WINDOW_CAP,
+        )
+        .expect("within replay window cap");
+    with_evict.check();
+    with_evict.record_behind(&other, 0, worker(3), 2);
+    with_evict.record_behind(&four, 0, worker(1), 2);
+    with_evict.check();
+    assert!(with_evict.holds_key(four[2], worker(1)));
+    predictor.check();
+}
+
+#[test]
+fn replay_window_returns_none_past_cap_on_large_predictor_or_budget() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut deep = PrefixPredictor::new(2_000);
+    for p in 0..50u64 {
+        let chain: Vec<u64> = (0..40).map(|i| p * 100 + i + 1).collect();
+        deep.record(&keys(SEED, &chain), worker(1), 1);
+    }
+    let query = keys(SEED + 1, &[1, 2]);
+    reset_replay_window_stats();
+    assert!(deep
+        .replay_window([query.as_slice()].into_iter(), &[], cap + 1, cap)
+        .is_none());
+    assert_eq!(replay_window_stats(), (1, 0, 0));
+
+    reset_replay_window_stats();
+    assert!(deep
+        .replay_window([query.as_slice()].into_iter(), &[], 64, cap)
+        .is_none());
+    let (calls, built, work) = replay_window_stats();
+    assert_eq!((calls, built), (1, 0));
+    assert!(work <= cap);
+
+    let mut wide = PrefixPredictor::new(1_000);
+    let shared = keys(SEED, &[1, 2]);
+    for w in 0..300u64 {
+        wide.record(&shared, worker(w + 1), 1);
+    }
+    reset_replay_window_stats();
+    assert!(wide
+        .replay_window([shared.as_slice()].into_iter(), &[], 16, cap)
+        .is_none());
+    let (calls, built, work) = replay_window_stats();
+    assert_eq!((calls, built), (1, 0));
+    assert!(work <= cap);
+}
+
+#[test]
+fn replay_window_limits_probe_ancestry_and_fallback_tracks_room_and_evictions() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut predictor = PrefixPredictor::new(257);
+    let chain_raw: Vec<u64> = (1..=257).collect();
+    let chain = keys(SEED, &chain_raw);
+    let other = keys(SEED + 1, &[1]);
+    predictor.record(&chain, worker(1), 1);
+
+    reset_replay_window_stats();
+    let mut sim = predictor
+        .replay_window([other.as_slice()].into_iter(), &[chain[256]], 10, cap)
+        .expect("probe key must not walk full 257-block ancestry");
+    let (calls, built, work) = replay_window_stats();
+    assert_eq!((calls, built), (1, 1));
+    assert!(work <= 12);
+    sim.record_behind(&other, 0, worker(2), 2);
+    assert!(!sim.holds_key(chain[256], worker(1)));
+
+    let mut budget = cap;
+    assert!(predictor.evicts_key(chain[256], (None, None), &[], (1, 10), &mut budget));
+    assert!(!predictor.evicts_key(chain[255], (None, None), &[], (1, 10), &mut budget));
+    assert!(predictor.evicts_key(chain[255], (None, None), &[], (2, 12), &mut budget));
+
+    let mut shared = PrefixPredictor::new(6);
+    let four = keys(SEED + 2, &[1, 2, 3, 4]);
+    shared.record(&four, worker(2), 1);
+    shared.record(&four[..2], worker(1), 1);
+    let (have, held, keep, _) = shared.depths_on(&four, worker(1));
+    assert_eq!((have, held), (4, 2));
+    let keep = keep.expect("shared end");
+    let mut budget = cap;
+    assert_eq!(shared.protected_on(keep, None, 0, &mut budget), Some(6));
+    assert_eq!(
+        shared.room_after_evict(keep, worker(1), &[], (2, 12), &mut budget),
+        Some(4)
+    );
+}
+
+#[test]
+fn evict_margin_tracks_parents_becoming_leaves_across_lru_orders() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+
+    // Parent x listed AFTER child y on LRU: peeling y drops x.after to 0 before x is visited.
+    let mut listed_after = PrefixPredictor::new(42);
+    let xy = keys(SEED, &[1, 2]);
+    let ab = keys(SEED + 1, &[1, 2]);
+    listed_after.record(&xy, worker(1), 1);
+    listed_after.record(&xy[..1], worker(1), 2);
+    listed_after.record(&ab, worker(1), 3);
+    let mut budget = cap;
+    reset_walk_steps();
+    assert!(!listed_after.evicts_key(ab[1], (None, None), &[], (2, 20), &mut budget));
+    assert!(walk_steps() <= 4);
+    assert!(listed_after.evicts_key(ab[1], (None, None), &[], (3, 20), &mut budget));
+
+    // Parent x listed BEFORE child y on LRU: x is unlinked while after==1, then y relinks x oldest.
+    let mut listed_before = PrefixPredictor::new(42);
+    listed_before.record(&xy, worker(1), 1);
+    listed_before.record(&xy[..1], worker(1), 2);
+    listed_before.record(&xy, worker(1), 3);
+    listed_before.record(&ab, worker(1), 4);
+    let mut budget = cap;
+    assert!(!listed_before.evicts_key(ab[1], (None, None), &[], (2, 20), &mut budget));
+    assert!(listed_before.evicts_key(ab[1], (None, None), &[], (3, 20), &mut budget));
+
+    // Two-child parent x becomes a leaf only after both y1 and y2 drop.
+    let mut two_children = PrefixPredictor::new(42);
+    let xy1 = keys(SEED + 2, &[1, 2]);
+    let xy2 = keys(SEED + 2, &[1, 3]);
+    two_children.record(&xy1, worker(1), 1);
+    two_children.record(&xy2, worker(1), 2);
+    two_children.record(&ab, worker(1), 3);
+    let mut budget = cap;
+    assert!(!two_children.evicts_key(ab[1], (None, None), &[], (3, 20), &mut budget));
+    assert!(two_children.evicts_key(ab[1], (None, None), &[], (4, 20), &mut budget));
+}
+
+#[test]
+fn replay_window_preserves_pending_sweep_order_and_second_pass() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut predictor = PrefixPredictor::new(259);
+    let chain_raw: Vec<u64> = (1..=258).collect();
+    let chain = keys(SEED, &chain_raw);
+    let u1 = keys(SEED + 1, &[1]);
+    let u2 = keys(SEED + 2, &[1]);
+    predictor.record(&chain, worker(1), 1);
+    predictor.record(&chain[..1], worker(2), 1);
+    predictor.forget(worker(2));
+
+    let mut sim = predictor
+        .replay_window(
+            [u1.as_slice(), u2.as_slice()].into_iter(),
+            &[chain[256]],
+            148,
+            cap,
+        )
+        .expect("replay window with pending sweep must build within cap");
+    sim.record_behind(&u1, 0, worker(3), 2);
+    assert_eq!(sim.sweep(64), 64);
+    sim.record_behind(&u2, 0, worker(4), 3);
+    assert!(
+        sim.holds_key(chain[256], worker(1)),
+        "first sweep must free worker 2's placement on block 1 so u2 keeps block 257"
+    );
+
+    // Second-pass sweep via `gone`: advance cursor past block 0, then forget worker 3 holding
+    // block 0 so clearing happens in pass 2.
+    let mut two_pass = PrefixPredictor::new(6);
+    let p = keys(SEED + 3, &[1, 2, 3, 4]);
+    two_pass.record(&p, worker(1), 1);
+    two_pass.record(&p[..1], worker(2), 1);
+    two_pass.record(&p[..1], worker(3), 1);
+    two_pass.forget(worker(2));
+    assert_eq!(two_pass.sweep(2), 2);
+    two_pass.forget(worker(3));
+    let mut sim2 = two_pass
+        .replay_window([u1.as_slice()].into_iter(), &[p[3]], 64, cap)
+        .expect("two-pass pending sweep replay window");
+    let mut sweep_budget = cap;
+    let (freed, visited, done) = two_pass.sweep_dead_placements(0, 64, &mut sweep_budget);
+    assert_eq!((freed, done), (1, true));
+    assert!(visited > 0);
+    assert_eq!(sim2.len(), two_pass.len());
+    sim2.sweep(64);
+    two_pass.sweep(64);
+    assert_eq!(sim2.len(), two_pass.len());
+    sim2.check();
+}
+
+#[test]
+fn sweep_dead_placements_preserves_waiting_parent_priority() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+
+    // 33-block chain followed by unrelated singleton: real sweep(64) frees 33 and spends 31 steps
+    // dropping waiting parents without reaching the singleton.
+    let mut chain_pred = PrefixPredictor::new(64);
+    let chain_raw: Vec<u64> = (1..=33).collect();
+    let chain = keys(SEED, &chain_raw);
+    let singleton = keys(SEED + 1, &[1]);
+    chain_pred.record(&chain, worker(1), 1);
+    chain_pred.record(&singleton, worker(1), 1);
+    chain_pred.forget(worker(1));
+    let mut budget = cap;
+    let (freed, visited, done) = chain_pred.sweep_dead_placements(0, 64, &mut budget);
+    assert_eq!((freed, visited, done), (33, 33, false));
+}
+
+#[test]
+fn sweep_scan_and_replay_window_charge_wide_group_holders_before_scanning() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+
+    // Wide groups: 64 blocks each shared by 300 live workers plus a forgotten worker must not
+    // bypass REPLAY_WINDOW_CAP in sweep_dead_placements or replay_window.
+    let mut wide = PrefixPredictor::new(30_000);
+    let shared_raw: Vec<u64> = (1..=64).collect();
+    let shared = keys(SEED + 2, &shared_raw);
+    for w in 1..=300u64 {
+        wide.record(&shared, worker(w), 1);
+    }
+    let gone = keys(SEED + 3, &[1]);
+    wide.record(&gone, worker(301), 1);
+    wide.forget(worker(301));
+
+    let mut budget = cap;
+    reset_walk_steps();
+    let (wide_freed, wide_visited, wide_done) = wide.sweep_dead_placements(0, 64, &mut budget);
+    assert_eq!((wide_freed, wide_visited, wide_done), (0, 0, false));
+    assert_eq!(budget, 0);
+    assert!(walk_steps() <= cap);
+
+    reset_replay_window_stats();
+    let other = keys(SEED + 4, &[1]);
+    assert!(wide
+        .replay_window([other.as_slice()].into_iter(), &[], 64, cap)
+        .is_none());
+    let (calls, built, work) = replay_window_stats();
+    assert_eq!((calls, built), (1, 0));
+    assert!(work <= cap);
+}
+
+#[test]
+fn record_eviction_victims_subtracts_partially_swept_dead_holders() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut pred = PrefixPredictor::new(10);
+    let b1 = keys(SEED, &[1]);
+    let b2 = keys(SEED + 1, &[1]);
+    pred.record(&b1, worker(1), 1);
+    pred.record(&b1, worker(2), 1);
+    pred.record(&b2, worker(2), 1);
+    pred.forget(worker(2));
+
+    let mut sim = pred.sweep_sim();
+    let mut budget = cap;
+    assert_eq!(pred.sweep_step(&mut sim, 0, 1, &mut budget), (1, 1, false));
+    assert_eq!(
+        pred.record_eviction_victims(&mut sim, 1, (None, None), &[], (2, 8), &mut budget),
+        Some((2, 2, 2))
+    );
+    assert_eq!(pred.sweep_step(&mut sim, 2, 64, &mut budget), (0, 1, true));
+}
+
+#[test]
+fn sweep_step_respects_queued_holders_and_children() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut pred = PrefixPredictor::new(64);
+    let chain_raw: Vec<u64> = (1..=33).collect();
+    let chain = keys(SEED, &chain_raw);
+    let singleton = keys(SEED + 1, &[1]);
+    pred.record(&chain, worker(1), 1);
+    pred.record(&singleton, worker(1), 1);
+    pred.forget(worker(1));
+
+    let mut sim = pred.sweep_sim();
+    for &key in &chain {
+        sim.add_queued_holder(pred.find(key).expect("chain block"), 1);
+    }
+    sim.add_queued_child(pred.find(*chain.last().expect("tail")).expect("tail block"));
+    let mut budget = cap;
+    assert_eq!(
+        pred.sweep_step(&mut sim, 0, 64, &mut budget),
+        (34, 34, true)
+    );
+}
+
+#[test]
+fn a_delayed_write_repopulating_a_dead_block_resets_its_stamp() {
+    let mut pred = PrefixPredictor::new(64);
+    let prompt = keys(SEED, &[1, 2, 3, 4]);
+    pred.record_stamped(&prompt, prompt.len(), 0, worker(1), 1, (1_100, &[]));
+    pred.forget(worker(1));
+    pred.record_stamped(&prompt, prompt.len(), 0, worker(2), 1, (1_000, &[]));
+    let found = pred.deepest(&prompt);
+    assert_eq!(found.blocks(), 4);
+    assert!(found.stamped_within(1_200, 200));
+    assert!(!found.stamped_within(1_201, 200));
+}
+
+#[test]
+fn room_after_evict_bounds_wide_group_membership_scans() {
+    let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+    let mut pred = PrefixPredictor::new(25_000);
+    let raw: Vec<u64> = (1..=64).collect();
+    let shared = keys(SEED, &raw);
+    for w in 1..=299u64 {
+        pred.record(&shared, worker(w), 1);
+    }
+    pred.record(&shared[..63], worker(300), 1);
+    let keep = pred.find(shared[63]).expect("block 64");
+    let own = pred.find(shared[62]).expect("block 63");
+    let mut budget = cap;
+    reset_walk_steps();
+    assert!(pred
+        .room_after_evict(keep, worker(300), &[], (1, 10), &mut budget)
+        .is_none());
+    assert_eq!(budget, 0);
+    assert!(walk_steps() <= cap);
+
+    let sim = pred.sweep_sim();
+    let mut sim_budget = cap;
+    reset_walk_steps();
+    let avail = pred.room_after_evict_sim(keep, Some(own), &[], (1, 10), (&sim, &mut sim_budget));
+    assert_eq!(avail, Some(25_000 - 63 * 299));
+    assert!(walk_steps() <= 65);
 }

@@ -1,17 +1,3 @@
-//! The step-2 acceptance corpus through the parser and the validator. The
-//! corpus is the directory `tests/corpus`: one Markdown item a routing
-//! configuration of the gateway, as its title, the dialect it is written
-//! in, its input, and under `## Expected spec` one fenced YAML document that
-//! says the same as a spec. The directory holds the corpus's items that
-//! state a spec document, under their numbers in the corpus, so the numbers
-//! have gaps. Every expected document must parse (the schema covers every
-//! field the corpus writes) and validate, or be refused only because this
-//! build lacks a stage, a plan, a matcher or a binding rule; any other
-//! refusal, and an item with no document, is a corpus or a validator
-//! defect. An item refused for a form this build lacks is named in
-//! [`NOT_IN_BUILD`], and the test fails once it validates. The per-item
-//! verdicts are printed as the corpus report.
-
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -19,7 +5,6 @@ use std::{
 
 use smg_grand_central::document::{PolicySpec, SpecError};
 
-/// The fenced YAML document under the item's `## Expected spec` heading.
 fn expected_document(item: &str) -> Option<&str> {
     let section = &item[item.find("## Expected spec")?..];
     let fence = section.find("```yaml")?;
@@ -28,17 +13,12 @@ fn expected_document(item: &str) -> Option<&str> {
     Some(body[..end].trim_start_matches('\n'))
 }
 
-/// The items whose document names a form this build lacks, each with the
-/// validator's words for it: the first such form, where a document lacks
-/// several. The test fails when a listed item validates, so an entry leaves
-/// with the change that builds the last form its document lacks, and when
-/// an item is refused as not in this build in words this list does not give
-/// it. The list is empty: every document of the corpus validates.
+/// The test fails when a listed item validates, so an entry leaves with the change that builds the
+/// last form its document lacks.
 const NOT_IN_BUILD: &[(&str, &str)] = &[];
 
-/// The corpus's size: an item that leaves the directory or arrives in it,
-/// or takes an extension the walk does not read, is a defect, told after
-/// the report of the items that stand.
+/// An item that leaves the directory, arrives in it, or takes an extension the walk does not read
+/// is a defect.
 const ITEMS: usize = 28;
 
 enum Verdict {

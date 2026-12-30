@@ -36,7 +36,6 @@ mod scripted_tokenizer {
     ));
 }
 
-/// A complete choice preserves its decoded text and local stop reason.
 #[tokio::test]
 async fn decoding_a_choice_reports_its_text_and_stop() {
     let tokenizer: Arc<dyn Tokenizer> =
@@ -51,7 +50,6 @@ async fn decoding_a_choice_reports_its_text_and_stop() {
         ..Default::default()
     });
 
-    // Without a stop: every token's text end, the last at the text's end.
     let mut decoder = StopSequenceDecoder::new(
         tokenizer.clone(),
         llm_tokenizer::StopSequenceConfig::default(),
@@ -68,8 +66,6 @@ async fn decoding_a_choice_reports_its_text_and_stop() {
     );
     assert_eq!(matched_stop_value(&decoder, &complete), None);
 
-    // A string stop: the text ends before it, the stop fired and is the
-    // finish and the matched stop, whatever the engine said.
     let mut decoder = StopSequenceDecoder::new(
         tokenizer.clone(),
         llm_tokenizer::StopSequenceConfig {
@@ -250,8 +246,6 @@ plan<|tool_call>call:get_weather{city:<|"|>Paris<|"|>}<tool_call|>"#;
     }
 }
 
-/// `parallel_tool_calls: false` returns the first of the calls a model
-/// writes; unset or true, all of them.
 #[tokio::test]
 async fn parallel_tool_calls_false_returns_the_first_call() {
     let call = |q: u32| {
@@ -296,8 +290,6 @@ async fn parallel_tool_calls_false_returns_the_first_call() {
     }
 }
 
-/// The decode of a choice as it ran in one piece: every token through the
-/// decoder in one loop, then the decoder's end.
 fn decoded_in_one_piece(decoder: &mut StopSequenceDecoder, ids: &[u32]) -> (String, bool) {
     decoder.reset();
     let mut text = String::new();
@@ -310,13 +302,6 @@ fn decoded_in_one_piece(decoder: &mut StopSequenceDecoder, ids: &[u32]) -> (Stri
     (text, decoder.is_stopped())
 }
 
-/// A whole output decoded in chunks reads as the same output decoded in one
-/// piece: its text and stop reason. The
-/// outputs run from no token to more than two chunks, with a run of U+FFFD
-/// tokens the decoder keeps back until the next character, and a stop string
-/// of two tokens at every place of a long output, so across every chunk
-/// boundary. On the test's one thread another task has its turns while a
-/// long output decodes.
 #[tokio::test(flavor = "current_thread")]
 async fn a_whole_output_decoded_in_chunks_reads_as_decoded_in_one_piece() {
     use std::sync::atomic::{AtomicUsize, Ordering};

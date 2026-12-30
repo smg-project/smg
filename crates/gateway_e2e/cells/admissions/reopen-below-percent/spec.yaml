@@ -1,8 +1,6 @@
 # A worker at its limit of four reopens at half of it, not at the 90 percent
 # of the default.
 apiVersion: smg.policy/v1
-view:
-  max_report_age_ms: 5000
 profiles:
   default:
     pick: round-robin
@@ -14,7 +12,6 @@ admissions:
           reopen_at_percent: 50
           metrics: [{ name: load.running }, { name: sent.requests }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 1, max: 5 }
       queues:
         - size: 10

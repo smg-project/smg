@@ -46,7 +46,6 @@ const FORWARDED: &str = "203.0.113.9, 198.51.100.2";
 const AGENT: &str = "test-client/1.0";
 const FRAME: &[u8] = b"data: x\n\n";
 
-/// The lines a subscriber wrote.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
 
@@ -75,7 +74,6 @@ impl<'a> MakeWriter<'a> for Capture {
     }
 }
 
-/// The gateway's JSON line format, into `capture`.
 fn json_subscriber(capture: &Capture) -> impl Layer<Registry> + Send + Sync {
     tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -84,7 +82,6 @@ fn json_subscriber(capture: &Capture) -> impl Layer<Registry> + Send + Sync {
         .event_format(JsonLine::new())
 }
 
-/// The gateway's text format, into `capture`.
 fn text_subscriber(capture: &Capture) -> impl Layer<Registry> + Send + Sync {
     tracing_subscriber::fmt::layer()
         .with_ansi(false)
@@ -100,10 +97,6 @@ fn routed(mut response: Response) -> Response {
     response
 }
 
-/// `/v1/chat/completions` answers [`REPLY`]; `/v1/stream` answers
-/// `stream` as an SSE body; both read the request body and name the
-/// worker. The serving path's auth and tenant layers sit inside the
-/// access log, as they do in the gateway.
 fn app(fields: AccessLogFields, stream: Option<Body>) -> Router {
     let config = RouterConfig::new(
         RoutingMode::Regular {
@@ -179,8 +172,6 @@ fn request(path: &str) -> Request<Body> {
         .expect("request")
 }
 
-/// The access log's JSON lines (the `smg::request` and `smg::response`
-/// targets), as (message, span object).
 fn access_lines(capture: &Capture) -> Vec<(String, serde_json::Map<String, Value>)> {
     capture
         .text()
@@ -200,7 +191,6 @@ fn access_lines(capture: &Capture) -> Vec<(String, serde_json::Map<String, Value
         .collect()
 }
 
-/// The span's keys, sorted (the line writes `name` last).
 fn keys(span: &serde_json::Map<String, Value>) -> Vec<&str> {
     let mut keys: Vec<&str> = span.keys().map(String::as_str).collect();
     keys.sort_unstable();
@@ -245,9 +235,6 @@ async fn the_default_record_keeps_its_fields_under_the_json_format() {
     assert_eq!(keys(&lines[1].1), DEFAULT_FINISH_KEYS);
 }
 
-/// The finish line's latency runs from the edge's entry stamp when the
-/// request runs inside its scope (the metrics layer's, ahead of this
-/// layer in the gateway's stack), not from a read of this layer's own.
 #[tokio::test]
 async fn the_latency_runs_from_the_edge_s_entry_stamp() {
     let capture = Capture::default();
@@ -276,9 +263,6 @@ async fn the_latency_runs_from_the_edge_s_entry_stamp() {
     );
 }
 
-/// Every selected field is on the finish line with its value; the
-/// request-side ones are on the first line too; the key itself is
-/// nowhere.
 #[tokio::test]
 async fn every_selected_field_is_on_the_finish_line_under_the_json_format() {
     let capture = Capture::default();
@@ -363,8 +347,6 @@ async fn a_streamed_response_gets_its_bytes_on_an_end_line() {
     }
 }
 
-/// A keep-alive frame the edge wrote into a quiet stream reached the
-/// client like any frame: the end line's bytes count it.
 #[tokio::test(start_paused = true)]
 async fn a_keep_alive_frame_counts_in_the_streamed_bytes() {
     let capture = Capture::default();
@@ -382,7 +364,6 @@ async fn a_keep_alive_frame_counts_in_the_streamed_bytes() {
     tx.send(Ok(Bytes::from_static(FRAME))).await.expect("send");
     let first = body.frame().await.expect("a frame").expect("frame ok");
     assert_eq!(first.data_ref().map(|data| data.len()), Some(FRAME.len()));
-    // Silence: the keep-alive comment comes through the edge.
     let ping = tokio::time::timeout(Duration::from_secs(16), body.frame())
         .await
         .expect("a keep-alive within the interval")
@@ -403,8 +384,6 @@ async fn a_keep_alive_frame_counts_in_the_streamed_bytes() {
     assert_eq!(span["response_bytes"], FRAME.len() + ping_len);
 }
 
-/// A client that leaves mid-stream gets the bytes that went out on its
-/// line.
 #[tokio::test]
 async fn a_client_that_leaves_mid_stream_gets_the_bytes_out_so_far() {
     let capture = Capture::default();
@@ -438,11 +417,8 @@ async fn a_client_that_leaves_mid_stream_gets_the_bytes_out_so_far() {
     assert_eq!(span["request_bytes"], PAYLOAD.len());
 }
 
-/// A body under a declared length that the client leaves short of it:
-/// the finish line said the length once, and the client-closed line says
-/// the bytes that went out under a key of its own, so the text format
-/// (which appends a re-recorded field rather than replacing it) carries
-/// each value once.
+/// The text format appends a re-recorded field rather than replacing it, so the client-closed line
+/// carries the bytes sent under a key of its own.
 #[tokio::test]
 async fn a_declared_body_cut_short_keeps_the_length_once_and_adds_the_bytes_sent() {
     let capture = Capture::default();
@@ -487,9 +463,6 @@ async fn a_declared_body_cut_short_keeps_the_length_once_and_adds_the_bytes_sent
     );
 }
 
-/// A stream that fails after the head went out: the failure line carries
-/// the bytes out so far as `response_bytes_sent`, once, and a declared
-/// length stays on its own key, once, under the text format.
 #[tokio::test]
 async fn a_stream_that_fails_keeps_the_length_once_and_adds_the_bytes_sent() {
     let capture = Capture::default();
@@ -535,8 +508,6 @@ async fn a_stream_that_fails_keeps_the_length_once_and_adds_the_bytes_sent() {
     );
 }
 
-/// The text format carries the selected fields on the finish line, and
-/// none of them without a selection.
 #[tokio::test]
 async fn the_text_format_carries_the_selected_fields_only() {
     for (fields, selected) in [
@@ -577,8 +548,6 @@ async fn the_text_format_carries_the_selected_fields_only() {
     }
 }
 
-/// The record handle rides the request only while a field an inner
-/// layer learns (the tenant, the key) is selected.
 #[tokio::test]
 async fn the_record_handle_rides_the_request_only_for_inner_fields() {
     for (fields, present) in [
@@ -623,8 +592,6 @@ async fn the_record_handle_rides_the_request_only_for_inner_fields() {
     }
 }
 
-/// A header value is carried as text, lossily decoded and cut at the
-/// bound on a character boundary.
 #[test]
 fn header_fields_are_bounded_at_a_character_boundary() {
     let mut headers = HeaderMap::new();
@@ -653,9 +620,6 @@ fn header_fields_are_bounded_at_a_character_boundary() {
     assert_eq!(header_lines_field(&headers, &X_FORWARDED_FOR), None);
 }
 
-/// Every `X-Forwarded-For` field line is in the record, in order, joined
-/// as the combined value: a proxy that adds a line of its own is not
-/// hidden behind the line the client sent.
 #[test]
 fn every_forwarded_for_line_is_in_the_record_in_order() {
     let mut headers = HeaderMap::new();
@@ -677,8 +641,6 @@ fn every_forwarded_for_line_is_in_the_record_in_order() {
         "the single-line reader sees the first line alone"
     );
 
-    // The joined text is bounded like a single value, at a character
-    // boundary.
     let mut headers = HeaderMap::new();
     headers.append(
         X_FORWARDED_FOR.clone(),
@@ -708,9 +670,6 @@ fn the_field_set_holds_what_was_selected() {
     }
 }
 
-/// The gateway removes the routed worker's header outside the access log
-/// ([`debug_headers`]): the client sees it only under `--debug-headers`, and
-/// a record with the `worker` field names the worker either way.
 #[tokio::test]
 async fn the_record_names_the_worker_whether_or_not_the_client_sees_it() {
     for enabled in [false, true] {

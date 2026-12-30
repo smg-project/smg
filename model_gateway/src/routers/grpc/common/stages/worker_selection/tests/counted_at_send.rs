@@ -1,10 +1,3 @@
-//! The count of a request the stage's gateway placed in its controller's
-//! stead (`smg_policy_placed_without_controller_total`), on each way a gRPC
-//! request goes out: one where its first leg is handed to the transport,
-//! and none where the request returns ahead of every leg's send. Each
-//! case's gateway asks a controller whose address nothing listens at, so
-//! each ask comes back with no session.
-
 use smg_grand_central::{
     document::{AppliedSpec, PolicySpec},
     service::worker_follower::LinkKeeper,
@@ -14,7 +7,9 @@ use smg_worker::test_support::RefusedAddress;
 use super::*;
 use crate::routers::{
     common::{
-        attempt_ledger::AttemptLedger, placement::tests::engine_on, prefill_admission::PrefillAhead,
+        attempt_ledger::AttemptLedger,
+        placement::tests::{engine_on, engine_registry},
+        prefill_load::PrefillAhead,
     },
     grpc::{
         common::stages::{
@@ -36,8 +31,6 @@ use crate::routers::{
 
 const FAMILY: &str = "smg_policy_placed_without_controller_total";
 
-/// The stage's gateway under a controller whose address nothing listens
-/// at: each ask comes back with no session.
 fn under_no_session(stage: &WorkerSelectionStage) -> (LinkKeeper, RefusedAddress) {
     use smg_grand_central::{
         service::worker_follower::WorkerFollowerSettings, store::MemoryStore, worker_host::Objects,
@@ -55,7 +48,6 @@ fn under_no_session(stage: &WorkerSelectionStage) -> (LinkKeeper, RefusedAddress
     (keeper, unserved)
 }
 
-/// The page of the stage's engine.
 fn page_of(stage: &WorkerSelectionStage) -> String {
     let mut page = String::new();
     let engine = stage.policy_registry.engine().expect("an engine");
@@ -63,8 +55,6 @@ fn page_of(stage: &WorkerSelectionStage) -> String {
     page
 }
 
-/// The count the stage's page reads under `no-session`: 0 where it writes
-/// none.
 fn counted(stage: &WorkerSelectionStage) -> u64 {
     let row = format!("{FAMILY}{{reason=\"no-session\"}} ");
     let page = page_of(stage);
@@ -72,7 +62,6 @@ fn counted(stage: &WorkerSelectionStage) -> u64 {
     count.map_or(0, |count| count.parse().expect("a count"))
 }
 
-/// A gateway under no session, and the one generate request it placed.
 struct Single {
     stage: WorkerSelectionStage,
     keeper: LinkKeeper,
@@ -97,8 +86,6 @@ impl Single {
     }
 }
 
-/// A gateway under no session, and the prefill's load of the pair it
-/// placed, which owes the count.
 struct Pair {
     stage: WorkerSelectionStage,
     keeper: LinkKeeper,
@@ -115,7 +102,7 @@ impl Pair {
         ] {
             registry.register(worker(url, side)).unwrap();
         }
-        let policies = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+        let policies = Arc::new(engine_registry());
         let document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
         engine_on(&policies, AppliedSpec::validate(&document).expect("valid"));
         let admission = Arc::new(PrefillAdmission::new(1, 1, Duration::from_secs(5)));
@@ -137,8 +124,6 @@ impl Pair {
     }
 }
 
-/// A pair of `runtime` whose sides are `prefill` and `decode`, with
-/// `encoders` assigned the request's one item.
 fn pair_of(
     runtime: RuntimeType,
     prefill: Arc<dyn Worker>,
@@ -157,7 +142,6 @@ fn pair_of(
     }
 }
 
-/// A gRPC worker of `runtime` on the side `role` at `url`.
 fn side(url: &str, role: WorkerType, runtime: RuntimeType) -> Arc<dyn Worker> {
     Arc::new(
         BasicWorkerBuilder::new(url)
@@ -169,7 +153,6 @@ fn side(url: &str, role: WorkerType, runtime: RuntimeType) -> Arc<dyn Worker> {
     )
 }
 
-/// A vLLM generate request of `n` samples.
 fn vllm_request(n: u32) -> ProtoGenerateRequest {
     ProtoGenerateRequest::Vllm(Box::new(vllm::GenerateRequest {
         sampling_params: Some(vllm::SamplingParams {
@@ -180,7 +163,6 @@ fn vllm_request(n: u32) -> ProtoGenerateRequest {
     }))
 }
 
-/// One image's chat request, prepared for a prepared-input encoder.
 fn prepared_input() -> Box<encode::PreparedInputPlan> {
     let request = Arc::new(
         serde_json::from_value(serde_json::json!({
@@ -196,8 +178,6 @@ fn prepared_input() -> Box<encode::PreparedInputPlan> {
     Box::new(prepared.expect("image produces PreparedInput"))
 }
 
-/// A single request counts where it is sent, and not at the guards the
-/// stage makes ahead of a dispatch that then refuses it.
 #[tokio::test]
 async fn a_single_request_counts_at_its_call_and_not_at_its_guards() {
     let (client, engine) = mock_backend_client("test-model").await;
@@ -235,13 +215,11 @@ async fn a_single_request_counts_at_its_call_and_not_at_its_guards() {
     engine.abort();
 }
 
-/// A client of one mock SGLang engine on the direct ZMQ lane, with what
-/// keeps the engine and its endpoints alive.
 async fn zmq_client() -> (BackendClient, impl Sized) {
     use std::time::Duration;
 
     use engine_zmq_client::{
-        mock_engine::{connect_to_frontend, default_ready_response},
+        mock_engine::{connect_to_frontend, sglang_ready_response},
         EngineId,
     };
 
@@ -253,7 +231,7 @@ async fn zmq_client() -> (BackendClient, impl Sized) {
     let rank = connect_to_frontend(
         &handshake,
         EngineId::from_engine_index(0),
-        default_ready_response(),
+        sglang_ready_response(),
     );
     let connect = ZmqEngineClient::connect(
         &handshake,
@@ -273,9 +251,6 @@ async fn zmq_client() -> (BackendClient, impl Sized) {
     )
 }
 
-/// A single request to a direct-ZMQ worker counts nothing where the
-/// gateway's own side of that lane refuses it ahead of the engine's
-/// adapter: a request built for no engine the lane serves.
 #[tokio::test]
 async fn a_zmq_request_refused_ahead_of_the_adapter_counts_nothing() {
     let (client, _engine) = zmq_client().await;
@@ -299,8 +274,6 @@ async fn a_zmq_request_refused_ahead_of_the_adapter_counts_nothing() {
     single.keeper.stop().await;
 }
 
-/// An SGLang generate request. The direct ZMQ lane carries it; with
-/// `selected` token ids, the engine's adapter refuses it.
 fn sglang_request(selected: Vec<u32>) -> ProtoGenerateRequest {
     use smg_grpc_client::sglang_proto::{GenerateRequest, TokenizedInput};
 
@@ -315,8 +288,6 @@ fn sglang_request(selected: Vec<u32>) -> ProtoGenerateRequest {
     }))
 }
 
-/// A single request to a direct-ZMQ worker counts where the adapter hands
-/// its frame to the engine, and nothing where the adapter refuses it.
 #[tokio::test]
 async fn a_zmq_request_counts_at_the_adapters_send_and_not_at_its_refusal() {
     for (selected, expected) in [(vec![], 1), (vec![5], 0)] {
@@ -338,8 +309,6 @@ async fn a_zmq_request_counts_at_the_adapters_send_and_not_at_its_refusal() {
     }
 }
 
-/// A pair on the direct ZMQ lane counts nothing where the adapter refuses
-/// both of its sides.
 #[tokio::test]
 async fn a_zmq_pair_the_adapter_refuses_counts_nothing() {
     let (client, _engine) = zmq_client().await;
@@ -367,6 +336,7 @@ async fn a_zmq_pair_the_adapter_refuses_counts_nothing() {
         None,
         None,
         false,
+        &WorkerRegistry::new(),
     )
     .await;
     assert!(sent.is_err(), "the adapter refuses both sides");
@@ -374,7 +344,6 @@ async fn a_zmq_pair_the_adapter_refuses_counts_nothing() {
     pair.keeper.stop().await;
 }
 
-/// An embedding counts nothing on the direct ZMQ lane, which serves none.
 #[tokio::test]
 async fn a_zmq_embedding_counts_nothing() {
     use crate::routers::grpc::proto_wrapper::ProtoEmbedRequest;
@@ -388,8 +357,6 @@ async fn a_zmq_embedding_counts_nothing() {
     single.keeper.stop().await;
 }
 
-/// An encode frame counts nothing where the adapter refuses it: its
-/// worker's engine speaks no TokenSpeed wire.
 #[tokio::test]
 async fn a_zmq_encode_frame_the_adapter_refuses_counts_nothing() {
     use crate::routers::grpc::{
@@ -409,23 +376,27 @@ async fn a_zmq_encode_frame_the_adapter_refuses_counts_nothing() {
     };
     let count = single.workers.take_count();
     let sent = send_tokenspeed_encode_frame(&encoder, &rendezvous, Default::default(), count);
-    let refused = sent.await.expect_err("the adapter refuses the frame");
+    let refused = sent
+        .await
+        .expect_err("the adapter refuses the frame")
+        .to_string();
     assert!(refused.contains("encode request to"), "{refused}");
     assert_eq!(counted(&single.stage), 0);
     single.keeper.stop().await;
 }
 
-/// A pair counts where its prefill is sent, and not where its runtime
-/// refuses it ahead of either side.
 #[tokio::test]
 async fn a_pair_counts_at_its_prefills_call() {
     let (client, engine) = mock_backend_client("test-model").await;
     for (runtime, expected) in [(RuntimeType::Vllm, 1), (RuntimeType::Trtllm, 0)] {
         let pair = Pair::placed().await;
+        let decode = side("grpc://d:1", WorkerType::Decode, runtime);
+        let registry = WorkerRegistry::new();
+        registry.register(Arc::clone(&decode));
         let workers = pair_of(
             runtime,
             side("grpc://p:1", WorkerType::Prefill, runtime),
-            side("grpc://d:1", WorkerType::Decode, runtime),
+            decode,
             &[],
         );
         let mut clients = ClientSelection::Disaggregated {
@@ -444,6 +415,7 @@ async fn a_pair_counts_at_its_prefills_call() {
             None,
             None,
             false,
+            &registry,
         )
         .await;
         assert_eq!(
@@ -457,17 +429,18 @@ async fn a_pair_counts_at_its_prefills_call() {
     engine.abort();
 }
 
-/// A batch of a pair counts once, at the first sub-request sent, and
-/// nothing where every sub-request refuses itself ahead of its send.
 #[tokio::test]
 async fn a_batch_counts_once_at_its_first_sub_requests_call() {
     let (client, engine) = mock_backend_client("test-model").await;
     for (runtime, expected) in [(RuntimeType::Vllm, 1), (RuntimeType::Trtllm, 0)] {
         let pair = Pair::placed().await;
+        let decode = side("grpc://d:1", WorkerType::Decode, runtime);
+        let registry = WorkerRegistry::new();
+        registry.register(Arc::clone(&decode));
         let workers = pair_of(
             runtime,
             side("grpc://p:1", WorkerType::Prefill, runtime),
-            side("grpc://d:1", WorkerType::Decode, runtime),
+            decode,
             &[],
         );
         let clients = ClientSelection::Disaggregated {
@@ -486,6 +459,7 @@ async fn a_batch_counts_once_at_its_first_sub_requests_call() {
             &CacheSessionHeaders::new(None),
             &mut None,
             false,
+            &registry,
         )
         .await;
         assert_eq!(
@@ -499,8 +473,6 @@ async fn a_batch_counts_once_at_its_first_sub_requests_call() {
     engine.abort();
 }
 
-/// A batch of single requests counts once, its sub-requests sharing the
-/// placement's count.
 #[tokio::test]
 async fn a_batch_of_single_requests_counts_once() {
     let (client, engine) = mock_backend_client("test-model").await;
@@ -518,6 +490,7 @@ async fn a_batch_of_single_requests_counts_once() {
         &CacheSessionHeaders::new(None),
         &mut None,
         false,
+        &WorkerRegistry::new(),
     )
     .await;
     assert_eq!(counted(&single.stage), 1, "{}", sent.is_ok());
@@ -525,9 +498,6 @@ async fn a_batch_of_single_requests_counts_once() {
     engine.abort();
 }
 
-/// An encode request on a push handoff counts where its encoder is
-/// called: a connected encoder's call counts, whatever it answers, and an
-/// encoder the gateway has no connection to counts nothing.
 #[tokio::test]
 async fn a_push_request_counts_at_its_encoders_call() {
     let (client, engine) = mock_backend_client("test-model").await;
@@ -544,10 +514,13 @@ async fn a_push_request_counts_at_its_encoders_call() {
             encoder = encoder.engine_connection(encoder_client.clone());
         }
         let encoder: Arc<dyn Worker> = Arc::new(encoder.build());
+        let decode = side("grpc://d:1", WorkerType::Decode, runtime);
+        let registry = WorkerRegistry::new();
+        registry.register(Arc::clone(&decode));
         let workers = pair_of(
             runtime,
             side("grpc://p:1", WorkerType::Prefill, runtime),
-            side("grpc://d:1", WorkerType::Decode, runtime),
+            decode,
             std::slice::from_ref(&encoder),
         );
         let mut clients = ClientSelection::Disaggregated {
@@ -570,6 +543,7 @@ async fn a_push_request_counts_at_its_encoders_call() {
             &AttemptLedger::default(),
             None,
             false,
+            &registry,
         )
         .await;
         assert_eq!(
@@ -584,9 +558,6 @@ async fn a_push_request_counts_at_its_encoders_call() {
     engine.abort();
 }
 
-/// An encode request on a prepared input counts nothing where its
-/// encoders' job cannot be built: one request, and an n>1 request's
-/// fan-out, whose job is built per sample ahead of any send.
 #[tokio::test]
 async fn a_prepared_request_whose_job_is_not_built_counts_nothing() {
     let (client, engine) = mock_backend_client("test-model").await;
@@ -603,7 +574,6 @@ async fn a_prepared_request_whose_job_is_not_built_counts_nothing() {
             prefill: client.clone(),
             decode: client.clone(),
         };
-        // A vLLM request takes no prepared input's job.
         let refused = execute_epd_dispatch(
             vllm_request(n),
             &mut clients,
@@ -615,6 +585,7 @@ async fn a_prepared_request_whose_job_is_not_built_counts_nothing() {
             &AttemptLedger::default(),
             None,
             false,
+            &WorkerRegistry::new(),
         )
         .await;
         assert!(refused.is_err(), "n={n}");
@@ -624,7 +595,6 @@ async fn a_prepared_request_whose_job_is_not_built_counts_nothing() {
     engine.abort();
 }
 
-/// A prepared-input worker of `role` that the gateway holds no client for.
 fn unconnected_prepared(role: WorkerType) -> Arc<dyn Worker> {
     use smg_worker::pd::prepared_input::CAPABILITY_LABEL;
 
@@ -645,9 +615,6 @@ fn unconnected_prepared(role: WorkerType) -> Arc<dyn Worker> {
     )
 }
 
-/// A prepared-input request whose encoder job is launched counts nothing
-/// where no leg reaches a client: its encoder has none, and the
-/// dispatch's clients are no pair's.
 #[tokio::test]
 async fn a_prepared_request_none_of_whose_legs_reaches_a_client_counts_nothing() {
     use smg_grpc_client::sglang_proto::{DisaggregatedParams, GenerateRequest};
@@ -682,19 +649,26 @@ async fn a_prepared_request_none_of_whose_legs_reaches_a_client_counts_nothing()
         &AttemptLedger::default(),
         None,
         false,
+        &WorkerRegistry::new(),
     )
     .await;
-    assert!(refused.is_err(), "the clients are no pair's");
-    assert!(watch.is_some(), "the encoder's job was launched");
+    let Err(response) = refused else {
+        panic!("the clients are no pair's");
+    };
+    assert_eq!(
+        error::extract_error_code_from_response(&response),
+        "expected_disaggregated_clients_got_single",
+        "dispatch must fail on the disaggregated client mismatch"
+    );
+    assert!(
+        watch.is_none(),
+        "a failed prepared attempt drops its encode watch so in-flight encode RPCs cancel"
+    );
     assert_eq!(counted(&pair.stage), 0);
     pair.keeper.stop().await;
     engine.abort();
 }
 
-/// The same request under a controller that gave no answer counts
-/// once under `no-session` ([`doubted_pair_stage`]). The first ask,
-/// which takes the answer, places nobody; the ask under the classic
-/// lines' filter places the request and carries the first one's reason.
 #[tokio::test]
 async fn an_encode_request_its_second_ask_places_counts_once_under_no_session() {
     let model = "epd-two-runtimes-unanswered";
@@ -708,7 +682,6 @@ async fn an_encode_request_its_second_ask_places_counts_once_under_no_session() 
     keeper.stop().await;
 }
 
-/// A pair chosen only to explain a failed encode request counts no fallback or send.
 #[tokio::test]
 async fn a_refused_encode_request_counts_nothing_under_no_session() {
     let model = "epd-no-encoder-kept";
@@ -738,7 +711,6 @@ async fn a_refused_encode_request_counts_nothing_under_no_session() {
     keeper.stop().await;
 }
 
-/// One generate request through the stage: the worker it selects.
 async fn single_placed(stage: &WorkerSelectionStage) -> Placed {
     let mut ctx = prepared_ctx(Arc::clone(&stage.worker_registry), None);
     stage.execute(&mut ctx).await.expect("a worker");
@@ -748,8 +720,6 @@ async fn single_placed(stage: &WorkerSelectionStage) -> Placed {
     }
 }
 
-/// One image's encode request, asked of the stage's controller and
-/// placed by what the ask holds.
 async fn asked_and_placed(
     stage: &WorkerSelectionStage,
     model: &str,
@@ -774,17 +744,12 @@ async fn asked_and_placed(
     )
 }
 
-/// The registry of a gateway whose engine's encode profile keeps no
-/// encoder: a filter of a host's own build keeps nobody.
 fn policies_keeping_no_encoder() -> PolicyRegistry {
     use smg_grand_central::{
         engine::{Candidate, Constraints, Filter, RequestFacts},
         stages::StageRegistry,
     };
 
-    use crate::config::types::RoutingKeyOverrideConfig;
-
-    /// A filter that keeps nobody.
     #[derive(Debug)]
     struct KeepsNone;
 
@@ -809,10 +774,7 @@ fn policies_keeping_no_encoder() -> PolicyRegistry {
         .filter
         .push("keeps_none".into());
     let spec = AppliedSpec::validate_in(&document, &stages, &[]);
-    let policies = PolicyRegistry::for_engine(
-        PolicyConfig::RoundRobin,
-        RoutingKeyOverrideConfig::default(),
-    );
+    let policies = engine_registry();
     engine_on(&policies, spec.expect("the stages hold the filter"));
     policies
 }

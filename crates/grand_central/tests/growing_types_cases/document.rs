@@ -1,6 +1,5 @@
-//! For ten records with no public constructor, external callers can use YAML.
-//! `ProfileSpec::of` and `RoutingKeySpec::of` must work in constants with const arguments
-//! and match YAML containing just the required field (`pick` and `sources`, respectively).
+//! `ProfileSpec::of` and `RoutingKeySpec::of` must work in constants with const arguments and match
+//! YAML containing just the required field.
 
 #![expect(clippy::expect_used, reason = "cases that stop on a broken setup")]
 
@@ -9,9 +8,9 @@ use std::collections::BTreeMap;
 use smg_grand_central::document::{
     BestParams, BestWithTemperatureParams, BindingSpec, Bounds, BucketParams, CanarySpec, Capacity,
     CostMargin, FilterSpec, FilterStage, HasRoomParams, HeaderMatch, IndexSpec, KeySourceSpec,
-    LeastCostParams, Match, OverloadSpec, PickSpec, PickStage, PolicySpec, ProfileNames,
-    ProfileSpec, ResidentWorkParams, RoutingKeySpec, ScoreSpec, ScoreStage, SessionsSpec,
-    SignalSpec, API_VERSION,
+    LeastCostParams, Match, OverloadSpec, PeerReadSpec, PickSpec, PickStage, PolicySpec,
+    ProfileNames, ProfileSpec, ResidentWorkParams, RoutingKeySpec, ScoreSpec, ScoreStage,
+    SessionsSpec, SignalSpec, API_VERSION,
 };
 
 fn read(rest: &str) -> PolicySpec {
@@ -144,14 +143,12 @@ fn a_matchers_header_is_read_from_a_documents_text() {
 
 #[test]
 fn a_sessions_block_is_read_from_a_documents_text() {
-    let mut spec = read("profiles: {p: {pick: random}}\nsessions: {sticky: {sticky_header: x-session, ttl_s: 600}}\nbindings: [{profile: p, sessions: sticky}]");
+    let mut spec = read("view: {routing_key: {sources: [{header: x-session}]}}\nprofiles: {p: {pick: random}}\nsessions: {sticky: {ttl_s: 600}}\nbindings: [{profile: p, sessions: sticky}]");
     let name = spec.bindings[0]
         .sessions
         .as_ref()
         .expect("the binding names a rule");
     let Some(SessionsSpec {
-        sticky_header,
-        headers,
         ttl_s,
         issue_session_id,
         ..
@@ -159,11 +156,7 @@ fn a_sessions_block_is_read_from_a_documents_text() {
     else {
         panic!("the binding's sessions");
     };
-    assert_eq!(
-        (sticky_header.as_str(), ttl_s, issue_session_id),
-        ("x-session", 600, false)
-    );
-    assert!(headers.is_empty());
+    assert_eq!((ttl_s, issue_session_id), (600, false));
 }
 
 #[test]
@@ -215,6 +208,15 @@ fn an_index_entry_starts_from_its_default_and_takes_a_field_by_assignment() {
 }
 
 #[test]
+fn peer_reads_start_from_their_default_and_take_a_field_by_assignment() {
+    let mut reads = PeerReadSpec::default();
+    reads.min_tokens = 16_384;
+    let spec =
+        read("index: {'*': {peer_reads: {min_tokens: 16384}}}\nprofiles: {p: {pick: random}}");
+    assert_eq!(spec.index["*"].peer_reads, Some(reads));
+}
+
+#[test]
 fn bucket_parameters_start_from_their_default_and_take_a_field_by_assignment() {
     let mut sizes = BucketParams::default();
     sizes.abs_threshold = Some(64);
@@ -232,7 +234,6 @@ fn bucket_parameters_start_from_their_default_and_take_a_field_by_assignment() {
     assert!(rel_threshold.is_none());
 }
 
-/// The default margin is zero.
 #[test]
 fn a_cost_margin_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut margin = CostMargin::default();
@@ -255,7 +256,6 @@ fn a_matcher_starts_from_its_default_and_takes_a_field_by_assignment() {
     assert_eq!((model.as_str(), tenant), ("a model", None));
 }
 
-/// Overload checks default to enabled without shedding when all workers are vetoed.
 #[test]
 fn an_overload_block_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut overload = OverloadSpec::default();
@@ -274,7 +274,6 @@ fn an_overload_block_starts_from_its_default_and_takes_a_field_by_assignment() {
     assert!(token_usage.is_none());
 }
 
-/// The default names no routing key source.
 #[test]
 fn a_key_source_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut source = KeySourceSpec::default();
@@ -293,7 +292,6 @@ fn a_key_source_starts_from_its_default_and_takes_a_field_by_assignment() {
     );
 }
 
-/// The default binding matches every model through `Match` and names no profile.
 #[test]
 fn a_binding_starts_from_its_default_and_takes_a_field_by_assignment() {
     let mut binding = BindingSpec::default();

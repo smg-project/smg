@@ -21,15 +21,12 @@ fn registered(scheduler: &PriorityScheduler, id: &RequestId) -> bool {
 
 #[test]
 fn test_new_succeeds_when_reservations_fit() {
-    // At 256 slots, System (32), Interactive (128) and Default (10% rounded up) reserve 186.
     let s = default_settings();
     assert!(PriorityScheduler::new(&s, 256).is_ok());
 }
 
 #[test]
 fn test_new_rejects_when_reservations_exceed_capacity() {
-    // Interactive's 128 floor is capped at 100. With System's 32 and Default's 10,
-    // the sum exceeds capacity and the caller falls back to legacy admission.
     let s = default_settings();
     let result = PriorityScheduler::new(&s, 100);
     assert!(matches!(
@@ -51,7 +48,6 @@ fn test_acquire_returns_permit_when_slot_available() {
 
 #[test]
 fn test_acquire_returns_none_when_reservation_guard_blocks() {
-    // Higher classes reserve 32 + 128 + 20 of the 200 slots, leaving 20 for Bulk.
     let s = default_settings();
     let scheduler = PriorityScheduler::new(&s, 200).unwrap();
     let mut held = Vec::new();
@@ -98,7 +94,6 @@ async fn test_registry_inserts_on_acquire_and_removes_on_drop() {
     assert!(!registered(&scheduler, &id));
 }
 
-/// Zero reservations let small test pools pass the initial capacity check.
 fn settings_with(class: Class, queue_size: u32, queue_timeout_secs: u64) -> SchedulerSettings {
     let mut classes = HashMap::new();
     for c in Class::ALL {
@@ -174,7 +169,6 @@ async fn test_admit_rejects_on_queue_timeout() {
 
 #[tokio::test(start_paused = true)]
 async fn test_admit_after_timeout_is_queued_in_queue_of_one() {
-    // A timeout must free the queue entry immediately, even without a dispatcher to reap it.
     let s = settings_with(Class::Default, 1, 1);
     let scheduler = PriorityScheduler::new(&s, 1).unwrap();
     let _held = scheduler
@@ -253,7 +247,6 @@ async fn a_permit_sent_before_the_waiters_next_poll_admits_it_though_its_timeout
 
 #[tokio::test]
 async fn test_admit_rejects_on_client_cancel() {
-    // Holding the slot forces the pre-cancelled Default request through the queue.
     let s = settings_with(Class::Default, 16, 60);
     let scheduler = PriorityScheduler::new(&s, 1).unwrap();
     let _held = scheduler
@@ -283,7 +276,6 @@ fn enqueue_waiter(
 
 #[tokio::test]
 async fn test_send_to_head_skips_waiters_with_closed_receivers() {
-    // A receiver already closed by timeout or cancellation must be skipped before registration.
     let s = settings_with(Class::Default, 8, 60);
     let scheduler = PriorityScheduler::new(&s, 1).unwrap();
     let _held = scheduler
@@ -366,18 +358,15 @@ async fn test_wake_next_waiter_honors_priority_order() {
 
 #[tokio::test]
 async fn test_dispatcher_periodic_tick_promotes_stale_waiter_without_release() {
-    // Without a release, a tick must promote Bulk once its head waits past the threshold.
     let mut classes = HashMap::new();
     for c in Class::ALL {
         let mut cfg = ClassConfig::default_for(c);
         cfg.reserved_floor = 0;
         cfg.reserved_per_slot = 0.0;
-        // The shortest threshold sets the tick period.
         cfg.starvation_threshold_secs = 1;
         if c == Class::Bulk {
             cfg.queue_size = 4;
         }
-        // Interactive reserves the only slot, blocking normal Bulk admission.
         if c == Class::Interactive {
             cfg.reserved_floor = 1;
         }
@@ -403,7 +392,6 @@ async fn test_dispatcher_periodic_tick_promotes_stale_waiter_without_release() {
 
 #[tokio::test]
 async fn test_starvation_override_promotes_stale_bulk_head() {
-    // Only the starvation override lets Bulk use Interactive's idle reservation.
     let mut classes = HashMap::new();
     for c in Class::ALL {
         let mut cfg = ClassConfig::default_for(c);
@@ -436,7 +424,7 @@ async fn test_starvation_override_promotes_stale_bulk_head() {
 }
 
 fn dummy_capacity_watch(initial: u16) -> watch::Receiver<u16> {
-    // This isolated test can leak the sender to keep the watch open throughout dispatch.
+    // Test-only helper: leaking the sender keeps the watch open throughout dispatch.
     let (tx, rx) = watch::channel(initial);
     std::mem::forget(tx);
     rx
@@ -459,7 +447,6 @@ async fn test_spawn_dispatcher_admits_queued_waiter_on_release() {
             .await
     };
 
-    // Delay release so the admission can queue before the dispatcher wakes on release.
     let (admit_outcome, ()) = tokio::join!(admit_future, async move {
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(held);
@@ -469,21 +456,21 @@ async fn test_spawn_dispatcher_admits_queued_waiter_on_release() {
 }
 
 #[test]
-fn test_apply_new_capacity_grow_fires_release_notify() {
-    let s = default_settings();
-    let scheduler = PriorityScheduler::new(&s, 256).unwrap();
-    let notified = scheduler.release_notify.notified();
-    scheduler.apply_new_capacity(512);
-    assert_eq!(scheduler.slot_pool.capacity(), 512);
-    tokio::pin!(notified);
-    let polled = futures::FutureExt::now_or_never(notified);
-    assert!(polled.is_some(), "release_notify fires on capacity grow");
+fn test_apply_new_capacity_fires_release_notify_on_every_resize() {
+    // From 178 to 177 the clamped reservations drop from 178 to 175, opening two Bulk slots.
+    for (from, to) in [(256, 512), (178, 177), (256, 80)] {
+        let scheduler = PriorityScheduler::new(&default_settings(), from).unwrap();
+        let notified = scheduler.release_notify.notified();
+        scheduler.apply_new_capacity(to);
+        assert_eq!(scheduler.slot_pool.capacity(), to);
+        tokio::pin!(notified);
+        let polled = futures::FutureExt::now_or_never(notified);
+        assert!(polled.is_some(), "release_notify fires on {from} -> {to}");
+    }
 }
 
 #[test]
 fn test_apply_new_capacity_shrink_clamps_reservations_proportionally() {
-    // At 80 slots, System wants 32, Interactive is capped at 80 and Default wants 8.
-    // Scale each by 80/120 and round down, leaving one shared slot.
     let s = default_settings();
     let scheduler = PriorityScheduler::new(&s, 256).unwrap();
     scheduler.apply_new_capacity(80);
@@ -504,7 +491,6 @@ fn test_apply_new_capacity_shrink_clamps_reservations_proportionally() {
 
 #[test]
 fn test_apply_new_capacity_restores_reservations_after_recovery() {
-    // Recompute from floors and shares on every capacity change so a clamp is reversible.
     let s = default_settings();
     let scheduler = PriorityScheduler::new(&s, 256).unwrap();
     assert_eq!(scheduler.slot_pool.reserved(Class::Interactive), 128);
@@ -518,7 +504,6 @@ fn test_apply_new_capacity_restores_reservations_after_recovery() {
     assert_eq!(scheduler.slot_pool.reserved(Class::Interactive), 128);
     assert_eq!(scheduler.slot_pool.reserved(Class::Default), 26);
 
-    // At 800 slots, Interactive's 25% share exceeds its floor of 128.
     scheduler.apply_new_capacity(800);
     assert_eq!(scheduler.slot_pool.reserved(Class::Interactive), 200);
     assert_eq!(scheduler.slot_pool.reserved(Class::Default), 80);
@@ -535,10 +520,8 @@ fn test_apply_new_capacity_no_op_when_value_unchanged() {
 
 #[test]
 fn test_desired_reservations_floor_then_share() {
-    // Indexed by `class as usize`: [Bulk, Default, Interactive, System].
     let floor = [0u16, 0, 128, 32];
     let per_slot = [0.0f64, 0.10, 0.25, 0.0];
-    // Take the larger of the floor and the rounded-up share, capped at capacity per class.
     let d = desired_reservations(floor, &per_slot, 256);
     assert_eq!(d[Class::System as usize], 32);
     assert_eq!(d[Class::Interactive as usize], 128);
@@ -553,7 +536,6 @@ fn test_desired_reservations_floor_then_share() {
 
 #[test]
 fn test_clamp_reservations_proportional() {
-    // Rounding down after scaling by 100/185 leaves two shared slots.
     let out = clamp_reservations_to_capacity([5, 20, 128, 32], 100);
     assert_eq!(out[Class::System as usize], 17);
     assert_eq!(out[Class::Interactive as usize], 69);
@@ -568,8 +550,6 @@ fn test_clamp_reservations_proportional() {
 
 #[test]
 fn test_clamp_on_small_pools_leaves_every_class_headroom() {
-    // At capacity 4, the defaults demand 4 + 4 + 1 slots. Giving System all four would
-    // leave the other classes dependent on the starvation override even on an idle pool.
     let floor = [0u16, 0, 128, 32];
     let per_slot = [0.0f64, 0.10, 0.25, 0.0];
     for (capacity, expected, shared) in [
@@ -596,8 +576,6 @@ fn test_clamp_on_small_pools_leaves_every_class_headroom() {
 
 #[test]
 fn test_clamp_leaves_one_slot_unreserved_when_the_scaled_shares_fill_the_pool() {
-    // Scaling by 5/10 leaves no rounding remainder. To keep Bulk from relying on the
-    // starvation override, reclaim one slot from the largest reservation (System wins the tie).
     assert_eq!(
         clamp_reservations_to_capacity([0, 2, 4, 4], 5),
         [0, 1, 2, 1]
@@ -647,7 +625,6 @@ fn test_one_request_of_any_class_is_admitted_on_a_small_idle_pool() {
 
 #[test]
 fn test_small_pool_gives_interactive_more_headroom_than_bulk_without_locking_bulk_out() {
-    // Two four-slot workers leave two slots shared after System and Interactive get three each.
     let s = default_settings();
     let scheduler = PriorityScheduler::new(&s, 1024).unwrap();
     scheduler.apply_new_capacity(8);
@@ -670,7 +647,6 @@ async fn test_queued_admission_that_left_is_no_longer_counted() {
         task::{Context, Poll},
     };
 
-    // Dropping the middle admission must free space even while the head still waits.
     let s = settings_with(Class::Bulk, 3, 30);
     let scheduler = PriorityScheduler::new(&s, 1).unwrap();
     let _held = scheduler
@@ -713,7 +689,6 @@ async fn test_dropped_queued_admission_is_recorded_as_client_cancelled() {
 
     let rendered = render_with_recorder(|| {
         // On disconnect, axum can drop the queued admission without firing its cancel token.
-        // The `QueuedWait` guard must then remove the waiter and record the cancellation.
         let s = settings_with(Class::Bulk, 8, 30);
         let scheduler = PriorityScheduler::new(&s, 1).unwrap();
         let _held = scheduler
@@ -744,14 +719,12 @@ async fn test_dropped_queued_admission_is_recorded_as_client_cancelled() {
 
 #[tokio::test]
 async fn test_dispatcher_keeps_serving_after_capacity_watch_sender_drops() {
-    // A closed watch stays ready. Disable that arm to avoid spinning while still serving releases.
     let s = settings_with(Class::Default, 8, 60);
     let scheduler = PriorityScheduler::new(&s, 1).unwrap();
     let (capacity_tx, capacity_rx) = watch::channel(1u16);
     scheduler.spawn_dispatcher(capacity_rx);
 
     drop(capacity_tx);
-    // Give the dispatcher time to observe the closure.
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let held = scheduler
@@ -811,8 +784,6 @@ async fn test_permit_keeps_scheduler_alive_via_arc() {
     assert!(weak.upgrade().is_none());
 }
 
-/// Zero reservations isolate capacity. A short timeout bounds waits after declined preemption.
-/// Only System and Interactive can preempt by default.
 fn preempt_settings() -> SchedulerSettings {
     let mut classes = HashMap::new();
     for c in Class::ALL {
@@ -904,8 +875,6 @@ fn test_permit_cancel_token_reflects_handle_cancel() {
 
 #[tokio::test]
 async fn test_preempt_admits_by_cancelling_lower_class() {
-    // Interactive can preempt Bulk before Bulk's first byte. Dropping the victim's permit
-    // models the cancelled handler freeing its slot.
     let sched = PriorityScheduler::new(&preempt_settings(), 1).unwrap();
     let victim = sched.acquire_inflight(Class::Bulk, rid("victim")).unwrap();
     let victim_cancel = victim.cancel_token();
@@ -947,8 +916,6 @@ async fn test_preempt_skipped_when_caller_already_cancelled() {
 
 #[test]
 fn test_class_pressure_takes_worse_of_queue_and_slot() {
-    // Without reservations, slot pressure here is inflight / capacity. The higher of queue
-    // and slot pressure is capped at 1. A zero queue limit contributes no queue pressure.
     let sched = PriorityScheduler::new(&preempt_settings(), 100).unwrap();
     assert!((sched.class_pressure(Class::Default, 10, 8, 10, 100) - 0.8).abs() < 1e-9);
     assert!((sched.class_pressure(Class::Default, 50, 1, 10, 100) - 0.5).abs() < 1e-9);
@@ -1069,7 +1036,6 @@ fn test_find_victim_passes_a_request_marked_on_its_handle_once() {
             let permit = sched
                 .acquire_inflight(Class::Bulk, rid(&format!("bulk-{i}")))
                 .unwrap();
-            // Marking the handle directly leaves the ahead count high, so the walk visits Bulk.
             assert!(permit.handle().try_mark_first_byte(1));
             permit
         })
@@ -1104,7 +1070,6 @@ fn test_find_victim_over_a_run_of_preemptions_passes_each_request_twice_at_most(
         })
         .collect();
     victim_walk::take();
-    // As in `admit`, a marked victim stays in flight until its handler unwinds.
     let mut preempted = 0;
     while let Some(victim) = sched.find_preemption_victim(Class::Interactive) {
         assert!(victim.try_mark_preempted());
@@ -1118,8 +1083,6 @@ fn test_find_victim_over_a_run_of_preemptions_passes_each_request_twice_at_most(
     );
 }
 
-/// Pass permits in admission order. Among preemptible requests still awaiting their first
-/// byte, pick the newest in the lowest class strictly below `waiter`.
 fn victim_by_rule(admitted: &[SchedulerPermit], waiter: Class) -> Option<&Arc<InflightHandle>> {
     Class::ALL
         .into_iter()
@@ -1137,7 +1100,6 @@ fn victim_by_rule(admitted: &[SchedulerPermit], waiter: Class) -> Option<&Arc<In
 fn test_find_victim_is_the_newest_of_the_lowest_class_over_mixed_admissions_and_releases() {
     let sched = PriorityScheduler::new(&preempt_settings(), 64).unwrap();
     let mut admitted: Vec<SchedulerPermit> = Vec::new();
-    // Out-of-order releases exercise slot reuse in a repeatable sequence.
     let mut state = 0x9e37_79b9_u32;
     let mut next = |bound: usize| {
         state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -1219,7 +1181,6 @@ async fn test_preemption_takes_its_victim_out_of_the_ahead_count() {
         1
     );
 
-    // Holding the victim's permit exhausts the preemption budget and forces the arrival to queue.
     let outcome = sched
         .admit(Class::Interactive, rid("arrival"), CancellationToken::new())
         .await;

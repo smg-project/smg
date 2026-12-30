@@ -1,7 +1,3 @@
-//! The cases of a patch, a drain and a removal over a row that stands: the
-//! revision a patch merges under, what a drain and a removal answer, the
-//! registration a drain ends with, and what a row's revision counts.
-
 use super::*;
 
 #[test]
@@ -34,14 +30,12 @@ fn a_patch_merges_under_the_revision_its_caller_read() {
         (2, 2, 3, TERM)
     );
 
-    // The same patch under the revision it read: the row moved.
     let stale = door
         .patch(&operator(), under(TERM), &patch)
         .expect_err("a stale revision");
     assert_eq!(stale.code(), Code::FailedPrecondition);
     assert_eq!(stale.message(), "the row is at revision 2");
 
-    // Under the row's revision it changes nothing and writes nothing.
     let again = proto::PatchWorkerRequest {
         revision: 2,
         ..patch.clone()
@@ -101,9 +95,8 @@ fn a_drain_answers_the_status_change_and_a_removal_the_row_as_it_last_stood() {
         }))
     );
     assert_eq!((told.membership_epoch, told.seq), (2, 3));
-    // A second drain writes nothing and answers the row as it stands,
-    // under the revision its registration gave: no status change moved
-    // it.
+    // A second drain writes nothing and answers the row under the revision its registration gave:
+    // no status change moved it.
     let told = door
         .deregister(&operator(), under(TERM), &drain)
         .expect("draining still");
@@ -164,7 +157,6 @@ fn a_drain_ends_with_the_registration_it_named() {
     };
     door.deregister(&operator(), under(TERM), &drain)
         .expect("draining");
-    // A patch is the same registration: draining still.
     let patch = proto::PatchWorkerRequest {
         worker_id: row.id,
         labels: [("tier".to_owned(), "gold".to_owned())].into(),
@@ -176,9 +168,8 @@ fn a_drain_ends_with_the_registration_it_named() {
         .relabel(&operator(), &Registrant::Control, TERM, &patch)
         .expect("patched");
     assert_eq!(row_of(&told).status, proto::WorkerStatus::Draining as i32);
-    // A registration over a draining row is the URL's next incarnation,
-    // by an upsert as by a replacement: the drain is not handed on, and
-    // an unchecked worker is ready from its own.
+    // A registration over a draining row is the URL's next incarnation: the drain is not handed on,
+    // and an unchecked worker is ready from its own.
     let told = door
         .register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Upsert))
         .expect("registered anew");
@@ -198,8 +189,6 @@ fn a_drain_ends_with_the_registration_it_named() {
     };
     door.deregister(&operator(), under(TERM), &drain)
         .expect("draining again");
-    // The URL's next incarnation is another registration: the drain is
-    // not handed on, and an unchecked worker is ready from its own.
     let told = door
         .register(
             &operator(),
@@ -222,8 +211,6 @@ fn a_drain_ends_with_the_registration_it_named() {
 #[test]
 fn a_rows_revision_counts_its_stated_facts_and_no_status_change() {
     let (store, door) = door();
-    // An unchecked worker turns ready behind its registration's answer
-    // and is drained: neither moves the revision that answer gave.
     let row = row_of(
         &door
             .register(&operator(), under(TERM), &ask(unchecked(URL), Mode::Add))
@@ -242,8 +229,6 @@ fn a_rows_revision_counts_its_stated_facts_and_no_status_change() {
             .map(|row| (row.status, row.revision)),
         Some((WorkerStatus::Draining, row.revision))
     );
-    // A patch states a fact: the revision moves, the one before it is
-    // refused and the new one removes the row.
     let patch = proto::PatchWorkerRequest {
         worker_id: row.id,
         labels: [("tier".to_owned(), "gold".to_owned())].into(),

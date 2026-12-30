@@ -568,7 +568,6 @@ fn gateway_class_status_round_trips_supported_features() {
     let out = serde_json::to_value(&status).unwrap();
     assert_eq!(out, fixture);
 
-    // Empty supported_features is omitted so status patches stay concise.
     let empty = GatewayClassStatus::default();
     let empty_json = serde_json::to_value(&empty).unwrap();
     assert!(empty_json.get("supportedFeatures").is_none());
@@ -656,7 +655,6 @@ fn gateway_tls_frontend_round_trips() {
     let out = serde_json::to_value(&tls).unwrap();
     assert_eq!(out, fixture);
 
-    // Unknown fields inside `spec.tls.frontend` deserialize cleanly.
     let with_unknown = serde_json::json!({
         "frontend": {
             "futureTopLevel": true,
@@ -783,7 +781,6 @@ fn custom_resource_definitions_generate() {
             "{kind} should declare a status subresource"
         );
     }
-    // ReferenceGrant has no status, so it declares no status subresource.
     let grant_crd = ReferenceGrant::crd();
     assert_eq!(grant_crd.spec.group, GATEWAY_API_GROUP);
     assert_eq!(grant_crd.spec.names.plural, "referencegrants");

@@ -1,7 +1,3 @@
-//! A load monitor's verdict that arrives while a replacement or a removal is
-//! under way lands before the flag is lowered or is dropped once the worker
-//! is out: never on a worker on its way out, where no clear reaches it again.
-
 use std::thread;
 
 use metrics_exporter_prometheus::PrometheusBuilder;
@@ -9,11 +5,9 @@ use metrics_exporter_prometheus::PrometheusBuilder;
 use super::*;
 use crate::test_support::{ready_worker, BasicWorkerBuilder, WorkerRegistry};
 
-/// Runs `step` on another thread and stops it on `worker`'s publish lock
-/// once `reached` reads true. There the worker is set overloaded as the
-/// monitor would: at once where the edge lock is free, else after `step`
-/// lets it go. Answers whether the set took. Each wait also ends when the
-/// thread it waits on has finished, so a failing step fails the test.
+/// Runs `step` on another thread, stops it on the worker's publish lock once `reached` is true, and
+/// sets the worker overloaded there where the edge lock is free, else once `step` has ended.
+/// Returns whether the set took.
 fn set_overloaded_mid_step(
     registry: &WorkerRegistry,
     worker: &Arc<dyn Worker>,
@@ -32,7 +26,6 @@ fn set_overloaded_mid_step(
         let edge_free = registry.overload_transitions.try_lock().is_some();
         if edge_free {
             let monitor = scope.spawn(|| registry.set_worker_overloaded(worker, true));
-            // The set flips the flag, then waits on the publish lock held here.
             while !worker.is_overloaded() && !monitor.is_finished() {
                 thread::yield_now();
             }
@@ -188,12 +181,13 @@ fn a_leave_lowers_the_flag_and_writes_the_entry_under_one_hold() {
         assert!(registry.set_worker_overloaded(&worker, true));
 
         let mut seen_in_prepare = None;
-        let left = registry.leave_with_flag_lowered(&id, Some(&worker), entering, || {
+        let (left, update) = registry.leave_with_flag_lowered(&id, Some(&worker), entering, || {
             seen_in_prepare = Some((
                 registry.overload_transitions.try_lock().is_none(),
                 worker.is_overloaded(),
             ));
         });
+        drop(update);
 
         let row = format!("replaced: {replaced}");
         assert_eq!(seen_in_prepare, Some((true, false)), "{row}");
@@ -205,4 +199,146 @@ fn a_leave_lowers_the_flag_and_writes_the_entry_under_one_hold() {
         assert_eq!(registry.is_current_handle(&replacement), replaced, "{row}");
         assert_eq!(registry.overloaded_worker_count("old"), 0, "{row}");
     }
+}
+
+#[test]
+fn register_and_replace_install_entering_overload_under_lock() {
+    use crate::health::circuit_breaker::{CircuitBreakerConfig, CircuitState};
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let registry = WorkerRegistry::new();
+
+    let fresh = ready_worker("http://127.0.0.1:9731", "m");
+    fresh.runtime_state().expect("runtime").set_overloaded(true);
+    let fresh_id = registry.register(Arc::clone(&fresh)).expect("registers");
+    assert_eq!(fresh.status(), WorkerStatus::Ready);
+    assert!(fresh.is_overloaded());
+    assert!(!fresh.is_available());
+    assert_eq!(registry.overloaded_worker_count("m"), 1);
+    assert_eq!(registry.overload_edges(), 1);
+    let gauges = handle.render();
+    assert!(
+        gauges
+            .lines()
+            .any(|line| line == "smg_workers_overloaded{model=\"m\"} 1"),
+        "{gauges}"
+    );
+    assert!(registry.remove(&fresh_id).is_some());
+    assert_eq!(registry.overloaded_worker_count("m"), 0);
+    assert_eq!(registry.overload_edges(), 2);
+
+    let clear = ready_worker("http://127.0.0.1:9732", "old");
+    registry.register(Arc::clone(&clear)).expect("registers");
+    for _ in 0..CircuitBreakerConfig::default().failure_threshold {
+        clear.record_circuit_breaker_outcome(false);
+    }
+    assert_eq!(clear.circuit_breaker_state(), CircuitState::Open);
+
+    let replacement = ready_worker("http://127.0.0.1:9732", "new");
+    replacement
+        .runtime_state()
+        .expect("runtime")
+        .set_overloaded(true);
+    registry.register_or_replace(Arc::clone(&replacement));
+    assert_eq!(replacement.status(), WorkerStatus::Ready);
+    assert!(replacement.is_overloaded());
+    assert!(!replacement.is_available());
+    assert_eq!(replacement.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(registry.overloaded_worker_count("old"), 0);
+    assert_eq!(registry.overloaded_worker_count("new"), 1);
+    assert_eq!(registry.overload_edges(), 3);
+
+    let carried = ready_worker("http://127.0.0.1:9732", "final");
+    carried
+        .runtime_state()
+        .expect("runtime")
+        .set_overloaded(true);
+    registry.register_or_replace(Arc::clone(&carried));
+    assert_eq!(carried.status(), WorkerStatus::Ready);
+    assert!(carried.is_overloaded());
+    assert_eq!(carried.circuit_breaker_state(), CircuitState::Open);
+    assert_eq!(registry.overloaded_worker_count("new"), 0);
+    assert_eq!(registry.overloaded_worker_count("final"), 1);
+    assert_eq!(registry.overload_edges(), 3, "carry adds no edge");
+}
+
+#[test]
+fn register_replace_and_remove_do_not_call_worker_is_overloaded_without_runtime() {
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::test_support::counting_overload_reads;
+
+    let registry = WorkerRegistry::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let wrap = |url: &str| counting_overload_reads(ready_worker(url, "m"), Arc::clone(&reads));
+
+    let id = registry
+        .register(wrap("http://127.0.0.1:9735"))
+        .expect("registers");
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "register read veto");
+    assert_eq!(registry.overloaded_worker_count("m"), 0);
+
+    registry.register_or_replace(wrap("http://127.0.0.1:9735"));
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "replace read veto");
+    assert_eq!(registry.overloaded_worker_count("m"), 0);
+
+    assert!(registry.remove(&id).is_some());
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "remove read veto");
+}
+
+#[test]
+fn leave_clears_recorded_overload_counts_when_setter_is_a_noop() {
+    use crate::test_support::without_overload_setter;
+
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let registry = WorkerRegistry::new();
+    let check = |expected: usize| {
+        assert_eq!(registry.overloaded_worker_count("m"), expected);
+        assert_eq!(registry.model_overloaded.contains_key("m"), expected > 0);
+        let sample = format!("smg_workers_overloaded{{model=\"m\"}} {expected}");
+        assert!(
+            handle.render().lines().any(|line| line == sample),
+            "{sample}"
+        );
+    };
+    let pre_seeded = |url: &str| {
+        let worker = ready_worker(url, "m");
+        worker
+            .runtime_state()
+            .expect("runtime")
+            .set_overloaded(true);
+        without_overload_setter(worker)
+    };
+
+    let id = registry
+        .register(pre_seeded("http://127.0.0.1:9736"))
+        .expect("registers");
+    check(1);
+    assert!(registry.remove(&id).is_some());
+    check(0);
+
+    registry
+        .register(pre_seeded("http://127.0.0.1:9737"))
+        .expect("registers");
+    check(1);
+    registry.register_or_replace(ready_worker("http://127.0.0.1:9737", "m"));
+    check(0);
+
+    let inner = ready_worker("http://127.0.0.1:9738", "m");
+    inner.set_overloaded(true);
+    let id = registry
+        .register(without_overload_setter(Arc::clone(&inner)))
+        .expect("registers");
+    check(1);
+    assert!(registry.replace(&id, Arc::clone(&inner)));
+    assert!(inner.is_overloaded());
+    assert!(!inner.is_available());
+    check(1);
+    assert!(registry.remove(&id).is_some());
+    assert!(!inner.is_overloaded());
+    check(0);
 }

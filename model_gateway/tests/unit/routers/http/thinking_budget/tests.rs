@@ -19,7 +19,13 @@ fn thinking_token_budget_uses_the_selected_http_wire() {
             chat.as_object_mut()
                 .unwrap()
                 .extend(input.as_object().unwrap().clone());
-            let chat = super::super::chat_for_upstream(serde_json::from_value(chat).unwrap());
+            let mut chat = serde_json::from_value(chat).unwrap();
+            super::super::ResolvedModel {
+                requested: "m",
+                canonical: None,
+            }
+            .prepare_chat(&mut chat)
+            .unwrap();
             for (runtime, expected) in [
                 (RuntimeType::Sglang, &nested),
                 (RuntimeType::Vllm, &canonical),

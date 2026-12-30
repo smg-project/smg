@@ -8,6 +8,7 @@ const EVENT_WORKFLOW = '.github/workflows/api-review-events.yml';
 function apiPath(path) {
   if (!path) return false;
   if (/\.(proto|wit|wit\.in)$/.test(path)) return true;
+  // The approval reads this matcher from main for every base: the Go SDK stays while release/1.16 and 1.17 carry it.
   if (/(^|\/)(tests?|benches|examples)(\/|$)/.test(path) || /(_test\.go|\.md|\.rst)$/.test(path)) return false;
   return /^(crates\/protocols\/src\/|model_gateway\/src\/(endpoints\/|routers\/|admin\/|config\/|cli\/|middleware\/|server(?:\/|\.rs$))|grpc_servicer\/smg_grpc_servicer\/|clients\/(python\/smg_client\/|rust\/src\/|java\/src\/main\/|openapi-gen\/src\/)|bindings\/(python\/src\/|golang\/))/.test(path)
     || ['scripts/api_review.cjs', '.github/workflows/api-review-events.yml', '.github/workflows/api-review-approval.yml'].includes(path);

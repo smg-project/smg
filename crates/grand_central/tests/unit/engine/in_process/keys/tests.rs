@@ -1,5 +1,3 @@
-//! Keyed decisions through the gateway's in-process engine over worker objects.
-
 use std::{
     cell::OnceCell,
     sync::Arc,
@@ -117,8 +115,6 @@ fn served(worker: WorkerId) -> Outcome {
     }
 }
 
-/// On the same lent ring, the first stock target matches the gateway's first eligible worker.
-/// Skip unready workers in ring order and write records only for workers reached from the key.
 #[test]
 fn a_rings_keyed_request_goes_to_the_workers_its_callers_ring_reaches() {
     let engine = preset("consistent_hashing");
@@ -141,8 +137,6 @@ fn a_rings_keyed_request_goes_to_the_workers_its_callers_ring_reaches() {
     assert_eq!(places(&asks), [0, 6, 1, 4]);
 }
 
-/// The empty lent ring models the gateway's no-ring fallback here. Index ready workers in
-/// list order by key position modulo their count.
 #[test]
 fn a_key_an_empty_lent_ring_places_goes_to_the_ready_worker_at_its_position() {
     let engine = preset("consistent_hashing");
@@ -204,8 +198,6 @@ impl LendsLists for Derives<'_> {
     }
 }
 
-/// The stock ring tries routing key before client address. The gateway checks a named worker
-/// first and draws if none of these sources applies. Here no headers means no ring position.
 #[test]
 fn a_requests_headers_place_it_on_the_ring_its_caller_lends() {
     let engine = preset("consistent_hashing");
@@ -246,8 +238,6 @@ fn a_requests_headers_place_it_on_the_ring_its_caller_lends() {
     );
 }
 
-/// For these keyed requests both gateway policies take the first eligible worker reached from
-/// the key. The stage builds a different ring, so the owner can differ from the gateway's.
 #[test]
 fn a_rings_keyed_request_keeps_its_keys_workers_whatever_its_seed() {
     for ring in ["consistent_hashing", "prefix_hash"] {
@@ -273,8 +263,6 @@ fn a_rings_keyed_request_keeps_its_keys_workers_whatever_its_seed() {
     }
 }
 
-/// As in the gateway's `select_pass`, only an all-regular candidate set lifts the keyed
-/// overload veto. Here the lent ring reads just the key's rows. The stage ring uses a full pass.
 #[test]
 fn a_key_over_prefill_workers_passes_an_owner_over_its_thresholds() {
     let engine = preset("consistent_hashing");
@@ -343,8 +331,6 @@ fn a_key_over_decode_or_encode_workers_passes_an_owner_over_its_thresholds() {
     }
 }
 
-/// Until `InProcess::forget`, the stage ring retains departed workers. Like the gateway,
-/// it must skip addresses missing from the current list without moving unrelated keys.
 #[test]
 fn a_worker_that_left_its_list_moves_no_other_key() {
     for ring in ["consistent_hashing", "prefix_hash"] {
@@ -366,8 +352,6 @@ fn a_worker_that_left_its_list_moves_no_other_key() {
     }
 }
 
-/// The stock rule uses a full pass for a new key or an unready pin. Following a ready pin
-/// reads just that worker's record.
 #[test]
 fn a_sessions_pin_is_made_at_the_dispatch_and_followed_with_no_pass_over_the_list() {
     let engine = preset("manual");
@@ -408,8 +392,6 @@ fn a_sessions_pin_is_made_at_the_dispatch_and_followed_with_no_pass_over_the_lis
     assert!(pick.targets.iter().all(|target| target.id != pinned.id));
 }
 
-/// Both prompt lengths derive the key from the same header. Pins belong to a key within
-/// a model, so switching bindings must preserve the pin.
 #[test]
 fn a_maker_that_reads_by_the_model_keeps_a_session_on_its_worker_under_two_bindings() {
     struct ByModel<'a> {
@@ -448,9 +430,9 @@ fn a_maker_that_reads_by_the_model_keeps_a_session_on_its_worker_under_two_bindi
     }
 
     let document: PolicySpec = serde_json::from_str(
-        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},
+        r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
             "profiles":{"p":{"filter":["healthy"],"pick":"random"}},
-            "sessions":{"sticky":{"sticky_header":"x-talk"}},
+            "sessions":{"sticky":{}},
             "bindings":[
                 {"match":{"model":"model-a","prompt_tokens":{"min":8}},"profile":"p",
                  "sessions":"sticky"},
@@ -515,7 +497,6 @@ fn a_sessions_pin_stands_across_a_new_document() {
     assert_eq!(targets(&followed), [(pinned.position, pinned.id)]);
 }
 
-/// Even without stage reuse, dispatch must reach the engine table that recorded the claim.
 #[test]
 fn a_dispatch_said_behind_a_new_document_pins_its_session() {
     let engine = preset("manual");
@@ -562,7 +543,6 @@ fn held_behind_a_new_document<'e>(
     first
 }
 
-/// Updating only the old stages would leave the first target claimed after dispatch to the second.
 #[test]
 fn a_dispatch_on_a_second_target_behind_a_new_document_moves_its_sessions_pin() {
     let engine = preset("manual");
@@ -584,7 +564,6 @@ fn a_dispatch_on_a_second_target_behind_a_new_document_moves_its_sessions_pin() 
     assert_eq!(targets(&followed), [(sent_to.position, sent_to.id)]);
 }
 
-/// Releasing with `CommitFailed` must clear the old claim so the next request gets a full pass.
 #[test]
 fn a_release_at_a_failed_commit_behind_a_new_document_withdraws_its_sessions_claim() {
     let engine = preset("manual");
@@ -601,8 +580,6 @@ fn a_release_at_a_failed_commit_behind_a_new_document_withdraws_its_sessions_cla
     assert!(!pick.trace.drew_first(), "the whole pass places the key");
 }
 
-/// `LateDecision` withdraws the claim like `CommitFailed`. Dropping without a cause before
-/// dispatch abandons the lease but keeps the claim, as the gateway keeps an unsent pin.
 #[test]
 fn a_handle_released_as_a_late_decision_gives_its_claim_back_and_a_dropped_one_keeps_it() {
     let engine = preset("manual");
@@ -633,7 +610,6 @@ fn a_handle_released_as_a_late_decision_gives_its_claim_back_and_a_dropped_one_k
     }
 }
 
-/// The engine can sweep idle pins off the request path.
 #[test]
 fn the_engines_pass_drops_the_session_keys_past_their_end() {
     let engine = preset("manual");
@@ -656,7 +632,6 @@ fn the_engines_pass_drops_the_session_keys_past_their_end() {
     assert_eq!(sessions.len(), 0, "past its end");
 }
 
-/// The gateway renews a pin on each use and expires idle pins only at eviction ticks.
 #[test]
 fn a_key_idle_past_its_time_keeps_its_worker_until_the_sweep() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
@@ -684,8 +659,6 @@ fn a_key_idle_past_its_time_keeps_its_worker_until_the_sweep() {
     assert!(matches!(served_at(3_600).0, SessionVerdict::Claimed(_)));
 }
 
-/// Hand over the engine's table before the document's first decision. Debug assertions reject
-/// an existing key because replacing the document's table would discard it.
 #[test]
 #[cfg_attr(
     debug_assertions,
@@ -707,7 +680,6 @@ fn a_document_whose_engine_holds_a_key_is_not_handed_a_table() {
     assert_eq!(engine.sessions.len(), 0);
 }
 
-/// The engine keeps its table and host shard count even for a spec with no session rule.
 /// The spec supplies both times. The default four-hour idle time could mask a missed update.
 #[test]
 fn the_session_table_is_the_engines_own_under_every_document() {
@@ -748,8 +720,6 @@ fn the_session_table_is_the_engines_own_under_every_document() {
     }
 }
 
-/// Forgetting an owner must take effect even while the old list is in use. Final placement
-/// must agree with an engine that saw only the final membership.
 #[test]
 fn keyed_decisions_reach_all_four_live_workers_after_two_thousand_replacements() {
     let first = |engine: &InProcess, members: &PublishedList, key: u64| {
@@ -803,8 +773,6 @@ fn keyed_decisions_reach_all_four_live_workers_after_two_thousand_replacements()
     assert_eq!(reached, [true; 4], "each live worker owns a key");
 }
 
-/// For a new key, delegated round robin uses the keyless turn. With a ready alternative,
-/// an unready turn costs one turn and a full pass. Duplicate workers also force a full pass.
 #[test]
 fn a_key_with_no_pin_takes_the_lists_turn_and_claims_its_worker() {
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
@@ -882,8 +850,6 @@ fn a_key_with_no_pin_takes_the_lists_turn_and_claims_its_worker() {
     );
 }
 
-/// The engine omits block size when no stage declares request hashes. Supplying it must
-/// preserve target order.
 #[test]
 fn the_size_of_a_block_changes_no_pick_under_a_preset_that_reads_no_block() {
     for name in ["power_of_two", "least_load", "consistent_hashing"] {

@@ -55,13 +55,9 @@ fn resolves_family_from_model_identity_labels_only() {
         ))
         .unwrap();
 
-    // A family-identifying model id needs no worker evidence.
     assert!(resolve_family(&registry, "Qwen/Qwen3-ASR-1.7B").is_some());
-    // A neutral alias resolves through a model-identity label…
     assert!(resolve_family(&registry, "asr-prod").is_some());
-    // …but a free-text label mentioning the family must not.
     assert!(resolve_family(&registry, "chat-prod").is_none());
-    // No workers, no identifier match: rejected.
     assert!(resolve_family(&registry, "unknown-model").is_none());
 }
 

@@ -1,10 +1,5 @@
-//! Replay pixel and reference demands, alone or together. The first replay uses recorded
-//! media facts directly, ignoring their source labels. A reference needs a worker that
-//! processes references. Its plan may require or exclude the gateway's pipeline.
-//!
-//! Per-item reference hints have no engine demand. The gateway restricts hinted requests
-//! to workers that apply hints. Replay that route rule via `Bed::answer_by_rule` using
-//! the recorded `applies_hints` bit.
+//! The gateway restricts hinted requests to workers that apply hints; per-item hints have no engine
+//! demand.
 
 use serde::Deserialize;
 use smg_grand_central::{
@@ -33,9 +28,7 @@ struct Worker {
     gateway_pipeline: bool,
     applies_hints: bool,
     vision: bool,
-    /// Optional source of the gateway's vision bit.
     supports_vision: Option<String>,
-    /// Optional source of reference support and pipeline choice.
     mm_processor: Option<String>,
 }
 
@@ -55,8 +48,6 @@ impl Worker {
         }
     }
 
-    /// Read the object as a controller would on discovery, with no standing row.
-    /// All three facts must agree with the recording before replay.
     fn found(&self) -> Result<Stated, String> {
         let runtime: RuntimeType = self.runtime.parse()?;
         let mut object = <BasicWorkerBuilder>::new("grpc://found:9000")
@@ -83,7 +74,6 @@ impl Worker {
     }
 }
 
-/// The pipeline pin of a request's plan.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Pin {
@@ -94,14 +84,10 @@ enum Pin {
 
 #[derive(Debug, Deserialize)]
 struct Asked {
-    /// Absent on a first attempt, which stays on no wire.
     wire: Option<Wire>,
-    /// Absent where the request carries no media by reference.
     references: Option<Pin>,
-    /// Whether its references carry per-item hints.
     #[serde(default)]
     hints: bool,
-    /// Whether the request carries pixel media: it needs vision.
     #[serde(default)]
     pixels: bool,
 }
@@ -117,10 +103,6 @@ impl Asked {
     }
 }
 
-/// On a pipeline miss some remaining workers process references but none satisfy the pin.
-/// For that miss, requiring the gateway pipeline means the model is unsupported there.
-/// Excluding it means the input is unsupported. On an `admits` miss some workers meet
-/// the hinted request's demands but none of those workers applies hints.
 fn refusal(demands: Demands, reason: ShedReason, emptied_by: &str) -> Refusal {
     match (emptied_by, demands.references) {
         ("vision", _) | ("pipeline", References::Worker) => {
@@ -136,7 +118,6 @@ fn refusal(demands: Demands, reason: ShedReason, emptied_by: &str) -> Refusal {
 #[derive(Debug, Deserialize)]
 pub struct Row {
     name: String,
-    /// Whether a pool over its thresholds on every worker is shed.
     shed: bool,
     workers: Vec<Worker>,
     requests: Vec<Asked>,
@@ -234,8 +215,6 @@ pub fn replay_rows_found(text: &str, source: &str) -> (usize, Vec<String>) {
     demand_bed::replay_rows::<Found>(text, source, POLICY)
 }
 
-/// Complete sheet with order-preserving tokens. The first replay uses runtime names
-/// only for equality.
 pub const INLINE: &str = r#"{
   "recorded_from": "4b858cc724bf9ded3b911a4b39c83db0229b78ec",
   "policy": "media-refs",

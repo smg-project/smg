@@ -1,5 +1,3 @@
-//! Tenant resolution and request-meta insertion for serving paths.
-
 use std::{
     convert::Infallible,
     net::SocketAddr,
@@ -33,10 +31,8 @@ use crate::{
     },
 };
 
-/// Tenant resolution stamps the route meta after WASM request hooks and serving auth,
-/// excluding both from the wait before worker selection. Admission may reset the stamp
-/// (see [`restamp_accepted_at`]). The first selection with a wait bound consumes it
-/// via [`Self::take_for_selection`].
+/// When tenant resolution accepted the request, after WASM request hooks and serving auth; the
+/// first worker selection with a wait bound takes it.
 #[derive(Clone, Debug)]
 pub struct AcceptedAt {
     at: Instant,
@@ -72,10 +68,7 @@ impl AcceptedAt {
     }
 }
 
-/// Reset [`AcceptedAt`] on a permit grant to exclude queue time, which has its own timeout.
-/// The scheduler calls this on every admission. The legacy limiter calls it only after
-/// a queue wait. An immediate legacy grant keeps the tenant resolution stamp.
-/// Returns `false` if the request has no route meta.
+/// Reset on a permit grant to exclude queue time; returns `false` if the request has no route meta.
 pub fn restamp_accepted_at(extensions: &mut Extensions) -> bool {
     match extensions.get_mut::<RouteRequestMeta>() {
         Some(meta) => {
@@ -107,8 +100,6 @@ impl TenantResolutionState {
     }
 }
 
-/// Every response and conversation stores the tenant key. An overlong key would fail
-/// only on SQL backends, and silently dropping the trusted header would lose the tenant.
 fn resolve_raw_tenant_key(
     state: &TenantResolutionState,
     request: &Request<Body>,
@@ -119,6 +110,7 @@ fn resolve_raw_tenant_key(
     if state.trust_tenant_header {
         if let Some(tenant_id) = extract_trusted_tenant_id(state, request.headers()) {
             if tenant_id.len() > MAX_TENANT_ID_LEN {
+                // Refuse, not fall back: responses and conversations are stored under this key.
                 return Err(error::bad_request(
                     "invalid_tenant_header",
                     format!(
@@ -151,7 +143,8 @@ fn extract_trusted_tenant_id<'a>(
         .filter(|value| !value.is_empty())
 }
 
-/// Returns 400 if the selected trusted tenant header exceeds `MAX_TENANT_ID_LEN` after trimming.
+/// The route meta of a request, or a 400 response if the trusted tenant header is longer than
+/// `MAX_TENANT_ID_LEN` after trimming.
 pub fn resolve_route_request_meta(
     state: &TenantResolutionState,
     request: &Request<Body>,
@@ -199,9 +192,7 @@ fn attach_route_request_meta(
     Ok(())
 }
 
-/// Takes optional route meta without the clone made by `Extension`. Use only when
-/// nothing downstream needs it on the request. Realtime setup lends it to the route
-/// and only the body extractor follows.
+/// Use only when nothing downstream needs the route meta on the request.
 pub(crate) struct TakenRouteRequestMeta(pub(crate) Option<RouteRequestMeta>);
 
 impl<S> FromRequestParts<S> for TakenRouteRequestMeta
@@ -216,15 +207,14 @@ where
 }
 
 impl TenantResolutionState {
-    /// Like [`route_request_meta_middleware`], attaches meta before calling the inner service
-    /// or returns the resolution error immediately. Reuses the service's future without
-    /// cloning the service or boxing the future per request.
+    /// Like [`route_request_meta_middleware`], attaches meta before calling the inner service or
+    /// returns the resolution error immediately.
     pub fn layer(self) -> RouteRequestMetaLayer {
         RouteRequestMetaLayer { state: self }
     }
 }
 
-/// [`TenantResolutionState::layer`].
+/// The layer that attaches route meta to each request, made by [`TenantResolutionState::layer`].
 #[derive(Clone)]
 pub struct RouteRequestMetaLayer {
     state: TenantResolutionState,
@@ -267,7 +257,7 @@ where
     }
 }
 
-/// Backward-compatible alias for [`route_request_meta_middleware`].
+/// An alias for [`route_request_meta_middleware`].
 pub async fn ordinary_tenant_resolution_middleware(
     state: State<TenantResolutionState>,
     request: Request<Body>,

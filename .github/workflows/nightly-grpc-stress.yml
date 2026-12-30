@@ -29,18 +29,24 @@ jobs:
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:
-          # A release build with frame pointers and line tables: a key of its own, so the
-          # rust-cache entry the PR jobs restore is never saved from this target dir.
-          cache-key: grpc-stress
+          # No Rust cache: a fat-LTO release target dir would take >3 GB of the
+          # 10 GB repo cache cap and evict PR build-wheel/bellwether caches.
+          cache: 'false'
 
-      - name: Build the bed (frame pointers and line tables for perf)
+      - name: Build the bed (frame pointers, no line tables)
         env:
-          RUSTFLAGS: -C force-frame-pointers=yes
-          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+          # Hosted runners expose no hardware perf counters (PERF_SECS=0), and
+          # line-tables-only doubles fat-LTO link RSS (~15.5 GiB vs ~7.9 GiB, as
+          # benchmark-gateway-perf.yml notes), OOM-killing 16 GiB VMs.
+          # RUSTFLAGS replaces .cargo/config.toml, so the outliner flag is repeated.
+          RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never -C force-frame-pointers=yes
           CFLAGS: -fno-omit-frame-pointer
         run: |
           source "$HOME/.cargo/env"
-          cargo build --release -p smg -p mock-worker --bin smg --bin mock-worker --bin stress_load
+          # Build the gateway alone first so its fat-LTO link does not overlap
+          # peak RSS with mock-worker and stress_load (or alter feature unification).
+          cargo build --release -p smg --bin smg
+          cargo build --release -p mock-worker --bin mock-worker --bin stress_load
 
       - name: Run the families (short cells)
         env:

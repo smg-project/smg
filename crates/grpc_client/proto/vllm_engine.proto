@@ -546,12 +546,13 @@ message GetServerInfoResponse {
   // The vocabulary of structural-tag nodes the engine's grammar compiler
   // takes: "older" when the xgrammar installed beside the engine predates the
   // `optional`, `plus`, `star` and `token` nodes (0.1.33 is the first release
-  // with them) and refuses a tag that carries one at compile time; "" for a
-  // current one, another backend, or nothing known. Flattened into the
-  // `structural_tag_vocabulary` worker label, by which the router spells such
-  // a worker's structural tags without `optional`, `plus` and `star`, the same
-  // language; a `token` node stays as derived, so a table that writes
-  // single-token markers still meets the older compiler's refusal.
+  // with them) and refuses a tag that carries one at compile time;
+  // "xgrammar-0.2.7" from that release on; "" for one in between, another
+  // backend, or nothing known. Flattened into the `structural_tag_vocabulary`
+  // worker label, by which the router spells such a worker's structural tags
+  // without `optional`, `plus` and `star`, the same language; a `token` node
+  // stays as derived, so a table that writes single-token markers still meets
+  // the older compiler's refusal.
   string structural_tag_vocabulary = 26;
   bool supports_ec_transfer = 27;
   // Mooncake consumer entry point for each DP rank; each entry discovers its TP shards.
@@ -606,6 +607,10 @@ message GetLoadsResponse {
 
   // Per-DP-rank load metrics.
   repeated SchedulerLoad loads = 4;
+
+  // True when `dp_rank_count` states the frontend's managed rank width rather
+  // than legacy `len(loads)`.
+  bool dp_rank_count_verified = 5;
 }
 
 // Per-DP-rank scheduler load snapshot. vLLM populates the fields it can read
@@ -629,10 +634,16 @@ message SchedulerLoad {
   int32 num_waiting_uncached_tokens = 12;
   // Computed input tokens per active prefill second; absent if unknown or stale.
   optional double prefill_throughput = 13;
+  // Non-evictable KV occupancy, excluding retained prefix cache (for example
+  // `0.0` once engine-confirmed completion empties the rank).
+  optional double active_token_usage = 14;
   // Values the engine reports by name, as a pushed record carries them
   // (smg.grpc.common.EngineLoad.values, under the same field number). An
   // answer's list is that answer's alone: a name it leaves out says nothing
   // about that value. A value's age_ms is its sample's age as the answer is
   // made. An old worker's answer has no list and states no value.
   repeated smg.grpc.common.NamedValue values = 24;
+  // True only for a rank the servicer zero-filled before its first snapshot.
+  // Older servicers omit this field. An idle reading alone implies nothing.
+  bool is_placeholder = 25;
 }

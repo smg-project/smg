@@ -36,7 +36,6 @@ fn fixture() -> (ProtoGenerateRequest, Vec<EncodeWorkerAssignment>) {
     (request, assignments)
 }
 
-/// Complete each E group with different image lengths and per-occurrence PUSH ids.
 fn complete(groups: &mut [ImageGroup]) {
     for group in groups {
         let ProtoGenerateRequest::Vllm(child) = &group.request else {
@@ -207,9 +206,6 @@ fn single_encoder_and_mixed_modalities_keep_the_whole_prompt() {
     assert!(split(&mut request, &assignments, 9).is_none());
 }
 
-/// A group cut out of a whole copy of the request keeps the room of that
-/// copy, a slot for every image and for every id: the count of what a split
-/// copies into its groups.
 #[test]
 fn a_split_gives_each_group_room_for_its_own_images_alone() {
     let (mut request, assignments) = fixture();
@@ -225,13 +221,9 @@ fn a_split_gives_each_group_room_for_its_own_images_alone() {
             vllm::generate_request::Input::Text(_) => panic!(),
         };
     }
-    // Three images over two encoders: one slot an image, and of the seven ids
-    // each group's own (five and six), without the anchors of the other.
     assert_eq!((items, ids), (3, 11));
 }
 
-/// One split copies each image once and what is left of the request once a
-/// group: a whole copy of the request for every encoder allocates more.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -253,17 +245,12 @@ fn a_split_copies_each_image_once_and_the_rest_once_a_group() {
     let bytes = bytes_allocated_during(|| {
         assert_eq!(split(&mut request, &assignments, 9).unwrap().len(), 2);
     });
-    // Three images of 1 MiB and 1 MiB of other fields over two encoders: the
-    // images once and the other fields twice are 5 MiB, where two whole
-    // copies of the request are 8 MiB.
     assert!(
         (5 * mib..5 * mib + (64 << 10)).contains(&bytes),
         "one split allocated {bytes} bytes"
     );
 }
 
-/// A merge leaves the references out of its copy of the request: the
-/// identity it applies replaces them, so none of their urls is copied.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -285,14 +272,10 @@ fn a_merge_copies_none_of_the_reference_urls() {
     let bytes = bytes_allocated_during(|| {
         assert!(merge(&mut request, &groups, Some(9)).is_some());
     });
-    // Three references of 1 MiB: a whole copy of the request copies all
-    // three, the merge none.
     assert!(bytes < 64 << 10, "one merge allocated {bytes} bytes");
     assert!(request.has_vllm_media_refs());
 }
 
-/// A split sets the prompt's ids and text aside around its one copy of the
-/// request: each group allocates the ids it keeps, and no group the text.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -316,18 +299,12 @@ fn a_split_copies_the_ids_once_a_group_and_never_the_text() {
     let bytes = bytes_allocated_during(|| {
         assert_eq!(split(&mut request, &assignments, 9).unwrap().len(), 2);
     });
-    // 1 MiB of ids and 1 MiB of text over two encoders: each group keeps all
-    // ids but the other's anchors, 2 MiB; a whole copy of the prompt adds
-    // 1 MiB of ids and 1 MiB of text.
     assert!(
         (2 * mib - 64..2 * mib + (64 << 10)).contains(&bytes),
         "one split allocated {bytes} bytes"
     );
 }
 
-/// A merge reads the batched keys once, one step a key of the list, so its
-/// steps grow with the keys alone. A tensor key that is not listed declines
-/// the merge; a key the list repeats or that holds no tensor changes nothing.
 #[test]
 fn the_key_test_of_a_merge_grows_with_the_keys_alone() {
     let (request, assignments) = fixture();
@@ -355,8 +332,6 @@ fn the_key_test_of_a_merge_grows_with_the_keys_alone() {
         }
         groups
     };
-    // One tensor key taken off the list declines the merge, of eight tensor
-    // keys as of 65.
     let declined = |keys: usize| {
         let mut groups = answers(keys);
         for group in &mut groups {
@@ -375,14 +350,10 @@ fn the_key_test_of_a_merge_grows_with_the_keys_alone() {
         assert!(merge(&mut request.clone(), &groups, Some(9)).is_some());
         KEY_TEST_STEPS.get()
     };
-    // The answers hold one key of their own beside the keys added here: every
-    // key of the list takes one step.
     assert_eq!(
         (steps(7), steps(31), steps(32), steps(64), steps(512)),
         (8, 32, 33, 65, 513)
     );
-    // A key the list repeats and a key of the list that holds no tensor are
-    // passed over: the merged tensors read as without them.
     let tensors = |groups: &[ImageGroup]| {
         let Some(ProtoGenerateRequest::Vllm(merged)) = merge(&mut request.clone(), groups, Some(9))
         else {

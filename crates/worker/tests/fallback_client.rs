@@ -1,8 +1,3 @@
-//! A worker's fallback client through the crate as a host links it: on a
-//! host with no root certificate a worker built with no client passes its
-//! health probe at a plaintext listener, and the public accessor hands the
-//! client the probe built.
-
 #![cfg(feature = "test-util")]
 
 mod no_roots {
@@ -11,8 +6,6 @@ mod no_roots {
         identity::{basic::Worker, builder::BasicWorkerBuilder},
     };
 
-    /// Child-process body of the test below (see `no_root_store`); a no-op
-    /// unless the case variable is set.
     #[test]
     fn child_probes_a_plaintext_worker() {
         if std::env::var(no_root_store::CASE).is_err() {

@@ -1,8 +1,5 @@
-//! Where an output grammar holds a tool's calls more loosely than the tool's schema. A tool that
-//! asks for its calls to follow its schema (`"strict": true`) cannot have that kept where the
-//! grammar takes a part of the schema as any value, drops a pattern, leaves a raw string's length
-//! or format free, or lets a call leave out a required parameter. A JSON value's own parts are
-//! xgrammar's to hold.
+//! Where an output grammar holds a tool's calls more loosely than the tool's schema (`"strict":
+//! true`).
 
 use serde_json::{Map, Value};
 
@@ -11,10 +8,8 @@ use super::{
     Output, OutputChoice, OutputPosition, OutputSpelling, Required, Syntax,
 };
 
-/// The keywords of a string schema that raw text does not hold a value to.
 const RAW_FREE: [&str; 3] = ["minLength", "maxLength", "format"];
 
-/// The keywords of a parameters schema that the arguments do not hold a call to.
 const ARGUMENTS_FREE: [&str; 12] = [
     "allOf",
     "anyOf",
@@ -31,10 +26,8 @@ const ARGUMENTS_FREE: [&str; 12] = [
 ];
 
 impl OutputSpelling {
-    /// Why the grammar of `request` cannot hold the calls of a callable tool that asks for its
-    /// schema to be followed (`"strict": true`) to that schema, naming the tool and the first
-    /// part of its schema the calls are held to more loosely; `None` where the grammar holds no
-    /// call, or holds every such tool's calls to its schema.
+    /// Returns `None` where the grammar holds no call, or holds every strict tool's calls to its
+    /// schema.
     pub fn unenforced(&self, request: &Output<'_>) -> Option<String> {
         let holds_calls = match request.position {
             OutputPosition::Start | OutputPosition::InThought | OutputPosition::AfterThought => {
@@ -59,8 +52,6 @@ impl OutputSpelling {
             })
     }
 
-    /// The first part of `schema`, a tool's parameters schema, its calls are held to more
-    /// loosely than it says.
     fn loose(&self, schema: &Value) -> Option<String> {
         if values::drop_uncompiled_patterns(&mut schema.clone()) {
             return Some("a pattern xgrammar does not compile".to_string());
@@ -116,8 +107,6 @@ impl OutputSpelling {
         }
     }
 
-    /// The first part of `schema`, the schema of `what`'s value, its values are held to more
-    /// loosely than it says, or a required parameter no value can be written for.
     fn loose_value(
         &self,
         root: Root<'_>,
@@ -151,13 +140,11 @@ impl OutputSpelling {
     }
 }
 
-/// The first keyword of a string schema raw text does not hold a value to.
 fn raw_free(schema: &Map<String, Value>) -> Option<&'static str> {
     RAW_FREE.into_iter().find(|key| schema.contains_key(*key))
 }
 
-/// Whether `option` can be written: a string constant holding a word a raw value cannot hold is
-/// left out of the grammar.
+/// A string constant holding a word a raw value cannot hold is left out of the grammar.
 fn writable(option: &ValueOption<'_>, raw: &[String]) -> bool {
     match &option.source {
         Source::Literal(Value::String(value)) => {

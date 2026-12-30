@@ -1,17 +1,10 @@
-//! What a link of an item into a conversation asks of the allocator in the
-//! memory store, pinned by its calls, so the next change that copies the
-//! conversation id for a map that already holds it fails a test rather than
-//! moving a number nobody reads. A separate executable, so it can declare the
-//! counting allocator the pin needs.
-
 #![expect(
     clippy::expect_used,
     clippy::print_stderr,
     reason = "a test that stops on a broken setup and prints the counts it pins"
 )]
 
-// By path: `common` itself is the relay of the opt-in store tests, which this
-// executable does not need.
+// `common` is the relay of the opt-in store tests, which this executable does not need.
 #[path = "common/counting_alloc.rs"]
 mod counting_alloc;
 
@@ -25,12 +18,8 @@ use tokio::runtime::Runtime;
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// The items one conversation takes in a row.
 const LINKS: usize = 8;
 
-/// The allocation calls of each link of `LINKS` new items into one
-/// conversation, in order, without what the runtime asks for itself; printed
-/// for the Numbers table.
 fn calls_of_each_link(runtime: &Runtime) -> Vec<usize> {
     let store = MemoryConversationItemStorage::new();
     let conversation = ConversationId::new();
@@ -61,14 +50,6 @@ fn calls_of_each_link(runtime: &Runtime) -> Vec<usize> {
     calls
 }
 
-/// A link writes the item into the two orders of its conversation (its
-/// ordered links and their reverse index, under one map entry) and the
-/// conversation into the set of the item. Behind the first link of a
-/// conversation the map holds the conversation, so a link copies the
-/// conversation id once, for that set: with the four copies of the item id the
-/// two orders keep, the key and the table of the set and the boxed future of
-/// the call, that is eight calls. A copy of the conversation id for a lookup
-/// of a conversation the map holds asks more.
 #[test]
 fn a_link_copies_the_conversation_id_for_no_map_that_holds_it() {
     let runtime = tokio::runtime::Builder::new_current_thread()

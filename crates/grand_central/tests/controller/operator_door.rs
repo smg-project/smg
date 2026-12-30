@@ -1,5 +1,3 @@
-//! The operator calls over the same store a host uses in process.
-
 use std::{error::Error, sync::Arc, time::Instant};
 
 use smg_grand_central::{
@@ -55,8 +53,6 @@ fn a_host_applies_its_start_document_and_serves_a_read_only_source() {
             "no spec store is bound".to_owned()
         ))
     );
-    // A roll back is a write too: with no spec store bound it is refused in
-    // an enforce's words, and each refusal is counted.
     assert!(!door.writable());
     let rolled = door.roll_back(1).expect("a refusal of the write");
     assert_eq!(rolled.standing, (1, Some(digest)));
@@ -67,8 +63,6 @@ fn a_host_applies_its_start_document_and_serves_a_read_only_source() {
         (1, 2)
     );
 
-    // The store has no holder of worker objects: it takes each row as a
-    // decided change, stated as a registration leaves it.
     let rows = [
         ("grpc://b:8000", "served"),
         ("grpc://a:8000", "other"),
@@ -96,12 +90,9 @@ fn a_host_applies_its_start_document_and_serves_a_read_only_source() {
         let registered = MembershipChange::Registered { id };
         store.follow(Position::default(), epoch, registered, Some(row));
     }
-    // Three writes, three steps of the epoch.
     assert_eq!(store.epoch(), 3, "each row landed");
 }
 
-/// A refusal is an error a host can box and print, and a missing document
-/// says what was asked, what is held and what stands.
 #[test]
 fn a_host_reads_a_refusal_as_an_error() {
     let store = Arc::new(MemoryStore::new());
@@ -133,8 +124,6 @@ fn a_host_reads_a_refusal_as_an_error() {
     assert_eq!(unanswered.to_string(), words);
 }
 
-/// A host's refused apply counts once: by the form's reader, by the bound
-/// a host reads, and by the host's own publication.
 #[test]
 fn a_host_counts_each_document_it_cannot_apply() {
     let store = Arc::new(MemoryStore::new());
@@ -162,9 +151,6 @@ fn a_host_counts_each_document_it_cannot_apply() {
     );
 }
 
-/// A null under a built-in rule's name, the slip of a bare name written
-/// with a colon, is told both forms at the rule's own path, in both
-/// formats: the door hands the rule's type what the document wrote.
 #[test]
 fn a_null_under_a_built_in_rule_is_told_both_forms_at_its_path() {
     let store = Arc::new(MemoryStore::new());
@@ -191,9 +177,6 @@ fn a_null_under_a_built_in_rule_is_told_both_forms_at_its_path() {
     }
 }
 
-/// A parameter no built-in rule holds is refused at its own path, in both
-/// formats: the rule's keys are read by the door's own reader, so the first
-/// key written keeps its place.
 #[test]
 fn an_unknown_parameter_of_a_built_in_rule_is_refused_at_its_own_path() {
     let store = Arc::new(MemoryStore::new());

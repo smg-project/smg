@@ -84,11 +84,8 @@ impl ProxyRequest {
     }
 }
 
-/// JSON when the content type says JSON and the bytes parse; otherwise text,
-/// capped at `BODY_CAP`. When `truncated_by_read` is true, the bytes were
-/// already cut off while reading the response stream, so JSON parsing is
-/// skipped (the bytes are not valid JSON by construction) and the result is
-/// always reported truncated.
+/// When `truncated_by_read` is true the bytes were cut off while reading, so JSON parsing is
+/// skipped and the result is always reported truncated.
 pub(crate) fn parse_body(
     content_type: Option<&HeaderValue>,
     bytes: &[u8],
@@ -116,7 +113,6 @@ pub(crate) fn parse_body(
     )
 }
 
-/// The worker has nowhere to send control calls, or nothing to send them with.
 fn no_control_endpoint(worker: &RlWorkerInfo, message: &str) -> RlError {
     RlError::NoControlEndpoint {
         worker_id: worker.id.clone(),
@@ -151,21 +147,16 @@ pub async fn call_worker(
     call_worker_matching(state, worker, req, None).await
 }
 
-/// [`call_worker`] with an optional fan-out [`Selector`] re-evaluated against
-/// the live worker at concurrency-slot admission so selector-dependent health
-/// transitions (such as `health=ready` -> `draining`) are rejected while
-/// unrelated health changes on non-health selectors (such as `engine=sglang`
-/// moving `NotReady` -> `Ready`) still succeed.
+/// The selector is re-evaluated against the live worker at slot admission, so selector-dependent
+/// health transitions are rejected and unrelated health changes still succeed.
 pub(crate) async fn call_worker_matching(
     state: &RlState,
     worker: &RlWorkerInfo,
     req: &ProxyRequest,
     selector: Option<&Selector>,
 ) -> Result<RlCallOutcome, RlError> {
-    // Re-read the worker from the live view at concurrency-slot admission so
-    // queued fan-out calls never send through a stale TLS policy or redirect
-    // to a worker whose endpoint, labels, or selector match changed while
-    // waiting in line.
+    // Re-read the worker at concurrency-slot admission so queued fan-out calls never use a stale
+    // TLS policy or a worker whose endpoint, labels or selector match changed.
     let live = state.view.get(&worker.id).ok_or_else(|| {
         no_control_endpoint(
             worker,
@@ -204,9 +195,8 @@ pub(crate) async fn call_worker_matching(
     })?;
     let dial_base = worker.control_dial_url.as_deref().unwrap_or(control_url);
     let url = req.url_for(dial_base);
-    // The worker's client carries the gateway's request timeout; a refit
-    // can outlive it, so the control deadline is set per request, as the
-    // gateway's own flush/profile admin calls do.
+    // The worker's client carries the gateway's request timeout, which a refit can outlive, so the
+    // control deadline is set per request.
     let mut builder = client
         .request(req.method.clone(), &url)
         .timeout(Duration::from_secs(state.config.control_timeout_secs));
@@ -257,8 +247,6 @@ pub(crate) async fn call_worker_matching(
     };
     let status = response.status().as_u16();
     let content_type = response.headers().get(CONTENT_TYPE).cloned();
-    // Bounded streaming read: stop once BODY_CAP bytes are collected instead
-    // of buffering an unbounded upstream body.
     let mut collected: Vec<u8> = Vec::new();
     let mut truncated_by_read = false;
     loop {
@@ -314,11 +302,6 @@ pub(crate) async fn call_worker_matching(
     Ok(outcome)
 }
 
-/// Send `req` to `worker` as a control call on its engine connection: the
-/// route is the method, its JSON body (a map, or nothing) the argument, and
-/// the ranks' replies come back in the route's own shape (see
-/// [`route_answer`]). The connection carries the engine's POST operations
-/// only: any other method, or a route below one segment, has no call.
 async fn call_over_engine_connection(
     state: &RlState,
     worker: &RlWorkerInfo,
@@ -335,9 +318,8 @@ async fn call_over_engine_connection(
             ),
         ));
     }
-    // An empty object is the route's defaults, as no body is (callers send
-    // `{}` to the routes whose framework requires a JSON body), so it is a
-    // call without an argument.
+    // An empty object means the route's defaults, as no body does (callers send `{}` where the
+    // framework requires a JSON body), so it is a call without an argument.
     let body = if req.body.is_empty() {
         None
     } else {
@@ -375,8 +357,6 @@ async fn call_over_engine_connection(
                 message,
             });
         }
-        // The connection cannot carry the call: the same answer as a worker
-        // without a control endpoint, with the engine's reason and the way out.
         Err(CallFailure::Unsupported(message)) => {
             return Err(no_control_endpoint(
                 worker,

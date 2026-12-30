@@ -1,0 +1,68 @@
+shows: Under a spec that writes nothing of peer reads, a request placed on a gRPC worker names the peer whose KV events hold at least 2048 tokens more of its prompt, and none of another cache identity.
+
+not_under:
+  - file: not-under-peer-reads-off.yaml
+    why: With `enabled` false no request names a peer, so the counter stays at 0.
+  - file: not-under-a-higher-least.yaml
+    why: With `min_tokens` at 8192 `a`'s 4000 tokens are too few for `read`, so the counter stays at 0.
+
+workers:
+  - name: a
+    wire: grpc
+    args:
+      - --engine
+      - realistic
+      - --context-length
+      - "65536"
+      - --server-arg
+      - 'peer_prefix_identity=0a'
+      - --server-arg
+      - 'peer_prefix_endpoints=["a:7100"]'
+  - name: b
+    wire: grpc
+    args:
+      - --engine
+      - realistic
+      - --context-length
+      - "49152"
+      - --server-arg
+      - 'peer_prefix_identity=0a'
+      - --server-arg
+      - 'peer_prefix_endpoints=["b:7101"]'
+  - name: c
+    wire: grpc
+    args:
+      - --engine
+      - realistic
+      - --server-arg
+      - 'peer_prefix_identity=0b'
+      - --server-arg
+      - 'peer_prefix_endpoints=["c:7102"]'
+
+script:
+  - send: { as: prime, headers: { x-pin: a }, prompt_tokens: 4000 }
+  # 4000 tokens are 250 whole blocks of 16.
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${a}", op: stored }, min: 250 }
+  - send: { as: too-short, headers: { x-pin: b }, prompt_tokens: 1000 }
+  - send: { as: apart, prompt_tokens: 4000 }
+  - mark: before
+  # `b` holds 62 blocks of the prompt now, so `a` has 3008 tokens more.
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${b}", op: stored }, min: 62 }
+  - send: { as: read, headers: { x-pin: b }, prompt_tokens: 4000 }
+  - until:
+      metric: { name: smg_kv_event_blocks_total, labels: { worker: "${b}", op: stored }, min: 250 }
+  # `b` holds all of it by now.
+  - send: { as: held, headers: { x-pin: b }, prompt_tokens: 4000 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1 } }
+  - answers: { of: too-short, status: 200, worker: { b: 1 } }
+  - answers: { of: apart, status: 200, worker: { c: 1 } }
+  - answers: { of: read, status: 200, worker: { b: 1 } }
+  - answers: { of: held, status: 200, worker: { b: 1 } }
+  - received: { a: 1, b: 3, c: 1 }
+  - metric: { name: smg_peer_prefix_sources_total, is: 1 }
+  - metric: { name: smg_peer_prefix_sources_total, since: before, rose: 1 }
+  - metric: { name: smg_peer_prefix_source_tokens_total, is: 3008 }

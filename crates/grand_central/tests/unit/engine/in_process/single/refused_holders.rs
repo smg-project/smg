@@ -1,15 +1,8 @@
-//! If filters reject a full sample, a second read can find other holders within the request's
-//! allowed places. Report each picked holder's own blocks. Keep the original naming if any
-//! sampled holder passes or the second read finds none.
-//! The classic gateway chooses the deepest holders among eligible candidates. It excludes tried
-//! workers when possible and honors health, stall and any active overload vetoes.
-
 use kv_index::{ChainBlockMap, ChainIndex, ContentHash, StoredBlock};
 
 use super::*;
 use crate::document::spec::{BestParams, FilterSpec, PickStage};
 
-/// The stored blocks must use the same hashes as the engine's prompt lookup.
 fn stores(engine: &InProcess, index: &ChainIndex, holder: &dyn Worker, tokens: &[u32]) {
     let number = index.intern_worker(holder.url()).expect("a worker number");
     let hashes = engine.prompt_hashes(MODEL, Some(tokens), None, HashSeeds::PLAIN);
@@ -24,7 +17,6 @@ fn stores(engine: &InProcess, index: &ChainIndex, holder: &dyn Worker, tokens: &
     stored.expect("the stored blocks");
 }
 
-/// The host lends no tree. Its cache event index may be empty.
 struct Hands(Arc<ChainIndex>);
 
 impl overlap::CacheIndexes for Hands {
@@ -37,7 +29,6 @@ impl overlap::CacheIndexes for Hands {
     }
 }
 
-/// `held` identifies the stalled positions under a hold.
 #[derive(Clone, Copy, Default)]
 struct States<'a> {
     tried: &'a [WorkerId],
@@ -54,12 +45,10 @@ struct Kept {
 }
 
 impl Kept {
-    /// Depths count 16-token blocks of the same four-block prompt, in worker order.
     fn new(cap: u32, depths: &[usize]) -> Self {
         Self::under(cap, depths, &[], |_, _, _| {})
     }
 
-    /// `change` runs before validation. Missing runtimes default to zero.
     fn under(
         cap: u32,
         depths: &[usize],
@@ -109,7 +98,6 @@ impl Kept {
         worker_id(self.list[place].as_ref())
     }
 
-    /// Each pair gives the first target's list position and the overlap in blocks.
     fn picks(&self, states: States<'_>) -> BTreeSet<(u32, u16)> {
         let tokens = Some(self.tokens.as_slice());
         let hashes = self
@@ -144,7 +132,6 @@ fn a_retry_is_named_the_holder_behind_the_one_it_tried() {
     assert_eq!(kept.picks(retry), BTreeSet::from([(1, 2)]));
 }
 
-/// Other workers are below threshold, so the overload veto stays in force.
 #[test]
 fn a_cap_full_of_holders_over_their_thresholds_names_the_one_under_them() {
     let kept = Kept::new(2, &[3, 3, 1, 0]);
@@ -184,7 +171,6 @@ fn a_naming_one_holder_of_which_passes_decides_as_before() {
     assert_eq!(kept.picks(retry), BTreeSet::from([(1, 2)]));
 }
 
-/// When every worker was tried, the soft filter yields, as in the classic gateway's full pool.
 #[test]
 fn where_the_pass_refuses_every_holder_the_first_naming_decides() {
     let kept = Kept::new(1, &[3, 2, 0]);
@@ -263,14 +249,12 @@ fn a_filter_that_reads_the_naming_is_asked_by_its_pass_alone() {
     assert_eq!(kept.picks(States::default()), BTreeSet::from([(0, 3)]));
 }
 
-/// Sixteen is the smallest list this profile draws from.
 fn sixteen(held: &[usize]) -> [usize; 16] {
     let mut depths = [0; 16];
     depths[..held.len()].copy_from_slice(held);
     depths
 }
 
-/// When all holders in a full sample fail, the first attempt's picks must match a full pass.
 #[test]
 fn a_draw_that_refuses_a_full_sample_is_read_past() {
     let bed = || Kept::new(2, &sixteen(&[3, 3, 1]));
@@ -296,7 +280,6 @@ fn a_draw_that_refuses_a_full_sample_is_read_past() {
     assert_eq!(kept.picks(States::default()), BTreeSet::from([(1, 3)]));
 }
 
-/// A nested decision between asks can overwrite the thread's buffers, forcing a fresh draw.
 #[test]
 fn a_decision_between_the_two_asks_leaves_no_draw_to_take() {
     use std::{
@@ -358,8 +341,6 @@ fn a_decision_between_the_two_asks_leaves_no_draw_to_take() {
     assert_eq!(picks, behind, "a decision made between the two asks");
 }
 
-/// For this passing sample of one, the draw checks the holder once on first attempts and retries.
-/// Without a draw the short list checks it twice, before and during the pass.
 #[test]
 fn a_full_sample_whose_holder_passes_is_put_to_the_filters_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -414,8 +395,6 @@ fn a_full_sample_whose_holder_passes_is_put_to_the_filters_once() {
     assert_eq!(asks_over(&short), (32, 32), "the test, then the pass");
 }
 
-/// The classic policy considers all eligible tenants of a match. Here the tree samples one of two.
-/// Whichever it draws, the retry must pick the untried tenant.
 #[test]
 fn a_retry_is_named_another_worker_of_the_trees_match() {
     use crate::engine::decision::OverlapSource;

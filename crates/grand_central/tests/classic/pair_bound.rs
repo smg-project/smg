@@ -1,28 +1,7 @@
-//! The classic rows of a pair's placement behind the prefill admission,
-//! where a prefill that holds the admission's bound has an open partner or
-//! has none. They are rows of the pair placement's own shape, on a sheet of
-//! their own, and replay through that module's replay
-//! ([`pair_select`](super::pair_select)): the pair's decision of the engine
-//! a document builds. No row draws, and none is decided apart.
-//!
-//! The gateway asks the bound of the prefills that still have a partner to
-//! go to, and of no other
-//! (`model_gateway/src/routers/common/placement.rs:2462-2485`). Where no
-//! open prefill has an open partner it answers no pair, ahead of the bound
-//! (`:2486-2513`). Where each open prefill with an open partner holds its
-//! bound it answers `at_capacity`, on which a route waits, whatever room a
-//! prefill with no open partner has (`:2515-2528`). Its least-loaded
-//! default asks the bound of the one prefill it took (`:1827-1832`). The
-//! lines are those of the commit the sheet was recorded from.
-
 pub use super::pair_select::replay_rows;
 
-/// What a sheet's head names these rows.
 pub const POLICY: &str = "pair-bound";
 
-/// The rows replay answer for answer: no pair where no prefill at its bound
-/// has an open partner, the wait where one has, and the pair of a prefill
-/// with room and an open partner.
 #[test]
 fn the_bound_rows_replay_answer_for_answer() {
     let (rows, found) = replay_rows(INLINE, "inline");
@@ -30,7 +9,6 @@ fn the_bound_rows_replay_answer_for_answer() {
     assert_eq!(found, Vec::<String>::new());
 }
 
-/// The recorded sheet's rows, whole.
 pub const INLINE: &str = r#"{
   "recorded_from": "7526c6664e4916620fad715f204d35968568e3ee",
   "policy": "pair-bound",

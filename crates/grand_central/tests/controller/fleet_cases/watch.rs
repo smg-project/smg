@@ -1,5 +1,3 @@
-//! A watch can follow fleet changes even after its link ends.
-
 use std::{
     cmp::Ordering,
     sync::Arc,
@@ -29,14 +27,12 @@ use crate::{
     linked_fleet, linked_pick, CASE, FLEET,
 };
 
-/// The holder applies statuses from the watch without following the store's log.
 fn watcher_of(store: Arc<MemoryStore>) -> Watcher<Members> {
     let objects = Objects::new(Arc::new(WorkerRegistry::new()));
     Watcher::new(store, Arc::new(objects))
 }
 
-/// Objects supply facts and revisions. The store supplies status. The checkpoint omits
-/// store-only rows, but every object must have a matching store row.
+/// The checkpoint omits store-only rows, but every object must have a matching store row.
 fn watched(watcher: &Watcher<Members>) -> Vec<(WorkerId, WorkerFacts, WorkerStatus, u64)> {
     let mut rows = watcher.objects().checkpoint(watcher.store()).rows;
     rows.sort_by_key(|row| row.id.0);
@@ -63,7 +59,6 @@ fn row_status(status: ObjectStatus) -> WorkerStatus {
     }
 }
 
-/// Statuses may vary, but none of these cases drains an engine.
 #[track_caller]
 fn holds_rows(watcher: &Watcher<Members>, rows: &[WorkerId]) {
     let told = watched(watcher);
@@ -78,7 +73,6 @@ fn holds_rows(watcher: &Watcher<Members>, rows: &[WorkerId]) {
     }
 }
 
-/// The timeout applies per event.
 async fn follows(
     following: &mut WatchStream<'_, Members>,
     mut stands: impl FnMut(&Watcher<Members>) -> bool,
@@ -95,8 +89,6 @@ async fn follows(
     Ok(())
 }
 
-/// Both watchers need a position. A stream may skip the other's position if it has no
-/// event there, so either stream may have to catch up.
 async fn abreast(
     one: &mut WatchStream<'_, Members>,
     other: &mut WatchStream<'_, Members>,
@@ -115,7 +107,6 @@ async fn abreast(
     }
 }
 
-/// At the same position, a resumed watch and a fresh snapshot plus its tail must agree.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
     use smg_grand_central::{
@@ -146,8 +137,6 @@ async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
         told.expect("a snapshot is told");
         holds_rows(stream.watcher(), &ids);
 
-        // One successful probe readies a pending or not-ready row here. All three must
-        // be ready together, whether in the snapshot or after tail updates.
         let ready = |watcher: &Watcher<Members>| {
             ids.iter()
                 .all(|id| status_of(watcher, *id) == Some(ObjectStatus::Ready))
@@ -167,7 +156,6 @@ async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
         let told = follows(&mut stream, |held| unready(held, ids[0])).await;
         told.expect("the first engine is told not ready");
 
-        // Resuming from the last position should yield only the tail here.
         drop(stream);
         let opened = watcher.open(harness.client()).await;
         let mut stream = opened.expect("the watch opens again");
@@ -183,7 +171,6 @@ async fn a_watcher_holds_the_fleets_rows_as_the_controller_tells_them() {
             "no snapshot behind a place"
         );
 
-        // Taking a snapshot must preserve the lease already in the second watcher's store.
         let store = Arc::new(MemoryStore::new());
         let leases: &MemoryStore = &store;
         let gateway = GatewayId(1);
@@ -302,7 +289,6 @@ async fn a_link_answers_beside_its_watch_and_the_watch_outlives_it() {
         .expect("the case ends inside its outer bound");
 }
 
-/// The relay keeps both sockets open. An unanswered keepalive ping ends the channel's streams.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_watch_ends_when_its_controller_goes_silent() {
     let case = async {
@@ -333,7 +319,6 @@ async fn a_watch_ends_when_its_controller_goes_silent() {
         assert!(matches!(first, Ok(Ok(true))), "the snapshot: {first:?}");
 
         silent.notify_one();
-        // The client pings after KEEPALIVE since the last frame read and waits ANSWER_WAIT.
         let bound = client::KEEPALIVE + client::ANSWER_WAIT + Duration::from_secs(5);
         let ended = tokio::time::timeout(bound, stream.next())
             .await

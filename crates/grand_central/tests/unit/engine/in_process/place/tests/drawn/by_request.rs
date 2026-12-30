@@ -1,13 +1,8 @@
-//! When a plain single request has no route rule, the engine can draw under its matching
-//! binding without building the request. If the draw is skipped or finds no worker, the
-//! decision uses the same facts and binding.
-
 use super::{super::bare::of_tokens, *};
 use crate::engine::{framework::InTheWay, in_process::hold::NoAsker};
 
-/// `Later` declares that it needs only the seed and instant. It favors the later of two rows
-/// in these lists. The maximum output token count reveals whether the engine built a request
-/// for scoring (64 here) or passed facts with the default (zero).
+/// The maximum output token count shows whether the engine built a request for scoring (64 here) or
+/// passed facts with the default (zero).
 #[derive(Debug)]
 struct Later(Arc<AtomicU32>);
 
@@ -43,8 +38,6 @@ impl Scorer for Later {
     }
 }
 
-/// The profiles can disagree on the same pair at the same seed. Only the prompt match
-/// prevents the list from naming a single profile.
 fn by_size() -> PolicySpec {
     let mut document = stock();
     let mut long = document.profiles["power_of_two"].clone();
@@ -58,7 +51,6 @@ fn by_size() -> PolicySpec {
     document
 }
 
-/// When all workers are overloaded, lifting the veto distinguishes `long` from the preset.
 fn shedding_short() -> PolicySpec {
     let mut document = by_size();
     document.bindings[1].overload = Some(OverloadSpec {
@@ -95,8 +87,6 @@ fn asked_under(document: &PolicySpec) -> (SingleFirst, bool) {
     asked_first(&engine_with(document).0)
 }
 
-/// The draw flag requires every single place to qualify apart from the request match.
-/// Callers still see `RequestMatch`.
 #[test]
 fn a_document_drawn_but_for_its_match_asks_the_draw_under_a_requests_binding() {
     assert_eq!(asked_under(&stock()), (SingleFirst::Drawn, false));
@@ -123,10 +113,13 @@ fn a_document_drawn_but_for_its_match_asks_the_draw_under_a_requests_binding() {
         stages.push("beside".into());
         assert_eq!(asked_under(&read), decided, "{profile} reads the request");
     }
-    // Even an unused header in the view would require building the header list.
     let mut shown = by_size();
     shown.view.headers = vec!["x-team".to_owned()];
-    assert_eq!(asked_under(&shown), decided, "a header in the view");
+    assert_eq!(
+        asked_under(&shown),
+        (SingleFirst::Drawn, true),
+        "a header in the view"
+    );
     let mut sampled = by_size();
     sampled.explain.sample = 1;
     assert_eq!(asked_under(&sampled), decided, "a sample kept");
@@ -144,8 +137,6 @@ fn a_document_drawn_but_for_its_match_asks_the_draw_under_a_requests_binding() {
     assert_eq!(asked_first(&engine), decided, "a source of a routing value");
 }
 
-/// Allowing overrides includes even unbound profiles in the single phase's needs.
-/// Here `cache_aware` needs holders, ruling out both the list's bare word and the early draw.
 #[test]
 fn a_document_whose_named_profile_reads_holders_is_asked_its_decision_first() {
     let mut named = by_size();
@@ -175,7 +166,6 @@ fn a_document_whose_named_profile_reads_holders_is_asked_its_decision_first() {
     assert_eq!(asked_first(&engine), (SingleFirst::Decision, false));
 }
 
-/// The send is counted once by rank, size and instant even when a one-worker list needs a decision.
 #[test]
 fn a_plain_request_beside_a_request_field_is_drawn_under_the_binding_it_finds() {
     let (engine, noted) = engine_with(&shedding_short());
@@ -243,9 +233,6 @@ fn a_plain_request_beside_a_request_field_is_drawn_under_the_binding_it_finds() 
     assert_eq!(most, 0, "no request is made");
 }
 
-/// `label` must name the matching profile. Compare the draw with the full request's first
-/// target at the same seed and instant, including the lifted veto or the entire refusal.
-/// Return the positions placed in `list`.
 fn held_by_its_binding(
     engine: &'static InProcess,
     list: &Arc<[Arc<dyn Worker>]>,
@@ -333,8 +320,6 @@ fn the_place_drawn_under_a_requests_binding_is_its_decisions_first_target() {
     }
 }
 
-/// With request matching, a route rule or a retry requires building the request here.
-/// The matching binding still decides it.
 #[test]
 fn a_request_with_a_rule_or_a_retry_beside_a_request_field_is_made() {
     let (engine, noted) = engine_with(&by_size());
@@ -372,8 +357,6 @@ fn a_request_with_a_rule_or_a_retry_beside_a_request_field_is_made() {
     }
 }
 
-/// A short prompt misses the only binding for this model in one spec. In the other,
-/// neither binding names the model. Both refusals come from binding lookup.
 #[test]
 fn a_request_no_binding_takes_is_declined_as_under_any_document() {
     let mut untaken = by_size();
@@ -401,8 +384,6 @@ fn a_request_no_binding_takes_is_declined_as_under_any_document() {
     assert_eq!(placed.expect("a placement").profile, "long");
 }
 
-/// The list saves single-request bindings only for its first model and only with a request
-/// field. Other models use engine lookup even when both bindings match every model.
 #[test]
 fn a_list_keeps_the_bindings_its_models_requests_can_take() {
     let engine = hosted(engine_with(&by_size()).0);

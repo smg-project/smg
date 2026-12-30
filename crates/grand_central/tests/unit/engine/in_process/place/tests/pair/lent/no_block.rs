@@ -1,16 +1,9 @@
-//! When only prefix rings read block hashes, a pair can skip hashing if the prompt length
-//! fits `u32` (token count, otherwise text bytes) and the lent ring supplies a start for
-//! each position list. The pair uses one list for equal prefix depths or a single ring side.
-//! With two lists, even a missing plain key forces hashing because the check sees only
-//! positions. A prefix stage without a lent position keys by blocks on its own ring.
-
 use super::{
     super::{lent_ring::stated_of, prompt_entry::Entry},
     ring_words::{pair, two_depths, Told},
     *,
 };
 
-/// Interleaved ring order as (is prefill, index within that side).
 const ORDER: [(bool, usize); 6] = [
     (false, 1),
     (true, 2),
@@ -38,7 +31,6 @@ fn reached(start: u64, prefill: bool) -> usize {
     side.next().expect("a worker of the side").1
 }
 
-/// Skipping hashes must preserve prompt size for both text and token IDs.
 #[test]
 fn a_pair_a_lent_ring_places_on_both_sides_is_made_with_no_block_hashed() {
     let lists = Lists::of(3, 3);
@@ -203,7 +195,6 @@ fn a_pair_one_side_of_which_states_no_place_is_hashed_at_its_making() {
     }
 }
 
-/// Both sides need hashes here. A single list can defer with this entry and a `u32` length.
 #[test]
 fn a_pair_that_states_an_entry_is_hashed_at_its_making_under_a_lookup_of_holders() {
     let engine = hosted(engine_of(&pair("cache_aware", "cache_aware")));

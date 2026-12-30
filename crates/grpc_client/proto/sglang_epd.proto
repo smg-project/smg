@@ -17,6 +17,7 @@ message Capabilities {
   string receive_endpoint = 12;
   uint32 tp_size = 13;
   bool ready = 14;
+  repeated string supported_layouts = 15;
 }
 
 message Bootstrap {
@@ -71,6 +72,13 @@ message PreparedDecodeInput {
   uint32 image_start_id = 10;
   uint32 image_end_id = 11;
   uint32 video_token_id = 12;
+  // Compact little-endian u32 unpadded token IDs (4 * N bytes), mutually exclusive with unpadded_ids.
+  bytes unpadded_ids_le = 13;
+  // Reconstruct padded_ids on Decode from unpadded IDs and each item's offsets/pad_values.
+  bool derive_padded_ids = 14;
+  // Compact little-endian i64 affine runs [len, t0, h0, w0, dt, dh, dw] (56 * R bytes),
+  // mutually exclusive with mrope_positions.
+  bytes mrope_runs_le = 15;
 }
 
 message PrefillStart {

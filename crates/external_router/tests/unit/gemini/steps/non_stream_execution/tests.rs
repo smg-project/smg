@@ -15,8 +15,6 @@ use crate::{
     upstream_body::{ERROR_BODY_TOO_LARGE, MAX_ERROR_RESPONSE_SIZE},
 };
 
-/// A request context past worker selection and request building, its
-/// worker at `worker_url`.
 fn context_for(worker_url: &str) -> RequestContext {
     let components = SharedComponents {
         workers: Arc::new(StubWorkers::default()),
@@ -37,11 +35,6 @@ fn context_for(worker_url: &str) -> RequestContext {
     ctx
 }
 
-/// The step's lines name the worker masked: a worker registered with
-/// credentials at a port nobody listens on fails the send, and the
-/// failure line carries the masked address, never the credentials. The
-/// capture is the tracing subscriber itself, so the rendering is read as
-/// a log reader would.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_failed_send_names_the_worker_masked_in_its_line() {
@@ -60,9 +53,6 @@ async fn a_failed_send_names_the_worker_masked_in_its_line() {
     )));
 }
 
-/// A send nothing answers, to an address registered with a query: the
-/// failure line says why without the query. The HTTP client's own error
-/// text ends with the request URL, its query kept.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_failed_send_goes_without_the_clients_url_in_its_line() {
@@ -78,9 +68,6 @@ async fn a_failed_send_goes_without_the_clients_url_in_its_line() {
     assert!(!logs_contain("s3cret"));
 }
 
-/// An answer that is no JSON, from an address registered with a query:
-/// the failure line says why without the query. The HTTP client's text of
-/// a failed body read ends with the request URL, its query kept.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn an_invalid_json_answer_goes_without_the_clients_url_in_its_line() {
@@ -96,8 +83,6 @@ async fn an_invalid_json_answer_goes_without_the_clients_url_in_its_line() {
     assert!(!logs_contain("s3cret"));
 }
 
-/// A refusal whose body is lost mid-answer: the line about the unread
-/// body names the worker masked and says why without the query.
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn an_unread_refusal_goes_without_the_clients_url_in_its_line() {
@@ -114,10 +99,6 @@ async fn an_unread_refusal_goes_without_the_clients_url_in_its_line() {
     assert!(!logs_contain("s3cret"));
 }
 
-/// An upstream's error body is passed on within the bound only. At the
-/// bound it reaches the caller whole, under the upstream's status and
-/// content type. One byte past it, the caller reads the gateway's own
-/// envelope under that status and nothing of the body.
 #[tokio::test]
 async fn an_upstream_error_body_is_passed_on_within_the_bound_only() {
     let at_the_bound: &'static str = "x".repeat(MAX_ERROR_RESPONSE_SIZE).leak();

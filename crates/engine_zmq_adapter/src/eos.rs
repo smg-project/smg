@@ -1,20 +1,14 @@
-//! EOS stop ids for the tokenizer-less EngineCore: resolved from the model
-//! directory at connect time, backstopped from the tokenizer per request.
-
 use std::{borrow::Cow, path::Path, sync::Arc};
 
 use llm_tokenizer::traits::Tokenizer;
 use smg_grpc_client::vllm_proto as vllm;
 
-/// The model's EOS stop set, resolved from its local directory. EngineCore
-/// has no tokenizer or model config — stopping at EOS is the frontend's job
-/// (the ids ride each request), and without them generation only ends at
-/// `max_tokens`.
+/// EngineCore has no tokenizer or model config: the EOS ids ride each request, and without them
+/// generation only ends at `max_tokens`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EosTokenIds {
     /// Primary EOS id, carried as the request's `_eos_token_id`.
     pub(crate) primary: Option<u32>,
-    /// Extra EOS ids (multi-EOS models), merged into `stop_token_ids`.
     pub(crate) extra: Vec<u32>,
 }
 
@@ -37,12 +31,8 @@ impl EosTokenIds {
         self.primary.is_none() && self.extra.is_empty()
     }
 
-    /// The ids below `vocab_size`, the ones the model can sample. An EOS id
-    /// past the vocabulary is never generated, so it stops nothing, but the
-    /// engine still indexes the logits with every id of
-    /// `_all_stop_token_ids` (the `min_tokens` mask), so one there faults the
-    /// GPU. A primary past it leaves no primary; the extras keep their order.
-    /// Borrowed when every id is in range.
+    /// The engine indexes the logits with every id of `_all_stop_token_ids` (the `min_tokens`
+    /// mask), so an EOS id past the vocabulary faults the GPU.
     pub(crate) fn within_vocab(&self, vocab_size: u32) -> Cow<'_, Self> {
         let sampleable = |id: &u32| *id < vocab_size;
         if self.primary.as_ref().is_none_or(sampleable) && self.extra.iter().all(sampleable) {
@@ -54,9 +44,8 @@ impl EosTokenIds {
         })
     }
 
-    /// Resolve from `config.json` + `generation_config.json` in a local model
-    /// directory: primary = the model config's first id, extras = every other
-    /// listed id. Missing files or fields degrade to fewer ids.
+    /// The EOS ids listed in a local model directory's `config.json` and `generation_config.json`:
+    /// the first listed id, `config.json` first, is primary and every other id an extra.
     pub async fn from_model_dir(dir: &Path) -> Self {
         let model_ids = eos_ids_from_file(&dir.join("config.json")).await;
         let gen_ids = eos_ids_from_file(&dir.join("generation_config.json")).await;
@@ -71,13 +60,6 @@ impl EosTokenIds {
     }
 }
 
-/// Read a config file's `eos_token_id`, which is a single id or a list.
-///
-/// A missing file is expected (a model ships `config.json`,
-/// `generation_config.json`, or both), so read errors stay silent. A file
-/// that exists but holds corrupt JSON is worth a `warn!`: it runs once at
-/// connect time, and losing the EOS ids here silently manifests later as
-/// generation running to `max_tokens`.
 pub(crate) async fn eos_ids_from_file(path: &Path) -> Vec<u32> {
     let Ok(text) = tokio::fs::read_to_string(path).await else {
         return Vec::new();
@@ -100,16 +82,8 @@ pub(crate) fn eos_ids_from_value(value: Option<&serde_json::Value>) -> Vec<u32> 
     }
 }
 
-/// Request-time EOS backstop for the tokenizer-less EngineCore.
-///
-/// EOS injection has exactly one owner — this file. The connect-time
-/// [`EosTokenIds`] model-dir resolution has nothing to read when the worker's
-/// model id is a repo id rather than a local path, so the tokenizer's merged
-/// EOS set is folded into `stop_token_ids` here as the always-available
-/// backstop; without it an uncapped request generates to the full context
-/// window. Not needed for TokenSpeed (its scheduler stops at EOS itself),
-/// which is why this takes the vLLM request: a consumer that holds a
-/// per-engine request wrapper dispatches on the variant before calling.
+/// Backstop for a worker whose model id is a repo id, where model-dir resolution finds nothing. Not
+/// needed for TokenSpeed, whose scheduler stops at EOS itself.
 pub fn fold_tokenizer_eos_backstop(
     req: &mut vllm::GenerateRequest,
     tokenizer: Option<&Arc<dyn Tokenizer>>,
@@ -154,14 +128,12 @@ mod tests {
 
     #[test]
     fn eos_backstop_appends_tokenizer_ids_without_duplicates() {
-        // MockTokenizer's EOS set is {999}.
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
 
         let mut req = eos_request(vec![7], false);
         fold_tokenizer_eos_backstop(&mut req, Some(&tokenizer));
         assert_eq!(eos_stop_ids(&req), &[7, 999]);
 
-        // Already-present EOS ids are not duplicated.
         let mut req = eos_request(vec![999], false);
         fold_tokenizer_eos_backstop(&mut req, Some(&tokenizer));
         assert_eq!(eos_stop_ids(&req), &[999]);
@@ -189,7 +161,6 @@ mod tests {
             EosTokenIds::new(Some(5), vec![7, 9]),
         );
 
-        // Missing files degrade to no ids, not an error.
         let empty = tempfile::tempdir().expect("tempdir");
         assert_eq!(
             EosTokenIds::from_model_dir(empty.path()).await,

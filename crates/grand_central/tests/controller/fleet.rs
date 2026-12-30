@@ -1,10 +1,3 @@
-//! End-to-end tests with the binary's controller on ephemeral ports, mock engines and
-//! the generated client in one process. Cases in `fleet_cases/` share these helpers.
-//! Each case has an outer timeout and named bounds on individual waits.
-//!
-//! The controller updates health, load and KV state. The harness observes engines
-//! independently for comparison.
-
 #[expect(
     dead_code,
     reason = "this binary's engines run on runtimes of their own; the engine served on the test's runtime is the load path's"
@@ -79,10 +72,11 @@ mod routing;
 mod takeover;
 #[path = "fleet_cases/watch.rs"]
 mod watch;
+#[path = "fleet_cases/wire.rs"]
+mod wire;
 
 const MODEL: &str = "fleet-model";
 
-/// The model of the engines whose load reports count resident tokens.
 const COUNTED: &str = "fleet-counted-model";
 
 const SIZED: &str = "fleet-sized-model";
@@ -150,7 +144,6 @@ const FLEET: [Shape; 10] = [
     },
 ];
 
-/// The requests the case holds on one engine.
 const HELD: u32 = 3;
 
 /// An omitted budget means no time remains.
@@ -168,15 +161,12 @@ fn ask(id: &[u8]) -> DecideRequest {
     decide_request
 }
 
-/// The asks an assertion makes where one draw could hide what it reads.
 const ASKS: u64 = 64;
 
-/// A pick's first target: the row of the fleet it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Picked {
     engine: usize,
     rank: u16,
-    /// The row's id, as a retry names it.
     id: u64,
 }
 
@@ -188,8 +178,6 @@ fn nth(run: &str, n: u64) -> DecideRequest {
     ask
 }
 
-/// Decisions and pool reads use the monitor's snapshot. Wait for samples at or after
-/// `since` on every registered rank of the selected engines.
 async fn monitored(
     harness: &Harness,
     engines: &[usize],
@@ -222,7 +210,6 @@ fn print_of(key: &str) -> u64 {
     print.max(1)
 }
 
-/// The single-phase session formula scopes the key fingerprint to the model.
 fn session_of(key: &str, model: &str) -> u64 {
     const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
     let scope = print_of(model) ^ MIX;
@@ -240,8 +227,7 @@ fn for_model(mut ask: DecideRequest, model: &str) -> DecideRequest {
     ask
 }
 
-/// The caller keeps or releases the leases. Each must name a session exactly when
-/// the request states a routing key.
+/// Each lease must name a session exactly when the request states a routing key.
 async fn leased(harness: &mut Harness, ask: DecideRequest) -> Result<(Picked, Vec<u64>), String> {
     let keyed = ask
         .facts
@@ -274,14 +260,12 @@ async fn leased(harness: &mut Harness, ask: DecideRequest) -> Result<(Picked, Ve
 
 const AGAIN: Duration = Duration::from_millis(25);
 
-/// Loss of leadership or a new term can end the session. The gateway reopens it.
 fn ended(error: &client::Error) -> bool {
     matches!(error, client::Error::Status(status) if status.code() == Code::Aborted)
 }
 
-/// A busy lease store can delay renewal past the deadline, suspending leadership
-/// until a timely renewal. Like a gateway, retry `NotLeader` within `ROOM` for file
-/// elections. Self-leading cases count sends, so ask only once.
+/// A busy lease store can delay renewal past the deadline, suspending leadership. Retry `NotLeader`
+/// within `ROOM` for file elections only; self-leading cases count sends.
 async fn answered(harness: &mut Harness, ask: DecideRequest) -> Result<Answer, client::Error> {
     let began = Instant::now();
     loop {
@@ -298,7 +282,6 @@ async fn answered(harness: &mut Harness, ask: DecideRequest) -> Result<Answer, c
     }
 }
 
-/// `left` is the gateway's expected lease count in the store after release.
 async fn given_up(harness: &mut Harness, leases: &[u64], left: usize) -> Result<(), String> {
     for &lease in leases {
         let released = {
@@ -309,7 +292,6 @@ async fn given_up(harness: &mut Harness, leases: &[u64], left: usize) -> Result<
         };
         let reported = match harness.client().released(released).await {
             // Missing the renewal deadline can end sessions between reports.
-            // Box the large redial future so it doesn't inflate every pick.
             Err(error) if harness.elects() && ended(&error) => {
                 Box::pin(harness.redial()).await?;
                 harness.client().released(released).await
@@ -318,8 +300,7 @@ async fn given_up(harness: &mut Harness, leases: &[u64], left: usize) -> Result<
         };
         reported.map_err(|status| format!("a lease is not given up: {status:?}"))?;
     }
-    // The session processes reports asynchronously. Poll every millisecond here
-    // because the harness's 25 ms interval would apply to each pick.
+    // The session processes reports asynchronously, so poll every millisecond.
     let gone = async {
         while harness.leases(GATEWAY) != left {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -339,7 +320,6 @@ async fn picked(harness: &mut Harness, ask: DecideRequest) -> Result<Picked, Str
     Ok(row)
 }
 
-/// Dispatch keeps the row booked until the caller releases the lease.
 async fn kept(harness: &mut Harness, ask: DecideRequest) -> Result<(Picked, u64), String> {
     let (row, leases) = leased(harness, ask).await?;
     let &[lease] = leases.as_slice() else {
@@ -358,10 +338,8 @@ fn row_of(harness: &Harness, id: u64, dp_rank: u32) -> Result<Picked, String> {
     }
 }
 
-/// The whole case's bound: its waits sum to seconds on an idle host.
 const CASE: Duration = Duration::from_secs(180);
 
-/// Ready workers under a controller that leads itself.
 async fn linked_fleet(gateway: &str, workers: usize) -> Result<(Harness, Link), String> {
     let mut harness = Harness::start().await?;
     harness.apply("round_robin")?;
@@ -437,12 +415,8 @@ mod hosted {
 
     const NAMESPACED: &str = "of-namespace";
 
-    /// A scheduling delay can exhaust the guest's wall-clock init budget or make a plugin
-    /// stage step aside. Retry the load or the round of asks in that case.
     const TRIES: u64 = 10;
 
-    /// Stock stages see the namespace only through block hashes folded by the gateway.
-    /// This scorer reads the namespace seed directly.
     #[derive(Debug)]
     struct OfNamespace;
 
@@ -493,10 +467,7 @@ mod hosted {
             .sum()
     }
 
-    /// Both plugins score by requests in flight. Count only calls the plugin answered,
-    /// using the first ask to set the expected count per decision for this round.
     /// A cold thread or scheduling delay can make the stage step aside and tie all rows.
-    /// Retry incomplete rounds, but check the final round even if incomplete.
     async fn passes_over_a_held_row(
         harness: &mut Harness,
         model: &str,
@@ -536,8 +507,6 @@ mod hosted {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hosts_own_stages_decide_over_the_fleet() {
         let case = async {
-            // As in a host build, share one open decision count across both runtimes
-            // and register both plugins before binding the controller.
             let open = OpenDecisions::new();
             let runtime = Arc::new(wasm::Runtime::new(&open).expect("a runtime"));
             let mut spec = PluginSpec::new(GUEST, wasm_guest::record_guest());
@@ -545,7 +514,6 @@ mod hosted {
             // Give both plugins the ask's budget. A scheduling delay past the default
             // budget would count as a plugin failure.
             spec.budget_micros = 5_000_000;
-            // The guest adds to its counters by id: each id has a name.
             spec.metrics = (0..=wasm_guest::counter::PICK_RANDOM)
                 .map(|id| format!("counter-{id}"))
                 .collect();
@@ -565,7 +533,6 @@ mod hosted {
                 peer_uid: None,
             };
             let mut spec = GrpcPluginSpec::new(REMOTE, socket);
-            // Allow extra time for connect and hello on a busy host.
             spec.connect_micros = 5_000_000;
             spec.budget_micros = 5_000_000;
             let served = grpc::Plugin::load(&runtime, spec).expect("the served plugin loads");
