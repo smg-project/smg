@@ -1838,7 +1838,6 @@ mod tests {
     #[test]
     fn markers_in_strict_json_strings_stay_text_when_close_follows_newline() {
         use crate::formats::{ergo, for_model, qwen2_5, ripple};
-        // Ergo's call written with the line break before its close that the other three write.
         let mut layout = ergo().layout().expect("a layout").clone();
         layout.call.trailer = "}\n".into();
         let ergo_closing_after_newline = ergo().with_layout(layout);

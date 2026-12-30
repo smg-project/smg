@@ -170,8 +170,7 @@ impl Prefix {
     }
 
     /// Whether everything read is strictly valid JSON with no raw control character in a string,
-    /// and stands in a string's plain text, not inside an escape a marker's `<` would refuse. No
-    /// refusal stops in `Str::Text`, so a refused prefix answers no.
+    /// and stands in a string's plain text, not inside an escape; a refused prefix answers no.
     pub(crate) fn in_strict_string(&self) -> bool {
         self.controls.is_empty()
             && matches!(
