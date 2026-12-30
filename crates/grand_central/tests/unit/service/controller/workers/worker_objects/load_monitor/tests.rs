@@ -1922,12 +1922,12 @@ async fn what_a_worker_states_in_its_pushes_alone_stands_until_their_stream_ends
     let pending = |replica: &Replica| {
         let loads = replica.loads.borrow();
         let row = loads.scored_row_for(worker.as_ref()).expect("a scored row");
-        let more = row.summary.prefill_pending_plus_one;
+        let more = row.summary.unread;
         more.map(|more| more.get() - 1)
     };
     replica.poll_queue(Some(3)).await;
     assert_eq!(pending(&replica), Some(9_000));
-    replica.pushed.stream_ended(&worker);
+    replica.pushed.stream_ended(&worker, now);
     replica.poll_queue(Some(4)).await;
     assert_eq!(pending(&replica), None);
     assert!(replica.stopped().await);

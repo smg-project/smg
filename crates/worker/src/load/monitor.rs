@@ -117,7 +117,7 @@ use crate::{
     connection::engine::LoadSource,
     health::liveness,
     identity::{
-        basic::{try_http_client, ConnectionMode, Worker, WorkerType},
+        basic::{try_http_client, ConnectionMode, Worker},
         endpoint::Endpoint,
         metadata::http_route_url,
         running_window::{StatedWindow, WindowAccumulator},
@@ -640,7 +640,6 @@ struct PollMerge {
     transient_window: bool,
     has_pushed: bool,
     placeholder_observe: Vec<PlaceholderObserve>,
-    prefill_pending_tokens: Option<u32>,
 }
 
 struct PolledWidth {
@@ -948,13 +947,6 @@ impl PushedFile {
                 .all(|filed| load.loads.iter().any(|row| row.dp_rank == filed.dp_rank))
     }
 
-    fn prefill_pending_tokens(&self, load: &WorkerLoadResponse) -> Option<u32> {
-        match (load.loads.as_slice(), self.samples.as_slice()) {
-            ([_], [sample]) if !sample.is_excluded() => sample.prefill_pending_tokens,
-            _ => None,
-        }
-    }
-
     fn take_queued(&mut self, timestamp: &mut Option<String>) -> Option<LoadOutcome> {
         self.queued = false;
         if self.report.loads.is_empty() {
@@ -996,10 +988,11 @@ impl PushedFile {
                 );
             }
         }
-        let pending = self.prefill_pending_tokens(&load);
-        let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe)
-            .with_push_report(self.revision, freshness, report_fresh)
-            .with_prefill_pending(pending);
+        let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe).with_push_report(
+            self.revision,
+            freshness,
+            report_fresh,
+        );
         Some(if transient {
             outcome.transient_window()
         } else {
@@ -1224,8 +1217,6 @@ struct RankSample {
     observe_at: Option<Instant>,
     /// Its record states a servicer of this rank alone.
     alone: bool,
-    /// Kept for a rank stated alone: the servicer counts over all its ranks.
-    prefill_pending_tokens: Option<u32>,
     excluded: Option<PollStamp>,
     pushed_width: usize,
     verification: RankVerification,
@@ -1280,7 +1271,6 @@ impl RankSample {
             total: Some(at),
             observe_at: None,
             alone: false,
-            prefill_pending_tokens: None,
             excluded: None,
             pushed_width,
             verification,
@@ -1641,10 +1631,9 @@ impl<G: Generation> WorkerMonitor<G> {
                 .then_some(observe_at)
                 .filter(|&obs| obs != sampled_at);
             stated.alone = alone;
-            stated.prefill_pending_tokens = record
-                .prefill_pending()
-                .filter(|_| alone && *worker.worker_type() == WorkerType::Regular)
-                .map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
+            let pending = record.prefill_pending().filter(|_| alone);
+            let pending = pending.map(|tokens| u32::try_from(tokens).unwrap_or(u32::MAX));
+            report.loads[at].prefill_pending = pending.map(|tokens| (tokens, base, received_at));
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
@@ -1718,14 +1707,15 @@ impl<G: Generation> WorkerMonitor<G> {
         }
     }
 
-    /// Forgets what `worker` states in its pushes alone, for the next poll's report.
-    pub fn end_pushed_stream(&self, worker: &Arc<dyn Worker>) {
+    /// Forgets, for the next poll's report, what `worker` stated in its pushes alone on a stream
+    /// whose last record was received at `last`. What a later stream stated stands.
+    pub fn end_pushed_stream(&self, worker: &Arc<dyn Worker>, last: Instant) {
         let mut reports = self.pushed_reports.lock();
         let file = reports
             .get_mut(worker.url())
             .filter(|file| file.pushed_by(worker));
-        for sample in file.into_iter().flat_map(|file| &mut file.samples) {
-            sample.prefill_pending_tokens = None;
+        for row in file.into_iter().flat_map(|file| &mut file.report.loads) {
+            row.prefill_pending = row.prefill_pending.filter(|&(.., at)| at > last);
         }
     }
 
@@ -2027,7 +2017,9 @@ impl<G: Generation> WorkerMonitor<G> {
             let keep_excluded = slot.is_some() && sample.excluded.is_some_and(|(v, _)| v > version);
             if !keep_excluded && !sample.keeps_rank(version, newer) {
                 if let Some(i) = slot {
-                    let polled_row = &load.loads[i];
+                    let polled_row = &mut load.loads[i];
+                    // Pushed at each change and in no answer: it stands while its stream is up.
+                    polled_row.prefill_pending = row.prefill_pending;
                     row.clone_from(polled_row);
                     let at = *row.sampled_at.get_or_insert(received);
                     let pushed_width =
@@ -2038,10 +2030,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         };
                     let verification = sample.verification.on_poll(polled_verified_width);
                     let asked = sample.same_version_poll(version, asked);
-                    // Pushed at each change and in no answer: it stands while its stream is up.
-                    let pending = sample.prefill_pending_tokens;
                     *sample = RankSample::polled((at, asked), version, pushed_width, verification);
-                    sample.prefill_pending_tokens = pending;
                     return true;
                 }
                 if !newer && !leaving {
@@ -2316,8 +2305,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 let load = Arc::new(load);
                 let mut report =
                     LoadOutcome::report_with_observe(Arc::clone(&load), &merge.placeholder_observe)
-                        .with_push_report(merge.revision, merge.freshness, merge.report_fresh)
-                        .with_prefill_pending(merge.prefill_pending_tokens);
+                        .with_push_report(merge.revision, merge.freshness, merge.report_fresh);
                 if merge.has_pushed {
                     report = report.with_pushed();
                 }
@@ -2524,6 +2512,7 @@ impl<G: Generation> WorkerMonitor<G> {
                         }
                         has_pushed =
                             file.is_some() && (merged.pushed > 0 || pushed_count || file_floored);
+                        has_pushed |= load.loads[0].prefill_pending.is_some();
                     }
                 }
             }
@@ -2558,10 +2547,6 @@ impl<G: Generation> WorkerMonitor<G> {
                 transient_window,
                 has_pushed,
                 placeholder_observe: std::mem::take(&mut merged.placeholder_observe),
-                prefill_pending_tokens: file
-                    .as_deref()
-                    .zip(response.as_ref())
-                    .and_then(|(file, load)| file.prefill_pending_tokens(load)),
             });
             let Some(load) = response.as_ref().filter(|load| !load.loads.is_empty()) else {
                 if let Some(classic) = &self.classic {

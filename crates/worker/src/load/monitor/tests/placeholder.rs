@@ -1,18 +1,12 @@
 use super::*;
-use crate::{kv_events::PushedLoadSink, load::state::LoadUpdate, test_support::no_health_check};
+use crate::{
+    load::{scored::ScoredSummary, state::LoadUpdate},
+    test_support::no_health_check,
+};
 
 fn worker_with_mode(url: &str, model: &str, mode: ConnectionMode) -> Arc<dyn Worker> {
-    worker_of_type(WorkerType::Regular, url, model, mode)
-}
-
-fn worker_of_type(
-    worker_type: WorkerType,
-    url: &str,
-    model: &str,
-    mode: ConnectionMode,
-) -> Arc<dyn Worker> {
     let worker = BasicWorkerBuilder::new(url)
-        .worker_type(worker_type)
+        .worker_type(WorkerType::Regular)
         .connection_mode(mode)
         .model(ModelCard::new(model))
         .health_config(no_health_check())
@@ -1745,77 +1739,149 @@ async fn an_estimate_of_no_waiting_tokens_does_not_say_when_it_was_observed() {
     assert_eq!(leads, [margin, 0, margin, 0]);
 }
 
-#[tokio::test]
-async fn a_row_states_the_prefill_pending_of_a_rank_stated_alone() {
-    let (registry, monitor) = build_monitor();
-    let record = |ranks, tokens| common::EngineLoad {
+fn unread_record(tokens: Option<u32>) -> common::EngineLoad {
+    common::EngineLoad {
         running_requests: 3,
         dp_rank_count: Some(1),
-        dp_rank_mask: ranks,
+        dp_rank_mask: Some(0b1),
         prefill_pending_tokens: tokens,
         ..Default::default()
+    }
+}
+
+/// The unread prompt tokens of `worker`'s scored row, and how long after its sample they were read.
+fn unread_of(monitor: &WorkerMonitor, worker: &Arc<dyn Worker>) -> Option<(u32, u8)> {
+    let snap = monitor.load_snapshot();
+    let row = snap.scored_row_for(worker.as_ref()).expect("a scored row");
+    let ScoredSummary {
+        unread,
+        unread_lead,
+        ..
+    } = row.summary;
+    unread.map(|more| (more.get() - 1, unread_lead))
+}
+
+/// A complete answer of one rank, sampled when it was asked.
+fn one_rank_poll(asked: Instant) -> WorkerLoadResponse {
+    WorkerLoadResponse {
+        dp_rank_count: 1,
+        sampled_at: Some(asked),
+        loads: vec![SchedulerLoadSnapshot::default()],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_row_states_the_unread_prompts_of_a_rank_stated_alone() {
+    let (registry, monitor) = build_monitor();
+    let masked = |ranks, tokens| common::EngineLoad {
+        dp_rank_mask: ranks,
+        ..unread_record(Some(tokens))
     };
-    let (one, two) = (Some(0b1), Some(0b11));
+    let alone = |tokens| (0, unread_record(tokens));
     type Case = (Vec<(i32, common::EngineLoad)>, Option<u32>);
-    let cases: [Case; 9] = [
-        (vec![(0, record(one, Some(9_000)))], Some(9_000)),
-        (vec![(0, record(one, Some(0)))], Some(0)),
-        (vec![(0, record(one, Some(u32::MAX)))], Some(u32::MAX - 1)),
-        (vec![(0, record(one, None))], None),
+    let cases: [Case; 8] = [
+        (vec![alone(Some(9_000))], Some(9_000)),
+        (vec![alone(Some(0))], Some(0)),
+        (vec![alone(Some(u32::MAX))], Some(u32::MAX - 1)),
+        (vec![alone(None)], None),
         // The servicer counts over all its ranks.
-        (vec![(0, record(two, Some(9_000)))], None),
-        (vec![(0, record(None, Some(9_000)))], None),
+        (vec![(0, masked(Some(0b11), 9_000))], None),
+        (vec![(0, masked(None, 9_000))], None),
         (
-            vec![
-                (0, record(one, Some(9_000))),
-                (1, record(Some(0b10), Some(9_000))),
-            ],
+            vec![alone(Some(9_000)), (1, masked(Some(0b10), 9_000))],
             Some(9_000),
         ),
-        (
-            vec![(0, record(one, Some(9_000))), (0, record(one, None))],
-            None,
-        ),
-        // Of a prefill worker.
-        (vec![(0, record(one, Some(9_000)))], None),
+        (vec![alone(Some(9_000)), alone(None)], None),
     ];
     let t0 = Instant::now();
     for (i, (pushes, stated)) in cases.into_iter().enumerate() {
-        let url = format!("grpc://pending-{i}.invalid:50051");
-        let kind = [WorkerType::Regular, WorkerType::Prefill][usize::from(i == 8)];
-        let worker = worker_of_type(kind, &url, "llama-3", ConnectionMode::Grpc);
+        let url = format!("grpc://unread-{i}.invalid:50051");
+        let worker = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
         registry.register(Arc::clone(&worker)).expect("register");
         for (at, (rank, record)) in (0..).zip(&pushes) {
             monitor.apply_pushed_load(&worker, *rank, record, t0 + Duration::from_millis(at));
         }
         monitor.flush_pushed();
-        let pending = || {
-            let snap = monitor.load_snapshot();
-            let row = snap.scored_row_for(worker.as_ref()).expect("a scored row");
-            let more = row.summary.prefill_pending_plus_one;
-            more.map(|more| more.get() - 1)
-        };
-        assert_eq!(pending(), stated, "case {i}: {pushes:?}");
+        let unread = unread_of(&monitor, &worker).map(|(tokens, _)| tokens);
+        assert_eq!(unread, stated, "case {i}: {pushes:?}");
+    }
+}
 
-        let poll = |asked| {
-            let answer = WorkerLoadResponse {
-                dp_rank_count: 1,
-                loads: vec![SchedulerLoadSnapshot::default()],
-                ..Default::default()
-            };
-            publish_poll_at(&monitor, &worker, asked, answer);
-        };
-        if i == 0 {
-            let asked = t0 + Duration::from_millis(5);
-            let next = record(one, Some(5_000));
-            monitor.apply_pushed_load(&worker, 0, &next, asked + Duration::from_millis(5));
-            poll(asked);
-            assert_eq!(pending(), Some(5_000), "pushed behind the poll's ask");
-            poll(asked + Duration::from_millis(20));
-            assert_eq!(pending(), Some(5_000), "no push says that it changed");
-            PushedLoadSink::stream_ended(monitor.as_ref(), &worker);
-            poll(asked + Duration::from_millis(30));
-            assert_eq!(pending(), None, "its stream is down");
-        }
+#[tokio::test]
+async fn unread_prompts_stand_across_polls_until_the_stream_that_stated_them_ends() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://unread-stands.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+    let first = Instant::now();
+    let [polled, second] = [5, 10].map(|ms| first + Duration::from_millis(ms));
+    let poll = |asked| publish_poll_at(&monitor, &worker, asked, one_rank_poll(asked));
+    let tokens = || unread_of(&monitor, &worker).map(|(tokens, _)| tokens);
+
+    monitor.apply_pushed_load(&worker, 0, &unread_record(Some(9_000)), first);
+    monitor.flush_pushed();
+    monitor.apply_pushed_load(&worker, 0, &unread_record(Some(5_000)), second);
+    poll(polled);
+    assert_eq!(tokens(), Some(5_000), "pushed behind the poll's ask");
+    poll(second + Duration::from_millis(20));
+    assert_eq!(
+        unread_of(&monitor, &worker),
+        Some((5_000, 0)),
+        "no push says that it changed, and the poll's sample is the later one"
+    );
+    monitor.end_pushed_stream(&worker, first);
+    poll(second + Duration::from_millis(40));
+    assert_eq!(tokens(), Some(5_000), "a later stream stated it");
+    monitor.end_pushed_stream(&worker, second);
+    poll(second + Duration::from_millis(60));
+    assert_eq!(tokens(), None, "its own stream ended");
+}
+
+#[tokio::test]
+async fn a_replayed_push_does_not_bring_back_the_unread_prompts_of_an_ended_stream() {
+    let (registry, monitor) = build_monitor();
+    let worker = worker_with_mode(
+        "grpc://unread-replay.invalid:50051",
+        "llama-3",
+        ConnectionMode::Grpc,
+    );
+    registry.register(Arc::clone(&worker)).expect("register");
+    let asked = Instant::now() + Duration::from_secs(1);
+    let received = asked + Duration::from_millis(5);
+    monitor.apply_pushed_load(&worker, 0, &unread_record(Some(9_000)), received);
+    monitor.flush_pushed();
+    assert!(unread_of(&monitor, &worker).is_some());
+    // The poll was asked ahead of the push, so its answer publishes that push again.
+    monitor.end_pushed_stream(&worker, received);
+    publish_poll_at(&monitor, &worker, asked, one_rank_poll(asked));
+    assert_eq!(unread_of(&monitor, &worker), None);
+}
+
+#[tokio::test]
+async fn retiring_behind_an_eviction_withdraws_a_poll_that_kept_the_pushed_unread_prompts() {
+    let (registry, monitor) = build_monitor();
+    for (stated, withdrawn) in [(Some(9_000), true), (None, false)] {
+        let url = format!("grpc://unread-evicted-{withdrawn}.invalid:50051");
+        let worker = worker_with_mode(&url, "llama-3", ConnectionMode::Grpc);
+        registry.register(Arc::clone(&worker)).expect("register");
+        let pushed = Instant::now();
+        monitor.apply_pushed_load(&worker, 0, &unread_record(stated), pushed);
+        monitor.flush_pushed();
+        let asked = pushed + Duration::from_secs(1);
+        publish_poll_at(&monitor, &worker, asked, one_rank_poll(asked));
+        let kept = unread_of(&monitor, &worker).map(|(tokens, _)| tokens);
+        assert_eq!(kept, stated);
+
+        worker.set_status(WorkerStatus::NotReady);
+        monitor.evict_worker_loads(&worker);
+        worker.set_status(WorkerStatus::Ready);
+        monitor.flush_pending_evictions();
+        monitor.retire_pushed_loads(&worker);
+        let gone = monitor.load_snapshot().sample_for(&worker).is_none();
+        assert_eq!(gone, withdrawn, "{stated:?}");
     }
 }

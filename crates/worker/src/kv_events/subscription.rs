@@ -86,9 +86,9 @@ pub trait PushedLoadSink: Send + Sync {
     /// attestations when the load stream connects; one that drops them does nothing.
     fn stream_connected(&self, worker: &Arc<dyn Worker>);
 
-    /// No stream of `worker` is up: its last one ended, or the next one is about to be opened. A sink
+    /// A stream of `worker` ended, whatever ended it; its last record was received at `last`. A sink
     /// that forwards records to a monitor calls [`WorkerMonitor::end_pushed_stream`] here.
-    fn stream_ended(&self, _worker: &Arc<dyn Worker>) {}
+    fn stream_ended(&self, _worker: &Arc<dyn Worker>, _last: Instant) {}
 
     /// A reconcile or an add found that the registered worker needs no stream (whether it had one or
     /// not), or the host refused the carrier's stream with terminal
@@ -129,8 +129,8 @@ impl<G: Generation> PushedLoadSink for WorkerMonitor<G> {
         self.reset_pushed_verification(worker);
     }
 
-    fn stream_ended(&self, worker: &Arc<dyn Worker>) {
-        self.end_pushed_stream(worker);
+    fn stream_ended(&self, worker: &Arc<dyn Worker>, last: Instant) {
+        self.end_pushed_stream(worker, last);
     }
 
     fn stream_retired(&self, worker: &Arc<dyn Worker>) {
@@ -964,23 +964,11 @@ impl Rounds {
         }
     }
 
-    fn stream_down<S: KvEventSink<Batch = KvEventBatch> + 'static>(
-        sub: &WorkerSubscription<'_, S>,
-    ) {
-        if let Some(sink) = sub.load_sink.and_then(Weak::upgrade) {
-            for member in sub.roster.load().all() {
-                sink.stream_ended(member);
-            }
-        }
-    }
-
     async fn subscription_round<S: KvEventSink<Batch = KvEventBatch> + 'static>(
         sub: &WorkerSubscription<'_, S>,
         backoff: &mut Backoff,
         shutdown_rx: &mut oneshot::Receiver<()>,
     ) -> Round {
-        // The stream before can have ended without a word: its subscription was replaced or dropped.
-        Self::stream_down(sub);
         let worker_url = sub.worker_url;
         let connected = tokio::select! {
             biased;
@@ -1137,7 +1125,6 @@ impl Rounds {
             Drained::Ended { result, applied } => (result, applied),
             Drained::Shutdown => return Round::Shutdown,
         };
-        Self::stream_down(sub);
         if applied && !matches!(&result, StreamResult::MalformedSnapshot(_)) {
             backoff.reset();
         }
@@ -1301,8 +1288,17 @@ impl Rounds {
         // Direct-ZMQ load streams replay cached samples on reopen, defeating liveness vetoes.
         let silence_timeout = (*sub.worker.connection_mode() == ConnectionMode::Grpc)
             .then_some(STREAM_SILENCE_TIMEOUT);
-        let on_load =
-            |b: &KvEventBatch, l: &EngineLoad, r, s| Self::forward_record(sub, b, l, r, s);
+        // Dropped at every end of the stream, a stop's too, and it keeps the roster that a stop empties.
+        let mut last = scopeguard::guard(None, |last: Option<(Arc<EngineRoster>, Instant)>| {
+            let sink = sub.load_sink.and_then(Weak::upgrade);
+            if let (Some(sink), Some((roster, at))) = (sink, last) {
+                roster.all().iter().for_each(|w| sink.stream_ended(w, at));
+            }
+        });
+        let on_load = |b: &KvEventBatch, l: &EngineLoad, r, s| {
+            *last = Some((sub.roster.load_full(), r));
+            Self::forward_record(sub, b, l, r, s);
+        };
         let result = match sub.role {
             Role::Index { sink, id } => {
                 let on_batch = |rank: u16, batch: &KvEventBatch| {
@@ -1614,6 +1610,7 @@ mod tests {
     mod fallback_tests;
     mod offload_tests;
     mod silence_tests;
+    mod stream_end_tests;
 
     use std::sync::Mutex;
 
@@ -2933,7 +2930,7 @@ mod tests {
 
             fn stream_connected(&self, _: &Arc<dyn Worker>) {}
 
-            fn stream_ended(&self, _: &Arc<dyn Worker>) {
+            fn stream_ended(&self, _: &Arc<dyn Worker>, _: Instant) {
                 self.0.lock().unwrap().push((-1, 0));
             }
         }
@@ -3007,7 +3004,7 @@ mod tests {
                 "admit 7 rank 0 seq 8",
             ]
         );
-        assert_eq!(*loads.0.lock().unwrap(), vec![(-1, 0), (0, 4), (-1, 0)]);
+        assert_eq!(*loads.0.lock().unwrap(), vec![(0, 4), (-1, 0)]);
         let totals = worker.runtime_state().unwrap().kv_event_totals().unwrap();
         assert_eq!(totals.batches[KvBatchDisposition::LoadOnly as usize], 1);
         let abandoned_slot = KV_RESYNC_REASONS

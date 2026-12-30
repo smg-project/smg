@@ -207,10 +207,13 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 - A gRPC worker's report can also state the prompt tokens of every request that has no output yet, from all its clients.
   An engine's queue leaves out the prompts that it is reading; this figure does not.
 
-- For a `single` worker of one rank that states it, the work is the largest of three: those tokens, the queue's, and the sends since the report.
-  They overlap, so they are not added.
+- For a `single` worker of one rank that states it, the work is those tokens and the sends since they were counted, or the queue's tokens if they are more.
 
-- Such a worker beside one that does not state it: the silent one is taken to hold as much as the least busy worker that does.
+- A send made between the engine's sample and that count is in it already: it adds only what those tokens are too few to hold.
+  A worker that holds sends on both sides of the count adds them all.
+
+- Workers are compared by it only if each one with a report states it: in a pass over the whole pool each `single` worker, in a draw each worker drawn.
+  Otherwise all of them are priced as if none stated it.
 
 - To that work each running request adds a quarter of `mean_prefill_tokens`, and so does each of this gateway's that neither the report nor those sends hold.
 
@@ -235,7 +238,7 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 Other roles without a live rate drain at the eligible compared peers' mean rate, falling back to `default_throughput` when none reports one.
 On `single` workers, each reported running request, and each in-flight request when unreported beside reporting peers, counts at a quarter of `mean_prefill_tokens`.
 Queued requests of unknown size, unsized sends and the other roles count all of `mean_prefill_tokens`.
-So do unaccounted in-flight requests at a worker that does not state its unread prompts.
+So do unaccounted in-flight requests where the workers are not compared by their unread prompts.
 
 When active KV pricing is enabled for a decode pool, unaccounted decode requests count at the compared decoders' mean active KV per request, floored at `mean_prefill_tokens`.
 That mean uses only clean samples (`local <= reported`) when any exist, and falls back to `reported.max(local)` across reporting decoders otherwise.

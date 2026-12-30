@@ -544,6 +544,7 @@ fn apply_scored_row(scored: &ScoredRow, sampled_at_micros: u64, row: &mut Candid
     ));
     row.load_sampled_at_micros = sampled_at_micros;
     row.load_publication = scored.publication.get();
+    row.unread_lead = scored.summary.unread_lead;
 }
 
 #[inline(always)]
@@ -561,6 +562,7 @@ fn apply_scored_row_regular<const STAMPS: bool>(
     row.load = Some(load_row_regular(&scored.summary, report_age_ms));
     row.load_sampled_at_micros = sampled_at_micros;
     row.load_publication = scored.publication.get();
+    row.unread_lead = scored.summary.unread_lead;
 }
 
 /// `worker`'s scored row. The running window its snapshot keeps, scored or not, goes into `row`.
@@ -700,6 +702,8 @@ struct Reported {
     since_micros: u64,
     rows: Box<[Candidate]>,
     all: bool,
+    /// A `single` worker's report leaves its unread prompts out, so no whole pass compares by them.
+    silent: bool,
     cells: SignalCells,
     /// The number these rows are known by ([`serial`]): what a thread's
     /// rows name them by where they were copied from them ([`Standing`]).
@@ -1612,6 +1616,11 @@ impl PoolRecords {
                     row
                 }));
             }
+            if reported.silent {
+                rows.iter_mut()
+                    .filter_map(|row| row.load.as_mut())
+                    .for_each(|load| load.unread = None);
+            }
         }
     }
 
@@ -1719,6 +1728,7 @@ impl PoolRecords {
             return None;
         }
         let mut all = true;
+        let mut silent = false;
         let scored_table = loads.scored_rows();
         let rows = self
             .fixed
@@ -1745,6 +1755,8 @@ impl PoolRecords {
                 } else {
                     all = false;
                 }
+                let leaves_out = |load: LoadRow| load.unread.is_none();
+                silent |= row.role == Role::Single && row.load.is_some_and(leaves_out);
                 row
             })
             .collect();
@@ -1757,6 +1769,7 @@ impl PoolRecords {
             since_micros: live.now_micros,
             rows,
             all,
+            silent,
             cells,
             serial: serial(),
         });

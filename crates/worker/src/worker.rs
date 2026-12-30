@@ -2021,6 +2021,11 @@ pub struct SchedulerLoadSnapshot {
     #[serde(skip)]
     #[schemars(skip)]
     pub verdict_excluded: bool,
+    /// Pushed by a servicer of this rank alone, as it counts over all its ranks: the prompt tokens
+    /// without an output yet, when it counted them, and when its record came. Not serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub prefill_pending: Option<(u32, std::time::Instant, std::time::Instant)>,
 }
 
 impl SchedulerLoadSnapshot {
@@ -3201,11 +3206,11 @@ mod load_snapshot_tests {
     /// report's publish copies each of its entries, so a field the entry
     /// gains is a cost of each, on the path with Grand Central and on the
     /// one without: the pin is exact. The entry's own sample instant is two
-    /// words of it.
+    /// words of it, and the count of unread prompts with its instants five.
     #[test]
     fn a_load_entry_takes_the_pinned_bytes() {
         assert_eq!(size_of::<Option<std::time::Instant>>(), 16);
-        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 384);
+        assert_eq!(size_of::<SchedulerLoadSnapshot>(), 424);
     }
 
     /// A count the entry keeps from an older record is offered where the

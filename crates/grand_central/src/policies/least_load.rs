@@ -112,18 +112,9 @@ struct Walked {
     places: Option<[u32; LISTED]>,
     sum: f32,
     stated: u32,
-    /// The least unread text that a `single` row states, plus one.
-    least_unread: Option<std::num::NonZeroU32>,
-    silent: bool,
 }
 
 impl Walked {
-    #[inline(always)]
-    fn unread_of_silent(&self) -> Option<u32> {
-        let least = self.least_unread.filter(|_| self.silent)?;
-        Some(least.get() - 1).filter(|tokens| *tokens > 0)
-    }
-
     /// Same sum and fold order as [`LeastLoad::mean_rate`], so the two give one number.
     #[inline(always)]
     fn mean(&self, fallback: f32) -> f32 {
@@ -246,6 +237,7 @@ impl LeastLoad {
         sent: SentCredit,
         running_mean: f32,
         active: Option<(u32, u32)>,
+        unread: Option<u64>,
     ) -> f32 {
         if let Some((active, pool_mean)) = active {
             let work = self.decode_work(r, in_flight, sent, active);
@@ -253,18 +245,8 @@ impl LeastLoad {
         }
         let reported = u64::from(r.running) + u64::from(r.queued);
         let unaccounted = u64::from(in_flight).saturating_sub(reported + u64::from(sent.requests));
-        if let Some(more) = r.prefill_pending_plus_one {
-            // One request can stand in all three: what has no output yet, what the engine queues (a
-            // request it put back has output), and what was sent since the engine's older sample.
-            // The largest counts none twice.
-            let mean = u64::from(self.mean_prefill_tokens);
-            let queue = match r.waiting_uncached_tokens {
-                0 => u64::from(r.queued) * mean,
-                tokens => u64::from(tokens),
-            };
-            let since = sent.tokens + u64::from(sent.unsized_requests) * mean;
-            let text = u64::from(more.get() - 1).max(queue).max(since);
-            return text as f32 + (unaccounted + u64::from(r.running)) as f32 * running_mean;
+        if let Some(unread) = unread {
+            return unread as f32 + (unaccounted + u64::from(r.running)) as f32 * running_mean;
         }
         let mean_reqs = unaccounted + u64::from(sent.unsized_requests);
         let (mean_reqs, exact_tokens) = if r.waiting_uncached_tokens > 0 {
@@ -285,18 +267,33 @@ impl LeastLoad {
         owed / drain + self.kv_term(r)
     }
 
-    /// A `single` worker that does not state its unread text is taken to hold as much as the least
-    /// busy one that does.
-    #[cold]
-    #[inline(never)]
-    fn cost_silent(&self, candidates: &[Candidate], rows: &[u32], out: &mut [f32], least: u32) {
-        for (slot, &i) in out.iter_mut().zip(rows) {
-            let c = &candidates[i as usize];
-            let silent = |r: &LoadRow| r.prefill_pending_plus_one.is_none();
-            if c.role == Role::Single && c.load.as_ref().is_some_and(silent) {
-                *slot += least as f32 / self.default_throughput;
+    /// The prompt tokens that a `single` worker has still to read: the stated ones and the sends
+    /// that these do not hold, or its queue if that is more (a request put back has had output).
+    #[inline(always)]
+    fn unread(
+        &self,
+        (c, r): (&Candidate, &LoadRow),
+        entry: Option<(&RankCredit, u64)>,
+        sent: SentCredit,
+    ) -> Option<u64> {
+        let stated = u64::from(r.unread?.get() - 1);
+        let mean = u64::from(self.mean_prefill_tokens);
+        let sends = sent.tokens + u64::from(sent.unsized_requests) * mean;
+        let mut later = sends;
+        if let Some((since, at)) = entry.filter(|_| stated > 0 && sends > 0) {
+            let counted_at = c.load_sampled_at_micros + (u64::from(c.unread_lead) << 12);
+            let delay = self.sent.report_delay_micros;
+            let read_at = counted_at.saturating_sub(delay).max(at);
+            // A row with sends on both sides of the count adds them all: one may count twice, none hides.
+            if since.reaches(read_at) && !since.holds_behind(read_at) {
+                later = 0;
             }
         }
+        let queue = match r.waiting_uncached_tokens {
+            0 => u64::from(r.queued) * mean,
+            tokens => u64::from(tokens),
+        };
+        Some((stated.max(sends.saturating_sub(later)) + later).max(queue))
     }
 
     #[cold]
@@ -417,7 +414,8 @@ impl LeastLoad {
         } else {
             SentCredit::default()
         };
-        Ok(self.owed_row(r, facts.in_flight(c), sent, mean, active))
+        let unread = self.unread((c, r), entry, sent);
+        Ok(self.owed_row(r, facts.in_flight(c), sent, mean, active, unread))
     }
 
     #[cold]
@@ -450,7 +448,8 @@ impl LeastLoad {
             ..*r
         };
         let mean = self.mean_prefill_tokens as f32 * Self::running_work_share(c.role);
-        Some(self.owed_row(&less, in_flight, sent, mean, None))
+        let unread = self.unread((c, r), Some((since, at)), sent);
+        Some(self.owed_row(&less, in_flight, sent, mean, None, unread))
     }
 
     #[inline(never)]
@@ -475,21 +474,15 @@ impl LeastLoad {
         let mixed =
             (!SUMS || rows.len() > 2) && kv.is_some_and(|v| !v.covered && !v.pages.is_empty());
         let mut deferred = None;
+        let mut stating = 0;
         for (at, (slot, &i)) in out.iter_mut().zip(rows).enumerate() {
             let c = &candidates[i as usize];
             *slot = match c.load.as_ref() {
                 // Neither the KV view nor a rate has a say here.
                 Some(report) if c.role == Role::Single => {
-                    match (report.prefill_pending_plus_one, walked.least_unread) {
-                        (None, _) => walked.silent = true,
-                        (more, least) if least.is_none() || more < least => {
-                            walked.least_unread = more;
-                        }
-                        _ => {}
-                    }
-                    let owed = self
-                        .owed_for(facts, (c, report), sends.entry(c), single_mean, None)
-                        .unwrap_or_else(|owed| owed);
+                    stating += usize::from(report.unread.is_some());
+                    let (Ok(owed) | Err(owed)) =
+                        self.owed_for(facts, (c, report), sends.entry(c), single_mean, None);
                     self.wait_of(report, owed, self.default_throughput)
                 }
                 Some(report) => 'row: {
@@ -574,6 +567,18 @@ impl LeastLoad {
                     PENDING
                 }
             };
+        }
+        // Rows are compared by their unread prompts only if every one with a report states them.
+        if stating > 0 && stating + walked.pending < rows.len() {
+            for (slot, &i) in out.iter_mut().zip(rows) {
+                let c = &candidates[i as usize];
+                if let Some(mut report) = c.load.filter(|r| r.unread.is_some()) {
+                    report.unread = None;
+                    let (Ok(owed) | Err(owed)) =
+                        self.owed_for(facts, (c, &report), sends.entry(c), single_mean, None);
+                    *slot = self.wait_of(&report, owed, self.default_throughput);
+                }
+            }
         }
         if let Some(mut waits) = deferred {
             #[cfg(feature = "in-process")]
@@ -771,9 +776,6 @@ impl LeastLoad {
                 }
             }
         }
-        if let Some(least) = walked.unread_of_silent() {
-            self.cost_silent(candidates, rows, out, least);
-        }
         if walked.pending > 0 {
             let fleet_has_loads = walked.pending < out.len().min(rows.len());
             let rate = if fleet_has_loads {
@@ -873,10 +875,7 @@ impl Scorer for LeastLoad {
                         o1,
                     );
                 }
-                (Some(r0), Some(r1))
-                    if r0.prefill_pending_plus_one.is_some()
-                        == r1.prefill_pending_plus_one.is_some() =>
-                {
+                (Some(r0), Some(r1)) if r0.unread.is_some() == r1.unread.is_some() => {
                     return if self.sent.limited() {
                         let pass = self.sent.pass(facts);
                         let sends = pass.rows();
@@ -910,16 +909,11 @@ impl Scorer for LeastLoad {
             .is_some_and(|v| v.pool_rows as usize != kept.len());
         #[cfg(not(feature = "in-process"))]
         let scoped = false;
-        let (mut stating, mut silent) = (false, false);
         for &i in asked {
             let row = &candidates[i as usize];
             let Some(report) = row.load.as_ref() else {
                 return (TieBand::NORMALIZED, ScoreFront::Whole);
             };
-            if row.role == Role::Single {
-                let states = report.prefill_pending_plus_one.is_some();
-                (stating, silent) = (stating | states, silent | !states);
-            }
             if row.role == Role::Decode && row.decode_slot.is_some() {
                 if mixed {
                     return (TieBand::NORMALIZED, ScoreFront::Whole);
@@ -932,10 +926,6 @@ impl Scorer for LeastLoad {
                     return (TieBand::NORMALIZED, ScoreFront::Whole);
                 }
             }
-        }
-        // What a silent row costs beside a stating one hangs on every row that is compared.
-        if stating && silent && asked.len() < kept.len() {
-            return (TieBand::NORMALIZED, ScoreFront::Whole);
         }
         #[cfg(feature = "in-process")]
         if scoped && asked.len() == kept.len() {

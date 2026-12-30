@@ -135,6 +135,7 @@ pub fn candidate() -> &'static [&'static str] {
             load_sampled_at_micros,
             decode_slot,
             load_publication,
+            unread_lead,
             running_window,
             session_hit,
             session_in_flight,
@@ -228,7 +229,7 @@ pub fn load_row() -> &'static [&'static str] {
             max_running,
             queue_complete,
             lone_estimate_lead_ms,
-            prefill_pending_plus_one,
+            unread,
         }
     )
 }

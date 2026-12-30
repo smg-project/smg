@@ -35,7 +35,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "resident_counted",
                 "queue_complete",
                 "lone_estimate_lead_ms",
-                "prefill_pending_plus_one",
+                "unread",
             ],
             wire_only: &[],
             wire: &[
@@ -77,6 +77,7 @@ fn proto_mirrors() -> Vec<ProtoMirror> {
                 "decode_slot",
                 "load_publication",
                 "running_window",
+                "unread_lead",
             ],
             wire_only: affinity_record(),
             wire: &[

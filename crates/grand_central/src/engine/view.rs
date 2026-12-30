@@ -408,7 +408,7 @@ pub struct LoadRow {
     pub(crate) lone_estimate_lead_ms: u8,
     /// One more than the tokens a `single` worker still has to read for all its clients: whole
     /// prompts, their cached part too (host-only). `None` where no report states them.
-    pub(crate) prefill_pending_plus_one: Option<std::num::NonZeroU32>,
+    pub(crate) unread: Option<std::num::NonZeroU32>,
 }
 
 impl LoadRow {
@@ -884,7 +884,7 @@ impl AffinityHolder {
 }
 
 /// One candidate row: a worker, or one DP rank of a data-parallel worker:
-/// what every decision reads. Its fields take 127 bytes, and the row is
+/// what every decision reads. Its fields take 128 bytes, and the row is
 /// aligned to a 64-byte cache line: 128 bytes in memory, every row on a
 /// line's start.
 ///
@@ -962,6 +962,9 @@ pub struct Candidate {
     pub(crate) decode_slot: Option<std::num::NonZeroU32>,
     /// Publication number of `load` in the worker snapshot; zero for none.
     pub(crate) load_publication: u64,
+    /// How long after `load`'s sample its unread prompts were counted, in steps of 4,096
+    /// microseconds, rounded down (host-only).
+    pub(crate) unread_lead: u8,
     /// The session key of the request is pinned to this worker. A host
     /// writes it into a row it copies for the decision.
     pub session_hit: bool,

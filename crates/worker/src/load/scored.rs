@@ -160,9 +160,11 @@ pub struct ScoredSummary {
     /// How long after the sample instant a placeholder of a worker's only rank was observed, in
     /// milliseconds, if it holds waiting tokens and no count of requests; 0 for any other report.
     pub lone_estimate_lead_ms: u8,
-    /// One more than the prompt tokens of every request at a regular worker that has no output yet,
-    /// from all its clients. `None` where its one rank's servicer does not state that rank alone.
-    pub prefill_pending_plus_one: Option<NonZeroU32>,
+    /// One more than the prompt tokens of every request that has no output yet, from all clients of
+    /// the worker. `None` where its one rank's servicer does not state that rank alone.
+    pub unread: Option<NonZeroU32>,
+    /// How long after the sample they were counted, in whole steps of 4,096 microseconds up to 255.
+    pub unread_lead: u8,
 }
 
 impl ScoredSummary {
@@ -251,6 +253,13 @@ impl ScoredSummary {
             0
         };
         let ranks = counted.max(1) as f64;
+        let pending = match report.loads.as_slice() {
+            [rank] if counted == 1 => rank.prefill_pending,
+            _ => None,
+        };
+        let from = oldest.unwrap_or(sampled_at);
+        let read_at = pending.map_or(from, |(_, at, _)| at);
+        let lead = read_at.saturating_duration_since(from).as_micros();
         let summary = Self {
             running: narrow(running),
             queued: narrow(queued),
@@ -266,7 +275,8 @@ impl ScoredSummary {
             resident_counted: resident.is_some(),
             source: report.source,
             lone_estimate_lead_ms: 0,
-            prefill_pending_plus_one: None,
+            unread: pending.map(|(tokens, ..)| NonZeroU32::MIN.saturating_add(tokens)),
+            unread_lead: (lead >> 12).min(255) as u8,
         };
         (summary, oldest.unwrap_or(sampled_at))
     }

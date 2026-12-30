@@ -919,13 +919,16 @@ async fn equal_age_buffered_burst_reports_carry_distinct_revisions() {
 }
 
 #[test]
-fn both_writers_of_a_row_hand_on_what_its_worker_has_still_to_read() {
+fn both_writers_of_a_single_row_hand_on_its_unread_prompts() {
     let mut summary = ScoredSummary::default();
     for stated in [None, NonZeroU32::new(1), NonZeroU32::new(9_001)] {
-        summary.prefill_pending_plus_one = stated;
-        let row = load_row_of(&summary, Role::Single, SignalSource::Events);
-        assert_eq!(row.prefill_pending_plus_one, stated);
-        let row = load_row_regular(&summary, 0);
-        assert_eq!(row.prefill_pending_plus_one, stated);
+        summary.unread = stated;
+        let row = |role| load_row_of(&summary, role, SignalSource::Events).unread;
+        assert_eq!(row(Role::Single), stated);
+        assert_eq!(load_row_regular(&summary, 0).unread, stated);
+        assert_eq!(
+            [Role::Prefill, Role::Decode, Role::Encode].map(row),
+            [None; 3]
+        );
     }
 }

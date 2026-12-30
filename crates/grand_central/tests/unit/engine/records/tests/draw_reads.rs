@@ -320,7 +320,7 @@ async fn least_load_goes_past_a_worker_that_still_reads_another_gateways_prompt(
     ));
     let workers = fleet(3);
     let (spec, clock) = (applied("least_load"), DecisionClock::new());
-    for (round, reads) in [0, 1, 2].into_iter().enumerate() {
+    for (round, free) in [0, 1, 2].into_iter().enumerate() {
         let received = Instant::now() + Duration::from_millis(round as u64);
         for (at, worker) in workers.iter().enumerate() {
             if round == 0 {
@@ -332,7 +332,7 @@ async fn least_load_goes_past_a_worker_that_still_reads_another_gateways_prompt(
                 waiting_uncached_tokens: Some(0),
                 dp_rank_count: Some(1),
                 dp_rank_mask: Some(0b1),
-                prefill_pending_tokens: Some(if at == reads { 0 } else { 20_000 }),
+                prefill_pending_tokens: Some(if at == free { 0 } else { 20_000 }),
                 ..EngineLoad::default()
             };
             monitor.apply_pushed_load(worker, 0, &record, received);
@@ -345,7 +345,93 @@ async fn least_load_goes_past_a_worker_that_still_reads_another_gateways_prompt(
             let mut facts = RequestFacts { seed, ..single() };
             let cx = Constraints::default();
             let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
-            assert_eq!(picked(&decision).0 as usize, reads, "seed {seed}");
+            assert_eq!(picked(&decision).0 as usize, free, "seed {seed}");
         }
     }
+}
+
+/// One report a worker, with the tokens it queues and, if it states them, its unread prompts.
+fn stating(workers: &[Option<(i32, Option<u32>)>]) -> Arc<LoadSnapshot> {
+    let now = Instant::now();
+    let report = |(at, stated): (usize, &Option<(i32, Option<u32>)>)| {
+        let (queued, unread) = (*stated)?;
+        let mut report = one_rank_load(queued, 0.1, 1_000.0);
+        report.sampled_at = Some(now);
+        report.loads[0].prefill_pending = unread.map(|tokens| (tokens, now, now));
+        Some((url(at), report))
+    };
+    let loads = workers.iter().enumerate().filter_map(report).collect();
+    LoadSnapshot::from_loads_for_test(loads)
+}
+
+/// Queues less than its peers, and reads more.
+const READS: Option<(i32, Option<u32>)> = Some((0, Some(20_000)));
+const FREE: Option<(i32, Option<u32>)> = Some((100, Some(0)));
+const SILENT: Option<(i32, Option<u32>)> = Some((300, None));
+
+#[test]
+fn a_whole_pass_compares_by_unread_prompts_only_if_the_pools_reports_all_state_them() {
+    let (spec, clock) = (applied("least_load"), DecisionClock::new());
+    let cases: [(&[_], usize); 6] = [
+        (&[READS, FREE, READS], 1),
+        (&[READS, FREE, SILENT], 0),
+        (&[SILENT, FREE, READS], 2),
+        // A worker without any report leaves nothing out.
+        (&[READS, FREE, None], 1),
+        (&[READS, FREE], 1),
+        (&[SILENT, FREE], 1),
+    ];
+    for (stated, best) in cases {
+        let workers = fleet(stated.len());
+        if stated.contains(&None) {
+            // Without a report it is priced beside its peers: hold it out of the pick.
+            workers[2].set_status(WorkerStatus::NotReady);
+        }
+        let pool = pool_records(&workers, &spec, &clock);
+        for conversions in 1..=2 {
+            let loads = stating(stated);
+            for seed in 1..=4 {
+                let live =
+                    Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+                let mut facts = RequestFacts { seed, ..single() };
+                let cx = Constraints::default();
+                let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+                assert_eq!(picked(&decision).0 as usize, best, "{stated:?}");
+            }
+            assert_eq!(pool.conversions(), conversions, "{stated:?}");
+        }
+    }
+}
+
+#[test]
+fn a_draw_of_two_compares_by_unread_prompts_if_both_workers_drawn_state_them() {
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let workers = fleet(16);
+    let stated: Vec<_> = (0..16).map(|at| [READS, FREE, SILENT][at % 3]).collect();
+    let loads = stating(&stated);
+    let pool = pool_records(&workers, &spec, &clock);
+    let mut drawn = [0; 2];
+    for converted in [false, true] {
+        for seed in 1..=200 {
+            let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+            let mut facts = RequestFacts { seed, ..single() };
+            let cx = Constraints::default();
+            let decision = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
+            let targets = decision.pick().expect("a pick").targets.as_slice();
+            let [best, other] = [0, 1].map(|at: usize| targets[at].position as usize % 3);
+            let silent = best == 2 || other == 2;
+            drawn[usize::from(silent)] += 1;
+            assert!(
+                if silent { best <= other } else { best >= other },
+                "seed {seed}"
+            );
+        }
+        if !converted {
+            assert_eq!(pool.conversions(), 0);
+            let live = Live::of_front(spec.engine(), &clock, Instant::now(), Some(&loads), None);
+            let _ = pool.write(&workers, &live, &mut Vec::new());
+            assert_eq!(pool.conversions(), 1);
+        }
+    }
+    assert!(drawn.iter().all(|pairs| *pairs > 50), "{drawn:?}");
 }

@@ -89,10 +89,6 @@ pub(super) struct ReadBaselines {
 pub(super) type PlaceholderObserve = (i32, Instant, bool);
 
 #[cfg_attr(test, derive(Clone, Debug))]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "read where it is published; a boxed report would allocate at each one"
-)]
 pub(super) enum LoadOutcome {
     Start,
     Report(Reading, ReadBaselines),
@@ -129,13 +125,6 @@ impl LoadOutcome {
             sample.revision = revision;
             sample.rank_fresh_at = rank_fresh_at;
             sample.update_retention(report_fresh_at);
-        }
-        self
-    }
-
-    pub(super) fn with_prefill_pending(mut self, tokens: Option<u32>) -> Self {
-        if let Self::Report(sample, _) = &mut self {
-            sample.prefill_pending_tokens = tokens;
         }
         self
     }
@@ -329,7 +318,6 @@ pub(super) struct Reading {
     unmeasured_decode: bool,
     overlap: Option<Arc<[OverlapRank]>>,
     lone_estimate_lead_ms: u8,
-    prefill_pending_tokens: Option<u32>,
     complete_at: Option<Instant>,
     complete_ranks: u32,
 }
@@ -450,7 +438,6 @@ impl Reading {
             unmeasured_decode: false,
             overlap,
             lone_estimate_lead_ms,
-            prefill_pending_tokens: None,
             complete_at,
             complete_ranks,
         }
@@ -662,9 +649,6 @@ impl LoadEntry {
         let publication = NonZeroU64::new(self.publication)?;
         let (mut summary, oldest) = ScoredSummary::from_report(&sample.load, sample.sampled_at);
         summary.lone_estimate_lead_ms = sample.lone_estimate_lead_ms;
-        summary.prefill_pending_plus_one = sample
-            .prefill_pending_tokens
-            .map(|tokens| NonZeroU32::MIN.saturating_add(tokens));
         #[cfg(any(test, feature = "test-util"))]
         let source_addr = if Weak::ptr_eq(&self.source, &LoadSnapshot::no_source()) {
             0
@@ -2622,6 +2606,7 @@ fn same_published_push(old: &Reading, new: &Reading) -> bool {
                         && o.sampled_at == n.sampled_at
                         && o.verdict_excluded == n.verdict_excluded
                         && o.is_placeholder == n.is_placeholder
+                        && o.prefill_pending == n.prefill_pending
                         && o.num_running_reqs == n.num_running_reqs
                         && o.num_waiting_reqs == n.num_waiting_reqs
                         && o.num_waiting_uncached_tokens == n.num_waiting_uncached_tokens
@@ -3066,7 +3051,6 @@ mod tests {
     #[test]
     fn a_starting_record_stands_until_its_engine_answers_or_it_leaves() {
         #[derive(Debug)]
-        #[expect(clippy::large_enum_variant, reason = "a few steps, each made once")]
         enum Then {
             Poll(LoadOutcome),
             StartsAgain,
