@@ -203,7 +203,7 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_cap() {
     let start = Instant::now();
     room.staffed(&room.loads(&[(0, 0)], start), start);
     let large = Part {
-        tokens: 1 << 30,
+        tokens: 1 << 29,
         uncached: 0,
         output: 0,
     };
@@ -219,7 +219,7 @@ fn an_arrival_puts_out_a_request_whose_size_dwarfs_the_cap() {
         .list_placed(&room.load_limits, listed, &target, Carried::default());
     assert!(listed.is_some(), "listed");
     room.admitted.swept(&room.clock, sent);
-    assert_eq!(room.first().0, weight * weight, "restated");
+    assert_eq!(room.first().0, weight * f64::from(large.tokens), "restated");
     assert_eq!(
         room.load_limits.put_out(0, None),
         Some(-50),
@@ -317,9 +317,9 @@ fn a_decode_over_what_a_count_holds_frees_what_it_counts() {
         );
         let listed = listed.expect("listed");
         let sent = start + Duration::from_secs(1);
-        room.send(&tally, 0, 1 << 31, sent);
-        load_limits.sent_listed(&listed, Side::Decode, Some((1 << 31, 0)));
-        assert_eq!(load_limits.frees(&listed, 1), [1, (1 << 31) - 1, 0]);
+        room.send(&tally, 0, 1 << 30, sent);
+        load_limits.sent_listed(&listed, Side::Decode, Some((1 << 30, 0)));
+        assert_eq!(load_limits.frees(&listed, 1), [1, (1 << 30) - 1, 0]);
         if restated {
             admitted.swept(&room.clock, sent);
         }

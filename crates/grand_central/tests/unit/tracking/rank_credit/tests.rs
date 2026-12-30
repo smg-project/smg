@@ -42,7 +42,7 @@ pub(crate) fn on_next_insert_unlock_pause(hook: impl FnOnce() + 'static) {
 }
 
 #[cfg(any(feature = "controller", feature = "in-process"))]
-pub(super) fn on_next_lock_lanes_pause(hook: impl FnOnce() + 'static) {
+pub(crate) fn on_next_lock_lanes_pause(hook: impl FnOnce() + 'static) {
     BEFORE_LOCK_LANES.with(|slot| slot.set(Some(Box::new(hook))));
 }
 
@@ -298,6 +298,7 @@ fn a_read_is_as_long_as_the_dispatches_it_counts_folded_or_not() {
             estimates: 0,
             sends: 2,
             unsized_sends: 0,
+            early: false,
         },
         ..Folds::default()
     };
@@ -372,8 +373,8 @@ fn a_stated_size_of_no_tokens_is_held_as_a_send_of_no_stated_size() {
 
 #[test]
 fn a_size_at_the_marks_bit_is_held_under_it_and_in_its_own_word() {
-    const MOST: u64 = (1 << 31) - 1;
-    for size in [1u32 << 31, u32::MAX] {
+    const MOST: u64 = (1 << 30) - 1;
+    for size in [1u32 << 30, 1 << 31, u32::MAX] {
         let row = RankCredit::default();
         row.record(1, SendSize::stated(size));
         assert_eq!(row.words_for_test(), (MOST, 1, 0, 0), "stated {size}");
@@ -823,7 +824,7 @@ fn a_row_whose_folds_hold_their_most_keeps_what_a_row_of_no_fold_keeps() {
 
 #[test]
 fn a_row_at_its_most_dispatches_of_the_largest_size_fills_no_word() {
-    const MOST: u64 = (1 << 31) - 1;
+    const MOST: u64 = (1 << 30) - 1;
     const FOLDED: u64 = 49_152;
     let row = RankCredit::default();
     let mut most = 0;
@@ -1089,7 +1090,7 @@ fn a_settle_at_the_far_bound_lets_go_in_one_exact_step_past_the_counts_width() {
     const UNSIZED_KEPT: u64 = 4_096;
     const WIDTH: u64 = 1 << REQUEST_BITS;
     // The largest size a dispatch is held at.
-    const MOST: u32 = (1 << 31) - 1;
+    const MOST: u32 = (1 << 30) - 1;
     let stay = (53_248, HELD, 4_096, 20_480);
     let worker = WorkerId(7);
     let discards = [65_535, WIDTH, 73_728, 147_456];
@@ -1361,44 +1362,47 @@ fn dispatches_past_the_folds_most_from_many_threads_leave_the_lanes_their_share(
 fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_release() {
     let empty = RankCredit::default();
     assert_eq!(
-        empty.counts_reconciling_single(80, 100, 4_000),
-        (DispatchCounts::default(), 0)
+        empty.counts_reconciling_single(80, 100, 4_000, false),
+        (DispatchCounts::default(), 0, 0)
     );
 
     let o1 = RankCredit::default();
     o1.record(90, SendSize::stated(2_000));
     o1.record(95, SendSize::estimated(2_000));
     assert_eq!(
-        o1.counts_reconciling_single(80, 100, 5_000),
+        o1.counts_reconciling_single(80, 100, 5_000, false),
         (
             DispatchCounts {
                 requests: 2,
                 tokens: 4_000
             },
-            4_000
+            4_000,
+            1
         )
     );
     assert_eq!(
-        o1.counts_reconciling_single(80, 100, 3_000),
+        o1.counts_reconciling_single(80, 100, 3_000, false),
         (
             DispatchCounts {
                 requests: 2,
                 tokens: 4_000
             },
-            3_000
+            3_000,
+            1
         )
     );
 
     // Post-cutoff send forces O(n) prefix sum and is never absorbed.
     o1.record(105, SendSize::stated(1_500));
     assert_eq!(
-        o1.counts_reconciling_single(80, 100, 5_000),
+        o1.counts_reconciling_single(80, 100, 5_000, false),
         (
             DispatchCounts {
                 requests: 3,
                 tokens: 5_500
             },
-            4_000
+            4_000,
+            1
         )
     );
 
@@ -1408,24 +1412,26 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
         folded.record(95, SendSize::stated(1));
     }
     assert_eq!(
-        folded.counts_reconciling_single(80, 100, 9_000),
+        folded.counts_reconciling_single(80, 100, 9_000, false),
         (
             DispatchCounts {
                 requests: 9_000,
                 tokens: 9_000
             },
-            9_000
+            9_000,
+            0
         )
     );
     folded.record(105, SendSize::stated(500));
     assert_eq!(
-        folded.counts_reconciling_single(80, 100, 9_000),
+        folded.counts_reconciling_single(80, 100, 9_000, false),
         (
             DispatchCounts {
                 requests: 9_001,
                 tokens: 9_500
             },
-            9_000
+            9_000,
+            0
         )
     );
 
@@ -1435,12 +1441,13 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
         post_fold.record(105, SendSize::stated(1));
     }
     assert_eq!(
-        post_fold.counts_reconciling_single(80, 100, 9_000),
+        post_fold.counts_reconciling_single(80, 100, 9_000, false),
         (
             DispatchCounts {
                 requests: 9_000,
                 tokens: 9_000
             },
+            0,
             0
         )
     );
@@ -1453,13 +1460,84 @@ fn counts_reconciling_single_handles_empty_o1_prefix_folds_and_under_lock_releas
         raced_hook.record(70, SendSize::stated(1_000));
     });
     assert_eq!(
-        raced.counts_reconciling_single(80, 100, 4_000),
+        raced.counts_reconciling_single(80, 100, 4_000, false),
         (
             DispatchCounts {
                 requests: 1,
                 tokens: 4_000
             },
-            4_000
+            4_000,
+            0
         )
     );
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn an_estimate_holds_no_token_of_a_send_counted_early_unless_the_reader_dates_it() {
+    let row = RankCredit::default();
+    row.record(90, SendSize::stated(4_000).early());
+    row.record(95, SendSize::stated(1_000));
+    row.record(96, SendSize::estimated(200));
+    let copy = RankCredit::default();
+    copy.hold(&row.held_sends());
+    for (of, row) in [("the row", &row), ("its copy", &copy)] {
+        let read = |rel, early| {
+            let (counts, shared, _) = row.counts_reconciling_single(rel, 100, 9_000, early);
+            (counts.requests, counts.tokens, shared)
+        };
+        assert_eq!(read(80, false), (3, 5_200, 1_200), "{of}");
+        assert_eq!(read(80, true), (3, 5_200, 5_200), "{of}, dated by a delay");
+        assert_eq!(read(90, false), (2, 1_200, 1_200), "{of}, a report past it");
+    }
+
+    let folded = RankCredit::default();
+    folded.record(90, SendSize::stated(1).early());
+    for _ in 0..9_000 {
+        folded.record(95, SendSize::stated(1));
+    }
+    folded.held_sends();
+    let folds = u64::from(folded.folded.load(Ordering::Relaxed));
+    assert!(folds > 0, "the oldest sends are folded");
+    let shared = |early| {
+        let (_, shared, _) = folded.counts_reconciling_single(80, 100, 10_000, early);
+        shared
+    };
+    assert_eq!((shared(false), shared(true)), (9_001 - folds, 9_001));
+}
+
+#[test]
+fn a_send_cut_to_its_uncached_part_stays_early_and_as_sized() {
+    for size in [SendSize::stated(400), SendSize::estimated(400)] {
+        for size in [size, size.early()] {
+            let part = size.cut_to(100);
+            assert_eq!((part.read(), part.is_unsized()), (100, size.is_unsized()));
+            assert_eq!(part.is_early(), size.is_early());
+        }
+    }
+    for size in [1 << 30, 1 << 31, u32::MAX] {
+        assert!(!SendSize::stated(size).is_early(), "stated {size}");
+        assert!(!SendSize::estimated(size).is_early(), "estimated {size}");
+        let most = SendSize::stated(size).early();
+        assert_eq!((most.tokens(), most.estimate()), ((1 << 30) - 1, 0));
+    }
+}
+
+#[cfg(feature = "in-process")]
+#[test]
+fn sends_behind_an_estimate_alone_are_read_without_the_lanes_locks() {
+    let row = RankCredit::default();
+    let locked = Arc::new(AtomicUsize::new(0));
+    let read = || {
+        let seen = Arc::clone(&locked);
+        on_next_lock_lanes_pause(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+        });
+        let (counts, shared, _) = row.counts_reconciling_single(80, 100, 4_000, false);
+        (counts.tokens, shared, locked.load(Ordering::Relaxed))
+    };
+    row.record(101, SendSize::stated(3_000));
+    assert_eq!(read(), (3_000, 0, 0), "behind the estimate");
+    row.record(100, SendSize::stated(1_000));
+    assert_eq!(read(), (4_000, 1_000, 1), "one as the estimate came");
 }

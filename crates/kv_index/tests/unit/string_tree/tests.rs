@@ -1,7 +1,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{atomic::AtomicBool, mpsc, Barrier},
+    sync::{atomic::AtomicBool, mpsc, Barrier, Mutex},
     thread::{self, LocalKey},
     time::{Duration, Instant},
 };
@@ -13,7 +13,10 @@ use rand::{
 use tracing_test::traced_test;
 
 use super::*;
-use crate::common::LEAF_EVICTING;
+use crate::common::{
+    tests::touch_order_tests::{BEFORE_EXCHANGE, BEFORE_SECOND_LOOK},
+    LEAF_EVICTING,
+};
 
 fn get_maintained_counts(tree: &Tree) -> HashMap<String, usize> {
     tree.tenant_char_count
@@ -2792,6 +2795,186 @@ fn a_plain_insert_records_no_hash() {
     assert!(!tree.insert_tenant_by_hash(crate::hash_node_path("hello world"), "t4"));
 }
 
+fn sends(tree: &Tree, text: &str, worker: &str) {
+    tree.match_and_insert_with(text, |_| Some(worker));
+}
+
+fn taken(tree: &Tree) -> (Vec<(u64, String)>, u64) {
+    let mut ends = Vec::new();
+    let left_out = tree.take_ends(|path_hash, worker| ends.push((path_hash, worker.to_string())));
+    (ends, left_out)
+}
+
+fn end(text: &str, worker: &str) -> (u64, String) {
+    (crate::hash_node_path(text), worker.to_owned())
+}
+
+#[test]
+fn a_tree_told_to_keep_ends_hands_each_request_once_under_its_own_paths_hash() {
+    let tree = Tree::new();
+    sends(&tree, "hello world", "t1");
+    assert_eq!(taken(&tree), (Vec::new(), 0), "a tree not told to");
+
+    tree.keep_ends(8);
+    let sent = ["hello world", "hello there", "hello", "hello there", ""];
+    for text in sent {
+        sends(&tree, text, "t1");
+    }
+    let named = sent[..4].iter().map(|text| end(text, "t1")).collect();
+    assert_eq!(taken(&tree), (named, 0), "the empty text is no prompt");
+    assert_eq!(taken(&tree), (Vec::new(), 0), "once");
+    assert_hashes_name_live_nodes(&tree);
+    for text in &sent[..3] {
+        assert!(tree.insert_tenant_by_hash(crate::hash_node_path(text), "peer"));
+    }
+}
+
+#[test]
+fn what_a_peer_or_a_plain_insert_writes_is_no_end_of_a_request() {
+    let tree = Tree::new();
+    tree.keep_ends(8);
+    let hash = crate::hash_node_path("hello world");
+    tree.insert_text_with_hash_unless_named("hello world", "peer", hash, None);
+    assert!(tree.insert_tenant_by_hash(hash, "another"));
+    tree.insert_text("hello there", "t1");
+    tree.match_and_insert_with_hash("hello world", Some(hash), |_| Some("t1"));
+    tree.match_and_insert_with("hello world", |_| None);
+    assert_eq!(taken(&tree), (Vec::new(), 0));
+}
+
+#[test]
+fn an_end_whose_worker_left_or_whose_node_was_evicted_is_not_handed() {
+    let tree = Tree::new();
+    tree.keep_ends(8);
+    sends(&tree, "hello world", "leaves");
+    sends(&tree, "hello world", "stays");
+    sends(&tree, "another prompt", "leaves");
+    tree.remove_tenant_all(&tenant("leaves"));
+    assert_eq!(taken(&tree), (vec![end("hello world", "stays")], 0));
+
+    sends(&tree, "hello world", "stays");
+    tree.evict_tenant_by_size(0);
+    assert_eq!(taken(&tree), (Vec::new(), 0));
+    assert_eq!(tree.hashed_paths(), 0);
+}
+
+/// An open iterator keeps the nodes of a cleared tree, and their names, alive.
+#[test]
+fn a_cleared_tree_hands_no_end_from_before() {
+    let tree = Tree::new();
+    tree.keep_ends(8);
+    sends(&tree, "hello world", "t1");
+    assert_eq!(taken(&tree), (vec![end("hello world", "t1")], 0));
+    sends(&tree, "hello world", "t1");
+    let open = tree.iter_entries();
+    tree.clear();
+    assert_eq!(taken(&tree), (Vec::new(), 0));
+    drop(open);
+    sends(&tree, "hello world", "t2");
+    assert_eq!(taken(&tree), (vec![end("hello world", "t2")], 0));
+}
+
+#[test]
+fn an_empty_request_takes_no_place_in_the_log() {
+    let tree = Tree::new();
+    tree.keep_ends(1);
+    sends(&tree, "", "t1");
+    sends(&tree, "alpha", "t1");
+    assert_eq!(taken(&tree), (vec![end("alpha", "t1")], 0));
+}
+
+#[test]
+fn a_full_log_counts_the_ends_it_leaves_out() {
+    let tree = Tree::new();
+    tree.keep_ends(2);
+    for text in ["alpha", "bravo", "charlie", "delta"] {
+        sends(&tree, text, "t1");
+    }
+    let kept = vec![end("alpha", "t1"), end("bravo", "t1")];
+    assert_eq!(taken(&tree), (kept, 2));
+    sends(&tree, "charlie", "t1");
+    assert_eq!(taken(&tree), (vec![end("charlie", "t1")], 0));
+}
+
+/// The take starts right behind the log's push, on another thread: it hands the end once the insert
+/// lets go of the edge that the new leaf hangs under.
+fn a_take_beside_the_insert_of(text: &str) {
+    let tree = Arc::new(Tree::new());
+    tree.keep_ends(8);
+    sends(&tree, "system prompt A", "t1");
+    assert_eq!(taken(&tree), (vec![end("system prompt A", "t1")], 0));
+
+    let (beside, started) = (Arc::clone(&tree), Arc::new(Mutex::new(None)));
+    let kept = Arc::clone(&started);
+    AFTER_END_KEPT_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(move || {
+            let (tell, told) = mpsc::channel();
+            let taker = thread::spawn(move || {
+                let ends = taken(&beside);
+                let _ = tell.send(());
+                ends
+            });
+            // Long enough for a take that waits for nothing to end inside the insert.
+            let _ = told.recv_timeout(Duration::from_millis(200));
+            *kept.lock().expect("the lock") = Some(taker);
+        }));
+    });
+    sends(&tree, text, "t1");
+    let taker = started.lock().expect("the lock").take();
+    let handed = taker.expect("the hook ran").join().expect("the taker");
+    assert_eq!(handed, (vec![end(text, "t1")], 0));
+    assert_eq!(taken(&tree), (Vec::new(), 0), "once");
+}
+
+#[test]
+fn a_take_beside_a_split_hands_the_new_leafs_end() {
+    a_take_beside_the_insert_of("system prompt B");
+}
+
+#[test]
+fn a_take_beside_a_fresh_leaf_hands_its_end() {
+    a_take_beside_the_insert_of("another prompt");
+}
+
+#[test]
+fn ends_pushed_beside_takes_are_each_handed_or_counted_once() {
+    const EACH: usize = 2_000;
+    let tree = Tree::new();
+    tree.keep_ends(64);
+    let done = AtomicBool::new(false);
+    let (mut handed, mut left_out) = (0, 0);
+    thread::scope(|scope| {
+        let callers: Vec<_> = (0..4)
+            .map(|caller| {
+                let tree = &tree;
+                scope.spawn(move || {
+                    for at in 0..EACH {
+                        sends(tree, &format!("{caller} says {at}"), "t1");
+                    }
+                })
+            })
+            .collect();
+        let (tree, done) = (&tree, &done);
+        let taker = scope.spawn(move || {
+            let (mut handed, mut left_out) = (0, 0);
+            loop {
+                let last = done.load(Ordering::Acquire);
+                left_out += tree.take_ends(|_, _| handed += 1);
+                if last {
+                    return (handed, left_out);
+                }
+            }
+        });
+        for caller in callers {
+            caller.join().expect("a caller");
+        }
+        done.store(true, Ordering::Release);
+        (handed, left_out) = taker.join().expect("the taker");
+    });
+    assert_eq!(handed + left_out, 4 * EACH as u64);
+    assert_hashes_name_live_nodes(&tree);
+}
+
 #[test]
 fn the_fused_walk_records_the_hash_at_the_node_the_path_ends_at() {
     let tree = Tree::new();
@@ -3673,6 +3856,20 @@ fn path_from_root_status_does_not_confirm_detach_while_merge_is_active() {
 
 #[test]
 fn attach_counted_drops_zero_row_only_when_off_root() {
+    assert_attach_drops_zero_row_only_when_off_root(|tree, node, tenant_key| {
+        tree.attach_counted(node, tenant_key, 10, 0);
+    });
+}
+
+#[test]
+fn attach_end_drops_zero_row_only_when_off_root() {
+    assert_attach_drops_zero_row_only_when_off_root(|tree, node, tenant_key| {
+        tree.attach_end(node, tenant_key, 10, 1);
+    });
+}
+
+/// `attach` counts 10 for the node ahead of the attach, which another then wins.
+fn assert_attach_drops_zero_row_only_when_off_root(attach: fn(&Tree, &Node, &TenantKey)) {
     let tenant_key = intern_tenant("http://attach-counted-race:8000");
 
     let mut dropped = false;
@@ -3687,7 +3884,7 @@ fn attach_counted_drops_zero_row_only_when_off_root() {
             let guard = tree.tenant_char_count.get_mut(&tenant_key).unwrap();
             scope.spawn(|| {
                 entered.store(true, Ordering::Release);
-                tree.attach_counted(&node, &tenant_key, 10, 0);
+                attach(&tree, &node, &tenant_key);
             });
             while !entered.load(Ordering::Acquire) {
                 thread::yield_now();
@@ -3721,7 +3918,7 @@ fn attach_counted_drops_zero_row_only_when_off_root() {
             let guard = tree.tenant_char_count.entry(tenant_key.clone().into());
             scope.spawn(|| {
                 entered.store(true, Ordering::Release);
-                tree.attach_counted(&node, &tenant_key, 10, 0);
+                attach(&tree, &node, &tenant_key);
             });
             while !entered.load(Ordering::Acquire) {
                 thread::yield_now();
@@ -6238,11 +6435,12 @@ type MutHook = Box<dyn FnMut()>;
 type Hook<T = TestHook> = RefCell<Option<T>>;
 
 thread_local! {
-    static BEFORE_LEAF_TOUCH_HOOK: Hook = const { Hook::new(None) };
+    static AFTER_END_STAMP_HOOK: Hook = const { Hook::new(None) };
     static AFTER_TOUCH_DRAW_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_END_ATTACH_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_SPLIT_PARENT_LINK_HOOK: Hook<SplitNodeHook> = const { Hook::new(None) };
     static AFTER_SPLIT_ATTACH_HOOK: Hook = const { Hook::new(None) };
+    static AFTER_END_KEPT_HOOK: Hook = const { Hook::new(None) };
     static AFTER_MERGE_ATTACH_HOOK: Hook = const { Hook::new(None) };
     static BEFORE_EXTEND_PUBLISH_HOOK: Hook = const { Hook::new(None) };
     static ON_EXTEND_CONTEND_HOOK: Hook = const { Hook::new(None) };
@@ -6291,8 +6489,12 @@ pub(super) fn on_split_attach() {
     fire_hook(true, &AFTER_SPLIT_ATTACH_HOOK);
 }
 
-pub(super) fn on_leaf_touch() {
-    fire_hook(true, &BEFORE_LEAF_TOUCH_HOOK);
+pub(super) fn on_end_kept() {
+    fire_hook(true, &AFTER_END_KEPT_HOOK);
+}
+
+pub(super) fn on_insert_end() {
+    fire_hook(true, &AFTER_END_STAMP_HOOK);
 }
 
 pub(super) fn on_touch_drawn() {
@@ -6411,6 +6613,7 @@ fn split_prefix_credit_before_parent_exposure_prevents_phantom_chars() {
         );
         // The pass did not list it, so it stays over its budget and goes on to the split prefix.
         tree.insert_text("keep", "t2");
+        let start = Tree::next_stamp();
 
         let inserter = {
             let checked_before_parent_link = Arc::clone(&checked_before_parent_link);
@@ -6428,8 +6631,8 @@ fn split_prefix_credit_before_parent_exposure_prevents_phantom_chars() {
                     *cell.borrow_mut() = Some(Box::new(move |new_node| {
                         checked_before_parent_link.store(true, Ordering::Release);
                         assert!(
-                            new_node.tenant_last_access_time.contains_key(&t1_for_hook),
-                            "split prefix must attach t1 before matched_node.parent exposes it"
+                            new_node.tenant_last_access_time.get(&t1_for_hook) >= Some(start),
+                            "split prefix must stamp t1 before matched_node.parent exposes it"
                         );
                         assert_eq!(
                             tree_for_hook.tenant_char_size(&t1_for_hook),
@@ -6636,22 +6839,30 @@ fn merge_remote_tenants_credits_before_attach_preventing_phantom_chars() {
 }
 
 #[test]
-fn insert_and_match_insert_leaf_touch_does_not_reattach_evicted_tenant() {
+fn a_purge_after_the_end_stamp_of_an_insert_is_not_undone() {
     let t1: TenantId = Arc::from("t1");
 
-    for use_match_and_insert in [false, true] {
+    for (path, use_match_and_insert) in [
+        (&["hello"][..], false),
+        (&["hello"], true),
+        (&["h", "hel", "hello"], false),
+        (&["h", "hel", "hello"], true),
+    ] {
         let tree = Arc::new(Tree::new());
-        tree.insert_text("hello", "t1");
-        tree.insert_text("hello", "t2");
+        for text in path {
+            tree.insert_text(text, "t1");
+            tree.insert_text(text, "t2");
+        }
 
         let tree_for_hook = Arc::clone(&tree);
         let t1_for_hook = Arc::clone(&t1);
-        BEFORE_LEAF_TOUCH_HOOK.with(|cell| {
+        AFTER_END_STAMP_HOOK.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move || {
                 tree_for_hook.remove_tenant_all(&t1_for_hook);
             }));
         });
 
+        tree.keep_ends(8);
         if use_match_and_insert {
             tree.match_and_insert("hello", "t1");
         } else {
@@ -6661,10 +6872,14 @@ fn insert_and_match_insert_leaf_touch_does_not_reattach_evicted_tenant() {
         assert_eq!(
             reachable_chars(&tree, "t1"),
             0,
-            "use_match_and_insert={use_match_and_insert}: evicted tenant must not be reattached without credit"
+            "{path:?}, use_match_and_insert={use_match_and_insert}: evicted tenant must not be reattached without credit"
         );
         assert_eq!(tree.tenant_char_size(&t1), 0);
         assert_tenant_counts_match(&tree);
+        // The end is kept behind the stamp: a take leaves it out, as its worker is gone.
+        let kept = tree.ends.log.len();
+        assert_eq!(kept, usize::from(use_match_and_insert));
+        assert_eq!(taken(&tree), (Vec::new(), 0));
     }
 }
 
@@ -6714,7 +6929,7 @@ fn an_eviction_beside_an_insert_keeps_what_the_insert_ends_at() {
                 store("w1");
                 let (beside, read) = (Arc::clone(&tree), Rc::new(Cell::new(None)));
                 let reader = Rc::clone(&read);
-                BEFORE_LEAF_TOUCH_HOOK.with(|cell| {
+                AFTER_END_STAMP_HOOK.with(|cell| {
                     *cell.borrow_mut() = Some(Box::new(move || {
                         reader.set(stamp_at(&beside, "prompt", "w2"));
                         if by_size {
@@ -6724,12 +6939,16 @@ fn an_eviction_beside_an_insert_keeps_what_the_insert_ends_at() {
                         }
                     }));
                 });
+                tree.keep_ends(1);
                 insert(&tree);
-                assert!(BEFORE_LEAF_TOUCH_HOOK.with(|cell| cell.borrow().is_none()));
+                assert!(AFTER_END_STAMP_HOOK.with(|cell| cell.borrow().is_none()));
                 ran += 1;
                 // What a repair would have sent on, and what is left.
                 let is_fresh = read.get() >= Some(cutoff);
-                let is_held = tree.prefix_match_tenant("prompt", "w2") == "prompt";
+                let mut ends = 0;
+                tree.take_ends(|_, _| ends += 1);
+                let is_held = tree.prefix_match_tenant("prompt", "w2") == "prompt"
+                    && ends == usize::from(name == "fused");
                 if !is_fresh || !is_held {
                     lost.push((name, stored.len(), known, by_size, is_fresh, is_held));
                 }
@@ -6738,6 +6957,107 @@ fn an_eviction_beside_an_insert_keeps_what_the_insert_ends_at() {
         }
     }
     assert_eq!((lost, ran), (Vec::new(), 56));
+}
+
+/// "w1" holds `path`; if `is_known`, "w2" does too, with stamps older than the one returned.
+fn tree_and_cutoff(path: &[&str], is_known: bool) -> (Arc<Tree>, u64) {
+    let tree = Arc::new(Tree::new());
+    let store = |id| path.iter().for_each(|text| tree.insert_text(text, id));
+    // The lookup names w1, which made the nodes: a hit in eight stamps whom it names.
+    store("w1");
+    if is_known {
+        store("w2");
+    }
+    let cutoff = Tree::next_stamp();
+    store("w1");
+    (tree, cutoff)
+}
+
+/// Lets an idle pass that has walked the tree come to the last node of "prompt" at the next touch
+/// after the call. A whole pass would wait there for the entry that the insert holds.
+fn idle_pass_at_next_touch(tree: &Arc<Tree>, cutoff: u64) -> impl FnOnce() + 'static {
+    let (beside, mut nodes) = (Arc::clone(tree), path_nodes(tree, "prompt"));
+    let end = nodes.pop().expect("the last node");
+    let pass = move || {
+        let is_idle = |_: &_, stamp: &u64| *stamp < cutoff;
+        let taken = end.tenant_last_access_time.remove_if("w2", is_idle);
+        if taken.is_some() {
+            let size = end.text.read().char_count() + NODE_WEIGHT;
+            beside.sub_tenant_chars(&tenant("w2"), size);
+        }
+    };
+    || AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(pass)))
+}
+
+#[test]
+fn a_fused_insert_finds_and_stamps_its_worker_in_one_step() {
+    for path in [&["prompt"][..], &["p", "pro", "prompt"]] {
+        let (tree, cutoff) = tree_and_cutoff(path, true);
+        let beside = Arc::clone(&tree);
+        tree.match_and_insert_with("prompt", |_| {
+            AFTER_TOUCH_DRAW_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    beside.evict_idle(cutoff);
+                    assert_eq!(stamp_at(&beside, "prompt", "w2"), None);
+                }));
+            });
+            Some("w2")
+        });
+        assert!(AFTER_TOUCH_DRAW_HOOK.with(|cell| cell.borrow().is_none()));
+        assert!(stamp_at(&tree, "prompt", "w2") > Some(cutoff), "{path:?}");
+        assert_tenant_counts_match(&tree);
+    }
+}
+
+#[test]
+fn attach_end_finds_and_stamps_a_holder_in_one_step() {
+    for fused in [false, true] {
+        let (tree, cutoff) = tree_and_cutoff(&["pro", "prompt"], !fused);
+        let pass = idle_pass_at_next_touch(&tree, cutoff);
+        if fused {
+            // The walk has found nobody on the last node; a repair comes before `attach_end` looks.
+            let beside = Arc::clone(&tree);
+            BEFORE_EXTEND_PUBLISH_HOOK.with(|cell| {
+                *cell.borrow_mut() = Some(Box::new(move || {
+                    let old = Some(cutoff - 1);
+                    beside.insert_text_with_hash_unless_named("prompt", "w2", 1, old);
+                    assert_eq!(stamp_at(&beside, "prompt", "w2"), old);
+                    pass();
+                }));
+            });
+            tree.match_and_insert("prompt", "w2");
+        } else {
+            pass();
+            tree.insert_text("prompt", "w2");
+        }
+        assert!(AFTER_TOUCH_DRAW_HOOK.with(|cell| cell.borrow().is_none()));
+        assert!(stamp_at(&tree, "prompt", "w2") > Some(cutoff), "{fused}");
+        assert_tenant_counts_match(&tree);
+    }
+}
+
+#[test]
+fn attach_end_attaches_and_stamps_in_one_step() {
+    for path in [&["prompt"][..], &["p", "pro", "prompt"]] {
+        for fused in [false, true] {
+            let (tree, cutoff) = tree_and_cutoff(path, false);
+            let pass = idle_pass_at_next_touch(&tree, cutoff);
+            BEFORE_END_ATTACH_HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(pass)));
+            if fused {
+                tree.match_and_insert("prompt", "w2");
+            } else {
+                tree.insert_text("prompt", "w2");
+            }
+            assert!(BEFORE_END_ATTACH_HOOK.with(|cell| cell.borrow().is_none()));
+            // No touch comes behind the attach, so the pass has not run.
+            AFTER_TOUCH_DRAW_HOOK.with(|cell| *cell.borrow_mut() = None);
+            assert!(
+                stamp_at(&tree, "prompt", "w2") > Some(cutoff),
+                "{path:?}, {fused}"
+            );
+            assert_tenant_counts_match(&tree);
+        }
+    }
 }
 
 #[test]
@@ -6861,6 +7181,18 @@ fn an_insert_stamps_the_node_it_ends_at_and_none_on_the_way() {
         }
     }
 
+    // The empty text ends at the root.
+    let tree = Tree::new();
+    let inserts: [fn(&Tree); 2] = [
+        |tree| tree.insert_text("", "w2"),
+        |tree| drop(tree.match_and_insert("", "w2")),
+    ];
+    for insert in inserts {
+        let start = Tree::next_stamp();
+        insert(&tree);
+        assert!(stamp_at(&tree, "", "w2") > Some(start));
+    }
+
     // A split of the matched path sends a fused insert back to the root.
     for text in ["prompt", "prompts"] {
         let tree = Arc::new(Tree::new());
@@ -6870,7 +7202,9 @@ fn an_insert_stamps_the_node_it_ends_at_and_none_on_the_way() {
         BEFORE_EXTEND_PUBLISH_HOOK.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move || beside.insert_text("prom", "w3")));
         });
+        tree.keep_ends(8);
         tree.match_and_insert(text, "w2");
+        assert_eq!(taken(&tree), (vec![end(text, "w2")], 0));
         let stamped = nodes_of_w2(&tree, start);
         let paths: Vec<&str> = stamped.iter().map(|(path, _)| path.as_str()).collect();
         assert_eq!(
@@ -6906,7 +7240,114 @@ fn a_repair_at_stamp_0_renews_nothing_and_its_entries_go_first() {
 }
 
 #[test]
-fn leaf_touch_purge_still_registers_hash_for_surviving_owner() {
+fn an_eviction_beside_a_fused_insert_does_not_take_what_an_old_repair_raised() {
+    let mut lost = Vec::new();
+    for path in [&["prompt"][..], &["p", "pro", "prompt"]] {
+        for by_size in [false, true] {
+            let tree = Arc::new(Tree::new());
+            // The lookup names w1, which made the nodes: a hit in eight stamps whom it names.
+            for id in ["w1", "w2"] {
+                path.iter().for_each(|text| tree.insert_text(text, id));
+            }
+            let old = Tree::next_stamp();
+            let cutoff = Tree::next_stamp();
+            path.iter().for_each(|text| tree.insert_text(text, "w1"));
+            let beside = Arc::clone(&tree);
+            tree.match_and_insert_with("prompt", |_| {
+                BEFORE_EXCHANGE.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        beside.insert_text_with_hash_unless_named("prompt", "w2", 1, Some(old));
+                        assert_eq!(stamp_at(&beside, "prompt", "w2"), Some(old));
+                        // Runs only if the insert gives the entry up before it is fresh.
+                        BEFORE_SECOND_LOOK.with(|cell| {
+                            *cell.borrow_mut() = Some(Box::new(move || {
+                                if by_size {
+                                    beside.evict_tenant_by_size(beside.total_char_size() - 1);
+                                } else {
+                                    beside.evict_idle(cutoff);
+                                }
+                            }));
+                        });
+                    }));
+                });
+                Some("w2")
+            });
+            assert!(BEFORE_EXCHANGE.with(|cell| cell.borrow().is_none()));
+            BEFORE_SECOND_LOOK.with(|cell| *cell.borrow_mut() = None);
+            if stamp_at(&tree, "prompt", "w2") <= Some(cutoff) {
+                lost.push((path.len(), by_size));
+            }
+            assert_tenant_counts_match(&tree);
+        }
+    }
+    assert_eq!(lost, [], "(nodes, by size)");
+}
+
+/// What is left of a purge that has walked the tree and found `nodes`, which others hold too.
+fn finish_purge(tree: &Tree, tenant: &TenantId, nodes: &[NodeRef]) {
+    tree.remove_tenant_from_node(&tree.root, tenant);
+    let strip = |node| tree.remove_tenant_from_node(node, tenant);
+    tree.sub_tenant_chars(tenant, nodes.iter().map(strip).sum());
+    tree.drop_count_at_zero(tenant);
+}
+
+#[test]
+fn a_purge_between_the_two_looks_of_an_end_stamp_is_not_undone() {
+    let (w2, mut undone) = (tenant("w2"), Vec::new());
+    for path in [&["prompt"][..], &["p", "pro", "prompt"]] {
+        for fused in [false, true] {
+            let tree = Arc::new(Tree::new());
+            for text in path {
+                tree.insert_text(text, "w1");
+                tree.insert_text(text, "w2");
+            }
+            let nodes = path_nodes(&tree, "prompt");
+            assert_eq!(nodes.len(), path.len());
+            let end = Arc::clone(&nodes[nodes.len() - 1]);
+            let (beside, purged) = (Arc::clone(&tree), w2.clone());
+            let hold = move || {
+                AFTER_TOUCH_DRAW_HOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        let key = intern_tenant("w2");
+                        end.tenant_last_access_time.restamp(&key, get_epoch);
+                    }));
+                });
+                BEFORE_SECOND_LOOK.with(|cell| {
+                    *cell.borrow_mut() = Some(Box::new(move || {
+                        if fused {
+                            beside.remove_tenant_all(&purged);
+                        } else {
+                            // The insert is under an entry that the walk of a purge would need.
+                            finish_purge(&beside, &purged, &nodes);
+                        }
+                    }));
+                });
+            };
+            if fused {
+                // The match before it stamps too, now and then.
+                tree.match_and_insert_with("prompt", |_| {
+                    hold();
+                    Some("w2")
+                });
+            } else {
+                hold();
+                tree.insert_text("prompt", "w2");
+            }
+            let is_run = BEFORE_SECOND_LOOK.with(|cell| cell.borrow().is_none());
+            assert!(is_run, "{path:?}, fused {fused}");
+            let is_listed = tree.root.tenant_last_access_time.contains_key("w2");
+            let left = (reachable_chars(&tree, "w2"), tree.tenant_char_size(&w2));
+            if left != (0, 0) || is_listed {
+                undone.push((path.len(), fused, left, is_listed));
+            }
+            assert_tenant_counts_match(&tree);
+        }
+    }
+    assert_eq!(undone, [], "(nodes, fused, left and counted, on the root)");
+}
+
+#[test]
+fn a_purge_after_the_end_stamp_still_registers_hash_for_surviving_owner() {
     #[derive(Copy, Clone, Debug)]
     enum Mode {
         RepairUnlessNamed,
@@ -6927,7 +7368,7 @@ fn leaf_touch_purge_still_registers_hash_for_surviving_owner() {
 
         let tree_for_hook = Arc::clone(&tree);
         let a_for_hook = Arc::clone(&tenant_a);
-        BEFORE_LEAF_TOUCH_HOOK.with(|cell| {
+        AFTER_END_STAMP_HOOK.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move || {
                 tree_for_hook.remove_tenant_all(&a_for_hook);
             }));
@@ -6973,7 +7414,7 @@ fn leaf_touch_purge_still_registers_hash_for_surviving_owner() {
         solo_tree.insert_text("hello", "tenant-a");
         let solo_for_hook = Arc::clone(&solo_tree);
         let a_for_hook = Arc::clone(&tenant_a);
-        BEFORE_LEAF_TOUCH_HOOK.with(|cell| {
+        AFTER_END_STAMP_HOOK.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move || {
                 solo_for_hook.remove_tenant_all(&a_for_hook);
             }));

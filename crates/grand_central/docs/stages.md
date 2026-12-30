@@ -106,6 +106,14 @@ profiles:
 - `has-room` counts that token once, at the larger coefficient, if the worker says that it has exactly one rank and both coefficients are above zero.
   For any other worker it counts twice.
 
+- It also counts twice where the profile sets no `sent_report_delay_ms` and the token was counted ahead of its send.
+  The report can come before the worker has the request.
+
+- That is a pair's decode, from the decision that issues it.
+  Under a controller without load limits it is also a `single` request, from its issue.
+
+- Such a token counts twice until a report sampled after it was counted, even if the worker has the request already.
+
 - The names are the ones `least-cost` reads, and two of the request's own.
 
 - `request.prompt_tokens` is the request's size: its token count, and for a request of text alone its bytes over four.
@@ -211,6 +219,11 @@ The two are drawn among every worker the filters keep, so one of them can be a w
 - The profile's `sent_ttl_ms` ends a send for this scorer too.
 
 - A send that states no size counts at `mean_prefill_tokens`.
+
+- A worker with exactly one rank can [estimate its waiting tokens](#has-room-with-a-rule) before its engine's first snapshot.
+  A token that both the estimate and a send hold counts once, by the rule of `has-room`.
+
+- It counts twice while the tally holds a send of no stated size to the worker.
 
 | Parameter | Default | Bound |
 |---|---|---|

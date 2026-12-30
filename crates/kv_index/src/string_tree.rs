@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use crossbeam_queue::SegQueue;
 use crossbeam_utils::CachePadded;
 use dashmap::{mapref::entry::Entry, DashMap};
 use parking_lot::RwLock;
@@ -100,10 +101,39 @@ impl Hasher for CharHasher {
 type CharHasherBuilder = BuildHasherDefault<CharHasher>;
 
 #[derive(Clone, Copy)]
-enum Naming {
+enum Naming<'t> {
     None,
+    /// A request's own insert for this tenant, named later by [`Tree::take_ends`].
+    Sent(&'t TenantKey),
     Newest(u64),
     UnlessNamed(u64),
+}
+
+/// The nodes requests' inserts ended at, pushed without a lock.
+#[derive(Default)]
+struct Ends {
+    most: AtomicUsize,
+    /// Grows by small blocks that a take frees: most models' trees keep few ends.
+    log: Box<SegQueue<(Weak<Node>, TenantKey)>>,
+    left_out: AtomicU64,
+}
+
+impl Ends {
+    #[inline]
+    fn push(&self, node: &NodeRef, tenant: &TenantKey) {
+        let most = self.most.load(Ordering::Relaxed);
+        if most == 0 {
+            return;
+        }
+        if self.log.len() < most {
+            let end = (Arc::downgrade(node), TenantKey::clone(tenant));
+            self.log.push(end);
+        } else {
+            self.left_out.fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(test)]
+        tests::on_end_kept();
+    }
 }
 
 #[inline]
@@ -321,7 +351,7 @@ impl Node {
     }
 
     /// Raises `tenant`'s stamp to an `epoch` drawn before the call, or lowers a stamp ahead of the
-    /// local clock to a fresh draw. A newer local stamp stays. False if `tenant` is not here.
+    /// local clock to a fresh draw. A newer local stamp stays. False if `tenant` was not here.
     #[inline(always)]
     fn touch_drawn(&self, tenant: &TenantKey, epoch: u64) -> bool {
         hook!(on_touch_drawn);
@@ -365,6 +395,7 @@ pub struct Tree {
     merge_epoch: Arc<AtomicU64>,
     /// Slots whose root tenant and size rows are present.
     root_tenants: TenantBitset,
+    ends: Ends,
     quiesce: Box<MutationQuiesce>,
 }
 
@@ -564,6 +595,7 @@ impl Tree {
             active_merges: Arc::new(AtomicUsize::new(0)),
             merge_epoch: Arc::new(AtomicU64::new(0)),
             root_tenants: TenantBitset::new(),
+            ends: Ends::default(),
             quiesce: Box::new(MutationQuiesce {
                 mutations_started: CachePadded::new(AtomicU64::new(0)),
                 mutations_finished: CachePadded::new(AtomicU64::new(0)),
@@ -652,6 +684,37 @@ impl Tree {
         Some((path, tenants))
     }
 
+    /// From here on keeps where each request's insert ended, about `most` between two takes.
+    pub fn keep_ends(&self, most: usize) {
+        self.ends.most.store(most, Ordering::Relaxed);
+    }
+
+    /// Names the node of every end kept since the last call by its path hash, hands `each` that
+    /// hash and the tenant, and returns how many ends a full log left out. A path is hashed once
+    /// in its node's life, on the caller's thread.
+    pub fn take_ends(&self, mut each: impl FnMut(u64, &TenantId)) -> u64 {
+        let log = &self.ends.log;
+        for (node, tenant) in (0..log.len()).map_while(|_| log.pop()) {
+            let held = |node: &NodeRef| node.tenant_last_access_time.contains_key(&tenant);
+            let named = node
+                .upgrade()
+                .filter(held)
+                .and_then(|node| self.name_of(&node));
+            if let Some(path_hash) = named {
+                each(path_hash, &tenant);
+            }
+        }
+        self.ends.left_out.swap(0, Ordering::Relaxed)
+    }
+
+    fn name_of(&self, node: &NodeRef) -> Option<u64> {
+        if node.path_hash.load(Ordering::Relaxed) == 0 {
+            let path = self.path_of(node)?;
+            self.record_if_live(node, Naming::Newest(crate::hash_node_path(&path)));
+        }
+        Some(node.path_hash.load(Ordering::Relaxed)).filter(|&path_hash| path_hash != 0)
+    }
+
     /// Number of entries in the map from path hash to node.
     pub fn hashed_paths(&self) -> usize {
         self.hashed.len()
@@ -666,6 +729,7 @@ impl Tree {
     fn record(&self, node: &NodeRef, naming: Naming) {
         match naming {
             Naming::None => {}
+            Naming::Sent(tenant) => self.ends.push(node, tenant),
             Naming::Newest(path_hash) => self.record_hash(node, Some(path_hash)),
             Naming::UnlessNamed(path_hash) => {
                 if node.path_hash.load(Ordering::Relaxed) == 0 {
@@ -684,6 +748,7 @@ impl Tree {
     fn record_if_live(&self, node: &NodeRef, naming: Naming) {
         let skip = match naming {
             Naming::None => true,
+            Naming::Sent(tenant) => return self.ends.push(node, tenant),
             Naming::Newest(h) => node.path_hash.load(Ordering::Relaxed) == h,
             Naming::UnlessNamed(_) => node.path_hash.load(Ordering::Relaxed) != 0,
         };
@@ -711,7 +776,6 @@ impl Tree {
         parent: &NodeRef,
         text: &str,
         t: &TenantKey,
-        naming: Naming,
         stamp: Option<u64>,
     ) -> NodeRef {
         let leaf = Arc::new(Node {
@@ -727,7 +791,6 @@ impl Tree {
         self.add_tenant_chars(t, text.chars().count() + NODE_WEIGHT);
         leaf.tenant_last_access_time
             .insert(TenantKey::clone(t), stamp.unwrap_or_else(get_epoch));
-        self.record(&leaf, naming);
         leaf
     }
 
@@ -843,7 +906,11 @@ impl Tree {
 
             let step = match prev.children.entry(first_char) {
                 Entry::Vacant(entry) => {
-                    entry.insert(self.make_leaf(&prev, remaining, &tenant_id, naming, stamp));
+                    let leaf = self.make_leaf(&prev, remaining, &tenant_id, stamp);
+                    // Recorded linked, since a take reads the end's path, and under the edge's
+                    // lock, so no eviction comes between.
+                    let linked = entry.insert(leaf);
+                    self.record(linked.value(), naming);
                     InsertStep::Done
                 }
 
@@ -893,8 +960,9 @@ impl Tree {
                         }
                         let suffix = &remaining[shared_bytes..];
                         if let Some(suffix_first) = suffix.chars().next() {
-                            let leaf = self.make_leaf(&new_node, suffix, &tenant_id, naming, stamp);
-                            new_node.children.insert(suffix_first, leaf);
+                            let leaf = self.make_leaf(&new_node, suffix, &tenant_id, stamp);
+                            new_node.children.insert(suffix_first, Arc::clone(&leaf));
+                            self.record(&leaf, naming);
                         } else {
                             new_node.touch_drawn(&tenant_id, stamp.unwrap_or_else(get_epoch));
                         }
@@ -957,7 +1025,7 @@ impl Tree {
         }
 
         // Loop exited normally (remaining empty) - prev is the leaf node, now stamped, or the root
-        hook!(on_leaf_touch);
+        hook!(on_insert_end);
         if above.is_none() {
             prev.touch_drawn(&tenant_id, stamp.unwrap_or_else(get_epoch));
         }
@@ -1173,6 +1241,13 @@ impl Tree {
             &tenant_id,
         );
 
+        let sent_for = TenantKey::clone(&tenant_id);
+        let sent = if text.is_empty() {
+            Naming::None
+        } else {
+            Naming::Sent(&sent_for)
+        };
+
         // Each attach is made under the parent's child entry after confirming it still names the
         // node, so it serializes with `detach_if_empty` and never credits a detached node.
         let mut lost_edge = false;
@@ -1221,11 +1296,11 @@ impl Tree {
                 text,
                 None,
                 tenant_id,
-                path_hash.map_or(Naming::None, Naming::Newest),
+                path_hash.map_or(sent, Naming::Newest),
                 (end_stamp != 0).then_some(end_stamp),
             );
         } else if remaining.is_empty() {
-            hook!(on_leaf_touch);
+            hook!(on_insert_end);
             let leaf = match current {
                 Some(i) => &path[i],
                 None => &self.root,
@@ -1233,7 +1308,7 @@ impl Tree {
             if path.is_empty() {
                 leaf.touch_drawn(&tenant_id, end_stamp);
             }
-            self.record_if_live(leaf, path_hash.map_or(Naming::None, Naming::Newest));
+            self.record_if_live(leaf, path_hash.map_or(sent, Naming::Newest));
         } else {
             let resume = current.map(|i| {
                 let parent = if i == 0 { &self.root } else { &path[i - 1] };
@@ -1248,7 +1323,7 @@ impl Tree {
                 text,
                 resume,
                 tenant_id,
-                path_hash.map_or(Naming::None, Naming::Newest),
+                path_hash.map_or(sent, Naming::Newest),
                 None,
             );
         }
@@ -1839,6 +1914,10 @@ impl Tree {
         self.root_tenants.clear();
         self.total_char_count.store(0, Ordering::Relaxed);
         self.hashed.clear();
+        // An open iterator keeps the nodes, and so the names, of these ends.
+        for _ in 0..self.ends.log.len() {
+            self.ends.log.pop();
+        }
         *self.root.text.write() = NodeText::new(String::new());
         // Advance after clearing root so iterators created concurrently never
         // observe pre-clear entries as valid after clear() returns.

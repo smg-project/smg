@@ -312,6 +312,8 @@ impl NodeTenants {
     }
 
     /// [`Self::restamp`] whose first draw is an `epoch` drawn before. Inlines the uncontended case.
+    /// False only if `key` is not here at first. Else, by when the lock goes, its stamp is `epoch`
+    /// or a newer one: a removal that takes it after that wins.
     #[inline(always)]
     pub(super) fn restamp_drawn(
         &self,
@@ -333,34 +335,49 @@ impl NodeTenants {
         {
             return true;
         }
-        drop(entries);
-        self.restamp_contended(key, epoch, next)
+        self.restamp_contended(entries, key, seen, epoch, next);
+        true
     }
 
+    /// A stamp that moved after it was `seen` may still be an old one: the lock goes only where a
+    /// newer one stands.
     #[cold]
     #[inline(never)]
-    fn restamp_contended(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) -> bool {
+    fn restamp_contended(
+        &self,
+        entries: RwLockReadGuard<'_, TenantEntries>,
+        key: &TenantKey,
+        seen: u64,
+        epoch: u64,
+        next: impl Fn() -> u64,
+    ) {
+        let raised = |stamp: &AtomicU64| stamp.fetch_max(epoch, Ordering::Relaxed) <= epoch;
+        if seen <= epoch && entries.get(key).is_some_and(raised) {
+            return;
+        }
+        drop(entries);
+        #[cfg(test)]
+        tests::touch_order_tests::before_second_look();
         let mut drawn = Some(epoch);
-        self.restamp(key, || drawn.take().unwrap_or_else(&next))
+        self.restamp(key, || drawn.take().unwrap_or_else(&next));
     }
 
     /// Stamps `key` with `next` under the read lock; drops to the write lock only to lower a
     /// foreign stamp ahead of the local clock. When `seen > draw`, a second `next()` distinguishes
     /// a foreign stamp (`seen >= second`) from a concurrent local writer (`seen < second`);
-    /// drawing again under `write()` prevents ABA and stale-epoch regressions: every local stamp is
-    /// older than that draw, so `fetch_min` lowers only a foreign one. False if `key` is not here.
-    pub(super) fn restamp(&self, key: &TenantKey, mut next: impl FnMut() -> u64) -> bool {
-        let is_foreign = self.entries.read().get(key).map(|stamp| {
+    /// drawing again under `write()` prevents ABA and stale-epoch regressions.
+    /// Every local stamp is older than that draw, so `fetch_min` lowers only a foreign one.
+    pub(super) fn restamp(&self, key: &TenantKey, mut next: impl FnMut() -> u64) {
+        let is_foreign = self.entries.read().get(key).is_some_and(|stamp| {
             let draw = next();
             let seen = stamp.fetch_max(draw, Ordering::Relaxed);
             seen > draw && seen >= next()
         });
-        if is_foreign == Some(true) {
+        if is_foreign {
             if let Some(stamp) = self.entries.write().get(key) {
                 stamp.fetch_min(next(), Ordering::Relaxed);
             }
         }
-        is_foreign.is_some()
     }
 
     pub(super) fn insert(&self, key: TenantKey, value: u64) -> Option<u64> {
@@ -944,4 +961,4 @@ pub const MATCHED_TENANTS_CAP: usize = 8;
 
 #[cfg(test)]
 #[path = "../tests/unit/common/tests.rs"]
-mod tests;
+pub(super) mod tests;
