@@ -900,6 +900,24 @@ impl ZmqEngineClient {
         let _ = self.meta.request_timeout.set(timeout);
     }
 
+    /// Enable idle demotion on a fresh TokenSpeed connection before sharing it with workers.
+    pub fn with_tokenspeed_child_idle_timeout(
+        mut self,
+        timeout: Duration,
+    ) -> Result<Self, &'static str> {
+        if self.runtime() != RuntimeType::TokenSpeed || timeout.is_zero() {
+            return Err(
+                "child idle demotion requires a TokenSpeed connection and a positive timeout",
+            );
+        }
+        Arc::get_mut(&mut self.meta)
+            .ok_or("TokenSpeed connection already shared")?
+            .tokenspeed_session_cache
+            .set(SessionCache::with_idle_timeout(timeout))
+            .map_err(|_| "TokenSpeed session cache already initialized")?;
+        Ok(self)
+    }
+
     /// Whether every connected scheduler rank advertised the compact v2 managed EPD layout.
     pub fn ranks_support_compact_managed_layout(&self) -> bool {
         self.meta.ranks_support_compact_managed_layout
@@ -2697,7 +2715,7 @@ async fn control_on_every_rank<P: EngineProtocol>(
     Ok(replies.iter().map(control_outcome).collect())
 }
 
-/// Enqueue hints on the worker's input FIFO before the parent's generation.
+/// Enqueue hints on the worker's input FIFO before the triggering generation.
 fn queue_idle_children(client: &TokenSpeedClient, ids: Vec<String>) {
     let count = ids.len();
     let args = [json_to_msgpack(

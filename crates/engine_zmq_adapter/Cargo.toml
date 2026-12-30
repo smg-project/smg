@@ -34,7 +34,7 @@ tracing.workspace = true
 [dev-dependencies]
 engine-zmq-client = { workspace = true, features = ["mock-engine", "test-util"] }
 tempfile = "3"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "time"] }
 zeromq.workspace = true
 
 [lints]

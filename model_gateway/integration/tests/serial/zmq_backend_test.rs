@@ -1003,33 +1003,56 @@ fn zmq_link(fixture: &ZmqFixture, worker_type: WorkerType, engines: Option<usize
 async fn tokenspeed_checks_session_settings_before_the_zmq_handshake() {
     const EXPECTED: &str = "SMG_TEST_CACHE_SESSION_REGISTRATION_ERROR";
     if let Ok(expected) = std::env::var(EXPECTED) {
-        let mut link = zmq_link(&zmq_fixture(), WorkerType::Regular, None);
-        link.runtime = RuntimeType::TokenSpeed;
-        link.base_url = "invalid-worker-url".to_owned();
+        let link = ZmqLink {
+            base_url: "invalid-worker-url".to_owned(),
+            model_id: MODEL.to_owned(),
+            runtime: RuntimeType::TokenSpeed,
+            worker_type: WorkerType::Regular,
+            handshake_address: None,
+            engine_count: None,
+            pinned_by_rank: false,
+            startup: Duration::from_secs(1),
+            request_timeout: None,
+        };
         let error = BackendConnector.connect_zmq(link).await.err().unwrap();
         assert!(error.contains(&expected), "{error}");
         return;
     }
 
     let thread = std::thread::current();
-    for (mode, header, expected) in [
-        ("on", "thread-id", "SMG_TOKENSPEED_SESSION_CACHE must be"),
+    const TIMEOUT: &str = "SMG_TOKENSPEED_CHILD_IDLE_TIMEOUT_SECS";
+    for (mode, header, timeout, expected) in [
+        (
+            "on",
+            "thread-id",
+            "1",
+            "SMG_TOKENSPEED_SESSION_CACHE must be",
+        ),
         (
             "demote",
             "bad name",
+            "1",
             "invalid SMG_TOKENSPEED_SESSION_ID_HEADER",
         ),
-        ("off", "bad name", "ZMQ worker URL must be"),
+        ("off", "bad name", "0", "ZMQ worker URL must be"),
+        ("tag", "thread-id", "0", "ZMQ worker URL must be"),
+        ("demote", "thread-id", "0", TIMEOUT),
+        ("demote", "thread-id", "bad", TIMEOUT),
+        ("demote", "thread-id", "5", "ZMQ worker URL must be"),
     ] {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread.name().unwrap(), "--nocapture"])
             .env("SMG_TOKENSPEED_SESSION_CACHE", mode)
             .env("SMG_TOKENSPEED_SESSION_ID_HEADER", header)
             .env_remove("SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER")
+            .env(TIMEOUT, timeout)
             .env(EXPECTED, expected)
             .status()
             .unwrap();
-        assert!(status.success(), "mode={mode}, header={header}");
+        assert!(
+            status.success(),
+            "mode={mode}, header={header}, timeout={timeout}"
+        );
     }
 }
 

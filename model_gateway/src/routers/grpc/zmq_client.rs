@@ -15,7 +15,7 @@ use smg_worker::{
 use crate::routers::{common::placement::CountAtSend, grpc::proto_wrapper::ProtoGenerateRequest};
 
 mod cache_session;
-pub(crate) use cache_session::{validate_cache_session_config, CacheSessionHeaders};
+pub(crate) use cache_session::{cache_session_config, CacheSessionHeaders};
 
 /// The adapter makes `count` ahead of the request's first frame, past every refusal.
 pub(crate) async fn generate(

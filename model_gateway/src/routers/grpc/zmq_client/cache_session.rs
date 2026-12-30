@@ -1,7 +1,11 @@
 //! `SMG_TOKENSPEED_SESSION_CACHE` (off, tag or demote) defaults to off. A trusted ingress must
-//! supply unique IDs and route each family through the same gateway and worker.
+//! supply unique IDs with stable parents and route each family through the same gateway and worker.
+//! In demote mode a returning parent demotes its idle children. Optionally set
+//! `SMG_TOKENSPEED_CHILD_IDLE_TIMEOUT_SECS` to a positive whole number of seconds to also demote
+//! any child idle that long after its last in-flight request succeeds. The next session request
+//! checks for expiry. This can cost cache hits on late revisits, including for long prompts.
 
-use std::{env::VarError, ffi::OsString, sync::LazyLock};
+use std::{env::VarError, ffi::OsString, num::NonZeroU64, sync::LazyLock, time::Duration};
 
 use engine_zmq_adapter::TokenSpeedCacheSession;
 use http::{header::GetAll, HeaderMap, HeaderName, HeaderValue};
@@ -23,12 +27,26 @@ static HEADER_NAMES: LazyLock<Result<(HeaderName, HeaderName), &'static str>> =
         )
     });
 
-/// Check process-wide settings before registering a direct TokenSpeed worker.
-pub(crate) fn validate_cache_session_config() -> Result<(), &'static str> {
-    if !matches!((*MODE)?, Mode::Off) {
+static CHILD_IDLE_TIMEOUT: LazyLock<Result<Option<Duration>, &'static str>> = LazyLock::new(|| {
+    const INVALID: &str = "SMG_TOKENSPEED_CHILD_IDLE_TIMEOUT_SECS must be a positive integer";
+    let secs = match std::env::var("SMG_TOKENSPEED_CHILD_IDLE_TIMEOUT_SECS") {
+        Err(VarError::NotPresent) => return Ok(None),
+        Err(VarError::NotUnicode(_)) => return Err(INVALID),
+        Ok(value) => value.parse::<NonZeroU64>().map_err(|_| INVALID)?,
+    };
+    Ok(Some(Duration::from_secs(secs.get())))
+});
+
+/// Validate the settings and return the optional timeout before connecting a TokenSpeed worker.
+pub(crate) fn cache_session_config() -> Result<Option<Duration>, &'static str> {
+    let mode = (*MODE)?;
+    if !matches!(mode, Mode::Off) {
         HEADER_NAMES.as_ref().map_err(|&error| error)?;
     }
-    Ok(())
+    if matches!(mode, Mode::Demote) {
+        return *CHILD_IDLE_TIMEOUT;
+    }
+    Ok(None)
 }
 
 fn header_names(
