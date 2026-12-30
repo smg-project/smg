@@ -25,7 +25,7 @@ pub(super) fn calls(
     count: Count<'_>,
 ) -> Grammar {
     let (open, between, close) = framing(dialect.framing);
-    count.triggered(
+    count.one_block().triggered(
         vec![markers.call_open.to_string()],
         vec![Tag::new(
             format!("{}{open}", markers.call_open),
@@ -564,6 +564,7 @@ mod tests {
                     "end": "</function_calls>",
                 }],
                 "at_least_one": true,
+                "stop_after_first": true,
             }})
         );
     }
