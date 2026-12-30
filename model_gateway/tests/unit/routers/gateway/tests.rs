@@ -1983,6 +1983,11 @@ fn select_router_for_model_follows_set_models_provider_overrides_and_fallback() 
         vec![ModelCard::new("custom-claude").with_provider(ProviderType::Anthropic)],
     );
     assert_eq!(router_name(&gateway, "custom-claude"), Some("anthropic"));
+    registry.refresh_models(
+        &untagged,
+        vec![ModelCard::new("custom-claude").with_provider(ProviderType::OpenAI)],
+    );
+    assert_eq!(router_name(&gateway, "custom-claude"), Some("openai"));
     registry.refresh_models(&untagged, vec![]);
     assert_eq!(router_name(&gateway, "custom-claude"), Some("openai"));
 
@@ -2170,5 +2175,168 @@ fn select_router_for_model_waits_for_fleet_publication_during_refresh_models() {
             .map(|r| r.router_type()),
         Some("anthropic"),
         "router dispatch switches to Anthropic once the fleet publishes"
+    );
+}
+
+#[test]
+fn select_router_for_model_follows_first_registered_external_worker_not_fleet_order() {
+    use openai_protocol::worker::{ProviderType, WorkerSpec};
+    use smg_worker::identity::basic::Worker;
+
+    let mount = || {
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut gateway = Gateway::new(Arc::clone(&registry));
+        gateway.enable_igw = true;
+        let gateway = Arc::new(gateway);
+        gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
+        gateway.register_router(
+            router_ids::HTTP_OPENAI,
+            Arc::new(NamedMessagesRouter("openai")),
+        );
+        gateway.register_router(
+            router_ids::HTTP_ANTHROPIC,
+            Arc::new(NamedMessagesRouter("anthropic")),
+        );
+        (registry, gateway)
+    };
+
+    // Two external workers listing the same model under different providers: registration order
+    // (the model's own External pool order) must always win, independent of DashMap seed.
+    for i in 0..16 {
+        let make = |url: String, provider: ProviderType| -> Arc<dyn Worker> {
+            Arc::new(
+                BasicWorkerBuilder::new(url)
+                    .runtime_type(RuntimeType::External)
+                    .model(ModelCard::new("shared").with_provider(provider))
+                    .build(),
+            )
+        };
+
+        let (reg_oa, gw_oa) = mount();
+        reg_oa
+            .register(make(format!("http://oa-a-{i}:8000"), ProviderType::OpenAI))
+            .expect("register openai first");
+        reg_oa
+            .register(make(
+                format!("http://oa-b-{i}:8000"),
+                ProviderType::Anthropic,
+            ))
+            .expect("register anthropic second");
+        assert_eq!(
+            gw_oa
+                .select_router_for_model(Some("shared"))
+                .map(|r| r.router_type()),
+            Some("openai"),
+            "OpenAI registered first must win for pair {i}"
+        );
+
+        let (reg_ao, gw_ao) = mount();
+        reg_ao
+            .register(make(
+                format!("http://ao-a-{i}:8000"),
+                ProviderType::Anthropic,
+            ))
+            .expect("register anthropic first");
+        reg_ao
+            .register(make(format!("http://ao-b-{i}:8000"), ProviderType::OpenAI))
+            .expect("register openai second");
+        assert_eq!(
+            gw_ao
+                .select_router_for_model(Some("shared"))
+                .map(|r| r.router_type()),
+            Some("anthropic"),
+            "Anthropic registered first must win for pair {i}"
+        );
+
+        // Indexed Anthropic worker beside a wildcard OpenAI proxy refreshed with the same ID:
+        // the wildcard proxy must not hijack the indexed worker's provider router.
+        let (reg_wc, gw_wc) = mount();
+        let indexed: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(format!("http://indexed-{i}:8000"))
+                .runtime_type(RuntimeType::External)
+                .model(ModelCard::new("claude-sonnet-4").with_provider(ProviderType::Anthropic))
+                .build(),
+        );
+        let mut wc_spec = WorkerSpec::new(format!("http://wildcard-{i}:8000"));
+        wc_spec.runtime_type = RuntimeType::External;
+        wc_spec.provider = Some(ProviderType::OpenAI);
+        let wildcard: Arc<dyn Worker> = Arc::new(BasicWorkerBuilder::from_spec(wc_spec).build());
+        reg_wc.register(indexed).expect("register indexed");
+        reg_wc
+            .register(Arc::clone(&wildcard))
+            .expect("register wildcard");
+        reg_wc.refresh_models(
+            &wildcard,
+            vec![ModelCard::new("claude-sonnet-4").with_provider(ProviderType::OpenAI)],
+        );
+        assert_eq!(
+            gw_wc
+                .select_router_for_model(Some("claude-sonnet-4"))
+                .map(|r| r.router_type()),
+            Some("anthropic"),
+            "refreshed wildcard proxy must not override indexed worker's provider for pair {i}"
+        );
+    }
+}
+
+#[test]
+fn select_router_for_model_ignores_rejected_external_alias_after_refresh() {
+    use openai_protocol::worker::{ProviderType, WorkerSpec};
+    use smg_worker::identity::basic::Worker;
+
+    let registry = Arc::new(WorkerRegistry::new());
+    let mut gateway = Gateway::new(Arc::clone(&registry));
+    gateway.enable_igw = true;
+    let gateway = Arc::new(gateway);
+    gateway.register_router(router_ids::HTTP_REGULAR, Arc::new(StubRouter));
+    gateway.register_router(
+        router_ids::HTTP_OPENAI,
+        Arc::new(NamedMessagesRouter("openai")),
+    );
+    gateway.register_router(
+        router_ids::HTTP_ANTHROPIC,
+        Arc::new(NamedMessagesRouter("anthropic")),
+    );
+
+    let mut openai_spec = WorkerSpec::new("http://owner-openai:8000");
+    openai_spec.runtime_type = RuntimeType::External;
+    openai_spec.provider = Some(ProviderType::OpenAI);
+    let owner: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::from_spec(openai_spec)
+            .model(ModelCard::new("foo"))
+            .build(),
+    );
+    let aliasing: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("http://aliasing-anthropic:8000")
+            .runtime_type(RuntimeType::External)
+            .model(
+                ModelCard::new("bar")
+                    .with_alias("foo")
+                    .with_provider(ProviderType::Anthropic),
+            )
+            .build(),
+    );
+    registry
+        .register(Arc::clone(&owner))
+        .expect("register owner");
+    registry.register(aliasing).expect("register aliasing");
+
+    assert_eq!(
+        gateway
+            .select_router_for_model(Some("foo"))
+            .map(|r| r.router_type()),
+        Some("openai"),
+        "before refresh, foo routes to its registered OpenAI owner"
+    );
+
+    // Owner refreshes to a non-empty catalogue without foo; model_index retains the owner, and
+    // the other worker's rejected alias must not take over routing for foo.
+    registry.refresh_models(&owner, vec![ModelCard::new("other")]);
+    assert_eq!(
+        gateway
+            .select_router_for_model(Some("foo"))
+            .map(|r| r.router_type()),
+        Some("openai"),
+        "after refresh, rejected external alias must not take over foo"
     );
 }

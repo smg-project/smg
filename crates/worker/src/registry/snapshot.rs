@@ -332,7 +332,7 @@ impl InferencePoolCounts {
 struct FleetProviderIndex {
     providers: FxHashMap<(WorkerType, Wire), Option<Option<ProviderType>>>,
     model_providers: FxHashMap<Box<str>, ProviderGroups>,
-    first_external_provider: FxHashMap<Box<str>, Option<ProviderType>>,
+    external_worker_providers: FxHashMap<usize, FxHashMap<Box<str>, Option<ProviderType>>>,
     wildcard_workers: ProviderGroups,
 }
 
@@ -656,8 +656,6 @@ impl RoutingSnapshot {
     pub fn of_fleet(members: Workers) -> Self {
         let mut snap = Self::of(members);
         let mut seen = FxHashSet::default();
-        let mut canonical = FxHashSet::default();
-        let mut canonical_external = FxHashSet::default();
         let mut idx = FleetProviderIndex::default();
         let mut record = |k, p: Option<&ProviderType>| {
             let slot = idx.providers.entry(k).or_insert_with(|| Some(p.cloned()));
@@ -670,11 +668,7 @@ impl RoutingSnapshot {
             let default = w.default_provider();
             record(k, default);
             seen.clear();
-            canonical.clear();
             w.any_model(&mut |c| {
-                if k.1 .0 == RuntimeType::External {
-                    canonical.insert(c.id.clone());
-                }
                 seen.insert(c.id.clone());
                 seen.extend(c.aliases.iter().cloned());
                 false
@@ -683,27 +677,25 @@ impl RoutingSnapshot {
                 let group = (k, default.cloned(), false);
                 group_workers(&mut idx.wildcard_workers, group).push(Arc::clone(w));
             }
+            let mut worker_cards = (k.1 .0 == RuntimeType::External && !seen.is_empty())
+                .then(|| FxHashMap::with_capacity_and_hasher(seen.len(), Default::default()));
             for id in seen.drain() {
                 let p = w.effective_provider_for_model(&id);
-                if k.1 .0 == RuntimeType::External {
-                    let key: Box<str> = id.as_str().into();
-                    if canonical.contains(&id) {
-                        if canonical_external.insert(key.clone()) {
-                            idx.first_external_provider.insert(key, p.clone());
-                        }
-                    } else {
-                        idx.first_external_provider
-                            .entry(key)
-                            .or_insert_with(|| p.clone());
-                    }
-                }
                 // A providerless worker counts once, as `None`: its cards never make a fleet mixed.
                 if default.is_some() {
                     record(k, p.as_ref());
                 }
                 let fallback = p.is_some() && default.is_none();
-                let groups = idx.model_providers.entry(id.into_boxed_str()).or_default();
+                let id_box: Box<str> = id.into_boxed_str();
+                if let Some(cards) = worker_cards.as_mut() {
+                    cards.insert(id_box.clone(), p.clone());
+                }
+                let groups = idx.model_providers.entry(id_box).or_default();
                 group_workers(groups, (k, p, fallback)).push(Arc::clone(w));
+            }
+            if let Some(cards) = worker_cards {
+                idx.external_worker_providers
+                    .insert(Arc::as_ptr(w).cast::<()>().addr(), cards);
             }
         }
         snap.provider_index = Some(Box::new(idx));
@@ -849,13 +841,20 @@ impl RoutingSnapshot {
         self.several_models
     }
 
-    /// Published effective provider of the first external worker listing `model_id` in this fleet
-    /// snapshot (`Some(None)` for one without a provider); `None` when none lists it or on a
-    /// per-model snapshot built without [`Self::of_fleet`].
-    pub fn published_external_provider(&self, model_id: &str) -> Option<Option<&ProviderType>> {
+    /// Published effective provider of external `worker` for `model_id` in this fleet snapshot
+    /// (`Some(None)` when `worker` lists `model_id` with no provider); `None` when `worker` is
+    /// not an external worker listing `model_id` in this snapshot or on a per-model snapshot built
+    /// without [`Self::of_fleet`].
+    pub fn published_external_provider_for(
+        &self,
+        worker: &Arc<dyn Worker>,
+        model_id: &str,
+    ) -> Option<Option<&ProviderType>> {
+        let worker_id = Arc::as_ptr(worker).cast::<()>().addr();
         self.provider_index
             .as_deref()?
-            .first_external_provider
+            .external_worker_providers
+            .get(&worker_id)?
             .get(model_id)
             .map(Option::as_ref)
     }
@@ -3123,26 +3122,23 @@ mod tests {
     }
 
     #[test]
-    fn published_external_provider_handles_per_model_providerless_and_canonical_precedence() {
+    fn published_external_provider_for_scopes_lookup_to_each_external_worker() {
         use crate::worker::WorkerSpec;
+
         let untagged: Arc<dyn Worker> = Arc::new(
             BasicWorkerBuilder::new("http://untagged:8000")
                 .runtime_type(RuntimeType::External)
                 .model(ModelCard::new("plain"))
                 .build(),
         );
-        let aliasing: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("http://aliasing:8000")
+        let anthropic: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://anthropic:8000")
                 .runtime_type(RuntimeType::External)
-                .model(
-                    ModelCard::new("other")
-                        .with_alias("shared")
-                        .with_provider(ProviderType::Anthropic),
-                )
+                .model(ModelCard::new("shared").with_provider(ProviderType::Anthropic))
                 .build(),
         );
-        let canonical: Arc<dyn Worker> = Arc::new(
-            BasicWorkerBuilder::new("http://canonical:8000")
+        let openai: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://openai:8000")
                 .runtime_type(RuntimeType::External)
                 .model(ModelCard::new("shared").with_provider(ProviderType::OpenAI))
                 .build(),
@@ -3155,17 +3151,42 @@ mod tests {
                 .build(),
         );
 
-        let members: Workers = Arc::from(vec![untagged, aliasing, canonical, local]);
+        let members: Workers = Arc::from(vec![
+            Arc::clone(&untagged),
+            Arc::clone(&anthropic),
+            Arc::clone(&openai),
+            Arc::clone(&local),
+        ]);
         let per_model = RoutingSnapshot::of(Arc::clone(&members));
-        assert_eq!(per_model.published_external_provider("plain"), None);
+        assert_eq!(
+            per_model.published_external_provider_for(&untagged, "plain"),
+            None
+        );
 
         let fleet = RoutingSnapshot::of_fleet(members);
-        assert_eq!(fleet.published_external_provider("plain"), Some(None));
         assert_eq!(
-            fleet.published_external_provider("shared"),
+            fleet.published_external_provider_for(&untagged, "plain"),
+            Some(None)
+        );
+        assert_eq!(
+            fleet.published_external_provider_for(&anthropic, "shared"),
+            Some(Some(&ProviderType::Anthropic))
+        );
+        assert_eq!(
+            fleet.published_external_provider_for(&openai, "shared"),
             Some(Some(&ProviderType::OpenAI))
         );
-        assert_eq!(fleet.published_external_provider("local-only"), None);
-        assert_eq!(fleet.published_external_provider("missing"), None);
+        assert_eq!(
+            fleet.published_external_provider_for(&untagged, "shared"),
+            None
+        );
+        assert_eq!(
+            fleet.published_external_provider_for(&local, "local-only"),
+            None
+        );
+        assert_eq!(
+            fleet.published_external_provider_for(&openai, "missing"),
+            None
+        );
     }
 }

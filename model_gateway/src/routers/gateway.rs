@@ -452,7 +452,10 @@ impl Gateway {
         if let Some(model) = model_id {
             if let Some(external) = snapshot.pool(RoutingPool::External).first() {
                 let fleet = self.worker_registry.global_generation();
-                let router = match fleet.routing().published_external_provider(model) {
+                let router = match fleet
+                    .routing()
+                    .published_external_provider_for(external, model)
+                {
                     Some(provider) => self.external_router_for(provider),
                     None => self.external_router_for(external.provider_for_model(model)),
                 };
