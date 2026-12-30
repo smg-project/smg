@@ -266,6 +266,77 @@ async fn a_callers_credential_reaches_the_providers_of_its_api_family_alone() {
 }
 
 #[tokio::test]
+async fn a_callers_credential_for_models_does_not_reach_a_proxy_declared_for_another_provider() {
+    let (unnamed_url, seen_by_unnamed) = recording_provider("open").await;
+    let (claude_proxy_url, seen_by_claude_proxy) = recording_provider("claude").await;
+    let registry = WorkerRegistry::new();
+    registry.register(external_worker(serde_json::json!({
+        "url": unnamed_url,
+        "runtime_type": "external",
+    })));
+    registry.register(external_worker(serde_json::json!({
+        "url": claude_proxy_url,
+        "runtime_type": "external",
+        "models": [{"id": "proxied-claude", "provider": "anthropic"}],
+    })));
+    let client = http_client();
+    let gateway_auth = AuthConfig::with_tenant_keys(None, &[]);
+
+    let mut openai_style = HeaderMap::new();
+    openai_style.insert(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer openai-caller-key"),
+    );
+    let listed = json_of(
+        list_models_with(
+            &registry,
+            &client,
+            &gateway_auth,
+            &openai_style,
+            None,
+            rid(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed_ids(&listed), ["open-model"], "{listed}");
+    assert_eq!(
+        *seen_by_unnamed.lock().unwrap(),
+        ["authorization=Bearer openai-caller-key"]
+    );
+    assert!(
+        seen_by_claude_proxy.lock().unwrap().is_empty(),
+        "an OpenAI-style key reached the Anthropic-declared proxy: {:?}",
+        seen_by_claude_proxy.lock().unwrap()
+    );
+
+    let mut messages_style = HeaderMap::new();
+    messages_style.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    messages_style.insert(
+        "x-api-key",
+        HeaderValue::from_static("anthropic-caller-key"),
+    );
+    let listed = json_of(
+        list_models_with(
+            &registry,
+            &client,
+            &gateway_auth,
+            &messages_style,
+            None,
+            rid(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(listed_ids(&listed), ["claude-model"], "{listed}");
+    assert_eq!(
+        *seen_by_claude_proxy.lock().unwrap(),
+        ["authorization=Bearer anthropic-caller-key"]
+    );
+    assert_eq!(seen_by_unnamed.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn the_list_is_in_id_order_whatever_the_registrys() {
     let inventory = || {
         let mut aliased = ModelCard::new("m-b");
