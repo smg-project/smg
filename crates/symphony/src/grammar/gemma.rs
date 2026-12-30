@@ -1,8 +1,7 @@
 //! Gemma's calls, written from the table's markers as Gemma 4's `format_argument` macro writes
-//! them; every bound falls back to a string or a bare literal (an object's members to any pairs
-//! of a key and one), since the tag format has no rule that names itself.
-
-use std::collections::{BinaryHeap, HashSet};
+//! them. Open values nest objects and lists up to [`OPEN_DEPTH`] levels deep inside `Tag`
+//! containers; every object and list picks the deepest level that stays within [`NODES`] without
+//! dropping named members or constraints that fit at depth 0.
 
 use openai_protocol::common::Tool;
 use serde_json::Value;
@@ -19,79 +18,27 @@ const KEY: &str = r"[^:,{}\[\]<]+";
 /// The walk recurses once per level on the request's thread: [`VALUES`] levels of distinct
 /// definitions can overflow a two-megabyte debug stack.
 const DEPTH: usize = 8;
+const OPEN_DEPTH: usize = 2;
+const LEVELS: usize = OPEN_DEPTH + 1;
 const TYPES: [&str; 7] = [
     "string", "integer", "number", "boolean", "null", "object", "array",
 ];
-/// Nested container levels admitted inside an open object, open list or untyped parameter.
-const OPEN_DEPTH: usize = 2;
-/// How many values a kept tag spells before the rest give way to a string or a bare literal.
-/// Past [`WORK`] visits a retry drops straight to depth 0, so each [`fit_slots`] walks its open
-/// slots at most once more.
+/// How many values a tag spells before the rest give way to a string or a bare literal: the walk
+/// down a schema is depth first and eager, so this bounds its work whatever the schema's shape.
 const VALUES: usize = 256;
-const WORK: usize = VALUES * 2;
-const VISITS: usize = VALUES * 16;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ShrinkKind {
-    Object,
-    Array,
-    ContainerUnion { has_obj: bool, has_arr: bool },
-    Any,
-}
-
-struct OpenSizes {
-    object: [usize; OPEN_DEPTH + 1],
-    array: [usize; OPEN_DEPTH + 1],
-    any: [usize; OPEN_DEPTH + 1],
-    any_tag: [usize; OPEN_DEPTH + 1],
-}
-
-impl OpenSizes {
-    fn nodes(&self, kind: ShrinkKind, depth: usize, in_tag: bool) -> usize {
-        match kind {
-            ShrinkKind::Object => self.object[depth],
-            ShrinkKind::Array => self.array[depth],
-            ShrinkKind::ContainerUnion {
-                has_obj: true,
-                has_arr: true,
-            } => 1 + self.object[depth] + self.array[depth],
-            ShrinkKind::ContainerUnion {
-                has_obj: true,
-                has_arr: false,
-            } => self.object[depth],
-            ShrinkKind::ContainerUnion {
-                has_obj: false,
-                has_arr: true,
-            } => self.array[depth],
-            ShrinkKind::ContainerUnion {
-                has_obj: false,
-                has_arr: false,
-            }
-            | ShrinkKind::Any => {
-                if in_tag {
-                    self.any_tag[depth]
-                } else {
-                    self.any[depth]
-                }
-            }
-        }
-    }
-}
+const VALUE_TAG: [usize; LEVELS] = [4, 38, 174];
+const VALUE_OUT: [usize; LEVELS] = [6, 40, 176];
+const OPEN_OBJ: [usize; LEVELS] = [20, 88, 360];
+const OPEN_LIST: [usize; LEVELS] = [14, 82, 354];
+const ANY_PAIRS: [usize; LEVELS] = [23, 91, 363];
 
 struct Walk {
     expanding: Vec<String>,
     depth: usize,
     values: usize,
-    work: usize,
-    visits: usize,
-    open: usize,
-    used_open: usize,
+    fallback_budget: usize,
     in_tag: bool,
-    has_required: bool,
-    starved: bool,
-    fallback_open: bool,
-    #[cfg(test)]
-    calls: usize,
 }
 
 impl Walk {
@@ -100,16 +47,593 @@ impl Walk {
             expanding: Vec::new(),
             depth: DEPTH,
             values: VALUES,
-            work: WORK,
-            visits: VISITS,
-            open: OPEN_DEPTH,
-            used_open: 0,
+            fallback_budget: VALUES,
             in_tag: false,
-            has_required: false,
-            starved: false,
-            fallback_open: false,
-            #[cfg(test)]
-            calls: 0,
+        }
+    }
+}
+
+/// Intermediate grammar built in one single schema walk; each node carries its exact node counts
+/// for open depths `0..=OPEN_DEPTH` so every object and list picks the deepest level that fits
+/// within [`NODES`] in O(|Tree|) without re-walking schemas.
+struct Pair {
+    key: String,
+    value: Tree,
+    required: bool,
+    pick: [usize; LEVELS],
+}
+
+enum Tree {
+    Fixed {
+        grammar: Grammar,
+        nodes: usize,
+    },
+    OpenValue {
+        in_tag: bool,
+        fixed_scalar: bool,
+    },
+    OpenObject {
+        braced: bool,
+    },
+    OpenList,
+    Members {
+        pairs: Vec<Pair>,
+        braced: bool,
+        has_required: bool,
+        costs: [usize; LEVELS],
+    },
+    List {
+        item: Box<Tree>,
+        pick: [usize; LEVELS],
+        costs: [usize; LEVELS],
+    },
+    Or {
+        branches: Vec<Tree>,
+        pick: [usize; LEVELS],
+        costs: [usize; LEVELS],
+    },
+}
+
+fn may_start_of(pairs: &[Pair]) -> usize {
+    pairs
+        .iter()
+        .position(|pair| pair.required)
+        .map_or(pairs.len(), |at| at + 1)
+}
+
+fn upgrade_step(
+    pairs: &[Pair],
+    may_start: usize,
+    cur: &mut [usize],
+    total: &mut usize,
+    cap: usize,
+    target: usize,
+) -> usize {
+    let mut upgrades: Vec<(usize, usize)> = Vec::new();
+    let mut full_delta = 0usize;
+    for (i, pair) in pairs.iter().enumerate() {
+        if cur[i] < target {
+            let vc = pair.value.costs();
+            let delta = (i + 1)
+                .min(may_start)
+                .saturating_mul(vc[target] - vc[cur[i]]);
+            if delta == 0 {
+                cur[i] = target;
+            } else {
+                full_delta = full_delta.saturating_add(delta);
+                upgrades.push((delta, i));
+            }
+        }
+    }
+    if total.saturating_add(full_delta) <= cap {
+        for &(_, i) in &upgrades {
+            cur[i] = target;
+        }
+        *total += full_delta;
+        return full_delta;
+    }
+    upgrades.sort_unstable();
+    let mut added = 0usize;
+    for (delta, i) in upgrades {
+        if total.saturating_add(delta) <= cap {
+            cur[i] = target;
+            *total += delta;
+            added += delta;
+        }
+    }
+    added
+}
+
+fn best_pair_collapse(pairs: &[Pair], may_start: usize) -> Option<(usize, bool, usize)> {
+    pairs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, pair)| {
+            let (inner_req, sav) = best_collapse(&pair.value)?;
+            let mult = (i + 1).min(may_start);
+            Some((
+                pair.required,
+                inner_req,
+                std::cmp::Reverse(mult.saturating_mul(sav)),
+                i,
+            ))
+        })
+        .min()
+        .map(|(_, inner_req, std::cmp::Reverse(sav), i)| (i, inner_req, sav))
+}
+
+impl Tree {
+    fn fixed(grammar: Grammar) -> Self {
+        let nodes = grammar.nodes();
+        Self::Fixed { grammar, nodes }
+    }
+
+    fn has_required(&self) -> bool {
+        match self {
+            Self::Members { has_required, .. } => *has_required,
+            Self::List { item, .. } => item.has_required(),
+            Self::Or { branches, .. } => branches.iter().any(Self::has_required),
+            Self::Fixed { .. }
+            | Self::OpenValue { .. }
+            | Self::OpenObject { .. }
+            | Self::OpenList => false,
+        }
+    }
+
+    fn costs(&self) -> [usize; LEVELS] {
+        match self {
+            Self::Fixed { nodes, .. } => [*nodes; LEVELS],
+            Self::OpenValue {
+                in_tag,
+                fixed_scalar: true,
+            } => [if *in_tag { VALUE_TAG[0] } else { VALUE_OUT[0] }; LEVELS],
+            Self::OpenValue {
+                in_tag: true,
+                fixed_scalar: false,
+            } => VALUE_TAG,
+            Self::OpenValue {
+                in_tag: false,
+                fixed_scalar: false,
+            } => VALUE_OUT,
+            Self::OpenObject { braced: true } => OPEN_OBJ,
+            Self::OpenObject { braced: false } => ANY_PAIRS,
+            Self::OpenList => OPEN_LIST,
+            Self::Members { costs, .. } | Self::List { costs, .. } | Self::Or { costs, .. } => {
+                *costs
+            }
+        }
+    }
+
+    fn members(mut pairs: Vec<Pair>, braced: bool) -> Self {
+        let may_start = may_start_of(&pairs);
+        let weights0: Vec<(usize, bool)> = pairs
+            .iter()
+            .map(|pair| (pair.value.costs()[0] + 2, pair.required))
+            .collect();
+        let mut total0 = joined_nodes(&weights0);
+        while total0 > NODES {
+            let Some((index, _, _)) = best_pair_collapse(&pairs, may_start) else {
+                break;
+            };
+            let sav = apply_collapse(&mut pairs[index].value);
+            total0 = total0.saturating_sub((index + 1).min(may_start).saturating_mul(sav));
+        }
+        if total0 > NODES {
+            return Self::OpenObject { braced };
+        }
+        Self::finalize_members(pairs, braced, may_start, total0)
+    }
+
+    fn finalize_members(
+        mut pairs: Vec<Pair>,
+        braced: bool,
+        may_start: usize,
+        total0: usize,
+    ) -> Self {
+        let wrap = if braced { 3 } else { 0 };
+        let mut costs = [0usize; LEVELS];
+        costs[0] = total0 + wrap;
+        let mut cur = vec![0usize; pairs.len()];
+        let mut total = total0;
+        for d in 1..LEVELS {
+            upgrade_step(&pairs, may_start, &mut cur, &mut total, NODES, d);
+            for (pair, &u) in pairs.iter_mut().zip(&cur) {
+                pair.pick[d] = u;
+            }
+            costs[d] = total + wrap;
+        }
+        let has_required = pairs
+            .iter()
+            .any(|pair| pair.required || pair.value.has_required());
+        Self::Members {
+            pairs,
+            braced,
+            has_required,
+            costs,
+        }
+    }
+
+    fn list(mut item: Tree) -> Self {
+        while item.costs()[0].saturating_mul(2).saturating_add(6) > NODES {
+            if best_collapse(&item).is_none() {
+                break;
+            }
+            apply_collapse(&mut item);
+        }
+        if item.costs()[0].saturating_mul(2).saturating_add(6) > NODES {
+            item = container_fallback(&item);
+        }
+        let item_costs = item.costs();
+        let mut pick = [0usize; LEVELS];
+        let mut costs = [0usize; LEVELS];
+        for d in 0..LEVELS {
+            let chosen = (0..=d)
+                .rev()
+                .find(|&u| item_costs[u].saturating_mul(2).saturating_add(6) <= NODES)
+                .unwrap_or(0);
+            pick[d] = chosen;
+            costs[d] = item_costs[chosen].saturating_mul(2).saturating_add(6);
+        }
+        Self::List {
+            item: Box::new(item),
+            pick,
+            costs,
+        }
+    }
+
+    fn or(mut branches: Vec<Tree>, none: impl FnOnce() -> Tree) -> Self {
+        match branches.len() {
+            0 => none(),
+            1 => branches.swap_remove(0),
+            _ => {
+                loop {
+                    let total0 = branches
+                        .iter()
+                        .fold(1usize, |acc, branch| acc.saturating_add(branch.costs()[0]));
+                    if total0 <= NODES {
+                        break;
+                    }
+                    let Some((index, _, _)) = or_collapse(&branches) else {
+                        break;
+                    };
+                    apply_collapse(&mut branches[index]);
+                }
+                Self::finalize_or(branches)
+            }
+        }
+    }
+
+    fn finalize_or(branches: Vec<Tree>) -> Self {
+        let mut totals = [1usize; LEVELS];
+        for branch in &branches {
+            let c = branch.costs();
+            for d in 0..LEVELS {
+                totals[d] = totals[d].saturating_add(c[d]);
+            }
+        }
+        let mut pick = [0usize; LEVELS];
+        let mut costs = [0usize; LEVELS];
+        for d in 0..LEVELS {
+            let chosen = (0..=d).rev().find(|&u| totals[u] <= NODES).unwrap_or(0);
+            pick[d] = chosen;
+            costs[d] = totals[chosen];
+        }
+        Self::Or {
+            branches,
+            pick,
+            costs,
+        }
+    }
+
+    fn build(self, ends: &Ends<'_>, depth: usize) -> Grammar {
+        let slack = NODES.saturating_sub(self.costs()[depth]);
+        self.build_with_slack(ends, depth, slack).0
+    }
+
+    fn build_with_slack(self, ends: &Ends<'_>, depth: usize, mut slack: usize) -> (Grammar, usize) {
+        match self {
+            Self::Fixed { grammar, .. } => (grammar, 0),
+            Self::OpenValue {
+                in_tag,
+                fixed_scalar,
+            } => (
+                ends.any_value(if fixed_scalar { 0 } else { depth }, in_tag),
+                0,
+            ),
+            Self::OpenObject { braced: true } => (ends.open_object(depth), 0),
+            Self::OpenObject { braced: false } => (any_pairs(ends.any_value(depth, false)), 0),
+            Self::OpenList => (ends.open_list(depth), 0),
+            Self::Members {
+                pairs,
+                braced,
+                costs,
+                ..
+            } => {
+                let wrap = if braced { 3 } else { 0 };
+                let may_start = may_start_of(&pairs);
+                let mut cur: Vec<usize> = pairs.iter().map(|pair| pair.pick[depth]).collect();
+                let mut total = costs[depth].saturating_sub(wrap);
+                let cap = total.saturating_add(slack).min(NODES);
+                let mut added = 0usize;
+                if total < cap {
+                    for target in 1..LEVELS {
+                        added += upgrade_step(&pairs, may_start, &mut cur, &mut total, cap, target);
+                    }
+                    slack = cap.saturating_sub(total);
+                }
+                let built: Vec<(Grammar, bool)> = pairs
+                    .into_iter()
+                    .zip(cur)
+                    .enumerate()
+                    .map(|(i, (pair, use_d))| {
+                        let mult = (i + 1).min(may_start);
+                        let (val_g, child_added) =
+                            pair.value.build_with_slack(ends, use_d, slack / mult);
+                        let cost = mult.saturating_mul(child_added);
+                        slack = slack.saturating_sub(cost);
+                        added += cost;
+                        let item = Grammar::Sequence(vec![
+                            Grammar::ConstString(format!("{}:", pair.key)),
+                            val_g,
+                        ]);
+                        (item, pair.required)
+                    })
+                    .collect();
+                let body = joined(&built, ",");
+                let grammar = if braced {
+                    Grammar::Sequence(vec![
+                        Grammar::ConstString("{".to_string()),
+                        body,
+                        Grammar::ConstString("}".to_string()),
+                    ])
+                } else {
+                    body
+                };
+                (grammar, added)
+            }
+            Self::List { item, pick, .. } => (
+                Grammar::Tag(Tag::new(
+                    "[".to_string(),
+                    Grammar::Optional(Box::new(repeated(
+                        item.build_with_slack(ends, pick[depth], 0).0,
+                        ",",
+                    ))),
+                    "]".to_string(),
+                )),
+                0,
+            ),
+            Self::Or { branches, pick, .. } => {
+                let use_d = pick[depth];
+                (
+                    Grammar::Or(
+                        branches
+                            .into_iter()
+                            .map(|branch| branch.build_with_slack(ends, use_d, 0).0)
+                            .collect(),
+                    ),
+                    0,
+                )
+            }
+        }
+    }
+}
+
+fn or_collapse(branches: &[Tree]) -> Option<(usize, bool, usize)> {
+    branches
+        .iter()
+        .enumerate()
+        .filter_map(|(i, branch)| {
+            let (hr, sav) = best_collapse(branch)?;
+            Some((hr, std::cmp::Reverse(sav), i))
+        })
+        .min()
+        .map(|(hr, std::cmp::Reverse(sav), i)| (i, hr, sav))
+}
+
+fn best_collapse(tree: &Tree) -> Option<(bool, usize)> {
+    match tree {
+        Tree::Members {
+            pairs,
+            has_required,
+            costs,
+            ..
+        } => {
+            if *has_required {
+                if let Some((_, inner_req, sav)) = best_pair_collapse(pairs, may_start_of(pairs)) {
+                    return Some((inner_req, sav));
+                }
+            }
+            let sav = costs[0].checked_sub(OPEN_OBJ[0]).filter(|&s| s > 0)?;
+            Some((*has_required, sav))
+        }
+        Tree::List { item, costs, .. } => {
+            if let Some((hr, sav)) = best_collapse(item) {
+                return Some((hr, sav.saturating_mul(2)));
+            }
+            let sav = costs[0].checked_sub(OPEN_LIST[0]).filter(|&s| s > 0)?;
+            Some((item.has_required(), sav))
+        }
+        Tree::Or { branches, .. } => or_collapse(branches).map(|(_, hr, sav)| (hr, sav)),
+        Tree::Fixed { .. } | Tree::OpenValue { .. } | Tree::OpenObject { .. } | Tree::OpenList => {
+            None
+        }
+    }
+}
+
+fn apply_collapse(tree: &mut Tree) -> usize {
+    let before = tree.costs()[0];
+    match tree {
+        Tree::Members {
+            pairs,
+            has_required,
+            ..
+        } => {
+            if *has_required {
+                let may_start = may_start_of(pairs);
+                if let Some((index, _, _)) = best_pair_collapse(pairs, may_start) {
+                    let sav = apply_collapse(&mut pairs[index].value);
+                    let total0 = before
+                        .saturating_sub(3)
+                        .saturating_sub((index + 1).min(may_start).saturating_mul(sav));
+                    let mut rebuilt = std::mem::take(pairs);
+                    for pair in &mut rebuilt {
+                        pair.pick = [0; LEVELS];
+                    }
+                    *tree = Tree::finalize_members(rebuilt, true, may_start, total0);
+                    return before.saturating_sub(tree.costs()[0]);
+                }
+            }
+            *tree = Tree::OpenObject { braced: true };
+        }
+        Tree::List { item, .. } => {
+            if best_collapse(item).is_some() {
+                apply_collapse(item);
+                let inner = std::mem::replace(item.as_mut(), Tree::OpenList);
+                *tree = Tree::list(inner);
+            } else {
+                *tree = Tree::OpenList;
+            }
+        }
+        Tree::Or { branches, .. } => {
+            if let Some((index, _, _)) = or_collapse(branches) {
+                apply_collapse(&mut branches[index]);
+                let rebuilt = std::mem::take(branches);
+                *tree = Tree::finalize_or(rebuilt);
+            }
+        }
+        Tree::Fixed { .. } | Tree::OpenValue { .. } | Tree::OpenObject { .. } | Tree::OpenList => {}
+    }
+    before.saturating_sub(tree.costs()[0])
+}
+
+fn open_union(has_obj: bool, has_list: bool, in_tag: bool) -> Tree {
+    let mut out = Vec::new();
+    if has_obj {
+        out.push(Tree::OpenObject { braced: true });
+    }
+    if has_list {
+        out.push(Tree::OpenList);
+    }
+    Tree::or(out, || Tree::OpenValue {
+        in_tag,
+        fixed_scalar: false,
+    })
+}
+
+fn container_fallback(tree: &Tree) -> Tree {
+    let (mut has_obj, mut has_list, mut all_containers) = (false, false, true);
+    fn classify(tree: &Tree, has_obj: &mut bool, has_list: &mut bool, all: &mut bool) {
+        match tree {
+            Tree::Members { braced: true, .. } | Tree::OpenObject { braced: true } => {
+                *has_obj = true;
+            }
+            Tree::List { .. } | Tree::OpenList => *has_list = true,
+            Tree::Or { branches, .. } if !branches.is_empty() => {
+                for branch in branches {
+                    classify(branch, has_obj, has_list, all);
+                }
+            }
+            _ => *all = false,
+        }
+    }
+    classify(tree, &mut has_obj, &mut has_list, &mut all_containers);
+    if all_containers {
+        open_union(has_obj, has_list, true)
+    } else {
+        Tree::OpenValue {
+            in_tag: true,
+            fixed_scalar: false,
+        }
+    }
+}
+
+fn schema_open_fallback(
+    schema: &Value,
+    definitions: Definitions<'_>,
+    in_tag: bool,
+    budget: &mut usize,
+) -> Tree {
+    fn mark(ty: &str, has_obj: &mut bool, has_list: &mut bool) -> bool {
+        match ty {
+            "object" => {
+                *has_obj = true;
+                true
+            }
+            "array" => {
+                *has_list = true;
+                true
+            }
+            _ => false,
+        }
+    }
+    fn classify(
+        schema: &Value,
+        definitions: Definitions<'_>,
+        depth: usize,
+        budget: &mut usize,
+        has_obj: &mut bool,
+        has_list: &mut bool,
+    ) -> bool {
+        let Some(next) = budget.checked_sub(1) else {
+            return false;
+        };
+        *budget = next;
+        let mut seen: Vec<&str> = Vec::new();
+        let mut node = schema;
+        for _ in 0..=DEPTH {
+            let target = definitions.target_of(node);
+            if let Some(ty) = keyword(node, target, "type").and_then(Value::as_str) {
+                return mark(ty, has_obj, has_list);
+            }
+            if let Some(types) = keyword(node, target, "type").and_then(Value::as_array) {
+                if types.is_empty() || types.len() > *budget {
+                    return false;
+                }
+                *budget -= types.len();
+                return types
+                    .iter()
+                    .all(|one| one.as_str().is_some_and(|ty| mark(ty, has_obj, has_list)));
+            }
+            for union in ["anyOf", "oneOf"] {
+                if let Some(members) = keyword(node, target, union).and_then(Value::as_array) {
+                    let Some(below) = depth.checked_sub(1) else {
+                        return false;
+                    };
+                    return !members.is_empty()
+                        && members.len() <= *budget
+                        && members.iter().all(|member| {
+                            classify(member, definitions, below, budget, has_obj, has_list)
+                        });
+                }
+            }
+            let Some(pointer) = node.get("$ref").and_then(Value::as_str) else {
+                break;
+            };
+            if seen.contains(&pointer) {
+                break;
+            }
+            seen.push(pointer);
+            let Some(next_node) = target else {
+                break;
+            };
+            node = next_node;
+        }
+        false
+    }
+    let (mut has_obj, mut has_list) = (false, false);
+    if classify(
+        schema,
+        definitions,
+        DEPTH,
+        budget,
+        &mut has_obj,
+        &mut has_list,
+    ) {
+        open_union(has_obj, has_list, in_tag)
+    } else {
+        Tree::OpenValue {
+            in_tag,
+            fixed_scalar: false,
         }
     }
 }
@@ -146,414 +670,102 @@ struct Ends<'a> {
 }
 
 impl Ends<'_> {
-    /// Sorted ignoring case, as the template's `dictsort` does. Past [`NODES`] (estimated before
-    /// [`joined`] copies the pairs) any member that wrote an open value above the next level is
-    /// rewritten shallower (or at depth 0 past [`WORK`]), restoring its [`VALUES`] spend; the
-    /// object takes any pairs only when no level fits.
+    /// Sorted ignoring case, as the template's `dictsort` does; past [`NODES`] at depth 0 the
+    /// object takes any pairs.
     fn members(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
-        self.members_named(schema, definitions, walk)
-            .unwrap_or_else(|| any_pairs(self.open_value(walk)))
+        self.members_tree(schema, definitions, walk, false)
+            .build(self, OPEN_DEPTH)
     }
 
-    fn object(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
-        if let Some(body) = self.members_named(schema, definitions, walk) {
-            walk.fallback_open = false;
-            return Grammar::Sequence(vec![
-                Grammar::ConstString("{".to_string()),
-                body,
-                Grammar::ConstString("}".to_string()),
-            ]);
-        }
-        walk.used_open = walk.used_open.max(walk.open);
-        walk.fallback_open = true;
-        self.open_object(walk.open)
+    #[cfg(test)]
+    fn value(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
+        self.value_tree(schema, definitions, walk)
+            .build(self, OPEN_DEPTH)
     }
 
-    fn open_object(&self, depth: usize) -> Grammar {
-        Grammar::Tag(Tag::new(
-            "{".to_string(),
-            any_pairs(self.any_value(depth, true)),
-            "}".to_string(),
-        ))
-    }
-
-    fn open_array(&self, depth: usize) -> Grammar {
-        Grammar::Tag(Tag::new(
-            "[".to_string(),
-            Grammar::Optional(Box::new(repeated(self.any_value(depth, true), ","))),
-            "]".to_string(),
-        ))
-    }
-
-    fn open_sizes(&self) -> OpenSizes {
-        OpenSizes {
-            object: std::array::from_fn(|d| self.open_object(d).nodes()),
-            array: std::array::from_fn(|d| self.open_array(d).nodes()),
-            any: std::array::from_fn(|d| self.any_value(d, false).nodes()),
-            any_tag: std::array::from_fn(|d| self.any_value(d, true).nodes()),
-        }
-    }
-
-    fn materialize_shrink(&self, kind: ShrinkKind, depth: usize, in_tag: bool) -> Grammar {
-        match kind {
-            ShrinkKind::Object => self.open_object(depth),
-            ShrinkKind::Array => self.open_array(depth),
-            ShrinkKind::ContainerUnion {
-                has_obj: true,
-                has_arr: true,
-            } => Grammar::Or(vec![self.open_object(depth), self.open_array(depth)]),
-            ShrinkKind::ContainerUnion {
-                has_obj: true,
-                has_arr: false,
-            } => self.open_object(depth),
-            ShrinkKind::ContainerUnion {
-                has_obj: false,
-                has_arr: true,
-            } => self.open_array(depth),
-            ShrinkKind::ContainerUnion {
-                has_obj: false,
-                has_arr: false,
-            }
-            | ShrinkKind::Any => self.any_value(depth, in_tag),
-        }
-    }
-
-    fn schema_fallback(
-        &self,
-        schema: &Value,
-        definitions: Definitions<'_>,
-        depth: usize,
-        in_tag: bool,
-    ) -> Grammar {
-        let mut seen: Vec<&str> = Vec::new();
-        let mut node = schema;
-        for _ in 0..=DEPTH {
-            let target = definitions.target_of(node);
-            if let Some(ty) = keyword(node, target, "type").and_then(Value::as_str) {
-                return match ty {
-                    "object" => self.open_object(depth),
-                    "array" => self.open_array(depth),
-                    _ => self.any_value(depth, in_tag),
-                };
-            }
-            if let Some(types) = keyword(node, target, "type").and_then(Value::as_array) {
-                let mut has_obj = false;
-                let mut has_arr = false;
-                let all_containers = !types.is_empty()
-                    && types.iter().all(|one| match one.as_str() {
-                        Some("object") => {
-                            has_obj = true;
-                            true
-                        }
-                        Some("array") => {
-                            has_arr = true;
-                            true
-                        }
-                        _ => false,
-                    });
-                if all_containers {
-                    return self.materialize_shrink(
-                        ShrinkKind::ContainerUnion { has_obj, has_arr },
-                        depth,
-                        in_tag,
-                    );
-                }
-                return self.any_value(depth, in_tag);
-            }
-            for union in ["anyOf", "oneOf"] {
-                if let Some(members) = keyword(node, target, union).and_then(Value::as_array) {
-                    let mut has_obj = false;
-                    let mut has_arr = false;
-                    let all_containers = !members.is_empty()
-                        && members.iter().all(|member| {
-                            let mt = definitions.target_of(member);
-                            match keyword(member, mt, "type").and_then(Value::as_str) {
-                                Some("object") => {
-                                    has_obj = true;
-                                    true
-                                }
-                                Some("array") => {
-                                    has_arr = true;
-                                    true
-                                }
-                                _ => false,
-                            }
-                        });
-                    if all_containers {
-                        return self.materialize_shrink(
-                            ShrinkKind::ContainerUnion { has_obj, has_arr },
-                            depth,
-                            in_tag,
-                        );
-                    }
-                    return self.any_value(depth, in_tag);
-                }
-            }
-            let Some(pointer) = node.get("$ref").and_then(Value::as_str) else {
-                break;
-            };
-            if seen.contains(&pointer) {
-                break;
-            }
-            seen.push(pointer);
-            let Some(next) = target else {
-                break;
-            };
-            node = next;
-        }
-        self.any_value(depth, in_tag)
-    }
-
-    fn members_named(
+    fn members_tree(
         &self,
         schema: &Value,
         definitions: Definitions<'_>,
         walk: &mut Walk,
-    ) -> Option<Grammar> {
-        let mut required: Vec<&str> = Vec::new();
-        let mut sorted: Vec<(&String, &Value)> = Vec::new();
-        let mut seen_keys: HashSet<&str> = HashSet::new();
-        let mut seen_refs: Vec<&str> = Vec::new();
-        let mut source = Some(schema);
-        for _ in 0..=DEPTH {
-            let Some(node) = source else {
-                break;
-            };
-            if let Some(names) = node.get("required").and_then(Value::as_array) {
-                required.extend(names.iter().filter_map(Value::as_str));
-            }
-            if let Some(map) = node.get("properties").and_then(Value::as_object) {
-                if std::ptr::eq(node, schema) && map.is_empty() {
-                    return None;
-                }
-                for (key, prop) in map {
-                    if seen_keys.insert(key.as_str()) {
-                        sorted.push((key, prop));
-                    }
-                }
-            }
-            let Some(pointer) = node.get("$ref").and_then(Value::as_str) else {
-                break;
-            };
-            if seen_refs.contains(&pointer) {
-                break;
-            }
-            seen_refs.push(pointer);
-            source = definitions.target_of(node);
-        }
-        if sorted.is_empty() {
-            return None;
-        }
-        let required = Required::from(required);
-        sorted.sort_by_cached_key(|(key, _)| key.to_lowercase());
-        let flags: Vec<bool> = sorted.iter().map(|(key, _)| required.holds(key)).collect();
-        let any_required = flags.iter().any(|&r| r);
-        let join_if_fits = |pairs: &[Grammar]| {
-            let weights: Vec<(usize, bool)> = pairs
-                .iter()
-                .zip(&flags)
-                .map(|(pair, &required)| (pair.nodes(), required))
-                .collect();
-            (joined_nodes(&weights) <= NODES).then(|| {
-                let tagged: Vec<(Grammar, bool)> = pairs
-                    .iter()
-                    .zip(&flags)
-                    .map(|(pair, &required)| (pair.clone(), required))
-                    .collect();
-                joined(&tagged, ",")
-            })
+        braced: bool,
+    ) -> Tree {
+        let target = definitions.target_of(schema);
+        let properties = keyword(schema, target, "properties")
+            .and_then(Value::as_object)
+            .filter(|properties| !properties.is_empty());
+        let Some(properties) = properties else {
+            return Tree::OpenObject { braced };
         };
-        let saved_values = walk.values;
-        match fit_slots(
-            &sorted,
-            walk,
-            |(key, property), walk| {
-                Grammar::Sequence(vec![
-                    Grammar::ConstString(format!("{key}:")),
-                    self.value(property, definitions, walk),
-                ])
-            },
-            |pair, depth| {
-                if let Grammar::Sequence(elements) = pair {
-                    elements[1] = self.open_object(depth);
+        let required: Vec<&str> = keyword(schema, target, "required")
+            .and_then(Value::as_array)
+            .map(|names| names.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let required = Required::from(required);
+        let mut sorted: Vec<(&String, &Value)> = properties.iter().collect();
+        sorted.sort_by_cached_key(|(key, _)| key.to_lowercase());
+        let req_flags: Vec<bool> = sorted.iter().map(|(key, _)| required.holds(key)).collect();
+        // Walk required properties first so an oversized optional sibling cannot exhaust `values`.
+        let mut values: Vec<Option<Tree>> = (0..sorted.len()).map(|_| None).collect();
+        for pass in [true, false] {
+            for (i, &is_req) in req_flags.iter().enumerate() {
+                if is_req == pass {
+                    values[i] = Some(self.value_tree(sorted[i].1, definitions, walk));
                 }
-            },
-            join_if_fits,
-        ) {
-            Ok(grammar) => {
-                walk.has_required |= any_required;
-                Some(grammar)
-            }
-            Err(mut state) => {
-                if any_required {
-                    let n = state.grammars.len();
-                    let sizes = self.open_sizes();
-                    let may_start = flags.iter().position(|&r| r).map_or(n, |at| at + 1);
-                    let mult: Vec<usize> = (0..n).map(|i| (i + 1).min(may_start)).collect();
-                    let mut val_nodes: Vec<usize> = state
-                        .grammars
-                        .iter()
-                        .map(|pair| match pair {
-                            Grammar::Sequence(el) => el[1].nodes(),
-                            _ => 0,
-                        })
-                        .collect();
-                    let kinds: Vec<ShrinkKind> = state
-                        .grammars
-                        .iter()
-                        .map(|pair| match pair {
-                            Grammar::Sequence(el) => classify(&el[1]),
-                            _ => ShrinkKind::Any,
-                        })
-                        .collect();
-                    let weights: Vec<(usize, bool)> = val_nodes
-                        .iter()
-                        .zip(&flags)
-                        .map(|(&vn, &r)| (vn + 2, r))
-                        .collect();
-                    let mut total_nodes = joined_nodes(&weights);
-                    let mut shrunk_depth: Vec<Option<usize>> = vec![None; n];
-                    let next_cand = |kind: ShrinkKind, cur: usize| {
-                        (0..=walk.open)
-                            .rev()
-                            .map(|d| (sizes.nodes(kind, d, walk.in_tag), d))
-                            .find(|&(c, _)| c < cur)
-                    };
-                    let mut heap: BinaryHeap<((bool, usize, usize), usize, usize)> = (0..n)
-                        .filter_map(|i| {
-                            let (cand, depth) = next_cand(kinds[i], val_nodes[i])?;
-                            Some(((!state.has_req[i], val_nodes[i] + 2, i), cand, depth))
-                        })
-                        .collect();
-                    while total_nodes > NODES {
-                        let Some(((_, _, index), new_vn, depth)) = heap.pop() else {
-                            break;
-                        };
-                        total_nodes -= mult[index] * (val_nodes[index] - new_vn);
-                        val_nodes[index] = new_vn;
-                        shrunk_depth[index] = Some(depth);
-                        state.has_req[index] = false;
-                        state.starved[index] = false;
-                        walk.values += state.spent[index];
-                        state.spent[index] = 0;
-                        if let Some((cand, next_depth)) = next_cand(kinds[index], val_nodes[index])
-                        {
-                            heap.push(((true, val_nodes[index] + 2, index), cand, next_depth));
-                        }
-                    }
-                    if total_nodes <= NODES {
-                        let mut max_open = 0usize;
-                        for (index, maybe_depth) in shrunk_depth.iter().enumerate() {
-                            if let Some(depth) = *maybe_depth {
-                                if let Grammar::Sequence(elements) = &mut state.grammars[index] {
-                                    elements[1] =
-                                        self.materialize_shrink(kinds[index], depth, walk.in_tag);
-                                }
-                                max_open = max_open.max(depth);
-                            }
-                        }
-                        // Rebuild slots that hit `VALUES` before refunds, required ones first.
-                        let mut starved_order: Vec<usize> = (0..n)
-                            .filter(|&i| state.starved[i] && shrunk_depth[i].is_none())
-                            .collect();
-                        starved_order.sort_by_key(|&i| !flags[i]);
-                        for index in starved_order {
-                            if walk.values == 0 {
-                                break;
-                            }
-                            let (key, property) = sorted[index];
-                            let saved_j = (
-                                walk.values,
-                                walk.used_open,
-                                walk.has_required,
-                                walk.starved,
-                                walk.fallback_open,
-                            );
-                            walk.used_open = 0;
-                            walk.has_required = false;
-                            walk.starved = false;
-                            walk.fallback_open = false;
-                            let rebuilt = Grammar::Sequence(vec![
-                                Grammar::ConstString(format!("{key}:")),
-                                self.value(property, definitions, walk),
-                            ]);
-                            let new_vn = match &rebuilt {
-                                Grammar::Sequence(el) => el[1].nodes(),
-                                _ => 0,
-                            };
-                            let new_total =
-                                total_nodes + mult[index] * new_vn - mult[index] * val_nodes[index];
-                            if new_total <= NODES {
-                                total_nodes = new_total;
-                                val_nodes[index] = new_vn;
-                                max_open = max_open.max(walk.used_open);
-                                state.has_req[index] = walk.has_required;
-                                state.starved[index] = walk.starved;
-                                state.grammars[index] = rebuilt;
-                            } else {
-                                (
-                                    walk.values,
-                                    walk.used_open,
-                                    walk.has_required,
-                                    walk.starved,
-                                    walk.fallback_open,
-                                ) = saved_j;
-                            }
-                        }
-                        walk.used_open = walk.used_open.max(max_open);
-                        walk.has_required = true;
-                        walk.starved |= state.starved.iter().any(|&s| s);
-                        let tagged: Vec<(Grammar, bool)> = state
-                            .grammars
-                            .into_iter()
-                            .zip(&flags)
-                            .map(|(pair, &r)| (pair, r))
-                            .collect();
-                        return Some(joined(&tagged, ","));
-                    }
-                }
-                walk.values = saved_values;
-                None
             }
         }
+        let pairs: Vec<Pair> = sorted
+            .into_iter()
+            .zip(values)
+            .zip(req_flags)
+            .filter_map(|(((key, _), value), required)| {
+                Some(Pair {
+                    key: key.clone(),
+                    value: value?,
+                    required,
+                    pick: [0; LEVELS],
+                })
+            })
+            .collect();
+        Tree::members(pairs, braced)
     }
 
-    fn value(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
-        #[cfg(test)]
-        {
-            walk.calls += 1;
-        }
-        walk.fallback_open = false;
-        walk.work = walk.work.saturating_sub(1);
+    fn value_tree(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Tree {
         let Some(depth) = walk.depth.checked_sub(1) else {
-            return self.any_value(0, walk.in_tag);
+            return Tree::OpenValue {
+                in_tag: walk.in_tag,
+                fixed_scalar: true,
+            };
         };
         let Some(values) = walk.values.checked_sub(1) else {
-            walk.starved = true;
-            return self.any_value(0, walk.in_tag);
-        };
-        let Some(visits) = walk.visits.checked_sub(1) else {
-            return self.schema_fallback(schema, definitions, 0, walk.in_tag);
+            return schema_open_fallback(
+                schema,
+                definitions,
+                walk.in_tag,
+                &mut walk.fallback_budget,
+            );
         };
         walk.values = values;
-        walk.visits = visits;
         let pointer = schema.get("$ref").and_then(Value::as_str);
         if let Some(pointer) = pointer {
             if walk.expanding.iter().any(|seen| seen == pointer) {
-                return self.any_value(0, walk.in_tag);
+                return Tree::OpenValue {
+                    in_tag: walk.in_tag,
+                    fixed_scalar: true,
+                };
             }
             walk.expanding.push(pointer.to_string());
         }
         walk.depth = depth;
-        let grammar = self.typed(schema, definitions, walk);
+        let tree = self.typed_tree(schema, definitions, walk);
         walk.depth += 1;
         if pointer.is_some() {
             walk.expanding.pop();
         }
-        grammar
+        tree
     }
 
-    fn typed(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
+    fn typed_tree(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Tree {
         let target = definitions.target_of(schema);
         if let Some(types) = keyword(schema, target, "type").and_then(Value::as_array) {
             // A type no `enum` member has admits nothing, since `enum` constrains every value, and
@@ -565,7 +777,7 @@ impl Ends<'_> {
                     names.push(one);
                 }
             }
-            let branches: Vec<Grammar> = names
+            let branches: Vec<Tree> = names
                 .into_iter()
                 .filter_map(|one| {
                     let mut single = schema.clone();
@@ -583,25 +795,36 @@ impl Ends<'_> {
                             map.insert("enum".to_string(), Value::Array(narrowed));
                         }
                     }
-                    Some(self.typed(&single, definitions, walk))
+                    Some(self.typed_tree(&single, definitions, walk))
                 })
                 .collect();
-            walk.fallback_open = false;
-            return one_of(branches, || self.open_value(walk));
+            return Tree::or(branches, || Tree::OpenValue {
+                in_tag: walk.in_tag,
+                fixed_scalar: false,
+            });
         }
         for union in ["anyOf", "oneOf"] {
             if let Some(members) = keyword(schema, target, union).and_then(Value::as_array) {
-                let branches: Vec<Grammar> = members
-                    .iter()
-                    .map(|member| self.value(member, definitions, walk))
-                    .collect();
-                walk.fallback_open = false;
-                return one_of(branches, || self.open_value(walk));
+                let mut branches = Vec::with_capacity(members.len().min(walk.values.max(1)));
+                for member in members {
+                    if walk.values == 0 {
+                        branches.push(Tree::OpenValue {
+                            in_tag: walk.in_tag,
+                            fixed_scalar: true,
+                        });
+                        break;
+                    }
+                    branches.push(self.value_tree(member, definitions, walk));
+                }
+                return Tree::or(branches, || Tree::OpenValue {
+                    in_tag: walk.in_tag,
+                    fixed_scalar: false,
+                });
             }
         }
         if let Some(options) = keyword(schema, target, "enum").and_then(Value::as_array) {
             if !options.is_empty() && options.iter().all(Value::is_string) {
-                return Grammar::Or(
+                return Tree::fixed(Grammar::Or(
                     options
                         .iter()
                         .filter_map(Value::as_str)
@@ -610,7 +833,7 @@ impl Ends<'_> {
                             Grammar::ConstString(format!("{token}{option}{token}"))
                         })
                         .collect(),
-                );
+                ));
             }
         }
         let in_tag = walk.in_tag;
@@ -621,48 +844,31 @@ impl Ends<'_> {
                 self.string()
             }
         }) {
-            Some(("boolean", _)) => Grammar::Or(vec![
+            Some(("boolean", _)) => Tree::fixed(Grammar::Or(vec![
                 Grammar::ConstString("true".to_string()),
                 Grammar::ConstString("false".to_string()),
-            ]),
-            Some(("object", _)) => self.object(schema, definitions, walk),
-            Some(("array", _)) => self.list(schema, definitions, walk),
-            Some(("null", _)) => Grammar::ConstString(self.spelling.null.to_string()),
-            Some((_, value)) => value,
-            None => self.open_value(walk),
+            ])),
+            Some(("object", _)) => self.members_tree(schema, definitions, walk, true),
+            Some(("array", _)) => self.list_tree(schema, definitions, walk),
+            Some(("null", _)) => Tree::fixed(Grammar::ConstString(self.spelling.null.to_string())),
+            Some((_, value)) => Tree::fixed(value),
+            None => Tree::OpenValue {
+                in_tag,
+                fixed_scalar: false,
+            },
         }
     }
 
-    fn list(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
+    fn list_tree(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Tree {
         let target = definitions.target_of(schema);
+        let Some(items) = keyword(schema, target, "items").filter(|items| items.is_object()) else {
+            return Tree::OpenList;
+        };
         let was = walk.in_tag;
         walk.in_tag = true;
-        let item = if let Some(items) =
-            keyword(schema, target, "items").filter(|items| items.is_object())
-        {
-            let saved_values = walk.values;
-            fit_slots(
-                &[items],
-                walk,
-                |items, walk| self.value(items, definitions, walk),
-                |slot, depth| *slot = self.open_object(depth),
-                |built| (2 * built[0].nodes() + 6 <= NODES).then(|| built[0].clone()),
-            )
-            .unwrap_or_else(|_| {
-                walk.values = saved_values;
-                walk.used_open = walk.used_open.max(walk.open);
-                self.schema_fallback(items, definitions, walk.open, true)
-            })
-        } else {
-            self.open_value(walk)
-        };
+        let item = self.value_tree(items, definitions, walk);
         walk.in_tag = was;
-        walk.fallback_open = false;
-        Grammar::Tag(Tag::new(
-            "[".to_string(),
-            Grammar::Optional(Box::new(repeated(item, ","))),
-            "]".to_string(),
-        ))
+        Tree::list(item)
     }
 
     fn string(&self) -> Grammar {
@@ -691,13 +897,8 @@ impl Ends<'_> {
         format!("{LITERALS}|{}", self.spelling.null)
     }
 
-    fn open_value(&self, walk: &mut Walk) -> Grammar {
-        walk.used_open = walk.used_open.max(walk.open);
-        self.any_value(walk.open, walk.in_tag)
-    }
-
-    /// Containers are written as `Tag` so xgrammar 0.1.33 accepts repeated items before `}` / `]`;
-    /// strings inside them are `Tag` too so `}` and `]` stay allowed inside string text.
+    /// Containers use `Tag` so xgrammar 0.1.33 compiles repeated items before `}` / `]`; strings
+    /// inside them use `Tag` too so `}` and `]` stay allowed inside string text.
     fn any_value(&self, depth: usize, in_tag: bool) -> Grammar {
         let string = if in_tag {
             self.string_tag()
@@ -706,18 +907,26 @@ impl Ends<'_> {
         };
         let mut choices = vec![string, Grammar::Regex(self.literal())];
         if let Some(below) = depth.checked_sub(1) {
-            choices.push(Grammar::Tag(Tag::new(
-                "{".to_string(),
-                any_pairs(self.any_value(below, true)),
-                "}".to_string(),
-            )));
-            choices.push(Grammar::Tag(Tag::new(
-                "[".to_string(),
-                Grammar::Optional(Box::new(repeated(self.any_value(below, true), ","))),
-                "]".to_string(),
-            )));
+            choices.push(self.open_object(below));
+            choices.push(self.open_list(below));
         }
         Grammar::Or(choices)
+    }
+
+    fn open_object(&self, depth: usize) -> Grammar {
+        Grammar::Tag(Tag::new(
+            "{".to_string(),
+            any_pairs(self.any_value(depth, true)),
+            "}".to_string(),
+        ))
+    }
+
+    fn open_list(&self, depth: usize) -> Grammar {
+        Grammar::Tag(Tag::new(
+            "[".to_string(),
+            Grammar::Optional(Box::new(repeated(self.any_value(depth, true), ","))),
+            "]".to_string(),
+        ))
     }
 
     fn excluding(&self, texts: &[&str]) -> Vec<String> {
@@ -727,138 +936,6 @@ impl Ends<'_> {
             .map(|text| text.to_string())
             .collect()
     }
-}
-
-struct FitFailure {
-    grammars: Vec<Grammar>,
-    spent: Vec<usize>,
-    has_req: Vec<bool>,
-    starved: Vec<bool>,
-}
-
-fn fit_slots<T>(
-    items: &[T],
-    walk: &mut Walk,
-    mut build: impl FnMut(&T, &mut Walk) -> Grammar,
-    mut shrink_fallback: impl FnMut(&mut Grammar, usize),
-    fits: impl Fn(&[Grammar]) -> Option<Grammar>,
-) -> Result<Grammar, FitFailure> {
-    let (open, outer_used, outer_req, outer_starved) =
-        (walk.open, walk.used_open, walk.has_required, walk.starved);
-    let mut grammars = Vec::with_capacity(items.len());
-    let mut used = Vec::with_capacity(items.len());
-    let mut spent = Vec::with_capacity(items.len());
-    let mut has_req = Vec::with_capacity(items.len());
-    let mut starved = Vec::with_capacity(items.len());
-    let mut fallback = Vec::with_capacity(items.len());
-    for item in items {
-        let before = walk.values;
-        walk.used_open = 0;
-        walk.has_required = false;
-        walk.starved = false;
-        walk.fallback_open = false;
-        grammars.push(build(item, walk));
-        used.push(walk.used_open);
-        spent.push(before.saturating_sub(walk.values));
-        has_req.push(walk.has_required);
-        starved.push(walk.starved);
-        fallback.push(walk.fallback_open);
-    }
-    let mut depth = open;
-    loop {
-        if let Some(grammar) = fits(&grammars) {
-            walk.open = open;
-            walk.used_open = outer_used.max(used.into_iter().max().unwrap_or(0));
-            walk.has_required = outer_req || has_req.into_iter().any(|r| r);
-            walk.starved = outer_starved || starved.into_iter().any(|s| s);
-            walk.fallback_open = false;
-            return Ok(grammar);
-        }
-        let next = used.iter().copied().max().unwrap_or(0).min(depth);
-        let Some(shallower) = next.checked_sub(1) else {
-            break;
-        };
-        depth = if walk.work == 0 { 0 } else { shallower };
-        walk.open = depth;
-        let mut order: Vec<usize> = (0..items.len()).filter(|&i| used[i] > depth).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse((grammars[i].nodes(), i)));
-        for index in order {
-            if fallback[index] {
-                shrink_fallback(&mut grammars[index], depth);
-                used[index] = depth;
-            } else {
-                walk.values += spent[index];
-                let before = walk.values;
-                walk.used_open = 0;
-                walk.has_required = false;
-                walk.starved = false;
-                walk.fallback_open = false;
-                grammars[index] = build(&items[index], walk);
-                used[index] = walk.used_open;
-                spent[index] = before.saturating_sub(walk.values);
-                has_req[index] = walk.has_required;
-                starved[index] = walk.starved;
-                fallback[index] = walk.fallback_open;
-            }
-            if let Some(grammar) = fits(&grammars) {
-                walk.open = open;
-                walk.used_open = outer_used.max(used.into_iter().max().unwrap_or(0));
-                walk.has_required = outer_req || has_req.into_iter().any(|r| r);
-                walk.starved = outer_starved || starved.into_iter().any(|s| s);
-                walk.fallback_open = false;
-                return Ok(grammar);
-            }
-        }
-    }
-    walk.open = open;
-    walk.used_open = outer_used;
-    walk.has_required = outer_req;
-    walk.starved = outer_starved;
-    walk.fallback_open = false;
-    Err(FitFailure {
-        grammars,
-        spent,
-        has_req,
-        starved,
-    })
-}
-
-fn classify(value: &Grammar) -> ShrinkKind {
-    let is_obj = |g: &Grammar| match g {
-        Grammar::Sequence(el) => {
-            matches!(el.first(), Some(Grammar::ConstString(s)) if s == "{")
-                && matches!(el.last(), Some(Grammar::ConstString(s)) if s == "}")
-        }
-        Grammar::Tag(tag) => tag.begin == "{",
-        _ => false,
-    };
-    let is_arr = |g: &Grammar| matches!(g, Grammar::Tag(tag) if tag.begin == "[");
-    if is_obj(value) {
-        return ShrinkKind::Object;
-    }
-    if is_arr(value) {
-        return ShrinkKind::Array;
-    }
-    if let Grammar::Or(branches) = value {
-        let mut has_obj = false;
-        let mut has_arr = false;
-        let all_containers = !branches.is_empty()
-            && branches.iter().all(|b| {
-                if is_obj(b) {
-                    has_obj = true;
-                    true
-                } else if is_arr(b) {
-                    has_arr = true;
-                    true
-                } else {
-                    false
-                }
-            });
-        if all_containers {
-            return ShrinkKind::ContainerUnion { has_obj, has_arr };
-        }
-    }
-    ShrinkKind::Any
 }
 
 fn any_pairs(value: Grammar) -> Grammar {
@@ -880,14 +957,6 @@ fn is_of_type(option: &Value, one: &str) -> bool {
         "object" => option.is_object(),
         "array" => option.is_array(),
         _ => false,
-    }
-}
-
-fn one_of(mut branches: Vec<Grammar>, none: impl FnOnce() -> Grammar) -> Grammar {
-    match branches.len() {
-        0 => none(),
-        1 => branches.swap_remove(0),
-        _ => Grammar::Or(branches),
     }
 }
 
@@ -915,50 +984,70 @@ mod tests {
         })
     }
 
-    fn untyped_with(string: &Value, null: &str, depth: usize) -> Value {
-        untyped_in(string, null, depth, false)
+    fn literal() -> String {
+        format!("{LITERALS}|null")
     }
 
-    fn untyped_in(string: &Value, null: &str, depth: usize, in_tag: bool) -> Value {
-        let leaf = if in_tag {
-            value!({
-                "type": "tag",
-                "begin": string["elements"][0]["value"],
-                "content": string["elements"][1],
-                "end": string["elements"][2]["value"],
-            })
-        } else {
-            string.clone()
-        };
+    fn untyped_with(string: &Value, tagged: &Value, literal: &str, depth: usize) -> Value {
         let mut choices = vec![
-            leaf,
-            value!({"type": "regex", "pattern": format!("{LITERALS}|{null}")}),
+            string.clone(),
+            value!({"type": "regex", "pattern": literal}),
         ];
         if let Some(below) = depth.checked_sub(1) {
-            let item = untyped_in(string, null, below, true);
+            let inner = untyped_with(tagged, tagged, literal, below);
             let pair = value!({"type": "sequence", "elements": [
                 {"type": "regex", "pattern": KEY},
                 {"type": "const_string", "value": ":"},
-                item,
+                inner,
             ]});
-            let list = |one: Value| {
-                value!({"type": "optional", "content": {"type": "sequence", "elements": [
-                    one,
-                    {"type": "star", "content": then(one)},
-                ]}})
-            };
-            choices.push(value!({"type": "tag", "begin": "{", "content": list(pair), "end": "}"}));
-            choices.push(value!({"type": "tag", "begin": "[", "content": list(item), "end": "]"}));
+            choices.push(value!({
+                "type": "tag",
+                "begin": "{",
+                "content": {"type": "optional", "content": {"type": "sequence", "elements": [
+                    pair,
+                    {"type": "star", "content": then(pair)},
+                ]}},
+                "end": "}",
+            }));
+            choices.push(value!({
+                "type": "tag",
+                "begin": "[",
+                "content": {"type": "optional", "content": {"type": "sequence", "elements": [
+                    inner,
+                    {"type": "star", "content": then(inner)},
+                ]}},
+                "end": "]",
+            }));
         }
         value!({"type": "or", "elements": choices})
     }
 
-    fn untyped() -> Value {
-        untyped_with(&text(), "null", 2)
+    fn scalar() -> Value {
+        untyped_with(&text(), &text_tag(), &literal(), 0)
     }
 
-    fn scalar() -> Value {
-        untyped_with(&text(), "null", 0)
+    fn scalar_tag() -> Value {
+        untyped_with(&text_tag(), &text_tag(), &literal(), 0)
+    }
+
+    fn untyped() -> Value {
+        untyped_with(&text(), &text_tag(), &literal(), OPEN_DEPTH)
+    }
+
+    fn untyped_tag() -> Value {
+        untyped_with(&text_tag(), &text_tag(), &literal(), OPEN_DEPTH)
+    }
+
+    fn list_tag(item: Value) -> Value {
+        value!({
+            "type": "tag",
+            "begin": "[",
+            "content": {"type": "optional", "content": {"type": "sequence", "elements": [
+                item,
+                {"type": "star", "content": then(item)},
+            ]}},
+            "end": "]",
+        })
     }
 
     fn pair(key: &str, value: Value) -> Value {
@@ -1077,7 +1166,18 @@ mod tests {
             {"type": "const_string", "value": "true"},
             {"type": "const_string", "value": "false"},
         ]});
-        let extra = untyped_with(&string, "None", OPEN_DEPTH);
+        let string_tag = value!({
+            "type": "tag",
+            "begin": "<escape>",
+            "content": {"type": "any_text", "excludes": ["<escape>", "<end_function_call>"]},
+            "end": "<escape>",
+        });
+        let extra = untyped_with(
+            &string,
+            &string_tag,
+            &format!("{LITERALS}|None"),
+            OPEN_DEPTH,
+        );
         assert_eq!(
             payload,
             value!({"format": {
@@ -1139,21 +1239,7 @@ mod tests {
                 ]})
             ))
         );
-        assert_eq!(
-            members[2],
-            then(pair(
-                "recipients",
-                value!({
-                    "type": "tag",
-                    "begin": "[",
-                    "content": {"type": "optional", "content": {"type": "sequence", "elements": [
-                        text_tag(),
-                        {"type": "star", "content": then(text_tag())},
-                    ]}},
-                    "end": "]",
-                })
-            ))
-        );
+        assert_eq!(members[2], then(pair("recipients", list_tag(text_tag()))));
         assert_eq!(
             members[3],
             then(pair(
@@ -1200,7 +1286,7 @@ mod tests {
         assert_eq!(
             ends.value(&value!({"type": "array"}), definitions, &mut Walk::new())
                 .to_json()["content"]["content"]["elements"][0],
-            untyped_in(&text(), "null", OPEN_DEPTH, true)
+            untyped_tag()
         );
     }
 
@@ -1236,18 +1322,6 @@ mod tests {
             {"type": "sequence", "elements": [pair("child", scalar())]},
             {"type": "const_string", "value": "}"},
         ]});
-        let list_of = |item: Value| {
-            value!({
-                "type": "tag",
-                "begin": "[",
-                "content": {"type": "optional", "content": {"type": "sequence", "elements": [
-                    item,
-                    {"type": "star", "content": then(item)},
-                ]}},
-                "end": "]",
-            })
-        };
-        let scalar_tag = untyped_in(&text(), "null", 0, true);
         assert_eq!(
             members[0],
             pair(
@@ -1264,12 +1338,12 @@ mod tests {
             then(pair(
                 "tags",
                 value!({"type": "or", "elements": [
-                    list_of(text_tag()),
+                    list_tag(text_tag()),
                     {"type": "const_string", "value": "null"},
                 ]})
             ))
         );
-        assert_eq!(members[3], then(pair("tree", list_of(scalar_tag))));
+        assert_eq!(members[3], then(pair("tree", list_tag(scalar_tag()))));
     }
 
     #[test]
@@ -1327,7 +1401,7 @@ mod tests {
         });
         let mut walk = Walk::new();
         let grammar = ends.members(&wide, Definitions::of(&wide), &mut walk);
-        assert!(walk.values == 0 || walk.visits == 0, "the budget is spent");
+        assert_eq!(walk.values, 0, "the budget is spent");
         assert!(grammar.nodes() <= NODES, "{} nodes", grammar.nodes());
 
         let mut inner = serde_json::Map::new();
@@ -1345,12 +1419,15 @@ mod tests {
         let mut walk = Walk::new();
         let grammar = ends.members(&two_levels, Definitions::of(&two_levels), &mut walk);
         assert_eq!(
-            walk.visits,
-            VISITS - 110,
+            walk.values,
+            VALUES - 110,
             "the values are walked before the cap is read"
         );
-        assert_eq!(walk.values, VALUES);
-        assert_eq!(grammar.to_json(), any_pairs());
+        assert!(grammar.nodes() <= NODES, "{} nodes", grammar.nodes());
+        let written = serde_json::to_string(&grammar.to_json()).expect("JSON");
+        for i in 0..10 {
+            assert!(written.contains(&format!("\"o{i}:\"")), "{written}");
+        }
     }
 
     #[test]
@@ -1388,16 +1465,6 @@ mod tests {
                 {"type": "const_string", "value": "null"},
                 text(),
             ]})
-        );
-        assert_eq!(
-            ends.value(&value!({"type": []}), definitions, &mut Walk::new())
-                .to_json(),
-            untyped()
-        );
-        assert_eq!(
-            ends.value(&value!({"anyOf": []}), definitions, &mut Walk::new())
-                .to_json(),
-            untyped()
         );
     }
 
@@ -1438,779 +1505,6 @@ mod tests {
     }
 
     #[test]
-    fn open_values_shrink_before_an_object_loses_its_names_and_lists_stay_within_the_cap() {
-        let ends = Ends {
-            call_exits: &["<tool_call|>"],
-            spelling: Spelling::GEMMA4,
-        };
-        let members = |schema: &Value, open: usize| {
-            let mut walk = Walk::new();
-            walk.open = open;
-            ends.members(schema, Definitions::of(schema), &mut walk)
-        };
-        let object = |count: usize, property: &Value| {
-            let properties: serde_json::Map<String, Value> = (0..count)
-                .map(|at| (format!("k{at:02}"), property.clone()))
-                .collect();
-            value!({"type": "object", "properties": properties})
-        };
-        let open = value!({"type": "object"});
-
-        // An HTTP tool with four open objects shrinks open depth rather than dropping `url`.
-        let http = value!({
-            "type": "object",
-            "required": ["url"],
-            "properties": {
-                "url": {"type": "string"},
-                "method": {"type": "string", "enum": ["GET", "POST"]},
-                "headers": open,
-                "params": open,
-                "cookies": open,
-                "auth": open,
-            },
-        });
-        let http_grammar = members(&http, OPEN_DEPTH);
-        assert!(
-            http_grammar.nodes() <= NODES,
-            "{} nodes",
-            http_grammar.nodes()
-        );
-        assert_eq!(http_grammar.to_json()["type"], "or");
-        assert!(http_grammar.to_json().to_string().contains("\"url:\""));
-        let five_open = object(5, &open);
-        assert!(members(&five_open, OPEN_DEPTH).nodes() <= NODES);
-        let after_shrunk = value!({
-            "type": "object",
-            "required": ["a", "b"],
-            "properties": {"a": five_open, "b": {}},
-        });
-        assert_eq!(
-            members(&after_shrunk, OPEN_DEPTH).to_json()["elements"][1]["elements"][1]["elements"]
-                [1],
-            untyped()
-        );
-
-        let list_then_string = value!({
-            "type": "object",
-            "required": ["a", "b", "c"],
-            "properties": {
-                "a": {"type": "array", "items": {"type": "string"}},
-                "b": {"type": "object"},
-                "c": {"type": "string"},
-            },
-        });
-        assert_eq!(
-            members(&list_then_string, OPEN_DEPTH).to_json()["elements"][2]["elements"][1]
-                ["elements"][1],
-            text()
-        );
-
-        // Nine open objects fit without falling back to `any_pairs`.
-        let nine = object(9, &open);
-        let nine_grammar = members(&nine, OPEN_DEPTH);
-        assert!(nine_grammar.nodes() <= NODES);
-        assert!(nine_grammar.to_json().to_string().contains("\"k08:\""));
-
-        // A required list of objects with three open members keeps `rows` required.
-        let rows = value!({
-            "type": "object",
-            "required": ["rows"],
-            "properties": {
-                "rows": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {"a": open, "b": open, "c": open},
-                    },
-                },
-            },
-        });
-        let rows_grammar = members(&rows, OPEN_DEPTH);
-        assert!(rows_grammar.nodes() <= NODES);
-        assert!(rows_grammar.to_json().to_string().contains("\"rows:\""));
-
-        // A required list whose repeated item exceeds `NODES` falls back locally so `rows` stays
-        // required instead of falling back the enclosing object to `any_pairs`.
-        let list_item = object(20, &value!({"type": "array", "items": {"type": "string"}}));
-        let repeated_rows = value!({
-            "type": "object",
-            "required": ["rows"],
-            "properties": {"rows": {"type": "array", "items": list_item}},
-        });
-        let mut row_walk = Walk::new();
-        assert!(
-            ends.value(
-                &repeated_rows["properties"]["rows"],
-                Definitions::of(&repeated_rows),
-                &mut row_walk
-            )
-            .nodes()
-                <= NODES
-        );
-        assert_eq!(row_walk.values, VALUES - 1);
-        let repeated_grammar = members(&repeated_rows, OPEN_DEPTH);
-        assert!(repeated_grammar.nodes() <= NODES);
-        assert!(repeated_grammar.to_json().to_string().contains("\"rows:\""));
-
-        // Overflowing list-heavy children fall back locally to `any_pairs` so required siblings
-        // stay required, already-open lists do not drain sibling `WORK`, and required `rows` stays
-        // open to object items rather than collapsing to scalars.
-        let three_strings = value!({
-            "type": "object",
-            "properties": {"x": {"type": "string"}, "y": {"type": "string"}, "z": {"type": "string"}},
-        });
-        let fifteen_lists: serde_json::Map<String, Value> = (0..15)
-            .map(|at| {
-                (
-                    format!("l{at:02}"),
-                    value!({"type": "array", "items": three_strings}),
-                )
-            })
-            .collect();
-        let list_child = value!({"type": "object", "properties": fifteen_lists});
-        let two_children = value!({
-            "type": "object",
-            "required": ["a", "b"],
-            "properties": {"a": list_child, "b": list_child},
-        });
-        let open_pair = value!({"type": "sequence", "elements": [
-            {"type": "regex", "pattern": KEY},
-            {"type": "const_string", "value": ":"},
-            untyped_in(&text(), "null", OPEN_DEPTH, true),
-        ]});
-        let open_obj = value!({
-            "type": "tag",
-            "begin": "{",
-            "content": {"type": "optional", "content": {"type": "sequence", "elements": [
-                open_pair,
-                {"type": "star", "content": then(open_pair)},
-            ]}},
-            "end": "}",
-        });
-        assert_eq!(
-            members(&two_children, OPEN_DEPTH).to_json(),
-            value!({"type": "sequence", "elements": [
-                pair("a", open_obj.clone()),
-                then(pair("b", open_obj.clone())),
-            ]})
-        );
-
-        let sixty_open_lists = object(60, &value!({"type": "array", "items": {}}));
-        let seven_untyped: serde_json::Map<String, Value> =
-            (0..7).map(|at| (format!("x{at}"), value!({}))).collect();
-        let sibling_b = value!({"type": "object", "properties": seven_untyped});
-        let beside_open_lists = value!({
-            "type": "object",
-            "required": ["a", "b"],
-            "properties": {"a": sixty_open_lists, "b": sibling_b},
-        });
-        let mut beside_walk = Walk::new();
-        let beside_grammar = ends.members(
-            &beside_open_lists,
-            Definitions::of(&beside_open_lists),
-            &mut beside_walk,
-        );
-        assert!(beside_walk.work > 0);
-        let beside_b =
-            &beside_grammar.to_json()["elements"][1]["elements"][1]["elements"][1]["elements"][1];
-        assert_eq!(
-            beside_b["content"]["elements"][0]["elements"][0]["elements"][1]["elements"]
-                .as_array()
-                .expect("x0 choices")
-                .len(),
-            4
-        );
-
-        let mut nine_and_rows: serde_json::Map<String, Value> = (0..9)
-            .map(|at| {
-                (
-                    format!("a{at}"),
-                    value!({"type": "array", "items": three_strings}),
-                )
-            })
-            .collect();
-        nine_and_rows.insert(
-            "rows".to_string(),
-            value!({
-                "type": "array",
-                "minItems": 1,
-                "items": {"type": "object", "additionalProperties": false},
-            }),
-        );
-        let required_rows = value!({
-            "type": "object",
-            "required": ["rows"],
-            "properties": nine_and_rows,
-        });
-        let required_rows_grammar = members(&required_rows, OPEN_DEPTH);
-        assert!(required_rows_grammar.nodes() <= NODES);
-        let required_rows_json = required_rows_grammar.to_json();
-        assert_eq!(required_rows_json["type"], "or");
-        assert_eq!(
-            required_rows_json["elements"][9]["elements"][0]["elements"][0]["value"],
-            "rows:"
-        );
-        assert_eq!(
-            required_rows_json["elements"][9]["elements"][0]["elements"][1]["content"]["content"]
-                ["elements"][0]["begin"],
-            "{"
-        );
-        assert_eq!(
-            required_rows_json["elements"][8]["elements"][0]["elements"][1]["begin"],
-            "["
-        );
-
-        let eight_lists: serde_json::Map<String, Value> = (0..8)
-            .map(|at| {
-                (
-                    format!("l{at:02}"),
-                    value!({"type": "array", "items": three_strings}),
-                )
-            })
-            .collect();
-        let eight_child = value!({"type": "object", "properties": eight_lists});
-        let two_eight = value!({
-            "type": "object",
-            "required": ["a", "b"],
-            "properties": {"a": eight_child, "b": eight_child},
-        });
-        let mut eight_walk = Walk::new();
-        let eight_grammar = ends.members(&two_eight, Definitions::of(&two_eight), &mut eight_walk);
-        assert!(eight_grammar.nodes() <= NODES);
-        assert_eq!(eight_walk.values, VALUES - 41);
-        assert_eq!(eight_walk.used_open, OPEN_DEPTH);
-        let eight_json = eight_grammar.to_json();
-        assert_eq!(eight_json["type"], "sequence");
-        assert_eq!(eight_json["elements"][0]["elements"][0]["value"], "a:");
-        assert_eq!(
-            eight_json["elements"][1]["elements"][1]["elements"][0]["value"],
-            "b:"
-        );
-        assert_eq!(
-            eight_json["elements"][1]["elements"][1]["elements"][1],
-            open_obj
-        );
-
-        let union_heavy = value!({
-            "type": "object",
-            "required": ["a", "b"],
-            "properties": {
-                "a": {"anyOf": [eight_child, {"type": "null"}]},
-                "b": {"anyOf": [eight_child, {"type": "null"}]},
-            },
-        });
-        let union_grammar = members(&union_heavy, OPEN_DEPTH);
-        assert!(union_grammar.nodes() <= NODES);
-        assert_eq!(
-            union_grammar.to_json()["elements"][1]["elements"][1]["elements"][1],
-            untyped()
-        );
-
-        let fifty_one_lists: serde_json::Map<String, Value> = (0..51)
-            .map(|at| {
-                (
-                    format!("l{at:02}"),
-                    value!({"type": "array", "items": three_strings}),
-                )
-            })
-            .collect();
-        let sibling_after_overflow = value!({
-            "type": "object",
-            "required": ["a", "b"],
-            "properties": {
-                "a": {"type": "object", "properties": fifty_one_lists},
-                "b": {"type": "object", "properties": {"k": {"type": "string"}}},
-            },
-        });
-        let overflow_json = members(&sibling_after_overflow, OPEN_DEPTH).to_json();
-        assert_eq!(overflow_json["type"], "sequence");
-        assert_eq!(overflow_json["elements"][0]["elements"][1], open_obj);
-        assert_eq!(
-            overflow_json["elements"][1]["elements"][1]["elements"][1]["elements"][0]["value"],
-            "{"
-        );
-        assert!(
-            overflow_json["elements"][1]["elements"][1]
-                .to_string()
-                .contains("\"k:\""),
-            "{overflow_json}"
-        );
-
-        // Four/five nested open-value children shrink progressively to depth 1 and depth 0.
-        let mut child_props = serde_json::Map::new();
-        let mut child_req = Vec::new();
-        for i in 0..8 {
-            let k = format!("s{i}");
-            child_props.insert(k.clone(), value!({"type": "string"}));
-            child_req.push(k);
-        }
-        for i in 0..8 {
-            child_props.insert(format!("z{i}"), open.clone());
-        }
-        let child = value!({"type": "object", "required": child_req, "properties": child_props});
-        let four = value!({
-            "type": "object",
-            "required": ["a", "b", "c", "d"],
-            "properties": {"a": child, "b": child, "c": child, "d": child},
-        });
-        assert_eq!(members(&four, OPEN_DEPTH), members(&four, 1));
-        let six = value!({
-            "type": "object",
-            "required": ["a", "b", "c", "d", "e", "f"],
-            "properties": {"a": child, "b": child, "c": child, "d": child, "e": child, "f": child},
-        });
-        let six_grammar = members(&six, OPEN_DEPTH);
-        assert!(six_grammar.nodes() <= NODES);
-        assert!(six_grammar.to_json().to_string().contains("\"f:\""));
-
-        // 251-value schema with a retrying sibling: restoring `VALUES` keeps `z_nested`'s `id`.
-        let mut s_props = serde_json::Map::new();
-        let mut s_req = Vec::new();
-        let mut r23_props = serde_json::Map::new();
-        let mut r23_names = Vec::new();
-        for j in 0..23 {
-            let name = format!("f{j:02}");
-            r23_props.insert(name.clone(), value!({"type": "string"}));
-            r23_names.push(name);
-        }
-        let r23 = value!({"type": "object", "required": r23_names, "properties": r23_props});
-        for i in 0..10 {
-            let k = format!("s{i:02}");
-            s_props.insert(k.clone(), r23.clone());
-            s_req.push(k);
-        }
-        let mut z_props: serde_json::Map<String, Value> =
-            (0..6).map(|at| (format!("a{at}"), open.clone())).collect();
-        z_props.insert("host".to_string(), value!({"type": "string"}));
-        z_props.insert(
-            "z_nested".to_string(),
-            value!({
-                "type": "object",
-                "required": ["id"],
-                "properties": {"id": {"type": "integer"}, "extra": open},
-            }),
-        );
-        s_props.insert(
-            "z_cfg".to_string(),
-            value!({"type": "object", "required": ["host", "z_nested"], "properties": z_props}),
-        );
-        s_req.push("z_cfg".to_string());
-        let starve = value!({"type": "object", "required": s_req, "properties": s_props});
-        let starve_written = members(&starve, OPEN_DEPTH).to_json().to_string();
-        assert!(starve_written.contains("\"id:\""), "{starve_written}");
-
-        // Past `WORK`, deep retries drop straight to depth 0 so walk calls stay bounded.
-        let mut chain = object(11, &open);
-        for _ in 0..8 {
-            let mut props: serde_json::Map<String, Value> = (0..10)
-                .map(|at| (format!("k{at:02}"), open.clone()))
-                .collect();
-            props.insert("next".to_string(), chain);
-            chain = value!({"type": "object", "properties": props});
-        }
-        let mut walk = Walk::new();
-        let chain_grammar = ends.members(&chain, Definitions::of(&chain), &mut walk);
-        assert!(chain_grammar.nodes() <= NODES);
-        assert!(chain_grammar.to_json().to_string().contains("\"next:\""));
-        assert!(walk.calls < 800, "walked {} values", walk.calls);
-
-        // A non-refundable `VISITS` cap bounds repeated list fallbacks across nested `$defs`.
-        let b_props = object(20, &value!({"type": "array", "items": {"type": "string"}}));
-        let a_props: serde_json::Map<String, Value> = (0..150)
-            .map(|at| {
-                (
-                    format!("b{at:03}"),
-                    value!({"type": "array", "items": {"$ref": "#/$defs/B"}}),
-                )
-            })
-            .collect();
-        let a_req: Vec<String> = (0..150).map(|at| format!("b{at:03}")).collect();
-        let r_props: serde_json::Map<String, Value> = (0..5)
-            .map(|at| {
-                (
-                    format!("a{at:02}"),
-                    value!({"type": "array", "items": {"$ref": "#/$defs/A"}}),
-                )
-            })
-            .collect();
-        let r_req: Vec<String> = (0..5).map(|at| format!("a{at:02}")).collect();
-        let nested_lists = value!({
-            "$defs": {
-                "A": {"type": "object", "properties": a_props, "required": a_req},
-                "B": b_props,
-            },
-            "type": "object",
-            "properties": r_props,
-            "required": r_req,
-        });
-        let mut visits_walk = Walk::new();
-        let nested_grammar = ends.members(
-            &nested_lists,
-            Definitions::of(&nested_lists),
-            &mut visits_walk,
-        );
-        assert_eq!(visits_walk.visits, 0);
-        assert!(
-            visits_walk.calls <= 4_300,
-            "walked {} values",
-            visits_walk.calls
-        );
-        let nested_json = nested_grammar.to_json();
-        assert_eq!(nested_json["type"], "sequence");
-        assert_eq!(nested_json["elements"][0]["elements"][1]["begin"], "[");
-        for at in 1..5 {
-            assert_eq!(
-                nested_json["elements"][at]["elements"][1]["elements"][1]["begin"], "[",
-                "required array a{at:02} stays an array after VISITS exhaustion"
-            );
-        }
-
-        // A `$ref` wrapper unions its `required` list with its target chain before fitting.
-        let k23: serde_json::Map<String, Value> = (0..23)
-            .map(|at| {
-                (
-                    format!("k{at:02}"),
-                    value!({"type": "array", "items": {"type": "string"}}),
-                )
-            })
-            .collect();
-        let ref_required = value!({
-            "$defs": {"F": {"type": "object", "properties": k23, "required": ["k00"]}},
-            "type": "object",
-            "required": ["payload"],
-            "properties": {
-                "filters": {"$ref": "#/$defs/F", "required": ["k22"]},
-                "payload": {
-                    "type": "object",
-                    "required": ["x"],
-                    "properties": {
-                        "x": {
-                            "type": "object",
-                            "required": ["y"],
-                            "properties": {"y": {"type": "array", "items": {"type": "string"}}},
-                        }
-                    },
-                },
-            },
-        });
-        let ref_req_grammar = members(&ref_required, OPEN_DEPTH);
-        assert!(ref_req_grammar.nodes() <= NODES);
-        let ref_req_json = ref_req_grammar.to_json();
-        assert_eq!(ref_req_json["type"], "or");
-        assert_eq!(
-            ref_req_json["elements"][1]["elements"][0]["elements"][0]["value"],
-            "payload:"
-        );
-        let filters_body =
-            &ref_req_json["elements"][0]["elements"][0]["elements"][1]["elements"][1];
-        assert_eq!(filters_body["type"], "sequence");
-        assert_eq!(filters_body["elements"][0]["elements"][0]["value"], "k00:");
-        assert_eq!(filters_body["elements"][22]["type"], "sequence");
-        assert_eq!(
-            filters_body["elements"][22]["elements"][1]["elements"][0]["value"],
-            "k22:"
-        );
-
-        let two_hop_req = value!({
-            "$defs": {
-                "Mid": {
-                    "$ref": "#/$defs/Leaf",
-                    "type": "object",
-                    "properties": {"a": {"type": "string"}, "b": {"type": "string"}},
-                },
-                "Leaf": {"required": ["a"]},
-            },
-            "$ref": "#/$defs/Mid",
-            "required": ["b"],
-        });
-        assert_eq!(
-            members(&two_hop_req, OPEN_DEPTH).to_json(),
-            value!({"type": "sequence", "elements": [pair("a", text()), then(pair("b", text()))]})
-        );
-
-        let mid32: serde_json::Map<String, Value> = (0..32)
-            .map(|at| (format!("k{at:02}"), value!({"type": "boolean"})))
-            .collect();
-        let two_hop_leaf_prop = value!({
-            "$defs": {
-                "Mid": {
-                    "$ref": "#/$defs/Leaf",
-                    "type": "object",
-                    "properties": mid32,
-                    "required": ["k00"],
-                },
-                "Leaf": {
-                    "type": "object",
-                    "properties": {"id": {"type": "integer"}},
-                    "required": ["id"],
-                },
-            },
-            "$ref": "#/$defs/Mid",
-            "required": ["k31"],
-        });
-        let leaf_prop_json = members(&two_hop_leaf_prop, OPEN_DEPTH).to_json();
-        assert_eq!(leaf_prop_json["type"], "sequence");
-        assert_eq!(leaf_prop_json["elements"][0]["elements"][0]["value"], "id:");
-        assert_eq!(leaf_prop_json["elements"][1]["type"], "sequence");
-        assert_eq!(
-            leaf_prop_json["elements"][1]["elements"][1]["elements"][0]["value"],
-            "k00:"
-        );
-        assert_eq!(leaf_prop_json["elements"][32]["type"], "sequence");
-        assert_eq!(
-            leaf_prop_json["elements"][32]["elements"][1]["elements"][0]["value"],
-            "k31:"
-        );
-
-        // Incremental O(1) shrink handles 256 refs to a 40-string enum without quadratic work.
-        let enum40: Vec<String> = (0..40).map(|i| format!("v{i:02}")).collect();
-        let ref256_props: serde_json::Map<String, Value> = (0..256)
-            .map(|i| (format!("p{i:03}"), value!({"$ref": "#/$defs/E"})))
-            .collect();
-        let ref256_req: Vec<String> = (0..256).map(|i| format!("p{i:03}")).collect();
-        let ref256 = value!({
-            "$defs": {"E": {"type": "string", "enum": enum40}},
-            "type": "object",
-            "properties": ref256_props,
-            "required": ref256_req,
-        });
-        let ref256_grammar = members(&ref256, OPEN_DEPTH);
-        assert!(ref256_grammar.nodes() <= NODES);
-        assert_eq!(ref256_grammar.to_json()["type"], "sequence");
-
-        // Shrinking prefers optional-only `a` over `b` which enforces a required `payload.x.y`.
-        let mut b_req_props: serde_json::Map<String, Value> = (0..25)
-            .map(|i| (format!("k{i:02}"), value!({"type": "string"})))
-            .collect();
-        b_req_props.insert(
-            "payload".to_string(),
-            value!({
-                "type": "object",
-                "required": ["x"],
-                "properties": {
-                    "x": {
-                        "type": "object",
-                        "required": ["y"],
-                        "properties": {"y": {"type": "array", "items": {"type": "string"}}},
-                    }
-                },
-            }),
-        );
-        let pref_opt_shrink = value!({
-            "type": "object",
-            "required": ["a", "b"],
-            "properties": {
-                "a": object(16, &open),
-                "b": {"type": "object", "required": ["payload"], "properties": b_req_props.clone()},
-            },
-        });
-        let pref_grammar = members(&pref_opt_shrink, OPEN_DEPTH);
-        assert!(pref_grammar.nodes() <= NODES);
-        let pref_json = pref_grammar.to_json();
-        assert_eq!(pref_json["elements"][0]["elements"][1], open_obj);
-        assert!(
-            pref_json["elements"][1]
-                .to_string()
-                .contains("\"payload:\""),
-            "b keeps mandatory payload: {pref_json}"
-        );
-        let pref_nested_req = value!({
-            "type": "object",
-            "required": ["a", "b"],
-            "properties": {
-                "a": object(16, &open),
-                "b": {"type": "object", "properties": b_req_props},
-            },
-        });
-        let pref_nested_json = members(&pref_nested_req, OPEN_DEPTH).to_json();
-        assert_eq!(pref_nested_json["elements"][0]["elements"][1], open_obj);
-        assert!(pref_nested_json["elements"][1]
-            .to_string()
-            .contains("\"payload:\""));
-
-        // Shrinking `a` and refunding `VALUES` rebuilds starved required string array `b`.
-        let mut heavy_a_props = serde_json::Map::new();
-        let mut heavy_a_req = Vec::new();
-        for i in 0..239 {
-            let k = format!("b{i:03}");
-            heavy_a_props.insert(k.clone(), value!({"type": "boolean"}));
-            heavy_a_req.push(k);
-        }
-        for i in 0..15 {
-            heavy_a_props.insert(format!("o{i:02}"), open.clone());
-        }
-        let rebuild_starved = value!({
-            "type": "object",
-            "required": ["b"],
-            "properties": {
-                "a": {
-                    "type": "array",
-                    "items": {"type": "object", "required": heavy_a_req, "properties": heavy_a_props},
-                },
-                "b": {"type": "array", "items": {"type": "string"}},
-            },
-        });
-        let rebuilt_grammar = members(&rebuild_starved, OPEN_DEPTH);
-        assert!(rebuilt_grammar.nodes() <= NODES);
-        let rebuilt_json = rebuilt_grammar.to_json();
-        assert_eq!(rebuilt_json["type"], "or");
-        assert_eq!(
-            rebuilt_json["elements"][1]["elements"][0]["elements"][1]["begin"],
-            "["
-        );
-        let mut exact_a_props = serde_json::Map::new();
-        let mut exact_a_req = Vec::new();
-        for i in 0..254 {
-            let k = format!("e{i:03}");
-            let en = if i < 250 {
-                value!({"type": "string", "enum": ["a", "b", "c"]})
-            } else {
-                value!({"type": "string", "enum": ["a", "b", "c", "d"]})
-            };
-            exact_a_props.insert(k.clone(), en);
-            exact_a_req.push(k);
-        }
-        let rebuild_starved_exact = value!({
-            "type": "object",
-            "required": ["b"],
-            "properties": {
-                "a": {
-                    "type": "array",
-                    "items": {"type": "object", "required": exact_a_req, "properties": exact_a_props},
-                },
-                "b": {"type": "array", "items": {"type": "string"}},
-            },
-        });
-        let exact_rebuilt = members(&rebuild_starved_exact, OPEN_DEPTH);
-        assert!(exact_rebuilt.nodes() <= NODES);
-        assert_eq!(
-            exact_rebuilt.to_json()["elements"][1]["elements"][0]["elements"][1]["begin"],
-            "["
-        );
-
-        // Shrinking a container-only `anyOf` keeps both `{...}` and `[...]` branches instead of scalars.
-        let enum8: Vec<String> = (0..8).map(|i| format!("e{i}")).collect();
-        let mut cu_props: serde_json::Map<String, Value> = (0..21)
-            .map(|i| {
-                (
-                    format!("a{i:02}"),
-                    value!({"type": "string", "enum": enum8}),
-                )
-            })
-            .collect();
-        cu_props.insert(
-            "z".to_string(),
-            value!({
-                "anyOf": [
-                    {"type": "array", "items": {"type": "integer"}},
-                    object(16, &open),
-                ]
-            }),
-        );
-        let container_union = value!({
-            "type": "object",
-            "required": ["z"],
-            "properties": cu_props,
-        });
-        let cu_grammar = members(&container_union, OPEN_DEPTH);
-        assert!(cu_grammar.nodes() <= NODES);
-        let cu_z = &cu_grammar.to_json()["elements"][21]["elements"][0]["elements"][1];
-        assert_eq!(cu_z["type"], "or");
-        assert_eq!(cu_z["elements"][0]["begin"], "{");
-        assert_eq!(cu_z["elements"][1]["begin"], "[");
-
-        // An oversized repeated object item in `list()` falls back to an open object, never scalars.
-        let mut rows17_props: serde_json::Map<String, Value> = (0..23)
-            .map(|i| (format!("a{i:02}"), value!({"type": "string"})))
-            .collect();
-        rows17_props.insert(
-            "rows".to_string(),
-            value!({"type": "array", "minItems": 1, "items": object(17, &open)}),
-        );
-        let rows17 = value!({
-            "type": "object",
-            "required": ["rows"],
-            "properties": rows17_props,
-        });
-        let rows17_grammar = members(&rows17, OPEN_DEPTH);
-        assert!(rows17_grammar.nodes() <= NODES);
-        let rows17_json = rows17_grammar.to_json();
-        assert_eq!(rows17_json["type"], "or");
-        assert_eq!(
-            rows17_json["elements"][23]["elements"][0]["elements"][1]["content"]["content"]
-                ["elements"][0]["begin"],
-            "{"
-        );
-
-        // Depth-independent fallback child `z` shrinks in O(1) without burning `WORK` for sibling `b`.
-        let nine_strings: serde_json::Map<String, Value> = (0..9)
-            .map(|i| (format!("n{i}"), value!({"type": "string"})))
-            .collect();
-        let z_lists: serde_json::Map<String, Value> = (0..15)
-            .map(|i| {
-                (
-                    format!("l{i:02}"),
-                    value!({"type": "array", "items": {"type": "object", "properties": nine_strings}}),
-                )
-            })
-            .collect();
-        let mut a21_props: serde_json::Map<String, Value> = (0..21)
-            .map(|i| (format!("s{i:02}"), value!({"type": "string"})))
-            .collect();
-        a21_props.insert(
-            "z".to_string(),
-            value!({"type": "object", "properties": z_lists}),
-        );
-        let fallback_work = value!({
-            "type": "object",
-            "required": ["a", "b"],
-            "properties": {
-                "a": {"type": "object", "properties": a21_props},
-                "b": sibling_b,
-            },
-        });
-        let mut fw_walk = Walk::new();
-        let fw_grammar = ends.members(
-            &fallback_work,
-            Definitions::of(&fallback_work),
-            &mut fw_walk,
-        );
-        assert!(fw_walk.work > 0);
-        assert!(fw_grammar.nodes() <= NODES);
-        let fw_b =
-            &fw_grammar.to_json()["elements"][1]["elements"][1]["elements"][1]["elements"][1];
-        assert_eq!(
-            fw_b["content"]["elements"][0]["elements"][0]["elements"][1]["elements"]
-                .as_array()
-                .expect("x0 choices")
-                .len(),
-            4
-        );
-
-        // Propertyless objects with `allOf`, `patternProperties`, or `$ref + properties: {}` keep
-        // the open `any_pairs` fallback so no valid key or pattern regresses from `main`.
-        for propertyless in [
-            value!({"type": "object", "allOf": [{"properties": {"x": {"type": "integer"}}}], "additionalProperties": false}),
-            value!({"type": "object", "patternProperties": {"^a{0}b{0,2}$": {"type": "integer"}}, "additionalProperties": false}),
-            value!({"type": "object", "patternProperties": {"^.*$": {"type": "integer"}}, "additionalProperties": false}),
-            value!({
-                "$ref": "#/$defs/T",
-                "properties": {},
-                "patternProperties": {"^tag$": {"type": "boolean"}},
-                "required": ["tag"],
-                "additionalProperties": false,
-                "$defs": {"T": {"type": "object", "properties": {"id": {"type": "integer"}}}},
-            }),
-        ] {
-            assert_eq!(
-                members(&propertyless, OPEN_DEPTH).to_json(),
-                any_pairs(),
-                "{propertyless}"
-            );
-        }
-    }
-
-    #[test]
     fn a_value_nested_past_the_depth_is_untyped_so_the_walk_stays_shallow() {
         let mut schema = value!({"type": "string"});
         for _ in 0..12 {
@@ -2227,23 +1521,6 @@ mod tests {
         assert!(written.contains(&untyped), "{written}");
         let string = serde_json::to_string(&pair("n", text())).expect("JSON");
         assert!(!written.contains(&string), "{written}");
-
-        let mut arrays = value!({"type": "string"});
-        for _ in 0..10 {
-            arrays = value!({"type": "array", "items": arrays});
-        }
-        let array_written = serde_json::to_string(
-            &ends
-                .value(&arrays, Definitions::of(&arrays), &mut Walk::new())
-                .to_json(),
-        )
-        .expect("JSON");
-        assert!(
-            array_written.contains(
-                &serde_json::to_string(&untyped_in(&text(), "null", 0, true)).expect("JSON")
-            ),
-            "{array_written}"
-        );
     }
 
     #[test]
@@ -2296,5 +1573,743 @@ mod tests {
         assert!(compared >= 3, "every property is looked up");
         assert_eq!(compared, comparisons(), "one comparison a property");
         assert_eq!(repeated, once);
+    }
+
+    #[test]
+    fn precomputed_open_node_counts_match_built_grammars() {
+        let ends = Ends {
+            call_exits: &["<tool_call|>"],
+            spelling: Spelling::GEMMA4,
+        };
+        for d in 0..LEVELS {
+            assert_eq!(
+                ends.any_value(d, true).nodes(),
+                VALUE_TAG[d],
+                "VALUE_TAG[{d}]"
+            );
+            assert_eq!(
+                ends.any_value(d, false).nodes(),
+                VALUE_OUT[d],
+                "VALUE_OUT[{d}]"
+            );
+            assert_eq!(ends.open_object(d).nodes(), OPEN_OBJ[d], "OPEN_OBJ[{d}]");
+            assert_eq!(ends.open_list(d).nodes(), OPEN_LIST[d], "OPEN_LIST[{d}]");
+            assert_eq!(
+                super::any_pairs(ends.any_value(d, false)).nodes(),
+                ANY_PAIRS[d],
+                "ANY_PAIRS[{d}]"
+            );
+        }
+    }
+
+    fn gemma4_ends() -> Ends<'static> {
+        Ends {
+            call_exits: &["<tool_call|>"],
+            spelling: Spelling::GEMMA4,
+        }
+    }
+
+    fn obj_of(count: usize, property: Value) -> Value {
+        let mut properties = serde_json::Map::new();
+        for i in 0..count {
+            properties.insert(format!("k{i:02}"), property.clone());
+        }
+        value!({"type": "object", "properties": properties})
+    }
+
+    #[test]
+    fn open_values_shrink_before_an_object_loses_its_names_and_lists_stay_within_the_cap() {
+        let ends = gemma4_ends();
+
+        let fetch = value!({
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "method": {"type": "string", "enum": ["GET", "POST"]},
+                "headers": {"type": "object"},
+                "params": {"type": "object"},
+                "body": {"type": "object"},
+                "extra": {"type": "object"},
+            },
+            "required": ["url"],
+        });
+        let g = ends.members(&fetch, Definitions::of(&fetch), &mut Walk::new());
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        let deep_obj =
+            serde_json::to_string(&ends.open_object(OPEN_DEPTH).to_json()).expect("JSON");
+        assert!(json.contains(&deep_obj), "fetch keeps full OPEN_DEPTH");
+        assert!(json.contains("\"url:\"") && json.contains("\"method:\""));
+
+        let nine = obj_of(9, value!({"type": "object"}));
+        let g = ends.members(&nine, Definitions::of(&nine), &mut Walk::new());
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        let d1_obj = serde_json::to_string(&ends.open_object(1).to_json()).expect("JSON");
+        assert!(json.contains(&d1_obj), "9 open objects shrink to depth 1");
+        for i in 0..9 {
+            assert!(json.contains(&format!("\"k{i:02}:\"")));
+        }
+
+        let rows20 = value!({
+            "type": "object",
+            "properties": {
+                "rows": {"type": "array", "items": obj_of(20, value!({"type": "array", "items": {"type": "string"}}))},
+            },
+            "required": ["rows"],
+        });
+        let g = ends.members(&rows20, Definitions::of(&rows20), &mut Walk::new());
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(json.contains("\"rows:\""));
+        assert!(json.contains("\"begin\":\"[\""));
+
+        let tagged_list = value!({
+            "type": "object",
+            "properties": {
+                "items": {"type": "array", "items": {"type": "object", "properties": {"s": {"type": "string"}}, "required": ["s"]}},
+            },
+            "required": ["items"],
+        });
+        let g = ends.members(
+            &tagged_list,
+            Definitions::of(&tagged_list),
+            &mut Walk::new(),
+        );
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(
+            json.contains(&serde_json::to_string(&text_tag()).expect("JSON")),
+            "strings inside tagged lists use string_tag so ] and }} stay valid"
+        );
+
+        for open_schema in [
+            value!({"type": "object", "allOf": [{"properties": {"a": {"type": "string"}}}]}),
+            value!({"type": "object", "patternProperties": {"^.*$": {"type": "integer"}}}),
+            value!({
+                "type": "object",
+                "$defs": {"T": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
+                "$ref": "#/$defs/T",
+                "properties": {},
+            }),
+        ] {
+            let g = ends.members(
+                &open_schema,
+                Definitions::of(&open_schema),
+                &mut Walk::new(),
+            );
+            assert_eq!(g.to_json(), any_pairs());
+        }
+    }
+
+    #[test]
+    fn oversized_containers_collapse_without_dropping_enums_or_required_subtrees() {
+        let ends = gemma4_ends();
+
+        let method_and_z = value!({
+            "type": "object",
+            "properties": {
+                "method": {"type": "string", "enum": ["e0", "e1", "e2", "e3", "e4", "e5"]},
+                "z": {
+                    "type": "object",
+                    "properties": (0..23).map(|i| (format!("k{i:02}"), value!({"type": "array", "items": {"type": "string"}}))).collect::<serde_json::Map<_, _>>(),
+                    "required": ["k22"],
+                },
+            },
+            "required": ["z"],
+        });
+        let g = ends.members(
+            &method_and_z,
+            Definitions::of(&method_and_z),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(json.contains("<|\\\"|>e5<|\\\"|>"), "method enum preserved");
+        assert!(json.contains("\"z:\""));
+
+        let payload_obj = value!({
+            "type": "object",
+            "properties": {
+                "x": {"type": "object", "properties": {"y": {"type": "array", "items": {"type": "string"}}}, "required": ["y"]}
+            },
+            "required": ["x"],
+        });
+        let mut bp = serde_json::Map::new();
+        for i in 0..25 {
+            bp.insert(format!("k{i:02}"), value!({"type": "string"}));
+        }
+        bp.insert("payload".into(), payload_obj.clone());
+        let req_b = value!({"type": "object", "properties": bp, "required": ["payload"]});
+
+        let a_no_req = obj_of(16, value!({"type": "object"}));
+        let req_priority = value!({
+            "type": "object",
+            "properties": {"a": a_no_req, "b": req_b.clone()},
+            "required": ["a", "b"],
+        });
+        let g = ends.members(
+            &req_priority,
+            Definitions::of(&req_priority),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(json.contains("\"payload:\"") && json.contains("\"y:\""));
+
+        let mut zp = serde_json::Map::new();
+        for i in 0..16 {
+            zp.insert(format!("z{i:02}"), value!({"type": "object"}));
+        }
+        let opt_z = value!({"type": "object", "properties": zp, "required": ["z10"]});
+        let opt_vs_req = value!({
+            "type": "object",
+            "properties": {"b": req_b, "z": opt_z},
+            "required": ["b"],
+        });
+        let g = ends.members(&opt_vs_req, Definitions::of(&opt_vs_req), &mut Walk::new());
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(json.contains("\"payload:\"") && json.contains("\"y:\""));
+        assert!(!json.contains("\"z10:\""), "optional z collapsed first");
+
+        let mut big_req_sub = obj_of(12, value!({"type": "object"}));
+        big_req_sub["required"] = value!(["k11"]);
+        let mut b_big_sub = serde_json::Map::new();
+        b_big_sub.insert("a_payload".into(), big_req_sub);
+        for i in 0..18 {
+            b_big_sub.insert(format!("s{i:02}"), value!({"type": "string"}));
+        }
+        let mut small_opt_z = obj_of(10, value!({"type": "object"}));
+        small_opt_z["required"] = value!(["k09"]);
+        let opt_small_vs_req_big = value!({
+            "type": "object",
+            "properties": {
+                "b": {"type": "object", "properties": b_big_sub, "required": ["a_payload"]},
+                "c": {"type": "string", "enum": (0..1200).map(|i| format!("m{i:04}")).collect::<Vec<_>>()},
+                "z": small_opt_z,
+            },
+            "required": ["b", "c"],
+        });
+        let g = ends.members(
+            &opt_small_vs_req_big,
+            Definitions::of(&opt_small_vs_req_big),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(
+            json.contains("\"k11:\""),
+            "smaller optional z collapses before larger required b.a_payload"
+        );
+
+        let nested_opt_in_req = value!({
+            "type": "object",
+            "properties": {
+                "b": {
+                    "type": "object",
+                    "properties": {
+                        "a_sub": obj_of(16, value!({"type": "object"})),
+                        "payload": payload_obj,
+                    },
+                    "required": ["payload"],
+                },
+                "c": {"type": "string", "enum": (0..700).map(|i| format!("v{i:03}")).collect::<Vec<_>>()},
+            },
+            "required": ["b", "c"],
+        });
+        let g = ends.members(
+            &nested_opt_in_req,
+            Definitions::of(&nested_opt_in_req),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(json.contains("\"payload:\"") && json.contains("\"y:\"") && json.contains("v699"));
+        assert!(!json.contains("\"k00:\""), "inner optional a_sub collapsed");
+
+        let e8: Vec<Value> = (0..8).map(|i| value!(format!("v{i}"))).collect();
+        let mut anyof_props = serde_json::Map::new();
+        for i in 0..21 {
+            anyof_props.insert(format!("a{i:02}"), value!({"type": "string", "enum": e8}));
+        }
+        anyof_props.insert(
+            "z".into(),
+            value!({"anyOf": [
+                {"type": "array", "items": {"type": "integer"}},
+                obj_of(16, value!({"type": "object"})),
+            ]}),
+        );
+        let anyof_schema = value!({"type": "object", "properties": anyof_props, "required": ["z"]});
+        let g = ends.members(
+            &anyof_schema,
+            Definitions::of(&anyof_schema),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(json.contains("\"type\":\"integer\""), "int[] branch kept");
+        assert!(json.contains("\"a20:\""), "optional enums kept");
+
+        let mut rows_props = serde_json::Map::new();
+        for i in 0..23 {
+            rows_props.insert(format!("s{i:02}"), value!({"type": "string"}));
+        }
+        rows_props.insert(
+            "rows".into(),
+            value!({"type": "array", "items": obj_of(17, value!({"type": "object"}))}),
+        );
+        let rows_schema =
+            value!({"type": "object", "properties": rows_props, "required": ["rows"]});
+        let g = ends.members(
+            &rows_schema,
+            Definitions::of(&rows_schema),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(json.contains("\"rows:\"") && json.contains("\"begin\":\"{\""));
+
+        let mut defs = serde_json::Map::new();
+        defs.insert("L0".into(), obj_of(3, value!({"type": "string"})));
+        for i in 1..=100 {
+            defs.insert(
+                format!("L{i}"),
+                value!({"type": "array", "items": {"$ref": format!("#/$defs/L{}", i - 1)}}),
+            );
+        }
+        let mut arr5 = serde_json::Map::new();
+        let mut req5 = Vec::new();
+        for i in 0..5 {
+            let k = format!("a{i:03}");
+            arr5.insert(k.clone(), value!({"$ref": "#/$defs/L100"}));
+            req5.push(value!(k));
+        }
+        let nested_lists =
+            value!({"type": "object", "$defs": defs, "properties": arr5, "required": req5});
+        let g = ends.members(
+            &nested_lists,
+            Definitions::of(&nested_lists),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        for i in 0..5 {
+            assert!(json.contains(&format!("\"a{i:03}:\"")));
+        }
+    }
+
+    #[test]
+    fn required_properties_walk_before_optional_and_exhausted_budget_preserves_containers() {
+        let ends = gemma4_ends();
+
+        let mut huge_props = serde_json::Map::new();
+        let mut huge_req = Vec::new();
+        for i in 0..255 {
+            let k = format!("p{i:03}");
+            huge_props.insert(k.clone(), value!({"type": "boolean"}));
+            huge_req.push(value!(k));
+        }
+        let huge_arr = value!({"type": "array", "items": {"type": "object", "properties": huge_props, "required": huge_req}});
+        let opt_a_req_b = value!({
+            "type": "object",
+            "properties": {
+                "a": huge_arr.clone(),
+                "b": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["b"],
+        });
+        let g = ends.members(
+            &opt_a_req_b,
+            Definitions::of(&opt_a_req_b),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        let str_list = serde_json::to_string(&list_tag(text_tag())).expect("JSON");
+        assert!(
+            json.contains(&str_list),
+            "required b walked before optional a"
+        );
+
+        let both_req = value!({
+            "type": "object",
+            "$defs": {
+                "AliasArr": {"$ref": "#/$defs/LeafArr"},
+                "LeafArr": {"type": "array", "items": {"type": "string"}},
+                "Cycle": {"$ref": "#/$defs/Cycle"},
+            },
+            "properties": {
+                "a": huge_arr,
+                "b_arr": {"$ref": "#/$defs/AliasArr"},
+                "c_obj": {"type": "object"},
+                "d_union": {"type": ["object", "array"]},
+                "e_nested": {"anyOf": [
+                    {"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "array", "items": {"type": "boolean"}}]},
+                    {"type": "object"},
+                ]},
+                "f_cycle": {"$ref": "#/$defs/Cycle"},
+                "g_mixed": {"anyOf": [{"type": "array"}, {"type": "string"}]},
+            },
+            "required": ["a", "b_arr", "c_obj", "d_union", "e_nested", "f_cycle", "g_mixed"],
+        });
+        let g = ends.members(&both_req, Definitions::of(&both_req), &mut Walk::new());
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let root_elems = g.to_json()["elements"]
+            .as_array()
+            .expect("7 required pairs")
+            .clone();
+        assert_eq!(root_elems.len(), 7);
+        let val_of = |idx: usize| &root_elems[idx]["elements"][1]["elements"][1];
+        assert_eq!(val_of(1)["type"], "tag");
+        assert_eq!(val_of(1)["begin"], "[");
+        assert_eq!(val_of(2)["type"], "tag");
+        assert_eq!(val_of(2)["begin"], "{");
+        assert_eq!(val_of(3)["type"], "or");
+        assert_eq!(val_of(3)["elements"][0]["begin"], "{");
+        assert_eq!(val_of(3)["elements"][1]["begin"], "[");
+        assert_eq!(val_of(4)["type"], "or");
+        assert_eq!(val_of(4)["elements"][0]["begin"], "{");
+        assert_eq!(val_of(4)["elements"][1]["begin"], "[");
+        assert_eq!(val_of(5)["type"], "or");
+        assert_eq!(val_of(6)["type"], "or");
+
+        let union_4096: Vec<Value> = (0..4096).map(|_| value!({"type": "array"})).collect();
+        let mut dos_props = serde_json::Map::new();
+        for i in 0..256 {
+            dos_props.insert(format!("k{i:04}"), value!({"type": "boolean"}));
+        }
+        dos_props.insert("u_big".into(), value!({"$ref": "#/$defs/U"}));
+        dos_props.insert("z_arr".into(), value!({"type": "array"}));
+        let dos = value!({
+            "type": "object",
+            "$defs": {"U": {"anyOf": union_4096}},
+            "properties": dos_props,
+            "required": (0..256).map(|i| format!("k{i:04}")).chain(["u_big".to_string(), "z_arr".to_string()]).collect::<Vec<_>>(),
+        });
+        let mut walk = Walk::new();
+        let g = ends.members(&dos, Definitions::of(&dos), &mut walk);
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        assert_eq!(walk.values, 0);
+        assert!(
+            walk.fallback_budget > 0,
+            "oversized anyOf bailed in O(1) without draining fallback_budget"
+        );
+        let dos_json = g.to_json();
+        let z_val =
+            &dos_json["elements"].as_array().expect("258 pairs")[257]["elements"][1]["elements"][1];
+        assert_eq!(z_val["type"], "tag");
+        assert_eq!(z_val["begin"], "[");
+    }
+
+    #[test]
+    fn per_child_upgrade_top_down_slack_and_tree_costs_stay_exact() {
+        let ends = gemma4_ends();
+
+        let nine_str = obj_of(9, value!({"type": "string"}));
+        let fifteen_lists = obj_of(15, value!({"type": "array", "items": nine_str}));
+        let mut ap = serde_json::Map::new();
+        for i in 0..21 {
+            ap.insert(format!("s{i:02}"), value!({"type": "string"}));
+        }
+        ap.insert(
+            "z".into(),
+            value!({"type": "array", "items": fifteen_lists}),
+        );
+        let mut bp = serde_json::Map::new();
+        for i in 0..7 {
+            bp.insert(format!("x{i}"), value!({}));
+        }
+        let attack_c = value!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "properties": ap},
+                "b": {"type": "object", "properties": bp},
+            },
+            "required": ["a", "b"],
+        });
+        let g = ends.members(&attack_c, Definitions::of(&attack_c), &mut Walk::new());
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        let x0_d1 = serde_json::to_string(&pair(
+            "x0",
+            untyped_with(&text(), &text_tag(), &literal(), 1),
+        ))
+        .expect("JSON");
+        assert!(
+            json.contains(&x0_d1),
+            "top-down slack upgrades b.x0 to depth 1"
+        );
+
+        let big_or = value!({
+            "type": "object",
+            "properties": {
+                "x": {"anyOf": (0..20).map(|_| value!({"type": "object"})).collect::<Vec<_>>()},
+                "y": {},
+            },
+            "required": ["x", "y"],
+        });
+        let tree = ends.members_tree(&big_or, Definitions::of(&big_or), &mut Walk::new(), false);
+        let costs = tree.costs();
+        for (d, &want) in costs.iter().enumerate() {
+            let built = ends
+                .members_tree(&big_or, Definitions::of(&big_or), &mut Walk::new(), false)
+                .build_with_slack(&ends, d, 0)
+                .0;
+            assert_eq!(built.nodes(), want, "exact cost at depth {d}");
+        }
+        let g = tree.build(&ends, OPEN_DEPTH);
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+
+        let big_enum_list = value!({
+            "type": "object",
+            "properties": {
+                "xs": {"type": "array", "items": {"type": "string", "enum": (0..2100).map(|i| format!("w{i:04}")).collect::<Vec<_>>()}},
+            },
+            "required": ["xs"],
+        });
+        let g = ends.members(
+            &big_enum_list,
+            Definitions::of(&big_enum_list),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+
+        let list_of_or = value!({
+            "type": "object",
+            "properties": {
+                "xs": {"type": "array", "items": {"anyOf": [
+                    {"type": "array", "items": {"type": "integer"}},
+                    obj_of(16, value!({"type": "object"})),
+                ]}},
+            },
+            "required": ["xs"],
+        });
+        let g = ends.members(&list_of_or, Definitions::of(&list_of_or), &mut Walk::new());
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(
+            json.contains("\"type\":\"integer\""),
+            "list keeps int[] branch when collapsing sibling"
+        );
+
+        let or_over_nodes = value!({
+            "type": "object",
+            "properties": {
+                "u": {"anyOf": [
+                    obj_of(16, value!({"type": "object"})),
+                    obj_of(16, value!({"type": "object"})),
+                ]},
+            },
+            "required": ["u"],
+        });
+        let g = ends.members(
+            &or_over_nodes,
+            Definitions::of(&or_over_nodes),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+
+        assert!(
+            ends.value(
+                &big_enum_list["properties"]["xs"],
+                Definitions::of(&big_enum_list),
+                &mut Walk::new(),
+            )
+            .nodes()
+                <= NODES
+        );
+        assert!(
+            ends.value(
+                &or_over_nodes["properties"]["u"],
+                Definitions::of(&or_over_nodes),
+                &mut Walk::new(),
+            )
+            .nodes()
+                <= NODES
+        );
+        assert!(
+            ends.value(
+                &big_or["properties"]["x"],
+                Definitions::of(&big_or),
+                &mut Walk::new(),
+            )
+            .nodes()
+                <= NODES
+        );
+
+        let small_braced = obj_of(2, value!({"type": "string"}));
+        let braced_tree = ends.value_tree(
+            &small_braced,
+            Definitions::of(&small_braced),
+            &mut Walk::new(),
+        );
+        let braced_costs = braced_tree.costs();
+        for (d, &want) in braced_costs.iter().enumerate() {
+            let built = ends
+                .value_tree(
+                    &small_braced,
+                    Definitions::of(&small_braced),
+                    &mut Walk::new(),
+                )
+                .build_with_slack(&ends, d, 0)
+                .0;
+            assert_eq!(built.nodes(), want, "braced cost at {d}");
+        }
+
+        let mut ap_obj = serde_json::Map::new();
+        for i in 0..21 {
+            ap_obj.insert(format!("s{i:02}"), value!({"type": "string"}));
+        }
+        let fifteen_lists2 = obj_of(
+            15,
+            value!({"type": "array", "items": obj_of(9, value!({"type": "string"}))}),
+        );
+        ap_obj.insert("z".into(), fifteen_lists2);
+        let partial_schema = value!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "object", "properties": ap_obj},
+                "b": {"type": "object", "properties": bp},
+            },
+            "required": ["a", "b"],
+        });
+        let ptree = ends.members_tree(
+            &partial_schema,
+            Definitions::of(&partial_schema),
+            &mut Walk::new(),
+            false,
+        );
+        let pcosts = ptree.costs();
+        let pbuilt = ptree.build_with_slack(&ends, OPEN_DEPTH, 0).0;
+        assert_eq!(pbuilt.nodes(), pcosts[OPEN_DEPTH]);
+        assert!(
+            serde_json::to_string(&pbuilt.to_json())
+                .expect("JSON")
+                .contains(&x0_d1),
+            "finalize_members partial upgrade bumps b to depth 1 without slack"
+        );
+
+        let mut list_item_props = serde_json::Map::new();
+        for i in 0..19 {
+            list_item_props.insert(format!("s{i:02}"), value!({"type": "string"}));
+        }
+        list_item_props.insert("z_payload".into(), value!({"type": "string"}));
+        let list_req_wrapper = value!({
+            "type": "object",
+            "properties": {
+                "a": obj_of(14, value!({"type": "object"})),
+                "b": {"type": "object", "properties": {
+                    "items": {"type": "array", "items": {
+                        "type": "object", "properties": list_item_props, "required": ["z_payload"],
+                    }},
+                }},
+            },
+            "required": ["a", "b"],
+        });
+        let g = ends.members(
+            &list_req_wrapper,
+            Definitions::of(&list_req_wrapper),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        assert!(
+            serde_json::to_string(&g.to_json())
+                .expect("JSON")
+                .contains("\"z_payload:\""),
+            "List::has_required protects nested required payload"
+        );
+
+        let mut or_obj_props = serde_json::Map::new();
+        for i in 0..26 {
+            or_obj_props.insert(format!("s{i:02}"), value!({"type": "string"}));
+        }
+        or_obj_props.insert("z_payload".into(), value!({"type": "string"}));
+        let or_req_wrapper = value!({
+            "type": "object",
+            "properties": {
+                "a": obj_of(14, value!({"type": "object"})),
+                "b": {"type": "object", "properties": {
+                    "u": {"anyOf": [
+                        {"type": "null"},
+                        {"type": "object", "properties": or_obj_props, "required": ["z_payload"]},
+                    ]},
+                }},
+            },
+            "required": ["a", "b"],
+        });
+        let g = ends.members(
+            &or_req_wrapper,
+            Definitions::of(&or_req_wrapper),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        assert!(
+            serde_json::to_string(&g.to_json())
+                .expect("JSON")
+                .contains("\"z_payload:\""),
+            "Or::has_required protects nested required payload"
+        );
+
+        let mut d_props = serde_json::Map::new();
+        for i in 0..15 {
+            d_props.insert(format!("d{i:02}"), value!({"type": "object"}));
+        }
+        let d_req_obj = value!({"type": "object", "properties": d_props, "required": ["d14"]});
+        let inner_vs_d = value!({
+            "type": "object",
+            "properties": {
+                "b": {"type": "object", "properties": {
+                    "a_sub": obj_of(12, value!({"type": "object"})),
+                    "payload": {"type": "string"},
+                }, "required": ["payload"]},
+                "d": d_req_obj.clone(),
+            },
+            "required": ["b", "d"],
+        });
+        let g = ends.members(&inner_vs_d, Definitions::of(&inner_vs_d), &mut Walk::new());
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(json.contains("\"payload:\"") && json.contains("\"d14:\""));
+
+        let list_inner_vs_d = value!({
+            "type": "object",
+            "properties": {
+                "b": {"type": "array", "items": {"type": "object", "properties": {
+                    "a_sub": obj_of(10, value!({"type": "object"})),
+                    "payload": {"type": "string"},
+                }, "required": ["payload"]}},
+                "d": d_req_obj,
+            },
+            "required": ["b", "d"],
+        });
+        let g = ends.members(
+            &list_inner_vs_d,
+            Definitions::of(&list_inner_vs_d),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(json.contains("\"payload:\"") && json.contains("\"d14:\""));
+
+        let small_list_req = value!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "array", "items": {"type": "object", "properties": {"s": {"type": "string"}}}},
+                "b": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "id2": {"type": "string"}}, "required": ["id", "id2"]}},
+                "c": {"type": "string", "enum": (0..4035).map(|i| format!("e{i:04}")).collect::<Vec<_>>()},
+            },
+            "required": ["a", "b", "c"],
+        });
+        let g = ends.members(
+            &small_list_req,
+            Definitions::of(&small_list_req),
+            &mut Walk::new(),
+        );
+        assert!(g.nodes() <= NODES, "{} nodes", g.nodes());
+        let json = serde_json::to_string(&g.to_json()).expect("JSON");
+        assert!(
+            json.contains("\"id:\""),
+            "small required list item protected"
+        );
     }
 }
