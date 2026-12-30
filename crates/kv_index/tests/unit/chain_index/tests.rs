@@ -3733,6 +3733,17 @@ fn a_second_tail_eviction_promotes_the_inline_partial_inside_one_version_step() 
     );
     assert_eq!(index.stats().partial_entries, 2);
     assert_eq!(scores(&index, &chain), vec![(a, 5), (b, 6)]);
+
+    // Shrinking an existing table entry updates in place without splitting or bumping version.
+    let version_table = run.version.load(Ordering::Relaxed);
+    let more_b: Vec<SequenceHash> = blocks[4..6].iter().map(|b| b.seq_hash).collect();
+    index.apply_removed(b, &more_b, &mut map_b);
+    assert_eq!(run.partials.load(Ordering::Relaxed), partials);
+    assert_eq!(run.version.load(Ordering::Relaxed), version_table);
+    assert_eq!(index.stats().runs_live, 1);
+    assert_eq!(index.stats().splits_by_hole, 0);
+    assert_eq!(index.entry_count(), 5);
+    assert_eq!(scores(&index, &chain), vec![(a, 5), (b, 4)]);
 }
 
 #[test]
