@@ -24,7 +24,7 @@ use engine_zmq_adapter::{
     structured_outputs_backend_from_config, ConstraintKinds, StructuredOutputBackend,
     StructuredOutputsBackendConfig, StructuredOutputsSupport,
 };
-use engine_zmq_client::protocol::vllm::VllmLayout;
+use engine_zmq_client::protocol::vllm::LaunchedLayout;
 use llm_tokenizer::traits::Tokenizer;
 use media::MediaGate;
 pub use media::{
@@ -112,9 +112,8 @@ pub struct VllmModelInfo {
     pub structural_tag_vocabulary: String,
     pub log_stats: Option<bool>,
     pub otlp_traces_endpoint: Option<String>,
-    /// How the engine frames its messages, as the launcher read it off the installed vLLM;
-    /// `None` goes by the version the engine reports.
-    pub engine_layout: Option<VllmLayout>,
+    /// `None` goes by the version each engine reports.
+    pub engine_layout: Option<LaunchedLayout>,
 }
 
 pub(super) fn structured_outputs_support(model: &VllmModelInfo) -> StructuredOutputsSupport {
@@ -348,7 +347,7 @@ impl VllmServicerServer {
                     }
                 }
                 inputs.parallel_config = config.parallel_config;
-                inputs.vllm_layout = connect_state.model.engine_layout;
+                inputs.vllm_layout = connect_state.model.engine_layout.clone();
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the stats log is fire-and-forget; the runtime drop ends it"

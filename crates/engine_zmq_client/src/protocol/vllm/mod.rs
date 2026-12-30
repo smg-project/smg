@@ -119,12 +119,26 @@ impl VllmLayout {
         }
     }
 
-    fn of_release(version: &str) -> Self {
+    pub fn of_release(version: &str) -> Self {
         match Self::release(version) {
             Some(release) if release >= (0, 36) => Self::PackedLogprobs,
             Some(release) if release >= (0, 34) => Self::TokenArray,
             _ => Self::TokenList,
         }
+    }
+}
+
+/// The layout a launcher read off its own vLLM, and the version that build reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchedLayout {
+    pub version: String,
+    pub layout: VllmLayout,
+}
+
+impl LaunchedLayout {
+    /// The layout of an engine of the same build; a rank on another host may run another one.
+    pub fn of(&self, ready: &EngineCoreReadyResponse) -> Option<VllmLayout> {
+        (ready.vllm_version == self.version).then_some(self.layout)
     }
 }
 
@@ -504,6 +518,21 @@ mod tests {
         let wire = hex("dc0015 a0 93 a33c6934 9103 c70c03 01000000 02000000 03000000");
         assert_eq!(payload[..wire.len()], wire);
         assert!(frames.is_empty());
+    }
+
+    #[test]
+    fn the_launchers_names_are_the_three_layouts() {
+        use VllmLayout::{PackedLogprobs, TokenArray, TokenList};
+        let named = ["token_list", "token_array", "packed_logprobs", "TokenList"];
+        assert_eq!(
+            named.map(VllmLayout::from_name),
+            [
+                Some(TokenList),
+                Some(TokenArray),
+                Some(PackedLogprobs),
+                None
+            ]
+        );
     }
 
     #[test]

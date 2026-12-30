@@ -47,7 +47,10 @@ pub use engine_zmq_adapter::{
     EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq,
     SglangEncodeDispatcher,
 };
-pub use engine_zmq_client::{codec::OpaqueValue, protocol::vllm::VllmLayout};
+pub use engine_zmq_client::{
+    codec::OpaqueValue,
+    protocol::vllm::{LaunchedLayout, VllmLayout},
+};
 pub use error::ServicerError;
 use futures::Stream;
 #[cfg(feature = "test-util")]

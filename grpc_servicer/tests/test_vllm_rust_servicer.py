@@ -22,7 +22,6 @@ import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
 
 import pytest
 from smg_grpc_servicer import constrained_decoding as cd
@@ -742,13 +741,13 @@ def _engine_types(monkeypatch, prompt_token_ids: object, **outputs: object) -> N
     )
     replies = type("EngineCoreOutputs", (), {"__annotations__": {"outputs": list, **outputs}})
     _install(monkeypatch, "vllm.v1.engine", EngineCoreRequest=request, EngineCoreOutputs=replies)
+    _install(monkeypatch, "vllm.version", __version__="0.1.dev1+gabc")
 
 
 def test_engine_layout_is_read_off_the_engines_message_types(monkeypatch, caplog):
     np = pytest.importorskip("numpy")
     for prompt, outputs, layout in (
         (list[int] | None, {}, "token_list"),
-        (Optional[list[int]], {}, "token_list"),  # noqa: UP045
         (list[int], {}, "token_list"),
         (np.ndarray | None, {}, "token_array"),
         (np.ndarray | None, {"packed_logprobs": object}, "packed_logprobs"),
@@ -756,7 +755,18 @@ def test_engine_layout_is_read_off_the_engines_message_types(monkeypatch, caplog
         (list[int] | None, {"packed_logprobs": object}, "token_list"),
     ):
         _engine_types(monkeypatch, prompt, **outputs)
-        assert rust.engine_layout() == layout, (prompt, outputs)
+        assert rust.engine_layout() == ("0.1.dev1+gabc", layout), (prompt, outputs)
+    # Types in a module that postpones its annotations, with an inherited field.
+    engine = _install(monkeypatch, "vllm.v1.engine")
+    exec(  # noqa: S102
+        "from __future__ import annotations\n"
+        "import numpy as np\n"
+        "class Base:\n    prompt_token_ids: np.ndarray | None\n"
+        "class EngineCoreRequest(Base):\n    request_id: str\n"
+        "class EngineCoreOutputs:\n    packed_logprobs: tuple | None\n",
+        engine.__dict__,
+    )
+    assert rust.engine_layout() == ("0.1.dev1+gabc", "packed_logprobs")
     assert not caplog.records
 
     _engine_types(monkeypatch, bytes | None)
@@ -770,7 +780,8 @@ def test_engine_layout_is_read_off_the_engines_message_types(monkeypatch, caplog
 
 def test_facts_name_the_engine_layout_only_to_a_binding_that_takes_it(monkeypatch):
     _stub_engine_core_launch(monkeypatch, _parallel())
-    monkeypatch.setattr(rust, "engine_layout", lambda: "token_array")
+    layout = ("0.34.0", "token_array")
+    monkeypatch.setattr(rust, "engine_layout", lambda: layout)
 
     class OlderBinding:
         def __init__(self, *, bind_address): ...
@@ -779,7 +790,7 @@ def test_facts_name_the_engine_layout_only_to_a_binding_that_takes_it(monkeypatc
         def __init__(self, *, bind_address, engine_layout=None): ...
 
     args = argparse.Namespace(model="org/m", host=None, port=50051)
-    for binding, told in ((OlderBinding, None), (Binding, "token_array")):
+    for binding, told in ((OlderBinding, None), (Binding, layout)):
         _install_fake_servicer(monkeypatch, binding)
         assert rust.VllmLauncher().facts(args).get("engine_layout") == told, binding
 

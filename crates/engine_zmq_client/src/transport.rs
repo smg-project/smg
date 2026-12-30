@@ -26,7 +26,7 @@ use crate::{
         handshake::{
             EngineCoreReadyResponse, HandshakeAddresses, HandshakeInitMessage, ReadyMessage,
         },
-        vllm::VllmLayout,
+        vllm::LaunchedLayout,
         EngineBatch, EngineProtocol,
     },
     startup::{StartupBudget, StartupClock},
@@ -197,15 +197,15 @@ impl From<usize> for EngineCount {
     }
 }
 
-/// Engine count and optional leader-owned values delivered to every engine in `INIT`.
+/// Engine count, optional leader-owned values delivered to every engine in `INIT`, and what the
+/// client keeps for itself.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandshakeConfig {
     pub engine_count: EngineCount,
     /// Empty for same-host or independent-DP launches.
     pub parallel_config: BTreeMap<String, crate::codec::OpaqueValue>,
-    /// The layout the launcher read off the vLLM engine it started, used in place of the one its
-    /// version names. Not sent to the engine.
-    pub vllm_layout: Option<VllmLayout>,
+    /// Used in place of the layout the version names. Not sent to the engine.
+    pub vllm_layout: Option<LaunchedLayout>,
 }
 
 impl<T: Into<EngineCount>> From<T> for HandshakeConfig {

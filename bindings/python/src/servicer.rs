@@ -26,13 +26,13 @@ use engine_servicer::{
         EncoderPayload, EncoderServer, ShmGuard,
     },
     BoxFuture, EncodeDispatchErrorSink, EncodeDispatchOutcome, EncodeDispatchRequest, EncodeFuture,
-    EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, MediaError,
-    MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, OpaqueValue, ProcessedMedia,
-    ServicerConfig, ServicerError, SglangEncodeDispatcher, SglangMediaProcessor, SglangModelInfo,
-    SglangServicerConfig, SglangServicerServer, TokenSpeedModelInfo, TokenSpeedServicerConfig,
-    TokenSpeedServicerServer, TrtllmModelInfo, TrtllmServicerConfig, TrtllmServicerServer,
-    VllmLayout, VllmModelInfo, VllmServicerConfig, VllmServicerServer, ALL_MODALITIES,
-    DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
+    EncodeMediaRefs, EncodeRelease, EncodeTransport, EncoderDispatchErrorReq, LaunchedLayout,
+    MediaError, MediaFeatures, MediaProcessor, MediaRefItem, MediaRequest, OpaqueValue,
+    ProcessedMedia, ServicerConfig, ServicerError, SglangEncodeDispatcher, SglangMediaProcessor,
+    SglangModelInfo, SglangServicerConfig, SglangServicerServer, TokenSpeedModelInfo,
+    TokenSpeedServicerConfig, TokenSpeedServicerServer, TrtllmModelInfo, TrtllmServicerConfig,
+    TrtllmServicerServer, VllmLayout, VllmModelInfo, VllmServicerConfig, VllmServicerServer,
+    ALL_MODALITIES, DEFAULT_ENGINE_PREFILL_TOKENS_PER_SEC, DEFAULT_ENGINE_SILENCE_TIMEOUT,
     DEFAULT_ENGINE_STARTUP_CEILING, DEFAULT_ENGINE_STARTUP_TIMEOUT, PIXEL_MODALITIES,
 };
 use llm_multimodal::{
@@ -1154,13 +1154,14 @@ impl PyVllmGrpcServer {
         metrics_bind_address: Option<String>,
         warmup_nonce: Option<String>,
         otlp_traces_endpoint: Option<String>,
-        engine_layout: Option<&str>,
+        engine_layout: Option<(String, String)>,
     ) -> PyResult<Self> {
         let engine_layout = engine_layout
-            .map(|name| {
-                VllmLayout::from_name(name).ok_or_else(|| {
+            .map(|(version, name)| {
+                let layout = VllmLayout::from_name(&name).ok_or_else(|| {
                     PyValueError::new_err(format!("engine_layout {name:?} is not a known layout"))
-                })
+                })?;
+                Ok::<_, PyErr>(LaunchedLayout { version, layout })
             })
             .transpose()?;
         if media_processor.is_some() && smg_media_processor.is_some() {

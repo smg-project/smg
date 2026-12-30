@@ -53,7 +53,7 @@ import multiprocessing
 import os
 from collections.abc import Iterable, Mapping
 from types import UnionType
-from typing import Any, Union, get_args, get_origin
+from typing import Any, Union, get_args, get_origin, get_type_hints
 
 from smg_grpc_servicer.config_view import positive_int
 from smg_grpc_servicer.hostport import (
@@ -1127,26 +1127,30 @@ _DP_RENDEZVOUS_OPTIONAL = (
 )
 
 
-def engine_layout() -> str | None:
-    """How the installed vLLM frames prompt ids and sample logprobs on the
-    engine socket, read off its own message types: a build without release tags
-    reports a version that names the wrong layout, and its engine then cannot
-    decode a prompt. ``None`` when the types say neither: the servicer goes by
-    the version."""
+def engine_layout() -> tuple[str, str] | None:
+    """The installed vLLM's version, and how it frames prompt ids and sample
+    logprobs on the engine socket, read off its own message types: a build
+    without release tags reports a version that names the wrong layout, and its
+    engine then cannot decode a prompt. A rank on another host takes the layout
+    only if it reports the same version. ``None`` when the types say neither:
+    the servicer goes by the version."""
     try:
         import numpy as np
         from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest
+        from vllm.version import __version__ as version
 
-        prompt = inspect.get_annotations(EngineCoreRequest)["prompt_token_ids"]
-        packs_logprobs = "packed_logprobs" in inspect.get_annotations(EngineCoreOutputs)
+        # Resolved as msgspec resolves them: postponed or inherited ones too.
+        prompt = get_type_hints(EngineCoreRequest)["prompt_token_ids"]
+        packs_logprobs = "packed_logprobs" in get_type_hints(EngineCoreOutputs)
     except Exception as error:  # noqa: BLE001 -- the version still names a layout
         logger.warning("Cannot read the engine's message types (%s); going by its version", error)
         return None
     arms = get_args(prompt) if get_origin(prompt) in (Union, UnionType) else (prompt,)
-    if np.ndarray in (get_origin(arm) or arm for arm in arms):
-        return "packed_logprobs" if packs_logprobs else "token_array"
-    if list in (get_origin(arm) or arm for arm in arms):
-        return "token_list"
+    kinds = [get_origin(arm) or arm for arm in arms]
+    if np.ndarray in kinds:
+        return version, "packed_logprobs" if packs_logprobs else "token_array"
+    if list in kinds:
+        return version, "token_list"
     logger.warning("The engine takes its prompt ids as %r; going by its version", prompt)
     return None
 
