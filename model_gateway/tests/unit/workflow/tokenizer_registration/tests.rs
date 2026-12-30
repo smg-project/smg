@@ -12,7 +12,7 @@ use smg_grpc_client::{
     },
 };
 use smg_worker::test_support::no_health_check;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 use tonic::{Request, Response, Status};
 use tracing::Level;
 use wfaas::WorkflowInstanceId;
@@ -475,6 +475,358 @@ async fn a_workers_load_that_publishes_after_its_last_worker_left_releases_the_e
     assert!(!app_context.worker_loaded_tokenizers.contains("t1"));
 }
 
+fn worker_naming(
+    url: &str,
+    label_key: &str,
+    source: &str,
+    template: Option<&str>,
+) -> Arc<dyn Worker> {
+    let mut card = ModelCard::new("m");
+    card.chat_template = template.map(str::to_owned);
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(card)
+            .label(label_key, source)
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    )
+}
+
+async fn run_worker_step(
+    app: &Arc<AppContext>,
+    source: &str,
+    template: Option<&str>,
+    for_worker: bool,
+) -> WorkflowResult<(String, StepResult)> {
+    let mut cfg = request("m", std::path::Path::new(source));
+    cfg.chat_template_path = template.map(str::to_owned);
+    cfg.for_worker = for_worker;
+    let id = cfg.id.clone();
+    let mut ctx = WorkflowContext::new(
+        WorkflowInstanceId::new(),
+        create_tokenizer_workflow_data(cfg, Arc::clone(app)),
+    );
+    let res = LoadTokenizerStep.execute(&mut ctx).await?;
+    Ok((id, res))
+}
+
+/// Replacing a worker with a new source or chat template swaps the worker-owned entry once loaded,
+/// drops the old ID's side state, and keeps the old tokenizer serving if a replacement fails.
+#[tokio::test]
+async fn a_replaced_worker_with_a_new_source_or_template_replaces_the_registered_entry() {
+    let dir = test_support::tokenizer_dir();
+    let explicit_source = dir.path().to_str().unwrap();
+    let [tpl_one, tpl_two] = ["one", "two"].map(|name| {
+        let p = dir.path().join(format!("{name}.jinja"));
+        std::fs::write(&p, name).unwrap();
+        p.to_str().unwrap().to_owned()
+    });
+    let served = bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        ("config.json", r#"{"model_type": "inferred"}"#.to_owned()),
+    ]);
+    let (addr, server) = spawn_tokenizer_engine(Arc::default(), Some(Arc::new(served)), None).await;
+    let (dead_addr, dead_server) = spawn_tokenizer_engine(Arc::default(), None, None).await;
+    let (url, dead_url) = (format!("grpc://{addr}"), format!("grpc://{dead_addr}"));
+
+    let workers = WorkerRegistry::new();
+    let wid = workers
+        .register(worker_naming(&url, "model_id", "/inferred/m", None))
+        .unwrap();
+    let app = app_context(workers);
+    let (old_id, _) = run_worker_step(&app, "/inferred/m", None, true)
+        .await
+        .unwrap();
+    assert!(app.multimodal_config_registry.get(&old_id).is_some());
+    assert!(app.worker_loaded_tokenizers.contains(&old_id));
+
+    // A failing replacement leaves the old tokenizer serving with its config intact.
+    assert!(app.worker_registry.remove(&wid).is_some());
+    let wid = app
+        .worker_registry
+        .register(worker_naming(
+            &dead_url,
+            "tokenizer_path",
+            "/no/such/tok",
+            None,
+        ))
+        .unwrap();
+    assert!(run_worker_step(&app, "/no/such/tok", None, true)
+        .await
+        .is_err());
+    assert_eq!(app.tokenizer_registry.get_by_name("m").unwrap().id, old_id);
+    assert!(app.multimodal_config_registry.get(&old_id).is_some());
+
+    // A valid explicit source replaces the inferred entry and cleans up the old ID.
+    assert!(app.worker_registry.replace(
+        &wid,
+        worker_naming(&dead_url, "tokenizer_path", explicit_source, Some(&tpl_one)),
+    ));
+    let (id_one, _) = run_worker_step(&app, explicit_source, Some(&tpl_one), true)
+        .await
+        .unwrap();
+    let entry = app.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.id, id_one);
+    assert_eq!(entry.source, explicit_source);
+    assert_eq!(rendered(&entry), "one");
+    assert!(app.multimodal_config_registry.get(&old_id).is_none());
+    assert!(!app.worker_loaded_tokenizers.contains(&old_id));
+    assert!(app.worker_loaded_tokenizers.contains(&id_one));
+
+    // Re-running the same source and chat template keeps `id_one` without replacing it.
+    let (dup_id, _) = run_worker_step(&app, explicit_source, Some(&tpl_one), true)
+        .await
+        .unwrap();
+    assert_eq!(app.tokenizer_registry.get_by_name("m").unwrap().id, id_one);
+    assert!(!app.worker_loaded_tokenizers.contains(&dup_id));
+
+    // A worker whose card names another `tokenizer_path` counts as naming that path, even when its
+    // label still carries the old source.
+    let card_dir = test_support::tokenizer_dir();
+    let card_source = card_dir.path().to_str().unwrap();
+    let card_worker: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&dead_url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(
+                ModelCard::new("m")
+                    .with_tokenizer_path(card_source)
+                    .with_chat_template(&tpl_one),
+            )
+            .label("tokenizer_path", explicit_source)
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    assert!(app.worker_registry.replace(&wid, card_worker));
+    let (id_card, _) = run_worker_step(&app, card_source, Some(&tpl_one), true)
+        .await
+        .unwrap();
+    let entry = app.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.id, id_card);
+    assert_eq!(entry.source, card_source);
+    assert!(!app.worker_loaded_tokenizers.contains(&id_one));
+    // Re-running with the label's old source does not replace the card's source while it is live.
+    let (stale_label_id, _) = run_worker_step(&app, explicit_source, Some(&tpl_one), true)
+        .await
+        .unwrap();
+    assert_eq!(app.tokenizer_registry.get_by_name("m").unwrap().id, id_card);
+    assert!(!app.worker_loaded_tokenizers.contains(&stale_label_id));
+
+    // A new chat template for the same source replaces the entry too.
+    assert!(app.worker_registry.replace(
+        &wid,
+        worker_naming(&dead_url, "tokenizer_path", explicit_source, Some(&tpl_two)),
+    ));
+    let (id_two, _) = run_worker_step(&app, explicit_source, Some(&tpl_two), true)
+        .await
+        .unwrap();
+    let entry = app.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.id, id_two);
+    assert_eq!(rendered(&entry), "two");
+    assert!(!app.worker_loaded_tokenizers.contains(&id_card));
+    assert!(app.worker_loaded_tokenizers.contains(&id_two));
+
+    server.abort();
+    dead_server.abort();
+}
+
+/// Covers #13256 (worker replaced while its load runs) and #13232 (obsolete queued load racing
+/// ahead of or behind its replacement): the replacement's source wins in either lock order.
+#[tokio::test]
+async fn a_replacement_job_replaces_a_running_or_obsolete_queued_load() {
+    let dir = test_support::tokenizer_dir();
+    let new_source = dir.path().to_str().unwrap();
+    let served = bundle_of([
+        (
+            "tokenizer.json",
+            std::fs::read_to_string(dir.path().join("tokenizer.json")).unwrap(),
+        ),
+        ("config.json", r#"{"model_type": "old"}"#.to_owned()),
+    ]);
+    let (asked, mut asked_rx) = mpsc::unbounded_channel();
+    let gate = Arc::new(Notify::new());
+    let (addr, server) = serve(CountingTokenizerEngine {
+        calls: Arc::default(),
+        bundle: Some(Arc::new(served)),
+        expected_api_key: None,
+        never_answers: None,
+        recorded_id: Some((0, asked)),
+        hold: Some(Arc::clone(&gate)),
+    })
+    .await;
+    let url = format!("grpc://{addr}");
+
+    // Order 1 (#13256 / #13232): old load holds the lock while worker is replaced; replacement runs next.
+    let workers = WorkerRegistry::new();
+    let wid = workers
+        .register(worker_naming(&url, "tokenizer_path", "/old/src", None))
+        .unwrap();
+    let app = app_context(workers);
+    let old_load = run_worker_step(&app, "/old/src", None, true);
+    let new_load = async {
+        asked_rx.recv().await.unwrap();
+        assert!(app.worker_registry.replace(
+            &wid,
+            worker_naming(&url, "tokenizer_path", new_source, None)
+        ));
+        let replacement = run_worker_step(&app, new_source, None, true);
+        gate.notify_one();
+        replacement.await.unwrap()
+    };
+    let (old_res, (new_id, _)) = tokio::join!(old_load, new_load);
+    let (old_id, _) = old_res.unwrap();
+    let entry = app.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.id, new_id);
+    assert_eq!(entry.source, new_source);
+    assert!(app.multimodal_config_registry.get(&old_id).is_none());
+    assert!(!app.worker_loaded_tokenizers.contains(&old_id));
+
+    // Order 2: obsolete load runs AFTER the replacement has already published -> keeps replacement.
+    let (obsolete_id, _) = run_worker_step(&app, "/old/src", None, true).await.unwrap();
+    assert_eq!(app.tokenizer_registry.get_by_name("m").unwrap().id, new_id);
+    assert!(!app.worker_loaded_tokenizers.contains(&obsolete_id));
+    server.abort();
+}
+
+/// Coexisting workers naming different sources keep the registered one, startup/operator entries
+/// are never replaced, and dropping an unpublished guard cleans up side state.
+#[tokio::test]
+async fn replacement_spares_operator_startup_and_coexisting_worker_entries() {
+    let (dir_a, dir_b) = (test_support::tokenizer_dir(), test_support::tokenizer_dir());
+    let [source_a, source_b] = [&dir_a, &dir_b].map(|d| d.path().to_str().unwrap());
+
+    // Coexisting workers: source_a stays while worker-a still names it.
+    let workers = WorkerRegistry::new();
+    workers
+        .register(worker_naming(
+            "grpc://a:1",
+            "tokenizer_path",
+            source_a,
+            None,
+        ))
+        .unwrap();
+    workers
+        .register(worker_naming(
+            "grpc://b:1",
+            "tokenizer_path",
+            source_b,
+            None,
+        ))
+        .unwrap();
+    let app = app_context(workers);
+    let (id_a, _) = run_worker_step(&app, source_a, None, true).await.unwrap();
+    let (id_b, _) = run_worker_step(&app, source_b, None, true).await.unwrap();
+    assert_eq!(app.tokenizer_registry.get_by_name("m").unwrap().id, id_a);
+    assert!(!app.worker_loaded_tokenizers.contains(&id_b));
+
+    // Operator / startup entry (`for_worker: false`): never replaced even when no worker names it.
+    let workers = WorkerRegistry::new();
+    workers
+        .register(worker_naming(
+            "grpc://b:1",
+            "tokenizer_path",
+            source_b,
+            None,
+        ))
+        .unwrap();
+    let app = app_context(workers);
+    let (op_id, _) = run_worker_step(&app, source_a, None, false).await.unwrap();
+    let (worker_id, _) = run_worker_step(&app, source_b, None, true).await.unwrap();
+    assert_eq!(app.tokenizer_registry.get_by_name("m").unwrap().id, op_id);
+    assert!(!app.worker_loaded_tokenizers.contains(&worker_id));
+
+    // UnpublishedGuard cleans up an unpublished ID and spares a published one.
+    let cfg = Arc::new(MultimodalModelConfig::new(
+        serde_json::json!({"model_type": "test"}),
+        llm_multimodal::PreProcessorConfig::default(),
+        None,
+    ));
+    app.multimodal_config_registry
+        .insert("unpub".to_owned(), Arc::clone(&cfg));
+    app.worker_loaded_tokenizers.insert("unpub".to_owned());
+    app.multimodal_config_registry.insert(op_id.clone(), cfg);
+    drop(UnpublishedGuard(&app, "unpub"));
+    drop(UnpublishedGuard(&app, &op_id));
+    assert!(app.multimodal_config_registry.get("unpub").is_none());
+    assert!(!app.worker_loaded_tokenizers.contains("unpub"));
+    assert!(app.multimodal_config_registry.get(&op_id).is_some());
+}
+
+/// Replacing a sole worker that had a card path `/a` and label `/b` with one without the card
+/// path keeps `/a` serving while `/b` loads, then swaps to `/b`.
+#[tokio::test]
+async fn removing_a_sole_workers_card_override_serves_old_until_label_source_loads() {
+    let dir_a = test_support::tokenizer_dir();
+    let src_a = dir_a.path().to_str().unwrap();
+    let served_b = bundle_of([(
+        "tokenizer.json",
+        std::fs::read_to_string(dir_a.path().join("tokenizer.json")).unwrap(),
+    )]);
+    let (asked, mut asked_rx) = mpsc::unbounded_channel();
+    let gate = Arc::new(Notify::new());
+    let (addr, server) = serve(CountingTokenizerEngine {
+        calls: Arc::default(),
+        bundle: Some(Arc::new(served_b)),
+        expected_api_key: None,
+        never_answers: None,
+        recorded_id: Some((0, asked)),
+        hold: Some(Arc::clone(&gate)),
+    })
+    .await;
+    let url = format!("grpc://{addr}");
+
+    let workers = WorkerRegistry::new();
+    let with_override: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Grpc)
+            .runtime_type(RuntimeType::TokenSpeed)
+            .model(ModelCard::new("m").with_tokenizer_path(src_a))
+            .label("tokenizer_path", "/label/b")
+            .health_config(no_health_check())
+            .status(WorkerStatus::Ready)
+            .build(),
+    );
+    let wid = workers.register(with_override).unwrap();
+    let app = app_context(workers);
+    let (id_a, _) = run_worker_step(&app, src_a, None, true).await.unwrap();
+    assert_eq!(
+        app.tokenizer_registry.get_by_name("m").unwrap().source,
+        src_a
+    );
+
+    assert!(app.worker_registry.replace(
+        &wid,
+        worker_naming(&url, "tokenizer_path", "/label/b", None),
+    ));
+    let load_b = run_worker_step(&app, "/label/b", None, true);
+    let check_during_load = async {
+        asked_rx.recv().await.unwrap();
+        assert_eq!(app.tokenizer_registry.get_by_name("m").unwrap().id, id_a);
+        assert_eq!(
+            app.tokenizer_registry.get_by_name("m").unwrap().source,
+            src_a
+        );
+        gate.notify_one();
+    };
+    let (res_b, ()) = tokio::join!(load_b, check_during_load);
+    let (id_b, _) = res_b.unwrap();
+    let entry = app.tokenizer_registry.get_by_name("m").unwrap();
+    assert_eq!(entry.id, id_b);
+    assert_eq!(entry.source, "/label/b");
+    assert!(!app.worker_loaded_tokenizers.contains(&id_a));
+    server.abort();
+}
+
 /// A failed job keeps the fetch error: it names the first failure, not
 /// one for every worker tried.
 #[tokio::test]
@@ -527,7 +879,7 @@ fn request(name: &str, source: &std::path::Path) -> TokenizerConfigRequest {
 async fn registered(
     app_context: &Arc<AppContext>,
     request: TokenizerConfigRequest,
-) -> llm_tokenizer::registry::TokenizerEntry {
+) -> TokenizerEntry {
     let name = request.name.clone();
     let mut context = WorkflowContext::new(
         WorkflowInstanceId::new(),
@@ -542,7 +894,7 @@ async fn registered(
 }
 
 /// What the tokenizer of `entry` renders of one user message, `hi`.
-fn rendered(entry: &llm_tokenizer::registry::TokenizerEntry) -> String {
+fn rendered(entry: &TokenizerEntry) -> String {
     use llm_tokenizer::chat_template::ChatTemplateParams;
 
     let messages = [serde_json::json!({"role": "user", "content": "hi"})];
@@ -1094,6 +1446,7 @@ struct CountingTokenizerEngine {
     /// Set for an engine that takes `GetTokenizer`, says so here and never answers.
     never_answers: Option<mpsc::UnboundedSender<()>>,
     recorded_id: Option<(usize, mpsc::UnboundedSender<usize>)>,
+    hold: Option<Arc<Notify>>,
 }
 
 #[tonic::async_trait]
@@ -1183,6 +1536,9 @@ impl TokenSpeedScheduler for CountingTokenizerEngine {
         if let Some((id, tx)) = &self.recorded_id {
             let _ = tx.send(*id);
         }
+        if let Some(gate) = &self.hold {
+            gate.notified().await;
+        }
         if let Some(asked) = &self.never_answers {
             let _ = asked.send(());
             return std::future::pending().await;
@@ -1224,6 +1580,7 @@ async fn spawn_tokenizer_engine(
         expected_api_key,
         never_answers: None,
         recorded_id: None,
+        hold: None,
     })
     .await
 }
@@ -1264,6 +1621,7 @@ async fn three_workers_that_never_answer_leave_the_fourth_its_turn() {
             expected_api_key: None,
             never_answers: (status == Ready).then(|| asked.clone()),
             recorded_id: None,
+            hold: None,
         })
         .await;
         servers.push(server);
@@ -1528,6 +1886,7 @@ async fn run_retry_rotation_scenario(
             expected_api_key: None,
             never_answers: stalled.then(|| stalled_tx.clone()),
             recorded_id: Some((idx, asked_tx.clone())),
+            hold: None,
         })
         .await;
         servers.push(server);

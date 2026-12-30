@@ -2411,4 +2411,68 @@ async fn imported_worker_prefers_model_card_tokenizer_path_over_labels() {
             ("model-b".to_string(), "/shared/tok".to_string()),
         ]
     );
+    super::load_tokenizer_of_import(&app, &worker_id, &worker, super::ImportLoadMode::Reconcile)
+        .await;
+    assert!(next().is_none());
+}
+
+/// An imported worker replaced with a new source queues a replacement tokenizer job even when the
+/// model already has a stale worker-owned entry; an operator entry or a live peer keeps it quiet.
+#[tokio::test]
+async fn replaced_imported_worker_submits_replacement_job_over_stale_tokenizer() {
+    use openai_protocol::worker::WorkerSpec as ProtoSpec;
+    use smg_worker::{
+        jobs::queue::testing::QueueTest, registry::RemoteWorkerState, worker::WorkerModels,
+    };
+
+    let (old_dir, new_dir) = (chat_tokenizer_dir(), chat_tokenizer_dir());
+    let [old_src, new_src] = [&old_dir, &new_dir].map(|d| d.path().to_str().unwrap());
+    let app = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+    let (queue, mut next) = QueueTest::recording(&app);
+    app.worker_job_queue.set(queue).ok();
+
+    let import = |id: &str, url: &str, version: u64, src: &str| {
+        let mut spec = ProtoSpec::new(url);
+        spec.connection_mode = ConnectionMode::Grpc;
+        spec.runtime_type = RuntimeType::TokenSpeed;
+        spec.labels
+            .insert("tokenizer_path".to_owned(), src.to_owned());
+        spec.models = WorkerModels::Single(Box::new(ModelCard::new("m")));
+        app.worker_registry
+            .on_remote_worker_state(&RemoteWorkerState {
+                worker_id: id.to_owned(),
+                model_id: "m".to_owned(),
+                url: url.to_owned(),
+                health: true,
+                version,
+                spec: serde_json::to_vec(&spec).unwrap(),
+            });
+    };
+
+    import("mesh-1", "grpc://mesh-1:30000", 1, old_src);
+    let old_tok = llm_tokenizer::factory::create_tokenizer(old_src).unwrap();
+    app.tokenizer_registry
+        .load("tok-old", "m", old_src, || async { Ok(old_tok) })
+        .await
+        .unwrap();
+    app.worker_loaded_tokenizers.insert("tok-old".to_owned());
+
+    // Replaced with new_src: no live worker names old_src -> queues replacement job.
+    import("mesh-1", "grpc://mesh-1:30000", 2, new_src);
+    let wid = WorkerId::from_string("mesh-1".to_owned());
+    let worker = app.worker_registry.get(&wid).unwrap();
+    super::load_tokenizer_of_import(&app, &wid, &worker, super::ImportLoadMode::Direct).await;
+    let Some(Job::AddTokenizer { config }) = next() else {
+        panic!("expected replacement AddTokenizer job");
+    };
+    assert_eq!(
+        (config.name.as_str(), config.source.as_str()),
+        ("m", new_src)
+    );
+    assert!(next().is_none());
+
+    // Adding a live peer that still names old_src keeps the existing entry: no job queued.
+    import("mesh-2", "grpc://mesh-2:30000", 1, old_src);
+    super::load_tokenizer_of_import(&app, &wid, &worker, super::ImportLoadMode::Direct).await;
+    assert!(next().is_none());
 }

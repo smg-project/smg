@@ -78,7 +78,7 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
                     .find(&model_id)
                     .into_iter()
                     .chain(cards.iter().find(|m| m.id == model_id))
-                    .find_map(|m| m.tokenizer_path.as_deref().filter(|p| !p.is_empty()));
+                    .find_map(|m| m.tokenizer_path.as_deref().filter(nonblank));
                 // A failed load is not kept: a job for each rank would repeat all its retries.
                 if submitted.insert((model_id.clone(), card_path.map(str::to_owned), tpl.clone())) {
                     submit_tokenizer_job(
@@ -128,7 +128,7 @@ pub(crate) async fn submit_tokenizer_job(
                 .tokenizer_load_failures
                 .record(model_id, TokenizerLoadFailure::NoSource);
         warn!(
-            "No tokenizer source for model {} (checked the worker's tokenizer_path, model_path and model_id labels and the router config){}",
+            "No tokenizer source for model {} (checked the model card's tokenizer_path, the worker's tokenizer_path, model_path and model_id labels, and the router config){}",
             model_id,
             if recorded {
                 "; its requests answer 503 tokenizer_load_failed until a tokenizer is registered"
@@ -171,10 +171,14 @@ pub(crate) async fn submit_tokenizer_job(
     }
 }
 
-/// Some workers report only `model_id`, and imported workers may declare their models only in
-/// `WorkerSpec.models`. After the path labels and router flags, use `labels["model_id"]`, then
+/// Check `card_tokenizer_path` first (it names one model, whereas labels are shared across models
+/// on the worker), then the path labels, router flags, `labels["model_id"]`, and finally
 /// `fallback_model_id` unless it is blank or `UNKNOWN_MODEL_ID`. If loading that ID fails, the
 /// gateway may fetch a gRPC worker's bundle; for ZMQ it must load the ID as a path or Hub ID.
+fn nonblank(path: &&str) -> bool {
+    !path.trim().is_empty()
+}
+
 pub(crate) fn tokenizer_source<'a>(
     card_tokenizer_path: Option<&'a str>,
     labels: &'a HashMap<String, String>,
@@ -182,7 +186,7 @@ pub(crate) fn tokenizer_source<'a>(
     router_model_path: Option<&'a str>,
     fallback_model_id: Option<&'a str>,
 ) -> Option<&'a str> {
-    let usable = |path: &&str| !path.is_empty();
+    let usable = nonblank;
     let label = |key: &str| labels.get(key).map(String::as_str).filter(usable);
     card_tokenizer_path
         .filter(usable)

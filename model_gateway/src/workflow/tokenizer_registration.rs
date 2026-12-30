@@ -14,7 +14,7 @@ use llm_tokenizer::{
     cache::{CacheConfig, CachedTokenizer},
     chat_template::ChatTemplateLoadError,
     factory,
-    registry::{LoadOutcome, TokenizerRegistry},
+    registry::{LoadOutcome, TokenizerEntry, TokenizerRegistry},
     traits::Tokenizer,
 };
 use parking_lot::Mutex;
@@ -34,7 +34,9 @@ use wfaas::{
 
 use super::{
     data::{require_app_context, TokenizerWorkflowData},
+    steps::local::submit_tokenizer_job::tokenizer_source,
     tokenizer_shares::{self, FilesRead},
+    worker_events::registered_by_no_workflow,
 };
 use crate::{
     app_context::AppContext,
@@ -84,7 +86,7 @@ pub struct TokenizerRemovalRequest {
 /// `tokenizer_load_failed` without `Retry-After`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TokenizerLoadFailure {
-    /// Neither the worker labels (`tokenizer_path`, `model_path`, `model_id`) nor the router
+    /// Neither the model card's `tokenizer_path`, the worker labels (`tokenizer_path`, `model_path`, `model_id`) nor the router
     /// flags (`--tokenizer-path`, `--model-path`) supply a nonempty source.
     NoSource,
     /// The registration workflow failed; its error, for the log.
@@ -99,7 +101,7 @@ impl TokenizerLoadFailure {
     pub fn reason(&self) -> &'static str {
         match self {
             Self::NoSource => {
-                "no tokenizer source in the worker's labels (tokenizer_path, model_path, model_id) or the router configuration"
+                "no tokenizer source in the model card's tokenizer_path, the worker's labels (tokenizer_path, model_path, model_id) or the router configuration"
             }
             Self::Failed(_) => "the load failed; see the gateway log",
             Self::Removed => "the tokenizer was removed; register one again",
@@ -1081,9 +1083,14 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let for_worker = config.for_worker;
         let attempt = context.attempt();
 
+        let _unpublished_guard = UnpublishedGuard(&app_context, &id);
+        let template = chat_template.as_deref();
+        let replace = |existing: &TokenizerEntry| {
+            for_worker && should_replace(&app_context, existing, Some((&source, template)))
+        };
         let result = app_context
             .tokenizer_registry
-            .load(&id, &name, &source, || {
+            .load_or_replace(&id, &name, &source, template, replace, || {
                 let source = source.clone();
                 let chat_template = chat_template.clone();
                 let cache_cfg = cache_config.clone();
@@ -1112,7 +1119,10 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
             .await;
 
         match result {
-            Ok(outcome) => {
+            Ok((outcome, replaced_id)) => {
+                if let Some(old_id) = replaced_id {
+                    drop(UnpublishedGuard(&app_context, &old_id));
+                }
                 let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
                 // Recheck after publication. If the last worker left mid-load, its removal
                 // could not release the unpublished entry.
@@ -1220,6 +1230,62 @@ async fn load_tokenizer(
     };
 
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
+}
+
+struct UnpublishedGuard<'a>(&'a AppContext, &'a str);
+impl Drop for UnpublishedGuard<'_> {
+    fn drop(&mut self) {
+        if !self.0.tokenizer_registry.contains_id(self.1) {
+            self.0.multimodal_config_registry.remove(self.1);
+            self.0.worker_loaded_tokenizers.remove(self.1);
+        }
+    }
+}
+
+/// Whether a worker-owned entry is no longer named by any live worker and `incoming` is.
+pub(super) fn should_replace(
+    app_context: &AppContext,
+    existing: &TokenizerEntry,
+    incoming: Option<(&str, Option<&str>)>,
+) -> bool {
+    let existing_template = app_context.tokenizer_registry.chat_template(&existing.id);
+    if !app_context.worker_loaded_tokenizers.contains(&existing.id)
+        || incoming == Some((existing.source.as_str(), existing_template.as_deref()))
+    {
+        return false;
+    }
+    let workers = &app_context.worker_registry;
+    let router = &app_context.router_config;
+    let router_tok = router.tokenizer_path.as_deref();
+    let router_model = router.model_path.as_deref();
+    let router_template = router.chat_template.as_deref();
+    let mut replacement_named = false;
+    for worker in workers.get_canonical_by_model(&existing.name).iter() {
+        let worker_id = workers.get_id_by_url(worker.url());
+        let Some(worker_id) = worker_id.filter(|_| worker.connection_mode().uses_grpc_pipeline())
+        else {
+            continue;
+        };
+        let imported = registered_by_no_workflow(app_context, &worker_id);
+        let cards = worker.models();
+        let card = cards.iter().find(|card| card.id == existing.name);
+        let card_path = card.and_then(|card| card.tokenizer_path.as_deref());
+        let fallback = (imported && card.is_some()).then_some(existing.name.as_str());
+        let labels = &worker.metadata().spec.labels;
+        let Some(source) = tokenizer_source(card_path, labels, router_tok, router_model, fallback)
+        else {
+            continue;
+        };
+        let card_template = card.and_then(|card| card.chat_template.as_deref());
+        let alt_tpl = card_template.filter(|_| imported).and(router_template);
+        let expected = card_template.or(router_template);
+        let has_tpl = |tpl| tpl == expected || alt_tpl.is_some_and(|r| tpl == Some(r));
+        if source == existing.source && has_tpl(existing_template.as_deref()) {
+            return false;
+        }
+        replacement_named |= incoming.is_none_or(|(src, tpl)| source == src && has_tpl(tpl));
+    }
+    replacement_named
 }
 
 enum PreloadedMultimodal {

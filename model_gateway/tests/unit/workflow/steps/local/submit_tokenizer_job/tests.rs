@@ -230,6 +230,7 @@ async fn submit_tokenizer_job_prefers_model_card_tokenizer_path_over_labels() {
                 ModelCard::new("override-by-config").with_tokenizer_path("/worker/tok"),
                 ModelCard::new("card-only").with_tokenizer_path("/card/tok"),
                 ModelCard::new("empty-card").with_tokenizer_path(""),
+                ModelCard::new("blank-card").with_tokenizer_path("   "),
             ])
             .build(),
     );
@@ -262,6 +263,7 @@ async fn submit_tokenizer_job_prefers_model_card_tokenizer_path_over_labels() {
             ("override-by-config".to_string(), "/config/tok".to_string()),
             ("card-only".to_string(), "/card/tok".to_string()),
             ("empty-card".to_string(), "/labels/tok".to_string()),
+            ("blank-card".to_string(), "/labels/tok".to_string()),
         ]
     );
     assert_eq!(
@@ -274,14 +276,16 @@ async fn submit_tokenizer_job_prefers_model_card_tokenizer_path_over_labels() {
         ),
         Some("/card/tok")
     );
-    assert_eq!(
-        tokenizer_source(
-            Some(""),
-            &labels_of(&[("model_path", "/labels/model")]),
-            None,
-            None,
-            None
-        ),
-        Some("/labels/model")
-    );
+    for blank in ["", "   "] {
+        assert_eq!(
+            tokenizer_source(
+                Some(blank),
+                &labels_of(&[("model_path", "/labels/model")]),
+                None,
+                None,
+                None
+            ),
+            Some("/labels/model")
+        );
+    }
 }

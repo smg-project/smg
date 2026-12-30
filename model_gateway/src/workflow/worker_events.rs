@@ -185,7 +185,7 @@ pub(crate) fn spawn_worker_event_reactions(app_context: &Arc<AppContext>) {
 /// Whether no workflow here registered the worker: a mesh peer's import, and
 /// every worker of a gateway under a controller, whose list alone writes the
 /// registry.
-fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
+pub(super) fn registered_by_no_workflow(context: &AppContext, worker_id: &WorkerId) -> bool {
     context.follows_controller()
         || context.worker_registry.origin_of(worker_id) == Some(WorkerOrigin::Mesh)
 }
@@ -227,7 +227,12 @@ async fn load_tokenizer_of_import(
     // where the file stands here too; where not, this node's template is first.
     let cards = worker.models();
     for model_id in worker_model_ids(worker) {
-        if context.tokenizer_registry.contains(&model_id) {
+        let keep = |e| !super::tokenizer_registration::should_replace(context, &e, None);
+        if context
+            .tokenizer_registry
+            .get_by_name(&model_id)
+            .is_some_and(keep)
+        {
             continue;
         }
         let card = cards.iter().find(|c| c.id == model_id);
@@ -284,16 +289,8 @@ async fn load_tokenizer_of_import(
                 ),
         };
         if submit_now {
-            submit_tokenizer_job(
-                context,
-                job_queue,
-                &model_id,
-                card_path,
-                &spec.labels,
-                tpl,
-                fb,
-            )
-            .await;
+            let labels = &spec.labels;
+            submit_tokenizer_job(context, job_queue, &model_id, card_path, labels, tpl, fb).await;
         }
     }
 }
