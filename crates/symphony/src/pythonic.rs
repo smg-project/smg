@@ -873,7 +873,7 @@ fn cut_word(text: &str) -> String {
 
 fn open_string(inner: &str, quote: char, scan: Extent, values: Values) -> String {
     if scan.escapes {
-        let escape = last_escape_start(inner);
+        let escape = last_escape_start(inner).filter(|&at| unfinished_escape(&inner[at..]));
         let before_the_pair = escape.and_then(|at| {
             let start = at.checked_sub(6)?;
             let half = |text: &str| u32::from_str_radix(text.strip_prefix("\\u")?, 16).ok();
@@ -938,6 +938,28 @@ fn last_escape_start(text: &str) -> Option<usize> {
         }
     }
     start
+}
+
+fn unfinished_escape(rest: &str) -> bool {
+    if rest == "\\" {
+        return true;
+    }
+    let (need, hex) = if let Some(hex) = rest.strip_prefix("\\x") {
+        (2, hex)
+    } else if let Some(hex) = rest.strip_prefix("\\u") {
+        (4, hex)
+    } else if let Some(hex) = rest.strip_prefix("\\U") {
+        (8, hex)
+    } else {
+        return false;
+    };
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    hex.len() < need
+        || (need == 4
+            && hex.len() == 4
+            && u32::from_str_radix(hex, 16).is_ok_and(|code| (0xd800..=0xdbff).contains(&code)))
 }
 
 impl crate::engine::CallAssembler for Assembler {
@@ -1511,7 +1533,7 @@ mod tests {
 
     #[test]
     fn a_member_the_stream_end_cuts_leaves_as_the_calls_own_fragment_and_nothing_as_content() {
-        let cases: [(Dialect, &str, &str, &[&str]); 32] = [
+        let cases: [(Dialect, &str, &str, &[&str]); 35] = [
             (
                 Dialect::OLMO3,
                 "get_weather(city=\"Par",
@@ -1677,6 +1699,24 @@ mod tests {
                 Dialect::LFM2_5_QUOTED,
                 "[get_weather(city='it\\'s",
                 r#"{"city": "it's"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_QUOTED,
+                "[get_weather(city='abc\\xZZtail",
+                r#"{"city": "abc\\xZZtail"#,
+                &[],
+            ),
+            (
+                Dialect::LLAMA4,
+                "[get_weather(city='it\\'s",
+                r#"{"city": "it's"#,
+                &[],
+            ),
+            (
+                Dialect::LFM2_5_SINGLE_QUOTED,
+                "[get_weather(city=\"it\\\"s",
+                r#"{"city": "it\"s"#,
                 &[],
             ),
         ];
