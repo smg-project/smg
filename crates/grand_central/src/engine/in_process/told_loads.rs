@@ -229,7 +229,6 @@ impl InProcess {
 }
 
 #[cfg(feature = "controller")]
-#[derive(Clone)]
 pub(crate) enum RevisionChange {
     Set(WorkerId, u64),
     Replace {

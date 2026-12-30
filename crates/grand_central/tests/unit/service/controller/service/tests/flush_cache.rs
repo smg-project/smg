@@ -876,3 +876,129 @@ async fn removing_explicit_unknown_model_id_on_cardless_worker_keeps_affinity() 
         "removing explicit model_id=unknown must not trigger Affinity::forget"
     );
 }
+
+#[tokio::test]
+async fn flush_worker_cache_purges_copies_sent_trees_and_prefix_records() {
+    use smg_worker::load::state::LoadSnapshot;
+
+    use crate::{
+        document::spec::{AppliedSpec, CopySpec, IndexKind, PolicySpec},
+        service::controller::{
+            decision_slots::{DecisionCall, Part},
+            frame_decision::{self, FrameBuffers},
+        },
+    };
+
+    let (mut elector, _standing, leader) = service_alone(&[Scope::Control]);
+    elector.lead_at(Instant::now());
+    leader.shared.store.set_term(1);
+    let trees = lend_trees(&leader);
+    let objects = &leader.shared.objects;
+    let tables = objects.kv_tables().expect("tables");
+    let copy_indexes = EventIndexes::for_copies(tables, objects, &trees);
+    leader
+        .shared
+        .store
+        .lend_copy_cache_indexes(Arc::new(copy_indexes));
+
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let mut doc = PolicySpec::preset("cache_aware").expect("cache_aware preset");
+    doc.generation = 1;
+    doc.view.labels = vec!["lane=live".into(), "lane=trial".into()];
+    doc.view.boundaries = vec![16, 32, 48, 64];
+    doc.index.entry("*".into()).or_default();
+    for index in doc.index.values_mut() {
+        index.kind = IndexKind::Hash;
+    }
+    doc.bindings[0].labels = vec!["lane=live".into()];
+    doc.bindings[0].shadow = Some(CopySpec {
+        labels: vec!["lane=trial".into()],
+        percent: 100,
+    });
+    let spec = AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec");
+    leader.shared.store.apply(spec).expect("applied");
+
+    let mut trial_facts = WorkerFacts {
+        key: A.to_owned(),
+        engine: A.to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::HTTP,
+        models: vec!["m".to_owned()],
+        dp_size: 1,
+        max_running: Some(4),
+        ..WorkerFacts::default()
+    };
+    trial_facts
+        .labels
+        .insert("lane".to_owned(), "trial".to_owned());
+    let id_a = bed::written_ready(&leader.shared.store, &leader.shared.objects, trial_facts);
+
+    let copy_tree = trees.for_copies().token_tree("m");
+    copy_tree.insert_tokens(&[1, 2, 3, 4], A);
+
+    // Populate the copies engine's Affinity prefix record by deciding on copies_world().
+    let mut frame = bed::hashed(1, 101);
+    let facts = frame.facts.as_mut().expect("facts");
+    facts.model = "m".to_owned();
+    facts.block_hashes = vec![11, 12, 13, 14];
+    facts.prompt_tokens = 64;
+    let checked = Checked::new(frame).expect("checked");
+    let taken = DecisionCall {
+        request: checked.as_ref(),
+        gateway: gateway_id("gateway-a"),
+        now: Instant::now(),
+        left: Duration::from_secs(5),
+        place: None,
+        term: 1,
+    };
+    let mut buffers = FrameBuffers::default();
+    let own = Part::default();
+    let loads = Arc::new(LoadSnapshot::default());
+    let _ = leader.shared.store.deciding(|world| {
+        let copies = world.copies_world().expect("copies world stands");
+        frame_decision::decide(
+            &leader.shared.store,
+            copies,
+            &leader.shared.objects,
+            &taken,
+            &mut buffers,
+            &loads,
+            &own,
+        )
+    });
+
+    let copies_held = || -> Vec<WorkerId> {
+        let held = leader.shared.store.deciding(|world| {
+            world
+                .copies_world()
+                .expect("copies world")
+                .front()
+                .affinity()
+                .held()
+        });
+        let mut ids = held
+            .into_iter()
+            .find(|(m, _)| m.as_ref() == "m")
+            .map(|(_, workers)| workers)
+            .unwrap_or_default();
+        ids.sort_unstable();
+        ids
+    };
+    assert_eq!(copies_held(), vec![id_a]);
+
+    let reply = leader
+        .flush_worker_cache(flush_req(&[A], "m"))
+        .await
+        .expect("flush")
+        .into_inner();
+    assert_eq!(reply.workers_flushed, 1);
+    assert_eq!(copy_tree.tenant_token_size(&A.into()), 0);
+    assert!(
+        copies_held().is_empty(),
+        "FlushWorkerCache must clear copies engine Affinity prefix records too"
+    );
+}

@@ -188,8 +188,9 @@ fn copies_trees_stay_isolated_propagate_lifecycle_and_drain_when_shadow_leaves()
     let spec = sized(1 << 20, 3_600);
     let now = Instant::now();
 
-    // Departures before any copy tree exists must not accumulate in copies.standing.left.
+    // Departures before any copy tree exists are drained by due_all even when shadow is off.
     trees.left(A);
+    assert!(trees.due_all(&spec, None, now).is_none());
     assert!(copies.standing.lock().left.is_empty());
 
     let live_m = trees.token_tree("m");
@@ -315,4 +316,28 @@ fn reset_retires_trees_for_sweep_pass_and_reclaims_cached_contents_off_thread() 
         trees.due(&spec, now).is_none(),
         "retired trees are drained once"
     );
+}
+
+#[test]
+fn live_departure_before_first_tree_after_reset_is_removed_on_next_pass() {
+    let trees = SentTrees::default();
+    let spec = sized(1 << 20, u32::MAX);
+    let now = Instant::now();
+
+    // After reset (e.g. leadership take), models is empty until a decision creates the first tree.
+    trees.reset();
+    trees.left(A);
+
+    // An in-flight decision holding the old list creates the first tree and inserts the departed
+    // address; the queued departure must still purge it on the next pass.
+    let tree = trees.token_tree("m");
+    tree.insert_tokens(&[1, 2, 3, 4], A);
+    tree.insert_tokens(&[5, 6, 7, 8], B);
+
+    trees
+        .due_all(&spec, None, now)
+        .expect("queued departure schedules a pass")
+        .run();
+    assert_eq!(held(&tree, A), 0, "departed address must be removed");
+    assert_eq!(held(&tree, B), 4, "surviving address must remain");
 }

@@ -142,12 +142,7 @@ impl Applied {
         notify: Arc<watch::Sender<u64>>,
     ) {
         if let Some(copies) = &self.copies {
-            copies.engine.on_membership_built_new_controller(
-                word,
-                revisions.clone(),
-                generation,
-                Arc::new(watch::Sender::new(0)),
-            );
+            copies.engine.on_membership_built_new(word);
         }
         self.engine
             .on_membership_built_new_controller(word, revisions, generation, notify);
@@ -155,9 +150,6 @@ impl Applied {
 
     #[cfg(feature = "controller")]
     pub(crate) fn drain_keepers(&self) {
-        if let Some(copies) = &self.copies {
-            copies.engine.drain_keepers();
-        }
         self.engine.drain_keepers();
     }
 
@@ -182,14 +174,6 @@ impl Applied {
         let [decisions, events, upkeep] = self.engine.held_faults();
         #[cfg(not(feature = "in-process"))]
         let [decisions, events, upkeep] = [0; 3];
-        #[cfg(feature = "controller")]
-        let [decisions, events, upkeep] = match &self.copies {
-            Some(copies) => {
-                let [d, e, u] = copies.engine.held_faults();
-                [decisions + d, events + e, upkeep + u]
-            }
-            None => [decisions, events, upkeep],
-        };
         EngineFaults {
             decisions,
             events,
@@ -210,7 +194,7 @@ impl Applied {
     #[cfg(feature = "controller")]
     pub(crate) fn on_membership_revised(&self, word: &Membership<'_>, rev: RevisionChange) {
         if let Some(copies) = &self.copies {
-            copies.engine.on_membership_revised(word, rev.clone());
+            copies.engine.on_membership(word);
         }
         self.engine.on_membership_revised(word, rev);
     }
@@ -235,10 +219,6 @@ impl Applied {
     )]
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         self.engine.reported(loads, now);
-        #[cfg(feature = "controller")]
-        if let Some(copies) = &self.copies {
-            copies.engine.reported(loads, now);
-        }
     }
 
     #[cfg(feature = "in-process")]

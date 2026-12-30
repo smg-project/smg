@@ -63,12 +63,7 @@ impl SentTrees {
     /// Queue only the address in the holder's turn. The next pass removes it from every tree,
     /// including entries sent to a new worker at that address before the pass.
     pub(crate) fn left(&self, address: &str) {
-        {
-            let mut standing = self.standing.lock();
-            if !standing.models.is_empty() {
-                standing.left.push(TenantId::from(address));
-            }
-        }
+        self.standing.lock().left.push(TenantId::from(address));
         if let Some(copies) = self.copies.get() {
             copies.left(address);
         }

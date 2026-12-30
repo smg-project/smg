@@ -251,6 +251,232 @@ bindings:
 }
 
 #[cfg(feature = "controller")]
+#[test]
+fn copies_faults_do_not_enter_or_lower_live_store_fault_totals() {
+    use crate::{
+        document::spec::Needs,
+        engine::{
+            framework::{Scorer, TieBand},
+            in_process::RevisionChange,
+            view::{Candidate, RequestFacts, WorkerId},
+        },
+        stages::Lifecycle,
+        tracking::lease::{EventSet, Membership},
+    };
+
+    #[derive(Debug)]
+    struct PanicOnShadowAdd;
+
+    impl Lifecycle for PanicOnShadowAdd {
+        fn hears(&self) -> EventSet {
+            EventSet::ALL
+        }
+
+        fn on_membership(&self, change: &Membership<'_>) {
+            if matches!(change, Membership::Added(_)) {
+                panic!("intentional copies membership fault");
+            }
+        }
+    }
+
+    impl Scorer for PanicOnShadowAdd {
+        fn name(&self) -> &'static str {
+            "panic-on-add"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+    }
+
+    let mut catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    catalog
+        .scorer("panic-on-add", || Box::new(PanicOnShadowAdd))
+        .expect("free scorer name");
+
+    let shadow_doc = |generation: u64| {
+        let mut doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  faulty:
+    score: [panic-on-add]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: faulty
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+        )
+        .expect("shadow spec");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec")
+    };
+    let plain_doc = |generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid plain spec")
+    };
+
+    let store = MemoryStore::new();
+    store.apply(shadow_doc(1)).expect("apply shadow gen 1");
+    store.deciding(|world| {
+        world
+            .copies_world()
+            .expect("copies world stands")
+            .applied()
+            .on_membership_revised(
+                &Membership::Added(WorkerId(1)),
+                RevisionChange::Set(WorkerId(1), 1),
+            );
+    });
+
+    // Copies engine recorded an event fault internally, but live store fault totals must not
+    // include copies counts (otherwise removing shadow lowers the absolute counter).
+    let copies_events = store.deciding(|world| {
+        world
+            .copies_world()
+            .expect("copies world stands")
+            .applied()
+            .faults()
+            .events
+    });
+    assert!(copies_events >= 1, "copies engine should have faulted");
+    let during = store.stats().engine_faults;
+    assert_eq!(
+        during.events, 0,
+        "copies faults must stay off live store totals"
+    );
+
+    store.apply(plain_doc(2)).expect("remove shadow gen 2");
+    let after = store.stats().engine_faults;
+    assert!(after.decisions >= during.decisions);
+    assert!(after.events >= during.events);
+    assert!(after.upkeep >= during.upkeep);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_controller_refuses_a_keeps_loads_stage_beside_a_shadow() {
+    use crate::{
+        document::{spec::Needs, SpecError},
+        engine::{
+            framework::{Scorer, TieBand},
+            view::{Candidate, RequestFacts},
+        },
+        stages::Lifecycle,
+    };
+
+    #[derive(Debug)]
+    struct LoadKeeper;
+
+    impl Lifecycle for LoadKeeper {
+        fn keeps_loads(&self) -> bool {
+            true
+        }
+    }
+
+    impl Scorer for LoadKeeper {
+        fn name(&self) -> &'static str {
+            "load-keeper"
+        }
+
+        fn score(
+            &self,
+            _: &RequestFacts<'_>,
+            _: &[Candidate],
+            _: &[u32],
+            out: &mut [f32],
+        ) -> TieBand {
+            out.fill(0.0);
+            TieBand::NORMALIZED
+        }
+
+        fn needs(&self) -> Needs {
+            Needs::default()
+        }
+    }
+
+    let mut catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    catalog
+        .scorer("load-keeper", || Box::new(LoadKeeper))
+        .expect("free scorer name");
+
+    let refused: PolicySpec = serde_yaml::from_str(
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  keeping:
+    score: [load-keeper]
+    pick: best
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: keeping
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("refused spec");
+    let err = AppliedSpec::validate_in(&refused, &catalog, &[])
+        .expect_err("keeps_loads stage on a shadow binding is refused on a controller");
+    assert!(
+        matches!(
+            err,
+            SpecError::NotInBuild { ref path, what }
+                if path == "bindings[0].shadow" && what.contains("worker load reports")
+        ),
+        "unexpected error: {err:?}"
+    );
+
+    // A keeps_loads stage on a non-shadow binding beside a round-robin shadow binding is allowed.
+    let beside: PolicySpec = serde_yaml::from_str(
+        "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  keeping:
+    score: [load-keeper]
+    pick: best
+  plain: { pick: round-robin }
+bindings:
+  - match: { model: \"plain-model\" }
+    labels: [lane=live]
+    profile: keeping
+  - match: { model: \"shadow-model\" }
+    labels: [lane=live]
+    profile: plain
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+    )
+    .expect("beside spec");
+    AppliedSpec::validate_in(&beside, &catalog, &[])
+        .expect("keeps_loads stage on a non-shadow binding remains allowed");
+}
+
+#[cfg(feature = "controller")]
 impl super::Applied {
     pub(crate) fn keeper_revisions(&self) -> (usize, usize) {
         self.engine.keeper_revisions()
