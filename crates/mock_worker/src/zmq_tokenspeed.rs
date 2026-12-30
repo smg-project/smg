@@ -1123,7 +1123,10 @@ mod tests {
         );
 
         rank0.abort();
-        let _ = rank0.await;
+        assert!(
+            rank0.await.is_err_and(|err| err.is_cancelled()),
+            "rank0 must be cancelled cleanly, not panic during teardown"
+        );
 
         assert!(
             crate::engine::oracle_only_engines()
