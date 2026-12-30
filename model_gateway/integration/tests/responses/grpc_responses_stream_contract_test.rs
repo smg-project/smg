@@ -1012,6 +1012,31 @@ async fn mcp_cap_cannot_disable_internal_safety_limit() {
                 assert_executed_mcp_queries(&response, &expected);
             }
         }
+        // Safety limit with a text prefix: both modes put `message` ahead of that turn's `mcp_call`s.
+        let mut mcp = common::mock_mcp_server::MockMCPServer::start()
+            .await
+            .unwrap();
+        let mut output = String::from("Checking.\n");
+        for index in 0..12 {
+            let call =
+                json!({"name":"brave_web_search","arguments":{"query":format!("query-{index}")}});
+            output.push_str(&format!("<tool_call>\n{call}\n</tool_call>\n"));
+        }
+        let (response, _) = responses_result_with_output(
+            json!([{"type":"mcp","server_label":"test-tools","server_url":mcp.url(),"require_approval":"never"}]),
+            Some(&output), None, "failed", stream,
+        ).await;
+        mcp.stop().await;
+        assert_eq!(response["error"]["code"], "max_tool_calls_exceeded");
+        let types: Vec<_> = response["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["type"].as_str().unwrap())
+            .collect();
+        let mut expected_types = vec!["mcp_list_tools", "message"];
+        expected_types.extend(std::iter::repeat_n("mcp_call", 10));
+        assert_eq!(types, expected_types, "stream={stream}: {response}");
     }
 }
 

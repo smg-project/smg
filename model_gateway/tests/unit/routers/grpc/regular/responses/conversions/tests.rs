@@ -906,6 +906,23 @@ fn hosted_results_follow_the_client_outputs_of_their_turn_and_no_later_call() {
         assert_eq!(read, [answered.to_vec(), later].concat());
     }
 
+    // Partial client reply: missing c2 keeps hosted call/result separate so a does not take c2's slot.
+    let partial: Vec<_> = mixed.iter().cloned().chain([output("c1")]).collect();
+    let chat = responses_to_chat(&items_request("deepseek-v3.2", serde_json::json!(partial)))
+        .expect("partial reply converts");
+    let read: Vec<String> = chat.messages[1..]
+        .iter()
+        .map(|message| match message {
+            ChatMessage::Assistant { tool_calls, .. } => {
+                let ids: Vec<_> = tool_calls.iter().flatten().map(|call| &*call.id).collect();
+                format!("calls {}", ids.join(","))
+            }
+            ChatMessage::Tool { tool_call_id, .. } => tool_call_id.clone(),
+            _ => "user".to_string(),
+        })
+        .collect();
+    assert_eq!(read, ["calls a", "a", "calls c1,c2", "c1"]);
+
     // One-call template (#14932): text/user-image replay splits, client output image stays 400.
     let one_call = "{% for m in messages %}{% if m.tool_calls %}\
         {% if m.tool_calls | length != 1 %}{{ raise_exception('single tool-calls at once') }}{% endif %}\

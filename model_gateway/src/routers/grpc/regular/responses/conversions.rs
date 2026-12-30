@@ -301,9 +301,7 @@ fn chat_request_over(
 }
 
 /// Defer `McpCall` results while an unanswered client call is open in the
-/// current assistant turn; flush them behind the client's outputs. The gateway
-/// stores a turn's client calls first, so results then stand in call order, as
-/// a template that writes no call id needs.
+/// current assistant turn; flush behind client outputs when all are answered, else ahead.
 fn fold_items(
     messages: &mut Vec<ChatMessage>,
     input_indices: &mut Vec<Option<usize>>,
@@ -322,6 +320,8 @@ fn fold_items(
         let answered = matches!(messages.last(), Some(ChatMessage::Tool { .. }));
         if !keeps_pending_results(item, answered) {
             let flushed = !pending_results.is_empty();
+            let (p, pi) = (&mut pending_results, &mut pending_indices);
+            separate(messages, input_indices, p, pi);
             messages.append(&mut pending_results);
             input_indices.append(&mut pending_indices);
             if flushed || answered || !continues_assistant_turn(item) {
@@ -337,30 +337,84 @@ fn fold_items(
         }
         pending_indices.resize(pending_results.len(), input_index);
     }
+    let (p, pi) = (&mut pending_results, &mut pending_indices);
+    separate(messages, input_indices, p, pi);
     messages.append(&mut pending_results);
     input_indices.append(&mut pending_indices);
     debug_assert_eq!(messages.len(), input_indices.len());
     Ok(())
 }
 
-/// `answered`: an output of the turn stands behind its calls, so a further call is a later turn's.
-fn keeps_pending_results(item: &ResponseInputOutputItem, answered: bool) -> bool {
-    match item {
-        ResponseInputOutputItem::AdditionalTools { .. }
-        | ResponseInputOutputItem::ToolSearchCall { .. }
-        | ResponseInputOutputItem::ToolSearchOutput { .. }
-        | ResponseInputOutputItem::WebSearchCall { .. }
-        | ResponseInputOutputItem::McpListTools { .. }
-        | ResponseInputOutputItem::McpApprovalRequest { .. }
-        | ResponseInputOutputItem::CustomToolCallOutput { .. } => true,
-        ResponseInputOutputItem::FunctionCallOutput { call_id, .. } => {
-            call_id.as_deref().is_some_and(|id| !id.is_empty())
+fn separate(
+    msgs: &mut Vec<ChatMessage>,
+    idxs: &mut Vec<Option<usize>>,
+    pending: &mut Vec<ChatMessage>,
+    p_idxs: &mut Vec<Option<usize>>,
+) {
+    use ChatMessage as M;
+    fn tid(m: &ChatMessage) -> Option<&str> {
+        match m {
+            ChatMessage::Tool { tool_call_id, .. } => Some(tool_call_id.as_str()),
+            _ => None,
         }
-        ResponseInputOutputItem::McpCall { .. }
-        | ResponseInputOutputItem::FunctionToolCall { output: None, .. }
-        | ResponseInputOutputItem::CustomToolCall { .. } => !answered,
-        _ => false,
     }
+    let Some(&idx) = p_idxs.first() else { return };
+    let at = msgs.iter().rposition(|m| matches!(m, M::Assistant { .. }));
+    let Some(at) = at else { return };
+    let (head, tail) = msgs.split_at_mut(at + 1);
+    let done: HashSet<_> = tail.iter().filter_map(tid).collect();
+    let mut ids: HashSet<_> = pending.iter().filter_map(tid).map(str::to_owned).collect();
+    let cs = match &mut head[at] {
+        M::Assistant {
+            tool_calls: Some(cs),
+            ..
+        } => cs,
+        _ => return,
+    };
+    let ok = |c: &ToolCall| ids.contains(&c.id) || done.contains(c.id.as_str());
+    if done.is_empty() || cs.iter().all(ok) {
+        return;
+    }
+    let (hosted, kept): (Vec<_>, Vec<_>) = cs.drain(..).partition(|c| ids.remove(&c.id));
+    *cs = kept;
+    let mut turn = Vec::with_capacity(1 + pending.len());
+    for c in hosted {
+        let a = c.function.arguments.unwrap_or_default();
+        let m = assistant_tool_call(&c.id, &c.function.name, None, a);
+        push_chat_message(&mut turn, m);
+    }
+    if !turn.is_empty() {
+        turn.append(pending);
+        msgs.splice(at..at, turn);
+        idxs.splice(at..at, std::iter::once(idx).chain(p_idxs.drain(..)));
+    }
+}
+
+fn named_call(call_id: Option<&str>) -> Option<&str> {
+    call_id.filter(|id| !id.is_empty())
+}
+
+fn keeps_pending_results(item: &ResponseInputOutputItem, answered: bool) -> bool {
+    use ResponseInputOutputItem as I;
+    match item {
+        I::FunctionCallOutput { call_id, .. } => return named_call(call_id.as_deref()).is_some(),
+        I::McpCall { .. } | I::CustomToolCall { .. } if answered => return false,
+        I::FunctionToolCall { output: None, .. } if answered => return false,
+        _ => {}
+    }
+    matches!(
+        item,
+        ResponseInputOutputItem::AdditionalTools { .. }
+            | ResponseInputOutputItem::ToolSearchCall { .. }
+            | ResponseInputOutputItem::ToolSearchOutput { .. }
+            | ResponseInputOutputItem::WebSearchCall { .. }
+            | ResponseInputOutputItem::McpListTools { .. }
+            | ResponseInputOutputItem::McpApprovalRequest { .. }
+            | ResponseInputOutputItem::CustomToolCallOutput { .. }
+            | ResponseInputOutputItem::McpCall { .. }
+            | ResponseInputOutputItem::FunctionToolCall { output: None, .. }
+            | ResponseInputOutputItem::CustomToolCall { .. }
+    )
 }
 
 fn continues_assistant_turn(item: &ResponseInputOutputItem) -> bool {
@@ -455,7 +509,7 @@ fn push_item(
             output,
             ..
         } => {
-            if let Some(call_id) = call_id.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(call_id) = named_call(call_id.as_deref()) {
                 // Text parts join into one string; a part without text, such as an image,
                 // keeps the parts, which a chat tool message carries.
                 let content = match output {

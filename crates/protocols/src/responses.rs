@@ -7753,40 +7753,31 @@ pub fn without_calls_answered_by(
 /// sent (a user, developer or system message), or, when no client message is
 /// among them (one long turn of the model's calls), the first tool call with
 /// its output (one an output among them answers, one that carries its
-/// output, a hosted call with its output or its failure) or any waiting calls
-/// directly ahead of a hosted call in the same turn, with that turn's
-/// reasoning and assistant text. The newest items of a long conversation can
-/// begin inside a turn, with the answer to a question the model does not see.
-/// What is before the first boundary is left out, a call with its output
-/// before the client's first message included (the tail of the turn the cut
-/// split: a strict chat template reads a conversation that opens with the
-/// client); items with no boundary come back as they are.
+/// output, a hosted call with its output or its failure), plus waiting calls,
+/// reasoning and text right ahead of it. The newest items of a long conversation can begin
+/// inside a turn, with the tail of a turn whose request is not among them:
+/// the answer to a question the model does not see, the output of a call it
+/// did not make. What is before the first boundary is left out, a call with
+/// its output before the client's first message included (it is the tail of
+/// the turn the cut split, and a strict chat template reads a conversation
+/// that opens with the client); items with no boundary come back as they are.
 pub fn from_turn_boundary(items: Vec<ResponseInputOutputItem>) -> Vec<ResponseInputOutputItem> {
     let boundary = items.iter().position(is_client_message).or_else(|| {
+        use ResponseInputOutputItem as I;
         let answered: HashSet<&str> = items.iter().filter_map(tool_output_call_id).collect();
-        let first = items
-            .iter()
-            .position(|item| is_answered_call(item, &answered))?;
-        if matches!(items[first], ResponseInputOutputItem::McpCall { .. }) {
-            // Walk back over waiting calls, reasoning, and text of this mixed turn only.
-            let (mut walk, mut has_waiting) = (first, false);
-            while walk > 0 {
-                match &items[walk - 1] {
-                    item if tool_call_id(item).is_some() => {
-                        has_waiting = true;
-                        walk -= 1;
-                    }
-                    ResponseInputOutputItem::Reasoning { .. }
-                    | ResponseInputOutputItem::Message { .. }
-                    | ResponseInputOutputItem::SimpleInputMessage { .. } => walk -= 1,
-                    _ => break,
-                }
+        let first = items.iter().position(|i| is_answered_call(i, &answered))?;
+        let (mut walk, mut waiting) = (first, false);
+        while walk > 0 {
+            match &items[walk - 1] {
+                x if tool_call_id(x).is_some() => waiting = true,
+                I::Reasoning { .. } | I::Message { .. } | I::SimpleInputMessage { .. } => {}
+                I::WebSearchCall { .. } | I::ToolSearchCall { .. } | I::McpListTools { .. } => {}
+                I::McpApprovalRequest { .. } | I::AdditionalTools { .. } => {}
+                _ => break,
             }
-            if has_waiting {
-                return Some(walk);
-            }
+            walk -= 1;
         }
-        Some(first)
+        Some(if waiting { walk } else { first })
     });
     let Some(boundary) = boundary else {
         return items;
@@ -9760,6 +9751,42 @@ mod tests {
              "arguments": "{}", "output": "found", "status": "completed"},
         ]));
         assert_eq!(kinds(&from_turn_boundary(standalone_mcp)), ["mcp_call"]);
+
+        // An already-answered sibling client call still recovers waiting calls ahead of it.
+        let sibling_answered = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_a", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "function_call", "call_id": "call_b", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+            {"type": "function_call_output", "call_id": "call_b", "output": "2"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(sibling_answered)),
+            [
+                "function_call",
+                "function_call",
+                "mcp_call",
+                "function_call_output"
+            ]
+        );
+
+        // A hosted web search between a waiting client call and an MCP call still recovers the call.
+        let with_web_search = items(serde_json::json!([
+            {"type": "function_call_output", "call_id": "call_gone", "output": "0"},
+            {"type": "function_call", "call_id": "call_c", "name": "calc",
+             "arguments": "{}", "status": "completed"},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed",
+             "action": {"type": "search", "query": "rust"}},
+            {"type": "mcp_call", "id": "mcp_1", "name": "search", "server_label": "docs",
+             "arguments": "{}", "output": "found", "status": "completed"},
+        ]));
+        assert_eq!(
+            kinds(&from_turn_boundary(with_web_search)),
+            ["function_call", "web_search_call", "mcp_call"]
+        );
     }
 
     /// A call with its output before the client's first message is the tail
