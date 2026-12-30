@@ -215,7 +215,10 @@ pub trait Generation: std::fmt::Debug + Send + Sync + 'static {
         Self::of_model(model_id, self.members())
     }
 
-    /// Rebuild on [`WorkerRegistry::refresh_models`]; `None` falls back to [`Self::of_model`].
+    /// Rebuild for [`WorkerRegistry::refresh_models`] over unchanged members whose cards changed,
+    /// under the model index guard (same rules as [`Self::of`]: no blocking lock, no registry
+    /// calls). Keep only spec-derived facts and rebuild anything read from cards; return `None` to
+    /// fall back to [`Self::of_model`], which staged refreshes always use.
     fn refreshed_model(&self, _model_id: &str) -> Option<Self>
     where
         Self: Sized,
