@@ -1703,6 +1703,10 @@ impl CompletionRequest {
 }
 
 impl GenerationRequest for CompletionRequest {
+    fn second_send(&self) -> SecondSend {
+        crate::second_send::judged(self)
+    }
+
     fn rid(&self) -> Option<&str> {
         self.rid.as_deref()
     }
