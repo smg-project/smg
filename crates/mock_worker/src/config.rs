@@ -608,6 +608,7 @@ impl Config {
         if cfg.engine.block_size == 0 {
             return Err("--block-size must be at least 1".to_string());
         }
+        cfg.check_realistic_limits()?;
         if cfg.http_count == 0 && cfg.grpc_count == 0 && cfg.zmq_count == 0 {
             return Err(format!(
                 "nothing to do: pass --http-count, --grpc-count, and/or --zmq-count\n\n{}",
@@ -834,7 +835,21 @@ impl Config {
             .unwrap_or_default()
     }
 
+    fn check_realistic_limits(&self) -> Result<(), String> {
+        if !self.realistic {
+            return Ok(());
+        }
+        if self.engine.max_running == 0 {
+            return Err("--max-running must be at least 1 with --engine realistic".into());
+        }
+        if self.engine.max_batched_tokens == 0 {
+            return Err("--max-batched-tokens must be at least 1 with --engine realistic".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn check_tokenspeed_zmq_rank(&self) -> Result<(), String> {
+        self.check_realistic_limits()?;
         if self.zmq_lockstep {
             return Err(
                 "--zmq-lockstep is not served on --zmq-wire tokenspeed: TokenSpeed has no \
@@ -860,6 +875,16 @@ impl Config {
                 "--worker-type {} is not served yet on --zmq-wire tokenspeed",
                 role.as_str()
             ));
+        }
+        if self.realistic
+            && (self.engine.request_overhead_ms > 0.0
+                || !self.engine.request_overhead_ms.is_finite())
+        {
+            return Err(
+                "--request-overhead-ms above 0 is not served yet on --zmq-wire tokenspeed \
+                 --engine realistic"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -3916,6 +3941,121 @@ mod tests {
                     "expected {needle:?} and --zmq-wire tokenspeed in {err:?}"
                 );
             }
+        }
+        for overhead in ["5", "NaN", "inf"] {
+            let overhead_err =
+                parse(&[&ts_realistic[..], &["--request-overhead-ms", overhead]].concat())
+                    .expect_err(&format!(
+                        "must refuse --request-overhead-ms {overhead} in realistic mode"
+                    ));
+            assert!(
+                overhead_err.contains("--request-overhead-ms")
+                    && overhead_err.contains("--zmq-wire tokenspeed"),
+                "{overhead_err}"
+            );
+        }
+        let canned_overhead = parse(&[&ts[..], &["--request-overhead-ms", "5"]].concat())
+            .expect("canned tokenspeed still accepts --request-overhead-ms");
+        assert!(!canned_overhead.realistic);
+        assert_eq!(canned_overhead.engine.request_overhead_ms, 5.0);
+        let dir = tempfile::tempdir().expect("tempdir for timing file");
+        let fit = dir.path().join("overhead.json");
+        std::fs::write(
+            &fit,
+            r#"{"prefill": [16.5, 0.015, 4e-7], "decode": [5.7, 54.0, -25.7], "request_overhead_ms": 5.0}"#,
+        )
+        .expect("write timing file");
+        let timing = format!("fit:{}", fit.display());
+        let from_fit = parse(&[&ts_realistic[..], &["--timing", &timing]].concat())
+            .expect_err("must refuse timing file request_overhead_ms > 0 in realistic mode");
+        assert!(
+            from_fit.contains("--request-overhead-ms")
+                && from_fit.contains("--zmq-wire tokenspeed"),
+            "{from_fit}"
+        );
+        let overridden = parse(
+            &[
+                &ts_realistic[..],
+                &["--timing", &timing, "--request-overhead-ms", "0"],
+            ]
+            .concat(),
+        )
+        .expect("explicit --request-overhead-ms 0 overrides timing file");
+        assert_eq!(overridden.engine.request_overhead_ms, 0.0);
+    }
+
+    #[test]
+    fn realistic_mode_refuses_zero_scheduling_limits_across_wires() {
+        let realistic_wires: &[&[&str]] = &[
+            &["--http-count", "1", "--engine", "realistic"],
+            &[
+                "--grpc-count",
+                "1",
+                "--grpc-base-port",
+                "19000",
+                "--engine",
+                "realistic",
+            ],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--engine",
+                "realistic",
+            ],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--zmq-wire",
+                "tokenspeed",
+                "--engine",
+                "realistic",
+            ],
+        ];
+        for wire in realistic_wires {
+            for (flag, needle) in [
+                (&["--max-running", "0"][..], "--max-running"),
+                (&["--max-batched-tokens", "0"][..], "--max-batched-tokens"),
+            ] {
+                let args = [*wire, flag].concat();
+                let err = parse(&args).expect_err(&format!("must refuse {args:?}"));
+                assert!(
+                    err.contains(needle) && err.contains("--engine realistic"),
+                    "expected {needle:?} and --engine realistic in {err:?}"
+                );
+            }
+        }
+        // Canned workers ignore Engine scheduling limits and remain unaffected.
+        for canned in [
+            &[
+                "--http-count",
+                "1",
+                "--max-running",
+                "0",
+                "--max-batched-tokens",
+                "0",
+            ][..],
+            &[
+                "--zmq-handshake",
+                "ipc://unused",
+                "--zmq-count",
+                "1",
+                "--zmq-wire",
+                "tokenspeed",
+                "--max-running",
+                "0",
+                "--max-batched-tokens",
+                "0",
+            ][..],
+        ] {
+            assert!(
+                !parse(canned)
+                    .expect("canned zero limits stay accepted")
+                    .realistic
+            );
         }
     }
 

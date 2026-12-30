@@ -1567,6 +1567,17 @@ async fn tokenspeed_rank_refuses_unserved_configs_before_dialing() {
     let mut cfg_step = (*ts_config(276, 1, Duration::ZERO)).clone();
     cfg_step.zmq_step_ms = 5;
     check_refused("unserved-setting", cfg_step, 276, None).await;
+
+    let cfg_max_run = (*ts_realistic_config(292, 0, 64)).clone();
+    check_refused("realistic-max-running-zero", cfg_max_run, 292, None).await;
+
+    let mut cfg_max_batch = (*ts_realistic_config(293, 4, 64)).clone();
+    cfg_max_batch.engine.max_batched_tokens = 0;
+    check_refused("realistic-max-batched-zero", cfg_max_batch, 293, None).await;
+
+    let mut cfg_overhead = (*ts_realistic_config(294, 4, 64)).clone();
+    cfg_overhead.engine.request_overhead_ms = 5.0;
+    check_refused("realistic-overhead-positive", cfg_overhead, 294, None).await;
 }
 
 fn ts_realistic_config(start_index: u32, max_running: usize, kv_pages: u64) -> Arc<Config> {
@@ -1609,6 +1620,8 @@ async fn tokenspeed_realistic_pre_dispatch_load_on_final_batch_and_client_idle()
         .await
         .expect("raw handshake timeout")
         .expect("raw handshake ok");
+    let ready_blocks = transport.engines[0].ready_response.num_gpu_blocks;
+    assert_eq!(ready_blocks, 64);
     let engine_id = transport.engines[0].engine_id.clone();
     let layout = SlimOutputLayout::default();
     let prompt: Vec<u32> = (1..=32).collect();
@@ -1642,6 +1655,11 @@ async fn tokenspeed_realistic_pre_dispatch_load_on_final_batch_and_client_idle()
             let arr = raw.as_array().expect("positional array");
             assert_eq!(arr.len(), 14);
             assert_eq!(arr[0].as_str(), Some(BATCH_TOKEN_ID_OUT_SLIM_TAG));
+            assert_eq!(
+                arr[13].as_u64(),
+                Some(ready_blocks),
+                "batch kv_total_pages must equal handshake num_gpu_blocks"
+            );
 
             let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode batch");
             assert_eq!(batch.engine_index, raw_idx);
@@ -2011,7 +2029,7 @@ async fn tokenspeed_realistic_abort_is_silent_and_frees_max_running_slot() {
     let mut waiter_toks = Vec::new();
     let mut waiter_final_load = None;
     timeout(TIMEOUT, async {
-        loop {
+        while !(saw_fence && waiter_final_load.is_some()) {
             let msg = raw_t.output_socket.recv().await.expect("recv").into_vec();
             let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
             for item in batch.outputs {
@@ -2035,7 +2053,6 @@ async fn tokenspeed_realistic_abort_is_silent_and_frees_max_running_slot() {
                         waiter_toks.extend(item.output_ids);
                         if item.finish_reason.as_deref() == Some("length") {
                             waiter_final_load = batch.load;
-                            return;
                         }
                     }
                     _ => {}
@@ -2358,6 +2375,58 @@ async fn tokenspeed_realistic_zero_kv_capacity_reports_no_load() {
         .await
         .expect("rank stop")
         .expect("rank join");
+
+    // Raw check pins handshake num_gpu_blocks == 0 and batch kv_total_pages == 0 (all four zeros).
+    let dir2 = TempDir::new().expect("tempdir2");
+    let (hs2, inp2, out2) = ipc_endpoints(&dir2);
+    let (stop2_tx, stop2_rx) = oneshot::channel::<()>();
+    let rank2 = spawn_rank(zmq::serve_until(
+        ts_realistic_config(idx, 4, 0),
+        hs2.clone(),
+        idx,
+        async move {
+            let _ = stop2_rx.await;
+        },
+    ));
+    let mut raw_t = timeout(TIMEOUT, connect_handshake(&hs2, 1, &inp2, &out2, TIMEOUT))
+        .await
+        .expect("raw hs timeout")
+        .expect("raw hs ok");
+    let ready_blocks = raw_t.engines[0].ready_response.num_gpu_blocks;
+    assert_eq!(ready_blocks, 0);
+    let eid = raw_t.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+    let (p, a) =
+        TokenSpeedProtocol::encode_add(&ts_request("no-kv-raw", vec![1], Some(0)), &layout)
+            .expect("encode no-kv-raw");
+    send_message(
+        &mut raw_t.input_send,
+        &eid,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(p),
+        a,
+    )
+    .await
+    .expect("send no-kv-raw");
+    let msg = timeout(TIMEOUT, raw_t.output_socket.recv())
+        .await
+        .expect("raw recv timeout")
+        .expect("raw recv ok")
+        .into_vec();
+    let raw: rmpv::Value = rmp_serde::from_slice(&msg[0]).expect("raw msgpack");
+    let arr = raw.as_array().expect("positional array");
+    assert_eq!(arr[10].as_u64(), Some(0));
+    assert_eq!(arr[11].as_u64(), Some(0));
+    assert_eq!(arr[12].as_u64(), Some(0));
+    assert_eq!(arr[13].as_u64(), Some(ready_blocks));
+    let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode no-kv-raw");
+    assert_eq!(batch.load, None);
+
+    let _ = stop2_tx.send(());
+    timeout(TIMEOUT, rank2)
+        .await
+        .expect("rank2 stop")
+        .expect("rank2 join");
 }
 
 #[tokio::test]
@@ -2691,4 +2760,190 @@ async fn tokenspeed_realistic_overlapping_finish_reports_pre_dispatch_running_on
         .await
         .expect("rank stop")
         .expect("rank join");
+}
+
+#[tokio::test]
+async fn tokenspeed_realistic_cross_rank_oracle_retirement_and_admin_reset() {
+    let dir0 = TempDir::new().expect("tempdir0");
+    let dir1 = TempDir::new().expect("tempdir1");
+    let (hs0, inp0, out0) = ipc_endpoints(&dir0);
+    let (hs1, inp1, out1) = ipc_endpoints(&dir1);
+    let (idx0, idx1) = (295u32, 296u32);
+    let mut cfg0 = (*ts_realistic_config(idx0, 4, 64)).clone();
+    cfg0.engine.global_l3_blocks = 0;
+    let mut cfg1 = (*ts_realistic_config(idx1, 4, 64)).clone();
+    cfg1.engine.global_l3_blocks = 0;
+    let cfg0 = Arc::new(cfg0);
+    let cfg1 = Arc::new(cfg1);
+
+    let (stop0_tx, stop0_rx) = oneshot::channel::<()>();
+    let (stop1_tx, stop1_rx) = oneshot::channel::<()>();
+    let rank0 = spawn_rank(zmq::serve_until(
+        Arc::clone(&cfg0),
+        hs0.clone(),
+        idx0,
+        async move {
+            let _ = stop0_rx.await;
+        },
+    ));
+    let rank1 = spawn_rank(zmq::serve_until(
+        Arc::clone(&cfg1),
+        hs1.clone(),
+        idx1,
+        async move {
+            let _ = stop1_rx.await;
+        },
+    ));
+
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind admin");
+    let admin_addr = admin_listener.local_addr().expect("admin addr");
+    let (admin_stop_tx, admin_stop_rx) = oneshot::channel::<()>();
+    let admin_task = spawn_rank(admin::serve_with_listener_until(
+        Arc::clone(&cfg0),
+        admin_listener,
+        async move {
+            let _ = admin_stop_rx.await;
+        },
+    ));
+
+    let t0 = timeout(TIMEOUT, connect_handshake(&hs0, 1, &inp0, &out0, TIMEOUT))
+        .await
+        .expect("hs0")
+        .expect("hs0 ok");
+    let t1 = timeout(TIMEOUT, connect_handshake(&hs1, 1, &inp1, &out1, TIMEOUT))
+        .await
+        .expect("hs1")
+        .expect("hs1 ok");
+    let c0 = TokenSpeedClient::new(t0);
+    let c1 = TokenSpeedClient::new(t1);
+    let http = common::http_client();
+    let base = format!("http://{admin_addr}");
+
+    async fn run_prompt(client: &TokenSpeedClient, rid: &str, prompt: Vec<u32>) -> u32 {
+        let mut s = client
+            .submit(ts_request(rid, prompt, Some(1)))
+            .await
+            .expect("submit");
+        let mut cached = 0u32;
+        timeout(TIMEOUT, async {
+            while let Some(item) = s.next().await {
+                let out = item.expect("output ok");
+                cached = out.cached_tokens;
+                if out.finish_reason.is_some() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("prompt timeout");
+        cached
+    }
+
+    async fn find_record(
+        http: &reqwest::Client,
+        base: &str,
+        worker: &str,
+        rid: &str,
+    ) -> serde_json::Value {
+        let body: serde_json::Value = http
+            .get(format!("{base}/admin/requests?limit=500000"))
+            .send()
+            .await
+            .expect("requests get")
+            .json()
+            .await
+            .expect("requests json");
+        body["records"]
+            .as_array()
+            .expect("records array")
+            .iter()
+            .find(|r| r["worker"] == worker && r["request_id"] == rid)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing record for {worker}/{rid}"))
+    }
+
+    // 1. Live cross-rank oracle: 17-token prompt warmed on rank 0 gives oracle_tokens == 16 on rank 1.
+    let p_oracle: Vec<u32> = (90_001..=90_017).collect();
+    assert_eq!(run_prompt(&c0, "ts-oracle-warm", p_oracle.clone()).await, 0);
+    assert_eq!(run_prompt(&c1, "ts-oracle-cold", p_oracle).await, 0);
+    let rec = find_record(&http, &base, &format!("zmq:{idx1}"), "ts-oracle-cold").await;
+    assert_eq!(rec["cached_tokens"], 0);
+    assert_eq!(rec["oracle_tokens"], 16);
+
+    // 2. Fleet-wide POST /admin/reset clears prefix caches, while /admin/fleet & per-worker routes stay excluded.
+    let p_reset: Vec<u32> = (91_001..=91_017).collect();
+    assert_eq!(run_prompt(&c1, "ts-reset-cold", p_reset.clone()).await, 0);
+    assert_eq!(run_prompt(&c1, "ts-reset-warm", p_reset.clone()).await, 16);
+    for (method, path) in [
+        ("GET", format!("/admin/cache/zmq:{idx1}")),
+        ("POST", format!("/admin/reset/zmq:{idx1}")),
+        ("GET", format!("/admin/load/zmq:{idx1}")),
+        ("GET", format!("/admin/script/zmq:{idx1}")),
+    ] {
+        let req = match method {
+            "POST" => http.post(format!("{base}{path}")),
+            _ => http.get(format!("{base}{path}")),
+        };
+        assert_eq!(
+            req.send().await.expect("admin req").status(),
+            StatusCode::NOT_FOUND,
+            "{method} {path} must answer 404"
+        );
+    }
+    assert_eq!(
+        http.post(format!("{base}/admin/truth/zmq:{idx1}"))
+            .json(&serde_json::json!({ "token_ids": [1, 2] }))
+            .send()
+            .await
+            .expect("truth worker")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let fleet: serde_json::Value = http
+        .get(format!("{base}/admin/fleet"))
+        .send()
+        .await
+        .expect("fleet get")
+        .json()
+        .await
+        .expect("fleet json");
+    assert!(fleet["workers"]
+        .as_array()
+        .expect("workers")
+        .iter()
+        .all(|w| w["worker"] != format!("zmq:{idx0}") && w["worker"] != format!("zmq:{idx1}")));
+
+    assert_eq!(
+        http.post(format!("{base}/admin/reset"))
+            .send()
+            .await
+            .expect("reset all")
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(run_prompt(&c1, "ts-reset-after", p_reset).await, 0);
+
+    // 3. After rank 0 drains and retires, it no longer contributes to the arrival-time oracle.
+    let p_retire: Vec<u32> = (92_001..=92_017).collect();
+    assert_eq!(run_prompt(&c0, "ts-retire-warm", p_retire.clone()).await, 0);
+    let _ = stop0_tx.send(());
+    timeout(TIMEOUT, rank0)
+        .await
+        .expect("rank0 stop")
+        .expect("rank0 join");
+    assert_eq!(run_prompt(&c1, "ts-retire-cold", p_retire).await, 0);
+    let rec_after = find_record(&http, &base, &format!("zmq:{idx1}"), "ts-retire-cold").await;
+    assert_eq!(rec_after["cached_tokens"], 0);
+    assert_eq!(rec_after["oracle_tokens"], 0);
+
+    let _ = admin_stop_tx.send(());
+    timeout(TIMEOUT, admin_task)
+        .await
+        .expect("admin stop")
+        .expect("admin join");
+    let _ = stop1_tx.send(());
+    timeout(TIMEOUT, rank1)
+        .await
+        .expect("rank1 stop")
+        .expect("rank1 join");
 }

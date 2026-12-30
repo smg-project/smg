@@ -43,6 +43,14 @@ enum Inbound {
     Abort(Vec<String>),
 }
 
+fn reported_pages(p: &crate::engine::EngineParams) -> u64 {
+    if p.kv_capacity_tokens > 0 {
+        p.capacity_blocks()
+    } else {
+        0
+    }
+}
+
 fn ready_response(cfg: &Config, idx: u32, name: &str) -> EngineCoreReadyResponse {
     let p = cfg.engine_params_for(name);
     let dp = u64::from(cfg.zmq_count.max(1));
@@ -58,7 +66,7 @@ fn ready_response(cfg: &Config, idx: u32, name: &str) -> EngineCoreReadyResponse
         world_size: dp,
         data_parallel_size: dp,
         data_parallel_rank: idx.saturating_sub(cfg.zmq_start_index),
-        num_gpu_blocks: if has_kv { p.capacity_blocks() } else { 0 },
+        num_gpu_blocks: reported_pages(&p),
         kv_cache_size_tokens: has_kv.then_some(p.kv_capacity_tokens),
         ..default_ready_response()
     }
@@ -144,18 +152,13 @@ struct RealisticRank {
 impl RealisticRank {
     fn new(cfg: &Config, name: &str) -> Self {
         let params = cfg.engine_for(name);
-        let kv_total_pages = if params.kv_capacity_tokens > 0 {
-            params.capacity_blocks()
-        } else {
-            0
-        };
         let limits = RankLimits {
             block_size: u64::from(params.block_size.max(1)),
             max_running: u64::try_from(params.max_running).unwrap_or(u64::MAX),
-            kv_total_pages,
+            kv_total_pages: reported_pages(&params),
         };
-        // Unregistered: this wire does not serve admin fault or fleet hooks.
-        let engine = crate::engine::Engine::spawn_named(params, name.to_string(), false);
+        // Oracle-only: joins arrival oracle and /admin/reset, not fault/fleet hooks.
+        let engine = crate::engine::Engine::spawn_oracle_only(params, name.to_string());
         Self { engine, limits }
     }
 
@@ -228,7 +231,7 @@ async fn forward_canned(
     cfg: Arc<Config>,
     tx: mpsc::Sender<(u64, BatchTokenIDOutSlim)>,
     _guard: InFlight,
-) {
+) -> Option<(String, u64)> {
     let load = BatchLoad::default();
     for i in 0..job.max_new {
         if !cfg.gen_delay.is_zero() {
@@ -253,7 +256,7 @@ async fn forward_canned(
             .await
             .is_err()
         {
-            return;
+            return None;
         }
     }
     let done = Row {
@@ -265,6 +268,7 @@ async fn forward_canned(
         cached: 0,
     };
     let _ = tx.send((job.seq, slim_batch(job.idx, done, load))).await;
+    None
 }
 
 async fn forward_realistic(
@@ -273,7 +277,7 @@ async fn forward_realistic(
     mut gen_rx: mpsc::UnboundedReceiver<crate::engine::GenEvent>,
     tx: mpsc::Sender<(u64, BatchTokenIDOutSlim)>,
     _guard: InFlight,
-) {
+) -> Option<(String, u64)> {
     use crate::engine::GenEvent;
 
     let mut emitted = 0u32;
@@ -305,7 +309,7 @@ async fn forward_realistic(
                     .await
                     .is_err()
                 {
-                    return;
+                    return None;
                 }
             }
             GenEvent::Done {
@@ -316,7 +320,7 @@ async fn forward_realistic(
                 ..
             } => {
                 if finish_reason == "abort" {
-                    return;
+                    return None;
                 }
                 let req_tokens = prompt_tokens.saturating_add(completion_tokens);
                 let row = Row {
@@ -329,10 +333,21 @@ async fn forward_realistic(
                 };
                 let load = rank.load(LoadView::Finishing { req_tokens });
                 let _ = tx.send((job.seq, slim_batch(job.idx, row, load))).await;
-                return;
+                return None;
             }
         }
     }
+    Some((job.rid, job.seq))
+}
+
+fn live_engine_eof(
+    joined: Result<Option<(String, u64)>, tokio::task::JoinError>,
+    live: &HashMap<String, u64>,
+) -> Option<String> {
+    let Ok(Some((rid, seq))) = joined else {
+        return None;
+    };
+    (live.get(&rid) == Some(&seq)).then_some(rid)
 }
 
 fn decode_inbound(idx: u32, frames: &[Bytes]) -> Option<Inbound> {
@@ -589,9 +604,16 @@ async fn serve_connected(
                     }
                 }
             }
-            joined = forwarders.join_next(), if stopped || !forwarders.is_empty() => {
-                if joined.is_none() {
-                    break;
+            joined = forwarders.join_next(), if stopped || !forwarders.is_empty() => match joined {
+                None => break,
+                Some(res) => {
+                    if let Some(rid) = live_engine_eof(res, &live) {
+                        tracing::error!(
+                            "zmq tokenspeed {idx}: realistic engine exited with live request {rid}"
+                        );
+                        dead = true;
+                        break;
+                    }
                 }
             }
         }
@@ -774,5 +796,188 @@ mod tests {
         assert_eq!(rank.engine.in_flight(), 0);
         assert_eq!(rank.engine.load().num_waiting_reqs, 0);
         rank.retire();
+    }
+
+    #[tokio::test]
+    async fn forward_realistic_signals_premature_eof_for_live_request_only() {
+        let cfg = Config {
+            realistic: true,
+            ..Config::default()
+        };
+        let rank = RealisticRank::new(&cfg, "zmq:unit-eof");
+        let (out_tx, mut out_rx) = mpsc::channel(4);
+
+        let (gen_tx, gen_rx) = mpsc::unbounded_channel();
+        drop(gen_tx);
+        let eof_job = Job {
+            idx: 1,
+            seq: 7,
+            rid: "stranded".into(),
+            prompt: 4,
+            max_new: 2,
+        };
+        let res = forward_realistic(
+            eof_job,
+            rank.clone(),
+            gen_rx,
+            out_tx.clone(),
+            InFlight::enter(),
+        )
+        .await;
+        assert_eq!(res, Some(("stranded".into(), 7)));
+        let live = HashMap::from([("stranded".to_string(), 7u64)]);
+        assert_eq!(
+            live_engine_eof(Ok(res.clone()), &live),
+            Some("stranded".into())
+        );
+        let superseded = HashMap::from([("stranded".to_string(), 8u64)]);
+        assert_eq!(live_engine_eof(Ok(res), &superseded), None);
+
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        let _ = done_tx.send(crate::engine::GenEvent::Done {
+            finish_reason: "length",
+            prompt_tokens: 4,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            scheduling: Vec::new(),
+        });
+        drop(done_tx);
+        let ok_job = Job {
+            idx: 1,
+            seq: 9,
+            rid: "finished".into(),
+            prompt: 4,
+            max_new: 0,
+        };
+        let done_res =
+            forward_realistic(ok_job, rank.clone(), done_rx, out_tx, InFlight::enter()).await;
+        assert_eq!(done_res, None);
+        assert!(out_rx.recv().await.is_some());
+        rank.retire();
+    }
+
+    #[tokio::test]
+    async fn premature_engine_eof_sends_engine_core_dead_sentinel() {
+        use std::time::Duration;
+
+        use engine_zmq_client::{
+            connect_handshake,
+            protocol::{
+                tokenspeed::{
+                    output::SlimOutputLayout, request::TokenizedGenerateReqInput,
+                    sampling::SamplingParams as TokenSpeedSamplingParams, TokenSpeedProtocol,
+                },
+                EngineProtocol,
+            },
+            transport::send_message,
+        };
+        use tempfile::TempDir;
+        use tokio::{sync::oneshot, time::timeout};
+        use zeromq::SocketRecv;
+
+        const HANDSHAKE_BOUND: Duration = Duration::from_secs(15);
+        const DEAD_BOUND: Duration = Duration::from_secs(5);
+
+        let dir = TempDir::new().expect("tempdir");
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, inp, out) = (ep("hs.sock"), ep("in.sock"), ep("out.sock"));
+        let idx = 297u32;
+        let name = format!("zmq:{idx}");
+        let cfg = Arc::new(Config {
+            realistic: true,
+            zmq_wire: crate::config::ZmqWire::TokenSpeed,
+            zmq_count: 1,
+            zmq_start_index: idx,
+            context_length: 4096,
+            output_tokens: 4,
+            model_id: "mock-ts-eof".into(),
+            engine: crate::engine::EngineParams {
+                block_size: 16,
+                kv_capacity_tokens: 16 * 64,
+                max_running: 4,
+                pass_time_scale: 0.05,
+                ..crate::engine::EngineParams::default()
+            },
+            ..Config::default()
+        });
+        let (_stop_tx, stop_rx) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test spawns one rank and awaits it before returning"
+        )]
+        let rank = tokio::spawn(run_rank_until(cfg, hs.clone(), idx, None, async move {
+            let _ = stop_rx.await;
+        }));
+
+        let mut transport = timeout(
+            HANDSHAKE_BOUND,
+            connect_handshake(&hs, 1, &inp, &out, HANDSHAKE_BOUND),
+        )
+        .await
+        .expect("handshake timeout")
+        .expect("handshake ok");
+        let engine_id = transport.engines[0].engine_id.clone();
+        let layout = SlimOutputLayout::default();
+
+        let mut sampling_params = TokenSpeedSamplingParams {
+            max_new_tokens: Some(200_000),
+            ..TokenSpeedSamplingParams::default()
+        };
+        sampling_params.normalize();
+        let req = TokenizedGenerateReqInput {
+            rid: "stranded".into(),
+            input_ids: vec![1, 2, 3, 4],
+            sampling_params,
+            stream: true,
+            ..TokenizedGenerateReqInput::default()
+        };
+        let (payload, aux) = TokenSpeedProtocol::encode_add(&req, &layout).expect("encode add");
+        send_message(
+            &mut transport.input_send,
+            &engine_id,
+            TokenSpeedProtocol::add_frame(),
+            Bytes::from(payload),
+            aux,
+        )
+        .await
+        .expect("send add");
+
+        let first_msg = timeout(HANDSHAKE_BOUND, transport.output_socket.recv())
+            .await
+            .expect("first token timeout")
+            .expect("first token ok")
+            .into_vec();
+        let first = TokenSpeedProtocol::decode_batch(&first_msg, &layout).expect("decode first");
+        assert_eq!(first.outputs[0].request_id.as_str(), "stranded");
+
+        let engine = crate::engine::oracle_only_engines()
+            .into_iter()
+            .find(|e| e.name() == name)
+            .expect("rank oracle-only engine");
+        engine.stop_for_test();
+
+        timeout(DEAD_BOUND, async {
+            loop {
+                let msg = transport
+                    .output_socket
+                    .recv()
+                    .await
+                    .expect("recv")
+                    .into_vec();
+                if msg.len() == 1 && msg[0].as_ref() == ENGINE_CORE_DEAD_SENTINEL {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect(
+            "rank must send ENGINE_CORE_DEAD on premature engine EOF instead of staying silent \
+             and stranding the live request",
+        );
+
+        timeout(DEAD_BOUND, rank)
+            .await
+            .expect("rank must exit after ENGINE_CORE_DEAD")
+            .expect("rank join");
     }
 }
