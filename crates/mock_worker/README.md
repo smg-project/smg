@@ -331,31 +331,72 @@ the HTTP and gRPC workers, which bind and are dialed, each rank dials the
 frontend's handshake address, registers, takes requests and pushes output
 batches; the admin API sees it as worker `zmq:<index>`.
 
-On `--zmq-wire tokenspeed`, each rank serves canned whole-request traffic
-following TokenSpeed `v0.1.1` (`zmq_msgpack.py` / `zmq_wire.py` /
-`io_struct.py`): it dials with its 2-byte little-endian `engine_index`
-(`HELLO` without `engine_count`, `READY`, then `EngineCoreReadyResponse` with
-`vllm_version = "tokenspeed-0.1.1"`, `dtype = bfloat16`, empty
-`positional_layouts` and `request_types`, and `block_size` — the shared struct
-key that `engine-zmq-client` aliases with `prefix_granularity`), decodes `0x00`
-`TokenizedGenerateReqInput` and `0x01` `Abort` (`list[str]`), drops `0x02`/
-`0x03` and malformed frames, and emits one base 14-slot `BatchTokenIDOutSlim`
-per token (plus a terminal `"stop"` batch, or `"abort"` for `n != 1` or an
-`Add` after shutdown) with cumulative `completion_tokens`, `cached_tokens = 0`
-and empty logprob lists. Following the canned vLLM rank rule (no stats until
-stated), every batch sends `kv_total_pages = 0` (along with zero running,
-waiting and active-page counts) so `TokenSpeedProtocol::decode_batch` reports
-no load (`None`) for the rank. A frontend `Abort` cancels the request silently
-with no output frame; `GET /admin/zmq/zmq:<index>` tracks pushed batch and
-output counts, and `POST /admin/zmq/zmq:<index>/engine-dead` sends
-`ENGINE_CORE_DEAD` and stops the rank. Because the canned rank runs no model,
-it ignores `return_logprob` and sampling fields beyond `max_new_tokens` and
-`n != 1` (and does not register with `/admin/load`, `/admin/script`,
-`/admin/fault`, or the canned `/admin/fleet` list, so those routes answer
-`404` for its name). Parse-time validation refuses `--zmq-lockstep`
-(TokenSpeed has no lockstep waves), `--engine realistic`, `--zmq-step-ms`,
-`--zmq-add-delay-ms`, `--worker-type` (`prefill`, `decode`, `encode`),
-`--script`, and `--kv-events-zmq-base-port` on `--zmq-wire tokenspeed`.
+On `--zmq-wire tokenspeed`, each rank serves whole-request traffic in either
+canned mode (default) or `--engine realistic` mode following TokenSpeed
+`v0.1.1` (`zmq_msgpack.py` / `zmq_wire.py` / `io_struct.py`): it dials with
+its 2-byte little-endian `engine_index` (`HELLO` without `engine_count`,
+`READY`, then `EngineCoreReadyResponse` with `vllm_version = "tokenspeed-0.1.1"`,
+`dtype = bfloat16`, empty `positional_layouts` and `request_types`, and
+`block_size` — the shared struct key that `engine-zmq-client` aliases with
+`prefix_granularity`), decodes `0x00` `TokenizedGenerateReqInput` and `0x01`
+`Abort` (`list[str]`), drops `0x02`/`0x03` and malformed frames, and emits one
+base 14-slot `BatchTokenIDOutSlim` per row (one row per message; step-level
+batch coalescing is a later step) with cumulative `completion_tokens` and empty
+logprob lists. A frontend `Abort` cancels the request silently with no output
+frame (and aborts it in the realistic engine so its running/waiting slot is
+freed); `GET /admin/zmq/zmq:<index>` tracks pushed batch and output counts,
+and `POST /admin/zmq/zmq:<index>/engine-dead` sends `ENGINE_CORE_DEAD` and
+stops the rank.
+
+In canned mode, each rank emits `cached_tokens = 0`, finishes with `"stop"`
+(or `"abort"` for `n != 1` or an `Add` after shutdown), and follows the canned
+vLLM rank rule (no stats until stated) by sending `kv_total_pages = 0` (along
+with zero running, waiting, and active-page counts) so
+`TokenSpeedProtocol::decode_batch` reports no load (`None`).
+
+In `--engine realistic` mode, each rank runs a mock `Engine` for real
+prefill/decode timing, prefix caching (`cached_tokens`), and `--max-running`
+admission/queueing. The only finish reasons it can emit are `"length"` (from
+the mock `Engine` on reaching `max_new_tokens`) and wire-level `"abort"` (for
+`n != 1` or an `Add` after shutdown); `"stop"` (no EOS/stop-token/grammar
+check) and `"error"` (no model execution or injected fail fault) cannot occur
+on this path. The engine is spawned unregistered (`register = false`), so
+`/admin/fault/{worker}/{fail,pause,...}` and `/admin/fleet` (as well as
+`/admin/load` and `/admin/script`) answer `404` for `zmq:<index>` rather than
+accepting hooks the rank does not serve. When `kv_capacity_tokens > 0`, every batch piggybacks the four load-tail
+numbers reconstructed from `Engine`'s post-step `LoadSnapshot` as each one-row
+message is forwarded (so the client's `stats_count_finishing` still sees a
+finishing request counted as running and reconciles to idle): `kv_total_pages`
+is `params.capacity_blocks()`; `num_waiting` is `LoadSnapshot.num_waiting_reqs`
+clamped at `0`; `num_running` is `LoadSnapshot.num_running_reqs` clamped at `0`
+(floored at `1` on non-finishing token steps, and incremented by `1` capped at
+`max_running` on finishing batches — `Done` and the final token of that same
+pass — because `Engine::step_pass` retires finished requests before publishing
+`LoadSnapshot`); and `kv_active_pages` is
+`ceil(LoadSnapshot.num_used_tokens / block_size)` (floored at the request's own
+`ceil((prompt_tokens + completion_tokens) / block_size)` pages on running
+steps, and adding those pages back on finishing batches where `Engine` already
+released them), clamped to `kv_total_pages`. When `kv_capacity_tokens == 0`,
+all four load fields stay `0` (`load: None`). Because the snapshot is taken
+after the step and read per row, the reconstruction is exact for a lone request
+and approximate when requests overlap: a request admitted in the same pass as a
+finish (or in a later pass before a slow forwarder reads `LoadSnapshot`) is
+already counted as running instead of waiting, and adding `1` on the finishing
+row can hit the `max_running` cap; when multiple requests finish in one pass,
+each finishing row's `+ 1` and own-page add-back restores only itself (and
+does not deduplicate prefix pages shared with still-running peers, up to
+`kv_total_pages`); and if a preemption moves a running request back to
+`waiting` while an earlier token row is still being forwarded, that row's
+running floor still reports at least `1` running and its own pages alongside
+the updated `num_waiting`. Removing this approximation requires coalescing
+outputs per engine pass (a later step) together with capturing a pre-pass
+snapshot from `Engine` rather than reconstructing it from post-step reads.
+
+In both modes, `return_logprob` and sampling fields beyond `max_new_tokens`
+and `n != 1` are ignored, and parse-time validation refuses `--zmq-lockstep`
+(TokenSpeed has no lockstep waves), `--zmq-step-ms`, `--zmq-add-delay-ms`,
+`--worker-type` (`prefill`, `decode`, `encode`), `--script`, and
+`--kv-events-zmq-base-port` on `--zmq-wire tokenspeed`.
 
 On the default `--zmq-wire vllm` wire, each rank takes `EngineCoreRequest`s and
 pushes `EngineCoreOutputs` with the engine's load as `scheduler_stats`. In its

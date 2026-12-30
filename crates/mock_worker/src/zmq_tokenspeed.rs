@@ -64,26 +64,274 @@ fn ready_response(cfg: &Config, idx: u32, name: &str) -> EngineCoreReadyResponse
     }
 }
 
-fn slim_batch(
-    idx: u32,
-    rid: &str,
+struct Row<'a> {
+    rid: &'a str,
     tok: Option<u32>,
-    reason: &str,
+    reason: &'a str,
     prompt: u32,
     comp: u32,
-) -> BatchTokenIDOutSlim {
+    cached: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BatchLoad {
+    num_running: u64,
+    num_waiting: u64,
+    kv_active_pages: u64,
+    kv_total_pages: u64,
+}
+
+#[derive(Clone, Copy)]
+enum LoadView {
+    Current,
+    Running { req_tokens: u32 },
+    Finishing { req_tokens: u32 },
+}
+
+#[derive(Clone, Copy)]
+struct RankLimits {
+    block_size: u64,
+    max_running: u64,
+    kv_total_pages: u64,
+}
+
+fn batch_load_from_snapshot(
+    view: LoadView,
+    snap_running_reqs: i32,
+    snap_waiting_reqs: i32,
+    snap_used_tokens: i32,
+    limits: RankLimits,
+) -> BatchLoad {
+    if limits.kv_total_pages == 0 {
+        return BatchLoad::default();
+    }
+    let snap_running = u64::try_from(snap_running_reqs).unwrap_or(0);
+    let num_waiting = u64::try_from(snap_waiting_reqs).unwrap_or(0);
+    let snap_active = u64::try_from(snap_used_tokens)
+        .unwrap_or(0)
+        .div_ceil(limits.block_size);
+    let cap_running = limits.max_running.max(1);
+    let (num_running, kv_active_pages) = match view {
+        LoadView::Current => (snap_running, snap_active),
+        LoadView::Running { req_tokens } => {
+            let own_pages = u64::from(req_tokens).div_ceil(limits.block_size);
+            (snap_running.max(1), snap_active.max(own_pages))
+        }
+        LoadView::Finishing { req_tokens } => {
+            // Engine retires finished requests before publishing LoadSnapshot;
+            // restore TokenSpeed's pre-dispatch view.
+            let own_pages = u64::from(req_tokens).div_ceil(limits.block_size);
+            (
+                snap_running.saturating_add(1).min(cap_running),
+                snap_active.saturating_add(own_pages),
+            )
+        }
+    };
+    BatchLoad {
+        num_running,
+        num_waiting,
+        kv_active_pages: kv_active_pages.min(limits.kv_total_pages),
+        kv_total_pages: limits.kv_total_pages,
+    }
+}
+
+#[derive(Clone)]
+struct RealisticRank {
+    engine: crate::engine::Engine,
+    limits: RankLimits,
+}
+
+impl RealisticRank {
+    fn new(cfg: &Config, name: &str) -> Self {
+        let params = cfg.engine_for(name);
+        let kv_total_pages = if params.kv_capacity_tokens > 0 {
+            params.capacity_blocks()
+        } else {
+            0
+        };
+        let limits = RankLimits {
+            block_size: u64::from(params.block_size.max(1)),
+            max_running: u64::try_from(params.max_running).unwrap_or(u64::MAX),
+            kv_total_pages,
+        };
+        // Unregistered: this wire does not serve admin fault or fleet hooks.
+        let engine = crate::engine::Engine::spawn_named(params, name.to_string(), false);
+        Self { engine, limits }
+    }
+
+    fn load(&self, view: LoadView) -> BatchLoad {
+        let snap = self.engine.load();
+        batch_load_from_snapshot(
+            view,
+            snap.num_running_reqs,
+            snap.num_waiting_reqs,
+            snap.num_used_tokens,
+            self.limits,
+        )
+    }
+
+    fn submit(
+        &self,
+        request_id: String,
+        prompt_token_ids: Vec<u32>,
+        max_new: u32,
+        events: mpsc::UnboundedSender<crate::engine::GenEvent>,
+    ) {
+        self.engine.submit(crate::engine::NewRequest {
+            request_id,
+            prompt_token_ids,
+            max_new,
+            choice: 0,
+            events,
+        });
+    }
+
+    fn abort(&self, rid: &str) {
+        self.engine.abort(rid.to_string());
+    }
+
+    fn retire(&self) {
+        self.engine.retire_from_oracle();
+    }
+}
+
+struct Job {
+    idx: u32,
+    seq: u64,
+    rid: String,
+    prompt: u32,
+    max_new: u32,
+}
+
+fn slim_batch(idx: u32, row: Row<'_>, load: BatchLoad) -> BatchTokenIDOutSlim {
     // `kv_total_pages == 0` makes TokenSpeedProtocol::decode_batch report `load: None`.
     BatchTokenIDOutSlim {
-        rids: vec![FrameStr::from(rid.to_string())],
-        output_ids: vec![tok.into_iter().collect()],
-        finished_reasons: vec![reason.into()],
-        prompt_tokens: vec![prompt],
-        completion_tokens: vec![comp],
-        cached_tokens: vec![0],
+        rids: vec![FrameStr::from(row.rid.to_string())],
+        output_ids: vec![row.tok.into_iter().collect()],
+        finished_reasons: vec![row.reason.into()],
+        prompt_tokens: vec![row.prompt],
+        completion_tokens: vec![row.comp],
+        cached_tokens: vec![row.cached],
         output_token_logprobs_val: vec![Vec::new()],
         output_token_logprobs_idx: vec![Vec::new()],
         engine_index: idx,
+        num_running: load.num_running,
+        num_waiting: load.num_waiting,
+        kv_active_pages: load.kv_active_pages,
+        kv_total_pages: load.kv_total_pages,
         ..BatchTokenIDOutSlim::default()
+    }
+}
+
+async fn forward_canned(
+    job: Job,
+    cfg: Arc<Config>,
+    tx: mpsc::Sender<(u64, BatchTokenIDOutSlim)>,
+    _guard: InFlight,
+) {
+    let load = BatchLoad::default();
+    for i in 0..job.max_new {
+        if !cfg.gen_delay.is_zero() {
+            tokio::time::sleep(cfg.gen_delay).await;
+        }
+        let tok = cfg
+            .engine
+            .output_prefix
+            .get(i as usize)
+            .copied()
+            .unwrap_or(100 + i);
+        let row = Row {
+            rid: &job.rid,
+            tok: Some(tok),
+            reason: "",
+            prompt: job.prompt,
+            comp: i + 1,
+            cached: 0,
+        };
+        if tx
+            .send((job.seq, slim_batch(job.idx, row, load)))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    let done = Row {
+        rid: &job.rid,
+        tok: None,
+        reason: "stop",
+        prompt: job.prompt,
+        comp: job.max_new,
+        cached: 0,
+    };
+    let _ = tx.send((job.seq, slim_batch(job.idx, done, load))).await;
+}
+
+async fn forward_realistic(
+    job: Job,
+    rank: RealisticRank,
+    mut gen_rx: mpsc::UnboundedReceiver<crate::engine::GenEvent>,
+    tx: mpsc::Sender<(u64, BatchTokenIDOutSlim)>,
+    _guard: InFlight,
+) {
+    use crate::engine::GenEvent;
+
+    let mut emitted = 0u32;
+    while let Some(ev) = gen_rx.recv().await {
+        match ev {
+            GenEvent::Token {
+                token_id,
+                prompt_tokens,
+                cached_tokens,
+                ..
+            } => {
+                emitted = emitted.saturating_add(1);
+                let req_tokens = prompt_tokens.saturating_add(emitted);
+                let view = if emitted >= job.max_new {
+                    LoadView::Finishing { req_tokens }
+                } else {
+                    LoadView::Running { req_tokens }
+                };
+                let row = Row {
+                    rid: &job.rid,
+                    tok: Some(token_id),
+                    reason: "",
+                    prompt: prompt_tokens,
+                    comp: emitted,
+                    cached: cached_tokens,
+                };
+                if tx
+                    .send((job.seq, slim_batch(job.idx, row, rank.load(view))))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            GenEvent::Done {
+                finish_reason,
+                prompt_tokens,
+                completion_tokens,
+                cached_tokens,
+                ..
+            } => {
+                if finish_reason == "abort" {
+                    return;
+                }
+                let req_tokens = prompt_tokens.saturating_add(completion_tokens);
+                let row = Row {
+                    rid: &job.rid,
+                    tok: None,
+                    reason: finish_reason,
+                    prompt: prompt_tokens,
+                    comp: completion_tokens,
+                    cached: cached_tokens,
+                };
+                let load = rank.load(LoadView::Finishing { req_tokens });
+                let _ = tx.send((job.seq, slim_batch(job.idx, row, load))).await;
+                return;
+            }
+        }
     }
 }
 
@@ -134,10 +382,14 @@ fn cancel_live(
     rid: &str,
     live: &mut HashMap<String, u64>,
     inflight: &mut HashMap<String, AbortHandle>,
+    realistic: Option<&RealisticRank>,
 ) {
     live.remove(rid);
     if let Some(handle) = inflight.remove(rid) {
         handle.abort();
+    }
+    if let Some(rank) = realistic {
+        rank.abort(rid);
     }
 }
 
@@ -240,6 +492,7 @@ async fn serve_connected(
     let (mut stopped, mut next_seq, mut dead, mut closed) = (false, 0u64, false, false);
     let (mut forwarders, mut inflight) = (JoinSet::new(), HashMap::<String, AbortHandle>::new());
     let mut live: HashMap<String, u64> = HashMap::new();
+    let realistic = cfg.realistic.then(|| RealisticRank::new(&cfg, name));
 
     loop {
         if *die_rx.borrow() {
@@ -261,8 +514,19 @@ async fn serve_connected(
                     Some(Inbound::Add(req)) => {
                         let prompt = u32::try_from(req.input_ids.len()).unwrap_or(u32::MAX);
                         if stopped || req.sampling_params.n != 1 {
-                            cancel_live(&req.rid, &mut live, &mut inflight);
-                            let b = slim_batch(idx, &req.rid, None, "abort", prompt, 0);
+                            cancel_live(&req.rid, &mut live, &mut inflight, realistic.as_ref());
+                            let load = realistic
+                                .as_ref()
+                                .map_or_else(BatchLoad::default, |r| r.load(LoadView::Current));
+                            let row = Row {
+                                rid: &req.rid,
+                                tok: None,
+                                reason: "abort",
+                                prompt,
+                                comp: 0,
+                                cached: 0,
+                            };
+                            let b = slim_batch(idx, row, load);
                             if !push_batch(idx, &mut output, &counts, &b).await {
                                 closed = true;
                                 break;
@@ -273,29 +537,41 @@ async fn serve_connected(
                         let (seq, rid) = (next_seq, req.rid);
                         next_seq = next_seq.wrapping_add(1);
                         let max_new = req.sampling_params.max_new_tokens.unwrap_or(cfg.output_tokens);
-                        live.insert(rid.clone(), seq);
-                        let (guard, c, tx, r) = (InFlight::enter(), Arc::clone(&cfg), out_tx.clone(), rid.clone());
-                        let h = forwarders.spawn(async move {
-                            let _guard = guard;
-                            for i in 0..max_new {
-                                if !c.gen_delay.is_zero() {
-                                    tokio::time::sleep(c.gen_delay).await;
-                                }
-                                let tok = c.engine.output_prefix.get(i as usize).copied().unwrap_or(100 + i);
-                                let b = slim_batch(idx, &r, Some(tok), "", prompt, i + 1);
-                                if tx.send((seq, b)).await.is_err() {
-                                    return;
-                                }
-                            }
-                            let _ = tx.send((seq, slim_batch(idx, &r, None, "stop", prompt, max_new))).await;
-                        });
-                        if let Some(old) = inflight.insert(rid, h) {
-                            old.abort();
+                        if live.contains_key(&rid) || inflight.contains_key(&rid) {
+                            cancel_live(&rid, &mut live, &mut inflight, realistic.as_ref());
                         }
+                        live.insert(rid.clone(), seq);
+                        let job = Job {
+                            idx,
+                            seq,
+                            rid: rid.clone(),
+                            prompt,
+                            max_new,
+                        };
+                        let guard = InFlight::enter();
+                        let h = if let Some(rank) = &realistic {
+                            let (gen_tx, gen_rx) = mpsc::unbounded_channel();
+                            rank.submit(rid.clone(), req.input_ids, max_new, gen_tx);
+                            forwarders.spawn(forward_realistic(
+                                job,
+                                rank.clone(),
+                                gen_rx,
+                                out_tx.clone(),
+                                guard,
+                            ))
+                        } else {
+                            forwarders.spawn(forward_canned(
+                                job,
+                                Arc::clone(&cfg),
+                                out_tx.clone(),
+                                guard,
+                            ))
+                        };
+                        inflight.insert(rid, h);
                     }
                     Some(Inbound::Abort(rids)) => {
                         for rid in rids {
-                            cancel_live(&rid, &mut live, &mut inflight);
+                            cancel_live(&rid, &mut live, &mut inflight, realistic.as_ref());
                         }
                     }
                     None => {}
@@ -327,6 +603,12 @@ async fn serve_connected(
     if dead {
         forwarders.abort_all();
         while forwarders.join_next().await.is_some() {}
+        if let Some(rank) = &realistic {
+            for rid in inflight.drain().map(|(id, _)| id) {
+                rank.abort(&rid);
+            }
+            rank.retire();
+        }
         if let Err(error) = output
             .send_frames(vec![Bytes::from_static(ENGINE_CORE_DEAD_SENTINEL)])
             .await
@@ -351,9 +633,146 @@ async fn serve_connected(
                 }
             }
         }
+        if let Some(rank) = &realistic {
+            rank.retire();
+        }
         tokio::time::sleep(OUTPUT_LINGER).await;
     } else {
         forwarders.abort_all();
+        if let Some(rank) = &realistic {
+            for rid in inflight.drain().map(|(id, _)| id) {
+                rank.abort(&rid);
+            }
+            rank.retire();
+        }
     }
     drop(output);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_load_zero_kv_pages_returns_all_zeros() {
+        let zero_kv = RankLimits {
+            block_size: 16,
+            max_running: 4,
+            kv_total_pages: 0,
+        };
+        for view in [
+            LoadView::Current,
+            LoadView::Running { req_tokens: 32 },
+            LoadView::Finishing { req_tokens: 32 },
+        ] {
+            assert_eq!(
+                batch_load_from_snapshot(view, 3, 2, 64, zero_kv),
+                BatchLoad::default()
+            );
+        }
+    }
+
+    #[test]
+    fn batch_load_finishing_caps_running_at_max_running() {
+        let limits = RankLimits {
+            block_size: 16,
+            max_running: 2,
+            kv_total_pages: 64,
+        };
+        assert_eq!(
+            batch_load_from_snapshot(LoadView::Finishing { req_tokens: 35 }, 2, 1, 32, limits),
+            BatchLoad {
+                num_running: 2,
+                num_waiting: 1,
+                kv_active_pages: 5,
+                kv_total_pages: 64,
+            }
+        );
+    }
+
+    #[test]
+    fn batch_load_running_floors_zero_snapshot_to_one_and_own_pages() {
+        let limits = RankLimits {
+            block_size: 16,
+            max_running: 4,
+            kv_total_pages: 64,
+        };
+        assert_eq!(
+            batch_load_from_snapshot(LoadView::Running { req_tokens: 33 }, 0, 1, 0, limits),
+            BatchLoad {
+                num_running: 1,
+                num_waiting: 1,
+                kv_active_pages: 3,
+                kv_total_pages: 64,
+            }
+        );
+        assert_eq!(
+            batch_load_from_snapshot(LoadView::Current, 0, 0, 0, limits),
+            BatchLoad {
+                num_running: 0,
+                num_waiting: 0,
+                kv_active_pages: 0,
+                kv_total_pages: 64,
+            }
+        );
+    }
+
+    #[test]
+    fn batch_load_finishing_adds_pages_back_and_clamps_to_total() {
+        let tight = RankLimits {
+            block_size: 16,
+            max_running: 4,
+            kv_total_pages: 4,
+        };
+        assert_eq!(
+            batch_load_from_snapshot(LoadView::Finishing { req_tokens: 35 }, 1, 0, 48, tight),
+            BatchLoad {
+                num_running: 2,
+                num_waiting: 0,
+                kv_active_pages: 4,
+                kv_total_pages: 4,
+            }
+        );
+        let roomy = RankLimits {
+            kv_total_pages: 64,
+            ..tight
+        };
+        assert_eq!(
+            batch_load_from_snapshot(LoadView::Finishing { req_tokens: 35 }, 0, 0, 0, roomy),
+            BatchLoad {
+                num_running: 1,
+                num_waiting: 0,
+                kv_active_pages: 3,
+                kv_total_pages: 64,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_live_aborts_waiting_request_in_engine_immediately() {
+        let cfg = Config {
+            realistic: true,
+            ..Config::default()
+        };
+        let rank = RealisticRank::new(&cfg, "zmq:unit-abort");
+        rank.engine.pause();
+
+        let (gen_tx, mut gen_rx) = mpsc::unbounded_channel();
+        rank.submit("queued".into(), vec![1, 2, 3], 4, gen_tx);
+        let mut forwarders = JoinSet::new();
+        let handle = forwarders.spawn(async move { while gen_rx.recv().await.is_some() {} });
+        let mut live = HashMap::from([("queued".to_string(), 1u64)]);
+        let mut inflight = HashMap::from([("queued".to_string(), handle)]);
+
+        let _ = rank.engine.reset_prefix_cache(false).await;
+        assert_eq!(rank.engine.in_flight(), 1);
+
+        cancel_live("queued", &mut live, &mut inflight, Some(&rank));
+        while forwarders.join_next().await.is_some() {}
+        let _ = rank.engine.reset_prefix_cache(false).await;
+
+        assert_eq!(rank.engine.in_flight(), 0);
+        assert_eq!(rank.engine.load().num_waiting_reqs, 0);
+        rank.retire();
+    }
 }

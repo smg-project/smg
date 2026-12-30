@@ -843,7 +843,6 @@ impl Config {
             );
         }
         for (bad, flag) in [
-            (self.realistic, "--engine realistic"),
             (self.zmq_step_ms > 0, "--zmq-step-ms"),
             (self.zmq_add_delay_ms > 0, "--zmq-add-delay-ms"),
             (self.replay.script.is_some(), "--script"),
@@ -3883,13 +3882,16 @@ mod tests {
             parse(&ts).expect("canned tokenspeed").zmq_wire,
             ZmqWire::TokenSpeed
         );
+        let ts_real =
+            parse(&[&ts[..], &["--engine", "realistic"]].concat()).expect("realistic tokenspeed");
+        assert_eq!(ts_real.zmq_wire, ZmqWire::TokenSpeed);
+        assert!(ts_real.realistic);
         let unknown = parse(&[&base[..], &["--zmq-wire", "sglang"]].concat())
             .expect_err("unknown wire is refused");
         assert!(unknown.contains("--zmq-wire"), "{unknown}");
 
         let refused_cases: &[(&[&str], &str)] = &[
             (&["--zmq-lockstep"], "no lockstep waves"),
-            (&["--engine", "realistic"], "--engine realistic"),
             (&["--zmq-step-ms", "5"], "--zmq-step-ms"),
             (&["--zmq-add-delay-ms", "10"], "--zmq-add-delay-ms"),
             (
@@ -3904,13 +3906,16 @@ mod tests {
                 "--kv-events-zmq-base-port",
             ),
         ];
-        for (extra, needle) in refused_cases {
-            let args = [&ts[..], extra].concat();
-            let err = parse(&args).expect_err(&format!("must refuse {extra:?}"));
-            assert!(
-                err.contains(needle) && err.contains("--zmq-wire tokenspeed"),
-                "expected {needle:?} and --zmq-wire tokenspeed in {err:?}"
-            );
+        let ts_realistic = [&ts[..], &["--engine", "realistic"]].concat();
+        for mode in [&ts[..], &ts_realistic[..]] {
+            for (extra, needle) in refused_cases {
+                let args = [mode, extra].concat();
+                let err = parse(&args).expect_err(&format!("must refuse {extra:?}"));
+                assert!(
+                    err.contains(needle) && err.contains("--zmq-wire tokenspeed"),
+                    "expected {needle:?} and --zmq-wire tokenspeed in {err:?}"
+                );
+            }
         }
     }
 

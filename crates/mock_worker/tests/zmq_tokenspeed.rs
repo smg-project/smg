@@ -1,3 +1,5 @@
+mod common;
+
 use std::{future::Future, sync::Arc, time::Duration};
 
 use bytes::Bytes;
@@ -23,13 +25,15 @@ use engine_zmq_client::{
 };
 use futures::StreamExt;
 use mock_worker::{
+    admin,
     config::{Config, ZmqWire},
     engine::EngineParams,
     kv_zmq, zmq,
 };
+use reqwest::StatusCode;
 use smg_grpc_client::tokenspeed_proto::{self as ts, generate_response::Response as TsResp};
 use tempfile::TempDir;
-use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 use zeromq::{SocketRecv, SocketSend, ZmqMessage};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -1563,4 +1567,1128 @@ async fn tokenspeed_rank_refuses_unserved_configs_before_dialing() {
     let mut cfg_step = (*ts_config(276, 1, Duration::ZERO)).clone();
     cfg_step.zmq_step_ms = 5;
     check_refused("unserved-setting", cfg_step, 276, None).await;
+}
+
+fn ts_realistic_config(start_index: u32, max_running: usize, kv_pages: u64) -> Arc<Config> {
+    Arc::new(Config {
+        realistic: true,
+        zmq_wire: ZmqWire::TokenSpeed,
+        zmq_count: 1,
+        zmq_start_index: start_index,
+        context_length: 4096,
+        output_tokens: 4,
+        model_id: "mock-ts-realistic".into(),
+        engine: EngineParams {
+            block_size: 16,
+            kv_capacity_tokens: 16 * kv_pages,
+            max_running,
+            pass_time_scale: 0.05,
+            ..EngineParams::default()
+        },
+        ..Config::default()
+    })
+}
+
+#[tokio::test]
+async fn tokenspeed_realistic_pre_dispatch_load_on_final_batch_and_client_idle() {
+    // Part A: raw decode pins TokenSpeed's pre-dispatch view on a lone request's final batch.
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let raw_idx = 280u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        ts_realistic_config(raw_idx, 4, 64),
+        hs.clone(),
+        raw_idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("raw handshake timeout")
+        .expect("raw handshake ok");
+    let engine_id = transport.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+    let prompt: Vec<u32> = (1..=32).collect();
+    let (payload, aux) =
+        TokenSpeedProtocol::encode_add(&ts_request("lone", prompt, Some(3)), &layout)
+            .expect("encode lone");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(payload),
+        aux,
+    )
+    .await
+    .expect("send lone");
+
+    let mut tokens: Vec<u32> = Vec::new();
+    let mut completions = Vec::new();
+    let mut final_load = None;
+    let mut finish = None;
+    timeout(TIMEOUT, async {
+        while finish.is_none() {
+            let msg = transport
+                .output_socket
+                .recv()
+                .await
+                .expect("recv")
+                .into_vec();
+            assert_eq!(msg.len(), 1);
+            let raw: rmpv::Value = rmp_serde::from_slice(&msg[0]).expect("raw msgpack");
+            let arr = raw.as_array().expect("positional array");
+            assert_eq!(arr.len(), 14);
+            assert_eq!(arr[0].as_str(), Some(BATCH_TOKEN_ID_OUT_SLIM_TAG));
+
+            let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode batch");
+            assert_eq!(batch.engine_index, raw_idx);
+            let load = batch.load.expect("realistic batch must carry load");
+            assert_eq!(load.num_running, 1);
+            assert_eq!(load.num_waiting, 0);
+            assert!(load.kv_cache_usage > 0.0);
+            assert_eq!(batch.outputs.len(), 1);
+            let item = &batch.outputs[0];
+            assert_eq!(item.request_id.as_str(), "lone");
+            assert_eq!(item.prompt_tokens, 32);
+            assert_eq!(item.cached_tokens, 0);
+            tokens.extend(&item.output_ids);
+            completions.push(item.completion_tokens);
+            if let Some(reason) = item.finish_reason.clone() {
+                final_load = Some(load);
+                finish = Some(reason);
+            }
+        }
+    })
+    .await
+    .expect("raw lone timeout");
+
+    assert_eq!(tokens.len(), 3);
+    assert_eq!(completions, vec![1, 2, 3, 3]);
+    assert_eq!(finish.as_deref(), Some("length"));
+    let final_load = final_load.expect("final batch load");
+    assert_eq!(final_load.num_running, 1);
+    assert_eq!(final_load.num_waiting, 0);
+    assert!((final_load.kv_cache_usage - 3.0 / 64.0).abs() < 1e-9);
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("raw rank stop")
+        .expect("raw rank join");
+
+    // Part B: client reconciles to idle, repeated prefix hits cache, admin fault/fleet 404.
+    let dir2 = TempDir::new().expect("tempdir2");
+    let (hs2, inp2, out2) = ipc_endpoints(&dir2);
+    let idx = 281u32;
+    let cfg = ts_realistic_config(idx, 4, 64);
+    let (stop2_tx, stop2_rx) = oneshot::channel::<()>();
+    let rank2 = spawn_rank(zmq::serve_until(
+        Arc::clone(&cfg),
+        hs2.clone(),
+        idx,
+        async move {
+            let _ = stop2_rx.await;
+        },
+    ));
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind admin");
+    let admin_addr = admin_listener.local_addr().expect("admin addr");
+    let (admin_stop_tx, admin_stop_rx) = oneshot::channel::<()>();
+    let admin_task = spawn_rank(admin::serve_with_listener_until(
+        Arc::clone(&cfg),
+        admin_listener,
+        async move {
+            let _ = admin_stop_rx.await;
+        },
+    ));
+
+    let transport2 = timeout(TIMEOUT, connect_handshake(&hs2, 1, &inp2, &out2, TIMEOUT))
+        .await
+        .expect("client handshake timeout")
+        .expect("client handshake ok");
+    let client = TokenSpeedClient::new(transport2);
+
+    let shared_prefix: Vec<u32> = (10..42).collect();
+    let run_one = |rid: &'static str, prompt: Vec<u32>, max_new: u32| {
+        let client = &client;
+        async move {
+            let mut stream = client
+                .submit(ts_request(rid, prompt, Some(max_new)))
+                .await
+                .expect("submit");
+            let mut tokens = Vec::new();
+            let mut cached = Vec::new();
+            let mut finish = None;
+            timeout(TIMEOUT, async {
+                while let Some(item) = stream.next().await {
+                    let out = item.expect("output ok");
+                    tokens.extend(out.output_ids);
+                    cached.push(out.cached_tokens);
+                    if let Some(reason) = out.finish_reason {
+                        finish = Some(reason);
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("stream timeout");
+            (tokens, cached, finish)
+        }
+    };
+
+    let (t1, c1, f1) = run_one("cold", shared_prefix.clone(), 3).await;
+    assert_eq!(t1.len(), 3);
+    assert_eq!(c1, vec![0, 0, 0, 0]);
+    assert_eq!(f1.as_deref(), Some("length"));
+    let load1 = client
+        .engine_load(idx)
+        .expect("client must record load after finish");
+    assert_eq!(load1.num_running, 0);
+    assert_eq!(load1.num_waiting, 0);
+    assert!(load1.kv_cache_usage > 0.0);
+
+    let (t2, c2, f2) = run_one("warm", shared_prefix, 2).await;
+    assert_eq!(t2.len(), 2);
+    assert_eq!(c2, vec![16, 16, 16]);
+    assert_eq!(f2.as_deref(), Some("length"));
+    let load2 = client
+        .engine_load(idx)
+        .expect("client load after warm finish");
+    assert_eq!(load2.num_running, 0);
+    assert_eq!(load2.num_waiting, 0);
+
+    let (t0, c0, f0) = run_one("zero", (100..116).collect(), 0).await;
+    assert!(t0.is_empty());
+    assert_eq!(c0, vec![0]);
+    assert_eq!(f0.as_deref(), Some("length"));
+    let load0 = client.engine_load(idx).expect("client load after zero");
+    assert_eq!(load0.num_running, 0);
+    assert_eq!(load0.num_waiting, 0);
+
+    // Unregistered engine: admin fault/fleet routes must not accept hooks this wire does not serve.
+    let http = common::http_client();
+    let base = format!("http://{admin_addr}");
+    assert_eq!(
+        http.get(format!("{base}/admin/fault/zmq:{idx}"))
+            .send()
+            .await
+            .expect("fault get")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        http.post(format!("{base}/admin/fault/zmq:{idx}/fail"))
+            .send()
+            .await
+            .expect("fault fail")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        http.post(format!("{base}/admin/fault/zmq:{idx}/pause"))
+            .send()
+            .await
+            .expect("fault pause")
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let fleet: serde_json::Value = http
+        .get(format!("{base}/admin/fleet"))
+        .send()
+        .await
+        .expect("fleet get")
+        .json()
+        .await
+        .expect("fleet json");
+    let workers = fleet["workers"].as_array().expect("workers array");
+    assert!(
+        workers.iter().all(|w| w["worker"] != format!("zmq:{idx}")),
+        "unregistered tokenspeed rank must not appear in /admin/fleet: {fleet}"
+    );
+    let zmq_stats: serde_json::Value = http
+        .get(format!("{base}/admin/zmq/zmq:{idx}"))
+        .send()
+        .await
+        .expect("zmq stats get")
+        .json()
+        .await
+        .expect("zmq stats json");
+    assert_eq!(zmq_stats["batch_messages"], 8);
+    assert_eq!(zmq_stats["outputs"], 8);
+
+    let _ = admin_stop_tx.send(());
+    timeout(TIMEOUT, admin_task)
+        .await
+        .expect("admin stop")
+        .expect("admin join");
+    let _ = stop2_tx.send(());
+    timeout(TIMEOUT, rank2)
+        .await
+        .expect("rank2 stop")
+        .expect("rank2 join");
+}
+
+#[tokio::test]
+async fn tokenspeed_realistic_abort_is_silent_and_frees_max_running_slot() {
+    // Part A: through TokenSpeedClient, aborting the blocker frees the sole slot for the waiter.
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 282u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        ts_realistic_config(idx, 1, 64),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("handshake timeout")
+        .expect("handshake ok");
+    let engine_id = transport.engines[0].engine_id.clone();
+    let client = TokenSpeedClient::new(transport);
+
+    let mut blocker = client
+        .submit(ts_request("blocker", vec![1, 2, 3, 4], Some(200_000)))
+        .await
+        .expect("submit blocker");
+    let first = timeout(TIMEOUT, blocker.next())
+        .await
+        .expect("blocker first token timeout")
+        .expect("blocker item")
+        .expect("blocker ok");
+    assert_eq!(first.output_ids.len(), 1);
+
+    let mut waiter = client
+        .submit(ts_request("waiter", vec![5, 6, 7, 8], Some(2)))
+        .await
+        .expect("submit waiter");
+    timeout(TIMEOUT, async {
+        while !client
+            .engine_load(idx)
+            .is_some_and(|l| l.num_running == 1 && l.num_waiting == 1)
+        {
+            blocker
+                .next()
+                .await
+                .expect("blocker still streaming while waiter queues")
+                .expect("blocker token ok");
+        }
+    })
+    .await
+    .expect("waiter queued load timeout");
+
+    client
+        .abort(&engine_id, "blocker")
+        .await
+        .expect("abort blocker");
+    drop(blocker);
+
+    let mut waiter_tokens = Vec::new();
+    let mut waiter_finish = None;
+    timeout(TIMEOUT, async {
+        while let Some(item) = waiter.next().await {
+            let out = item.expect("waiter ok");
+            waiter_tokens.extend(out.output_ids);
+            if let Some(reason) = out.finish_reason {
+                waiter_finish = Some(reason);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("waiter finish timeout");
+    assert_eq!(waiter_tokens.len(), 2);
+    assert_eq!(waiter_finish.as_deref(), Some("length"));
+    let idle = client.engine_load(idx).expect("idle load after waiter");
+    assert_eq!(idle.num_running, 0);
+    assert_eq!(idle.num_waiting, 0);
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+
+    // Part B: raw wire proves zero frames for the aborted id after the abort fence.
+    let dir2 = TempDir::new().expect("tempdir2");
+    let (hs2, inp2, out2) = ipc_endpoints(&dir2);
+    let raw_idx = 283u32;
+    let (stop2_tx, stop2_rx) = oneshot::channel::<()>();
+    let rank2 = spawn_rank(zmq::serve_until(
+        ts_realistic_config(raw_idx, 1, 64),
+        hs2.clone(),
+        raw_idx,
+        async move {
+            let _ = stop2_rx.await;
+        },
+    ));
+
+    let mut raw_t = timeout(TIMEOUT, connect_handshake(&hs2, 1, &inp2, &out2, TIMEOUT))
+        .await
+        .expect("raw handshake timeout")
+        .expect("raw handshake ok");
+    let raw_id = raw_t.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+
+    let (pb, ab) = TokenSpeedProtocol::encode_add(
+        &ts_request("blocker", vec![1, 2, 3, 4], Some(200_000)),
+        &layout,
+    )
+    .expect("encode blocker");
+    send_message(
+        &mut raw_t.input_send,
+        &raw_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(pb),
+        ab,
+    )
+    .await
+    .expect("send blocker");
+    let first_msg = timeout(TIMEOUT, raw_t.output_socket.recv())
+        .await
+        .expect("raw blocker first timeout")
+        .expect("raw blocker first ok")
+        .into_vec();
+    let first_b = TokenSpeedProtocol::decode_batch(&first_msg, &layout).expect("decode first");
+    assert_eq!(first_b.outputs[0].request_id.as_str(), "blocker");
+
+    let (pw, aw) =
+        TokenSpeedProtocol::encode_add(&ts_request("waiter", vec![5, 6, 7, 8], Some(2)), &layout)
+            .expect("encode waiter");
+    send_message(
+        &mut raw_t.input_send,
+        &raw_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(pw),
+        aw,
+    )
+    .await
+    .expect("send waiter");
+    timeout(TIMEOUT, async {
+        loop {
+            let msg = raw_t.output_socket.recv().await.expect("recv").into_vec();
+            let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
+            if batch.load.is_some_and(|l| l.num_waiting == 1) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("raw waiter queued timeout");
+
+    let abort_payload = TokenSpeedProtocol::encode_abort("blocker").expect("encode abort");
+    send_message(
+        &mut raw_t.input_send,
+        &raw_id,
+        TokenSpeedProtocol::abort_frame(),
+        Bytes::from(abort_payload),
+        Vec::new(),
+    )
+    .await
+    .expect("send abort");
+    let mut fence = ts_request("fence", vec![1], Some(1));
+    fence.sampling_params.n = 2;
+    let (pf, af) = TokenSpeedProtocol::encode_add(&fence, &layout).expect("encode fence");
+    send_message(
+        &mut raw_t.input_send,
+        &raw_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(pf),
+        af,
+    )
+    .await
+    .expect("send fence");
+
+    let mut saw_fence = false;
+    let mut blocker_after_fence = 0u32;
+    let mut blocker_finish = None;
+    let mut waiter_toks = Vec::new();
+    let mut waiter_final_load = None;
+    timeout(TIMEOUT, async {
+        loop {
+            let msg = raw_t.output_socket.recv().await.expect("recv").into_vec();
+            let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
+            for item in batch.outputs {
+                match item.request_id.as_str() {
+                    "blocker" => {
+                        if saw_fence {
+                            blocker_after_fence += 1;
+                        }
+                        if item.finish_reason.is_some() {
+                            blocker_finish = item.finish_reason;
+                        }
+                    }
+                    "fence" => {
+                        assert!(
+                            batch.load.is_some(),
+                            "realistic rejected add keeps load tail"
+                        );
+                        saw_fence = true;
+                    }
+                    "waiter" => {
+                        waiter_toks.extend(item.output_ids);
+                        if item.finish_reason.as_deref() == Some("length") {
+                            waiter_final_load = batch.load;
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("raw waiter finish timeout");
+
+    assert!(saw_fence, "abort fence must arrive");
+    assert_eq!(
+        blocker_after_fence, 0,
+        "aborted request must emit no batch after abort"
+    );
+    assert_eq!(blocker_finish, None);
+    assert_eq!(waiter_toks.len(), 2);
+    let wload = waiter_final_load.expect("waiter final load");
+    assert_eq!(wload.num_running, 1);
+    assert_eq!(wload.num_waiting, 0);
+
+    let _ = stop2_tx.send(());
+    timeout(TIMEOUT, rank2)
+        .await
+        .expect("rank2 stop")
+        .expect("rank2 join");
+}
+
+#[tokio::test]
+async fn tokenspeed_realistic_adapter_prefix_cache_and_load() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 284u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        ts_realistic_config(idx, 4, 64),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let runtime = "tokenspeed".parse().expect("RuntimeType::TokenSpeed");
+    let client = timeout(
+        TIMEOUT,
+        ZmqEngineClient::connect(
+            &hs,
+            &inp,
+            &out,
+            1,
+            "mock-ts-realistic".into(),
+            EosTokenIds::default(),
+            runtime,
+            TIMEOUT,
+        ),
+    )
+    .await
+    .expect("adapter connect timeout")
+    .expect("adapter connect ok");
+
+    let run = |id: &'static str, max_new: u32| {
+        let client = &client;
+        async move {
+            let req = ts::GenerateRequest {
+                request_id: id.into(),
+                tokenized: Some(ts::TokenizedInput {
+                    input_ids: (1..=32).collect(),
+                    original_text: String::new(),
+                }),
+                sampling_params: Some(ts::SamplingParams {
+                    max_new_tokens: Some(max_new),
+                    ..Default::default()
+                }),
+                stream: true,
+                ..Default::default()
+            };
+            let mut stream = client
+                .generate_tokenspeed(req)
+                .await
+                .expect("generate_tokenspeed");
+            let mut chunks = 0u32;
+            let mut complete = None;
+            timeout(TIMEOUT, async {
+                while let Some(item) = stream.next().await {
+                    let resp = to_tokenspeed_response(id, item.expect("adapter item"));
+                    match resp.response.expect("variant") {
+                        TsResp::Chunk(_) => chunks += 1,
+                        TsResp::Complete(c) => {
+                            complete = Some(c);
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("adapter stream timeout");
+            (chunks, complete.expect("complete"))
+        }
+    };
+
+    let (chunks1, comp1) = run("ad-cold", 3).await;
+    assert_eq!(chunks1, 3);
+    assert_eq!(comp1.finish_reason, "length");
+    assert_eq!(comp1.prompt_tokens, 32);
+    assert_eq!(comp1.completion_tokens, 3);
+    assert_eq!(comp1.cached_tokens, 0);
+    let load1 = client.engine_load(idx).expect("adapter load1");
+    assert_eq!(load1.num_running, 0);
+    assert_eq!(load1.num_waiting, 0);
+    assert!(load1.kv_cache_usage > 0.0);
+
+    let (chunks2, comp2) = run("ad-warm", 2).await;
+    assert_eq!(chunks2, 2);
+    assert_eq!(comp2.finish_reason, "length");
+    assert_eq!(comp2.completion_tokens, 2);
+    assert_eq!(comp2.cached_tokens, 16);
+    let load2 = client.engine_load(idx).expect("adapter load2");
+    assert_eq!(load2.num_running, 0);
+    assert_eq!(load2.num_waiting, 0);
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn tokenspeed_realistic_drain_late_add_and_engine_dead() {
+    // 1. Clean shutdown drains an in-flight realistic request to "length".
+    let dir1 = TempDir::new().expect("tempdir1");
+    let (hs1, inp1, out1) = ipc_endpoints(&dir1);
+    let idx1 = 285u32;
+    let (stop1_tx, stop1_rx) = oneshot::channel::<()>();
+    let rank1 = spawn_rank(zmq::serve_until(
+        ts_realistic_config(idx1, 4, 64),
+        hs1.clone(),
+        idx1,
+        async move {
+            let _ = stop1_rx.await;
+        },
+    ));
+    let t1 = timeout(TIMEOUT, connect_handshake(&hs1, 1, &inp1, &out1, TIMEOUT))
+        .await
+        .expect("hs1")
+        .expect("hs1 ok");
+    let c1 = TokenSpeedClient::new(t1);
+    let mut s1 = c1
+        .submit(ts_request("drain-real", vec![1, 2, 3, 4], Some(10)))
+        .await
+        .expect("submit drain");
+    let first = timeout(TIMEOUT, s1.next())
+        .await
+        .expect("first timeout")
+        .expect("first item")
+        .expect("first ok");
+    let _ = stop1_tx.send(());
+    let mut count = first.output_ids.len();
+    let mut finish = first.finish_reason;
+    timeout(TIMEOUT, async {
+        while finish.is_none() {
+            let out = s1.next().await.expect("drained item").expect("drained ok");
+            count += out.output_ids.len();
+            finish = out.finish_reason;
+        }
+    })
+    .await
+    .expect("drain timeout");
+    assert_eq!(count, 10);
+    assert_eq!(finish.as_deref(), Some("length"));
+    timeout(TIMEOUT, rank1)
+        .await
+        .expect("rank1 stop")
+        .expect("rank1 join");
+
+    // 2. engine-dead sends sentinel and fails an in-flight realistic request with EngineCoreDead.
+    let dir2 = TempDir::new().expect("tempdir2");
+    let (hs2, inp2, out2) = ipc_endpoints(&dir2);
+    let idx2 = 286u32;
+    let rank2 = spawn_rank(zmq::serve(
+        ts_realistic_config(idx2, 4, 64),
+        hs2.clone(),
+        idx2,
+    ));
+    let t2 = timeout(TIMEOUT, connect_handshake(&hs2, 1, &inp2, &out2, TIMEOUT))
+        .await
+        .expect("hs2")
+        .expect("hs2 ok");
+    let c2 = TokenSpeedClient::new(t2);
+    let mut s2 = c2
+        .submit(ts_request("inflight-dead", vec![1, 2, 3, 4], Some(200_000)))
+        .await
+        .expect("submit dead");
+    let _ = timeout(TIMEOUT, s2.next())
+        .await
+        .expect("dead first")
+        .expect("dead first item")
+        .expect("dead first ok");
+    assert!(zmq::send_engine_dead(&format!("zmq:{idx2}")));
+    let err = timeout(TIMEOUT, async {
+        loop {
+            match s2.next().await.expect("stream item") {
+                Ok(_) => {}
+                Err(e) => return e,
+            }
+        }
+    })
+    .await
+    .expect("dead err timeout");
+    let root = match &err {
+        Error::Shared(inner) => inner.as_ref(),
+        other => other,
+    };
+    assert!(matches!(root, Error::EngineCoreDead), "got {err:?}");
+    timeout(TIMEOUT, rank2)
+        .await
+        .expect("rank2 exit")
+        .expect("rank2 join");
+
+    // 3. Late Add after shutdown returns "abort" while an active realistic request holds the rank.
+    let dir3 = TempDir::new().expect("tempdir3");
+    let (hs3, inp3, out3) = ipc_endpoints(&dir3);
+    let idx3 = 287u32;
+    let (stop3_tx, stop3_rx) = oneshot::channel::<()>();
+    let (taken_tx, taken_rx) = oneshot::channel::<()>();
+    let rank3 = spawn_rank(zmq::serve_until(
+        ts_realistic_config(idx3, 1, 64),
+        hs3.clone(),
+        idx3,
+        async move {
+            let _ = stop3_rx.await;
+            let _ = taken_tx.send(());
+        },
+    ));
+    let t3 = timeout(TIMEOUT, connect_handshake(&hs3, 1, &inp3, &out3, TIMEOUT))
+        .await
+        .expect("hs3")
+        .expect("hs3 ok");
+    let eid3 = t3.engines[0].engine_id.clone();
+    let c3 = TokenSpeedClient::new(t3);
+    let mut hold = c3
+        .submit(ts_request("hold", vec![1, 2], Some(200_000)))
+        .await
+        .expect("submit hold");
+    let _ = timeout(TIMEOUT, hold.next())
+        .await
+        .expect("hold first")
+        .expect("hold item")
+        .expect("hold ok");
+    let _ = stop3_tx.send(());
+    timeout(TIMEOUT, taken_rx)
+        .await
+        .expect("taken timeout")
+        .expect("taken ok");
+    let mut late = c3
+        .submit(ts_request("late", vec![3, 4], Some(2)))
+        .await
+        .expect("submit late");
+    let late_out = timeout(TIMEOUT, late.next())
+        .await
+        .expect("late timeout")
+        .expect("late item")
+        .expect("late ok");
+    assert!(late_out.output_ids.is_empty());
+    assert_eq!(late_out.finish_reason.as_deref(), Some("abort"));
+    c3.abort(&eid3, "hold").await.expect("abort hold");
+    drop(hold);
+    timeout(TIMEOUT, rank3)
+        .await
+        .expect("rank3 exit")
+        .expect("rank3 join");
+}
+
+#[tokio::test]
+async fn tokenspeed_realistic_zero_kv_capacity_reports_no_load() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 288u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        ts_realistic_config(idx, 4, 0),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs timeout")
+        .expect("hs ok");
+    assert_eq!(transport.engines[0].ready_response.num_gpu_blocks, 0);
+    let client = TokenSpeedClient::new(transport);
+    let mut stream = client
+        .submit(ts_request("no-kv", vec![1, 2, 3], Some(2)))
+        .await
+        .expect("submit");
+    let mut tokens = Vec::new();
+    let mut finish = None;
+    timeout(TIMEOUT, async {
+        while let Some(item) = stream.next().await {
+            let out = item.expect("output ok");
+            tokens.extend(out.output_ids);
+            if let Some(reason) = out.finish_reason {
+                finish = Some(reason);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("no-kv timeout");
+    assert_eq!(tokens.len(), 2);
+    assert_eq!(finish.as_deref(), Some("length"));
+    assert_eq!(client.engine_load(idx), None);
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn tokenspeed_realistic_duplicate_live_rid_frees_old_slot() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 289u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        ts_realistic_config(idx, 1, 64),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs timeout")
+        .expect("hs ok");
+    let engine_id = transport.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+
+    let (p1, a1) =
+        TokenSpeedProtocol::encode_add(&ts_request("dup", vec![1, 2], Some(200_000)), &layout)
+            .expect("encode dup1");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(p1),
+        a1,
+    )
+    .await
+    .expect("send dup1");
+    let first_msg = timeout(TIMEOUT, transport.output_socket.recv())
+        .await
+        .expect("first dup")
+        .expect("first dup ok")
+        .into_vec();
+    let first = TokenSpeedProtocol::decode_batch(&first_msg, &layout).expect("decode dup1");
+    assert_eq!(first.outputs[0].prompt_tokens, 2);
+
+    let (p2, a2) = TokenSpeedProtocol::encode_add(
+        &ts_request("dup", vec![10, 20, 30, 40, 50], Some(2)),
+        &layout,
+    )
+    .expect("encode dup2");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(p2),
+        a2,
+    )
+    .await
+    .expect("send dup2");
+
+    let mut new_tokens = Vec::new();
+    let mut new_done = false;
+    timeout(TIMEOUT, async {
+        while !new_done {
+            let msg = transport
+                .output_socket
+                .recv()
+                .await
+                .expect("recv")
+                .into_vec();
+            let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
+            for item in batch.outputs {
+                assert_eq!(item.request_id.as_str(), "dup");
+                if item.prompt_tokens == 5 {
+                    new_tokens.extend(item.output_ids);
+                    if item.finish_reason.as_deref() == Some("length") {
+                        new_done = true;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("replacement dup timeout");
+    assert_eq!(new_tokens.len(), 2);
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn tokenspeed_realistic_abort_waiting_request_clears_queue_while_running_completes() {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 290u32;
+    let mut cfg = (*ts_realistic_config(idx, 1, 64)).clone();
+    cfg.engine.pass_time_scale = 0.1;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        Arc::new(cfg),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs timeout")
+        .expect("hs ok");
+    let engine_id = transport.engines[0].engine_id.clone();
+    let client = TokenSpeedClient::new(transport);
+
+    let target_tokens = 600u32;
+    let mut run_a = client
+        .submit(ts_request("run-a", vec![1, 2, 3, 4], Some(target_tokens)))
+        .await
+        .expect("submit run-a");
+    let first = timeout(TIMEOUT, run_a.next())
+        .await
+        .expect("run-a first timeout")
+        .expect("run-a first item")
+        .expect("run-a first ok");
+    let mut a_tokens = first.output_ids.len() as u32;
+    let mut a_finish = first.finish_reason;
+
+    let wait_b = client
+        .submit(ts_request("wait-b", vec![5, 6, 7, 8], Some(2)))
+        .await
+        .expect("submit wait-b");
+    timeout(TIMEOUT, async {
+        while !client
+            .engine_load(idx)
+            .is_some_and(|l| l.num_running == 1 && l.num_waiting == 1)
+        {
+            let out = run_a
+                .next()
+                .await
+                .expect("run-a still streaming while wait-b queues")
+                .expect("run-a ok");
+            a_tokens += out.output_ids.len() as u32;
+            assert!(
+                out.finish_reason.is_none(),
+                "run-a finished before wait-b appeared in num_waiting"
+            );
+        }
+    })
+    .await
+    .expect("wait-b queued timeout");
+
+    client
+        .abort(&engine_id, "wait-b")
+        .await
+        .expect("abort wait-b");
+    drop(wait_b);
+
+    let mut saw_cleared_while_running = false;
+    timeout(TIMEOUT, async {
+        while a_finish.is_none() {
+            let out = run_a.next().await.expect("run-a item").expect("run-a ok");
+            a_tokens += out.output_ids.len() as u32;
+            if out.finish_reason.is_none()
+                && client
+                    .engine_load(idx)
+                    .is_some_and(|l| l.num_running == 1 && l.num_waiting == 0)
+            {
+                saw_cleared_while_running = true;
+            }
+            a_finish = out.finish_reason;
+        }
+    })
+    .await
+    .expect("run-a finish timeout");
+
+    assert!(
+        saw_cleared_while_running,
+        "a later non-terminal row of run-a must state num_waiting == 0 while run-a is running"
+    );
+    assert_eq!(a_tokens, target_tokens);
+    assert_eq!(a_finish.as_deref(), Some("length"));
+    let idle = client.engine_load(idx).expect("idle load after run-a");
+    assert_eq!(idle.num_running, 0);
+    assert_eq!(idle.num_waiting, 0);
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
+}
+
+#[tokio::test]
+async fn tokenspeed_realistic_overlapping_finish_reports_pre_dispatch_running_on_last_token_and_done(
+) {
+    let dir = TempDir::new().expect("tempdir");
+    let (hs, inp, out) = ipc_endpoints(&dir);
+    let idx = 291u32;
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let rank = spawn_rank(zmq::serve_until(
+        ts_realistic_config(idx, 2, 512),
+        hs.clone(),
+        idx,
+        async move {
+            let _ = stop_rx.await;
+        },
+    ));
+
+    let mut transport = timeout(TIMEOUT, connect_handshake(&hs, 1, &inp, &out, TIMEOUT))
+        .await
+        .expect("hs timeout")
+        .expect("hs ok");
+    let engine_id = transport.engines[0].engine_id.clone();
+    let layout = SlimOutputLayout::default();
+
+    let (pb, ab) = TokenSpeedProtocol::encode_add(
+        &ts_request("long-b", (1..=64).collect(), Some(200_000)),
+        &layout,
+    )
+    .expect("encode long-b");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(pb),
+        ab,
+    )
+    .await
+    .expect("send long-b");
+    timeout(TIMEOUT, async {
+        loop {
+            let msg = transport
+                .output_socket
+                .recv()
+                .await
+                .expect("recv")
+                .into_vec();
+            let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
+            if batch
+                .outputs
+                .iter()
+                .any(|o| o.request_id.as_str() == "long-b")
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("long-b start timeout");
+
+    let (pa, aa) = TokenSpeedProtocol::encode_add(
+        &ts_request("short-a", (200..216).collect(), Some(3)),
+        &layout,
+    )
+    .expect("encode short-a");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::add_frame(),
+        Bytes::from(pa),
+        aa,
+    )
+    .await
+    .expect("send short-a");
+
+    let mut non_final_active_pages = None;
+    let mut last_token_load = None;
+    let mut final_load = None;
+    timeout(TIMEOUT, async {
+        while final_load.is_none() {
+            let msg = transport
+                .output_socket
+                .recv()
+                .await
+                .expect("recv")
+                .into_vec();
+            let raw: rmpv::Value = rmp_serde::from_slice(&msg[0]).expect("raw msgpack");
+            let arr = raw.as_array().expect("positional array");
+            let kv_active_pages = arr[12].as_u64().expect("kv_active_pages");
+            assert_eq!(arr[13].as_u64(), Some(512));
+            let batch = TokenSpeedProtocol::decode_batch(&msg, &layout).expect("decode");
+            for item in &batch.outputs {
+                if item.request_id.as_str() == "short-a" {
+                    if item.finish_reason.as_deref() == Some("length") {
+                        final_load = batch.load;
+                    } else if item.completion_tokens == 1 {
+                        non_final_active_pages = Some(kv_active_pages);
+                    } else if item.completion_tokens == 3 {
+                        last_token_load = batch.load;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("short-a finish timeout");
+
+    let short_a_own_pages = (16u64 + 1).div_ceil(16);
+    let non_final_active_pages = non_final_active_pages.expect("short-a non-final active pages");
+    assert!(
+        non_final_active_pages > short_a_own_pages && non_final_active_pages >= 5,
+        "non-final row while long-b runs must count peer pages from snapshot num_used_tokens \
+         (got {non_final_active_pages}, short-a alone holds {short_a_own_pages})"
+    );
+    let last_token_load = last_token_load.expect("short-a last token row load");
+    let final_load = final_load.expect("short-a final row load");
+    assert_eq!(
+        last_token_load.num_running, 2,
+        "last token row must use Finishing view (peer + finishing req)"
+    );
+    assert_eq!(
+        final_load.num_running, 2,
+        "terminal row must use Finishing view (peer + finishing req)"
+    );
+
+    let abort_payload = TokenSpeedProtocol::encode_abort("long-b").expect("encode abort");
+    send_message(
+        &mut transport.input_send,
+        &engine_id,
+        TokenSpeedProtocol::abort_frame(),
+        Bytes::from(abort_payload),
+        Vec::new(),
+    )
+    .await
+    .expect("send abort long-b");
+
+    let _ = stop_tx.send(());
+    timeout(TIMEOUT, rank)
+        .await
+        .expect("rank stop")
+        .expect("rank join");
 }
