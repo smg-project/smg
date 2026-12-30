@@ -5638,17 +5638,22 @@ pub(crate) fn continue_final_message(
                 if !rendered.contains(marker.trim_end()) {
                     return Err(err);
                 }
-                let mut sent = String::from("z9k7x4q2");
-                while rendered.contains(&sent) || text.contains(&sent) {
-                    sent.push('x');
+                const BASE: &str = "91730462";
+                let mut pad = 0;
+                for s in [rendered.as_str(), text] {
+                    for (i, _) in s.match_indices(BASE) {
+                        let tail = &s[i + BASE.len()..];
+                        pad = pad.max(tail.bytes().take_while(|&b| b == b'0').count() + 1);
+                    }
                 }
+                let sent = format!("{BASE}{}", "0".repeat(pad));
                 tagged_messages[head.len()] = last.clone();
                 tag_final_message(&mut tagged_messages[head.len()], &format!("{sent}{marker}"))?;
                 let probe = render(&tagged_messages, params)
                     .inspect_err(|e| tracing::debug!(%e, "continuation probe failed"));
-                if !probe
-                    .is_ok_and(|p| probe_relocated(&rendered, &p, text, (&marker, &sent), marked))
-                {
+                let ok = probe
+                    .is_ok_and(|p| probe_relocated(&rendered, &p, text, (&marker, &sent), marked));
+                if !ok {
                     return Err(err);
                 }
                 // `probe_relocated` already verified the final text precedes the relocated marker.

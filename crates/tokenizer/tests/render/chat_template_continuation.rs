@@ -235,8 +235,27 @@ mod tests {
             "m.content[:(m.content | length) - (tag | length)]",
             "m.content.split('CONTINUE_FINAL_MESSAGE_TAG')[0]",
         );
-        for text in ["Checking now.", "Checking z9k7x4q2."] {
-            let msgs = chat(json!({"content": text, "tool_calls": [call.clone()]}));
+        let sentinel_call = json!({"id": "c1", "type": "function",
+            "function": {"name": "91730462", "arguments": {}}});
+        for (user, text, tc, name) in [
+            ("Hi".to_string(), "Checking now.", &call, "get_weather"),
+            (
+                "Hi".to_string(),
+                "Checking now.",
+                &sentinel_call,
+                "91730462",
+            ),
+            (
+                format!("91730462{}", "0".repeat(50_000)),
+                "Checking now.",
+                &call,
+                "get_weather",
+            ),
+        ] {
+            let msgs = vec![
+                json!({"role": "user", "content": user}),
+                json!({"role": "assistant", "content": text, "tool_calls": [tc.clone()]}),
+            ];
             let (prompt, continued) = ChatTemplateState::new(Some(split_at_tag.clone()))
                 .unwrap()
                 .apply_with_continuation(
@@ -250,7 +269,7 @@ mod tests {
             assert!(continued, "split template fell back: {prompt}");
             assert_eq!(
                 prompt,
-                format!("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{text}<|call|>get_weather<|/call|>")
+                format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n{text}<|call|>{name}<|/call|>")
             );
         }
 
@@ -266,6 +285,23 @@ mod tests {
             "m.content[:(m.content | length) - (tag | length)]",
             "m.content[:(m.content | length) - (tag | length)] | upper",
         );
+        for text in ["OK", "42"] {
+            let (prompt, continued) = ChatTemplateState::new(Some(uppercased.clone()))
+                .unwrap()
+                .apply_with_continuation(
+                    &chat(json!({"content": text, "tool_calls": [call.clone()]})),
+                    ChatTemplateParams {
+                        continue_final_message: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert!(continued, "unchanged-case prompt fell back: {prompt}");
+            assert_eq!(
+                prompt,
+                format!("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n{text}<|call|>get_weather<|/call|>")
+            );
+        }
         let escaped = RELOCATED_CALLS.replace(
             "m.content[:(m.content | length) - (tag | length)]",
             "m.content[:(m.content | length) - (tag | length)] | replace('<', '&lt;')",
