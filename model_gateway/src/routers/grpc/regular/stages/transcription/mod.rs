@@ -34,16 +34,13 @@ pub(crate) fn resolve_family(
     worker_registry: &WorkerRegistry,
     model_id: &str,
 ) -> Option<&'static dyn TranscriptionFamily> {
-    let canonical = worker_registry.resolve_model_alias(model_id);
-    let id = canonical.as_deref().unwrap_or(model_id);
-    if let Some(family) = FAMILIES.iter().copied().find(|f| f.is_identifier(id)) {
-        return Some(family);
-    }
-    let workers = worker_registry.get_by_model(id);
     FAMILIES.iter().copied().find(|family| {
-        workers.iter().any(|worker| {
+        if family.is_identifier(model_id) {
+            return true;
+        }
+        worker_registry.get_by_model(model_id).iter().any(|worker| {
             let metadata = worker.metadata();
-            (metadata.spec.models.all().len() <= 1 && family.is_identifier(metadata.model_id()))
+            family.is_identifier(metadata.model_id())
                 || metadata.spec.labels.iter().any(|(key, value)| {
                     MODEL_IDENTITY_LABEL_KEYS.contains(&key.as_str()) && family.is_identifier(value)
                 })
