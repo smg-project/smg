@@ -42,8 +42,8 @@ pub fn registered_in<D: WorkflowData>(state: &WorkflowState<D>) -> bool {
 }
 
 /// Read from the registry, not from the step state, which a cancellation written while the step ran
-/// may not record as succeeded. Acquired ids stay unguarded by revision so same-id rebuilds still
-/// leave while workers claimed under fresh ids stay.
+/// may not record as succeeded. Recorded ids are pinned at `None` (matching same-id rebuilds, not
+/// fresh ids); runs without recorded ids fall back to pointer matches pinned at their revision.
 pub fn registered_entries<D: WorkerRegistrationData>(
     registry: &WorkerRegistry,
     state: &WorkflowState<D>,
