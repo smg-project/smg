@@ -5638,6 +5638,8 @@ pub(crate) fn continue_final_message(
                 if !rendered.contains(marker.trim_end()) {
                     return Err(err);
                 }
+                // Case filters leave digits alone, and digits never spell the marker, so a
+                // template that splits at the marker keeps the sentinel.
                 const BASE: &str = "91730462";
                 let mut pad = 0;
                 for s in [rendered.as_str(), text] {
