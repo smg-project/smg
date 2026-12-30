@@ -45,6 +45,10 @@ name = "forced"
 harness = false
 
 [[bench]]
+name = "quoting"
+harness = false
+
+[[bench]]
 name = "stops"
 harness = false
 

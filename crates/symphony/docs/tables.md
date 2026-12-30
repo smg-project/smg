@@ -118,6 +118,10 @@ What this table says beyond the Qwen ones:
   prose after the block stays prose.
 - **A calls block ends the thought** (`reasoning + calls_open = calls`), as the design's table
   and SMG's V4.1 reasoning parser have it; the recorded outputs close the thought first.
+- **A tag the model quotes is text.** The model writes `<think>`, `</think>` and `｜DSML｜` each as
+  one token (`TAG_TOKENS`) and spells them in several when it writes about them. The gateway marks
+  the spelled ones before the engine reads them (`quoted`). Under a grammar it does so for the
+  thought's two alone, and only where every worker says its grammar starts after the thought.
 - **The prompt opens the thought.** The template ends the generation prompt with `<think>`, and
   an empty thought writes `</think>` at once, so most recorded outputs start with
   `</think>\n\n`; the engine's prompt replay puts the output inside the thought first. The

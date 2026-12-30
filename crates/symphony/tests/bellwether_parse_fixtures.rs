@@ -20,12 +20,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{bytes_of, chunkings, prompt, replay, replay_after};
+use common::{bytes_of, chunkings, prompt, quoting::quoting, replay, replay_after};
 use openai_protocol::common::Tool;
 use serde::Deserialize;
 use symphony::{
     adapt,
-    formats::{for_model, groups, table_for, Table},
+    formats::{deepseek_v4_1::TAG_TOKENS, for_model, groups, table_for, Table},
     grammar::Options,
     shape::CallLayout,
     Bound, CallId, Declared, DropReason, Engine, EngineFinish, Event, Events, Format, Grammar,
@@ -2256,6 +2256,16 @@ fn replay_model(root: &std::path::Path, slug: &str, prompt: GenerationPrompt) ->
     let model = model_of(slug);
     let table = table_for(&model).unwrap_or_else(|| panic!("{slug}: not in the registry"));
     let format = for_model(&model).unwrap_or_else(|| panic!("{slug}: not in the registry"));
+    if table == Table::DeepSeekV4_1 {
+        for fixture in &fixtures {
+            let pieces = fixture.output_pieces.iter().flatten();
+            let pieces: Vec<&str> = pieces.map(String::as_str).collect();
+            let (by_token, ..) = quoting(TAG_TOKENS, &pieces, |_| true);
+            let same = pieces.is_empty() || by_token == *fixture.reference.text;
+            let why = "quotes a tag, so its replay must read it by token";
+            assert!(same, "{}: {why}: {by_token:?}", fixture.id);
+        }
+    }
     let known_differences = table.known_differences(recorded, prompt);
     let allowed = table.allowances(recorded, prompt);
     let Parity {

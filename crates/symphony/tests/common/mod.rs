@@ -1,3 +1,5 @@
+pub mod quoting;
+
 use std::path::PathBuf;
 
 use symphony::{EngineFinish, Event, Events, Input, ParseError, Parser};

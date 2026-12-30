@@ -3,7 +3,13 @@
 
 use std::sync::Arc;
 
-use ::symphony::formats::{json::required_calls_schema, table_for, table_for_card, Table};
+use ::symphony::{
+    formats::{
+        deepseek_v4_1::TAG_TOKENS, json::required_calls_schema, table_for, table_for_card, Table,
+    },
+    grammar::GrammarStart,
+    quoted::Quoted,
+};
 use axum::response::Response;
 use llm_tokenizer::traits::Tokenizer;
 use openai_protocol::{
@@ -20,9 +26,12 @@ use crate::routers::{
     grpc::{
         common::stages::helpers::TagForStart,
         context::{RequestContext, SharedComponents},
-        regular::symphony::{
-            self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
-            ToolConstraint,
+        regular::{
+            stages::chat::own_format_constrains,
+            symphony::{
+                self, Asks, Assignment, AutoRequest, PreparedConstraint, PromptReplay, Reading,
+                ToolConstraint,
+            },
         },
         utils::{self, CallTurns, ForcedCalls, Names},
     },
@@ -401,15 +410,29 @@ pub(crate) fn decide(
         None => symphony::reading(&names, model, &ctx.components.templates)
             .map_err(|why| error::bad_request("invalid_parser_configuration", why))?,
     };
-    let assignment = symphony::assign_for(read, asks, untabled, processed_text, provider, || {
-        together(ctx, model, |labels| labels.grammar_start)
-    });
+    let start = || together(ctx, model, |labels| labels.grammar_start);
+    let mut assignment =
+        symphony::assign_for(read, asks, untabled, processed_text, provider, start);
     let marked_by_the_model = !assignment.format.engine_stops().is_empty()
         && symphony::marked_by_the_model(&names, model);
     let tool_constraints = tabled.or_else(|| {
         asks.untabled_answer_schema(declared)
             .map(|schema| ToolConstraint::JsonSchema(schema.to_string()).to_tuple())
     });
+    if assignment.format.name() == Table::DeepSeekV4_1.name() {
+        // A grammar may write a tag in ordinary tokens; one that starts after the thought, a call's.
+        let held = tool_constraints.is_some()
+            || matches!(asks, Asks::Chat(request) if own_format_constrains(request));
+        let tags = match held.then(start) {
+            None => Some(TAG_TOKENS),
+            Some(GrammarStart::AfterReasoning) => Some(&TAG_TOKENS[..2]),
+            Some(_) => None,
+        };
+        let tokenizer = ctx.tokenizer_arc();
+        let token = |tag: &&'static str| Some((tokenizer.as_ref()?.token_to_id(tag)?, *tag));
+        let tokens = tags.and_then(|tags| tags.iter().map(token).collect());
+        assignment.quoted = tokens.map(Quoted::new);
+    }
     Ok(Decided {
         table_tag: decided.table_tag,
         tool_constraints,
@@ -2270,6 +2293,41 @@ mod tests {
                 calls.kept().is_empty(),
                 "{request}: no tag of the table to keep"
             );
+        }
+    }
+
+    #[test]
+    fn deepseek_v4_1s_tags_are_told_by_their_tokens_and_under_a_grammar_only_a_thoughts() {
+        const V4_1: &str = "deepseek-ai/DeepSeek-V4.1-Flash";
+        const AFTER: &str = "after_reasoning";
+        for (model, vocabulary, response_format, held, start, told) in [
+            (V4_1, TAG_TOKENS, "text", false, "first_token", 3),
+            (V4_1, &TAG_TOKENS[..2], "text", false, AFTER, 0),
+            (V4_1, TAG_TOKENS, "json_object", false, AFTER, 2),
+            (V4_1, TAG_TOKENS, "json_object", false, "first_token", 0),
+            (V4_1, TAG_TOKENS, "text", true, AFTER, 2),
+            (V4_1, TAG_TOKENS, "text", true, "", 0),
+            ("moonshotai/Kimi-K3", TAG_TOKENS, "text", false, AFTER, 0),
+        ] {
+            let format = json!({"type": response_format});
+            let body = json!({"model": model, "messages": [], "response_format": format});
+            let chat: Arc<ChatCompletionRequest> =
+                Arc::new(serde_json::from_value(body).expect("chat request"));
+            let workers = pool_of(ModelCard::new(model), &[(WorkerGrammarStart::LABEL, start)]);
+            let mut ctx = RequestContext::for_chat(Arc::clone(&chat), None, model.into(), workers);
+            let tokenizer = hiding(vocabulary);
+            ctx.state.tokenizer = Some(Arc::clone(&tokenizer));
+            let prepared = held.then(|| ToolConstraint::StructuralTag("{}".to_string()));
+            let asks = Asks::Chat(&chat);
+            let decided = decide(&mut ctx, asks, &[], "<think>", Ok(prepared.into()), |_| {
+                panic!("the policy is requested: no auto tag")
+            })
+            .map_err(|response| response.status())
+            .expect("nothing refused");
+            let quoted = decided.assignment.quoted.unwrap_or_default();
+            let is_told = |tag: &&str| quoted.token(tokenizer.token_to_id(tag)?);
+            let count = TAG_TOKENS.iter().filter_map(is_told).count();
+            assert_eq!(count, told, "{model} {response_format} {held} {start:?}");
         }
     }
 }

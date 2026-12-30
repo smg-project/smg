@@ -177,7 +177,7 @@ fn text_event_like<'d>(like: &Event<'_>, text: Cow<'d, str>) -> Event<'d> {
     }
 }
 
-fn event_text<'e, 'd>(event: &'e mut Event<'d>) -> Option<&'e mut Text<'d>> {
+pub(crate) fn event_text<'e, 'd>(event: &'e mut Event<'d>) -> Option<&'e mut Text<'d>> {
     match event {
         Event::Content(text) | Event::Reasoning(text) => Some(text),
         Event::Dropped { text, .. } | Event::Malformed { text, .. } => Some(text),

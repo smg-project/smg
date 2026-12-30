@@ -80,6 +80,7 @@ fn read_pieces(
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -186,6 +187,7 @@ fn a_thought_ahead_of_a_json_answer_is_content_on_a_prompt_that_closed_the_thoug
                 opener: None,
                 forced_ids: None,
                 json_answer,
+                quoted: None,
                 span: Span::none(),
                 marked: Some(Arc::default()),
             };
@@ -1743,10 +1745,18 @@ fn read_stopping(
         ProviderProfile::for_model(&forced.model),
         || start,
     );
-    let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+    read_steps(&assignment, Arc::new(Refusing::default()), stops, steps)
+}
+
+fn read_steps(
+    assignment: &Assignment,
+    tokenizer: Arc<dyn Tokenizer>,
+    stops: llm_tokenizer::StopSequenceConfig,
+    steps: &[&[u32]],
+) -> (Vec<bool>, Vec<Event<'static>>) {
     let mut decoder = StopSequenceDecoder::new(tokenizer, stops, false);
     let mut replayed = Events::new();
-    let mut reader = Reader::new(&assignment, tools().into(), &mut replayed).expect("a reader");
+    let mut reader = Reader::new(assignment, tools().into(), &mut replayed).expect("a reader");
     let mut events = replayed.into_owned().drain();
     let mut stopped = Vec::new();
     for tokens in steps {
@@ -2239,6 +2249,7 @@ fn a_json_answers_quoted_marker_spelling_is_the_answers_text_under_the_assignmen
             opener: None,
             forced_ids: None,
             json_answer,
+            quoted: None,
             span: Span::none(),
             marked: Some(Arc::default()),
         };
@@ -2276,6 +2287,7 @@ fn a_reader_gives_a_json_answer_bare_when_the_model_said_its_kind_again() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2349,6 +2361,7 @@ fn a_string_value_a_calls_closing_marker_finds_open_is_delivered_whole_under_too
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2412,6 +2425,7 @@ fn a_reader_ends_once() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2549,6 +2563,7 @@ fn a_token_the_decoder_refuses_fails_the_output_and_counts_it_once() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2648,6 +2663,7 @@ fn a_reader_limited_to_one_call_drops_the_calls_after_the_first() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2681,6 +2697,7 @@ fn the_tally_counts_the_bytes_a_later_step_merged_into_an_earlier_event() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2733,6 +2750,7 @@ fn a_bare_answer_the_json_table_reads_as_a_call_comes_back_as_its_text() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2769,6 +2787,7 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -2824,6 +2843,7 @@ fn a_call_the_request_forbade_is_dropped_whole_and_counted() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
         ..assignment
@@ -2898,6 +2918,7 @@ fn read_scraped(format: Format, prompt: &str, output: &str) -> (Vec<Event<'stati
             opener: None,
             forced_ids: None,
             json_answer: false,
+            quoted: None,
             span: Span::none(),
             marked: Some(Arc::default()),
         };
@@ -3091,6 +3112,7 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         opener: None,
         forced_ids: None,
         json_answer: false,
+        quoted: None,
         span: Span::none(),
         marked: Some(Arc::default()),
     };
@@ -3181,4 +3203,48 @@ async fn a_whole_output_read_in_chunks_reads_as_the_one_read_in_one_piece() {
         turns.load(Ordering::Relaxed) > 0,
         "the read of a long output held the thread to its end"
     );
+}
+
+#[test]
+fn a_tag_deepseek_v4_1_quotes_is_text_and_the_tag_it_writes_is_not() {
+    let words = [("say </think>", 101), ("so", 102)];
+    let read = |quoted, stop| {
+        let assignment = Assignment {
+            format: Table::DeepSeekV4_1.shared(),
+            prompt: "<｜Assistant｜><think>".to_string(),
+            quoted,
+            ..Assignment::plain()
+        };
+        let tokenizer = Arc::new(marker_tokenizer().with_tokens(&words));
+        let stops = llm_tokenizer::StopSequenceConfig::default().with_stop_sequence(stop);
+        let (_, events) = read_steps(&assignment, tokenizer, stops, &[&[101], &[4, 101, 102]]);
+        [thought_of(&events), content_of(&events)].map(|said| said.trim().to_string())
+    };
+    // The second stop has the decoder hold each tag back until the token after it.
+    for stop in ["none", "</think> stop"] {
+        let by_token = ["say </think>", "say </think> so"];
+        let tokens = vec![(4, "</think>"), (100, "｜DSML｜")];
+        assert_eq!(read(Some(Quoted::new(tokens)), stop), by_token, "{stop:?}");
+        assert_eq!(read(None, stop)[0], "say", "{stop:?}");
+    }
+    let tokens = vec![(4, "</think>")];
+    assert_eq!(read(Some(Quoted::new(tokens)), "so")[1], "say </think>");
+}
+
+#[test]
+fn a_mark_the_model_writes_is_gone_before_a_whole_replys_tail_joins_its_event() {
+    let assignment = Assignment {
+        format: Table::DeepSeekV4_1.shared(),
+        prompt: "<｜Assistant｜><think>".to_string(),
+        quoted: Some(Quoted::new(vec![(4, "</think>")])),
+        ..Assignment::plain()
+    };
+    let (mut text, mut held, mut events) = (Delta::default(), Delta::default(), Events::new());
+    let mut reader = Reader::new(&assignment, tools().into(), &mut events).expect("a reader");
+    let marks = "\u{FDD0}".repeat(3);
+    reader.tail(marks, &mut text, &mut events).expect("read");
+    assert_eq!(thought_of(events.as_slice()), "");
+    let quote = "</think>".to_string();
+    reader.tail(quote, &mut held, &mut events).expect("read");
+    assert_eq!(thought_of(events.as_slice()), "</think>");
 }

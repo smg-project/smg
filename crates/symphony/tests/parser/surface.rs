@@ -14,9 +14,9 @@ use symphony::{
 
 const ROOT: &str = include_str!("../../src/lib.rs");
 
-const MODULES: [&str; 13] = [
+const MODULES: [&str; 14] = [
     "adapt", "declared", "engine", "event", "format", "formats", "gemma", "grammar", "input",
-    "json", "parser", "shape", "tagged",
+    "json", "parser", "quoted", "shape", "tagged",
 ];
 
 const RE_EXPORTS: [(&str, &[&str]); 9] = [

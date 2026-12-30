@@ -374,7 +374,7 @@ fn skips_special_tokens(
 }
 
 /// A `text` format constrains nothing, as request building reads it (`response_format_constraint`).
-fn own_format_constrains(request: &ChatCompletionRequest) -> bool {
+pub(crate) fn own_format_constrains(request: &ChatCompletionRequest) -> bool {
     !matches!(request.response_format, None | Some(ResponseFormat::Text))
         || request.regex.is_some()
         || request.ebnf.is_some()
