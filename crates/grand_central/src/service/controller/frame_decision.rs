@@ -24,6 +24,8 @@ use super::{
     },
     wire::{spent_keys, Checked, FrameLists, ItemsPlaced, Lists},
 };
+#[cfg(debug_assertions)]
+use crate::policies::round_robin::RoundRobin;
 use crate::{
     document::{spec::AppliedSpec, KeySources},
     engine::{
@@ -46,7 +48,7 @@ use crate::{
         },
         EncodeLists, LentList, PairLists,
     },
-    policies::{consistent_hashing::LentRing, round_robin::RoundRobin},
+    policies::consistent_hashing::LentRing,
     stages::lifecycle::Lifecycle,
     store::{
         memory::HeldPair,

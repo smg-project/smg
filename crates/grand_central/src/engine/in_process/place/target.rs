@@ -2,6 +2,8 @@
 //! from 0, in the lent list's order, the workers that meet its hard demands, are available, and the
 //! route's rule takes.
 
+#[cfg(feature = "controller")]
+use std::thread::LocalKey;
 use std::{cell::Cell, convert::Infallible, iter, slice, sync::Arc};
 
 use smg_worker::identity::basic::Worker;
@@ -183,6 +185,32 @@ pub(crate) fn reached(
     reached.map_or(Reached::NoWorker, Reached::Place)
 }
 
+#[cfg(feature = "controller")]
+thread_local! {
+    static STANDING_SCRATCH_A: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+    static STANDING_SCRATCH_B: Cell<Vec<u32>> = const { Cell::new(Vec::new()) };
+}
+
+#[cfg(feature = "controller")]
+struct ScratchBuf(&'static LocalKey<Cell<Vec<u32>>>, Vec<u32>);
+
+#[cfg(feature = "controller")]
+impl ScratchBuf {
+    fn take(slot: &'static LocalKey<Cell<Vec<u32>>>) -> Self {
+        let mut buf = slot.take();
+        buf.clear();
+        Self(slot, buf)
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        self.1.clear();
+        self.0.set(std::mem::take(&mut self.1));
+    }
+}
+
 #[cfg(all(test, feature = "controller"))]
 thread_local! {
     pub(crate) static STANDING_ENGINE_READS: Cell<u32> = const { Cell::new(0) };
@@ -304,7 +332,8 @@ pub(crate) fn reached_standing_with_hint(
 
     // Whole-pool indexed resolution for any stalled-mask length without scanning the pool.
     let Some(places) = valid else {
-        let mut stalled_in_engines = Vec::new();
+        let mut stalled_in_engines_buf = ScratchBuf::take(&STANDING_SCRATCH_A);
+        let stalled_in_engines = &mut stalled_in_engines_buf.1;
         if !stalled_valid.is_empty() {
             let mut prev_e = None;
             for &engine in hard.engines {
@@ -324,7 +353,8 @@ pub(crate) fn reached_standing_with_hint(
             }
             stalled_in_engines.sort_unstable();
         }
-        let mut extra_places = Vec::new();
+        let mut extra_places_buf = ScratchBuf::take(&STANDING_SCRATCH_B);
+        let extra_places = &mut extra_places_buf.1;
         let mut prev_p = None;
         for &place in hard.places {
             if (place as usize) >= len {
@@ -378,7 +408,8 @@ pub(crate) fn reached_standing_with_hint(
 
     // Projected indexed resolution: map excluded engines and places into projected slots via
     // snapshot indexes, omitting off-projection engines with zero pool or engine_of scans.
-    let mut excluded_slots = Vec::new();
+    let mut excluded_slots_buf = ScratchBuf::take(&STANDING_SCRATCH_A);
+    let excluded_slots = &mut excluded_slots_buf.1;
     let mut prev_e = None;
     for &engine in hard.engines {
         if prev_e == Some(engine) {
@@ -419,7 +450,7 @@ pub(crate) fn reached_standing_with_hint(
         let Some(mut target) = number.map(|n| n as usize).filter(|&n| n < eligible_total) else {
             return Reached::NoWorker;
         };
-        for &slot in &excluded_slots {
+        for &slot in excluded_slots.iter() {
             if (slot as usize) <= target {
                 target += 1;
             } else {
@@ -430,8 +461,9 @@ pub(crate) fn reached_standing_with_hint(
     }
 
     if stalled_in_counted {
-        let mut overlap_slots = Vec::new();
-        for &slot in &excluded_slots {
+        let mut overlap_slots_buf = ScratchBuf::take(&STANDING_SCRATCH_B);
+        let overlap_slots = &mut overlap_slots_buf.1;
+        for &slot in excluded_slots.iter() {
             if stalled_valid.binary_search(&places[slot as usize]).is_ok() {
                 overlap_slots.push(slot);
             }

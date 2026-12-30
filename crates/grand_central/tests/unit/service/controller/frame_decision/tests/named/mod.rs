@@ -845,6 +845,11 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
     }
 
     // Multi-rank DP pools: binary-search and fallback paths must match `reached` without expanding ranks.
+    use std::cell::Cell;
+
+    use crate::engine::in_process::named_worker::{
+        reached_standing_with_hint, Reached, STANDING_ENGINE_READS,
+    };
     for dp_size in [4usize, 32] {
         let mut dp_workers: Vec<Arc<dyn Worker>> = Vec::new();
         for group in 0..3usize {
@@ -864,11 +869,12 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
         let every_even: Vec<u32> = (0..dp_workers.len() as u32).step_by(2).collect();
         let large_stalled: Vec<u32> = (0..dp_workers.len() as u32).step_by(2).collect();
         type Case<'a> = (Option<&'a [u32]>, &'a [u32], &'a [u32], &'a [u32]);
-        let cases: [Case<'_>; 6] = [
+        let cases: [Case<'_>; 7] = [
             (None, &[], &[], &[]),
             (None, &large_stalled, &[1], &[]),
             (None, &[], &[], &[0]),
             (None, &[0, dp_size as u32], &[dp_size as u32 + 1], &[0, 2]),
+            (Some(&every_even), &[], &[4], &[1]),
             (Some(&every_even), &[0, 2], &[4], &[1]),
             (None, &large_stalled, &[1], &[0]),
         ];
@@ -878,6 +884,8 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
                 engines,
                 ..HardExclusions::default()
             };
+            let all_stalled_in_counted =
+                counted.is_some_and(|p| stalled.iter().all(|s| p.binary_search(s).is_ok()));
             for number in [None, Some(0), Some(1), Some(dp_size as u32), Some(10_000)] {
                 let expected = {
                     let mut may = counted.map(|p| p.iter().copied().peekable());
@@ -896,16 +904,26 @@ fn reached_standing_matches_reached_for_single_and_dp_pools() {
                     counted.is_some(),
                     stalled.len(),
                 );
+                if all_stalled_in_counted {
+                    let got_hint = reached_standing_with_hint(
+                        &dp_records,
+                        counted,
+                        number,
+                        stalled,
+                        Some(&hard),
+                        true,
+                    );
+                    assert_eq!(
+                        got_hint, expected,
+                        "hint=true dp_size={dp_size} stalled_len={} places={places:?} engines={engines:?} number={number:?}",
+                        stalled.len(),
+                    );
+                }
             }
         }
     }
 
     // Bounded metadata reads as pool grows: >32 stalls and projected off-projection engine exclusions.
-    use std::cell::Cell;
-
-    use crate::engine::in_process::named_worker::{
-        reached_standing_with_hint, Reached, STANDING_ENGINE_READS,
-    };
     for size in [64usize, 256, 1024] {
         let mut fleet: Vec<Arc<dyn Worker>> = Vec::with_capacity(size);
         for i in 0..size {

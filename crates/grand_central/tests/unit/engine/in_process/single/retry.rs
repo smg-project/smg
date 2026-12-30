@@ -693,7 +693,8 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
 
     // Precomputed StalledMask must share the exact same retry cursor as an uncached stalled slice.
     {
-        let engine = preset("round_robin");
+        let engine_mixed = preset("round_robin");
+        let engine_base = preset("round_robin");
         let list = pool(16);
         let mut fact = FixedFacts::default();
         fact.demands.support.native_realtime = true;
@@ -701,24 +702,24 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
             PublishedList::stating(Arc::clone(&list), vec![fact; list.len()].into_boxed_slice());
         // Row 0 tried; rows 1..12 and 14..16 stalled so only rows 12 and 13 remain eligible.
         let stalled: Vec<u32> = (1..12).chain(14..16).collect();
-        let mask = engine
+        let mask_mixed = engine_mixed
             .stalled_mask(members.lent(), &stalled)
             .expect("mask builds");
         let tried = [worker_id(list[0].as_ref())];
-        let pick_pos = |use_mask: bool| {
+        let pick_pos = |engine: &InProcess, mask: Option<&StalledMask>| {
             let mut req = request();
             req.facts.attempt = 1;
             req.facts.tried = &tried;
-            req.constraints.stalled = if use_mask { mask.stalled() } else { &stalled };
+            req.constraints.stalled = mask.map_or(stalled.as_slice(), StalledMask::stalled);
             req.constraints.demands = Demands {
                 native_realtime: true,
                 ..Demands::default()
             };
-            let decided = if use_mask {
+            let decided = if let Some(mask) = mask {
                 let asks = MaskedAsks {
                     request: req,
                     members: &members,
-                    mask: &mask,
+                    mask,
                 };
                 engine.decide_under(GatewayId::LOCAL, &asks, Instant::now())
             } else {
@@ -738,30 +739,42 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
                 .expect("target")
                 .position
         };
-        let first = pick_pos(false);
-        let second = pick_pos(true);
-        assert!(
-            (first == 12 && second == 13) || (first == 13 && second == 12),
-            "uncached and StalledMask retries must share one cursor and alternate: got ({first}, {second})"
+        let mixed_seq = [
+            pick_pos(&engine_mixed, None),
+            pick_pos(&engine_mixed, Some(&mask_mixed)),
+            pick_pos(&engine_mixed, None),
+        ];
+        let base_seq = [
+            pick_pos(&engine_base, None),
+            pick_pos(&engine_base, None),
+            pick_pos(&engine_base, None),
+        ];
+        assert_eq!(
+            mixed_seq, base_seq,
+            "uncached and StalledMask retries must advance one shared cursor identically"
         );
+        assert!(mixed_seq[0] != mixed_seq[1] && (mixed_seq[0] == 12 || mixed_seq[0] == 13));
+
         // Empty-after-exclusion stalled mask must also match an empty stalled slice.
-        let tried_only = engine
+        let engine_mixed = preset("round_robin");
+        let engine_base = preset("round_robin");
+        let tried_only = engine_mixed
             .stalled_mask(members.lent(), &[0])
             .expect("single-row mask");
-        let pick_empty_equiv = |stalled_slice: &[u32], use_mask: bool| {
+        let pick_empty_equiv = |engine: &InProcess, mask: Option<&StalledMask>| {
             let mut req = request();
             req.facts.attempt = 1;
             req.facts.tried = &tried;
-            req.constraints.stalled = stalled_slice;
+            req.constraints.stalled = mask.map_or(&[][..], StalledMask::stalled);
             req.constraints.demands = Demands {
                 native_realtime: true,
                 ..Demands::default()
             };
-            let decided = if use_mask {
+            let decided = if let Some(mask) = mask {
                 let asks = MaskedAsks {
                     request: req,
                     members: &members,
-                    mask: &tried_only,
+                    mask,
                 };
                 engine.decide_under(GatewayId::LOCAL, &asks, Instant::now())
             } else {
@@ -781,17 +794,27 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
                 .expect("target")
                 .position
         };
-        let a = pick_empty_equiv(&[], false);
-        let b = pick_empty_equiv(tried_only.stalled(), true);
-        assert_ne!(
-            a, b,
+        let mixed_empty = [
+            pick_empty_equiv(&engine_mixed, None),
+            pick_empty_equiv(&engine_mixed, Some(&tried_only)),
+            pick_empty_equiv(&engine_mixed, None),
+        ];
+        let base_empty = [
+            pick_empty_equiv(&engine_base, None),
+            pick_empty_equiv(&engine_base, None),
+            pick_empty_equiv(&engine_base, None),
+        ];
+        assert_eq!(
+            mixed_empty, base_empty,
             "all-excluded StalledMask must share cursor with empty stalled slice"
         );
+        assert_ne!(mixed_empty[0], mixed_empty[1]);
     }
 
     // Cached vetoes outside a demand-narrowed projection must not split the retry rotation.
     {
-        let engine = preset("round_robin");
+        let engine_mixed = preset("round_robin");
+        let engine_base = preset("round_robin");
         let list = pool(16);
         let mut facts = vec![FixedFacts::default(); 16];
         for (i, fact) in facts.iter_mut().enumerate() {
@@ -799,12 +822,17 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
             fact.vision = i < 4;
         }
         let members = PublishedList::stating(Arc::clone(&list), facts.into_boxed_slice());
-        let mask_in = engine.stalled_mask(members.lent(), &[2]).expect("mask_in");
-        let mask_extra = engine
+        let mask_in_m = engine_mixed
+            .stalled_mask(members.lent(), &[2])
+            .expect("mask_in");
+        let mask_extra_m = engine_mixed
             .stalled_mask(members.lent(), &[2, 4])
             .expect("mask_extra");
+        let mask_in_b = engine_base
+            .stalled_mask(members.lent(), &[2])
+            .expect("mask_in");
         let tried = [worker_id(list[0].as_ref())];
-        let pick_with = |mask: &StalledMask| {
+        let pick_with = |engine: &InProcess, mask: &StalledMask| {
             let mut req = request();
             req.facts.attempt = 1;
             req.facts.tried = &tried;
@@ -833,17 +861,27 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
                 .expect("target")
                 .position
         };
-        let p1 = pick_with(&mask_in);
-        let p2 = pick_with(&mask_extra);
-        assert!(
-            (p1 == 1 && p2 == 3) || (p1 == 3 && p2 == 1),
-            "off-projection veto in StalledMask must not split cursor: got ({p1}, {p2})"
+        let mixed_seq = [
+            pick_with(&engine_mixed, &mask_in_m),
+            pick_with(&engine_mixed, &mask_extra_m),
+            pick_with(&engine_mixed, &mask_in_m),
+        ];
+        let base_seq = [
+            pick_with(&engine_base, &mask_in_b),
+            pick_with(&engine_base, &mask_in_b),
+            pick_with(&engine_base, &mask_in_b),
+        ];
+        assert_eq!(
+            mixed_seq, base_seq,
+            "off-projection veto in StalledMask must not split projected cursor"
         );
+        assert!(mixed_seq[0] != mixed_seq[1] && (mixed_seq[0] == 1 || mixed_seq[0] == 3));
     }
 
     // Excluded engine with no projected ranks must not alter the projected retry cursor.
     {
-        let engine = preset("round_robin");
+        let engine_mixed = preset("round_robin");
+        let engine_base = preset("round_robin");
         let list = pool(16);
         let mut facts = vec![FixedFacts::default(); 16];
         for (i, fact) in facts.iter_mut().enumerate() {
@@ -853,7 +891,7 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
         let members = PublishedList::stating(Arc::clone(&list), facts.into_boxed_slice());
         let tried = [worker_id(list[0].as_ref())];
         let off_engine = [worker_id(list[4].as_ref())];
-        let pick_projected = |tried_engines: &[WorkerId]| {
+        let pick_projected = |engine: &InProcess, tried_engines: &[WorkerId]| {
             let own = engine.loaded();
             let pool_members = own.members_of(members.lent());
             let mut place_req = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
@@ -864,7 +902,7 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
                 vision: true,
                 ..Demands::default()
             };
-            let made = Made::new(&engine, &place_req, &[]);
+            let made = Made::new(engine, &place_req, &[]);
             let mut req = made.make(&own.document.spec);
             req.facts.attempt = 1;
             let decision = decide_lent(
@@ -886,12 +924,21 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
                 .expect("target")
                 .position
         };
-        let r1 = pick_projected(&[]);
-        let r2 = pick_projected(&off_engine);
-        assert_ne!(
-            r1, r2,
-            "adding an off-projection excluded engine must advance the same cursor instead of repeating {r1}"
+        let mixed_seq = [
+            pick_projected(&engine_mixed, &[]),
+            pick_projected(&engine_mixed, &off_engine),
+            pick_projected(&engine_mixed, &[]),
+        ];
+        let base_seq = [
+            pick_projected(&engine_base, &[]),
+            pick_projected(&engine_base, &[]),
+            pick_projected(&engine_base, &[]),
+        ];
+        assert_eq!(
+            mixed_seq, base_seq,
+            "adding an off-projection excluded engine must advance the exact same cursor"
         );
-        assert!(r1 < 4 && r2 < 4 && r1 != 0 && r2 != 0);
+        assert_ne!(mixed_seq[0], mixed_seq[1]);
+        assert!(mixed_seq.iter().all(|&p| p > 0 && p < 4));
     }
 }

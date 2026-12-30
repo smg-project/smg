@@ -19,7 +19,7 @@ use crate::{
         decision::{Decision, Shed, ShedReason, Trace, MAX_TARGETS, NO_STAGE, SUBSET_HINT, WIRES},
         decision_engine::{AlonePick, DecideOutcome, Leased, Plain, Request, RequestMaker},
         demands::UnmetDemand,
-        framework::{undecided, AloneAsks, Engine, PoolWord, RowTest},
+        framework::{undecided, AloneAsks, Engine, HardRetryNeeds, PoolWord, RowTest},
         lease_events,
         records::{self, DecisionClock, HeldPlaces, PoolRecords},
         sticky_sessions::SessionVerdict,
@@ -791,10 +791,23 @@ fn decide_lent_hard(
         || !engines.is_empty()
         || !request.facts.tried.is_empty()
         || !tried_engines.is_empty();
-    let excluded_digest = has_hard.then(|| records.excluded_digest(cx.places, &places, &engines));
+    let retry_needs = if has_hard {
+        let facts = request.facts;
+        own.document.spec.engine().hard_retry_needs_for(
+            facts.model,
+            facts.phase,
+            || facts,
+            |_| facts.held_tokens,
+        )
+    } else {
+        HardRetryNeeds::default()
+    };
+    let excluded_digest = retry_needs
+        .turn_key
+        .then(|| records.excluded_digest(cx.places, &places, &engines));
     // Whole-pool `StalledMask` is bound strictly to `cx.places.is_none()` so vetoes outside a
     // demand-narrowed projection never split the projected retry cursor.
-    let stalled_digest = if !has_hard {
+    let stalled_digest = if !retry_needs.stalled_digest {
         None
     } else if cx.stalled.is_empty() {
         Some(KeyedDigest::of(cx.places, MaskDigest::EMPTY))
