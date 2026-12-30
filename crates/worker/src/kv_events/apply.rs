@@ -1,5 +1,6 @@
 use std::{
     collections::{hash_map::Entry, HashMap},
+    iter::repeat_n,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -68,20 +69,24 @@ pub fn apply_event<I: BlockIndex>(
 
     match data {
         kv_cache_event::Data::Stored(stored) => {
-            match worker_blocks.admit(
+            let placement = worker_blocks.admit(
                 stored.kv_cache_spec_kind.as_deref(),
                 stored.group_idx,
                 tokenful(stored),
                 stored.locality,
                 stored.ownership.as_deref(),
-            ) {
+            );
+            if !worker_blocks.shown.main_shown && placement != Placement::Skip {
+                worker_blocks.note_signal(stored);
+            }
+            match placement {
                 // A kind-less store of a group that is the main signal
                 // is the index's, as its tokenful stores are.
                 Placement::Main | Placement::MainAndGroup(_) => {
                     apply_stored(stored, worker_id, indexer, worker_blocks);
                 }
-                Placement::Group(mask) => {
-                    apply_group_stored(stored, mask, worker_id, indexer, worker_blocks);
+                Placement::Group(group) => {
+                    apply_group_stored(stored, group, worker_id, indexer, worker_blocks);
                 }
                 Placement::Skip => {}
             }
@@ -103,13 +108,14 @@ pub fn apply_event<I: BlockIndex>(
                     }
                     apply_removed(removed, worker_id, indexer, worker_blocks);
                 }
-                Placement::MainAndGroup(mask) => {
+                Placement::MainAndGroup(group) => {
                     worker_blocks.counters.window_only_removals += 1;
-                    apply_removed(removed, worker_id, indexer, worker_blocks);
-                    apply_group_removed(removed, mask, worker_blocks);
+                    let (signal, own) = worker_blocks.split_removal(removed);
+                    apply_removed(&signal, worker_id, indexer, worker_blocks);
+                    apply_group_removed(&own, group, worker_blocks);
                 }
-                Placement::Group(mask) => {
-                    apply_group_removed(removed, mask, worker_blocks);
+                Placement::Group(group) => {
+                    apply_group_removed(removed, group, worker_blocks);
                 }
                 Placement::Skip => {}
             }
@@ -124,14 +130,16 @@ pub fn apply_event<I: BlockIndex>(
     }
 }
 
-/// Stores of cache groups other than main attention come last: the engines publish them ahead of
-/// the main group's store of the same blocks.
+/// Stores of cache groups other than main attention come last, since the engines publish them ahead of
+/// the main group's store of the same blocks. A removal or a clear ends the wait: it takes the copies
+/// stored ahead of it, and none stored later.
 pub fn apply_events<I: BlockIndex>(
     events: &[KvCacheEvent],
     worker_id: u32,
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
 ) {
+    let others = worker_blocks.shown.others();
     let (restarted, hybrid) = worker_blocks.shown.show_batch(events);
     if let Some((group, group_count)) = restarted {
         main_group_shown(worker_id, indexer, worker_blocks, group, group_count);
@@ -148,13 +156,25 @@ pub fn apply_events<I: BlockIndex>(
         }
         worker_blocks.view(indexer, worker_id).created_over(indexed);
     }
+    let promoted = others & !worker_blocks.shown.others();
+    if promoted != 0 {
+        worker_blocks.retire_groups(promoted);
+    }
     let mut deferred = Vec::new();
     for event in events {
-        if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
-            if worker_blocks.shown.is_group_store(stored) {
-                deferred.push(event);
-                continue;
+        match &event.data {
+            Some(kv_cache_event::Data::Stored(stored)) => {
+                if worker_blocks.shown.is_group_store(stored) {
+                    deferred.push(event);
+                    continue;
+                }
             }
+            Some(_) => {
+                for event in deferred.drain(..) {
+                    apply_event(event, worker_id, indexer, worker_blocks);
+                }
+            }
+            None => {}
         }
         apply_event(event, worker_id, indexer, worker_blocks);
     }
@@ -391,7 +411,7 @@ fn note_cap_refusal<H: HeldBlocks>(
 
 fn apply_group_stored<I: BlockIndex>(
     stored: &KvBlocksStored,
-    mask: u16,
+    group: u32,
     worker_id: u32,
     indexer: &I,
     worker_blocks: &mut WorkerIndexState<I::Held>,
@@ -411,15 +431,11 @@ fn apply_group_stored<I: BlockIndex>(
         return;
     }
     let view = worker_blocks.view(indexer, worker_id);
-    let kind = (mask.count_ones() == 1)
-        .then(|| {
-            group_kind(
-                stored.kv_cache_spec_kind.as_deref(),
-                stored.kv_cache_spec_sliding_window,
-            )
-        })
-        .flatten();
-    for group in (0..u16::BITS).filter(|group| mask & (1 << group) != 0) {
+    if group < VIEW_GROUPS {
+        let kind = group_kind(
+            stored.kv_cache_spec_kind.as_deref(),
+            stored.kv_cache_spec_sliding_window,
+        );
         view.learn(group, kind, width as u32);
     }
     let hashes: Vec<SequenceHash> = stored
@@ -427,7 +443,7 @@ fn apply_group_stored<I: BlockIndex>(
         .iter()
         .map(|block| SequenceHash::from(block.block_hash))
         .collect();
-    let (placed, unplaced) = view.stored(mask, &hashes);
+    let (placed, unplaced) = view.group_stored(group, &hashes);
     worker_blocks.counters.group_stores += 1;
     worker_blocks.counters.group_blocks += placed as u64;
     worker_blocks.counters.group_unplaced += unplaced as u64;
@@ -436,7 +452,7 @@ fn apply_group_stored<I: BlockIndex>(
 
 fn apply_group_removed<H: HeldBlocks>(
     removed: &KvBlocksRemoved,
-    mask: u16,
+    group: u32,
     worker_blocks: &mut WorkerIndexState<H>,
 ) {
     if indexed_tier(removed.tier, removed.cache_level).is_none() {
@@ -450,7 +466,7 @@ fn apply_group_removed<H: HeldBlocks>(
             .iter()
             .map(|&hash| SequenceHash::from(hash))
             .collect();
-        view.removed(mask, &hashes);
+        view.group_removed(group, &hashes);
     }
 }
 
@@ -494,15 +510,19 @@ fn main_group_shown<I: BlockIndex>(
     group: u32,
     group_count: usize,
 ) {
-    let signal = worker_blocks.blocks.hashes();
+    let mut signal = worker_blocks.blocks.hashes();
     indexer.apply_cleared(worker_id, &mut worker_blocks.blocks);
-    worker_blocks.copies.clear();
+    let copies = std::mem::take(&mut worker_blocks.copies);
     worker_blocks.counters.main_signal_dropped += signal.len() as u64;
     let view = worker_blocks.view(indexer, worker_id);
     view.restarted();
+    worker_blocks.end_signal(&view);
     match group_count {
-        1 if group_mask(group) != 0 => {
-            view.waiting(group_mask(group), &signal);
+        1 if group < VIEW_GROUPS => {
+            for (&hash, held) in &copies {
+                signal.extend(repeat_n(hash, usize::from(held.device + held.host - 1)));
+            }
+            view.waiting(1 << group, &signal);
             worker_blocks.counters.group_dropped = view.dropped_blocks();
         }
         _ => {
@@ -621,14 +641,14 @@ const STATE_KIND: &str = "mamba";
 
 fn group_kind(kind: Option<&str>, window: Option<u32>) -> Option<GroupKind> {
     let kind = kind?;
-    Some(if MAIN_ATTENTION_KINDS.contains(&kind) {
-        GroupKind::Main
-    } else if WINDOW_KINDS.contains(&kind) {
+    Some(if WINDOW_KINDS.contains(&kind) {
         GroupKind::SlidingWindow {
             window: window.unwrap_or(0),
         }
     } else if kind == STATE_KIND {
         GroupKind::State
+    } else if MAIN_ATTENTION_KINDS.contains(&kind) {
+        GroupKind::Main
     } else {
         GroupKind::Unknown
     })
@@ -646,16 +666,15 @@ pub enum Admission {
     GroupNameless,
 }
 
+/// The view has a mask bit for each group below this.
+const VIEW_GROUPS: u32 = u16::BITS;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Placement {
     Main,
-    Group(u16),
-    MainAndGroup(u16),
+    Group(u32),
+    MainAndGroup(u32),
     Skip,
-}
-
-fn group_mask(group: u32) -> u16 {
-    1u16.checked_shl(group).unwrap_or(0)
 }
 
 /// An engine's full report mode re-announces whole hit chains without removals, so the cap bounds
@@ -736,6 +755,14 @@ impl Copies {
     }
 }
 
+/// What a group's stores named while no main group was shown, for the view once one is.
+struct Signal {
+    group: u32,
+    kind: Option<GroupKind>,
+    /// The widest since the last clear.
+    width: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct OverflowGroups {
     non_main: FxHashSet<u32>,
@@ -813,6 +840,11 @@ impl GroupsShown {
                 .as_deref()
                 .is_some_and(|ov| ov.non_main.contains(&group))
         }
+    }
+
+    /// A bit for each group below 64 that is not the main one.
+    fn others(&self) -> u64 {
+        self.non_main_groups | self.main_signal_groups
     }
 
     fn show_group(&mut self, group: u32) {
@@ -933,6 +965,7 @@ impl GroupsShown {
                 }
             }
         }
+        let mut promoted = Vec::new();
         for event in events {
             if let Some(kv_cache_event::Data::Stored(stored)) = &event.data {
                 if foreign(stored) {
@@ -942,6 +975,9 @@ impl GroupsShown {
                     (stored.kv_cache_spec_kind.as_deref(), stored.group_idx)
                 {
                     if MAIN_ATTENTION_KINDS.contains(&kind) {
+                        if self.knows_group(group) && tokenful(stored) {
+                            promoted.push(group);
+                        }
                         continue;
                     }
                     if self.main_shown || !tokenful(stored) {
@@ -952,6 +988,11 @@ impl GroupsShown {
                     }
                 }
             }
+        }
+        // A main store makes its group main for the whole batch, so a kind-less event of the group
+        // ahead of it is the index's.
+        for group in promoted {
+            self.unshow_group(group);
         }
         (restarted, hybrid)
     }
@@ -966,10 +1007,11 @@ pub struct WorkerIndexState<H: HeldBlocks> {
     copies: HashMap<SequenceHash, Copies>,
     pub groups: Option<Arc<WorkerGroups>>,
     shown: GroupsShown,
+    signals: Vec<Signal>,
     /// 0 until a store names a width.
     block_of_record: i32,
-    /// A narrower width after a clear is logged, since the model-level size that chunks requests
-    /// keeps the old width.
+    /// A narrower width after a clear or a restart is logged, since the model-level size that
+    /// chunks requests keeps the old width.
     record_before_clear: i32,
     pub counters: WorkerIndexCounters,
     scratch_stored: Vec<StoredBlock>,
@@ -987,6 +1029,9 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
             view.clear();
         }
         self.copies.clear();
+        for signal in &mut self.signals {
+            signal.width = 0;
+        }
         self.record_before_clear = self.block_of_record;
         self.block_of_record = 0;
     }
@@ -1046,8 +1091,8 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                 self.counters.window_only_stores += 1;
                 Placement::Main
             }
-            Admission::Group(group) => Placement::Group(group_mask(group)),
-            Admission::MainAndGroup(group) => Placement::MainAndGroup(group_mask(group)),
+            Admission::Group(group) => Placement::Group(group),
+            Admission::MainAndGroup(group) => Placement::MainAndGroup(group),
             Admission::ForeignOwner => {
                 self.counters.foreign_owner += 1;
                 Placement::Skip
@@ -1067,6 +1112,78 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
         Arc::clone(self.groups.get_or_insert_with(|| indexer.groups(worker_id)))
     }
 
+    /// A group that became main bounds hits no more.
+    #[cold]
+    fn retire_groups(&self, promoted: u64) {
+        if let Some(view) = &self.groups {
+            for group in (0..VIEW_GROUPS).filter(|&group| promoted & shown_bit(group) != 0) {
+                view.learn(group, Some(GroupKind::Main), 0);
+            }
+        }
+    }
+
+    /// The last known kind counts, as [`WorkerGroups::learn`] has it: behind a clear a new engine may
+    /// use the group anew.
+    fn note_signal(&mut self, stored: &KvBlocksStored) {
+        let Some(group) = stored.group_idx.filter(|&group| group < VIEW_GROUPS) else {
+            return;
+        };
+        let kind = group_kind(
+            stored.kv_cache_spec_kind.as_deref(),
+            stored.kv_cache_spec_sliding_window,
+        )
+        .filter(|&kind| kind != GroupKind::Unknown);
+        let width = stored.blocks.first().map_or(0, |block| block.block_size);
+        let width = width.max(0) as u32;
+        match self.signals.iter_mut().find(|signal| signal.group == group) {
+            Some(signal) => {
+                signal.kind = kind.or(signal.kind);
+                signal.width = signal.width.max(width);
+            }
+            None => self.signals.push(Signal { group, kind, width }),
+        }
+    }
+
+    /// The view takes what the groups named. The worker's block of record was the main signal's, and the
+    /// main group's blocks may be narrower.
+    #[cold]
+    fn end_signal(&mut self, view: &WorkerGroups) {
+        for Signal { group, kind, width } in std::mem::take(&mut self.signals) {
+            if kind.is_some() {
+                view.learn(group, kind, width);
+            }
+        }
+        let width = std::mem::take(&mut self.block_of_record);
+        self.record_before_clear = self.record_before_clear.max(width);
+    }
+
+    /// One removal takes one copy: the index's on its tier, or else one that the group stored for itself.
+    #[cold]
+    fn split_removal(&self, removed: &KvBlocksRemoved) -> (KvBlocksRemoved, KvBlocksRemoved) {
+        let tier = indexed_tier(removed.tier, removed.cache_level);
+        let mut left = HashMap::new();
+        let (mut signal, mut own) = (removed.clone(), removed.clone());
+        (signal.block_hashes, own.block_hashes) = removed.block_hashes.iter().partition(|&&hash| {
+            let left = left
+                .entry(hash)
+                .or_insert_with(|| self.indexed_copies(SequenceHash::from(hash), tier));
+            let taken = *left > 0;
+            *left -= u8::from(taken);
+            taken
+        });
+        (signal, own)
+    }
+
+    fn indexed_copies(&self, hash: SequenceHash, tier: Option<IndexedTier>) -> u8 {
+        let Some(tier) = tier else {
+            return 0;
+        };
+        match self.copies.get(&hash) {
+            Some(&(mut copies)) => *copies.on(tier),
+            None => u8::from(tier == IndexedTier::Device && self.blocks.contains_key(hash)),
+        }
+    }
+
     fn sub_block(&mut self, worker_id: u32, blocks: &[KvBlock]) -> bool {
         let Some(width) = blocks
             .first()
@@ -1081,7 +1198,7 @@ impl<H: HeldBlocks> WorkerIndexState<H> {
                     worker_id,
                     before = self.record_before_clear,
                     after = width,
-                    "the first KV event store after a clear names a narrower block than the \
+                    "the first KV event store after a clear or a restart names a narrower block than the \
                      worker's previous record: its stores are indexed, but requests are chunked \
                      at the model's learned block size until the model's last worker leaves"
                 );

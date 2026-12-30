@@ -112,6 +112,7 @@ wfaas = { workspace = true, optional = true }
 # The test servers speak HTTP/2 to the prior-knowledge clients.
 axum = { workspace = true, features = ["http2"] }
 base64 = "0.23"
+criterion = { version = "0.8", features = ["html_reports"] }
 http.workspace = true
 openssl = "0.10.81"
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "test-util", "time"] }
@@ -125,6 +126,11 @@ tracing-test = "0.2"
 # files: a code block in a proto comment is marked as text, so rustdoc does
 # not run it as a test.
 prost-build = { version = "0.14.4", optional = true, features = ["cleanup-markdown"] }
+
+[[bench]]
+name = "apply_events"
+harness = false
+required-features = ["runtime"]
 
 [lints]
 workspace = true

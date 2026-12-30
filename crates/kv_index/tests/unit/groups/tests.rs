@@ -334,6 +334,25 @@ fn a_second_copy_needs_a_second_removal_and_a_clear_keeps_the_groups() {
 }
 
 #[test]
+fn the_first_width_after_a_clear_replaces_the_old_one() {
+    let widths = |view: &WorkerGroups| view.groups().iter().map(|g| g.width).collect::<Vec<_>>();
+    let view = state_groups(&[1, 2]);
+    for index in [1, 2] {
+        view.learn(index, None, 32);
+    }
+    view.clear();
+    view.learn(1, Some(GroupKind::State), 0);
+    assert_eq!(widths(&view), [32, 32], "none is named yet");
+    view.learn(1, None, 16);
+    assert_eq!(widths(&view), [16, 32]);
+    view.learn(1, None, 24);
+    view.learn(1, None, 16);
+    view.learn(2, None, 48);
+    view.learn(2, None, 32);
+    assert_eq!(widths(&view), [24, 48], "the widest since the clear");
+}
+
+#[test]
 fn a_later_kind_replaces_an_unknown_one_and_the_mask_is_per_group() {
     let view = view(1, GroupKind::Unknown, 4, &[]);
     view.learn(1, Some(GroupKind::State), 0);
@@ -460,6 +479,193 @@ fn the_restarts_wait_is_bounded() {
     assert_eq!(cap.dropped_blocks(), 1);
     assert_eq!(cap.main_stored(None, &[(signal[0], c)]), 1);
     assert_eq!(cap.cap(&root, 1, 16).depth, 1);
+}
+
+/// How many removals from group `index` it takes until the view holds none of its blocks.
+fn copies(view: &WorkerGroups, index: u32, hash: SequenceHash) -> usize {
+    let holds = || view.retained_blocks() + view.pending_blocks() > 0;
+    let taken = |_: &usize| {
+        let held = holds();
+        view.group_removed(index, &[hash]);
+        held
+    };
+    (0..2 * usize::from(COPIES_CAP)).take_while(taken).count()
+}
+
+#[test]
+fn the_copies_of_a_waiting_block_are_counted_and_stay_so_when_it_is_placed() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    for (stores, placed) in [(1, false), (3, false), (3, true), (12, true)] {
+        let view = state_groups(&[1]);
+        for _ in 0..stores {
+            assert_eq!(view.group_stored(1, &[hash]), (0, 1));
+        }
+        assert_eq!(view.pending_blocks(), 1);
+        if placed {
+            assert_eq!(view.main_stored(None, &[(hash, c)]), 1);
+            assert_eq!(view.retained_blocks(), 1);
+        }
+        let want = stores.min(usize::from(COPIES_CAP));
+        assert_eq!(copies(&view, 1, hash), want, "{stores} {placed}");
+    }
+
+    // Each group's copies are its own, also where one of them gets a second by `waiting`.
+    for (gone, left) in [(1, 2), (2, 1)] {
+        let view = state_groups(&[1, 2]);
+        view.stored(0b110, &[hash]);
+        view.group_removed(gone, &[hash]);
+        assert_eq!(copies(&view, left, hash), 1, "group {left}");
+    }
+    let view = state_groups(&[1, 2]);
+    view.stored(0b110, &[hash]);
+    assert_eq!(view.waiting(0b100, &[hash]), 1);
+    view.removed(0b110, &[hash]);
+    assert_eq!(view.pending_blocks(), 1, "group 2 has one left");
+    view.main_stored(None, &[(hash, c)]);
+    view.group_removed(1, &[hash]);
+    assert_eq!(view.retained_blocks(), 1, "group 1 has none to lose");
+    assert_eq!(copies(&view, 2, hash), 1);
+}
+
+#[test]
+fn a_restart_keeps_the_copies_of_the_blocks() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    for lingers in [false, true] {
+        let view = state_groups(&[1]);
+        view.main_stored(None, &[(hash, c)]);
+        view.group_stored(1, &[hash, hash]);
+        if lingers {
+            view.main_removed(&[hash]);
+        }
+        view.restarted();
+        view.group_stored(1, &[hash]);
+        view.main_stored(None, &[(hash, c)]);
+        assert_eq!(copies(&view, 1, hash), 3, "lingers={lingers}");
+    }
+}
+
+#[test]
+fn a_block_that_loses_its_place_in_the_wait_loses_its_copies() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    let others: Vec<SequenceHash> = (0..PENDING_CAP as u64)
+        .map(|at| SequenceHash(at + 5_000))
+        .collect();
+    let (early, late) = others.split_at(PENDING_CAP - NEWEST_CAP);
+    for restarts in [false, true] {
+        let view = state_groups(&[1]);
+        if restarts {
+            view.main_stored(None, &[(hash, c)]);
+        }
+        view.waiting(0b10, early);
+        view.group_stored(1, &[hash, hash]);
+        if restarts {
+            view.restarted();
+        }
+        assert_eq!(view.waiting(0b10, late), NEWEST_CAP - 1);
+        assert_eq!(view.main_stored(None, &[(hash, c)]), 0);
+        view.group_stored(1, &[hash]);
+        view.group_removed(1, &[hash]);
+        assert_eq!(view.retained_blocks(), 0, "restarts={restarts}");
+    }
+}
+
+#[test]
+fn a_full_wait_takes_the_newest_blocks() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    let others: Vec<SequenceHash> = (0..PENDING_CAP as u64)
+        .map(|at| SequenceHash(at + 5_000))
+        .collect();
+    let view = state_groups(&[1]);
+    assert_eq!(view.waiting(0b10, &others), PENDING_CAP);
+    for round in 1..=3 {
+        assert_eq!(view.group_stored(1, &[hash]), (0, 1));
+        assert_eq!(view.pending_blocks(), PENDING_CAP);
+        assert_eq!(view.main_stored(None, &[(hash, c)]), 1, "round {round}");
+        view.group_removed(1, &[hash]);
+        view.main_removed(&[hash]);
+        assert_eq!(
+            view.dropped_blocks(),
+            1,
+            "round {round} found the slot free"
+        );
+    }
+    assert_eq!(view.main_stored(None, &[(others[0], c)]), 1, "an early one");
+
+    view.clear();
+    assert!(view.inner.read().newest.blocks.is_empty());
+    assert_eq!(view.waiting(0b10, &others), PENDING_CAP);
+    assert_eq!(view.dropped_blocks(), 1);
+}
+
+#[test]
+fn a_full_wait_does_not_wear_out() {
+    let others: Vec<SequenceHash> = (0..PENDING_CAP as u64)
+        .map(|at| SequenceHash(at + 5_000))
+        .collect();
+    let block = |at: usize| (engine(at), ContentHash(100 + at as u64));
+    for named in [false, true] {
+        let view = state_groups(&[1]);
+        view.waiting(0b10, &others);
+        for _ in 0..=NEWEST_CAP {
+            view.group_stored(1, &[engine(0)]);
+            if named {
+                view.main_stored(None, &[block(0)]);
+                view.main_removed(&[engine(0)]);
+            }
+            view.group_removed(1, &[engine(0)]);
+        }
+        assert_eq!(view.dropped_blocks(), 1, "each found the first one's slot");
+        for at in 0..8 {
+            view.group_stored(1, &[engine(at)]);
+        }
+        assert_eq!(view.pending_blocks(), PENDING_CAP);
+        assert_eq!(
+            view.main_stored(None, &[0, 1, 2, 3, 4, 5, 6, 7].map(block)),
+            8
+        );
+    }
+}
+
+#[test]
+fn a_wait_with_free_slots_drops_no_block() {
+    let blocks = |from: u64, n: usize| -> Vec<SequenceHash> {
+        (from..from + n as u64).map(SequenceHash).collect()
+    };
+    let waiting = |view: &WorkerGroups, hashes: &[SequenceHash]| {
+        let inner = view.inner.read();
+        let waits = |hash: &&SequenceHash| inner.pending.contains_key(hash);
+        hashes.iter().filter(waits).count()
+    };
+    let early = blocks(1_000, PENDING_CAP - NEWEST_CAP);
+    let (late, more) = (blocks(5_000_000, NEWEST_CAP), blocks(9_000_000, 1_000));
+    let view = state_groups(&[1]);
+    view.waiting(0b10, &early);
+    assert!(
+        view.inner.read().newest.blocks.is_empty(),
+        "no queue so far"
+    );
+    view.waiting(0b10, &late);
+    view.group_removed(1, &early[..1_000]);
+    assert_eq!(view.waiting(0b10, &more), 1_000);
+    let dropped = (view.dropped_blocks(), waiting(&view, &late));
+    assert_eq!(dropped, (0, NEWEST_CAP));
+    assert_eq!(view.waiting(0b10, &blocks(7_000_000, 1)), 0);
+    // 1,000 newer blocks wait, so the first 1,000 late ones are not among the newest any more.
+    assert_eq!(waiting(&view, &late[..1_001]), 1_000);
+    assert_eq!(waiting(&view, &late[1_000..1_001]), 0);
+
+    let (again, others) = (SequenceHash(77), blocks(5_000_000, 100));
+    let view = state_groups(&[1]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &[again]);
+    view.waiting(0b10, &others);
+    view.group_removed(1, &[again]);
+    view.waiting(0b10, &[again]);
+    view.waiting(0b10, &blocks(9_000_000, NEWEST_CAP - 50));
+    let dropped = (view.dropped_blocks(), waiting(&view, &others));
+    assert_eq!(dropped, (51, 49));
+    let left = waiting(&view, &[again]);
+    assert_eq!(left, 1, "it is as new as its last turn");
 }
 
 #[test]
