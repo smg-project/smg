@@ -217,11 +217,11 @@ def supports_thinking_token_budget(vllm_config: Any) -> bool:
             return False  # A parent package is absent.
 
     v2 = getattr(vllm_config, "use_v2_model_runner", None)
-    if v2 is None and (flag := os.getenv("VLLM_USE_V2_MODEL_RUNNER")) is not None:
-        v2 = flag == "1"
-    # vLLM 0.34 removed both the runner switch and the V1 runner.
     if v2 is None:
-        v2 = not installed("vllm.v1.worker.gpu_model_runner")
+        # A stale VLLM_USE_V2_MODEL_RUNNER=0 cannot select V1 after its removal in vLLM 0.34.
+        v2 = os.getenv("VLLM_USE_V2_MODEL_RUNNER") == "1" or not installed(
+            "vllm.v1.worker.gpu_model_runner"
+        )
     if v2:
         return installed("vllm.v1.worker.gpu.sample.thinking_budget")
     return not getattr(vllm_config, "speculative_config", None) or installed(
