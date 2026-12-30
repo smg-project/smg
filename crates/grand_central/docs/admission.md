@@ -1511,7 +1511,7 @@ A send leaves the controller's load limits where its lease ends, as at its gatew
 | A turn | A `Session` frame from a controller lists the tickets whose turn has come. A session that starts is told each turn that stands. The library's link reads it. | Used as it is. |
 | The ticket on an ask | `DecideRequest.ticket` carries it. The library's call under a controller states it, and a controller reads it. | Used as it is. The ask is that ticket's request, decided again. |
 | A host's word that it holds requests | `DecideRequest.holds_requests` carries it. A host that holds requests says so at each ask. | Used as it is. A controller issues a ticket to an ask that says so, and to no other. |
-| A protocol number | 2 and 3. A controller speaks its own and the one before it. | Used as it is. A controller issues no ticket over a session of 2. Over 3 each ask says whether its host holds. |
+| A protocol number | 3 and 4. A controller speaks its own and the one before it. | Used as it is. Over both versions each ask says whether its host holds. |
 
 - The cap's shed crosses the wire by its name.
   The client's door keeps `admission` among the names it reads, as it keeps `binding`.

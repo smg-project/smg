@@ -659,6 +659,20 @@ fn the_canary_ring_positions_field_is_pinned() {
 }
 
 #[test]
+fn the_mirror_field_is_pinned() {
+    let set = compile_protocol().expect("protoc compiles the two protocol files");
+    let controller =
+        file(&set, CONTROLLER_PROTO).expect("the controller file is in the descriptor set");
+    let request = message(controller, "DecideRequest").expect("the request is a message");
+    let found: Vec<(String, i32, Type, bool, bool)> = fields(request)
+        .into_iter()
+        .filter(|(name, _, _, _, _)| name == "mirror")
+        .collect();
+    let pinned = ("mirror".to_owned(), 16, Type::Bool, false, false);
+    assert_eq!(found, [pinned], "the mirror field moved");
+}
+
+#[test]
 fn the_tried_engines_field_is_pinned() {
     let set = compile_protocol().expect("protoc compiles the two protocol files");
     let controller =
