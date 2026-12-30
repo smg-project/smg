@@ -23,6 +23,7 @@ use axum::{
 };
 use bytes::Buf;
 use futures::{stream, Stream, StreamExt};
+use llm_tokenizer::factory::TOKENIZER_COMPAT_CHAT_TEMPLATE;
 use sha2::{Digest, Sha256};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
@@ -353,6 +354,7 @@ async fn serve_on(
         .zip(kv_bounds)
         .map(|(r, kv)| (r.engine.clone(), kv));
     let kv_guard = kv_zmq::KvPublisherGuard::spawn(kv_pairs);
+    let retire = Vec::from_iter(ranks.iter().map(|r| engine::Retire(r.engine.clone())));
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.
@@ -486,6 +488,7 @@ async fn serve_on(
         () = &mut server => {}
         () = sides => server.await,
     }
+    drop(retire);
     kv_guard.stop().await;
 }
 
@@ -919,6 +922,10 @@ fn zip_dir(dir: &Path) -> io::Result<(Vec<u8>, String)> {
         .filter_map(|e| e.file_name().into_string().ok().map(|n| (n, e.path())))
         .filter(|(n, _)| is_tokenizer_file(n))
         .collect();
+    let compat_template = dir.join(TOKENIZER_COMPAT_CHAT_TEMPLATE);
+    if compat_template.is_file() {
+        files.push((TOKENIZER_COMPAT_CHAT_TEMPLATE.to_string(), compat_template));
+    }
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     if files.is_empty() {
         return Err(io::Error::new(
@@ -3229,6 +3236,151 @@ mod tests {
         })
         .await
         .expect("aborting worker must abort all rank publisher tasks and free all 4 ports");
+    }
+
+    #[tokio::test]
+    async fn a_grpc_worker_refuses_publisher_restarts_after_shutdown_and_abort() {
+        let admin_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind admin");
+        let admin_port = admin_listener.local_addr().expect("addr").port();
+        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let admin_server = tokio::spawn(crate::admin::serve_with_listener_until(
+            Arc::new(Config::default()),
+            admin_listener,
+            async move {
+                let _ = admin_stopped.await;
+            },
+        ));
+        crate::tls::install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = async |path: &str| {
+            let url = format!("http://127.0.0.1:{admin_port}/admin/{path}");
+            let answer = http.post(url).send().await.expect("admin response");
+            (answer.status().as_u16(), answer.text().await.expect("text"))
+        };
+        let wait_live_ranks = async |prefix: String| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let found: Vec<Engine> = engine::fleet_engines()
+                        .into_iter()
+                        .filter(|e| e.name().starts_with(&prefix) && e.is_live())
+                        .collect();
+                    if found.len() == 2 {
+                        return found;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both gRPC rank engines join fleet")
+        };
+
+        for abort in [false, true] {
+            let base = kv_zmq::alloc_non_ephemeral_port(5);
+            let (grpc_port, pub_base, replay_base) = (base, base + 1, base + 3);
+            let listener = TcpListener::bind(("127.0.0.1", grpc_port))
+                .await
+                .expect("bind grpc");
+            let cfg = Arc::new(Config {
+                realistic: true,
+                grpc_base_port: grpc_port,
+                grpc_count: 1,
+                grpc_dp_size: 2,
+                kv_events_zmq_base_port: Some(pub_base),
+                kv_events_zmq_replay_base_port: Some(replay_base),
+                ..Config::default()
+            });
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+            let worker = tokio::spawn(serve_with_listener_until(
+                Arc::clone(&cfg),
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            let worker_name = format!("grpc:{grpc_port}");
+            let ranks = wait_live_ranks(format!("{worker_name}:r")).await;
+
+            let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 200, "abort={abort}: {body}");
+            assert!(ranks.iter().all(|r| r.fault_status().generation == 1));
+
+            if abort {
+                worker.abort();
+                let err = tokio::time::timeout(Duration::from_secs(5), worker)
+                    .await
+                    .expect("aborted worker completes")
+                    .expect_err("worker was cancelled");
+                assert!(err.is_cancelled());
+            } else {
+                let _ = stop.send(());
+                tokio::time::timeout(Duration::from_secs(5), worker)
+                    .await
+                    .expect("worker stops")
+                    .expect("worker join ok");
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let all_free = (pub_base..pub_base + 4)
+                        .all(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+                    if all_free {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("publisher ports freed");
+
+            for rank in &ranks {
+                assert!(
+                    !rank.is_live(),
+                    "abort={abort}: {} must retire",
+                    rank.name()
+                );
+                let err = rank
+                    .restart_publisher()
+                    .await
+                    .expect_err("retired gRPC rank must refuse restart");
+                assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+            }
+            let (status, why) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 503, "abort={abort}: {why}");
+            assert!(why.contains(&format!("{worker_name}:r0: ")), "{why}");
+            assert!(why.contains(&format!("{worker_name}:r1: ")), "{why}");
+            assert!(ranks.iter().all(|r| r.fault_status().generation == 1));
+
+            let listener2 = TcpListener::bind(("127.0.0.1", grpc_port))
+                .await
+                .expect("rebind grpc replacement");
+            let (stop2, stopped2) = oneshot::channel::<()>();
+            #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+            let worker2 = tokio::spawn(serve_with_listener_until(cfg, listener2, async move {
+                let _ = stopped2.await;
+            }));
+            let live_ranks = wait_live_ranks(format!("{worker_name}:r")).await;
+            let (status, body) = post(&format!("fault/{worker_name}/restart-publisher")).await;
+            assert_eq!(status, 200, "abort={abort} replacement: {body}");
+            let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+            assert_eq!(parsed["workers"].as_array().expect("workers").len(), 2);
+            assert!(live_ranks.iter().all(|r| r.fault_status().generation == 1));
+            assert!(ranks.iter().all(|r| r.fault_status().generation == 1));
+
+            let _ = stop2.send(());
+            tokio::time::timeout(Duration::from_secs(5), worker2)
+                .await
+                .expect("replacement stops")
+                .expect("replacement join ok");
+            assert!(live_ranks.iter().all(|r| !r.is_live()));
+        }
+
+        let _ = admin_stop.send(());
+        tokio::time::timeout(Duration::from_secs(5), admin_server)
+            .await
+            .expect("admin stops")
+            .expect("admin join ok");
     }
 
     #[tokio::test]

@@ -782,17 +782,8 @@ pub(crate) fn locked(controls: &PublisherControls) -> MutexGuard<'_, ControlStat
 }
 
 /// Uses up one drop of an `(armed, taken)` pair, if one is left.
-fn take_armed((armed, taken): &mut (u32, u64)) -> bool {
-    let took = *armed > 0;
-    (*armed, *taken) = (*armed - u32::from(took), *taken + u64::from(took));
-    took
-}
-
-/// Decides the next batch, the unreplayable drops first: `(dropped, unreplayable)`.
-fn take_batch_drop(controls: &PublisherControls) -> (bool, bool) {
-    let mut controls = locked(controls);
-    let unrep = take_armed(&mut controls.unreplayable_drops);
-    (unrep || take_armed(&mut controls.replayable_drops), unrep)
+fn take_armed(p: &mut (u32, u64)) -> bool {
+    (p.0 > 0).then(|| *p = (p.0 - 1, p.1 + 1)).is_some()
 }
 
 /// The controls of one moment for one replay request, `None` for a request that is dropped.
@@ -841,18 +832,15 @@ pub struct RequestFault {
 
 /// The fault as an engine arms it, `None` for one that would do nothing: the admin API and
 /// [`Engine::fault_fail`] both check here.
-pub(crate) fn check_fault(mut fault: RequestFault) -> Result<Option<RequestFault>, String> {
-    check_status(fault.status)?;
-    if fault.finish_error {
-        fault.after_tokens.get_or_insert(0);
-    } else if fault.status == 0 && fault.after_tokens.is_some() {
-        return Err("after_tokens needs a status to cut the stream with".to_string());
-    } else if fault.status == 0 && fault.stall.is_zero() {
-        return Ok(None);
+pub(crate) fn check_fault(mut f: RequestFault) -> Result<Option<RequestFault>, String> {
+    check_status(f.status)?;
+    let _ = f.finish_error.then(|| f.after_tokens.get_or_insert(0));
+    match (f.finish_error, f.status, f.after_tokens, f.scope) {
+        (false, 0, Some(_), _) => Err("after_tokens needs a status to cut the stream with".into()),
+        (false, 0, None, _) if f.stall.is_zero() => Ok(None),
+        (.., FaultScope::Requests(0)) => Err("count must be at least 1".into()),
+        _ => Ok(Some(f)),
     }
-    (fault.scope != FaultScope::Requests(0))
-        .then_some(Some(fault))
-        .ok_or_else(|| "count must be at least 1".to_string())
 }
 
 fn invalid(why: impl Into<String>) -> io::Error {
@@ -1193,6 +1181,14 @@ pub struct Engine {
     shared: Arc<EngineShared>,
 }
 
+pub(crate) struct Retire(pub(crate) Engine);
+
+impl Drop for Retire {
+    fn drop(&mut self) {
+        self.0.retire_from_oracle();
+    }
+}
+
 pub type KvEventStream = Pin<Box<dyn Stream<Item = Result<common::KvEventBatch, Status>> + Send>>;
 
 impl Engine {
@@ -1216,7 +1212,7 @@ impl Engine {
             publish_tx,
             deliver_tx,
         ));
-        tokio::spawn(publish(publish_rx, kv_tx));
+        tokio::spawn(publish(publish_rx, kv_tx, Arc::downgrade(&shared)));
         tokio::spawn(deliver(deliver_rx));
         tokio::spawn(run(params, rx, shared.clone()));
         let engine = Engine { tx, shared };
@@ -1260,8 +1256,8 @@ impl Engine {
         self.shared.oracle_retired.store(true, Ordering::Release);
     }
 
-    pub(crate) fn is_retired(&self) -> bool {
-        self.shared.oracle_retired.load(Ordering::Acquire)
+    pub(crate) fn is_live(&self) -> bool {
+        !self.shared.oracle_retired.load(Ordering::Acquire) && !self.tx.is_closed()
     }
 
     pub(crate) fn clock(&self) -> Instant {
@@ -1441,15 +1437,14 @@ impl Engine {
     /// next batch `start_seq`, gRPC `start_seq.max(1)` (its 0 is the restart notice). `u64::MAX` is
     /// ZMQ's `END_SEQ`: it is refused here, and a batch that would reach it is not published.
     /// `Ok` means the engine applied the restart; one that timed out may still apply later. A
-    /// stopped engine and an ended ZMQ rank are `BrokenPipe`.
+    /// stopped engine or ended rank is `BrokenPipe`.
     pub async fn restart_publisher_at(&self, start_seq: u64) -> io::Result<()> {
-        if start_seq == u64::MAX {
-            return Err(invalid("start_seq u64::MAX is the end-of-replay marker"));
-        }
+        let end = || invalid("start_seq u64::MAX is the end-of-replay marker");
+        (start_seq != u64::MAX).then_some(()).ok_or_else(end)?;
         let (ack, applied) = oneshot::channel();
         // An ended rank keeps its engine, not its publisher. Not sent, `ack` drops and ends the wait.
-        let live = !self.is_retired();
-        let _ = live.then(|| self.tx.send(EngineMsg::RestartPublisher(start_seq, ack)));
+        let msg = EngineMsg::RestartPublisher(start_seq, ack);
+        let _ = self.is_live().then(|| self.tx.send(msg));
         let answer = tokio::time::timeout(Duration::from_secs(2), applied).await?;
         answer.map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the engine has stopped"))
     }
@@ -1986,8 +1981,8 @@ async fn run(
     }
 }
 
-/// The batch and its [`take_batch_drop`], the batch it pushed out of the replay buffer, and the
-/// buffer still locked.
+/// The batch and its drop flags, the batch it pushed out of the replay buffer, and the buffer
+/// still locked.
 type StagedKvBatch<'a> = (
     Option<(Arc<common::KvEventBatch>, bool, bool)>,
     Option<Arc<common::KvEventBatch>>,
@@ -2005,9 +2000,11 @@ fn stage_kv_batch(
             let batch = Arc::new(batch);
             let mut buf = shared.kv_replay.lock().unwrap_or_else(|p| p.into_inner());
             // Counted under `buf`: whoever has read a replayable drop finds its batch kept.
-            let (dropped, unreplayable) = take_batch_drop(&shared.faults.controls);
-            // Lost live and kept nowhere, a batch leaves the restart notice standing.
-            if !unreplayable && (!dropped || replay_capacity > 0) {
+            let mut c = locked(&shared.faults.controls);
+            let unreplayable = take_armed(&mut c.unreplayable_drops);
+            let dropped = unreplayable || take_armed(&mut c.replayable_drops);
+            // Kept for replay, a batch clears the notice; unbuffered, `publish` clears on send.
+            if !unreplayable && replay_capacity > 0 {
                 shared.faults.restart_notice.store(false, Ordering::Relaxed);
                 buf.push_back(Arc::clone(&batch));
             }
@@ -2077,9 +2074,16 @@ fn release(shared: &EngineShared, item: Published, release_at: Instant) {
 async fn publish(
     mut rx: mpsc::UnboundedReceiver<(Published, Instant)>,
     kv_tx: broadcast::Sender<Published>,
+    shared: std::sync::Weak<EngineShared>,
 ) {
     while let Some((item, release_at)) = rx.recv().await {
         tokio::time::sleep_until(release_at).await;
+        if let Some(s) = (!item.dropped).then(|| shared.upgrade()).flatten() {
+            let c = locked(&s.faults.controls);
+            if item.generation == c.generation.0 {
+                s.faults.restart_notice.store(false, Ordering::Relaxed);
+            }
+        }
         let _ = kv_tx.send(item);
     }
 }
@@ -12403,16 +12407,32 @@ mod tests {
 
     #[test]
     fn a_batch_takes_one_drop_the_unreplayable_ones_first() {
-        let controls = Arc::new(Mutex::new(ControlState {
+        let (kv_tx, _) = broadcast::channel(1);
+        let (publish_tx, _) = mpsc::unbounded_channel();
+        let (deliver_tx, _) = mpsc::unbounded_channel();
+        let shared = EngineShared::new(
+            &EngineParams::default(),
+            String::new(),
+            kv_tx,
+            publish_tx,
+            deliver_tx,
+        );
+        *locked(&shared.faults.controls) = ControlState {
             unreplayable_drops: (2, 0),
             replayable_drops: (1, 0),
             replay_drops: (1, 0),
             ..ControlState::default()
-        }));
-        let taken: Vec<_> = (0..4).map(|_| take_batch_drop(&controls)).collect();
+        };
+        let taken: Vec<_> = (0..4)
+            .map(|_| {
+                let (staged, _, _) = stage_kv_batch(&shared, Some(Default::default()), 8);
+                let (_, dropped, unreplayable) = staged.expect("staged");
+                (dropped, unreplayable)
+            })
+            .collect();
         let (unreplayable, replayable, sent) = ((true, true), (true, false), (false, false));
         assert_eq!(taken, [unreplayable, unreplayable, replayable, sent]);
-        let left = *locked(&controls);
+        let left = *locked(&shared.faults.controls);
         assert_eq!(left.unreplayable_drops, (0, 2));
         assert_eq!(left.replayable_drops, (0, 1));
         assert_eq!(left.replay_drops, (1, 0), "a replay request's own");
@@ -13978,17 +13998,44 @@ mod tests {
     async fn the_restart_notice_stands_until_a_batch_is_sent_or_kept_for_replay() {
         use futures::FutureExt;
 
+        let immediate = |engine: &Engine| {
+            let mut batches = engine.subscribe_kv(0);
+            let mut at_once = Vec::new();
+            while let Some(Some(Ok(batch))) = batches.next().now_or_never() {
+                assert_eq!(batch.publisher_incarnation, engine.kv_incarnation());
+                at_once.push(batch.sequence_number);
+            }
+            at_once
+        };
+
         type Hook = fn(&Engine);
         let sent: Hook = |_| ();
         let lost_live: Hook = |engine| engine.fault_drop(1);
         let lost: Hook = |engine| engine.fault_drop_unreplayable(1);
-        for (case, kv_replay_capacity, hook, next_subscriber_gets) in [
-            ("sent and kept", 8, sent, &[1][..]),
-            ("kept", 8, lost_live, &[1]),
-            ("lost", 8, lost, &[0]),
-            ("sent", 0, sent, &[]),
-            ("lost, with no buffer to keep it", 0, lost_live, &[0]),
-            ("lost, with no buffer", 0, lost, &[0]),
+        let held_swap: Hook = |engine| engine.fault_swap(1);
+        for (case, kv_replay_capacity, hook, waits_swap, while_held, after_send) in [
+            ("sent and kept", 8, sent, false, &[][..], &[1][..]),
+            ("kept", 8, lost_live, false, &[], &[1]),
+            ("lost", 8, lost, false, &[], &[0]),
+            ("sent", 0, sent, false, &[], &[]),
+            (
+                "lost, with no buffer to keep it",
+                0,
+                lost_live,
+                false,
+                &[],
+                &[0],
+            ),
+            ("lost, with no buffer", 0, lost, false, &[], &[0]),
+            ("held for swap, kept", 8, held_swap, true, &[1], &[1]),
+            (
+                "held for swap, with no buffer",
+                0,
+                held_swap,
+                true,
+                &[0],
+                &[],
+            ),
         ] {
             let engine = Engine::spawn(EngineParams {
                 kv_replay_capacity,
@@ -13998,16 +14045,44 @@ mod tests {
             let mut published = engine.subscribe_published();
             hook(&engine);
             let _rx = submit(&engine, "first", vec![4; 64]);
-            assert_eq!(next_places(&mut published, 1).await, [(1, Place::InTurn)]);
-
-            let mut batches = engine.subscribe_kv(0);
-            let mut at_once = Vec::new();
-            while let Some(Some(Ok(batch))) = batches.next().now_or_never() {
-                assert_eq!(batch.publisher_incarnation, engine.kv_incarnation());
-                at_once.push(batch.sequence_number);
+            if waits_swap {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !engine.fault_status().swap_waiting {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("first batch held for swap");
+                assert_eq!(
+                    immediate(&engine),
+                    while_held,
+                    "{case} (while swap_waiting)"
+                );
+                engine.fault_swap(0);
             }
-            assert_eq!(at_once, next_subscriber_gets, "{case}");
+            assert_eq!(next_places(&mut published, 1).await, [(1, Place::InTurn)]);
+            assert_eq!(immediate(&engine), after_send, "{case}");
         }
+
+        let engine = Engine::spawn(EngineParams {
+            kv_replay_capacity: 0,
+            ..EngineParams::default()
+        });
+        let mut published = engine.subscribe_published();
+        engine.fault_delay_ms(60);
+        let mut rx = submit(&engine, "pre-restart", vec![7; 64]);
+        let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("pre-restart event")
+            .expect("stream open");
+        engine.restart_publisher().await.expect("applied");
+        engine.fault_delay_ms(0);
+        assert_eq!(next_places(&mut published, 1).await, [(1, Place::InTurn)]);
+        assert_eq!(
+            immediate(&engine),
+            [0],
+            "stale pre-restart broadcast must not clear the new generation's restart notice"
+        );
     }
 
     #[tokio::test]

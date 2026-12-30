@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use openai_protocol::worker::WorkerUpdateRequest as ProtocolWorkerUpdateRequest;
 pub use openai_protocol::worker::{WorkerSpec, WorkerUpdateRequest as ProtocolUpdateRequest};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 pub use smg_worker::jobs::WorkerRegistrationMode;
 use smg_worker::{
@@ -44,9 +45,19 @@ pub trait WorkerRegistrationData: WorkflowData {
         WorkerRegistrationMode::Upsert
     }
 
+    fn asker(&self) -> WorkerJobAsker {
+        WorkerJobAsker::Api
+    }
+
     /// Expected `InferencePool` `BackendTlsPolicyConfig` BLAKE3 digest for a discovery-queued
     /// `https://` pool registration, if any.
     fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Ids that a `POST` (`CreateOnly`, `Api`) run of [`crate::workflow::RegisterWorkersStep`]
+    /// acquired, pushed as each lands (other modes/askers push none); clones share the list.
+    fn registered_ids(&self) -> Option<&Arc<Mutex<Vec<WorkerId>>>> {
         None
     }
 }
@@ -55,6 +66,7 @@ pub trait WorkerRegistrationData: WorkflowData {
 #[derive(Debug, Clone, Default)]
 pub struct RegistrationNotes {
     pub symphony_table: Option<&'static str>,
+    pub registered_ids: Arc<Mutex<Vec<WorkerId>>>,
 }
 
 /// `ClassifyWorkerTypeStep` runs first and sets `worker_kind`; branch-specific steps return
@@ -82,8 +94,16 @@ impl WorkerRegistrationData for WorkerWorkflowData {
         self.registration_mode.clone()
     }
 
+    fn asker(&self) -> WorkerJobAsker {
+        self.asker.clone()
+    }
+
     fn expected_pool_tls_digest(&self) -> Option<[u8; 32]> {
         self.expected_pool_tls_digest
+    }
+
+    fn registered_ids(&self) -> Option<&Arc<Mutex<Vec<WorkerId>>>> {
+        Some(&self.host_notes.registered_ids)
     }
 }
 

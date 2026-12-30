@@ -2446,7 +2446,7 @@ impl<G: Generation> WorkerRegistry<G> {
 
     /// A caller whose target depends on the current status reads it in `f`, under the lock, never
     /// before the call.
-    fn transition_under_lock<T, F>(
+    pub(crate) fn transition_under_lock<T, F>(
         &self,
         worker_id: &WorkerId,
         expected_revision: Option<u64>,

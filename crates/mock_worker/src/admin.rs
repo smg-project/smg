@@ -220,10 +220,9 @@ fn select_from(mut engines: Vec<Engine>, worker: &str) -> Result<Vec<Engine>, Re
             return Err((StatusCode::NOT_FOUND, "unknown worker").into_response());
         }
     }
-    let rows: Vec<_> = engines.iter().map(|e| (e, e.is_retired())).collect();
-    let live_names = rows.iter().filter(|(_, r)| !r).map(|(e, _)| e.name());
-    let live: HashSet<_> = live_names.collect();
-    let kept = rows.iter().filter(|(e, r)| !r || !live.contains(e.name()));
+    let rows: Vec<_> = engines.iter().map(|e| (e, e.is_live())).collect();
+    let live = HashSet::<_>::from_iter(rows.iter().filter(|&&(_, l)| l).map(|&(e, _)| e.name()));
+    let kept = rows.iter().filter(|(e, l)| *l || !live.contains(e.name()));
     let engines = kept.map(|&(e, _)| e.clone()).collect();
     Ok(engines)
 }
@@ -674,20 +673,19 @@ async fn fault_restart_publisher(Path(worker): Path<String>) -> Response {
 async fn restart_selected(selected: Result<Vec<Engine>, Response>) -> Response {
     match selected {
         Ok(engines) => {
-            let (mut status, mut failed) = (StatusCode::SERVICE_UNAVAILABLE, Vec::new());
+            let (mut timeout, mut failed) = (false, Vec::new());
             // Asked together, so no rank's 2 s starts only after another rank's wait.
             let answers = join_all(engines.iter().map(Engine::restart_publisher)).await;
             for (e, answer) in engines.iter().zip(answers) {
                 let Err(err) = answer else { continue };
-                if err.kind() == io::ErrorKind::TimedOut {
-                    status = StatusCode::GATEWAY_TIMEOUT;
-                }
+                timeout |= err.kind() == io::ErrorKind::TimedOut;
                 failed.push(format!("{}: restart not confirmed: {err}", e.name()));
             }
             if !failed.is_empty() {
                 let why = failed.join("\n");
                 tracing::warn!("KV publisher {why}");
-                return (status, why).into_response();
+                let s = timeout.then_some(StatusCode::GATEWAY_TIMEOUT);
+                return (s.unwrap_or(StatusCode::SERVICE_UNAVAILABLE), why).into_response();
             }
             let workers: Vec<Value> = engines.iter().map(status_json).collect();
             Json(json!({ "workers": workers })).into_response()
@@ -1033,12 +1031,7 @@ mod tests {
     }
 
     async fn restart(worker: &str) -> (StatusCode, String) {
-        let answer = fault_restart_publisher(Path(worker.to_string())).await;
-        let status = answer.status();
-        let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
-            .await
-            .expect("the body");
-        (status, String::from_utf8(body.to_vec()).expect("text"))
+        response_parts(fault_restart_publisher(Path(worker.to_string())).await).await
     }
 
     fn hold_for(rank: &Engine, ms: u64) -> mpsc::UnboundedReceiver<GenEvent> {
@@ -1097,61 +1090,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replaced_stopped_engine_targets_its_live_replacement_while_unreplaced_stays_503() {
+        let name = "grpc:stopped-replaced";
+        let old = spawn_stopped(name.into());
+        assert!(!old.is_live());
+
+        let (status, why) = restart(name).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{why}");
+        assert!(why.contains("the engine has stopped"), "{why}");
+        assert_eq!(old.fault_status().generation, 0);
+
+        let live = Engine::spawn_named(Default::default(), name.into(), true);
+        assert!(live.is_live());
+
+        let (status, body) = restart(name).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let parsed: Value = serde_json::from_str(&body).expect("json");
+        let workers = parsed["workers"].as_array().expect("workers");
+        assert_eq!(workers.len(), 1, "{body}");
+        assert_eq!(workers[0]["worker"], name);
+        assert_eq!(workers[0]["generation"], 1);
+        assert_eq!(live.fault_status().generation, 1);
+        assert_eq!(old.fault_status().generation, 0);
+        assert!(find(name).is_some_and(|e| e.is_live()));
+
+        let rev = select_from(vec![live.clone(), old.clone()], name).expect("reverse");
+        assert_eq!(rev.len(), 1);
+        assert!(rev[0].is_live());
+
+        let (status, body) = response_parts(
+            restart_selected(select_from(vec![old.clone(), live.clone()], "all")).await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let parsed: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(parsed["workers"].as_array().expect("workers").len(), 1);
+        assert_eq!(live.fault_status().generation, 2);
+        assert_eq!(old.fault_status().generation, 0);
+
+        let unreplaced_name = "grpc:stopped-unreplaced";
+        let unreplaced = spawn_stopped(unreplaced_name.into());
+        let (status, why) = restart(unreplaced_name).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{why}");
+        assert!(why.starts_with("grpc:stopped-unreplaced: "), "{why}");
+        assert_eq!(unreplaced.fault_status().generation, 0);
+
+        let (status, why) = response_parts(
+            restart_selected(select_from(
+                vec![old.clone(), live.clone(), unreplaced.clone()],
+                "all",
+            ))
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{why}");
+        assert!(why.contains("grpc:stopped-unreplaced: "), "{why}");
+        assert!(!why.contains("grpc:stopped-replaced: "), "{why}");
+        assert_eq!(live.fault_status().generation, 3);
+        assert_eq!(unreplaced.fault_status().generation, 0);
+        assert_eq!(old.fault_status().generation, 0);
+    }
+
+    #[tokio::test]
     async fn a_restart_of_a_zmq_rank_that_died_is_service_unavailable() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let (stop, stopped) = oneshot::channel::<()>();
-        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
-        let server = tokio::spawn(serve_with_listener_until(
-            Arc::new(Config::default()),
-            listener,
-            async move {
-                let _ = stopped.await;
-            },
-        ));
-        install_crypto_provider();
-        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
-        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let (port, http, stop, server) = spawn_admin().await;
         let post = async |path: &str| {
             let url = format!("http://127.0.0.1:{port}/admin/{path}");
             let answer = http.post(url).send().await.expect("an answer");
             (answer.status().as_u16(), answer.text().await.expect("text"))
         };
-
         let dir = tempfile::tempdir().expect("tempdir");
-        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
-        let cfg = Arc::new(Config {
-            realistic: true,
-            ..Config::default()
-        });
-        let publisher = kv_zmq::bind_ephemeral(true).await.expect("bind publisher");
-        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
-        let rank = tokio::spawn(crate::zmq::serve_until_with_kv(
-            cfg,
-            ep("hs.sock"),
-            4_618,
-            Some((kv_zmq::KvZmqConfig::default(), publisher)),
-            pending(),
-        ));
-        let _transport = engine_zmq_client::connect_handshake(
-            &ep("hs.sock"),
-            1,
-            &ep("in.sock"),
-            &ep("out.sock"),
-            Duration::from_secs(10),
-        )
-        .await
-        .expect("handshake");
-        let engine = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if let Some(engine) = select("zmq:4618").ok().and_then(|mut found| found.pop()) {
-                    return engine;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the rank's engine joins the fleet");
+        let (rank, engine, _transport) = spawn_zmq_rank(&dir, "died", 4_618).await;
 
         let (status, body) = post("fault/zmq:4618/restart-publisher").await;
         assert_eq!(status, 200, "{body}");
@@ -1280,7 +1289,7 @@ mod tests {
             .expect("aborted rank completes")
             .expect_err("rank was aborted");
         assert!(err.is_cancelled());
-        assert!(engine.is_retired());
+        assert!(!engine.is_live());
 
         let (status, why) = post("fault/zmq:4690/restart-publisher").await;
         assert_eq!(status, 503, "{why}");
@@ -1343,7 +1352,7 @@ mod tests {
         assert_eq!(status, 200, "{body}");
         let status_body: Value = serde_json::from_str(&body).expect("json");
         assert_eq!(status_body["workers"].as_array().expect("workers").len(), 1);
-        assert!(find("zmq:4691").is_some_and(|e| !e.is_retired()));
+        assert!(find("zmq:4691").is_some_and(|e| e.is_live()));
         assert!(find("zmq:missing-4691").is_none());
         assert!(find("all").is_none());
         let _dp = Engine::spawn_named(Default::default(), "grpc:find-dp-4691:r0".into(), true);
@@ -1407,7 +1416,7 @@ mod tests {
         assert_eq!(missing, StatusCode::NOT_FOUND);
         let rev = select_from(vec![live.clone(), old.clone()], "zmq:4691").expect("reverse");
         assert_eq!(rev.len(), 1);
-        assert!(!rev[0].is_retired());
+        assert!(rev[0].is_live());
 
         rank2.abort();
         let _ = rank2.await;
@@ -1468,7 +1477,7 @@ mod tests {
             assert!(
                 selected
                     .iter()
-                    .any(|e| e.name() == "zmq:race-rep" && !e.is_retired()),
+                    .any(|e| e.name() == "zmq:race-rep" && e.is_live()),
                 "live replacement stays selected"
             );
         }

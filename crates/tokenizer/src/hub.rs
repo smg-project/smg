@@ -11,7 +11,7 @@ use hf_hub::{
     Cache, Repo, RepoType,
 };
 
-use crate::factory::Readings;
+use crate::factory::{Readings, TOKENIZER_COMPAT_CHAT_TEMPLATE};
 
 /// hf-hub's from_env() reads only the token file, not HF_TOKEN, so this env var is read explicitly
 /// for CI environments.
@@ -380,10 +380,11 @@ fn without_nested_copies(files: Vec<&Siblings>) -> Vec<&Siblings> {
     files
         .into_iter()
         .filter(|sib| {
-            !Path::new(sib.rfilename.as_str())
-                .ancestors()
-                .skip(1)
-                .any(|folder| !folder.as_os_str().is_empty() && own.contains(folder))
+            sib.rfilename == TOKENIZER_COMPAT_CHAT_TEMPLATE
+                || !Path::new(sib.rfilename.as_str())
+                    .ancestors()
+                    .skip(1)
+                    .any(|folder| !folder.as_os_str().is_empty() && own.contains(folder))
         })
         .collect()
 }
@@ -503,7 +504,8 @@ mod tests {
 
     use super::{
         describe, is_absent, is_chat_template_file, is_tokenizer_file, is_weight_file,
-        snapshot_from, tokenizer_dir, Readings, MAX_TOKENIZER_BYTES, MAX_TOKENIZER_FILES,
+        snapshot_from, tokenizer_dir, without_nested_copies, Readings, Siblings,
+        MAX_TOKENIZER_BYTES, MAX_TOKENIZER_FILES,
     };
 
     fn hub_answer(status: u16) -> ApiError {
@@ -670,6 +672,36 @@ mod tests {
         assert_eq!(
             tokenizer_dir(root.clone(), listed, Readings::Released),
             root
+        );
+    }
+
+    #[test]
+    fn without_nested_copies_keeps_tokenizer_compat_chat_template() {
+        let listed: Vec<Siblings> = [
+            "tiktoken.model",
+            "tokenizer_config.json",
+            "tokenizer-compat/chat_template.jinja",
+            "tokenizer-compat/tokenizer.json",
+            "tokenizer-compat/tokenizer_config.json",
+            "checkpoint-1/chat_template.jinja",
+            "checkpoint-1/tokenizer_config.json",
+        ]
+        .into_iter()
+        .map(|name| Siblings {
+            rfilename: name.to_string(),
+        })
+        .collect();
+        let kept: Vec<&str> = without_nested_copies(listed.iter().collect())
+            .into_iter()
+            .map(|sib| sib.rfilename.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "tiktoken.model",
+                "tokenizer_config.json",
+                "tokenizer-compat/chat_template.jinja",
+            ]
         );
     }
 

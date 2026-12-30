@@ -368,10 +368,7 @@ impl Publisher {
     fn keep(&mut self, payload: Vec<u8>, unreplayable: bool) -> Option<ZmqMessage> {
         let seq = self.seq;
         (self.seq, self.last.1) = (seq.checked_add(1)?, Some(seq));
-        if unreplayable {
-            return Some(frame(&self.topic, seq, payload));
-        }
-        self.buffer.push_back((seq, payload.clone()));
+        let _ = (!unreplayable).then(|| self.buffer.push_back((seq, payload.clone())));
         while self.buffer.len() > self.buffer_steps {
             self.buffer.pop_front();
         }

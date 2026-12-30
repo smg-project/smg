@@ -76,3 +76,9 @@ sends `{}`, and so must direct `fanout` calls (a bodyless POST returns 400).
 `fanout` raises `FanoutError` (with `.result.failed`) unless `allow_partial=True`.
 Keep the client connected for the whole call: the gateway cancels outstanding
 engine calls when the caller disconnects.
+
+## Metrics
+
+- `smg_rl_control_calls_total{op,result}` and `smg_rl_control_call_duration_seconds{op}`: per-worker RL control calls.
+- `smg_rl_fanout_total{result}` and `smg_rl_fanout_duration_seconds`: RL fan-out requests.
+- `smg_rl_cache_cleanup_failures_total`: gateway or remote controller prefix-cache cleanup failures after successful RL flushes (logged as warnings naming the affected workers; the engine's RL response is kept verbatim).
