@@ -71,9 +71,16 @@ fn resolves_family_from_model_identity_labels_only() {
 
 #[test]
 fn resolve_family_for_unknown_model_reads_only_wildcard_workers() {
-    use openai_protocol::UNKNOWN_MODEL_ID;
+    use llm_tokenizer::TokenizerRegistry;
+    use openai_protocol::{transcription::TranscriptionRequest, UNKNOWN_MODEL_ID};
 
-    let registry = WorkerRegistry::new();
+    use crate::routers::grpc::{
+        context::{RequestType, SharedComponents},
+        regular::symphony::template::Templates,
+        utils::{chat_utils::canonical_model, ParserResolver},
+    };
+
+    let registry = Arc::new(WorkerRegistry::new());
     let wildcard = Arc::new(
         BasicWorkerBuilder::new("http://nemotron-wildcard:9000")
             .label("model_path", "/models/Nemotron-3.5-Transcribe")
@@ -88,7 +95,28 @@ fn resolve_family_for_unknown_model_reads_only_wildcard_workers() {
         ))
         .unwrap();
 
-    let family = resolve_in(&registry, UNKNOWN_MODEL_ID).expect("wildcard family");
+    let tokenizer_registry = Arc::new(TokenizerRegistry::new());
+    let components = Arc::new(SharedComponents {
+        templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
+        tokenizer_registry,
+        worker_registry: Arc::clone(&registry),
+        parser_resolver: ParserResolver::disabled(),
+        multimodal: None,
+        tokenizer_autoload: false,
+        tokenizer_load_failures: Arc::default(),
+    });
+    let body = TranscriptionRequest {
+        model: UNKNOWN_MODEL_ID.to_string(),
+        ..Default::default()
+    };
+    let ctx = RequestType::Transcription {
+        request: Arc::new(body),
+        audio: Arc::new(audio("clip.wav", Some("audio/wav"))),
+    }
+    .resolved(None, UNKNOWN_MODEL_ID.to_string(), components);
+
+    let snapshot = canonical_model(&ctx, "test").expect("wildcard lookup succeeds");
+    let family = resolve_family(snapshot.as_deref(), UNKNOWN_MODEL_ID).expect("wildcard family");
     assert_eq!(family.name(), FAMILIES[1].name());
 }
 

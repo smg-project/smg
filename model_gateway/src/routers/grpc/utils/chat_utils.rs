@@ -179,6 +179,8 @@ pub(crate) fn resolve_tokenizer(
 }
 
 pub(crate) type ModelGen = Option<Arc<ModelWorkerSnapshot>>;
+/// Live canonical generation, if any; `Err(model_not_found)` when resolved, non-wildcard, and
+/// unserved, or `Ok(None)` for `UNKNOWN_MODEL_ID` with no wildcard workers or an unresolved ctx.
 pub(crate) fn canonical_model(ctx: &RequestContext, stage: &str) -> Result<ModelGen, Response> {
     let (id, reg) = (ctx.input.model_id.as_str(), &ctx.components.worker_registry);
     let live = reg.canonical_model_generation(id).filter(|g| !g.is_empty());
