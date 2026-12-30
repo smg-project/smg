@@ -5852,7 +5852,7 @@ mod tests {
         let state = Arc::new(state);
         engine.fault_fail(Some(engine::RequestFault {
             status: 0,
-            stall: Duration::ZERO,
+            stall: Duration::from_millis(30),
             after_tokens: Some(0),
             finish_error: true,
             scope: engine::FaultScope::Requests(2),
@@ -5882,6 +5882,12 @@ mod tests {
             assert_eq!(frame["text"], "", "{frame}");
             let id = frame["meta_info"]["id"].as_str().expect("meta_info.id");
             assert!(!id.is_empty(), "{frame}");
+            assert!(
+                frame["meta_info"]["e2e_latency"]
+                    .as_f64()
+                    .is_some_and(|v| v >= 0.03),
+                "{frame}"
+            );
             assert_generate_frame(&frame, id, json!("error"), (2, 0, 0), Some(0));
         }
 
