@@ -265,7 +265,11 @@ impl<'l> Parameters<'l> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return self.any(layout, values, limited);
+            return if schema::is_closed_empty(parameters, Definitions::of(parameters)) {
+                Some(text(""))
+            } else {
+                self.any(layout, values, limited)
+            };
         };
         let required: Vec<&str> = parameters
             .get("required")
@@ -383,7 +387,12 @@ impl Values {
             Some(("string", value)) => value,
             Some(("boolean", _)) => words(&["true", "false"], &["True", "False"]),
             Some(("null", _)) => words(&["null"], &["None"]),
-            Some(("object" | "array", value)) => match self.spellings.nested {
+            Some(("object", value)) => match self.spellings.nested {
+                Nested::Json => value,
+                Nested::Text if schema::is_closed_empty(property, definitions) => text("{}"),
+                Nested::Text => self.text(),
+            },
+            Some(("array", value)) => match self.spellings.nested {
                 Nested::Json => value,
                 Nested::Text => self.text(),
             },
@@ -728,6 +737,30 @@ mod tests {
         assert!(
             !other.contains("json_schema"),
             "an object written as text: {other}"
+        );
+        let closed_nested = tool(
+            "empty",
+            value!({"type": "object", "properties": {
+                "e": {"type": "object", "properties": {}, "additionalProperties": false},
+                "a": {"type": "object", "additionalProperties": false},
+                "o": {"type": "object", "properties": {"k": {"type": "integer"}}, "additionalProperties": false},
+            }}),
+        );
+        let nested = payload(&format, &[closed_nested], options(true, false)).expect("a tag");
+        let slots = nested["format"]["elements"][0]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("three slots");
+        assert!(
+            slots[0].to_string().contains("\"value\":\"{}\""),
+            "{slots:?}"
+        );
+        assert!(
+            slots[1].to_string().contains("\"value\":\"{}\""),
+            "{slots:?}"
+        );
+        assert!(
+            !slots[2].to_string().contains("\"value\":\"{}\""),
+            "{slots:?}"
         );
     }
 

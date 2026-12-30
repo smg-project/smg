@@ -8,6 +8,16 @@ use serde_json::{json, Value};
 use super::Grammar;
 use crate::format::Whitespace;
 
+/// Whether an object schema declares no properties and forbids undeclared ones
+/// (`additionalProperties: false`).
+pub(super) fn is_closed_empty(schema: &Value, definitions: Definitions<'_>) -> bool {
+    let target = definitions.target_of(schema);
+    let empty = keyword(schema, target, "properties")
+        .and_then(Value::as_object)
+        .is_none_or(serde_json::Map::is_empty);
+    empty && keyword(schema, target, "additionalProperties") == Some(&Value::Bool(false))
+}
+
 pub(super) fn arguments(
     parameters: &Value,
     each: impl Fn(&str, &Value, Definitions<'_>) -> Grammar,
@@ -18,7 +28,11 @@ pub(super) fn arguments(
         .and_then(Value::as_object)
         .filter(|properties| !properties.is_empty());
     let Some(properties) = properties else {
-        return none();
+        return if is_closed_empty(parameters, Definitions::of(parameters)) {
+            Grammar::ConstString(String::new())
+        } else {
+            none()
+        };
     };
     let required: Vec<&str> = parameters
         .get("required")

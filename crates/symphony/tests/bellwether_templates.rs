@@ -1207,7 +1207,11 @@ fn ends(grammar: &Grammar, text: &str, at: usize) -> Vec<usize> {
             .collect(),
         Grammar::AnyText { excludes } => free(text, at, excludes),
         Grammar::JsonSchema { schema, .. } => json_ends(schema, text, at),
-        Grammar::Regex(_) | Grammar::Ebnf(_) => Vec::new(),
+        Grammar::Regex(pattern) => regex::Regex::new(&format!(r"\A(?:{pattern})"))
+            .ok()
+            .and_then(|re| re.find(&text[at..]))
+            .map_or_else(Vec::new, |m| vec![at + m.end()]),
+        Grammar::Ebnf(_) => Vec::new(),
         Grammar::Sequence(parts) => parts.iter().fold(vec![at], |starts, part| {
             starts
                 .iter()
@@ -2216,5 +2220,92 @@ fn every_call_tag_is_the_same_header_behind_where_the_model_stands() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn a_closed_empty_tool_takes_no_arguments_and_an_open_one_stays_free() {
+    use symphony::formats::Table as T;
+    let mk = |parameters: Option<Value>| {
+        [Tool {
+            tool_type: "function".to_string(),
+            function: Function {
+                name: "ping".to_string(),
+                description: None,
+                parameters,
+                strict: Some(true),
+                extra: Default::default(),
+            },
+        }]
+    };
+    let closed = mk(Some(
+        json!({"type": "object", "properties": {}, "additionalProperties": false}),
+    ));
+    let absent_props = mk(Some(
+        json!({"type": "object", "additionalProperties": false}),
+    ));
+    let via_ref = mk(Some(
+        json!({"$ref": "#/$defs/E", "$defs": {"E": {"type": "object", "properties": {}, "additionalProperties": false}}}),
+    ));
+    let ref_with_props = mk(Some(json!({
+        "$ref": "#/$defs/A",
+        "$defs": {"A": {"type": "object", "properties": {"x": {"type": "integer"}}, "required": ["x"], "additionalProperties": false}},
+    })));
+    let opens = [
+        mk(None),
+        mk(Some(json!({}))),
+        mk(Some(json!({"type": "object", "properties": {}}))),
+    ];
+    let opts = Options {
+        at_least_one: true,
+        one_call: true,
+        start: GrammarStart::FirstToken,
+        ..Options::default()
+    };
+    for (table, empty, bogus) in [
+        (T::Qwen3Tagged, "<tool_call>\n<function=ping>\n</function>\n</tool_call>", "<tool_call>\n<function=ping>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>"),
+        (T::MiniCpm5, "<function name=\"ping\"></function>", "<function name=\"ping\"><param name=\"x\">1</param></function>"),
+        (T::Glm4, "<tool_call>ping\n</tool_call>", "<tool_call>ping\n<arg_key>x</arg_key>\n<arg_value>1</arg_value>\n</tool_call>"),
+        (T::KimiK3, "<|open|>tools<|sep|><|open|>call tool=\"ping\" index=\"1\"<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>", "<|open|>tools<|sep|><|open|>call tool=\"ping\" index=\"1\"<|sep|><|open|>argument key=\"x\" type=\"string\"<|sep|>1<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|><|close|>message<|sep|>"),
+        (T::MinimaxM3, "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>", "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<x>1]<]minimax[>[</x>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"),
+        (T::Gemma4, "<|tool_call>call:ping{}<tool_call|>", "<|tool_call>call:ping{x:1}<tool_call|>"),
+        (T::Olmo3, "<function_calls>ping()</function_calls>", "<function_calls>ping(x=1)</function_calls>"),
+        (T::MuseSpark, " to=ping<|message|><atem:function_calls>\n<atem:invoke name=\"ping\">\n</atem:invoke>\n</atem:function_calls>", " to=ping<|message|><atem:function_calls>\n<atem:invoke name=\"ping\">\n<atem:parameter name=\"x\">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"),
+        (T::DeepSeekV4_1, "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"ping\">\n<｜DSML｜ parameter name=\"x\" string=\"true\">1</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"),
+    ] {
+        let format = table.format();
+        for strict_tools in [&closed, &absent_props, &via_ref] {
+            let tag = format.grammar_for(strict_tools, opts).expect("a tag");
+            assert!(accepts(&tag, empty), "{} closed empty", table.name());
+            assert!(!accepts(&tag, bogus), "{} closed bogus", table.name());
+        }
+        let via_ref_props = format.grammar_for(&ref_with_props, opts).expect("a tag");
+        assert!(
+            accepts(&via_ref_props, bogus)
+                && (matches!(table, T::MinimaxM3 | T::Gemma4) || accepts(&via_ref_props, empty)),
+            "{} ref with props",
+            table.name()
+        );
+        for open_tools in &opens {
+            let tag = format.grammar_for(open_tools, opts).expect("a tag");
+            assert!(accepts(&tag, empty) && accepts(&tag, bogus), "{} open", table.name());
+        }
+    }
+    let nested = mk(Some(json!({
+        "type": "object",
+        "properties": {
+            "c": {"type": "object", "properties": {}, "additionalProperties": false},
+            "a": {"type": "object", "additionalProperties": false},
+            "o": {"type": "object", "properties": {"k": {"type": "integer"}}, "additionalProperties": false},
+        },
+        "required": ["c"],
+    })));
+    for (table, ok, bad) in [
+        (T::Gemma4, "<|tool_call>call:ping{a:{},c:{}}<tool_call|>", "<|tool_call>call:ping{a:{x:1},c:{}}<tool_call|>"),
+        (T::MinimaxM3, "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>]<]minimax[>[</c>]<]minimax[>[<a>]<]minimax[>[</a>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>", "<tool_call>\n]<]minimax[>[<invoke name=\"ping\">]<]minimax[>[<c>ok]<]minimax[>[</c>]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>"),
+        (T::SeedOss, "<seed:tool_call>\n<function=ping>\n<parameter=c>{}</parameter>\n<parameter=a>{}</parameter>\n<parameter=o>{'k': 1}</parameter>\n</function>\n</seed:tool_call>", "<seed:tool_call>\n<function=ping>\n<parameter=c>{}</parameter>\n<parameter=a>{\"x\":1}</parameter>\n</function>\n</seed:tool_call>"),
+    ] {
+        let tag = table.format().grammar_for(&nested, opts).expect("a tag");
+        assert!(accepts(&tag, ok) && !accepts(&tag, bad), "{} nested", table.name());
     }
 }

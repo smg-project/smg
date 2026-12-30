@@ -89,7 +89,14 @@ impl Values<'_> {
             },
             Some(("boolean", _)) => pinned(words(json!({"type": "boolean"}), ["True", "False"])),
             Some(("null", _)) => pinned(words_only(["null", "None"])),
-            Some(("object" | "array", value)) => match self.spelling {
+            Some(("object", value)) => match self.spelling {
+                Spelling::Json => pinned(value),
+                Spelling::Python if schema::is_closed_empty(property, definitions) => {
+                    pinned(Grammar::ConstString("{}".to_string()))
+                }
+                Spelling::Python => self.text(),
+            },
+            Some(("array", value)) => match self.spelling {
                 Spelling::Json => pinned(value),
                 Spelling::Python => self.text(),
             },

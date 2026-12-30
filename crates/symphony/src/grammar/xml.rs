@@ -8,7 +8,8 @@ use serde_json::Value;
 
 use super::{
     schema::{
-        has_local_reference, keyword, kind, sent_bytes, shape, string_enum, Definitions, Required,
+        has_local_reference, is_closed_empty, keyword, kind, sent_bytes, shape, string_enum,
+        Definitions, Required,
     },
     words, CallMarkers, Count, Grammar, Tag,
 };
@@ -203,7 +204,11 @@ impl Writer<'_> {
             .and_then(Value::as_object)
             .filter(|properties| !properties.is_empty());
         let Some(properties) = properties else {
-            return self.any_text(close);
+            return if is_closed_empty(schema, definitions) {
+                Grammar::ConstString(String::new())
+            } else {
+                self.any_text(close)
+            };
         };
         if !budget.has_an_element() {
             // What the loop below would write for the whole object, before any property of it

@@ -149,12 +149,7 @@ fn string_attribute_calls(
                         parameter(format!("{}{key}\" string=\"", tags.parameter_open), value)
                     })
                 };
-                schema::arguments(parameters, held, || {
-                    match parameters.get("additionalProperties") {
-                        Some(Value::Bool(false)) => nothing(),
-                        _ => any(),
-                    }
-                })
+                schema::arguments(parameters, held, any)
             } else {
                 any()
             };
