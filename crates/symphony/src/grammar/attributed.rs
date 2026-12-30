@@ -602,7 +602,7 @@ mod tests {
             value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
         assert_eq!(
             payload,
-            value!({"format": {
+            value!({"format": {"type": "sequence", "elements": [{
                 "type": "plus",
                 "content": {"type": "sequence", "elements": [{"type": "or", "elements": [{
                     "type": "tag",
@@ -625,7 +625,10 @@ mod tests {
                     ]},
                     "end": "</function>",
                 }]}, newline, newline]},
-            }})
+            }, {"type": "optional", "content": {
+                "type": "any_text",
+                "excludes": ["<function name=\""],
+            }}]}})
         );
     }
 

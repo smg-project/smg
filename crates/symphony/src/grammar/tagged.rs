@@ -239,7 +239,7 @@ mod tests {
         ]});
         assert_eq!(
             payload,
-            value!({"format": {"type": "plus", "content": {"type": "sequence", "elements": [
+            value!({"format": {"type": "sequence", "elements": [{"type": "plus", "content": {"type": "sequence", "elements": [
                 {"type": "or", "elements": [
                     {
                         "type": "tag",
@@ -265,7 +265,7 @@ mod tests {
                 ]},
                 {"type": "optional", "content": {"type": "const_string", "value": "\n"}},
                 {"type": "optional", "content": {"type": "const_string", "value": "\n"}},
-            ]}}})
+            ]}}, {"type": "optional", "content": {"type": "any_text", "excludes": ["<tool_call>"]}}]}})
         );
     }
 
@@ -403,6 +403,9 @@ mod tests {
             payload["format"]["elements"][2],
             value!({"type": "const_string", "value": "\n\n"})
         );
-        assert_eq!(payload["format"]["elements"][3]["type"], "plus");
+        assert_eq!(
+            payload["format"]["elements"][3]["elements"][0]["type"],
+            "plus"
+        );
     }
 }

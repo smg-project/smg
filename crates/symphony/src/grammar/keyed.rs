@@ -145,7 +145,7 @@ mod tests {
     };
 
     fn required_calls(payload: &serde_json::Value) -> &[serde_json::Value] {
-        payload["format"]["content"]["elements"][0]["elements"]
+        payload["format"]["elements"][0]["content"]["elements"][0]["elements"]
             .as_array()
             .expect("the calls' tags")
     }
@@ -165,8 +165,12 @@ mod tests {
         let newline =
             value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
         assert_eq!(
-            payload,
-            value!({"format": {
+            payload["format"]["elements"][1],
+            value!({"type": "optional", "content": {"type": "any_text", "excludes": ["<tool_call>"]}})
+        );
+        assert_eq!(
+            payload["format"]["elements"][0],
+            value!({
                 "type": "plus",
                 "content": {"type": "sequence", "elements": [{"type": "or", "elements": [
                     {
@@ -213,7 +217,7 @@ mod tests {
                         "end": "\n</tool_call>",
                     },
                 ]}, newline, newline]},
-            }})
+            })
         );
     }
 
@@ -288,9 +292,10 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        assert_eq!(payload["format"]["type"], "tags_with_separator");
-        assert_eq!(payload["format"]["separator"], "");
-        let block = &payload["format"]["tags"][0];
+        let blocks = &payload["format"]["elements"][0];
+        assert_eq!(blocks["type"], "tags_with_separator");
+        assert_eq!(blocks["separator"], "");
+        let block = &blocks["tags"][0];
         assert_eq!(block["begin"], "<ifm|tool_calls>");
         assert_eq!(block["end"], "</ifm|tool_calls>");
         let inside = block["content"]["elements"]
@@ -352,9 +357,10 @@ mod tests {
                 "value": "</ifm|think>",
             }})
         );
-        assert_eq!(parts[2]["type"], "tags_with_separator");
-        assert_eq!(parts[2]["separator"], "");
-        assert_eq!(parts[2]["tags"][0]["begin"], "<ifm|tool_calls>");
+        let blocks = &parts[2]["elements"][0];
+        assert_eq!(blocks["type"], "tags_with_separator");
+        assert_eq!(blocks["separator"], "");
+        assert_eq!(blocks["tags"][0]["begin"], "<ifm|tool_calls>");
     }
 
     #[test]
@@ -391,7 +397,7 @@ mod tests {
                 "value": "</think:opensource>",
             }})
         );
-        let block = &payload["format"]["elements"][2];
+        let block = &payload["format"]["elements"][2]["elements"][0];
         assert_eq!(block["type"], "tags_with_separator");
         assert_eq!(block["separator"], "");
         assert_eq!(block["tags"][0]["begin"], "<tool_calls:opensource>");
@@ -404,7 +410,7 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let block = &payload["format"]["tags"][0];
+        let block = &payload["format"]["elements"][0]["tags"][0];
         assert_eq!(block["begin"], "<tool_calls>");
         assert_eq!(block["end"], "</tool_calls>");
         let inside = block["content"]["elements"]
@@ -478,7 +484,7 @@ mod tests {
             .grammar(&weather_tools(), true, false)
             .expect("a grammar")
             .payload();
-        let format = &payload["format"];
+        let format = &payload["format"]["elements"][0];
         assert_eq!(format["type"], "tags_with_separator");
         assert_eq!(format["separator"], "");
         let tags = format["tags"].as_array().expect("one way in");
@@ -520,7 +526,7 @@ mod tests {
                 .expect("a grammar")
                 .payload();
             assert_eq!(
-                payload["format"]["tags"][0]["content"]["style"],
+                payload["format"]["elements"][0]["tags"][0]["content"]["style"],
                 "glm_xml",
                 "{}",
                 format.name()
@@ -542,7 +548,9 @@ mod tests {
                 .grammar(&tools, true, false)
                 .expect("a grammar")
                 .payload();
-            let tags = payload["format"]["tags"].as_array().expect("the tags");
+            let tags = payload["format"]["elements"][0]["tags"]
+                .as_array()
+                .expect("the tags");
             assert!(!tags.is_empty(), "{}", format.name());
             for tag in tags {
                 assert_eq!(

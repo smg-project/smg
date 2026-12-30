@@ -1377,9 +1377,8 @@ fn accepts(grammar: &Grammar, text: &str) -> bool {
 }
 
 #[test]
-fn a_required_tag_takes_its_calls_and_no_text_after_them() {
+fn a_required_tag_takes_its_calls_then_words_and_no_call_after_them() {
     const CALL: &str = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>";
-    const BLOCK: &str = "<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>";
     let tools = [Tool {
         tool_type: "function".to_string(),
         function: Function {
@@ -1452,12 +1451,12 @@ fn a_required_tag_takes_its_calls_and_no_text_after_them() {
                 "{what}: three newlines between two calls"
             );
             assert!(
-                !accepts(&required, &format!("{before}{CALL}\nDone.")),
-                "{what}: words after a call"
+                accepts(&required, &format!("{before}{CALL}\nDone.")),
+                "{what}: words after the calls"
             );
             assert!(
-                !accepts(&required, &format!("{before}{CALL}\n{BLOCK}")),
-                "{what}: call-shaped text after a call"
+                !accepts(&required, &format!("{before}{CALL}\nDone.\n{CALL}")),
+                "{what}: a call after words"
             );
             assert!(
                 accepts(&one, &format!("{before}{CALL}")),
@@ -1595,7 +1594,8 @@ const ONE_BLOCK_OF: &[(&str, &str, [&str; 3])] = &[
 ];
 
 #[test]
-fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_after_a_call() {
+fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_words_after_the_calls_and_no_call_after_them(
+) {
     let tools: [Tool; 1] = [serde_json::from_value(json!({
         "type": "function",
         "function": {
@@ -1657,7 +1657,12 @@ fn a_required_tag_of_a_table_that_says_its_text_between_calls_takes_no_words_aft
                 "two calls",
             ),
             (format!("{one}{apart}{one}"), true, "two tags"),
-            (format!("{one}{apart}Done."), false, "words after a call"),
+            (format!("{one}{apart}Done."), true, "words after the calls"),
+            (
+                format!("{one}{apart}Done.{one}"),
+                false,
+                "a call after words",
+            ),
             (
                 format!("</think>{one}{one}"),
                 closed_first,
@@ -2027,7 +2032,10 @@ fn qwen3_5s_tag_is_the_tagged_tables_where_their_layouts_agree() {
     .expect("a tag")
     .payload();
     let newline = json!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
-    let (shaped, tagged) = (&shaped["format"], &tagged["format"]["content"]["elements"]);
+    let (shaped, tagged) = (
+        &shaped["format"],
+        &tagged["format"]["elements"][0]["content"]["elements"],
+    );
     assert_eq!(shaped["separator"], "\n");
     assert_eq!(tagged[1], newline);
     assert_eq!(tagged[2], newline);

@@ -707,7 +707,7 @@ mod tests {
             got["format"]["elements"][0],
             value!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
         );
-        let format = &got["format"]["elements"][1];
+        let format = &got["format"]["elements"][1]["elements"][0];
         assert_eq!(format["at_least_one"], true);
         assert_eq!(format["stop_after_first"], Value::Null);
         assert_eq!(

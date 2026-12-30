@@ -16,16 +16,17 @@ the backend does not compile, a JSON-schema feature xgrammar drops), the same
 refusal the vLLM path gives.
 
 The ``structural_tag_vocabulary`` key beside them: ``older`` when the xgrammar
-installed beside the engine predates the ``optional``, ``plus``, ``star`` and
-``token`` structural-tag nodes (0.1.33 is the first release with them) and so
-refuses a tag that carries one at compile time, ``xgrammar-0.2.7`` from that
-release on under a backend known to run it (the label is a floor, not the
-installed version); the Router spells an ``older`` worker's structural tags
-without ``optional``, ``plus`` and ``star``, the same language (a ``token``
-node stays as derived, so a table that writes single-token markers still meets
-the older compiler's refusal). Read off the distribution's metadata, never by
-importing xgrammar: once at start-up by the Rust launchers, at each
-``GetServerInfo`` by the Python servicers.
+installed beside the engine predates 0.1.34 (0.1.33 added ``optional``,
+``plus``, ``star`` and ``token``, and 0.1.34 is the first release that also
+takes an unlimited element before the end of a sequence) and so refuses a tag
+that carries one at compile time, ``xgrammar-0.2.7`` from that release on under
+a backend known to run it (the label is a floor, not the installed version);
+the Router spells an ``older`` worker's structural tags without ``optional``,
+``plus``, ``star`` or words after an unlimited element (a ``token`` node stays
+as derived, so a table that writes single-token markers still meets the older
+compiler's refusal). Read off the distribution's metadata, never by importing
+xgrammar: once at start-up by the Rust launchers, at each ``GetServerInfo`` by
+the Python servicers.
 
 Engine-free at import: the readers take the parsed server arguments. The vLLM
 servicers read the same facts off their engine's structured-outputs config
@@ -70,16 +71,17 @@ SGLANG_DEFAULT_GRAMMAR_BACKEND = "xgrammar"
 # The `server_args` key (SGLang, TokenSpeed) and the `GetServerInfo` field
 # (vLLM, TensorRT-LLM) naming the vocabulary of structural-tag nodes the
 # engine's grammar compiler takes, and its values: `older` for an xgrammar
-# that predates the `optional`, `plus`, `star` and `token` nodes and refuses a
-# tag that carries one (the Router's older spelling leaves out `optional`,
-# `plus` and `star`; a `token` node stays as derived), `xgrammar-0.2.7`
-# from that release on under a backend known to run it. Absent otherwise.
+# below 0.1.34 (the Router's older spelling leaves out `optional`, `plus`,
+# `star` and words after an unlimited element; a `token` node stays as
+# derived), `xgrammar-0.2.7` from that release on under a backend known to
+# run it. Absent otherwise.
 STRUCTURAL_TAG_VOCABULARY_KEY = "structural_tag_vocabulary"
 STRUCTURAL_TAG_VOCABULARY_OLDER = "older"
 STRUCTURAL_TAG_VOCABULARY_XGRAMMAR_0_2_7 = "xgrammar-0.2.7"
-# The first xgrammar release whose structural tags take every node the Router
-# writes (its 0.1.33 added the optional, plus, star and token-level formats).
-XGRAMMAR_CURRENT_VOCABULARY_SINCE = (0, 1, 33)
+# The first xgrammar release whose structural tags take every form the Router
+# writes: 0.1.33 added optional, plus, star and token, and 0.1.34 is the first
+# release that also accepts an unlimited element before the end of a sequence.
+XGRAMMAR_CURRENT_VOCABULARY_SINCE = (0, 1, 34)
 # The release `xgrammar-0.2.7` names. Earlier ones misread some tables' tags for a strict tool under
 # `auto`: 0.1.33 refuses a list inside a sequence, and 0.2.5.post1 ends a `glm_xml` value early.
 XGRAMMAR_STRICT_UNDER_AUTO_SINCE = (0, 2, 7)
