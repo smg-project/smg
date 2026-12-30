@@ -113,6 +113,23 @@ pub fn default_ready_response() -> EngineCoreReadyResponse {
     }
 }
 
+/// A TokenSpeed rank that accepts cache session IDs and control calls.
+pub fn tokenspeed_cache_ready_response() -> EngineCoreReadyResponse {
+    let mut ready = default_ready_response();
+    let fields = "rid http_worker_ipc input_text input_ids sampling_params return_logprob logprob_start_len top_logprobs_num token_ids_logprob stream input_embeds session_params custom_logit_processor return_hidden_states created_time bootstrap_host bootstrap_port bootstrap_room input_multi_ids input_extra_infos input_ids_unpadded multimodal_inputs validation_error data_parallel_rank cache_session_id";
+    ready.positional_layouts.insert(
+        "TokenizedGenerateReqInput".into(),
+        fields.split_whitespace().map(str::to_owned).collect(),
+    );
+    ready.positional_layouts.insert(
+        "ControlReplySlim".into(),
+        ["call_id", "success", "message", "engine_index"]
+            .map(str::to_owned)
+            .to_vec(),
+    );
+    ready
+}
+
 /// [`default_ready_response`] as an SGLang plugin reports it: with its release and the encode
 /// dispatch's failure notice among its declared structs.
 pub fn sglang_ready_response() -> EngineCoreReadyResponse {

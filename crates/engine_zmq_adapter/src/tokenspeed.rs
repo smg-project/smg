@@ -1197,29 +1197,15 @@ pub(crate) fn normalize_finish_reason(reason: &str) -> &'static str {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use engine_zmq_client::mock_engine::default_ready_response;
+    use engine_zmq_client::mock_engine::{
+        default_ready_response, tokenspeed_cache_ready_response as cache_ready,
+    };
     use openai_protocol::worker::RuntimeType;
 
     use super::*;
     use crate::test_support::{connected_pair, two_logprob_chunks_then_the_complete};
 
     mod logprobs;
-
-    fn cache_ready() -> EngineCoreReadyResponse {
-        let mut ready = default_ready_response();
-        let fields = "rid http_worker_ipc input_text input_ids sampling_params return_logprob logprob_start_len top_logprobs_num token_ids_logprob stream input_embeds session_params custom_logit_processor return_hidden_states created_time bootstrap_host bootstrap_port bootstrap_room input_multi_ids input_extra_infos input_ids_unpadded multimodal_inputs validation_error data_parallel_rank cache_session_id";
-        ready.positional_layouts.insert(
-            "TokenizedGenerateReqInput".into(),
-            fields.split_whitespace().map(str::to_owned).collect(),
-        );
-        ready.positional_layouts.insert(
-            "ControlReplySlim".into(),
-            ["call_id", "success", "message", "engine_index"]
-                .map(str::to_owned)
-                .to_vec(),
-        );
-        ready
-    }
 
     #[test]
     fn mixed_session_capabilities_keep_ordinary_generation_available() {
