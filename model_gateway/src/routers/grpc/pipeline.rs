@@ -401,27 +401,12 @@ impl RequestPipeline {
         Ok(())
     }
 
-    pub(super) fn check_text_validation_scope(
+    pub(super) fn check_validation_scope(
         &self,
         tenant: &TenantRequestMeta,
         model: &str,
-    ) -> Result<(), Response> {
-        if scope_of_meta(Some(tenant)).is_some() {
-            return self.check_inference_pool_scope(Some(tenant), model);
-        }
-        self.stages.worker_selection.check_chat_roles(
-            model,
-            helpers::middleware_request_id(Some(tenant)),
-            || false,
-        )
-    }
-
-    pub(super) fn check_chat_validation_scope(
-        &self,
-        tenant: &TenantRequestMeta,
-        model: &str,
-        request: &ChatCompletionRequest,
         components: &SharedComponents,
+        has_media: impl FnOnce() -> bool,
     ) -> Result<(), Response> {
         use llm_tokenizer::traits::MediaHandling;
 
@@ -442,9 +427,7 @@ impl RequestPipeline {
                             tokenizer.renderer_capabilities().media_handling
                                 == MediaHandling::Preprocess
                         });
-                processes_media
-                    && !super::multimodal::media_plan_chat(&request.messages, &request.other)
-                        .is_empty()
+                processes_media && has_media()
             },
         )
     }
@@ -513,11 +496,14 @@ impl RequestPipeline {
                         .get::<ProfileContentRefusal>()
                         .is_some()
                 {
-                    self.check_chat_validation_scope(
+                    self.check_validation_scope(
                         tenant,
                         &ctx.input.model_id,
-                        request,
                         &ctx.components,
+                        || {
+                            !super::multimodal::media_plan_chat(&request.messages, &request.other)
+                                .is_empty()
+                        },
                     )?;
                 }
             }

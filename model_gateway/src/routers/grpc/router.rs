@@ -43,7 +43,7 @@ use super::{
     },
     context::{RequestType, SharedComponents},
     mode::Mode,
-    multimodal::{mm_settings, MultimodalComponents},
+    multimodal::{media_plan_chat, media_plan_messages, mm_settings, MultimodalComponents},
     pipeline::{Endpoint, PipelineDeps, RequestPipeline},
     regular::{
         responses,
@@ -294,7 +294,9 @@ impl GrpcRouter {
             Ok(()) => self.check_scope_at_admission(tenant_meta, served, false),
             Err(err) => self
                 .pipeline
-                .check_chat_validation_scope(tenant_meta, served, &body, &self.shared_components)
+                .check_validation_scope(tenant_meta, served, &self.shared_components, || {
+                    !media_plan_chat(&body.messages, &body.other).is_empty()
+                })
                 .and_then(|()| Err(openai_protocol::validated::validation_error_response(&err))),
         };
         if let Err(refusal) = result {
@@ -445,10 +447,12 @@ impl GrpcRouter {
                 return response;
             }
             if let Some(refusal) = effort_refusal {
-                return match self
-                    .pipeline
-                    .check_text_validation_scope(tenant_meta, model_id)
-                {
+                return match self.pipeline.check_validation_scope(
+                    tenant_meta,
+                    model_id,
+                    &self.shared_components,
+                    || false,
+                ) {
                     Ok(()) => refusal,
                     Err(scope_refusal) => scope_refusal,
                 };
@@ -622,14 +626,28 @@ impl GrpcRouter {
         .await
     }
 
-    /// Puts the level the resolved model takes in the place of a Messages `output_config.effort`.
-    /// A missing worker is answered ahead of an effort the model refuses.
-    fn settle_messages_effort(
+    /// Local Messages replies (`count_tokens` and `max_tokens: 0`) need only pool scope and a served
+    /// model.
+    fn check_local_messages_scope(
         &self,
         tenant_meta: &TenantRequestMeta,
+        served: &str,
+    ) -> Result<(), Response> {
+        self.pipeline
+            .check_inference_pool_scope(Some(tenant_meta), served)?;
+        if !self.worker_registry.contains_model(served) {
+            return Err(error::model_not_found(served));
+        }
+        Ok(())
+    }
+
+    /// Puts the level the resolved model takes in the place of a Messages `output_config.effort`.
+    /// On refusal, `check_scope` runs first so a missing worker or model wins.
+    fn settle_messages_effort(
         config: &mut Option<Box<OutputConfig>>,
         requested: &str,
         canonical: Option<&str>,
+        check_scope: impl FnOnce() -> Result<(), Response>,
     ) -> Result<(), Response> {
         let Some(effort) = config.as_mut().and_then(|config| config.effort.as_mut()) else {
             return Ok(());
@@ -641,14 +659,11 @@ impl GrpcRouter {
                 *effort = level.to_owned();
                 Ok(())
             }
-            Err(error) => self
-                .pipeline
-                .check_text_validation_scope(tenant_meta, canonical.unwrap_or(requested))
-                .and_then(|()| {
-                    Err(openai_protocol::validated::validation_error_response(
-                        &error,
-                    ))
-                }),
+            Err(error) => check_scope().and_then(|()| {
+                Err(openai_protocol::validated::validation_error_response(
+                    &error,
+                ))
+            }),
         }
     }
 
@@ -664,11 +679,24 @@ impl GrpcRouter {
         let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_owned();
         // The handler's `Arc` is the only handle here, so this borrows the request in place.
         let canonical_body = Arc::make_mut(&mut body);
-        if let Err(refusal) = self.settle_messages_effort(
-            tenant_meta,
+        let local = canonical_body.max_tokens == 0;
+        let messages = &canonical_body.messages;
+        if let Err(refusal) = Self::settle_messages_effort(
             &mut canonical_body.output_config,
             model_id,
             canonical.as_deref(),
+            || {
+                if local {
+                    self.check_local_messages_scope(tenant_meta, &model_id_cloned)
+                } else {
+                    self.pipeline.check_validation_scope(
+                        tenant_meta,
+                        &model_id_cloned,
+                        &self.shared_components,
+                        || !media_plan_messages(messages).is_empty(),
+                    )
+                }
+            },
         ) {
             const ENDPOINT: &str = metrics_labels::ENDPOINT_MESSAGES;
             let stream = canonical_body.stream.unwrap_or(false);
@@ -694,9 +722,11 @@ impl GrpcRouter {
         let canonical = self.worker_registry.resolve_model_alias(model_id);
         let canonical = canonical.as_deref();
         canonical.unwrap_or(model_id).clone_into(&mut body.model);
+        Self::settle_messages_effort(&mut body.output_config, model_id, canonical, || {
+            self.check_local_messages_scope(tenant_meta, &body.model)
+        })?;
         self.pipeline
-            .check_inference_pool_scope(Some(tenant_meta), &body.model)?;
-        self.settle_messages_effort(tenant_meta, &mut body.output_config, model_id, canonical)
+            .check_inference_pool_scope(Some(tenant_meta), &body.model)
     }
 
     async fn route_messages_impl(

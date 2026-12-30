@@ -776,19 +776,140 @@ async fn glm53_messages_map_efforts_and_refuse_none_as_responses_do() {
 #[tokio::test]
 async fn a_refused_messages_effort_does_not_hide_a_missing_decode_worker() {
     const MODEL: &str = "messages-partial/glm-5.3";
+    const UNSERVED: &str = "messages-unserved/glm-5.3";
+    assert!(ProviderProfile::for_resolved_model(UNSERVED, None)
+        .validate_messages_effort(UNSERVED, None, "none")
+        .is_err());
     let ctx = grpc_ctx(pd_routing_mode()).await;
     let seen = Seen::default();
     serve_role(&ctx, &seen, ModelCard::new(MODEL), WorkerType::Prefill).await;
     let router = GrpcRouter::new(&ctx, Mode::PrefillDecode).expect("router");
     let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
 
-    for (model, status) in [
-        (MODEL, StatusCode::SERVICE_UNAVAILABLE),
-        ("messages-partial/unserved-glm-5.3", StatusCode::NOT_FOUND),
+    let response = router
+        .route_messages(None, &tenant, Arc::new(messages_body(MODEL, "none")), MODEL)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(response.headers().contains_key(RETRY_AFTER));
+
+    let response = router
+        .route_messages(
+            None,
+            &tenant,
+            Arc::new(messages_body(UNSERVED, "none")),
+            UNSERVED,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let mut zero_ok: CreateMessageRequest = messages_body(MODEL, "minimal");
+    zero_ok.max_tokens = 0;
+    assert_eq!(
+        router
+            .route_messages(None, &tenant, Arc::new(zero_ok), MODEL)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        router
+            .route_messages_count_tokens(None, &tenant, messages_body(MODEL, "minimal"), MODEL)
+            .await
+            .status(),
+        StatusCode::OK
+    );
+
+    let mut zero_bad: CreateMessageRequest = messages_body(MODEL, "none");
+    zero_bad.max_tokens = 0;
+    let response = router
+        .route_messages(None, &tenant, Arc::new(zero_bad), MODEL)
+        .await;
+    assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+
+    let response = router
+        .route_messages_count_tokens(None, &tenant, messages_body(MODEL, "none"), MODEL)
+        .await;
+    assert_refused_before_dispatch(response, &seen, "reasoning_effort_not_allowed").await;
+
+    let mut zero_unserved: CreateMessageRequest = messages_body(UNSERVED, "none");
+    zero_unserved.max_tokens = 0;
+    assert_eq!(
+        router
+            .route_messages(None, &tenant, Arc::new(zero_unserved), UNSERVED)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        router
+            .route_messages_count_tokens(None, &tenant, messages_body(UNSERVED, "none"), UNSERVED)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn epd_messages_effort_refusal_needs_an_encoder_only_when_media_is_encoded() {
+    use llm_tokenizer::traits::{MediaHandling, RendererCapabilities, Tokenizer};
+    const MODEL: &str = "messages-epd/glm-5.3";
+    for (handling, prepared, encode) in [
+        (MediaHandling::TemplateText, false, false),
+        (MediaHandling::TextOnly, false, false),
+        (MediaHandling::Preprocess, false, true),
+        (MediaHandling::TemplateText, true, true),
     ] {
-        let body = Arc::new(messages_body(model, "none"));
-        let response = router.route_messages(None, &tenant, body, model).await;
-        assert_eq!(response.status(), status, "{model}");
+        let config = grpc_config(epd_routing_mode())
+            .startup_worker_runtime_type(prepared.then_some(RuntimeType::Sglang))
+            .build_unchecked();
+        let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+        assert_eq!(ctx.router_config.is_sglang_epd(), prepared);
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(
+            llm_tokenizer::MockTokenizer::new().with_renderer_capabilities(RendererCapabilities {
+                media_handling: handling,
+                ..Default::default()
+            }),
+        );
+        ctx.tokenizer_registry
+            .load(MODEL, MODEL, "mock", || async move { Ok(tokenizer) })
+            .await
+            .expect("tokenizer");
+        for (url, role) in [
+            ("grpc://127.0.0.1:9311", WorkerType::Prefill),
+            ("grpc://127.0.0.1:9312", WorkerType::Decode),
+        ] {
+            register_worker(&ctx, url, role, ModelCard::new(MODEL));
+        }
+        let router = GrpcRouter::new(&ctx, Mode::EncodePrefillDecode).expect("router");
+        let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+        let image: CreateMessageRequest = serde_json::from_value(json!({
+            "model": MODEL,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": [{
+                "type": "image",
+                "source": {"type": "url", "url": "https://example.com/image.png"}
+            }]}],
+            "output_config": {"effort": "none"},
+        }))
+        .expect("image Messages request");
+        let response = router
+            .route_messages(None, &tenant, Arc::new(image), MODEL)
+            .await;
+        if encode {
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert!(response.headers().contains_key(RETRY_AFTER));
+            assert!(placement::refusal_reason(&response)
+                .expect("missing role")
+                .contains("encode"));
+            let text = Arc::new(messages_body(MODEL, "none"));
+            assert_chat_error(
+                router.route_messages(None, &tenant, text, MODEL).await,
+                "reasoning_effort_not_allowed",
+            )
+            .await;
+        } else {
+            assert_chat_error(response, "reasoning_effort_not_allowed").await;
+        }
     }
 }
 
