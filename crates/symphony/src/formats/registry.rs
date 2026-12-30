@@ -545,6 +545,7 @@ mod tests {
             ("nvidia/DeepSeek-V4.1-Flash-1017-NVFP4", Table::DeepSeekV4_1),
             ("microsoft/UserRepGen-4B", Table::Qwen3Tagged),
             ("nvidia/Qwen3.8-Flash-Next-FP4-Local", Table::Qwen3Tagged),
+            ("Qwen/Qwen4-35B-A3B-FP8", Table::Qwen3Tagged),
             (
                 "autotrust/Qwen3.8-Flash-Next-E384-FP4-Local",
                 Table::Qwen3Tagged,
@@ -606,6 +607,7 @@ mod tests {
             ),
             ("arcee-ai/arcee-blitz-caller-beta", "arcee-ai/Caller"),
             ("LiquidAI/LFM3-1.7B-NVFP4", "LiquidAI/LFM3-1.7B"),
+            ("Qwen/Qwen4-35B-A3B", "LiquidAI/LFM3-1.7B"),
             ("LiquidAI/LFM3-Audio-2B", "LiquidAI/LFM3-1.7B"),
             ("LiquidAI/LFM2-1.2B", "LiquidAI/LFM2.5-1.2B-Instruct"),
             ("LiquidAI/LFM2-1.2B-RAG", "LiquidAI/LFM2.5-1.2B-Instruct"),
