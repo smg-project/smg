@@ -4718,6 +4718,13 @@ impl TokenizerTrait for HuggingFaceTokenizer {
         matches!(self.renderer, Renderer::DeepseekV41(_))
     }
 
+    fn keeps_empty_tool_calls(&self) -> bool {
+        matches!(
+            self.renderer,
+            Renderer::DeepseekV4 | Renderer::DeepseekV41(_)
+        )
+    }
+
     fn native_thinking_mode(
         &self,
         template_kwargs: Option<&HashMap<String, serde_json::Value>>,

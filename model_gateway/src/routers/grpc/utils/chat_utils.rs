@@ -1430,6 +1430,10 @@ pub(crate) fn can_split_by_template(msgs: &[Value], anchors: &[ControlSpan], con
 
 type SplitIndexMap = Option<Vec<Option<usize>>>;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chat render inputs and table asker"
+)]
 fn process_content_format_keyed(
     messages: &[ChatMessage],
     content_format: ChatTemplateContentFormat,
@@ -1438,6 +1442,7 @@ fn process_content_format_keyed(
     call_turns: &dyn Fn() -> CallTurns,
     message_index_map: Option<&[Option<usize>]>,
     anchors: &mut Vec<ControlSpan>,
+    keep_empty_tool_calls: bool,
 ) -> Result<(Vec<Value>, SplitIndexMap), PromptError> {
     // The transform below writes a media part without its text under the
     // OpenAI format, and under the string format wherever the template has
@@ -1532,6 +1537,11 @@ fn process_content_format_keyed(
                     ..
                 } = message
                 {
+                    if calls.is_empty() && !keep_empty_tool_calls {
+                        // Templates testing `'tool_calls' in m` take `[]` as a call turn;
+                        // renderers whose tool-result order clears on `[]` keep it.
+                        obj.shift_remove("tool_calls");
+                    }
                     several_calls |= calls.len() > 1;
                     let thought_beside_calls = !calls.is_empty()
                         && reasoning
@@ -1722,6 +1732,7 @@ pub(crate) fn process_content_format_with_order(
         &CallTurns::default,
         None,
         &mut Vec::new(),
+        false,
     )
     .map(|(values, _)| values)
 }
@@ -2636,6 +2647,7 @@ fn prepare_chat_template(
         call_turns,
         message_index_map,
         anchors,
+        tokenizer.keeps_empty_tool_calls(),
     )?;
     if tokenizer.one_call_a_message(request.tools.as_deref().map(<[_]>::len))
         && can_split_by_template(&messages, anchors, request.continues_final_assistant())
