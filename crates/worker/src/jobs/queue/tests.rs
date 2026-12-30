@@ -183,6 +183,19 @@ async fn a_registration_is_refused_while_one_is_in_flight() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn releasing_an_unsubmitted_claim_allows_a_retry() {
+    let script = ScriptQueue::new(false);
+    let job = Work::Other("registration");
+    assert!(script.queue.claim_if_idle(&job));
+    assert!(!script.queue.claim_if_idle(&job));
+    assert!(script.queue.has_registration_in_flight(job.key()));
+    script.queue.release_claim(&job);
+    assert!(!script.queue.has_registration_in_flight(job.key()));
+    assert!(script.queue.claim_if_idle(&job));
+    script.queue.release_claim(&job);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_hosts_registration_type_name_guards_its_key() {
     let script = ScriptQueue::new(false);
     let job = Work::Other("registration");

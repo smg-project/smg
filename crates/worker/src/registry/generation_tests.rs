@@ -1098,8 +1098,7 @@ fn racing_stale_lock_and_mesh_reimport_do_not_double_count_alias_claims() {
     });
 
     let (local_res, mesh_res) = thread::scope(|scope| {
-        let local_handle =
-            scope.spawn(|| registry.register_inner(local_worker, WorkerOrigin::Local, true));
+        let local_handle = scope.spawn(|| registry.register(local_worker));
         while Arc::strong_count(&stale_lock) < 3 {
             thread::yield_now();
         }
@@ -1107,8 +1106,17 @@ fn racing_stale_lock_and_mesh_reimport_do_not_double_count_alias_claims() {
 
         let hold_update = registry.global_routing_update.lock();
         drop(hold_stale);
-        let mesh_handle =
-            scope.spawn(|| registry.register_inner(mesh_worker, WorkerOrigin::Mesh, true));
+        let mesh_handle = scope.spawn(|| {
+            registry.register_inner(
+                mesh_worker,
+                Some(ImportRecord {
+                    version: 1,
+                    from_spec: false,
+                }),
+                None,
+                true,
+            )
+        });
 
         for _ in 0..2 {
             models_rx

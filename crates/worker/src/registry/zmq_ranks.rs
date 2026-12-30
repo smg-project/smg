@@ -68,9 +68,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 return false;
             }
             for rank in &ranks {
-                if let Some(rank_id) =
-                    self.register_inner(Arc::clone(rank), WorkerOrigin::Local, false)
-                {
+                if let Some(rank_id) = self.register_inner(Arc::clone(rank), None, None, false) {
                     published.push((rank_id, Arc::clone(rank)));
                 } else {
                     for (rank_id, rank) in published.drain(..) {
@@ -115,7 +113,7 @@ impl<G: Generation> WorkerRegistry<G> {
             };
             matches!(&basic.zmq_rank_discovery, ZmqRankDiscovery::Expanded { id: parent, .. } if parent == id)
         });
-        if !has_ranks {
+        if !has_ranks && !self.url_claims.read().pending.contains(base) {
             self.drop_unused_reservation(base, id, update);
         }
     }
@@ -186,7 +184,17 @@ mod tests {
             .expand_connected_zmq_ranks(&id, source.revision() + 1, &source)
             .unwrap()
             .is_empty());
-        let other = Arc::new(BasicWorkerBuilder::new(rank_url(source.url(), 1)).build());
+        let address = rank_url(source.url(), 1);
+        let reservation = registry.reserve_id_for_url(&address);
+        assert!(registry
+            .expand_connected_zmq_ranks(&id, source.revision(), &source)
+            .is_err());
+        assert_eq!(
+            registry.get_id_by_url_or_reservation(&address),
+            Some(reservation)
+        );
+        assert!(registry.has_pending_reservation(&address));
+        let other = Arc::new(BasicWorkerBuilder::new(address).build());
         let occupied = registry.register(other).unwrap();
         assert!(registry
             .expand_connected_zmq_ranks(&id, source.revision(), &source)

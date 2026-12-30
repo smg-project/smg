@@ -5,7 +5,9 @@
 use std::sync::mpsc as test_mpsc;
 use std::{
     cell::RefCell,
-    collections::{btree_map, hash_map::Entry as HashMapEntry, BTreeMap, BTreeSet, HashSet},
+    collections::{
+        btree_map, hash_map::Entry as HashMapEntry, BTreeMap, BTreeSet, HashMap, HashSet,
+    },
     num::NonZeroUsize,
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
@@ -36,7 +38,7 @@ use crate::{
     health::{circuit_breaker::CircuitState, liveness},
     identity::{
         basic::{ConnectionMode, RuntimeType, Worker, WorkerType},
-        endpoint::Endpoint,
+        endpoint::{Endpoint, Scheme},
         sampling_defaults::DEFAULT_SAMPLING_PARAMS_LABEL,
     },
     metrics::writers::Metrics,
@@ -732,6 +734,8 @@ struct TransitionTestHooks {
     before_atomic_event_flush: Option<(test_mpsc::Sender<()>, test_mpsc::Receiver<()>)>,
     #[cfg(test)]
     on_reservation_lock_contended: Option<test_mpsc::Sender<bool>>,
+    #[cfg(test)]
+    on_alias_scan: Option<fn(&parking_lot::Mutex<FleetUpdate>)>,
 }
 
 pub(crate) struct ProbeSnapshot {
@@ -743,6 +747,16 @@ pub(crate) struct ProbeSnapshot {
 
 type ExternalUrls = [Arc<Vec<Arc<str>>>; ANY_PROV];
 type PublishedExternalUrls = FxHashMap<Arc<str>, (Weak<dyn Worker>, usize)>;
+
+#[derive(Debug, Default)]
+struct UrlClaims {
+    /// Local registrations which have reserved a URL but have no worker yet.
+    pending: HashSet<String>,
+    /// Successful POST ids kept for polling a normalized worker or its ranks.
+    completed_aliases: HashSet<String>,
+    /// Imports a local registration can take over under an equivalent spelling.
+    guarded_imports: HashMap<String, WorkerId>,
+}
 
 #[derive(Debug)]
 pub struct WorkerRegistry<G> {
@@ -777,6 +791,8 @@ pub struct WorkerRegistry<G> {
     connection_workers: Arc<DashMap<ConnectionMode, WorkerIdIndex>>,
 
     url_to_id: Arc<DashMap<String, WorkerId, FxBuildHasher>>,
+    /// Take the fleet lock before this lock when an import needs both.
+    url_claims: parking_lot::RwLock<UrlClaims>,
 
     ranked_dp_bases: DashMap<String, usize, FxBuildHasher>,
 
@@ -863,6 +879,7 @@ impl<G: Generation> WorkerRegistry<G> {
             type_workers: Arc::new(DashMap::new()),
             connection_workers: Arc::new(DashMap::with_shard_amount(capped_shards)),
             url_to_id: Arc::new(DashMap::with_hasher(FxBuildHasher)),
+            url_claims: parking_lot::RwLock::default(),
             ranked_dp_bases: DashMap::with_hasher_and_shard_amount(FxBuildHasher, capped_shards),
             worker_mutation_locks: Arc::new(DashMap::with_shard_amount(capped_shards)),
             model_overloaded: Arc::new(DashMap::with_hasher_and_shard_amount(
@@ -1043,6 +1060,15 @@ impl<G: Generation> WorkerRegistry<G> {
     /// [`Self::get_id_by_url`] answers for live workers alone.
     pub fn get_id_by_url_or_reservation(&self, url: &str) -> Option<WorkerId> {
         self.url_to_id.get(url).map(|id| id.clone())
+    }
+
+    /// A pending local registration of this URL or its legacy scheme-less spelling.
+    pub fn has_pending_reservation(&self, url: &str) -> bool {
+        self.url_claims
+            .read()
+            .pending
+            .iter()
+            .any(|pending| Scheme::matching_worker_urls(url, pending))
     }
 
     /// Skips ids present in `url_to_id` but missing from `workers`: a reservation for a bare URL
@@ -1938,7 +1964,7 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Register a new local worker under its URL's id, a reserved one included; `None` when a
     /// worker already stands there.
     pub fn register(&self, worker: Arc<dyn Worker>) -> Option<WorkerId> {
-        self.register_inner(worker, WorkerOrigin::Local, true)
+        self.register_inner(worker, None, None, true)
     }
 
     /// Register or replace a worker (upsert).
@@ -2113,12 +2139,6 @@ impl<G: Generation> WorkerRegistry<G> {
         let lock = self.mutation_lock_for(worker_id);
         let _guard = lock.lock();
 
-        if let Some(record) = import {
-            if !self.import_rebuild_wanted(worker_id, record) {
-                return false;
-            }
-        }
-
         let Some(old_worker) = self.workers.get(worker_id).map(|entry| entry.clone()) else {
             return false;
         };
@@ -2156,6 +2176,13 @@ impl<G: Generation> WorkerRegistry<G> {
                 "replace() does not support URL changes"
             );
             return false;
+        }
+
+        // Check the URL before a no-spec import can advance a reused ID's version.
+        if let Some(record) = import {
+            if !self.import_rebuild_wanted(worker_id, record) {
+                return false;
+            }
         }
 
         // Capture before deindexing untracks `old_worker`, so the monitor
@@ -2351,6 +2378,10 @@ impl<G: Generation> WorkerRegistry<G> {
         }
 
         if let Some(origin) = promote_origin {
+            self.url_claims
+                .write()
+                .guarded_imports
+                .remove(new_worker.url());
             self.worker_origins.insert(worker_id.clone(), origin);
             // The revision is raised past the record's version before the `Replaced` event, since
             // the shared runtime's revision restarts at zero with the process.
@@ -2417,6 +2448,35 @@ impl<G: Generation> WorkerRegistry<G> {
         F: FnOnce(&Arc<dyn Worker>) -> (T, Option<WorkerStatus>),
     {
         self.transition_under_lock(worker_id, Some(expected_revision), f)
+    }
+
+    /// Run a status decision only on the registered object that the caller holds.
+    /// A mesh replay may advance that same object's revision before activation.
+    pub fn apply_if_current<T>(
+        &self,
+        worker_id: &WorkerId,
+        expected: &Arc<dyn Worker>,
+        decide: impl FnOnce(&Arc<dyn Worker>) -> (T, Option<WorkerStatus>),
+    ) -> Option<(T, Option<(WorkerStatus, WorkerStatus)>)> {
+        let (result, transition) = self.transition_under_lock(worker_id, None, |held| {
+            if Arc::ptr_eq(held, expected) {
+                let (value, status) = decide(held);
+                (Some(value), status)
+            } else {
+                (None, None)
+            }
+        })?;
+        Some((result?, transition))
+    }
+
+    /// Replacements share revision state. Pin the worker and revision under one lock.
+    pub fn revision_if_current(
+        &self,
+        worker_id: &WorkerId,
+        expected: &Arc<dyn Worker>,
+    ) -> Option<u64> {
+        self.apply_if_current(worker_id, expected, |held| (held.revision(), None))
+            .map(|(revision, _)| revision)
     }
 
     /// Runs `f` under the worker's mutation lock only while `worker` is still the live object
@@ -2814,11 +2874,43 @@ impl<G: Generation> WorkerRegistry<G> {
         model_ids
     }
 
-    /// Reserve (or retrieve) a stable UUID for a worker URL.
-    pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
-        // Under the fleet lock, so a removal mid-teardown cannot hand out the id it is unbinding.
+    /// Reserve a POST polling ID or return the publisher that won the address.
+    pub fn reserve_id_for_post(&self, url: &str) -> Result<WorkerId, WorkerId> {
         let _update = self.lock_global_for_reservation();
-        self.url_to_id.entry(url.to_string()).or_default().clone()
+        let mut claims = self.url_claims.write();
+        if let Some(id) = claims.guarded_imports.get(url) {
+            return Err(id.clone());
+        }
+        Ok(self.reserve_url(url, &mut claims))
+    }
+
+    /// POSTs must use [`Self::reserve_id_for_post`] to avoid promoting imports.
+    pub fn reserve_id_for_url(&self, url: &str) -> WorkerId {
+        // A removal mid-teardown must not hand out the id it is unbinding.
+        let _update = self.lock_global_for_reservation();
+        self.reserve_url(url, &mut self.url_claims.write())
+    }
+
+    fn reserve_url(&self, url: &str, claims: &mut UrlClaims) -> WorkerId {
+        if claims.completed_aliases.remove(url) {
+            claims.pending.insert(url.to_owned());
+        }
+        self.url_to_id
+            .entry(url.to_owned())
+            .or_insert_with(|| {
+                claims.pending.insert(url.to_owned());
+                WorkerId::new()
+            })
+            .clone()
+    }
+
+    /// Keep the polling alias when the worker or its ranks use a different URL.
+    pub fn finish_reservation(&self, url: &str, id: &WorkerId) {
+        let mut claims = self.url_claims.write();
+        if self.get_id_by_url_or_reservation(url).as_ref() == Some(id) && claims.pending.remove(url)
+        {
+            claims.completed_aliases.insert(url.to_owned());
+        }
     }
 
     /// Drop the id [`Self::reserve_id_for_url`] reserved for `url` unless a worker registered under
@@ -2837,10 +2929,13 @@ impl<G: Generation> WorkerRegistry<G> {
     }
 
     fn drop_unused_reservation(&self, url: &str, worker_id: &WorkerId, _update: &FleetUpdate) {
+        let mut claims = self.url_claims.write();
         let released = self.url_to_id.remove_if(url, |_, id| {
             id == worker_id && !self.workers.contains_key(id)
         });
         if released.is_some() {
+            claims.pending.remove(url);
+            claims.completed_aliases.remove(url);
             self.worker_mutation_locks
                 .remove_if(worker_id, |_, lock| Arc::strong_count(lock) == 1);
         }
@@ -2926,8 +3021,14 @@ impl<G: Generation> WorkerRegistry<G> {
             }
             self.pool_sizes.left(worker.as_ref());
             if !keep_reservation {
-                self.url_to_id
-                    .remove_if(worker.url(), |_, id| id == worker_id);
+                let mut claims = self.url_claims.write();
+                if self
+                    .url_to_id
+                    .remove_if(worker.url(), |_, id| id == worker_id)
+                    .is_some()
+                {
+                    claims.guarded_imports.remove(worker.url());
+                }
             }
             #[cfg(feature = "workflow")]
             self.release_empty_zmq_group(&worker, &update);
@@ -3125,21 +3226,70 @@ impl<G: Generation> WorkerRegistry<G> {
         }
     }
 
+    /// Remove exactly this mesh import, without touching a local claim or replacement.
+    pub fn remove_remote_if_current(
+        &self,
+        worker_id: &WorkerId,
+        expected: &Arc<dyn Worker>,
+    ) -> Option<Arc<dyn Worker>> {
+        self.remove_inner(
+            worker_id,
+            Some(WorkerOrigin::Mesh),
+            Some(&mut |current| Arc::ptr_eq(current, expected)),
+            false,
+        )
+    }
+
     fn register_inner(
         &self,
         worker: Arc<dyn Worker>,
-        origin: WorkerOrigin,
+        import: Option<ImportRecord>,
+        mesh_claim: Option<(WorkerId, &str)>,
         use_reservation: bool,
     ) -> Option<WorkerId> {
         let _drain = DrainPromotionsGuard::new(self);
         let _write = self.atomic_gate.enter_write();
-        let worker_id = match self.url_to_id.entry(worker.url().to_string()) {
-            Entry::Occupied(_) if !use_reservation => return None,
-            Entry::Occupied(entry) => entry.get().clone(),
-            Entry::Vacant(entry) => {
-                let new_id = WorkerId::new();
-                entry.insert(new_id.clone());
-                new_id
+        let url = worker.url();
+        let worker_id = match &mesh_claim {
+            Some((id, _)) => id.clone(),
+            None if !use_reservation => {
+                // A pending registration also keeps a ZMQ rank's address occupied.
+                let _claims = self.url_claims.read();
+                match self.url_to_id.entry(url.to_owned()) {
+                    Entry::Occupied(_) => return None,
+                    Entry::Vacant(entry) => entry.insert(WorkerId::new()).clone(),
+                }
+            }
+            None => {
+                // Recheck this binding under the fleet lock in case of concurrent removal.
+                let id = self.reserve_url(url, &mut self.url_claims.write());
+                if import.is_none() {
+                    // Reserve before evicting aliases so a peer cannot reclaim them.
+                    // An exact match keeps its existing ID.
+                    let aliases: Vec<_> = self
+                        .url_claims
+                        .read()
+                        .guarded_imports
+                        .iter()
+                        .filter(|(other, _)| {
+                            other.as_str() != url && Scheme::matching_worker_urls(other, url)
+                        })
+                        .map(|(other, id)| (other.clone(), id.clone()))
+                        .collect();
+                    for (other, id) in aliases {
+                        self.remove_inner(
+                            &id,
+                            Some(WorkerOrigin::Mesh),
+                            Some(&mut |worker| {
+                                worker.url() == other
+                                    && self.url_claims.read().guarded_imports.get(&other)
+                                        == Some(&id)
+                            }),
+                            false,
+                        );
+                    }
+                }
+                id
             }
         };
 
@@ -3160,10 +3310,11 @@ impl<G: Generation> WorkerRegistry<G> {
 
         // A removal between the id read and these locks gave the URL up; a worker laid under that
         // id would be unreachable, so the registration binds the URL again.
-        if self
-            .url_to_id
-            .get(worker.url())
-            .is_none_or(|bound| *bound != worker_id)
+        if mesh_claim.is_none()
+            && self
+                .url_to_id
+                .get(url)
+                .is_none_or(|bound| *bound != worker_id)
         {
             drop(update);
             drop(edge);
@@ -3171,7 +3322,7 @@ impl<G: Generation> WorkerRegistry<G> {
             drop(lock);
             drop(_write);
             drop(_drain);
-            return self.register_inner(worker, origin, use_reservation);
+            return self.register_inner(worker, import, None, use_reservation);
         }
 
         // Checking under `global_routing_update` also serializes against a mesh reimport that
@@ -3182,6 +3333,75 @@ impl<G: Generation> WorkerRegistry<G> {
         #[cfg(test)]
         self.pause_at_hook(|h| &mut h.before_worker_insert);
 
+        if let Some((_, published_url)) = mesh_claim {
+            // Check both the locked publisher ID and its addresses before binding either.
+            let mut claims = self.url_claims.write();
+            let spec = &worker.metadata().spec;
+            let rank_base = spec.dp_base_url.as_deref().filter(|_| spec.url_is_ranked());
+            let mut retired_aliases = Vec::new();
+            if self.url_to_id.iter().any(|entry| {
+                // Only a pending POST reserves the base against incoming ranks.
+                if rank_base.is_some_and(|base| {
+                    claims.pending.contains(entry.key())
+                        && Scheme::matching_worker_urls(entry.key(), base)
+                }) {
+                    return true;
+                }
+                let same_id = *entry.value() == worker_id;
+                let same_url = Scheme::matching_worker_urls(entry.key(), url)
+                    || (published_url != url
+                        && Scheme::matching_worker_urls(entry.key(), published_url));
+                if !same_id && !same_url {
+                    return false;
+                }
+                // A completed POST keeps its polling alias while only live workers or ranks
+                // hold the address. Different explicit transports can coexist.
+                if !claims.completed_aliases.contains(entry.key()) {
+                    return true;
+                }
+                // A rank can enter a shard already visited while its predecessor leaves
+                // a later shard. Keep one membership state until the claim is decided.
+                let serves = |address: &str| {
+                    self.workers.iter().any(|worker| {
+                        #[cfg(test)]
+                        if let Some(observe) =
+                            self.transition_test_hooks.lock().on_alias_scan.take()
+                        {
+                            observe(&self.global_routing_update);
+                        }
+                        let base = worker
+                            .metadata()
+                            .spec
+                            .dp_base_url
+                            .as_deref()
+                            .unwrap_or_else(|| worker.url());
+                        Scheme::matching_worker_urls(base, address)
+                    })
+                };
+                if serves(entry.key()) {
+                    return same_id || serves(url);
+                }
+                retired_aliases.push(entry.key().clone());
+                false
+            }) {
+                return None;
+            }
+            for alias in retired_aliases {
+                self.url_to_id.remove(&alias);
+                claims.completed_aliases.remove(&alias);
+            }
+            self.url_to_id.insert(url.to_owned(), worker_id.clone());
+            claims
+                .guarded_imports
+                .insert(url.to_owned(), worker_id.clone());
+        }
+
+        let origin = if let Some(record) = import {
+            self.import_records.insert(worker_id.clone(), record);
+            WorkerOrigin::Mesh
+        } else {
+            WorkerOrigin::Local
+        };
         let empty = edge.as_mut().map(|edge| {
             self.overload_edges.fetch_add(1, Ordering::Relaxed);
             self.update_overload_counts(edge, &worker, true)
@@ -3194,6 +3414,7 @@ impl<G: Generation> WorkerRegistry<G> {
         // builds then, and a still-retired address hands out no-op ones.
         Metrics::worker_registered(worker.url());
         let left = self.workers.insert(worker_id.clone(), Arc::clone(&worker));
+        self.url_claims.write().pending.remove(url);
         drop(edge);
         self.forget_emptied_overload_counts(empty);
         if let Some(old) = &left {
@@ -4618,6 +4839,25 @@ impl<G: Generation> WorkerRegistry<G> {
     /// Import or update a worker another node published; ZMQ workers and workers this node owns are
     /// left alone.
     pub fn on_remote_worker_state(&self, state: &RemoteWorkerState) {
+        let _ = self.import_remote_worker_state(state, false, |_| true);
+    }
+
+    /// Apply a remote publication only when its actual worker can be admitted.
+    /// A blocked candidate is returned without publishing it to any index.
+    pub fn on_remote_worker_state_if(
+        &self,
+        state: &RemoteWorkerState,
+        can_install: impl FnMut(&Arc<dyn Worker>) -> bool,
+    ) -> Option<Arc<dyn Worker>> {
+        self.import_remote_worker_state(state, true, can_install)
+    }
+
+    fn import_remote_worker_state(
+        &self,
+        state: &RemoteWorkerState,
+        respect_reservations: bool,
+        mut can_install: impl FnMut(&Arc<dyn Worker>) -> bool,
+    ) -> Option<Arc<dyn Worker>> {
         // ZMQ is a same-host transport: its `ipc://` endpoint names a socket on the publisher's
         // machine; this guard also covers peers running older builds.
         if ConnectionMode::from_url(&state.url) == Some(ConnectionMode::Zmq) {
@@ -4625,12 +4865,22 @@ impl<G: Generation> WorkerRegistry<G> {
                 url = %Endpoint::redacted_str(&state.url),
                 "Ignoring mesh state for host-local ZMQ worker"
             );
-            return;
+            return None;
         }
 
         // `Failed` and `Draining` are owned by the local state machine, never by mesh hints, or a
         // dead owner's stale `health=true` replay would flap an import back into rotation.
-        if let Some(existing_id) = self.get_id_by_url(&state.url) {
+        // Match guarded imports by publisher ID because a bare URL can name multiple transports.
+        let existing = if respect_reservations && !state.worker_id.is_empty() {
+            let id = WorkerId::from_string(state.worker_id.clone());
+            self.get(&id)
+                .filter(|worker| Scheme::matching_worker_urls(worker.url(), &state.url))
+                .map(|worker| (id, Some(worker)))
+        } else {
+            self.get_id_by_url(&state.url).map(|id| (id, None))
+        };
+        if let Some((existing_id, original)) = existing {
+            let expected_url = original.as_ref().map(|worker| worker.url());
             // A peer's echo of a locally-owned worker must never mutate local status: the local
             // health state machine is the single writer.
             if self.origin_of(&existing_id) == Some(WorkerOrigin::Local) {
@@ -4638,14 +4888,17 @@ impl<G: Generation> WorkerRegistry<G> {
                     url = %Endpoint::redacted_str(&state.url),
                     "Ignoring mesh state for locally-owned worker"
                 );
-                return;
+                return None;
             }
             if self.is_newer_publication_of_import(&existing_id, state) {
-                match Self::importable_spec(state) {
-                    PublishedSpec::HostLocal => return,
+                match Self::importable_spec(state, respect_reservations) {
+                    PublishedSpec::HostLocal => return None,
                     PublishedSpec::Spec(spec) => {
                         let replacement: Arc<dyn Worker> =
                             Arc::new(self.import_from(state, Some(*spec)));
+                        if !can_install(&replacement) {
+                            return Some(replacement);
+                        }
                         let record = ImportRecord {
                             version: state.version,
                             from_spec: true,
@@ -4660,7 +4913,16 @@ impl<G: Generation> WorkerRegistry<G> {
                             );
                         }
                     }
-                    PublishedSpec::Absent => self.rebuild_minimal_import(&existing_id, state),
+                    PublishedSpec::Absent => {
+                        if let Some(blocked) = self.rebuild_minimal_import_if(
+                            &existing_id,
+                            state,
+                            expected_url,
+                            &mut can_install,
+                        ) {
+                            return Some(blocked);
+                        }
+                    }
                     PublishedSpec::Undecodable(err) => {
                         tracing::warn!(
                             worker_id = %existing_id.as_str(),
@@ -4669,40 +4931,26 @@ impl<G: Generation> WorkerRegistry<G> {
                             %err,
                             "the owner's replacement of a mesh-synced worker carries a spec this node cannot decode"
                         );
-                        self.rebuild_minimal_import(&existing_id, state);
+                        if let Some(blocked) = self.rebuild_minimal_import_if(
+                            &existing_id,
+                            state,
+                            expected_url,
+                            &mut can_install,
+                        ) {
+                            return Some(blocked);
+                        }
                     }
                 }
             }
-            // The status is read and the write decided under the worker's mutation lock, and the
-            // origin read again there, so a concurrent probe or local claim is not written over.
-            let health = state.health;
-            let outcome = self.transition_under_lock(&existing_id, None, |existing| {
-                if self.origin_of(&existing_id) == Some(WorkerOrigin::Local) {
-                    return ((), None);
-                }
-                let target = match (health, existing.status()) {
-                    (true, WorkerStatus::Pending | WorkerStatus::NotReady) => {
-                        Some(WorkerStatus::Ready)
-                    }
-                    (false, WorkerStatus::Ready) => Some(WorkerStatus::NotReady),
-                    _ => None,
-                };
-                ((), target)
-            });
-            if outcome.is_some() {
-                tracing::debug!(
-                    url = %Endpoint::redacted_str(&state.url),
-                    healthy = state.health,
-                    "Updated health for existing mesh-synced worker"
-                );
-                return;
+            if self.apply_import_health(&existing_id, state, expected_url) {
+                return None;
             }
         }
 
         // Decode the spec before touching any index: a rejected state's id reservation would
         // otherwise be inherited by a legitimate worker later arriving at this URL.
-        let spec = match Self::importable_spec(state) {
-            PublishedSpec::HostLocal => return,
+        let spec = match Self::importable_spec(state, respect_reservations) {
+            PublishedSpec::HostLocal => return None,
             PublishedSpec::Spec(spec) => Some(*spec),
             PublishedSpec::Absent => None,
             PublishedSpec::Undecodable(err) => {
@@ -4715,25 +4963,38 @@ impl<G: Generation> WorkerRegistry<G> {
             }
         };
 
+        let spec_applied = spec.is_some();
+        let worker: Arc<dyn Worker> = Arc::new(self.import_from(state, spec));
+        if !can_install(&worker) {
+            return Some(worker);
+        }
+
         // Adopt the publisher's worker id so a later tombstone for `worker:{id}`, which carries
-        // only the key, resolves to this worker.
-        if !state.worker_id.is_empty() {
+        // only the key, resolves to this worker. Guarded imports claim the id in register_inner.
+        if !respect_reservations && !state.worker_id.is_empty() {
+            let _order = self.url_claims.read();
             self.url_to_id
                 .entry(state.url.clone())
                 .or_insert_with(|| WorkerId::from_string(state.worker_id.clone()));
         }
 
-        let spec_applied = spec.is_some();
-        let worker: Arc<dyn Worker> = Arc::new(self.import_from(state, spec));
-
-        // A `Mesh` origin keeps the outbound sync from re-publishing the imported state, which
-        // would version-bump the CRDT in a loop.
-        if let Some(id) = self.register_inner(worker, WorkerOrigin::Mesh, true) {
-            let record = ImportRecord {
-                version: state.version,
-                from_spec: spec_applied,
-            };
-            self.import_records.insert(id.clone(), record);
+        let vacant_id = respect_reservations.then(|| {
+            if state.worker_id.is_empty() {
+                WorkerId::new()
+            } else {
+                WorkerId::from_string(state.worker_id.clone())
+            }
+        });
+        let record = ImportRecord {
+            version: state.version,
+            from_spec: spec_applied,
+        };
+        if let Some(id) = self.register_inner(
+            Arc::clone(&worker),
+            Some(record),
+            vacant_id.map(|id| (id, state.url.as_str())),
+            true,
+        ) {
             tracing::info!(
                 worker_id = %id.as_str(),
                 url = %Endpoint::redacted_str(&state.url),
@@ -4742,7 +5003,60 @@ impl<G: Generation> WorkerRegistry<G> {
                 spec_applied,
                 "Registered mesh-synced worker into local registry"
             );
+        } else if respect_reservations && !state.worker_id.is_empty() {
+            // Reuse the admitted candidate after a lost insert without resurrecting a removed worker.
+            let id = WorkerId::from_string(state.worker_id.clone());
+            let current = self.get(&id)?;
+            if self.origin_of(&id) == Some(WorkerOrigin::Mesh)
+                && current.url() == worker.url()
+                && Scheme::matching_worker_urls(current.url(), &state.url)
+            {
+                self.replace_inner(&id, worker, None, None, Some(record));
+                self.apply_import_health(&id, state, Some(current.url()));
+            }
         }
+        None
+    }
+
+    fn apply_import_health(
+        &self,
+        existing_id: &WorkerId,
+        state: &RemoteWorkerState,
+        expected_url: Option<&str>,
+    ) -> bool {
+        // Recheck ownership and health together under the mutation lock.
+        let health = state.health;
+        let outcome = self.transition_under_lock(existing_id, None, |existing| {
+            if self.origin_of(existing_id) != Some(WorkerOrigin::Mesh)
+                || expected_url.is_some_and(|url| url != existing.url())
+            {
+                return ((), None);
+            }
+            // Admission may have yielded to a newer publication. Versions are comparable
+            // only for the same publisher, and equal versions can still update health.
+            if state.worker_id == existing_id.as_str()
+                && self
+                    .import_records
+                    .get(existing_id)
+                    .is_some_and(|record| record.version > state.version)
+            {
+                return ((), None);
+            }
+            let target = match (health, existing.status()) {
+                (true, WorkerStatus::Pending | WorkerStatus::NotReady) => Some(WorkerStatus::Ready),
+                (false, WorkerStatus::Ready) => Some(WorkerStatus::NotReady),
+                _ => None,
+            };
+            ((), target)
+        });
+        if outcome.is_some() {
+            tracing::debug!(
+                url = %Endpoint::redacted_str(&state.url),
+                healthy = state.health,
+                "Updated health for existing mesh-synced worker"
+            );
+        }
+        outcome.is_some()
     }
 
     fn is_newer_publication_of_import(
@@ -4757,12 +5071,32 @@ impl<G: Generation> WorkerRegistry<G> {
                 .is_some_and(|built_from| state.version > built_from.version)
     }
 
-    fn rebuild_minimal_import(&self, import_id: &WorkerId, state: &RemoteWorkerState) {
-        let replacement: Arc<dyn Worker> = Arc::new(self.import_from(state, None));
+    fn rebuild_minimal_import_if(
+        &self,
+        import_id: &WorkerId,
+        state: &RemoteWorkerState,
+        expected_url: Option<&str>,
+        can_install: &mut impl FnMut(&Arc<dyn Worker>) -> bool,
+    ) -> Option<Arc<dyn Worker>> {
         let record = ImportRecord {
             version: state.version,
             from_spec: false,
         };
+        // Even an update without a spec may advance the version under this lock.
+        let (rebuild, _) = self.transition_under_lock(import_id, None, |existing| {
+            let matches = expected_url.is_none_or(|url| url == existing.url());
+            (
+                matches && self.import_rebuild_wanted(import_id, record),
+                None,
+            )
+        })?;
+        if !rebuild {
+            return None;
+        }
+        let replacement: Arc<dyn Worker> = Arc::new(self.import_from(state, None));
+        if !can_install(&replacement) {
+            return Some(replacement);
+        }
         if self.replace_inner(import_id, replacement, None, None, Some(record)) {
             tracing::info!(
                 worker_id = %import_id.as_str(),
@@ -4772,6 +5106,7 @@ impl<G: Generation> WorkerRegistry<G> {
                 "Rebuilt the minimal mesh-synced worker from its owner's replacement"
             );
         }
+        None
     }
 
     fn import_rebuild_wanted(&self, worker_id: &WorkerId, record: ImportRecord) -> bool {
@@ -4831,12 +5166,12 @@ impl<G: Generation> WorkerRegistry<G> {
             });
     }
 
-    fn importable_spec(state: &RemoteWorkerState) -> PublishedSpec {
+    fn importable_spec(state: &RemoteWorkerState, guarded: bool) -> PublishedSpec {
         if state.spec.is_empty() {
             return PublishedSpec::Absent;
         }
         match serde_json::from_slice::<crate::worker::WorkerSpec>(&state.spec) {
-            Ok(spec) => {
+            Ok(mut spec) => {
                 if spec.connection_mode == ConnectionMode::Zmq {
                     tracing::debug!(
                         url = %Endpoint::redacted_str(&state.url),
@@ -4852,6 +5187,14 @@ impl<G: Generation> WorkerRegistry<G> {
                         "Ignoring mesh state for host-local InferencePool worker"
                     );
                     return PublishedSpec::HostLocal;
+                }
+                // Use the same explicit transport for a guarded claim and its legacy spec.
+                if guarded && Scheme::qualifies_bare_url(&state.url, &spec.url) {
+                    if spec.url_is_ranked() {
+                        spec.dp_base_url =
+                            state.url.rsplit_once('@').map(|(base, _)| base.to_owned());
+                    }
+                    spec.url.clone_from(&state.url);
                 }
                 PublishedSpec::Spec(Box::new(spec))
             }

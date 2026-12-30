@@ -451,7 +451,7 @@ impl<H: JobHost> JobQueue<H> {
 
     /// Only the caller that holds the claim can prepare the job and pass it to
     /// [`Self::submit_claimed`]. A registration counts as in flight from here on, and a claim that
-    /// is never submitted holds the URL for good. A cancel mark already set for the job's
+    /// is never submitted or released holds the URL for good. A cancel mark already set for the job's
     /// [`JobHost::mark_id`] is dropped: it was set for another job, which never took it.
     pub fn claim_if_idle(&self, job: &H::Job) -> bool {
         let job_type = job.job_type();
@@ -466,6 +466,23 @@ impl<H: JobHost> JobQueue<H> {
         }
         Self::place_claim(entry, &self.active_registrations, job_type);
         true
+    }
+
+    /// Give up a claim when preparing the job fails before submission.
+    pub fn release_claim(&self, job: &H::Job) {
+        drop(self.claim_guard(job.job_type(), job.key()));
+    }
+
+    fn claim_guard<'a>(&'a self, job_type: &'static str, url: &'a str) -> Claim<'a, H> {
+        Claim {
+            queue: self,
+            url,
+            job_type,
+            count: (job_type == H::Job::REGISTRATION_TYPE)
+                .then(|| ActiveRegGuard::of_claim(&self.active_registrations, url)),
+            held: false,
+            refused: false,
+        }
     }
 
     /// Submit a job whose URL the caller claimed with [`Self::claim_if_idle`].
@@ -747,14 +764,7 @@ impl<H: JobHost> JobQueue<H> {
         let counts = &self.active_registrations;
         // A plain submission builds no guard: built eagerly, it would drop at once and take another
         // job's same-type entry with it.
-        let mut claim = claimed.then(|| Claim {
-            queue: self,
-            url: &worker_url,
-            job_type,
-            count: registers.then(|| ActiveRegGuard::of_claim(counts, &worker_url)),
-            held: false,
-            refused: false,
-        });
+        let mut claim = claimed.then(|| self.claim_guard(job_type, &worker_url));
         let Some(host) = self.host() else {
             if let Some(claim) = claim.as_mut() {
                 claim.refused = true;
