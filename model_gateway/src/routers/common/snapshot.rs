@@ -170,6 +170,11 @@ impl ModelWorkerSnapshot {
         self.transcription_family
     }
 
+    fn with_family(mut self, family: Option<u8>) -> Self {
+        self.transcription_family = family;
+        self
+    }
+
     /// Filled once a generation for each `(hinted, detailed)` by its first caller, so `offer`
     /// may read only what a worker holds from its construction and those two flags.
     pub(crate) fn encode_columns(
@@ -307,9 +312,7 @@ impl Generation for ModelWorkerSnapshot {
     }
 
     fn of_model(_model_id: &str, members: &Arc<[Arc<dyn Worker>]>) -> Option<Self> {
-        let mut snapshot = Self::new(Arc::clone(members));
-        snapshot.transcription_family = family_for_members(members);
-        Some(snapshot)
+        Some(Self::new(Arc::clone(members)).with_family(family_for_members(members)))
     }
 
     fn of_fleet(
@@ -340,9 +343,11 @@ impl Generation for ModelWorkerSnapshot {
     }
 
     fn again_model(&self, _model_id: &str) -> Option<Self> {
-        let mut next = self.again();
-        next.transcription_family = self.transcription_family;
-        Some(next)
+        Some(self.again().with_family(self.transcription_family))
+    }
+
+    fn refreshed_model(&self, _model_id: &str) -> Option<Self> {
+        Some(Self::new(Arc::clone(self.members())).with_family(self.transcription_family))
     }
 }
 

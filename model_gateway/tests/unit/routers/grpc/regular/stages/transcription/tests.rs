@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    hint::black_box,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -19,7 +18,7 @@ use smg_worker::{
 };
 
 use super::*;
-use crate::routers::grpc::{backend_client::BasicWorkerBuilder, testing::bytes_allocated_during};
+use crate::routers::grpc::backend_client::BasicWorkerBuilder;
 
 fn audio(file_name: &str, content_type: Option<&str>) -> AudioFile {
     AudioFile {
@@ -153,11 +152,11 @@ fn worker_with_cards(
     )
 }
 
-#[test]
-fn resolve_family_reads_no_worker_and_allocates_nothing_on_request_or_publish() {
-    let registry = WorkerRegistry::new();
-    let url_reads = Arc::new(AtomicUsize::new(0));
-    let metadata_reads = Arc::new(AtomicUsize::new(0));
+fn register_request_path_fixture(
+    registry: &WorkerRegistry,
+    url_reads: &Arc<AtomicUsize>,
+    metadata_reads: &Arc<AtomicUsize>,
+) -> Vec<Arc<dyn Worker>> {
     let mut members = Vec::new();
     for (url, model, labels) in [
         ("grpc://asr-qwen:9000", "asr-prod", QWEN_LABELS),
@@ -181,14 +180,53 @@ fn resolve_family_reads_no_worker_and_allocates_nothing_on_request_or_publish() 
         members.push(Arc::clone(&worker));
         let counted = counting_url_and_metadata_reads(
             worker,
-            Arc::clone(&url_reads),
-            Arc::clone(&metadata_reads),
+            Arc::clone(url_reads),
+            Arc::clone(metadata_reads),
         );
         registry.register(counted).unwrap();
     }
+    members
+}
+
+#[test]
+fn resolve_family_reads_no_worker_on_request_path() {
+    let registry = WorkerRegistry::new();
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let metadata_reads = Arc::new(AtomicUsize::new(0));
+    register_request_path_fixture(&registry, &url_reads, &metadata_reads);
 
     url_reads.store(0, Ordering::Relaxed);
     metadata_reads.store(0, Ordering::Relaxed);
+    assert_eq!(family_name(&registry, "asr-prod"), Some("Qwen3-ASR"));
+    assert_eq!(
+        family_name(&registry, "nvidia/Nemotron-3.5-Transcribe"),
+        Some("Nemotron-3.5-Transcribe")
+    );
+    assert_eq!(family_name(&registry, "chat-prod-αβγ"), None);
+    assert_eq!(
+        family_name(&registry, "Qwen/Qwen3-ASR-1.7B"),
+        Some("Qwen3-ASR")
+    );
+    assert_eq!(metadata_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(url_reads.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+#[test]
+fn resolve_family_and_family_for_members_allocate_nothing() {
+    use std::hint::black_box;
+
+    use crate::routers::grpc::testing::bytes_allocated_during;
+
+    let registry = WorkerRegistry::new();
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let metadata_reads = Arc::new(AtomicUsize::new(0));
+    let members = register_request_path_fixture(&registry, &url_reads, &metadata_reads);
+
     let request_bytes = bytes_allocated_during(|| {
         assert_eq!(
             family_name(&registry, black_box("asr-prod")),
@@ -204,8 +242,6 @@ fn resolve_family_reads_no_worker_and_allocates_nothing_on_request_or_publish() 
             Some("Qwen3-ASR")
         );
     });
-    assert_eq!(metadata_reads.load(Ordering::Relaxed), 0);
-    assert_eq!(url_reads.load(Ordering::Relaxed), 0);
     assert_eq!(request_bytes, 0);
 
     let publish_bytes = bytes_allocated_during(|| {
@@ -345,6 +381,30 @@ fn resolve_family_takes_the_lowest_family_across_id_and_workers() {
         assert_eq!(family_name(reg, "speech-secondary"), Some("Qwen3-ASR"));
     }
 
+    // A Qwen3-ASR label on a multi-card worker with a neutral primary outranks a recognized
+    // Nemotron secondary card locally and after mesh import.
+    let labeled_multi = WorkerRegistry::new();
+    let multi_worker = worker_with_cards(
+        "grpc://labeled-multi:9000",
+        ConnectionMode::Grpc,
+        vec![
+            ModelCard::new("asr-primary"),
+            ModelCard::new("nvidia/Nemotron-3.5-Transcribe"),
+        ],
+        QWEN_LABELS,
+    );
+    labeled_multi.register(Arc::clone(&multi_worker)).unwrap();
+    let peer_labeled_multi = WorkerRegistry::new();
+    peer_labeled_multi
+        .register(mesh_import_worker(&multi_worker))
+        .unwrap();
+    for reg in [&labeled_multi, &peer_labeled_multi] {
+        assert_eq!(
+            family_name(reg, "nvidia/Nemotron-3.5-Transcribe"),
+            Some("Qwen3-ASR")
+        );
+    }
+
     // All members of a model generation participate regardless of transport, and an empty registry
     // still resolves recognized family IDs.
     let mixed = WorkerRegistry::new();
@@ -373,6 +433,32 @@ fn resolve_family_takes_the_lowest_family_across_id_and_workers() {
 
 #[test]
 fn resolve_family_stays_consistent_across_refresh_models_and_publish_again() {
+    use smg_worker::registry::{
+        Generation, PublishedModelAlias, RoutingSnapshot, WorkerRegistry as RawRegistry,
+    };
+
+    use crate::routers::common::snapshot::ModelWorkerSnapshot;
+
+    #[derive(Debug)]
+    struct WithoutOfModel(ModelWorkerSnapshot);
+
+    impl Generation for WithoutOfModel {
+        fn of(members: Arc<[Arc<dyn Worker>]>) -> Self {
+            Self(ModelWorkerSnapshot::of(members))
+        }
+
+        fn of_fleet(
+            members: &Arc<[Arc<dyn Worker>]>,
+            aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
+        ) -> Option<Self> {
+            ModelWorkerSnapshot::of_fleet(members, aliases).map(Self)
+        }
+
+        fn members(&self) -> &Arc<[Arc<dyn Worker>]> {
+            self.0.members()
+        }
+    }
+
     let registry = WorkerRegistry::new();
     let url_reads = Arc::new(AtomicUsize::new(0));
     let metadata_reads = Arc::new(AtomicUsize::new(0));
@@ -394,7 +480,9 @@ fn resolve_family_stays_consistent_across_refresh_models_and_publish_again() {
     assert_eq!(family_name(&registry, "asr-counted"), Some("Qwen3-ASR"));
     assert_eq!(metadata_reads.load(Ordering::Relaxed), 0);
 
-    // Use a real BasicWorker so set_models installs the refreshed card instead of a wrapper no-op.
+    // Use a real BasicWorker so set_models installs the refreshed card instead of a wrapper no-op,
+    // and verify that refreshing a model catalog adds no worker pass or label read beyond routing
+    // and fleet snapshot rebuilds while preserving both Some and None transcription families.
     let real = worker_with_cards(
         "grpc://asr-refresh:9000",
         ConnectionMode::Grpc,
@@ -408,6 +496,81 @@ fn resolve_family_stays_consistent_across_refresh_models_and_publish_again() {
     ));
     assert_eq!(real.models()[0].context_length, Some(4096));
     assert_eq!(family_name(&registry, "asr-refresh"), Some("Qwen3-ASR"));
+
+    let refresh_reg = WorkerRegistry::new();
+    let baseline_reg = RawRegistry::<WithoutOfModel>::new();
+    let ref_url = Arc::new(AtomicUsize::new(0));
+    let ref_meta = Arc::new(AtomicUsize::new(0));
+    let base_url = Arc::new(AtomicUsize::new(0));
+    let base_meta = Arc::new(AtomicUsize::new(0));
+    let mut counted_replicas = Vec::new();
+    for i in 0..4 {
+        let make = || {
+            worker_with_cards(
+                &format!("grpc://chat-rep-{i}:9000"),
+                ConnectionMode::Grpc,
+                vec![ModelCard::new("llama-3.1-8b-instruct")],
+                &[
+                    ("model_path", "/models/meta-llama/Llama-3.1-8B-Instruct"),
+                    ("model_type", "llama"),
+                ],
+            )
+        };
+        let rep =
+            counting_url_and_metadata_reads(make(), Arc::clone(&ref_url), Arc::clone(&ref_meta));
+        refresh_reg.register(Arc::clone(&rep)).unwrap();
+        counted_replicas.push(rep);
+        baseline_reg
+            .register(counting_url_and_metadata_reads(
+                make(),
+                Arc::clone(&base_url),
+                Arc::clone(&base_meta),
+            ))
+            .unwrap();
+    }
+    let ext = worker_with_cards(
+        "http://ext-refresh:8000",
+        ConnectionMode::Http,
+        vec![ModelCard::new("llama-3.1-8b-instruct")],
+        &[],
+    );
+    let base_ext = worker_with_cards(
+        "http://ext-refresh:8000",
+        ConnectionMode::Http,
+        vec![ModelCard::new("llama-3.1-8b-instruct")],
+        &[],
+    );
+    refresh_reg.register(Arc::clone(&ext)).unwrap();
+    baseline_reg.register(Arc::clone(&base_ext)).unwrap();
+
+    let members: Arc<[Arc<dyn Worker>]> = counted_replicas
+        .iter()
+        .cloned()
+        .chain(std::iter::once(Arc::clone(&ext)))
+        .collect::<Vec<_>>()
+        .into();
+    let current = refresh_reg
+        .model_generation("llama-3.1-8b-instruct")
+        .unwrap();
+    ref_meta.store(0, Ordering::Relaxed);
+    drop(RoutingSnapshot::of(Arc::clone(&members)));
+    let routing_of_reads = ref_meta.load(Ordering::Relaxed);
+    ref_meta.store(0, Ordering::Relaxed);
+    let refreshed = current.refreshed_model("llama-3.1-8b-instruct").unwrap();
+    assert_eq!(ref_meta.load(Ordering::Relaxed), routing_of_reads);
+    assert_eq!(refreshed.transcription_family(), None);
+
+    let updated = vec![ModelCard::new("llama-3.1-8b-instruct").with_context_length(8192)];
+    base_meta.store(0, Ordering::Relaxed);
+    assert!(baseline_reg.refresh_models(&base_ext, updated.clone()));
+    let baseline_reads = base_meta.load(Ordering::Relaxed);
+
+    ref_meta.store(0, Ordering::Relaxed);
+    assert!(refresh_reg.refresh_models(&ext, updated));
+    let refresh_reads = ref_meta.load(Ordering::Relaxed);
+    assert_eq!(ext.models()[0].context_length, Some(8192));
+    assert_eq!(family_name(&refresh_reg, "llama-3.1-8b-instruct"), None);
+    assert_eq!(refresh_reads, baseline_reads);
 }
 
 #[test]
