@@ -632,17 +632,18 @@ Both sides are recorded only for requests whose copy was sent.
 | `smg_mirror_first_token_seconds{model,binding,side}` | Time to first token of clean streamed answers, on the fine first-token buckets. |
 | `smg_mirror_duration_seconds{model,binding,side}` | Whole generation time of clean answers, streamed or collected, from each side's send. |
 
-When the live client leaves before its answer ends, the copy is cut too.
-Both sides count `cut` and record no time.
-A copy cut because its worker left or was registered again counts `cut` on `shadow` and `worker_changed` in `smg_mirror_dropped_total`.
+When the live client leaves before its first send ends, the copy is cut too, and both sides count `cut` with no time.
+That holds even where the copy finished first.
+A copy cut by a worker change or a collected answer past 64 MiB counts `cut` on `shadow` and its reason in `smg_mirror_dropped_total`.
 
-`smg_mirror_dropped_total{binding,reason}` counts requests whose copy a gateway did not send, or whose copy ended early.
+`smg_mirror_dropped_total{binding,reason}` counts copies the gateway did not send or ended early from a worker error, replacement or byte bound.
+Client disconnects are not counted here: one after send counts `cut` above, and one before send is not counted.
 A copy that was sent counts in `smg_worker_requests_total` of the worker that got it.
 
 | `reason` | What happened |
 |---|---|
 | `too_many` | 1,024 copies were in flight. |
-| `too_many_bytes` | The bodies, prompts, headers and request ids that the copies hold would pass 64 MiB. |
+| `too_many_bytes` | The bodies, prompts, headers, request ids and collected shadow answers that the copies hold would pass 64 MiB. |
 | `no_worker` | No worker of the `shadow` can take a request. |
 | `refused` | The profile refused the copy, or the request names a live worker. |
 | `stale_tls` | The worker's client was built under an `InferencePool`'s `BackendTLSPolicy` that has since been rotated or removed. |

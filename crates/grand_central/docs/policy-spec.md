@@ -2769,12 +2769,12 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   A retry of the live request sends no second copy.
   A live request that fails before it is sent, as under an old `BackendTLSPolicy`, starts none.
 
-- At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
+- At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies, prompts, headers, request ids and collected answers.
   A copy past either bound is dropped at once, before its request is judged.
 
-- The copy's answer is read to its end and thrown away, also after the live answer ends.
-  When the client of the live request leaves first, the copy is cut too, and both sides count `cut`.
-  It is also cut at the time limit of the gateway's requests, `--request-timeout-secs`.
+- The copy is read to its end, also after the live answer ends.
+  When the live client leaves before its first send ends, both sides count `cut`.
+  At `--request-timeout-secs`, the copy ends as `error` on `shadow` and `send_failed` in `smg_mirror_dropped_total`.
 
 - The copy counts for no rate limit, no tenant and no series of the live requests.
   Its worker's own load, breaker and request count hold it.

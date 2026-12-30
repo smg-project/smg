@@ -55,6 +55,8 @@ enum Does {
     AnswersJson,
     /// Answers a non-streamed 200 JSON body that states an error.
     AnswersJsonError,
+    /// Answers a >64 KiB non-streamed 200 JSON body ending with `finish_reason: "abort"`.
+    AnswersLargeJsonAbort,
     /// Sends a 200 JSON head with one chunk and never finishes the body.
     StallsJsonBody,
 }
@@ -133,6 +135,13 @@ async fn stub(does: Does) -> Stub {
                             r#"{"error":{"message":"boom"}}"#,
                         )
                             .into_response();
+                    }
+                    Does::AnswersLargeJsonAbort => {
+                        let pad = "a".repeat(96 << 10);
+                        let body = format!(
+                            r#"{{"choices":[{{"message":{{"content":"{pad}"}},"finish_reason":"abort"}}]}}"#
+                        );
+                        return ([(CONTENT_TYPE, "application/json")], body).into_response();
                     }
                     Does::StallsJsonBody => {
                         let first = stream::once(async {
@@ -756,6 +765,144 @@ fn both_sides_record_outcomes_and_times_for_sent_copies_only() {
     assert_eq!(
         mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
         [mirror_count("smg_mirror_duration_seconds", "shadow", 1)]
+    );
+}
+
+#[test]
+fn a_fast_copy_still_counts_cut_when_the_live_client_leaves_later() {
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::NeverEnds).await, stub(Does::Answers).await);
+        let router = two_sets(&live, &trial.url);
+        let mut body = chat(&router, &HeaderMap::new()).await.into_body();
+        body.frame()
+            .await
+            .expect("a frame")
+            .expect("the first piece");
+        until("the fast copy finished and freed its slot", || {
+            trial.finished.load(Ordering::SeqCst) == 1
+                && free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+        drop(body);
+        until("live worker closed", || {
+            live.closed.load(Ordering::SeqCst) == 1
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "cut", 1),
+            mirror_answer("shadow", "cut", 1)
+        ]
+    );
+    assert!(mirror_rows(&page, "smg_mirror_first_token_seconds_count{").is_empty());
+    assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
+}
+
+#[test]
+fn a_large_collected_json_error_counts_error_and_respects_the_byte_bound() {
+    // Collected >64 KiB JSON ending with `finish_reason: "abort"` is inspected and counts error.
+    let page = page_of(async {
+        let (live, trial) = (
+            stub(Does::AnswersJson).await,
+            stub(Does::AnswersLargeJsonAbort).await,
+        );
+        let router = two_sets(&live, &trial.url);
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .expect("a chat request");
+        let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        until("copy freed", || {
+            free(copies_of(&router)) == (1024, 64 << 20)
+        })
+        .await;
+    });
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "error", 1)
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "live", 1)]
+    );
+
+    // Collected body past the remaining shared 64 MiB byte bound drops as too_many_bytes + cut
+    // without charging the trial worker's breaker.
+    let trial_url = parking_lot::Mutex::new(String::new());
+    let page = page_of(async {
+        let (live, trial) = (
+            stub(Does::AnswersJson).await,
+            stub(Does::AnswersLargeJsonAbort).await,
+        );
+        *trial_url.lock() = trial.url.clone();
+        let router = two_sets(&live, &trial.url);
+        let copies = copies_of(&router);
+        let held = hold(copies, 0, (64 << 20) - (32 << 10));
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "m",
+            "stream": false,
+            "messages": [{ "role": "user", "content": "hello" }],
+        }))
+        .expect("a chat request");
+        let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
+        assert_eq!(answer.status(), StatusCode::OK);
+        until("copy freed", || free(copies).0 == 1024).await;
+        drop(held);
+    });
+    let trial_url = trial_url.into_inner();
+    assert_eq!(dropped(&page), [dropped_as("too_many_bytes", 1)]);
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_answers_total{"),
+        [
+            mirror_answer("live", "ok", 1),
+            mirror_answer("shadow", "cut", 1)
+        ]
+    );
+    assert_eq!(
+        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
+        [mirror_count("smg_mirror_duration_seconds", "live", 1)]
+    );
+    assert!(
+        !page.contains(&format!(
+            "smg_worker_cb_outcomes_total{{worker=\"{trial_url}\""
+        )),
+        "byte-bound drop must not move the trial worker's breaker:\n{page}"
+    );
+}
+
+#[test]
+fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
+    let trial_url = parking_lot::Mutex::new(String::new());
+    let page = page_of(async {
+        let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
+        *trial_url.lock() = trial.url.clone();
+        let router = two_sets(&live, &trial.url);
+        let (copies, policies) = (copies_of(&router), &router.policy_registry);
+        let mut live_guard = None;
+        copies.send(0, 2, policies, &mut live_guard, || Some(copy_for("m")));
+        // Cancel before the spawned copy task polls `select!`.
+        drop(live_guard);
+        until("copy released", || free(copies) == (1024, 64 << 20)).await;
+        assert_eq!(trial.seen(), 0);
+    });
+    let trial_url = trial_url.into_inner();
+    assert!(dropped(&page).is_empty(), "{page}");
+    assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
+    assert!(
+        page.contains(&format!(
+            "smg_worker_requests_total{{worker=\"{trial_url}\",model=\"m\"}} 0"
+        )),
+        "an unsent copy must not increment smg_worker_requests_total:\n{page}"
     );
 }
 

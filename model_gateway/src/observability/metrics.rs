@@ -921,10 +921,7 @@ pub(crate) fn init_metrics() {
         "Copies of a `shadow` that were not sent or ended early, by the binding's place from 0 \
          and by reason"
     );
-    describe_counter!(
-        "smg_mirror_answers_total",
-        "Copied answers by side and outcome"
-    );
+    describe_counter!("smg_mirror_answers_total", "Copied answers by side");
     describe_histogram!("smg_mirror_first_token_seconds", "Copied first-token time");
     describe_histogram!("smg_mirror_duration_seconds", "Copied generation time");
     describe_counter!(POLICY_FAULTS_TOTAL, POLICY_FAULTS_HELP);

@@ -38,22 +38,35 @@ const MAX_COPY_BYTES: usize = 64 << 20;
 
 pub(crate) type AnswerEnd = (&'static str, Option<(Option<Duration>, Duration)>);
 
-enum PairState {
-    Pending,
-    Sent,
-    Live(AnswerEnd),
-    Gone,
+#[derive(Default)]
+struct PairState {
+    sent: bool,
+    live: Option<AnswerEnd>,
+    shadow: Option<AnswerEnd>,
 }
 
-struct MirrorPair(
-    u32,
-    String,
-    watch::Sender<bool>,
-    parking_lot::Mutex<PairState>,
-);
+struct MirrorPair {
+    binding: u32,
+    model: String,
+    cut: watch::Sender<bool>,
+    state: parking_lot::Mutex<PairState>,
+}
 
-fn emit(pair: &MirrorPair, side: &'static str, end: AnswerEnd) {
-    Metrics::record_mirror_answer(&pair.1, pair.0, side, end);
+impl Drop for MirrorPair {
+    fn drop(&mut self) {
+        let s = self.state.get_mut();
+        if !s.sent {
+            return;
+        }
+        let (live, cut) = (s.live.unwrap_or(("cut", None)), s.live.is_none());
+        let shadow = if cut {
+            ("cut", None)
+        } else {
+            s.shadow.unwrap_or(("cut", None))
+        };
+        Metrics::record_mirror_answer(&self.model, self.binding, "live", live);
+        Metrics::record_mirror_answer(&self.model, self.binding, "shadow", shadow);
+    }
 }
 
 /// Live side of one copied request. Dropping without `finish` signals that its client left.
@@ -62,15 +75,8 @@ pub(crate) struct LiveMirror(Option<Arc<MirrorPair>>);
 
 impl LiveMirror {
     pub(crate) fn finish(mut self, end: AnswerEnd) {
-        let Some(pair) = self.0.take() else { return };
-        let mut state = pair.3.lock();
-        match *state {
-            PairState::Sent => {
-                drop(state);
-                emit(&pair, "live", end);
-            }
-            PairState::Pending => *state = PairState::Live(end),
-            PairState::Gone | PairState::Live(_) => {}
+        if let Some(pair) = self.0.take() {
+            pair.state.lock().live = Some(end);
         }
     }
 }
@@ -78,21 +84,7 @@ impl LiveMirror {
 impl Drop for LiveMirror {
     fn drop(&mut self) {
         if let Some(pair) = self.0.take() {
-            let _ = pair.2.send(true);
-            LiveMirror(Some(pair)).finish(("cut", None));
-        }
-    }
-}
-
-/// Tracks whether the copy has sent (`1`) or recorded (`2`); drop abandons at `0` and cuts at `1`.
-struct Shadow(Arc<MirrorPair>, u8);
-
-impl Drop for Shadow {
-    fn drop(&mut self) {
-        match self.1 {
-            0 => *self.0 .3.lock() = PairState::Gone,
-            1 => emit(&self.0, "shadow", ("cut", None)),
-            _ => {}
+            let _ = pair.cut.send(true);
         }
     }
 }
@@ -163,17 +155,21 @@ impl Copies {
             return Metrics::record_copy_dropped(binding, "unjudged");
         };
         let (cut, cut_rx) = watch::channel(false);
-        let pair = MirrorPair(binding, copy.model.clone(), cut, PairState::Pending.into());
-        let pair = Arc::new(pair);
-        let shadow = Shadow(Arc::clone(&pair), 0);
-        *slot = Some(LiveMirror(Some(pair)));
+        let (model, state) = (copy.model.clone(), PairState::default().into());
+        let pair = Arc::new(MirrorPair {
+            binding,
+            model,
+            cut,
+            state,
+        });
+        *slot = Some(LiveMirror(Some(Arc::clone(&pair))));
         #[expect(
             clippy::disallowed_methods,
             reason = "no answer and no shutdown waits for a copy: the task ends with its worker's answer, at the client's time limit or with the runtime"
         )]
         tokio::spawn(async move {
             let _place = place;
-            if let Err(reason) = copy.run(self, &policies, bytes, shadow, cut_rx).await {
+            if let Err(reason) = copy.run(self, &policies, bytes, pair, cut_rx).await {
                 Metrics::record_copy_dropped(binding, reason);
             }
         });
@@ -199,7 +195,7 @@ impl RequestCopy {
         copies: &'static Copies,
         policies: &PolicyRegistry,
         bytes: SemaphorePermit<'static>,
-        mut shadow: Shadow,
+        pair: Arc<MirrorPair>,
         mut cut_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
         use crate::routers::http::{
@@ -246,7 +242,9 @@ impl RequestCopy {
         if !basic::is_tls_policy_current(worker.as_ref()) {
             return Err("stale_tls");
         }
-        let _load = placed.guard_keeping_end(policies.sticky_key(headers, inputs.rid_key));
+        let key = policies
+            .sticky_key(headers, inputs.rid_key)
+            .map(str::to_owned);
         let outbound = Outbound::worker(worker.as_ref(), self.route);
         let request = outbound.client().post(outbound.url());
         let request = request.header(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -258,39 +256,43 @@ impl RequestCopy {
         let request = attach_sized_body(request, Bytes::from_owner(body));
         let request = apply_forwarded_request_headers(request, headers, worker.api_key());
         drop(self.headers);
-        let prev = {
-            let mut state = shadow.0 .3.lock();
-            if *cut_rx.borrow() {
-                return Ok(());
-            }
-            shadow.1 = 1;
-            std::mem::replace(&mut *state, PairState::Sent)
-        };
-        if let PairState::Live(end) = prev {
-            emit(&shadow.0, "live", end);
-        }
-        writers::Metrics::record_worker_request(worker.as_ref());
-        placed.take_count().count();
-        let mut times = AnswerTimes::sent_now(self.route, self.hides_first_token);
+        let mut _load = None;
         let answered = async {
-            let mut answer = untraced(request.send()).await?;
+            {
+                let mut s = pair.state.lock();
+                if *pair.cut.borrow() {
+                    return Ok(None);
+                }
+                s.sent = true;
+            }
+            _load = Some(placed.guard_keeping_end(key.as_deref()));
+            writers::Metrics::record_worker_request(worker.as_ref());
+            placed.take_count().count();
+            let mut times = AnswerTimes::sent_now(self.route, self.hides_first_token);
+            let send_err = |e| Some(UpstreamCut::of(&e).status());
+            let mut answer = untraced(request.send()).await.map_err(send_err)?;
             let (status, ok) = (answer.status(), answer.status().is_success());
             let ct = answer
                 .headers()
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
             let sse = ok && self.is_stream && ct.is_none_or(names_event_stream);
-            let (mut body, mut keep) = (Vec::new(), ok && !self.is_stream);
-            while let Some(chunk) = answer.chunk().await? {
+            let (mut body, mut held_body) = (Vec::new(), None::<SemaphorePermit<'static>>);
+            while let Some(chunk) = answer.chunk().await.map_err(send_err)? {
                 if let Some(t) = times.as_mut().filter(|_| sse) {
                     t.read(&chunk);
-                } else if keep && body.len() + chunk.len() <= (64 << 10) {
+                } else if ok && !self.is_stream {
+                    let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+                    let more = copies.bytes.try_acquire_many(len).map_err(|_| None)?;
+                    match &mut held_body {
+                        Some(held) => held.merge(more),
+                        None => held_body = Some(more),
+                    }
                     body.extend_from_slice(&chunk);
-                } else if keep {
-                    (body, keep) = (Vec::new(), false);
                 }
             }
-            let end = match (ok && !(keep && states_failure(&body)), self.is_stream, sse) {
+            let ok = ok && (self.is_stream || !states_failure(&body));
+            let end = match (ok, self.is_stream, sse) {
                 (false, _, _) => ("error", None),
                 (true, true, false) => ("ok", None),
                 (true, s, _) => match times.and_then(AnswerTimes::ended) {
@@ -298,7 +300,7 @@ impl RequestCopy {
                     None => ("error", None),
                 },
             };
-            Ok::<_, reqwest::Error>((status, end))
+            Ok(Some((status, end)))
         };
         // Other labels stand on another worker object under the same URL.
         let replaced = async {
@@ -311,7 +313,13 @@ impl RequestCopy {
             biased;
             _ = cut_rx.wait_for(|cut| *cut) => return Ok(()),
             () = replaced => return Err("worker_changed"),
-            answered = answered => answered.map_err(|error| UpstreamCut::of(&error).status()),
+            answered = answered => answered,
+        };
+        let answered = match answered {
+            Ok(None) => return Ok(()),
+            Err(None) => return Err("too_many_bytes"),
+            Ok(Some(v)) => Ok(v),
+            Err(Some(status)) => Err(status),
         };
         let status = answered.as_ref().map_or_else(|&s| s, |&(s, _)| s);
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
@@ -319,9 +327,7 @@ impl RequestCopy {
         let current = copies.workers.with_current_worker(worker, record);
         current.ok_or("worker_changed")?;
         placed.ended(status.as_u16(), || answered.is_ok());
-        shadow.1 = 2;
-        let end = answered.as_ref().map_or(("error", None), |&(_, e)| e);
-        emit(&shadow.0, "shadow", end);
+        pair.state.lock().shadow = Some(answered.as_ref().map_or(("error", None), |&(_, e)| e));
         answered.map(drop).map_err(|_| "send_failed")
     }
 }
