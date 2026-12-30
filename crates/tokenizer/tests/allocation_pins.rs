@@ -345,8 +345,8 @@ fn a_byte_fallback_stream_finish_moves_held_text_without_extra_copy() {
          step.into_text() must add 0 allocations above the window path"
     );
 
-    // Incomplete UTF-8 lead `<0xE4>` (id 14) drops at finish with the same
-    // allocation count as the window road.
+    // Incomplete UTF-8 lead `<0xE4>` (id 14) stays inline in `STREAM_RUN` and
+    // drops at finish with zero allocations.
     let mut d_cut = Sequence::new_with_options(Arc::clone(&direct), true);
     assert_eq!(d_cut.append_token(14).expect("direct incomplete byte"), "");
     assert!(
@@ -364,9 +364,9 @@ fn a_byte_fallback_stream_finish_moves_held_text_without_extra_copy() {
     assert_eq!(d_dropped, "");
     assert_eq!(w_dropped, "");
     assert_eq!(
-        d_cut_calls, w_cut_calls,
-        "direct finish() after incomplete <0xE4> allocated {d_cut_calls} times vs window's \
-         {w_cut_calls}"
+        d_cut_calls, 0,
+        "direct finish() after incomplete <0xE4> must not allocate (window allocated \
+         {w_cut_calls})"
     );
 }
 
