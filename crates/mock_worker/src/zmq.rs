@@ -360,9 +360,8 @@ impl Lockstep {
         &mut self,
         engine_index: u32,
         parked_since_read: bool,
-        has_queued: bool,
+        has_work: bool,
     ) -> Option<EngineCoreOutputs> {
-        let has_work = self.unfinished.load(Ordering::SeqCst) > 0 || has_queued;
         if !parked_since_read || !has_work || self.start_wave_sent_for == Some(self.wave) {
             return None;
         }
@@ -394,7 +393,7 @@ enum HandOver {
     After {
         delay: Duration,
         unfinished: Arc<AtomicUsize>,
-        on_land: Option<(mpsc::UnboundedSender<Control>, u64)>,
+        on_land: Option<(mpsc::UnboundedSender<Control>, u64, u64)>,
     },
 }
 
@@ -402,7 +401,7 @@ impl HandOver {
     fn new(
         delay: Duration,
         unfinished: &Arc<AtomicUsize>,
-        on_land: Option<(mpsc::UnboundedSender<Control>, u64)>,
+        on_land: Option<(mpsc::UnboundedSender<Control>, u64, u64)>,
     ) -> Self {
         if delay.is_zero() {
             Self::Now(Unfinished::enter(unfinished))
@@ -425,8 +424,8 @@ impl HandOver {
             } => {
                 tokio::time::sleep(delay).await;
                 let entered = Unfinished::enter(&unfinished);
-                if let Some((control_tx, read_parks)) = on_land {
-                    let _ = control_tx.send(Control::WakeAfterPark { read_parks });
+                if let Some((control_tx, seq, read_parks)) = on_land {
+                    let _ = control_tx.send(Control::WakeAfterPark { seq, read_parks });
                 }
                 entered
             }
@@ -561,6 +560,7 @@ enum Control {
         at: Instant,
     },
     WakeAfterPark {
+        seq: u64,
         read_parks: u64,
     },
     Abort {
@@ -710,7 +710,7 @@ struct OutputGate {
     live: LiveRequests,
     steps: Option<(StepQueue, Duration)>,
     open: OpenRequests,
-    wake_after_park: Option<u64>,
+    wake_after_park: HashMap<u64, u64>,
 }
 
 impl OutputGate {
@@ -725,12 +725,12 @@ impl OutputGate {
             live: LiveRequests::default(),
             steps: step.map(|period| (StepQueue::default(), period)),
             open,
-            wake_after_park: None,
+            wake_after_park: HashMap::new(),
         }
     }
 
     fn take_wake_after_park(&mut self) -> Option<u64> {
-        self.wake_after_park.take()
+        self.wake_after_park.drain().map(|(_, parks)| parks).min()
     }
 
     fn controls_open(&self) -> bool {
@@ -768,14 +768,15 @@ impl OutputGate {
                     self.open.land(id, at);
                 }
             }
-            Control::WakeAfterPark { read_parks } => {
-                self.wake_after_park = Some(
-                    self.wake_after_park
-                        .map_or(read_parks, |known| known.min(read_parks)),
-                );
+            Control::WakeAfterPark { seq, read_parks } => {
+                if self.live.is_live(seq) {
+                    self.wake_after_park.insert(seq, read_parks);
+                }
             }
             Control::Abort { request_id } => {
                 if self.live.abort(&request_id) {
+                    self.wake_after_park
+                        .retain(|&seq, _| self.live.is_live(seq));
                     if let Some((queue, _)) = self.steps.as_mut() {
                         queue.abort(&request_id);
                     }
@@ -847,6 +848,7 @@ impl OutputGate {
         let (mut step, finished_seqs) = queue.take_step()?;
         for seq in finished_seqs {
             self.live.finish_seq(seq);
+            self.wake_after_park.remove(&seq);
         }
         going_out(&mut step);
         Some((step, *period))
@@ -947,6 +949,13 @@ async fn maybe_wake_parked_lockstep(
     if !parked {
         return true;
     }
+    gate.drain();
+    let Some(read_parks) = gate.take_wake_after_park() else {
+        return true;
+    };
+    // Same order as the step tick: a forwarder sends its terminal and only then lets the count go,
+    // so zero means the terminal is already in a channel.
+    let unfinished = group.unfinished.load(Ordering::SeqCst) > 0;
     if !drain_out_rx(
         out_rx,
         gate,
@@ -963,12 +972,8 @@ async fn maybe_wake_parked_lockstep(
     if *engine_dead {
         return true;
     }
-    let has_queued = gate.has_queued();
-    let Some(read_parks) = gate.take_wake_after_park() else {
-        return true;
-    };
-    let Some(wake) =
-        group.maybe_start_wave(engine_index, counts.waves().0 > read_parks, has_queued)
+    let has_work = unfinished || gate.has_queued();
+    let Some(wake) = group.maybe_start_wave(engine_index, counts.waves().0 > read_parks, has_work)
     else {
         return true;
     };
@@ -1338,6 +1343,18 @@ async fn run_rank_until_with_kv(
         let mut outputs_open = true;
         let mut engine_dead = false;
         while !engine_dead && (outputs_open || gate.controls_open() || gate.has_queued()) {
+            // Once the reader has closed its control channel (drain or closed input), no further
+            // StartDpWave will arrive; arm the step for any queued output so sync finishes as
+            // siblings arrive or leave.
+            if lockstep.is_some()
+                && !gate.controls_open()
+                && next_step_at.is_none()
+                && gate.has_queued()
+            {
+                if let Some(period) = gate.step_period() {
+                    next_step_at = Some(Instant::now() + period);
+                }
+            }
             let due = async {
                 match next_step_at {
                     Some(at) => tokio::time::sleep_until(at).await,
@@ -1596,12 +1613,12 @@ async fn run_rank_until_with_kv(
                 };
 
                 let in_flight = InFlight::enter();
+                let lands = add_delay.is_zero().then_some(read_at);
+                let sink = admitter.admit(&request_id, lands);
                 let on_land = cfg
                     .zmq_lockstep
-                    .then(|| (admitter.control_tx.clone(), read_counts.waves().0));
+                    .then(|| (admitter.control_tx.clone(), sink.seq, read_counts.waves().0));
                 let hand_over = HandOver::new(add_delay, &unfinished, on_land);
-                let lands = matches!(hand_over, HandOver::Now(_)).then_some(read_at);
-                let sink = admitter.admit(&request_id, lands);
                 let land = sink.lander();
                 let scripted = if prefill_on_engine {
                     None
@@ -12026,8 +12043,7 @@ mod tests {
             "no StartWave with no unfinished or queued work"
         );
 
-        unfinished.store(1, Ordering::SeqCst);
-        match lockstep.maybe_start_wave(7, true, false) {
+        match lockstep.maybe_start_wave(7, true, true) {
             Some(EngineCoreOutputs::DpControl(ctrl)) => {
                 assert_eq!(ctrl.engine_index, 7);
                 assert_eq!(ctrl.control, DpControlMessage::StartWave(3));
@@ -12040,25 +12056,96 @@ mod tests {
         );
 
         lockstep.wave = 4;
-        unfinished.store(0, Ordering::SeqCst);
         match lockstep.maybe_start_wave(7, true, true) {
             Some(EngineCoreOutputs::DpControl(ctrl)) => {
                 assert_eq!(ctrl.control, DpControlMessage::StartWave(4));
             }
-            other => panic!("expected StartWave(4) from queued work, got {other:?}"),
+            other => panic!("expected StartWave(4) on next wave, got {other:?}"),
         }
 
+        // Abort before WakeAfterPark: no pending wake and no StartWave even while has_work is true.
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut gate = OutputGate::new(rx, None, OpenRequests::of(false));
-        let _ = tx.send(Control::WakeAfterPark { read_parks: 5 });
-        let _ = tx.send(Control::WakeAfterPark { read_parks: 2 });
-        let _ = tx.send(Control::WakeAfterPark { read_parks: 4 });
+        let mut gate = OutputGate::new(rx, Some(Duration::from_millis(5)), OpenRequests::of(false));
+        let _ = tx.send(Control::Admit {
+            seq: 1,
+            request_id: "abort-first".into(),
+            lands: None,
+        });
+        let _ = tx.send(Control::Abort {
+            request_id: "abort-first".into(),
+        });
+        let _ = tx.send(Control::WakeAfterPark {
+            seq: 1,
+            read_parks: 0,
+        });
+        gate.drain();
+        lockstep.wave = 5;
+        assert!(
+            gate.take_wake_after_park()
+                .and_then(|rp| lockstep.maybe_start_wave(7, 1 > rp, true))
+                .is_none(),
+            "Abort before WakeAfterPark must produce no StartWave"
+        );
+
+        // WakeAfterPark before Abort: Abort removes the pending wake, so no StartWave follows.
+        let _ = tx.send(Control::Admit {
+            seq: 2,
+            request_id: "wake-first".into(),
+            lands: None,
+        });
+        let _ = tx.send(Control::WakeAfterPark {
+            seq: 2,
+            read_parks: 0,
+        });
+        let _ = tx.send(Control::Abort {
+            request_id: "wake-first".into(),
+        });
+        gate.drain();
+        assert!(
+            gate.take_wake_after_park()
+                .and_then(|rp| lockstep.maybe_start_wave(7, 1 > rp, true))
+                .is_none(),
+            "WakeAfterPark before Abort must produce no StartWave"
+        );
+
+        // Aborting one concurrent delayed add leaves the earliest read_parks among live adds.
+        for (seq, id, read_parks) in [(3, "drop-min", 1), (4, "keep-late", 5), (5, "keep-mid", 2)] {
+            let _ = tx.send(Control::Admit {
+                seq,
+                request_id: id.into(),
+                lands: None,
+            });
+            let _ = tx.send(Control::WakeAfterPark { seq, read_parks });
+        }
+        let _ = tx.send(Control::Abort {
+            request_id: "drop-min".into(),
+        });
         gate.drain();
         assert_eq!(
             gate.take_wake_after_park(),
             Some(2),
-            "retains the earliest read_parks across concurrent delayed adds"
+            "retains the earliest read_parks across live concurrent delayed adds"
         );
+        assert_eq!(gate.take_wake_after_park(), None);
+
+        // A delayed add already served by take_step clears its stale wake entry before the next park.
+        let _ = tx.send(Control::Admit {
+            seq: 6,
+            request_id: "served".into(),
+            lands: None,
+        });
+        let _ = tx.send(Control::WakeAfterPark {
+            seq: 6,
+            read_parks: 0,
+        });
+        let _ = gate.accept(
+            OutMsg::Forwarded {
+                seq: 6,
+                message: terminal_batch(7, "served".into(), EngineCoreFinishReason::Stop, false),
+            },
+            None,
+        );
+        assert!(gate.take_step(&|_| {}).is_some());
         assert_eq!(gate.take_wake_after_park(), None);
     }
 
@@ -12739,6 +12826,179 @@ mod tests {
         .await;
         let _ = stop.send(true);
         while let Some(res) = within(workers.join_next(), "drain raw run").await {
+            res.expect("clean stop");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_lockstep_rank_with_a_parked_queued_batch_drains_without_wave_start() {
+        use engine_zmq_client::{
+            codec::{decode_msgpack, encode_msgpack},
+            protocol::{handshake::ReadyMessage, vllm::output::decode_engine_core_outputs},
+        };
+        use zeromq::{
+            prelude::{Socket, SocketRecv, SocketSend},
+            PullSocket, RouterSocket, ZmqMessage,
+        };
+
+        const DRAIN_BOUND: Duration = Duration::from_secs(4);
+
+        async fn recv_within(
+            out: &mut PullSocket,
+            bound: Duration,
+            tag: &str,
+        ) -> EngineCoreOutputs {
+            let frames = tokio::time::timeout(bound, out.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{tag}: timed out after {bound:?}"))
+                .expect("recv")
+                .into_vec();
+            decode_engine_core_outputs(&frames).expect("decode")
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+        let (hs, in0_ep, out0_ep, in1_ep, out1_ep) = (
+            ep("hs.sock"),
+            ep("in0.sock"),
+            ep("out0.sock"),
+            ep("in1.sock"),
+            ep("out1.sock"),
+        );
+        let mut hs_sock = RouterSocket::new();
+        within(hs_sock.bind(&hs), "hs").await.expect("hs");
+        let mut in0 = RouterSocket::new();
+        let mut out0 = PullSocket::new();
+        let mut in1 = RouterSocket::new();
+        let mut out1 = PullSocket::new();
+        let in0_addr = within(in0.bind(&in0_ep), "in0")
+            .await
+            .expect("in0")
+            .to_string();
+        let out0_addr = within(out0.bind(&out0_ep), "out0")
+            .await
+            .expect("out0")
+            .to_string();
+        let in1_addr = within(in1.bind(&in1_ep), "in1")
+            .await
+            .expect("in1")
+            .to_string();
+        let out1_addr = within(out1.bind(&out1_ep), "out1")
+            .await
+            .expect("out1")
+            .to_string();
+
+        let mut cfg = linear_cfg(false, 0.0);
+        cfg.zmq_count = 2;
+        cfg.zmq_start_index = 4_770;
+        cfg.zmq_step_ms = 5;
+        cfg.zmq_lockstep = true;
+        cfg.zmq_add_delay_ms = 120;
+        let (stop, stop_rx) = watch::channel(false);
+        let mut workers = JoinSet::new();
+        for rank in cohort_until(&Arc::new(cfg), &hs, || {
+            let mut rx = stop_rx.clone();
+            async move {
+                let _ = rx.wait_for(|done| *done).await;
+            }
+        }) {
+            workers.spawn(rank);
+        }
+
+        let id0 = EngineId::from_engine_index(4_770);
+        let id1 = EngineId::from_engine_index(4_771);
+        let mut ready_count = 0;
+        while ready_count < 2 {
+            let msg = within(hs_sock.recv(), "hs recv")
+                .await
+                .expect("hs recv")
+                .into_vec();
+            let status = decode_msgpack::<ReadyMessage>(&msg[1])
+                .expect("status")
+                .status;
+            match status.as_deref() {
+                Some("HELLO") => {
+                    let (i_addr, o_addr) = if msg[0] == id0.to_frame() {
+                        (in0_addr.clone(), out0_addr.clone())
+                    } else {
+                        (in1_addr.clone(), out1_addr.clone())
+                    };
+                    let init = init_message(vec![i_addr], vec![o_addr], None, None, None);
+                    let mut reply = ZmqMessage::from(msg[0].clone());
+                    reply.push_back(encode_msgpack(&init).expect("init").into());
+                    within(hs_sock.send(reply), "INIT").await.expect("init");
+                }
+                Some("READY") => ready_count += 1,
+                other => panic!("unexpected handshake {other:?}"),
+            }
+        }
+        let reg0 = within(in0.recv(), "reg0").await.expect("reg0").into_vec();
+        let _ = within(in1.recv(), "reg1").await.expect("reg1");
+        let layout0 = VllmProtocol::read_layout(
+            &decode_msgpack::<EngineCoreReadyResponse>(&reg0[1]).expect("r0"),
+        );
+        let (mut in0_send, _in0_recv) = in0.split();
+        let (mut in1_send, _in1_recv) = in1.split();
+
+        let eng0 = within(find_rank_engine("zmq:4770"), "eng0").await;
+        arm_fault(&eng0, 503, 0, None, false, 1);
+        send_raw_add(&mut in0_send, &id0, &layout0, "drain-parked", &[1, 2, 3], 2).await;
+        send_raw_wave(&mut in0_send, &id0, 0).await;
+        send_raw_wave(&mut in1_send, &id1, 0).await;
+
+        let mut delivered = false;
+        within(
+            async {
+                loop {
+                    match recv_within(&mut out0, Duration::from_secs(10), "drain out0").await {
+                        EngineCoreOutputs::RequestBatch(b) => {
+                            if b.outputs.iter().any(|o| {
+                                o.request_id.as_str() == "drain-parked"
+                                    && o.finish_reason == Some(EngineCoreFinishReason::Error)
+                            }) {
+                                delivered = true;
+                            }
+                        }
+                        EngineCoreOutputs::DpControl(c) => match c.control {
+                            DpControlMessage::WaveComplete(_) => {
+                                let _ =
+                                    recv_within(&mut out1, Duration::from_secs(10), "out1").await;
+                                if delivered {
+                                    return;
+                                }
+                            }
+                            DpControlMessage::StartWave(_) => return,
+                        },
+                        EngineCoreOutputs::Utility(_) => {}
+                    }
+                }
+            },
+            "wait StartWave or delivery before stop",
+        )
+        .await;
+
+        // Stop both ranks without answering StartWave with StartDpWave.
+        let _ = stop.send(true);
+        if !delivered {
+            loop {
+                if let EngineCoreOutputs::RequestBatch(b) =
+                    recv_within(&mut out0, DRAIN_BOUND, "drain delivers queued batch").await
+                {
+                    if b.outputs.iter().any(|o| {
+                        o.request_id.as_str() == "drain-parked"
+                            && o.finish_reason == Some(EngineCoreFinishReason::Error)
+                    }) {
+                        delivered = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(delivered, "queued terminal must be put on the socket");
+        while let Some(res) = tokio::time::timeout(DRAIN_BOUND, workers.join_next())
+            .await
+            .expect("stopped rank tasks must finish within drain bound")
+        {
             res.expect("clean stop");
         }
     }

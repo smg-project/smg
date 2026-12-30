@@ -462,9 +462,13 @@ paused lockstep rank behaves like an add without delay, whereas vLLM sends no
 `start_wave` while its scheduler is paused); (2) the mock sends `StartWave` only
 when the group has parked since the add was read, leaving the initial wake to
 the frontend (vLLM `v0.35.0` sends `start_wave` for every add that lands while
-its engines are not running); and (3) the mock does not emit vLLM's rank-0
+its engines are not running); (3) the mock does not emit vLLM's rank-0
 idle-to-running `start_wave` mirror, because the gateway's connector answers
-every `StartWave` from an engine with another `StartDpWave` broadcast.
+every `StartWave` from an engine with another `StartDpWave` broadcast; and (4)
+the rank that sends `StartWave` does not start itself — it waits for the
+frontend's `StartDpWave`, so the frontend must not exclude it (matching the
+gateway's connector, whereas vLLM sets `engines_running = True` on the
+requester and its coordinator rebroadcasts with `exclude_engine_index`).
 A realistic ZMQ rank executes the `reset_prefix_cache` utility call
 (`[reset_running_requests, reset_connector]`, up to two optional positional
 arguments read by Python truthiness of the decoded msgpack value, defaulting to
