@@ -10870,6 +10870,72 @@ async fn an_unreachable_veto_on_a_ready_worker_brings_forward_its_probes_to_demo
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_failed_request_transport_brings_the_next_probe_forward() {
+    for wedged in [false, true] {
+        a_failed_request_transport_is_probed(wedged).await;
+    }
+}
+
+async fn a_failed_request_transport_is_probed(wedged: bool) {
+    let registry = Arc::new(WorkerRegistry::new());
+    let healthy = Ok(HealthAnswer {
+        healthy: true,
+        message: String::new(),
+    });
+    let worker = scripted_signalled_worker(
+        &registry,
+        "grpc://transport-failed:1",
+        Arc::new(ScriptedAnswers::answering_health(healthy)),
+        HealthCheckConfig {
+            check_interval_secs: 60,
+            timeout_secs: 5,
+            ..HealthCheckConfig::default()
+        },
+    );
+    registry.register(Arc::clone(&worker)).unwrap();
+    let probes = Arc::new(AtomicUsize::new(0));
+    let sink: Arc<dyn HealthSink> = Arc::new(CountingRegistrySink {
+        registry: Arc::clone(&registry),
+        probes: Arc::clone(&probes),
+    });
+    let mut manager = WorkerManager::start_with_sink(
+        Arc::clone(&registry),
+        sink,
+        WorkerManagerConfig {
+            default_check_interval_secs: 60,
+            remove_unhealthy: UnhealthyRemovalScope::Disabled,
+        },
+        None,
+    );
+    let soon = || tokio::time::Instant::now() + Duration::from_millis(100);
+    wait_until(
+        soon(),
+        "the registration probe did not ready the worker",
+        || worker.status() == WorkerStatus::Ready,
+    )
+    .await;
+    if wedged {
+        assert!(worker.set_stall(Some(StallReason::Wedged)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(probes.load(Ordering::SeqCst), 1, "a wedge alone waits");
+
+    liveness::on_request_transport_failure(&worker, "connection lost");
+    wait_until(soon(), "the failed transport launched no probe", || {
+        probes.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert!(
+        !worker.is_available(),
+        "a passing probe does not end the cooldown"
+    );
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(worker.is_available(), !wedged);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn rapid_liveness_churn_bounds_unreachable_probes_to_one_per_timeout_and_clears_false_veto() {
     use crate::runtime::StallReason;
 

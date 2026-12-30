@@ -766,10 +766,10 @@ impl RequestPipeline {
                 }
                 // The failed attempt's worker load must not stay elevated through the backoff; this
                 // also releases its PD admission claim, so the retry is not queued behind its own
-                // bootstrap rooms.
+                // bootstrap rooms. The charge comes first: the released place wakes a held request.
+                dctx.ledger.charge_pending(&failure);
                 dctx.load_guards = None;
                 dctx.pd_prefill_guard = None;
-                dctx.ledger.charge_pending(&failure);
                 if let Some(workers) = dctx.workers.as_ref() {
                     let pools = self.retry_pools(&dctx.model_id, dctx.wire);
                     let decided_on = dctx.constraint_decided_on;
