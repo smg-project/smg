@@ -1119,8 +1119,7 @@ fn guarded_mesh_import_cannot_adopt_a_local_reservation_made_during_admission() 
     let url = "http://pending-local:8080";
     let mut reserved = None;
     registry.on_remote_worker_state_if(&remote_state("peer-w1", url, true, vec![]), |_| {
-        // A POST reserves this address after the import's initial URL read,
-        // while its admission predicate is evaluating the candidate.
+        // Reserve the address between the lookup and the admission decision.
         reserved = Some(registry.reserve_id_for_url(url));
         true
     });
@@ -1136,7 +1135,6 @@ fn guarded_mesh_import_cannot_adopt_a_local_reservation_made_during_admission() 
     registry.release_reservation("GrPc://cancelled");
     assert!(!registry.has_pending_reservation("cancelled"));
 
-    // Default imports retain their existing pre-reservation behavior.
     let legacy = WorkerRegistry::new();
     let id = legacy.reserve_id_for_url(url);
     legacy.on_remote_worker_state(&remote_state("peer-w1", url, true, vec![]));
@@ -1248,7 +1246,6 @@ fn a_refused_publisher_id_leaves_its_new_url_free() {
     let id = registry.reserve_id_for_url(local);
     let collision = remote_state(id.as_str(), other, true, vec![]);
 
-    // Check both a pending local id and its live worker.
     registry.on_remote_worker_state_if(&collision, |_| true);
     assert_eq!(registry.get_id_by_url_or_reservation(other), None);
     assert_eq!(registry.register(plain_worker(local)), Some(id.clone()));
@@ -1806,6 +1803,89 @@ fn a_newer_state_whose_spec_does_not_decode_here_keeps_the_import_as_built() {
 }
 
 #[test]
+fn first_mesh_publications_keep_the_newer_version_in_either_order() {
+    let url = "http://remote:8080";
+    let old = remote_state(
+        "peer",
+        url,
+        true,
+        spec_bytes(url, "old", WorkerType::Regular),
+    );
+    let mut new = remote_state(
+        "peer",
+        url,
+        false,
+        spec_bytes(url, "new", WorkerType::Regular),
+    );
+    new.version = 2;
+    let mut without_spec = new.clone();
+    without_spec.spec.clear();
+
+    for (first, delayed, expected) in [
+        (&old, &new, "new"),
+        (&new, &old, "new"),
+        (&old, &without_spec, "old"),
+    ] {
+        let registry = WorkerRegistry::new();
+        let mut first = Some(first);
+        registry.on_remote_worker_state_if(delayed, |_| {
+            // Both saw a vacant ID. Finish the first insert during the other's admission.
+            registry.on_remote_worker_state_if(first.take().unwrap(), |_| true);
+            true
+        });
+        let id = registry.get_id_by_url(url).unwrap();
+        let worker = registry.get(&id).unwrap();
+        assert_eq!(registry.import_records.get(&id).unwrap().version, 2);
+        assert_eq!(worker.model_id(), expected);
+        assert_eq!(worker.status(), WorkerStatus::NotReady);
+    }
+}
+
+#[test]
+fn a_delayed_first_import_cannot_demote_a_local_registration() {
+    let registry = WorkerRegistry::new();
+    let url = "http://remote:8080";
+    let id = registry.reserve_id_for_url(url);
+    let local = plain_worker(url);
+    local.set_status(WorkerStatus::Ready);
+    let state = remote_state(id.as_str(), url, false, vec![]);
+    registry.on_remote_worker_state_if(&state, |_| {
+        assert_eq!(registry.register(Arc::clone(&local)), Some(id.clone()));
+        true
+    });
+    assert!(Arc::ptr_eq(&registry.get(&id).unwrap(), &local));
+    assert_eq!(local.status(), WorkerStatus::Ready);
+    assert_eq!(registry.origin_of(&id), Some(WorkerOrigin::Local));
+}
+
+#[test]
+fn a_delayed_update_cannot_revive_a_different_url_under_the_same_id() {
+    let registry = WorkerRegistry::new();
+    let url = "http://first:8080";
+    let mut update = remote_state(
+        "peer",
+        url,
+        false,
+        spec_bytes(url, "first", WorkerType::Regular),
+    );
+    registry.on_remote_worker_state_if(&update, |_| true);
+    let id = registry.get_id_by_url(url).unwrap();
+    let mut next = remote_state("peer", "http://next:8080", false, vec![]);
+    next.version = 2;
+    update.version = 3;
+    update.health = true;
+    registry.on_remote_worker_state_if(&update, |_| {
+        registry.remove_remote(&id).unwrap();
+        registry.on_remote_worker_state_if(&next, |_| true);
+        true
+    });
+    let worker = registry.get(&id).unwrap();
+    assert_eq!(registry.import_records.get(&id).unwrap().version, 2);
+    assert_eq!(worker.url(), next.url);
+    assert_eq!(worker.status(), WorkerStatus::NotReady);
+}
+
+#[test]
 fn a_delayed_admission_cannot_revive_a_newer_unhealthy_import() {
     let registry = WorkerRegistry::new();
     let url = "http://remote:8080";
@@ -2285,8 +2365,7 @@ fn test_url_lookup_skips_orphan_reservation_for_bare_host_port() {
             .build(),
     );
     let live_id = registry.register(worker).unwrap();
-    // Completing a different POST cannot release this reservation. The original
-    // id stays pollable after its own successful registration under a new URL.
+    // Only its own POST can release the reservation and retain the polling ID.
     registry.finish_reservation("orphan:8080", &live_id);
     assert!(registry.has_pending_reservation("orphan:8080"));
     registry.finish_reservation("orphan:8080", &reserved);
@@ -2303,8 +2382,7 @@ fn test_url_lookup_skips_orphan_reservation_for_bare_host_port() {
     assert!(registry.remove_by_url("orphan:8080").is_some());
     assert!(registry.get(&live_id).is_none());
 
-    // The exact retry reuses and re-arms the old id. Once it ends, the
-    // polling alias alone cannot block a mesh publisher at this address.
+    // After a retry ends, its polling alias alone cannot block a mesh publisher.
     assert_eq!(registry.reserve_id_for_url("orphan:8080"), reserved);
     assert!(registry.has_pending_reservation("orphan:8080"));
     let peer = remote_state("peer", "grpc://orphan:8080", true, vec![]);
