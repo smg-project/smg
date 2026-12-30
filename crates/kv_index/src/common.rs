@@ -492,19 +492,6 @@ impl NodeTenants {
         *self.entries.write() = TenantEntries::Inline(None);
     }
 
-    #[inline]
-    pub(super) fn matched_tenants(&self) -> Vec<TenantId> {
-        match &*self.entries.read() {
-            TenantEntries::Inline(None) => Vec::new(),
-            TenantEntries::Inline(Some(entry)) => vec![Arc::clone(&entry.key)],
-            TenantEntries::Many(map) => map
-                .keys()
-                .take(MATCHED_TENANTS_CAP)
-                .map(|key| Arc::clone(key))
-                .collect(),
-        }
-    }
-
     /// The tenants a hit lists and, by `named`, the one it names, as of one moment: `named` changes
     /// where it does not hold the node and another tenant does. Empty where nobody is left.
     #[inline(always)]

@@ -210,7 +210,7 @@ fn test_matched_tenants_across_cardinalities_and_node_tenants_transitions() {
     assert!(map.iter().next().is_none());
     assert!(map.first_key().is_none());
     assert!(map.touch_first(5).is_none());
-    assert!(map.matched_tenants().is_empty());
+    assert!(map.tenants_of_hit(&mut t1.clone()).is_empty());
     let mut visited = Vec::new();
     for e in &map {
         visited.push((e.key().to_string(), *e.value()));
@@ -358,7 +358,7 @@ fn test_matched_tenants_across_cardinalities_and_node_tenants_transitions() {
     assert_eq!(removed_cb, 4);
     assert!(map.is_empty());
     assert_eq!(map.capacity(), 0);
-    assert!(map.matched_tenants().is_empty());
+    assert!(map.tenants_of_hit(&mut t1.clone()).is_empty());
     assert!(!cloned_many.is_empty());
     cloned_many.clear();
     assert!(cloned_many.is_empty());

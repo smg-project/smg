@@ -18,6 +18,10 @@ use crate::common::{
     LEAF_EVICTING,
 };
 
+#[path = "hit_state_tests.rs"]
+mod hit_state_tests;
+pub(super) use hit_state_tests::{on_fallback_step, on_hit_gap};
+
 fn get_maintained_counts(tree: &Tree) -> HashMap<String, usize> {
     tree.tenant_char_count
         .iter()
@@ -6242,12 +6246,12 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         let r_a = Arc::clone(remote.root.children.get(&'a').unwrap().value());
         let r_b = Arc::clone(r_a.children.get(&'b').unwrap().value());
 
-        let (resolved, slow) = remote.resolve_tenant_readonly(&r_b);
+        let (resolved, slow) = remote.resolve_tenant_readonly(&r_b, 2);
         assert_eq!(resolved.as_ref(), "T");
         let ts_before = r_b.tenant_last_access_time.get("T").unwrap();
         let mut updated = false;
         for _ in 0..1_024 {
-            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
+            let _ = remote.finish_match("ab", &r_b, (resolved.clone(), slow), 2, 2, false);
             if r_b.tenant_last_access_time.get("T").unwrap() > ts_before {
                 updated = true;
                 break;
@@ -6260,7 +6264,7 @@ fn merge_tree_concurrent_lookup_after_eviction_does_not_recreate_membership() {
         assert!(!r_b.tenant_last_access_time.contains_key("T"));
 
         for _ in 0..256 {
-            let _ = remote.finish_match(&r_b, TenantKey::clone(&resolved), slow, 2, 2, false);
+            let _ = remote.finish_match("ab", &r_b, (resolved.clone(), slow), 2, 2, false);
         }
         assert!(!r_a.tenant_last_access_time.contains_key("T"));
         assert!(

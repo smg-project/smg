@@ -275,14 +275,16 @@ fn promotion_demotion_preserves_stamps_and_single_visibility() {
                 assert!(!map.is_empty(), "is_empty was true while t0 owned node");
                 let iter_count = map.iter().filter(|entry| entry.key() == &t0).count();
                 assert_eq!(iter_count, 1, "iter saw t0 {iter_count} times");
-                let matched = map.matched_tenants();
+                let mut named = t0.clone();
+                let matched = map.tenants_of_hit(&mut named);
+                assert_eq!(named, t0);
                 let matched_count = matched
                     .iter()
                     .filter(|id| id.as_ref() == t0.as_ref())
                     .count();
                 assert_eq!(
                     matched_count, 1,
-                    "matched_tenants saw t0 {matched_count} times"
+                    "tenants_of_hit saw t0 {matched_count} times"
                 );
                 done += 1;
                 reader_checks.store(done, Ordering::Release);

@@ -90,9 +90,17 @@ impl Reference {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// The last entry on the way of `text` that a tenant holds, as far as it goes with it:
+    /// `StringTree::evict_by_tenant` leaves entries that nobody holds.
     fn matched(&self, text: &[u32]) -> (usize, BTreeSet<String>) {
-        let reach = self.reach(text);
-        (reach, self.tenants_at(&text[..reach]))
+        let on_the_way = self.entries.iter().filter_map(|(path, tenants)| {
+            let units = common_units(path, text) / self.unit * self.unit;
+            let is_held = units > self.above(path).len() && !tenants.is_empty();
+            is_held.then(|| (units, tenants.clone()))
+        });
+        on_the_way
+            .max_by_key(|(units, _)| *units)
+            .unwrap_or_default()
     }
 
     /// `StringTree::prefix_match_tenant`: needs `tenant` on the entry and all non-root ancestors.
