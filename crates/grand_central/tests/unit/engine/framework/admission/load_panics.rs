@@ -30,8 +30,8 @@ use crate::{
     document::spec::QueueOrder,
     engine::framework::{
         admission::{
-            at_the_in_flight_read, edges::tests::logged, over_bit, sizing::tests as sizing_tests,
-            BandTerms, Since,
+            at_the_in_flight_read, booked::Takers, edges::tests::logged, over_bit,
+            sizing::tests as sizing_tests, BandTerms, Since,
         },
         limits::Charged,
     },
@@ -3961,6 +3961,39 @@ fn sized_pool_suppresses_resized_on_panic_forced_unchanged_verdict_and_wakes_on_
     );
     non_finite.load_limits.waits(false);
     assert!(non_finite.load_limits.open());
+}
+
+#[test]
+fn a_returning_turn_reads_the_worker_it_was_booked_for_alone() {
+    let room = room_holding(measure::sizing(COUNT_ONLY), |_| vec![live(0, 1.5)], 4);
+    let start = Instant::now();
+    room.staffed(&room.loads(&[], start), start);
+    let (limits, part) = (&room.load_limits, Part::default());
+    let mut takers = Takers::default();
+    assert!(limits.fits_on(part, FIRST, &mut takers), "all are idle");
+
+    let read = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&read);
+    let hook = on_worker_load(move |worker| seen.borrow_mut().push(worker.url().to_owned()));
+    assert!(limits.still_taken(&takers, part, FIRST));
+    assert_eq!(read.take(), [room.workers[0].url()]);
+    let one = Placed::from(Arc::clone(&room.workers[0])).guard(None);
+    read.borrow_mut().clear();
+    assert!(
+        !limits.still_taken(&takers, part, FIRST),
+        "1 of 1.5: no room"
+    );
+    let others = "it is read, and not the three with room";
+    assert_eq!(read.take(), [room.workers[0].url()], "{others}");
+    assert!(limits.fits(part, FIRST), "a booking finds one of them");
+    drop((hook, one));
+
+    assert!(limits.still_taken(&takers, part, FIRST));
+    let _hook = panic_load_while(&Arc::new(AtomicBool::new(true)));
+    assert!(
+        !limits.still_taken(&takers, part, FIRST),
+        "its load is not known"
+    );
 }
 
 #[test]

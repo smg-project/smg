@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use super::{put_out, Carried, Measure, Part, PutOut, Room, Terms};
+use super::{put_out, Carried, Measure, Part, PutOut, Room, Terms, Ticket};
 use crate::engine::framework::admission::{booked::Under, BandEntries, LoadLimits, TicketEnd};
 
 impl Room for LoadLimits {
@@ -11,8 +11,9 @@ impl Room for LoadLimits {
         Self::holds(self, band)
     }
 
-    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-        let Some(band) = band else {
+    fn book(&self, ticket: &mut Ticket, aged: bool) -> bool {
+        let (part, pools) = (ticket.part, ticket.pools);
+        let Some(band) = (!aged).then_some(ticket.band) else {
             return Self::book(self, part, pools);
         };
         let entries = self.entries();
@@ -20,7 +21,8 @@ impl Room for LoadLimits {
             part,
             level: entries.level_of(band),
         };
-        (!entries.sizes(band) || self.fits(part, pools)) && Self::book(self, part, pools)
+        (!entries.sizes(band) || self.fits_on(part, pools, &mut ticket.takers))
+            && Self::book(self, part, pools)
     }
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -36,9 +38,12 @@ impl Room for LoadLimits {
         }
     }
 
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-        let level = band.map_or(0, |b| self.entries().level_of(b));
+    fn turn_stands(&self, ticket: &Ticket, aged: bool) -> bool {
+        let (entries, part, pools, band) = (self.entries(), ticket.part, ticket.pools, ticket.band);
+        let level = if aged { 0 } else { entries.level_of(band) };
+        let part = Under { part, level };
         Self::turn_stands(self, pools, level)
+            && (aged || !entries.sizes(band) || self.still_taken(&ticket.takers, part, pools))
     }
 
     fn arrives(&self, part: Part, _: u8, band: i32) -> bool {

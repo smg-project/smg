@@ -42,7 +42,7 @@ use crate::{
     engine::{
         framework::{
             admission::{
-                booked::Measure,
+                booked::{Measure, Takers},
                 put_out::{Carried, PutOut},
                 BandEntries, BandTerms, DeferredPayloads, FirstPass, LoadDefer, LoadLimits, Part,
                 TicketEnd, DECODES,
@@ -78,13 +78,13 @@ const _: () = assert!(TenantFair::EVERY_TURN == BandTerms::every_turn(QueueOrder
 
 pub(crate) trait Room {
     fn holds(&self, band: i32) -> bool;
-    /// A starved ticket (`band` is `None`) skips the queue's `limit_percent` and the fit-a-worker
+    /// A starved ticket (`aged`) skips the queue's `limit_percent` and the fit-a-worker
     /// test, even when a queue covers `i32::MAX`.
-    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool;
+    fn book(&self, ticket: &mut Ticket, aged: bool) -> bool;
     /// No default: a default `false` would silently turn `first-fit` into `fifo`.
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool;
-    /// Whether a returning booked turn still sees an open worker beyond the other turns out.
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool;
+    /// Whether a returning booked turn still sees an open worker and, if sized, its booked ones.
+    fn turn_stands(&self, ticket: &Ticket, aged: bool) -> bool;
     fn measure(&self, band: i32) -> Measure;
     /// Whether an arrival of `band` passes now: a worker of each pool has room beyond the
     /// turns out. It takes no turn. Before the first host count it can spend the one pass.
@@ -135,16 +135,16 @@ impl<P: Deref<Target: Room>> Room for P {
         (**self).holds(band)
     }
 
-    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-        (**self).book(part, pools, band)
+    fn book(&self, ticket: &mut Ticket, aged: bool) -> bool {
+        (**self).book(ticket, aged)
     }
 
     fn candidate(&self, part: Part, pools: u8, band: i32) -> bool {
         (**self).candidate(part, pools, band)
     }
 
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-        (**self).turn_stands(pools, band)
+    fn turn_stands(&self, ticket: &Ticket, aged: bool) -> bool {
+        (**self).turn_stands(ticket, aged)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -238,8 +238,8 @@ impl Room for Handed<'_> {
         self.room.holds(band)
     }
 
-    fn book(&self, part: Part, pools: u8, band: Option<i32>) -> bool {
-        let booked = self.left.get() && Room::book(self.room, part, pools, band);
+    fn book(&self, ticket: &mut Ticket, aged: bool) -> bool {
+        let booked = self.left.get() && Room::book(self.room, ticket, aged);
         if booked {
             self.left.set(false);
         }
@@ -250,8 +250,8 @@ impl Room for Handed<'_> {
         self.left.get() && Room::candidate(self.room, part, pools, band)
     }
 
-    fn turn_stands(&self, pools: u8, band: Option<i32>) -> bool {
-        Room::turn_stands(self.room, pools, band)
+    fn turn_stands(&self, ticket: &Ticket, aged: bool) -> bool {
+        Room::turn_stands(self.room, ticket, aged)
     }
 
     fn arrives(&self, part: Part, pools: u8, band: i32) -> bool {
@@ -850,7 +850,10 @@ impl Told {
     }
 
     fn defer_ticket(&mut self, t: &Ticket) {
-        let key = (Arc::clone(&t.admission), Arc::clone(&t.model));
+        self.defer_key((Arc::clone(&t.admission), Arc::clone(&t.model)));
+    }
+
+    fn defer_key(&mut self, key: (Arc<str>, Arc<str>)) {
         if !self.owed_all && self.owed.insert(key) && self.owed.len() > OWED_ORDERS_CAP {
             self.owed = OwedOrders::default();
             self.owed_all = true;
@@ -1008,13 +1011,14 @@ pub(super) struct DeferredSeek<R>(u64, u64, R);
 type Seeker = (Part, u8, (i32, bool));
 
 #[derive(Debug)]
-struct Ticket {
+pub(crate) struct Ticket {
     admission: Arc<str>,
     model: Arc<str>,
     band: i32,
     stated: i32,
     part: Part,
     pools: u8,
+    takers: Takers,
     gateway: GatewayId,
     stands: Stands,
     issued: Instant,
@@ -1353,7 +1357,7 @@ impl File {
             let mut filed = tickets.get_mut(&id);
             if let Some(ticket) = filed.as_deref_mut() {
                 let free = unstaffed || unlisted;
-                let booked = !free && room.book(ticket.part, ticket.pools, Some(ticket.band));
+                let booked = !free && room.book(ticket, false);
                 if !free && !booked {
                     break;
                 }
@@ -1391,7 +1395,7 @@ impl File {
             let mut turned = false;
             let mut filed = tickets.get_mut(&id);
             if let Some(ticket) = filed.as_deref_mut() {
-                let booked = !free && room.book(ticket.part, ticket.pools, Some(ticket.band));
+                let booked = !free && room.book(ticket, false);
                 if !free && !booked {
                     break;
                 }
@@ -1488,7 +1492,7 @@ impl File {
                 let Some(ticket) = tickets.get_mut(&id) else {
                     return false;
                 };
-                if !room.book(ticket.part, ticket.pools, None) {
+                if !room.book(ticket, true) {
                     return false;
                 }
                 ticket.counts = Counts::Aged;
@@ -1548,8 +1552,7 @@ impl File {
             } else if refused == Some(ticket.pools) {
                 continue;
             }
-            let book_band = aged_only.is_none().then_some(band.0);
-            if !room.book(ticket.part, ticket.pools, book_band) {
+            if !room.book(ticket, aged_only.is_some()) {
                 if aged_only.is_some() {
                     refused = Some(ticket.pools);
                 }
@@ -1840,7 +1843,7 @@ impl File {
             let Some(ticket) = tickets.get_mut(&id) else {
                 break;
             };
-            if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
+            if !room.book(ticket, false) {
                 break;
             }
             ticket.turn(now, TurnBooking::Room(room.number()));
@@ -1907,7 +1910,7 @@ impl File {
                 *waiting = waiting.saturating_sub(1);
                 continue;
             };
-            if !room.book(ticket.part, ticket.pools, Some(ticket.band)) {
+            if !room.book(ticket, false) {
                 if every {
                     return;
                 }
@@ -2032,7 +2035,7 @@ impl File {
                 }
                 Look::End => break,
             };
-            let booked = room.book(ticket.part, ticket.pools, Some(band));
+            let booked = room.book(ticket, false);
             if booked {
                 ticket.turn(now, TurnBooking::Room(room.number()));
                 Self::tell(turned, ticket, at.1);
@@ -2548,6 +2551,10 @@ impl File {
         } else {
             room.unbook_quiet(part, pools);
         }
+        if room.entries().sizes(band) {
+            locked.turned.defer_key((admission, model));
+            return None;
+        }
         locked.wake(
             &admission,
             &model,
@@ -2853,12 +2860,11 @@ impl Tickets {
                         _ => None,
                     };
                     if let (Some(at), Some(aged)) = (turned_at, booked) {
-                        let check_band = (!aged).then_some(ticket.band);
                         if named
                             && !file.closed
                             && asked.holds
                             && !room.unstaffed()
-                            && !room.turn_stands(ticket.pools, check_band)
+                            && !room.turn_stands(&ticket, aged)
                         {
                             let left = ticket.waiter.deadline.saturating_duration_since(now);
                             let max_wait_micros =
@@ -2880,13 +2886,16 @@ impl Tickets {
                                     (adm || band, !adm && band)
                                 };
                                 if full {
-                                    let deferred = File::left(
-                                        (self, &mut locked),
-                                        (&ticket, emptied),
-                                        (TicketEnd::Client, now),
-                                        rooms,
-                                        now,
-                                    );
+                                    let (t, end) = ((&ticket, emptied), (TicketEnd::Client, now));
+                                    let left = (self, &mut locked);
+                                    let deferred = if entries.sizes(ticket.band) {
+                                        if File::release_ticket(left, t, end, rooms).is_some() {
+                                            locked.turned.defer_ticket(&ticket);
+                                        }
+                                        None
+                                    } else {
+                                        File::left(left, t, end, rooms, now)
+                                    };
                                     locked.spare_waiters.keep(ticket.waiter);
                                     drop(locked);
                                     self.seek_deferred(deferred, now);
@@ -3136,6 +3145,7 @@ impl Tickets {
                     stated: asked.band,
                     part: asked.part,
                     pools: asked.pools,
+                    takers: Takers::default(),
                     gateway: asked.gateway,
                     stands: Stands::Waiting,
                     issued: now,
@@ -4240,7 +4250,7 @@ fn release_left<'a, 'b, R: Rooms>(
     (unbook, clear_waits): (bool, Option<(&'b Tickets, &'b Ticket, u64)>),
 ) -> bool {
     if !rooms.needs_unobservable_refresh(room) {
-        unbook.then(|| room.unbook(part, pools));
+        unbook.then(|| room.unbook_quiet(part, pools));
         return false;
     }
     locked.unlocked(|| {

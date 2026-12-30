@@ -11605,3 +11605,97 @@ fn policy_labels_registered_defers_reentrant_load_panic_past_decided_lock() {
         },
     );
 }
+
+#[test]
+fn deferred_sized_rebooking_defers_reentrant_load_panic_destructor_past_file_lock() {
+    let ids = [7_u32; 100];
+    for via_sweep in [false, true] {
+        let load_limits = first_fit_tokens_in_flight_limits();
+        let queues = json!([
+            { "priority": -101, "size": 4, "timeout_ms": 1000 },
+            {
+                "priority": -100,
+                "size": 4,
+                "timeout_ms": 600_000,
+                "starvation_threshold_ms": 599_999,
+                "order": "first-fit",
+            },
+            { "priority": -1, "size": 4, "timeout_ms": 1000 },
+        ]);
+        let doc = queued(holding(stock("round_robin"), 1, load_limits, 8), queues);
+        let engine = counting_hosted(&doc);
+        let list = pool(2);
+        let members = PublishedList::new(Arc::clone(&list));
+        let place_on = |at: usize, priority: i32, tokens: usize| {
+            let url = list[at].url().to_owned();
+            let on_one = move |worker: &dyn Worker| worker.url() == url;
+            let asked = PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                admits: Some(&on_one),
+                ..request(priority, 0, None, WorkerLists::Single(members.lent()))
+            };
+            let mut placed = engine.place(&asked).map(Placement::kept).expect("room");
+            placed.sent(Side::Single);
+            placed
+        };
+        let asks = |tokens: usize, ticket: Option<Ticket>| {
+            engine.place(&PlaceRequest {
+                prompt: Prompt {
+                    tokens: Some(&ids[..tokens]),
+                    ..Prompt::NONE
+                },
+                ..request(-100, 0, ticket, WorkerLists::Single(members.lent()))
+            })
+        };
+
+        let w0 = place_on(0, -100, 100);
+        let w1 = place_on(1, -100, 100);
+        let Err(Unplaced::Held(t1)) = asks(50, None).map(|_| ()) else {
+            panic!("t1 must wait while both workers are full");
+        };
+        let Err(Unplaced::Held(t_other)) = asks(50, None).map(|_| ()) else {
+            panic!("t_other must wait behind t1");
+        };
+        drop(w0);
+        assert!(engine.tickets.turned_for(t1.id, MODEL, 1));
+        drop(w1);
+
+        let busy0 = place_on(0, 0, 50);
+        let Err(Unplaced::Held(t1_again)) = asks(50, Some(t1)).map(|_| ()) else {
+            panic!("t1 must wait again when worker 0 no longer takes 50");
+        };
+        assert_eq!(t1_again.id, t1.id);
+
+        let dropped_unlocked = Arc::new(AtomicBool::new(false));
+        let saw_locked = Arc::new(AtomicBool::new(false));
+        let armed = Arc::new(AtomicBool::new(true));
+        let target = list[1].url().to_owned();
+        let armed_cb = Arc::clone(&armed);
+        let dropped_cb = Arc::clone(&dropped_unlocked);
+        let saw_locked_cb = Arc::clone(&saw_locked);
+        let hook = on_worker_load(move |worker| {
+            if worker.url() == target && armed_cb.swap(false, Ordering::SeqCst) {
+                panic_any(ReentrantGiveUp {
+                    engine,
+                    other: t_other,
+                    dropped_unlocked: Arc::clone(&dropped_cb),
+                    saw_locked: Arc::clone(&saw_locked_cb),
+                });
+            }
+        });
+        if via_sweep {
+            engine.tickets.sweep(&*engine.in_force(), Instant::now());
+        } else {
+            engine.wake_tickets(Instant::now());
+        }
+        drop(hook);
+
+        let label = if via_sweep { "sweep" } else { "wake_tickets" };
+        assert_dropped_unlocked(label, engine, t_other, &saw_locked, &dropped_unlocked);
+        engine.give_up(t1_again, ReleaseReason::ClientGone);
+        drop(busy0);
+    }
+}

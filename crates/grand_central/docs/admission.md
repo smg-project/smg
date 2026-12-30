@@ -594,7 +594,10 @@ Moved to [`admission-spec.md`](admission-spec.md#sends-across-a-push).
   Limits that count sends decide how many workers have room for a turn.
   For a `first-fit` or `best-fit` ticket that has not starved, a worker that a separate limit with a `request.` metric refuses does not count either.
 
-- A turn puts nothing on a worker and names no worker.
+- A turn puts nothing on a worker and names no worker to the request.
+  Under `first-fit` and `best-fit` its ticket keeps the worker that had room for its part, and when the request returns only that worker is asked again.
+  Where it has no room for the part, the ticket waits again in its place and its order is woken off the request's path to book another worker with room, unless the ticket starved or its `timeout_ms` is over: then the request is placed whatever its size.
+  Where its queue filled while the turn was out, the request is refused instead, as at a full queue.
 
 - **An arrival takes no turn.**
   It needs more workers with capacity than turns out in each required pool and no ticket waiting ahead.
