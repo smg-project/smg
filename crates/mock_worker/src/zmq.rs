@@ -386,6 +386,9 @@ impl Drop for Unfinished {
     }
 }
 
+#[cfg(test)]
+static HANDOVER_GATES: OnceLock<Mutex<HashMap<u32, watch::Receiver<bool>>>> = OnceLock::new();
+
 /// An add not yet handed over is not among the rank's unfinished requests, so a group with nothing
 /// else to do parks with the add on its way; once the delayed add lands after a park, the rank
 /// requests a new wave via `StartWave` if the group is still parked.
@@ -395,6 +398,8 @@ enum HandOver {
         delay: Duration,
         unfinished: Arc<AtomicUsize>,
         on_land: Option<(mpsc::UnboundedSender<Control>, u64, u64)>,
+        #[cfg(test)]
+        gate: Option<watch::Receiver<bool>>,
     },
 }
 
@@ -411,8 +416,23 @@ impl HandOver {
                 delay,
                 unfinished: unfinished.clone(),
                 on_land,
+                #[cfg(test)]
+                gate: None,
             }
         }
+    }
+
+    #[cfg(test)]
+    fn with_test_gate(mut self, engine_index: u32) -> Self {
+        if let Self::After { gate, .. } = &mut self {
+            *gate = HANDOVER_GATES.get().and_then(|map| {
+                map.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&engine_index)
+                    .cloned()
+            });
+        }
+        self
     }
 
     async fn landed(self) -> Unfinished {
@@ -422,8 +442,14 @@ impl HandOver {
                 delay,
                 unfinished,
                 on_land,
+                #[cfg(test)]
+                gate,
             } => {
                 tokio::time::sleep(delay).await;
+                #[cfg(test)]
+                if let Some(mut rx) = gate {
+                    let _ = rx.wait_for(|open| *open).await;
+                }
                 let entered = Unfinished::enter(&unfinished);
                 if let Some((control_tx, seq, read_parks)) = on_land {
                     let _ = control_tx.send(Control::WakeAfterPark { seq, read_parks });
@@ -1653,6 +1679,8 @@ async fn run_rank_until_with_kv(
                     .zmq_lockstep
                     .then(|| (admitter.control_tx.clone(), sink.seq, read_counts.waves().0));
                 let hand_over = HandOver::new(add_delay, &unfinished, on_land);
+                #[cfg(test)]
+                let hand_over = hand_over.with_test_gate(engine_index);
                 let land = sink.lander();
                 let scripted = if is_prefill {
                     None
@@ -8871,6 +8899,35 @@ mod tests {
 
     #[tokio::test]
     async fn a_delayed_prefill_fault_beyond_the_rewake_budget_wakes_a_parked_lockstep_group() {
+        struct HandOverGate {
+            engine_index: u32,
+            tx: watch::Sender<bool>,
+        }
+        impl HandOverGate {
+            fn hold(engine_index: u32) -> Self {
+                let (tx, rx) = watch::channel(false);
+                HANDOVER_GATES
+                    .get_or_init(|| Mutex::new(HashMap::new()))
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(engine_index, rx);
+                Self { engine_index, tx }
+            }
+            fn release(&self) {
+                let _ = self.tx.send(true);
+            }
+        }
+        impl Drop for HandOverGate {
+            fn drop(&mut self) {
+                let _ = self.tx.send(true);
+                if let Some(map) = HANDOVER_GATES.get() {
+                    map.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .remove(&self.engine_index);
+                }
+            }
+        }
+
         for (tag, start, prefill_engine) in [("short", 4_724u32, false), ("engine", 4_726, true)] {
             let dir = tempfile::tempdir().expect("tempdir");
             let ep = |name: &str| format!("ipc://{}", dir.path().join(name).display());
@@ -8882,7 +8939,7 @@ mod tests {
             cfg.zmq_start_index = start;
             cfg.zmq_step_ms = 10;
             cfg.zmq_lockstep = true;
-            cfg.zmq_add_delay_ms = 300;
+            cfg.zmq_add_delay_ms = 1;
             let (stop, stop_rx) = watch::channel(false);
             let mut workers = JoinSet::new();
             for rank in cohort_until(&Arc::new(cfg), &hs, || {
@@ -8907,8 +8964,6 @@ mod tests {
                     .count()
             };
             let parks_of = |name: &str| rank_output_counts(name).map_or(0, |c| c.waves().0);
-            const MIN_PARKS_PAST_BUDGET: u64 = 5;
-            const MAX_ATTEMPTS: u32 = 4;
 
             let (mut failed_total, mut cut_total, mut stalled_total) = (0u64, 0u64, 0u64);
             let mut engine_records = 0usize;
@@ -8976,69 +9031,75 @@ mod tests {
                 },
             ];
             for case in cases {
-                let mut observed = Vec::new();
-                let mut past_budget = false;
-                for attempt in 0..MAX_ATTEMPTS {
-                    let (b0, b1) = (parks_of(&r0), parks_of(&r1));
-                    arm_fault(
-                        &eng0,
-                        case.status,
-                        case.stall_ms,
-                        case.after_tokens,
-                        case.finish_error,
-                        1,
-                    );
-                    let mut stream = within(
-                        client.submit(EngineCoreRequest {
-                            request_id: format!("pf-ls-{}-{tag}-{attempt}", case.name),
-                            prompt_token_ids: Some(vec![1, 2, 3]),
-                            data_parallel_rank: Some(start),
-                            ..Default::default()
-                        }),
-                        "submit delayed prefill fault",
-                    )
-                    .await
-                    .expect("submit");
-                    let outs =
-                        within(drain_outputs(&mut stream), "drain delayed prefill fault").await;
-                    assert_eq!(
-                        (outs.len(), outs[0].finish_reason),
-                        (1, Some(case.want_finish)),
-                        "{tag}/{}: unexpected finish",
-                        case.name
-                    );
-                    failed_total += case.d_failed;
-                    cut_total += case.d_cut;
-                    stalled_total += case.d_stall;
-                    if prefill_engine && case.runs_engine_when_enabled {
-                        engine_records += 1;
-                    }
-                    let st = eng0.fault_status();
-                    assert_eq!(
-                        (st.failed_total, st.cut_total, st.stalled_total),
-                        (failed_total, cut_total, stalled_total),
-                        "{tag}/{}: fault counters",
-                        case.name
-                    );
-                    assert_eq!(
-                        records_for(&r0),
-                        engine_records,
-                        "{tag}/{}: engine records",
-                        case.name
-                    );
-                    let (p0, _, _) = at_rest(&r0, b0 + 1).await;
-                    let (p1, _, _) = at_rest(&r1, b1 + 1).await;
-                    let (dp0, dp1) = (p0 - b0, p1 - b1);
-                    observed.push((dp0, dp1));
-                    if dp0 >= MIN_PARKS_PAST_BUDGET && dp1 >= MIN_PARKS_PAST_BUDGET {
-                        past_budget = true;
-                        break;
-                    }
-                }
-                assert!(
-                    past_budget,
-                    "{tag}/{}: expected >= {MIN_PARKS_PAST_BUDGET} parks on both ranks (initial wake + 3 re-wakes + delivery park); observed park deltas {observed:?}",
+                let (b0, b1) = (parks_of(&r0), parks_of(&r1));
+                let gate = HandOverGate::hold(start);
+                arm_fault(
+                    &eng0,
+                    case.status,
+                    case.stall_ms,
+                    case.after_tokens,
+                    case.finish_error,
+                    1,
+                );
+                let mut stream = within(
+                    client.submit(EngineCoreRequest {
+                        request_id: format!("pf-ls-{}-{tag}", case.name),
+                        prompt_token_ids: Some(vec![1, 2, 3]),
+                        data_parallel_rank: Some(start),
+                        ..Default::default()
+                    }),
+                    "submit delayed prefill fault",
+                )
+                .await
+                .expect("submit");
+                let (p0_held, _, _) = at_rest(&r0, b0 + 4).await;
+                let (p1_held, _, _) = at_rest(&r1, b1 + 4).await;
+                assert_eq!(
+                    (p0_held - b0, p1_held - b1),
+                    (4, 4),
+                    "{tag}/{}: expected 4 parks while hand-over held (initial wake + 3 re-wakes), observed ({}, {})",
+                    case.name,
+                    p0_held - b0,
+                    p1_held - b1
+                );
+                gate.release();
+                drop(gate);
+
+                let outs = within(drain_outputs(&mut stream), "drain delayed prefill fault").await;
+                assert_eq!(
+                    (outs.len(), outs[0].finish_reason),
+                    (1, Some(case.want_finish)),
+                    "{tag}/{}: unexpected finish",
                     case.name
+                );
+                failed_total += case.d_failed;
+                cut_total += case.d_cut;
+                stalled_total += case.d_stall;
+                if prefill_engine && case.runs_engine_when_enabled {
+                    engine_records += 1;
+                }
+                let st = eng0.fault_status();
+                assert_eq!(
+                    (st.failed_total, st.cut_total, st.stalled_total),
+                    (failed_total, cut_total, stalled_total),
+                    "{tag}/{}: fault counters",
+                    case.name
+                );
+                assert_eq!(
+                    records_for(&r0),
+                    engine_records,
+                    "{tag}/{}: engine records",
+                    case.name
+                );
+                let (p0_done, _, _) = at_rest(&r0, p0_held + 1).await;
+                let (p1_done, _, _) = at_rest(&r1, p1_held + 1).await;
+                assert_eq!(
+                    (p0_done - b0, p1_done - b1),
+                    (5, 5),
+                    "{tag}/{}: expected 5 parks after StartWave delivery, observed ({}, {})",
+                    case.name,
+                    p0_done - b0,
+                    p1_done - b1
                 );
             }
 
