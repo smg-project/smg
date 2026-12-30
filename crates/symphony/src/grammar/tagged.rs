@@ -34,15 +34,41 @@ pub(super) fn calls(
         placement,
         call_exits: &markers.call_exits,
     };
-    let calls = tools.iter().map(|tool| {
-        call(
-            markers,
-            &values,
-            &tool.function.name,
-            tool.function.parameters_schema(),
-        )
-    });
-    calls::in_block(markers, ways_in, calls.collect(), count, |one_call| {
+    let calls = if spelling == Spelling::Json && placement == Placement::Direct {
+        let mut functions: Vec<Grammar> = tools
+            .iter()
+            .map(|tool| {
+                Grammar::Sequence(vec![
+                    Grammar::ConstString(format!("{FUNCTION_OPEN}{}>", tool.function.name)),
+                    optional_newline(),
+                    arguments(&values, tool.function.parameters_schema(), true),
+                    Grammar::ConstString(FUNCTION_CLOSE.to_string()),
+                ])
+            })
+            .collect();
+        let body = match functions.len() {
+            1 => functions.swap_remove(0),
+            _ => Grammar::Or(functions),
+        };
+        vec![(
+            markers.call_open.to_string(),
+            Grammar::Sequence(vec![optional_newline(), body, optional_newline()]),
+            markers.call_close.to_string(),
+        )]
+    } else {
+        tools
+            .iter()
+            .map(|tool| {
+                call(
+                    markers,
+                    &values,
+                    &tool.function.name,
+                    tool.function.parameters_schema(),
+                )
+            })
+            .collect()
+    };
+    calls::in_block(markers, ways_in, calls, count, |one_call| {
         count.calls(one_call)
     })
 }
@@ -131,44 +157,53 @@ fn call(
 ) -> (String, Grammar, String) {
     (
         format!("{}\n{FUNCTION_OPEN}{name}>\n", markers.call_open),
-        arguments(values, parameters),
+        arguments(values, parameters, false),
         format!("{FUNCTION_CLOSE}\n{}", markers.call_close),
     )
 }
 
-fn arguments(values: &Values<'_>, parameters: &Value) -> Grammar {
+fn arguments(values: &Values<'_>, parameters: &Value, optional_end_newline: bool) -> Grammar {
     let parameter = |key: &str, property: &Value, definitions: Definitions<'_>| {
         argument(
             Grammar::ConstString(key.to_string()),
             values.of(property, definitions),
+            optional_end_newline,
         )
     };
     schema::arguments(parameters, parameter, || {
-        Grammar::Star(Box::new(any_argument(values)))
+        Grammar::Star(Box::new(any_argument(values, optional_end_newline)))
     })
 }
 
-fn argument(key: Grammar, slot: Slot) -> Grammar {
+fn optional_newline() -> Grammar {
+    Grammar::Optional(Box::new(Grammar::ConstString("\n".to_string())))
+}
+
+fn argument(key: Grammar, slot: Slot, optional_end_newline: bool) -> Grammar {
     let mut elements = vec![
         Grammar::ConstString(PARAMETER_OPEN.to_string()),
         key,
         Grammar::ConstString(">".to_string()),
     ];
-    let newline = || Grammar::Optional(Box::new(Grammar::ConstString("\n".to_string())));
     if slot.newlines {
-        elements.extend([newline(), slot.value, newline()]);
+        elements.extend([optional_newline(), slot.value, optional_newline()]);
     } else {
         elements.push(slot.value);
     }
-    elements.push(Grammar::ConstString(format!("{PARAMETER_CLOSE}\n")));
+    if optional_end_newline {
+        elements.push(Grammar::ConstString(PARAMETER_CLOSE.to_string()));
+        elements.push(optional_newline());
+    } else {
+        elements.push(Grammar::ConstString(format!("{PARAMETER_CLOSE}\n")));
+    }
     Grammar::Sequence(elements)
 }
 
-fn any_argument(values: &Values<'_>) -> Grammar {
+fn any_argument(values: &Values<'_>, optional_end_newline: bool) -> Grammar {
     let key = Grammar::AnyText {
         excludes: vec![">".to_string()],
     };
-    argument(key, values.text())
+    argument(key, values.text(), optional_end_newline)
 }
 
 #[cfg(test)]
@@ -325,26 +360,83 @@ mod tests {
         ]});
         let days =
             value!({"type": "json_schema", "json_schema": {"type": "integer", "minimum": 1}});
-        for format in [
-            formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct)),
-            formats::seed_oss(),
-        ] {
-            let payload = format
-                .grammar(&weather_tools(), false, false)
-                .expect("a grammar")
-                .payload();
-            let slots = payload["format"]["tags"][0]["content"]["elements"]
-                .as_array()
-                .expect("five slots");
-            let key = value!({"type": "const_string", "value": "units"});
-            assert_eq!(
-                slots[4]["content"],
-                text_slot(key, units.clone()),
-                "{}",
-                format.name()
-            );
-            assert_eq!(slots[1], slot("days", days.clone()), "{}", format.name());
-        }
+        let key = value!({"type": "const_string", "value": "units"});
+        let newline =
+            value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
+
+        let seed = formats::seed_oss()
+            .grammar(&weather_tools(), false, false)
+            .expect("a grammar")
+            .payload();
+        let seed_slots = seed["format"]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("five slots");
+        assert_eq!(
+            seed_slots[4]["content"],
+            text_slot(key.clone(), units.clone())
+        );
+        assert_eq!(seed_slots[1], slot("days", days.clone()));
+
+        let direct = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct));
+        let payload = direct
+            .grammar(&weather_tools(), false, false)
+            .expect("a grammar")
+            .payload();
+        let tag = &payload["format"]["tags"][0];
+        assert_eq!(tag["begin"], "<tool_call>");
+        assert_eq!(tag["end"], "</tool_call>");
+        assert_eq!(tag["content"]["elements"][0], newline);
+        assert_eq!(tag["content"]["elements"][2], newline);
+        let fns = tag["content"]["elements"][1]["elements"]
+            .as_array()
+            .expect("two tools");
+        assert_eq!(
+            fns[0]["elements"][0],
+            value!({"type": "const_string", "value": "<function=get_weather>"})
+        );
+        assert_eq!(fns[0]["elements"][1], newline);
+        assert_eq!(
+            fns[0]["elements"][3],
+            value!({"type": "const_string", "value": "</function>"})
+        );
+        let slots = fns[0]["elements"][2]["elements"]
+            .as_array()
+            .expect("five slots");
+        assert_eq!(
+            slots[4]["content"],
+            value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": "<parameter="},
+                key,
+                {"type": "const_string", "value": ">"},
+                units,
+                {"type": "const_string", "value": "</parameter>"},
+                newline,
+            ]})
+        );
+        assert_eq!(
+            slots[1],
+            value!({"type": "sequence", "elements": [
+                {"type": "const_string", "value": "<parameter="},
+                {"type": "const_string", "value": "days"},
+                {"type": "const_string", "value": ">"},
+                newline,
+                days,
+                newline,
+                {"type": "const_string", "value": "</parameter>"},
+                newline,
+            ]})
+        );
+        // Open-empty tool (`ping`) also gets optional newline after `</parameter>`.
+        assert_eq!(fns[1]["elements"][2]["content"]["elements"][5], newline);
+        // Single tool omits the `or` wrapper around the one function.
+        let one = direct
+            .grammar(&weather_tools()[..1], true, false)
+            .expect("a grammar")
+            .payload();
+        assert_eq!(
+            one["format"]["tags"][0]["content"]["elements"][1]["type"],
+            "sequence"
+        );
     }
 
     #[test]

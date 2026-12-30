@@ -18,7 +18,8 @@ things are Qwen3's own:
 - Under the tagged syntax with the value between the tags directly (`qwen3_tagged_direct`), MiMo
   V2.5's template writes a newline after `<tool_call>` and after `<function=…>` and the V2.6 line
   (Flash-RL, Pro-RL, Flash-MOPD, Pro-MOPD, Distill-Qwen-9B) writes none; the newline is the tags'
-  framing either way, and a value's own bytes stay as written. Both lines' templates write the
+  framing either way, and a value's own bytes stay as written. The structural tag leaves those
+  framing newlines optional too, taking both lines. Both lines' templates write the
   thought alike: every earlier turn opens with `<think>`, closed at once when it has no thought,
   and the generation prompt leaves the model to write `<think>` (`<think></think>` with thinking
   off): the same rows read both, as the recorded sets of the four groups show.
