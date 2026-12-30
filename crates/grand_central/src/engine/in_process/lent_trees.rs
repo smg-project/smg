@@ -651,18 +651,17 @@ impl<H: TreeHost> LentTrees<H> {
         self.forget_the_removed(&left);
     }
 
-    /// Hands `forget` each place, its stores' `numbers` and its key, that a replaced worker left.
-    fn forget_dropped<'a, N: PartialEq>(
-        &'a self,
-        left: &'a Left,
-        numbers: impl Fn(IndexSpec) -> N,
-        mut forget: impl FnMut(N, &str, &[TenantId]),
-    ) {
-        let place = |model: &'a String| (numbers(self.entry_of(model)), self.key_of(model));
+    /// Hands `forget` each key that a replaced worker left, with the worker and the entries of the
+    /// models it kept under that key, all read off one document: it stays in the stores they pick.
+    fn forget_dropped(&self, left: &Left, mut forget: impl FnMut(&str, &[TenantId], &[IndexSpec])) {
+        let document = self.in_force.lock().document.clone();
+        let entry = |model: &String| document.index_for(model).map(|(_, entry)| entry.clone());
         for (worker, held, holds) in &left.replaced {
-            let kept: Vec<_> = holds.iter().map(place).collect();
-            for (numbers, key) in held.iter().map(place).filter(|place| !kept.contains(place)) {
-                forget(numbers, key, std::slice::from_ref(worker));
+            for model in held.iter().filter(|model| !holds.contains(model)) {
+                let key = self.key_of(model);
+                let kept = holds.iter().filter(|model| self.key_of(model) == key);
+                let kept: Vec<_> = kept.map(|model| entry(model).unwrap_or_default()).collect();
+                forget(key, std::slice::from_ref(worker), &kept);
             }
         }
     }
@@ -681,12 +680,23 @@ impl<H: TreeHost> LentTrees<H> {
                 .iter()
                 .flat_map(|(trees, sides)| each_map(trees, sides))
         };
-        let sized = |entry: IndexSpec| (entry.max_size, entry.ttl_seconds(), entry.sweep_s);
-        self.forget_dropped(left, sized, |at, key, workers| {
-            let here = |s: &SizedTrees| ((s.max_size, s.ttl_s, s.sweep_s) == at).then(|| s.maps());
+        // In every store that exists: a label can go before this runs, and its store is kept.
+        self.forget_dropped(left, |key, workers, kept| {
+            let sized = |e: &IndexSpec| (e.max_size, e.ttl_seconds(), e.sweep_s);
+            let kept: Vec<_> = kept.iter().map(sized).collect();
+            let gone = |s: &SizedTrees| !kept.contains(&(s.max_size, s.ttl_s, s.sweep_s));
+            let here = |s: &SizedTrees| gone(s).then(|| s.maps());
             let found: Vec<_> = self.stores.lock().iter().filter_map(here).collect();
             for (trees, sides) in &found {
                 each_map(trees, sides).for_each(|map| map.remove_tenants_from_model(key, workers));
+            }
+            let timed =
+                |s: &TimedPlacements| kept.iter().any(|k| (k.1, k.2) == (s.ttl_s, s.sweep_s));
+            let here = |s: &TimedPlacements| (!timed(s)).then(|| Arc::clone(&s.maps));
+            let found: Vec<_> = self.placements.lock().iter().filter_map(here).collect();
+            let workers: HashSet<_> = workers.iter().map(ToString::to_string).collect();
+            for maps in &found {
+                maps.remove_workers_from_model(key, &workers);
             }
         });
         for tree in maps().flat_map(ModelTrees::token_trees) {
@@ -707,16 +717,6 @@ impl<H: TreeHost> LentTrees<H> {
             .iter()
             .map(|store| Arc::clone(&store.maps))
             .collect();
-        let timed = |entry: IndexSpec| (entry.ttl_seconds(), entry.sweep_s);
-        self.forget_dropped(left, timed, |at, key, workers| {
-            let here =
-                |s: &TimedPlacements| ((s.ttl_s, s.sweep_s) == at).then(|| Arc::clone(&s.maps));
-            let found: Vec<_> = self.placements.lock().iter().filter_map(here).collect();
-            let workers: HashSet<_> = workers.iter().map(ToString::to_string).collect();
-            for maps in &found {
-                maps.remove_workers_from_model(key, &workers);
-            }
-        });
         for maps in &maps {
             if left.unheard > 0 {
                 self.host.sweep(maps, Duration::ZERO, Instant::now());

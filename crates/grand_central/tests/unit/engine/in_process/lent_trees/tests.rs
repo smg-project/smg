@@ -1011,8 +1011,8 @@ fn a_replaced_worker_is_held_under_the_ids_the_registry_knows() {
     let dropped = |left: Left| -> Vec<String> {
         assert!(left.addresses.is_empty());
         let mut keys = Vec::new();
-        let numbers = |entry: IndexSpec| entry.ttl_seconds();
-        trees.forget_dropped(&left, numbers, |_, key, _| keys.push(key.to_owned()));
+        let everywhere = |key: &str, kept: &[_]| kept.is_empty().then(|| key.to_owned());
+        trees.forget_dropped(&left, |key, _, kept| keys.extend(everywhere(key, kept)));
         keys
     };
     let aliased = BasicWorkerBuilder::new(A).model(ModelCard::new("n").with_alias(MODEL));
@@ -1061,6 +1061,52 @@ fn a_replaced_worker_leaves_the_stores_of_the_id_it_dropped() {
     );
     assert_eq!(held(&trees.placement_map(""), 1), [B]);
     assert_eq!(held(&trees.placement_map(UNKNOWN_MODEL_ID), 1), [A, B]);
+}
+
+/// A label can go before the purge runs, and its store waits for the label to come back.
+#[test]
+fn a_replaced_worker_leaves_the_store_of_a_label_gone_before_the_purge() {
+    let plain = document(1_000_000, 3_600);
+    let mut labeled = plain.clone();
+    let entry = IndexSpec {
+        ttl_s: Some(60),
+        ..plain.index["*"].clone()
+    };
+    labeled.index.insert(MODEL.to_owned(), entry);
+    let trees = owner(labeled.clone());
+    sent(&trees, MODEL, &[A, B]);
+    for worker in [A, B] {
+        placed(&trees.placement_map(MODEL), 1, worker, Instant::now());
+    }
+    trees.follow(plain);
+    let regular = |models: &[&str]| serving(WorkerType::Regular, models);
+    trees.forget_the_removed(&replaced(regular(&[MODEL]), regular(&["n"])));
+    trees.follow(labeled);
+    assert!(holds(&trees, MODEL, &[B]));
+    assert_eq!(held(&trees.placement_map(MODEL), 1), [B]);
+}
+
+/// A reload while the purge runs turns no model that the worker kept into a dropped one.
+#[test]
+fn a_reload_beside_the_purge_drops_no_model_the_worker_kept() {
+    let trees = owner(document(1_000_000, 3_600));
+    let mut moved = document(1_000_000, 3_600);
+    let entry = IndexSpec {
+        ttl_s: Some(60),
+        ..moved.index["*"].clone()
+    };
+    moved.index.insert(MODEL.to_owned(), entry);
+    let (old, new) = (["a".to_owned(), MODEL.to_owned()], [MODEL.to_owned()]);
+    let left = Left {
+        replaced: vec![(A.into(), Arc::from(old), Arc::from(new))],
+        ..Left::default()
+    };
+    let mut keys = Vec::new();
+    trees.forget_dropped(&left, |key, _, _| {
+        trees.follow(moved.clone());
+        keys.push(key.to_owned());
+    });
+    assert_eq!(keys, ["a"]);
 }
 
 /// The model that A drops loses A in each tree; another keeps it.
