@@ -16,6 +16,7 @@ use smg_grand_central::{
 use smg_worker::{
     connection::backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
     health::{circuit_breaker::CircuitBreakerConfig, resilience::ResolvedResilience},
+    identity::basic::RequestCompletionSink,
     inference_pool::InferencePoolKey,
     test_support::no_health_check,
 };
@@ -53,10 +54,6 @@ enum Does {
     AnswersWhenReleased,
     /// Answers a non-streamed 200 JSON body.
     AnswersJson,
-    /// Answers a non-streamed 200 JSON body that states an error.
-    AnswersJsonError,
-    /// Answers a >64 KiB non-streamed 200 JSON body ending with `finish_reason: "abort"`.
-    AnswersLargeJsonAbort,
     /// Sends a 200 JSON head with one chunk and never finishes the body.
     StallsJsonBody,
 }
@@ -128,20 +125,6 @@ async fn stub(does: Does) -> Stub {
                             r#"{"choices":[{"message":{"content":"ok"}}]}"#,
                         )
                             .into_response();
-                    }
-                    Does::AnswersJsonError => {
-                        return (
-                            [(CONTENT_TYPE, "application/json")],
-                            r#"{"error":{"message":"boom"}}"#,
-                        )
-                            .into_response();
-                    }
-                    Does::AnswersLargeJsonAbort => {
-                        let pad = "a".repeat(96 << 10);
-                        let body = format!(
-                            r#"{{"choices":[{{"message":{{"content":"{pad}"}},"finish_reason":"abort"}}]}}"#
-                        );
-                        return ([(CONTENT_TYPE, "application/json")], body).into_response();
                     }
                     Does::StallsJsonBody => {
                         let first = stream::once(async {
@@ -686,7 +669,7 @@ fn both_sides_record_outcomes_and_times_for_sent_copies_only() {
         [mirror_count("smg_mirror_duration_seconds", "live", 1)]
     );
 
-    // Collected (non-streamed): duration on clean ok, no first-token, and JSON error body counts error.
+    // Collected (non-streamed): duration on clean 200, error on 503, and no first-token time.
     for (trial_does, shadow_outcome, dur_rows) in [
         (
             Does::AnswersJson,
@@ -697,7 +680,7 @@ fn both_sides_record_outcomes_and_times_for_sent_copies_only() {
             ],
         ),
         (
-            Does::AnswersJsonError,
+            Does::Refuses,
             "error",
             vec![mirror_count("smg_mirror_duration_seconds", "live", 1)],
         ),
@@ -801,51 +784,109 @@ fn a_fast_copy_still_counts_cut_when_the_live_client_leaves_later() {
     assert!(mirror_rows(&page, "smg_mirror_duration_seconds_count{").is_empty());
 }
 
+#[cfg(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+))]
+fn current_thread_allocated() -> Option<u64> {
+    use tikv_jemalloc_ctl::thread::allocatedp;
+
+    allocatedp::read().ok().map(|allocated| allocated.get())
+}
+
+#[cfg(not(all(
+    feature = "jemalloc-stats",
+    not(target_env = "msvc"),
+    not(target_env = "musl")
+)))]
+fn current_thread_allocated() -> Option<u64> {
+    None
+}
+
+/// Serves one collected 200 JSON response on a separate OS thread so server buffers stay off
+/// the test thread's allocator counter.
+fn serve_collected_on_own_thread(body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a local port");
+    let address = listener.local_addr().expect("its address");
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 4096];
+            let _ = stream.read(&mut req_buf);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            for chunk in body.chunks(16 << 10) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    (format!("http://{address}"), handle)
+}
+
 #[test]
-fn a_large_collected_json_error_counts_error_and_respects_the_byte_bound() {
-    // Collected >64 KiB JSON ending with `finish_reason: "abort"` is inspected and counts error.
+fn a_large_collected_answer_holds_no_whole_body_in_memory() {
+    // Worst case of bytes.md: a 1 MiB marked batch array (`[{"error":"x"},{},{},...]`) expands
+    // >50x into `Vec<Said>` if buffered and parsed, and must neither blow heap nor consume
+    // `copies.bytes`.
+    let mut marked = String::with_capacity((1 << 20) + 64);
+    marked.push_str(r#"[{"error":"x""#);
+    marked.push('}');
+    for _ in 0..340_000 {
+        marked.push_str(",{}");
+    }
+    marked.push(']');
+    let wire = marked.into_bytes();
+
+    // Full budget: measure actual heap bytes allocated on the copy's thread while draining it.
+    let (trial_url, server) = serve_collected_on_own_thread(wire.clone());
+    let allocated = parking_lot::Mutex::new(None);
     let page = page_of(async {
-        let (live, trial) = (
-            stub(Does::AnswersJson).await,
-            stub(Does::AnswersLargeJsonAbort).await,
-        );
-        let router = two_sets(&live, &trial.url);
+        let live = stub(Does::AnswersJson).await;
+        let router = two_sets(&live, &trial_url);
         let req: ChatCompletionRequest = serde_json::from_value(json!({
             "model": "m",
             "stream": false,
             "messages": [{ "role": "user", "content": "hello" }],
         }))
         .expect("a chat request");
+        let before = current_thread_allocated();
         let answer = router.route_chat(None, &tenant(), Arc::new(req), "m").await;
         assert_eq!(answer.status(), StatusCode::OK);
         until("copy freed", || {
             free(copies_of(&router)) == (1024, 64 << 20)
         })
         .await;
+        let after = current_thread_allocated();
+        *allocated.lock() = before.zip(after).map(|(b, a)| a.saturating_sub(b));
     });
+    server.join().expect("server thread finished");
+    if let Some(bytes) = allocated.into_inner() {
+        assert!(
+            bytes < 16 << 20,
+            "draining a 1 MiB collected shadow answer must not buffer or parse it ({bytes} B allocated)"
+        );
+    }
     assert!(dropped(&page).is_empty(), "{page}");
     assert_eq!(
         mirror_rows(&page, "smg_mirror_answers_total{"),
         [
             mirror_answer("live", "ok", 1),
-            mirror_answer("shadow", "error", 1)
+            mirror_answer("shadow", "ok", 1)
         ]
     );
-    assert_eq!(
-        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
-        [mirror_count("smg_mirror_duration_seconds", "live", 1)]
-    );
 
-    // Collected body past the remaining shared 64 MiB byte bound drops as too_many_bytes + cut
-    // without charging the trial worker's breaker.
-    let trial_url = parking_lot::Mutex::new(String::new());
+    // Tight budget (only 32 KiB free): draining a 1 MiB collected answer draws no permits.
+    let (trial_url, server) = serve_collected_on_own_thread(wire);
     let page = page_of(async {
-        let (live, trial) = (
-            stub(Does::AnswersJson).await,
-            stub(Does::AnswersLargeJsonAbort).await,
-        );
-        *trial_url.lock() = trial.url.clone();
-        let router = two_sets(&live, &trial.url);
+        let live = stub(Does::AnswersJson).await;
+        let router = two_sets(&live, &trial_url);
         let copies = copies_of(&router);
         let held = hold(copies, 0, (64 << 20) - (32 << 10));
         let req: ChatCompletionRequest = serde_json::from_value(json!({
@@ -859,34 +900,39 @@ fn a_large_collected_json_error_counts_error_and_respects_the_byte_bound() {
         until("copy freed", || free(copies).0 == 1024).await;
         drop(held);
     });
-    let trial_url = trial_url.into_inner();
-    assert_eq!(dropped(&page), [dropped_as("too_many_bytes", 1)]);
+    server.join().expect("server thread finished");
+    assert!(dropped(&page).is_empty(), "{page}");
     assert_eq!(
         mirror_rows(&page, "smg_mirror_answers_total{"),
         [
             mirror_answer("live", "ok", 1),
-            mirror_answer("shadow", "cut", 1)
+            mirror_answer("shadow", "ok", 1)
         ]
     );
-    assert_eq!(
-        mirror_rows(&page, "smg_mirror_duration_seconds_count{"),
-        [mirror_count("smg_mirror_duration_seconds", "live", 1)]
-    );
-    assert!(
-        !page.contains(&format!(
-            "smg_worker_cb_outcomes_total{{worker=\"{trial_url}\""
-        )),
-        "byte-bound drop must not move the trial worker's breaker:\n{page}"
-    );
+}
+
+#[derive(Debug, Default)]
+struct CompletionSpy(AtomicUsize);
+
+impl RequestCompletionSink for CompletionSpy {
+    fn request_completed(&self, _worker: &dyn Worker) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[test]
 fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
     let trial_url = parking_lot::Mutex::new(String::new());
+    let spy = Arc::new(CompletionSpy::default());
     let page = page_of(async {
         let (live, trial) = (stub(Does::Answers).await, stub(Does::Answers).await);
         *trial_url.lock() = trial.url.clone();
         let router = two_sets(&live, &trial.url);
+        let trial_w = router
+            .worker_registry
+            .get_by_url(&trial.url)
+            .expect("the trial worker");
+        trial_w.set_completion_sink(Some(Arc::clone(&spy) as Arc<dyn RequestCompletionSink>));
         let (copies, policies) = (copies_of(&router), &router.policy_registry);
         let mut live_guard = None;
         copies.send(0, 2, policies, &mut live_guard, || Some(copy_for("m")));
@@ -896,6 +942,11 @@ fn an_unsent_copy_cancelled_before_send_records_no_worker_request() {
         assert_eq!(trial.seen(), 0);
     });
     let trial_url = trial_url.into_inner();
+    assert_eq!(
+        spy.0.load(Ordering::SeqCst),
+        0,
+        "an unsent copy must not acquire or release a worker load guard"
+    );
     assert!(dropped(&page).is_empty(), "{page}");
     assert!(mirror_rows(&page, "smg_mirror_answers_total{").is_empty());
     assert!(

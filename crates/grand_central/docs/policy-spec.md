@@ -2769,7 +2769,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   A retry of the live request sends no second copy.
   A live request that fails before it is sent, as under an old `BackendTLSPolicy`, starts none.
 
-- At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies, prompts, headers, request ids and collected answers.
+- At most 1,024 copies are in flight, and they hold at most 64 MiB of bodies, prompts, headers and request ids.
   A copy past either bound is dropped at once, before its request is judged.
 
 - The copy is read to its end, also after the live answer ends.

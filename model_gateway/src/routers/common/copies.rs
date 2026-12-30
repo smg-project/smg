@@ -198,10 +198,7 @@ impl RequestCopy {
         pair: Arc<MirrorPair>,
         mut cut_rx: watch::Receiver<bool>,
     ) -> Result<(), &'static str> {
-        use crate::routers::http::{
-            answer_times::{states_failure, AnswerTimes},
-            stream_failure::UpstreamCut,
-        };
+        use crate::routers::http::{answer_times::AnswerTimes, stream_failure::UpstreamCut};
         // The client's key may be the live worker's, and the trace is the live request's.
         for left_out in [AUTHORIZATION.as_str(), "traceparent", "tracestate"] {
             self.headers.remove(left_out);
@@ -269,29 +266,18 @@ impl RequestCopy {
             writers::Metrics::record_worker_request(worker.as_ref());
             placed.take_count().count();
             let mut times = AnswerTimes::sent_now(self.route, self.hides_first_token);
-            let send_err = |e| Some(UpstreamCut::of(&e).status());
-            let mut answer = untraced(request.send()).await.map_err(send_err)?;
+            let mut answer = untraced(request.send()).await?;
             let (status, ok) = (answer.status(), answer.status().is_success());
             let ct = answer
                 .headers()
                 .get(CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok());
             let sse = ok && self.is_stream && ct.is_none_or(names_event_stream);
-            let (mut body, mut held_body) = (Vec::new(), None::<SemaphorePermit<'static>>);
-            while let Some(chunk) = answer.chunk().await.map_err(send_err)? {
+            while let Some(chunk) = answer.chunk().await? {
                 if let Some(t) = times.as_mut().filter(|_| sse) {
                     t.read(&chunk);
-                } else if ok && !self.is_stream {
-                    let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
-                    let more = copies.bytes.try_acquire_many(len).map_err(|_| None)?;
-                    match &mut held_body {
-                        Some(held) => held.merge(more),
-                        None => held_body = Some(more),
-                    }
-                    body.extend_from_slice(&chunk);
                 }
             }
-            let ok = ok && (self.is_stream || !states_failure(&body));
             let end = match (ok, self.is_stream, sse) {
                 (false, _, _) => ("error", None),
                 (true, true, false) => ("ok", None),
@@ -300,7 +286,7 @@ impl RequestCopy {
                     None => ("error", None),
                 },
             };
-            Ok(Some((status, end)))
+            Ok::<_, reqwest::Error>(Some((status, end)))
         };
         // Other labels stand on another worker object under the same URL.
         let replaced = async {
@@ -313,13 +299,11 @@ impl RequestCopy {
             biased;
             _ = cut_rx.wait_for(|cut| *cut) => return Ok(()),
             () = replaced => return Err("worker_changed"),
-            answered = answered => answered,
-        };
-        let answered = match answered {
-            Ok(None) => return Ok(()),
-            Err(None) => return Err("too_many_bytes"),
-            Ok(Some(v)) => Ok(v),
-            Err(Some(status)) => Err(status),
+            answered = answered => match answered {
+                Ok(None) => return Ok(()),
+                Ok(Some(v)) => Ok(v),
+                Err(error) => Err(UpstreamCut::of(&error).status()),
+            },
         };
         let status = answered.as_ref().map_or_else(|&s| s, |&(s, _)| s);
         // The worker registered anew at its URL may share the breaker: it takes no copy's outcome.
