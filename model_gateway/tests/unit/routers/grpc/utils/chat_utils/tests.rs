@@ -2775,7 +2775,53 @@ fn a_turn_of_several_calls_reaches_a_template_that_refuses_it_as_one_message_a_c
         .unwrap(),
         "<user><image>\nhi<call>f<tool>of f<call>g<tool>of g<call>e<tool>reissued"
     );
+    // Missing or repeated results inside the adjacent run still split cleanly.
+    assert_eq!(
+        render(json!([user, turn(None), of_f]), false).unwrap(),
+        "<user><image>\nhi<call>f<tool>of f<call>g"
+    );
+    assert_eq!(
+        render(
+            json!([
+                user,
+                turn(None),
+                result("a", json!("first")),
+                result("a", json!("second")),
+                of_g
+            ]),
+            false,
+        )
+        .unwrap(),
+        "<user><image>\nhi<call>f<tool>first<tool>second<call>g<tool>of g"
+    );
     let one_call = json!({"role": "assistant", "content": null, "tool_calls": [call("x", "e")]});
+    // A result of an earlier turn or an unknown id inside the run keeps the turn whole (400).
+    let second_turn = json!({"role": "assistant", "content": null, "tool_calls": [call("c", "h"), call("d", "k")]});
+    for foreign in [
+        json!([
+            user,
+            one_call,
+            turn(None),
+            result("x", json!("of e")),
+            of_f,
+            of_g
+        ]),
+        json!([user, turn(None), result("z", json!("unknown")), of_f, of_g]),
+        json!([
+            user,
+            turn(None),
+            of_g,
+            {"role": "user", "content": "next"},
+            reused,
+            second_turn,
+            result("a", json!("of e")),
+            result("c", json!("of h")),
+            result("d", json!("of k"))
+        ]),
+    ] {
+        let err = render(foreign, false).unwrap_err();
+        assert!(err.contains("single tool-calls at once"), "{err}");
+    }
     assert_eq!(
         render(
             json!([

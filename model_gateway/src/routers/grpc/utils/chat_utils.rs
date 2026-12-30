@@ -1391,31 +1391,29 @@ pub(crate) struct CallTurns {
 }
 
 /// Whether `msgs` has a multi-call turn safe to split: no continued multi-call turn, no media in
-/// its tool run, and every result naming one of its ids (until reissued) lies directly behind it.
+/// its run, every tool in its run names one of its calls, and none lies outside until reissued.
 pub(crate) fn can_split_by_template(msgs: &[Value], anchors: &[ControlSpan], cont: bool) -> bool {
-    let is_media = |p: &Value| {
-        p["type"]
-            .as_str()
-            .is_some_and(|t| modality_for_chat_part(t).is_some())
-    };
-    let (mut several, mut current, mut past) = (false, None::<&[Value]>, HashSet::new());
+    let media =
+        |p: &Value| modality_for_chat_part(p["type"].as_str().unwrap_or_default()).is_some();
+    let (mut several, mut current, mut past) = (false, None::<HashSet<&str>>, HashSet::new());
     for (i, v) in msgs.iter().enumerate() {
         if v["role"] == "tool" {
             let id = v["tool_call_id"].as_str();
-            let has_media = || {
-                anchors.iter().any(|s| s.message == i)
-                    || v["content"]
-                        .as_array()
-                        .is_some_and(|ps| ps.iter().any(is_media))
-            };
-            if id.is_some_and(|id| past.contains(id)) || (current.is_some() && has_media()) {
+            if id.is_some_and(|id| past.contains(id)) {
                 return false;
+            }
+            if let Some(cs) = &current {
+                let parts = v["content"].as_array().map_or(&[][..], Vec::as_slice);
+                if id.is_none_or(|id| !cs.contains(id))
+                    || anchors.iter().any(|s| s.message == i)
+                    || parts.iter().any(media)
+                {
+                    return false;
+                }
             }
             continue;
         }
-        if let Some(prev) = current.take() {
-            past.extend(prev.iter().filter_map(|c| c["id"].as_str()));
-        }
+        past.extend(current.take().into_iter().flatten());
         if v["role"] == "assistant" {
             let calls = v["tool_calls"].as_array().map_or(&[][..], Vec::as_slice);
             for id in calls.iter().filter_map(|c| c["id"].as_str()) {
@@ -1423,7 +1421,7 @@ pub(crate) fn can_split_by_template(msgs: &[Value], anchors: &[ControlSpan], con
             }
             if calls.len() > 1 {
                 several = true;
-                current = Some(calls);
+                current = Some(calls.iter().filter_map(|c| c["id"].as_str()).collect());
             }
         }
     }

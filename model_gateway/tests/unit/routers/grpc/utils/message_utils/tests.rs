@@ -1781,6 +1781,28 @@ fn several_tool_uses_reach_a_template_that_refuses_them_as_one_message_a_call() 
     .unwrap_err()
     .to_string();
     assert!(detached.contains("single tool-calls at once"), "{detached}");
+    // Consecutive assistant messages whose earlier call's result sits inside the multi-call run
+    // keep the turn whole (400) instead of moving the earlier result behind the turn's last call.
+    let earlier_in_run = render(
+        &tokenizer,
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "e", "input": {}}]},
+            two_calls,
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "x", "content": "of e"},
+                {"type": "tool_result", "tool_use_id": "a", "content": "of f"},
+                {"type": "tool_result", "tool_use_id": "b", "content": "of g"}
+            ]}
+        ]),
+        None,
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        earlier_in_run.contains("single tool-calls at once"),
+        "{earlier_in_run}"
+    );
     // An image in an earlier single-call result does not block a later text-only multi-call turn.
     assert_eq!(
         render(
