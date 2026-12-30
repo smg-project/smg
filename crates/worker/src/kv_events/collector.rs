@@ -9637,7 +9637,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: RuntimeType,
-            ) -> Result<Arc<dyn EngineConnection>, String> {
+            ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
                 self.entered.notify_waiters();
                 std::future::pending().await
             }
@@ -10275,7 +10275,7 @@ mod tests {
                 &self,
                 _: &str,
                 _: RuntimeType,
-            ) -> Result<Arc<dyn EngineConnection>, String> {
+            ) -> Result<Arc<dyn EngineConnection>, crate::worker::EngineConnectError> {
                 self.entered.notify_waiters();
                 std::future::pending().await
             }
