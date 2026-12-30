@@ -5224,6 +5224,7 @@ async fn an_engine_that_never_dials_in_fails_the_link_at_the_startup_bound() {
 
 #[tokio::test]
 async fn stop_exports_the_last_span() {
+    use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL;
     use opentelemetry_proto::tonic::{
         collector::trace::v1::{
             trace_service_server::{TraceService, TraceServiceServer},
@@ -5248,6 +5249,10 @@ async fn stop_exports_the_last_span() {
         }
     }
 
+    // The collector speaks gRPC only.
+    if std::env::var(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL).as_deref() == Ok("http/protobuf") {
+        return;
+    }
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut model = model_info();
     model.otlp_traces_endpoint = Some(listener.local_addr().unwrap().to_string());
@@ -5275,9 +5280,10 @@ async fn stop_exports_the_last_span() {
     let export = exports.try_recv().expect("an export before stop returned");
     let span = &export.resource_spans[0].scope_spans[0].spans[0];
     assert_eq!(span.name, "llm_request");
-    let last = Value::StringValue("last".into());
-    assert!(span.attributes.iter().any(|a| a.key == "gen_ai.request.id"
-        && a.value.as_ref().and_then(|v| v.value.as_ref()) == Some(&last)));
+    let mut attributes = span.attributes.iter();
+    let id = attributes.find(|a| a.key == "gen_ai.request.id");
+    let id = id.and_then(|a| a.value.clone()?.value);
+    assert_eq!(id, Some(Value::StringValue("last".into())));
     collector.abort();
 }
 
