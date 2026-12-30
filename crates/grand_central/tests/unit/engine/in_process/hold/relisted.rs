@@ -76,6 +76,10 @@ impl std::fmt::Debug for Behind {
 impl ModelLists for Host {
     fn lists_of(&self, _: &str, _: &mut dyn FnMut(LentList<'_>)) {}
 
+    fn hands_pools(&self) -> bool {
+        self.hands.load(Relaxed)
+    }
+
     fn pools_of(&self, model: &str, hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {
         self.asked.fetch_add(1, Relaxed);
         assert_ne!(*self.panics_for.lock(), Some(model), "the host's own panic");
@@ -608,9 +612,6 @@ fn each_model_of_a_worker_keeps_its_load_limits_over_a_change_with_no_line_of_th
     }
 }
 
-/// Model A is quiet and its list generation changes while a worker survives. Another model B
-/// joins before the upkeep sweep: A's room stays until the sweep relists it, while a model whose
-/// last worker genuinely left still retires at the sweep.
 #[test]
 fn a_quiet_model_survives_another_models_join_and_keeps_its_gauges_at_the_sweep() {
     let mut bed = Bed::of(&singles(1));
@@ -623,7 +624,6 @@ fn a_quiet_model_survives_another_models_join_and_keeps_its_gauges_at_the_sweep(
     drop(bed.place_on(MODEL, None).expect("warm model A"));
     assert_eq!(bed.workers(MODEL), [2]);
 
-    // Model A's generation changes while worker 0 stays; model B joins ahead of the sweep.
     bed.leaves(1);
     let said = logged(|| {
         drop(bed.place_on(OTHER, None).expect("model B joins"));
@@ -637,7 +637,6 @@ fn a_quiet_model_survives_another_models_join_and_keeps_its_gauges_at_the_sweep(
     );
     assert_eq!(bed.workers(OTHER), [1]);
 
-    // When model A's last worker truly leaves, B's join keeps A only until the next sweep.
     bed.leaves(0);
     drop(bed.place_on("third", None).expect("third model joins"));
     bed.upkeep();
@@ -660,8 +659,6 @@ fn a_quiet_model_survives_another_models_join_and_keeps_its_gauges_at_the_sweep(
     );
 }
 
-/// With a host that supplies lists attached, a flood of requests for unknown models that never
-/// had a worker still retires empty rooms immediately on each join, keeping the <= 1 bound.
 #[test]
 fn an_unknown_model_flood_stays_bounded_with_lists_attached() {
     let bed = Bed::of(&singles(1));

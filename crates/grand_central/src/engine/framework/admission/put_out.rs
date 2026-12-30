@@ -531,14 +531,19 @@ impl List {
         });
         // An arrival must see the first send's counts as soon as it can name the lease.
         sent(&listed);
+        let (mut first, mut rest) = (None, Vec::new());
         let mut classes = shard.listed.lock();
         let of_class = classes.get_mut(class)?;
         let stand = usize::try_from(live.load(Relaxed)).unwrap_or(usize::MAX);
         if of_class.len() > stand.saturating_mul(2) {
-            of_class.retain(|kept| kept.stands());
+            let mut dead = of_class.extract_if(.., |kept| !kept.stands());
+            first = dead.next();
+            rest.extend(dead);
         }
         of_class.push(Arc::clone(&listed));
         live.fetch_add(1, Relaxed);
+        drop(classes);
+        drop((first, rest));
         Some(listed)
     }
 
@@ -692,11 +697,11 @@ impl List {
         }
     }
 
-    pub(super) fn sweep(&self) {
+    pub(super) fn sweep(&self, out: &mut Vec<Arc<Listed>>) {
         for shard in &self.shards {
             let mut classes = shard.listed.lock();
             for of_class in classes.iter_mut().filter(|of_class| !of_class.is_empty()) {
-                of_class.retain(|kept| kept.stands());
+                out.extend(of_class.extract_if(.., |kept| !kept.stands()));
                 if of_class.is_empty() {
                     *of_class = Vec::new();
                 }
@@ -1091,9 +1096,9 @@ impl LoadLimits {
         self.counts.put_out(band, by);
     }
 
-    pub(super) fn sweep_put_out(&self) {
+    pub(super) fn sweep_put_out(&self, out: &mut Vec<Arc<Listed>>) {
         if let Some(list) = self.outs.as_deref() {
-            list.sweep();
+            list.sweep(out);
             if self.latch.load(Relaxed) & WAITS == 0 {
                 list.forgive();
             }

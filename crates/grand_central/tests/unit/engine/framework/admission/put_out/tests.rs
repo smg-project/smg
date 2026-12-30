@@ -353,7 +353,7 @@ fn a_listing_drops_the_ended_entries_that_outnumber_the_live_ones() {
     assert_eq!(list.held(), (3 * SHARDS, 0));
     list.list(PART, 1, -50, Carried::default()).expect("listed");
     assert_eq!(list.held(), (3 * SHARDS - 3 + 1, 1));
-    list.sweep();
+    list.sweep(&mut Vec::new());
     assert_eq!(list.held(), (1, 1));
 }
 
@@ -370,7 +370,7 @@ fn ended_entries_that_do_not_outnumber_the_live_ones_stand_until_the_sweep() {
         list.list(PART, 1, -50, Carried::default()).expect("listed");
     }
     assert_eq!(list.held(), (5 * SHARDS, 3 * SHARDS));
-    list.sweep();
+    list.sweep(&mut Vec::new());
     assert_eq!(list.held(), (3 * SHARDS, 3 * SHARDS));
 }
 

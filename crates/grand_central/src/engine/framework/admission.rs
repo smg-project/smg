@@ -1097,9 +1097,7 @@ impl LoadLimits {
     }
 
     fn was_staffed(&self) -> bool {
-        self.members
-            .iter()
-            .any(|count| count.load(Relaxed) & !UNLISTED > 1)
+        self.members.iter().any(|c| c.load(Relaxed) & !UNLISTED > 1)
     }
 
     #[cfg(feature = "controller")]
@@ -2763,6 +2761,7 @@ pub(crate) struct DeferredDrops {
     pub(crate) reopened: bool,
     pub(super) payloads: DeferredPayloads,
     pub(super) rooms: Vec<RetiredRoom>,
+    pub(super) listings: Vec<Arc<put_out::Listed>>,
     /// The first panic of these drops, raised behind the last of them.
     panic: Option<Box<dyn Any + Send>>,
 }
@@ -2790,7 +2789,7 @@ fn keep_first(first: &mut Option<Box<dyn Any + Send>>, f: impl FnOnce()) {
 type WholeDrops<'a> = (
     &'a mut Vec<Arc<dyn Worker>>,
     &'a mut bool,
-    &'a mut Vec<RetiredRoom>,
+    (&'a mut Vec<RetiredRoom>, &'a mut Vec<Arc<put_out::Listed>>),
     &'a mut Vec<Option<Workers>>,
 );
 
@@ -2824,6 +2823,9 @@ impl DeferredDrops {
         self.workers
             .drain(..)
             .for_each(|w| keep_first(first, || drop(w)));
+        self.listings
+            .drain(..)
+            .for_each(|l| keep_first(first, || drop(l)));
         for RetiredRoom { room, retired_log } in self.rooms.drain(..) {
             if let Some((model, mut said)) = retired_log {
                 keep_first(first, || room.say_retired(&mut said, &room.name, &model));
@@ -2846,6 +2848,7 @@ impl Drop for DeferredDrops {
         if !self.workers.is_empty()
             || !self.payloads.payloads.is_empty()
             || !self.rooms.is_empty()
+            || !self.listings.is_empty()
             || self.panic.is_some()
         {
             self.drain_drop();
@@ -2973,6 +2976,8 @@ enum Update<'a> {
     Join(
         Option<&'a Arc<LoadSnapshot>>,
         &'a mut Option<Box<dyn Any + Send>>,
+        /// `true` while a host hands pool lists: upkeep asks it only for models whose room stands,
+        /// so the join leaves a room that had a worker to the sweep.
         bool,
     ),
     Publication,
@@ -3672,6 +3677,7 @@ impl Admitted {
             reopened,
             payloads,
             rooms,
+            listings,
             panic,
         } = deferred;
         let mut defer = LoadDefer::enter(payloads);
@@ -3716,7 +3722,7 @@ impl Admitted {
             let woke = self.restated(
                 &mut kept,
                 update,
-                Some((workers, reopened, rooms, &mut lists.0)),
+                Some((workers, reopened, (rooms, listings), &mut lists.0)),
                 defer.sink(),
                 clock,
                 now,
@@ -3913,6 +3919,7 @@ impl Admitted {
                 reopened,
                 payloads,
                 rooms,
+                listings,
                 panic,
             } = &mut deferred;
             let mut defer = LoadDefer::enter(payloads);
@@ -3921,7 +3928,7 @@ impl Admitted {
             let _ = self.restated(
                 &mut kept,
                 Update::Sweep(early),
-                Some((workers, reopened, rooms, &mut lists.0)),
+                Some((workers, reopened, (rooms, listings), &mut lists.0)),
                 defer.sink(),
                 clock,
                 now,
@@ -4072,11 +4079,12 @@ impl Admitted {
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep(_)));
         let upkeep = matches!(update, Update::Sweep(false));
-        let (given, published, is_sweep, defer_staffed, mut first_panic) = match update {
-            Update::Join(loads, panic, defer) => (loads, latest, false, defer, Some(panic)),
-            Update::Publication => (None, latest, false, false, None),
-            Update::Refresh => (None, None, false, false, None),
-            Update::Sweep(_) => (None, None, true, false, None),
+        let defer_staffed = matches!(update, Update::Join(.., true));
+        let (given, published, is_sweep, mut first_panic) = match update {
+            Update::Join(loads, panic, _) => (loads, latest, false, Some(panic)),
+            Update::Publication => (None, latest, false, None),
+            Update::Refresh => (None, None, false, None),
+            Update::Sweep(_) => (None, None, true, None),
         };
         if let Some((deferred_workers, deferred_reopened, _, deferred_lists)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
@@ -4373,9 +4381,9 @@ impl Admitted {
                 reopened = true;
             }
         }
-        if is_sweep {
+        if let Some((_, _, (_, listings), _)) = deferred.as_mut().filter(|_| is_sweep) {
             for entry in &*known {
-                entry.load_limits.sweep_put_out();
+                entry.load_limits.sweep_put_out(listings);
             }
         }
         if scoped_latch && !forced {
@@ -4390,7 +4398,7 @@ impl Admitted {
             self.latched(known, payloads);
         }
         *latch_all = false;
-        if let Some((_, _, deferred_rooms, _)) = deferred.as_mut() {
+        if let Some((_, _, (deferred_rooms, _), _)) = deferred.as_mut() {
             self.retire_quiescent(known, known_by_number, deferred_rooms, defer_staffed);
         }
         self.valid_through.store(through, Release);

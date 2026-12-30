@@ -454,6 +454,11 @@ pub trait ModelLists: fmt::Debug + Send + Sync + 'static {
     /// request at a time then has a turn with nothing booked, as where none is ever handed, the
     /// default. As in [`Self::lists_of`], do not wait here: the engine's task stands still.
     fn pools_of(&self, _model: &str, _hand: &mut dyn FnMut(Phase, &[LentList<'_>])) {}
+
+    /// Whether [`Self::pools_of`] hands pools for upkeep, leaving quiet staffed rooms to the sweep.
+    fn hands_pools(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
