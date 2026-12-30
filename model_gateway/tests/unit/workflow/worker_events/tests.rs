@@ -2365,3 +2365,50 @@ async fn reconcile_walk_skips_sourceless_grpc_worker_and_preserves_existing_fail
     let (served, ()) = tokio::join!(serve, run);
     served.expect("controller stops");
 }
+
+/// An imported worker's per-model `ModelCard::tokenizer_path` wins over shared worker labels.
+#[tokio::test]
+async fn imported_worker_prefers_model_card_tokenizer_path_over_labels() {
+    use openai_protocol::worker::WorkerSpec as ProtoSpec;
+    use smg_worker::{
+        jobs::queue::testing::QueueTest, registry::RemoteWorkerState, worker::WorkerModels,
+    };
+
+    let app = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
+    let (queue, mut next) = QueueTest::recording(&app);
+    app.worker_job_queue.set(queue).ok();
+
+    let mut spec = ProtoSpec::new("grpc://peer-card:30000");
+    spec.connection_mode = ConnectionMode::Grpc;
+    spec.runtime_type = RuntimeType::TokenSpeed;
+    spec.labels
+        .insert("tokenizer_path".to_owned(), "/shared/tok".to_owned());
+    spec.models = WorkerModels::Multi(vec![
+        ModelCard::new("model-a").with_tokenizer_path("/card/tok-a"),
+        ModelCard::new("model-b"),
+    ]);
+    app.worker_registry
+        .on_remote_worker_state(&RemoteWorkerState {
+            worker_id: "mesh-card".to_owned(),
+            model_id: "model-a".to_owned(),
+            url: spec.url.clone(),
+            health: true,
+            version: 1,
+            spec: serde_json::to_vec(&spec).unwrap(),
+        });
+    let worker_id = WorkerId::from_string("mesh-card".to_owned());
+    let worker = app.worker_registry.get(&worker_id).unwrap();
+    super::load_tokenizer_of_import(&app, &worker_id, &worker, super::ImportLoadMode::Direct).await;
+
+    let mut queued = Vec::new();
+    while let Some(Job::AddTokenizer { config }) = next() {
+        queued.push((config.name, config.source));
+    }
+    assert_eq!(
+        queued,
+        [
+            ("model-a".to_string(), "/card/tok-a".to_string()),
+            ("model-b".to_string(), "/shared/tok".to_string()),
+        ]
+    );
+}

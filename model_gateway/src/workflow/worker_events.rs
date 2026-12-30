@@ -231,6 +231,7 @@ async fn load_tokenizer_of_import(
             continue;
         }
         let card = cards.iter().find(|c| c.id == model_id);
+        let card_path = card.and_then(|c| c.tokenizer_path.as_deref());
         let tpl = match card.and_then(|c| c.chat_template.clone()) {
             Some(path) if tokio::fs::try_exists(&path).await.unwrap_or(false) => Some(path),
             card => context.router_config.chat_template.clone().or(card),
@@ -244,6 +245,7 @@ async fn load_tokenizer_of_import(
         let submit_now = match (
             mode,
             tokenizer_source(
+                card_path,
                 &spec.labels,
                 context.router_config.tokenizer_path.as_deref(),
                 context.router_config.model_path.as_deref(),
@@ -282,7 +284,16 @@ async fn load_tokenizer_of_import(
                 ),
         };
         if submit_now {
-            submit_tokenizer_job(context, job_queue, &model_id, &spec.labels, tpl, fb).await;
+            submit_tokenizer_job(
+                context,
+                job_queue,
+                &model_id,
+                card_path,
+                &spec.labels,
+                tpl,
+                fb,
+            )
+            .await;
         }
     }
 }

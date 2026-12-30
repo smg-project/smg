@@ -74,10 +74,23 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
                     })
                     .or(default_tpl)
                     .map(str::to_owned);
+                let card_path = cfg_models
+                    .find(&model_id)
+                    .into_iter()
+                    .chain(cards.iter().find(|m| m.id == model_id))
+                    .find_map(|m| m.tokenizer_path.as_deref().filter(|p| !p.is_empty()));
                 // A failed load is not kept: a job for each rank would repeat all its retries.
-                if submitted.insert((model_id.clone(), tpl.clone())) {
-                    submit_tokenizer_job(app_context, job_queue, &model_id, labels, tpl, None)
-                        .await;
+                if submitted.insert((model_id.clone(), card_path.map(str::to_owned), tpl.clone())) {
+                    submit_tokenizer_job(
+                        app_context,
+                        job_queue,
+                        &model_id,
+                        card_path,
+                        labels,
+                        tpl,
+                        None,
+                    )
+                    .await;
                 }
             }
         }
@@ -94,11 +107,13 @@ pub(crate) async fn submit_tokenizer_job(
     app_context: &AppContext,
     job_queue: &JobQueue,
     model_id: &str,
+    card_tokenizer_path: Option<&str>,
     labels: &HashMap<String, String>,
     chat_template: Option<String>,
     fallback_model_id: Option<&str>,
 ) {
     let tokenizer_path: String = if let Some(source) = tokenizer_source(
+        card_tokenizer_path,
         labels,
         app_context.router_config.tokenizer_path.as_deref(),
         app_context.router_config.model_path.as_deref(),
@@ -161,6 +176,7 @@ pub(crate) async fn submit_tokenizer_job(
 /// `fallback_model_id` unless it is blank or `UNKNOWN_MODEL_ID`. If loading that ID fails, the
 /// gateway may fetch a gRPC worker's bundle; for ZMQ it must load the ID as a path or Hub ID.
 pub(crate) fn tokenizer_source<'a>(
+    card_tokenizer_path: Option<&'a str>,
     labels: &'a HashMap<String, String>,
     router_tokenizer_path: Option<&'a str>,
     router_model_path: Option<&'a str>,
@@ -168,7 +184,9 @@ pub(crate) fn tokenizer_source<'a>(
 ) -> Option<&'a str> {
     let usable = |path: &&str| !path.is_empty();
     let label = |key: &str| labels.get(key).map(String::as_str).filter(usable);
-    label("tokenizer_path")
+    card_tokenizer_path
+        .filter(usable)
+        .or_else(|| label("tokenizer_path"))
         .or_else(|| label("model_path"))
         .or_else(|| router_tokenizer_path.filter(usable))
         .or_else(|| router_model_path.filter(usable))
