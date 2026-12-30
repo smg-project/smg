@@ -2048,12 +2048,12 @@ fn scoped_plugin_sees_fresh_excluded_row_on_consecutive_decision() {
         1
     );
 
-    // An unscoped model on the same engine stays on `write_admitted` and skips excluded rows.
+    // An unscoped model on the same engine stays on `write_held` and skips rows outside `places`.
     let mut unscoped = single();
     unscoped.model = "plain";
     unscoped.now_micros = live.now_micros();
     let held_cx = Constraints {
-        places: Some(&[0, 1]),
+        places: Some(&[1]),
         hard_excluded: Some(&hard),
         ..Constraints::default()
     };
@@ -2072,7 +2072,7 @@ fn scoped_plugin_sees_fresh_excluded_row_on_consecutive_decision() {
     assert_eq!(
         RECORDS_WRITTEN.with(Cell::get),
         1,
-        "unrelated scoped model must not force full refresh of excluded rows"
+        "unrelated scoped model must not force full refresh on held unscoped retries"
     );
 }
 
@@ -3049,12 +3049,19 @@ fn hard_retry_turn_key_ignores_unrelated_pool_builds_and_separates_equal_sized_l
 fn hard_excluded_retries_stay_o1_as_fleet_grows_for_whole_and_mixed_places() {
     use std::cell::Cell;
 
-    use crate::engine::{framework::DRAWN_FALLBACK_SCANS, view::HardExclusions};
+    use crate::{
+        engine::{
+            demands::Demands,
+            framework::{DRAWN_FALLBACK_SCANS, HARD_CANDIDATE_READS},
+            view::{FixedFacts, HardExclusions},
+        },
+        policies::round_robin::SET_KEY_READS,
+    };
 
-    for (preset_name, max_reads) in [
-        ("round_robin", 4u32),
-        ("random", 4u32),
-        ("power_of_two", 2u32),
+    for (preset_name, max_reads, max_cand_reads) in [
+        ("round_robin", 4u32, 10u32),
+        ("random", 4u32, 10u32),
+        ("power_of_two", 2u32, 10u32),
     ] {
         let (spec, clock) = (applied(preset_name), DecisionClock::new());
         for size in [16usize, 64, 256] {
@@ -3062,13 +3069,14 @@ fn hard_excluded_retries_stay_o1_as_fleet_grows_for_whole_and_mixed_places() {
             let pool = PoolRecords::new(&workers, &spec, &clock);
             let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
             let even_places: Vec<u32> = (0..size as u32).step_by(2).collect();
+            let even_published = pool.publish_places(&even_places);
             let hard = HardExclusions {
                 places: &[0],
                 engines: &[],
                 stalled_digest: None,
                 written_stalled: false,
             };
-            for places in [None, Some(even_places.as_slice())] {
+            for places in [None, Some(even_published.as_slice())] {
                 let cx = Constraints {
                     places,
                     hard_excluded: Some(&hard),
@@ -3079,6 +3087,8 @@ fn hard_excluded_retries_stay_o1_as_fleet_grows_for_whole_and_mixed_places() {
                 f.now_micros = live.now_micros();
                 RECORDS_WRITTEN.with(|w| w.set(0));
                 DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+                SET_KEY_READS.with(|r| r.set(0));
+                HARD_CANDIDATE_READS.with(|r| r.set(0));
                 let picked = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
                     .pick()
                     .expect("pick")
@@ -3100,6 +3110,18 @@ fn hard_excluded_retries_stay_o1_as_fleet_grows_for_whole_and_mixed_places() {
                     places.is_some()
                 );
                 assert_eq!(
+                    SET_KEY_READS.with(Cell::get),
+                    0,
+                    "{preset_name} size={size} places={} must reuse published subset key",
+                    places.is_some()
+                );
+                let cand_reads = HARD_CANDIDATE_READS.with(Cell::get);
+                assert!(
+                    cand_reads <= max_cand_reads,
+                    "{preset_name} size={size} places={} inspected {cand_reads} candidates (limit {max_cand_reads})",
+                    places.is_some()
+                );
+                assert_eq!(
                     DRAWN_FALLBACK_SCANS.with(Cell::get),
                     0,
                     "{preset_name} size={size} places={} must not trigger fallback scan",
@@ -3107,5 +3129,285 @@ fn hard_excluded_retries_stay_o1_as_fleet_grows_for_whole_and_mixed_places() {
                 );
             }
         }
+    }
+
+    // Multi-kind demand cuts (2 of 3 kinds meeting `native_realtime`) reuse cached subset keys.
+    let (spec, clock) = (applied("round_robin"), DecisionClock::new());
+    let rt_demand = Demands {
+        native_realtime: true,
+        ..Demands::default()
+    };
+    for size in [18usize, 66, 258] {
+        let workers = fleet(size);
+        let mut idx = 0usize;
+        let pool = PoolRecords::with_fixed_facts(&workers, &spec, &clock, |_| {
+            let kind = idx % 3;
+            idx += 1;
+            let mut fact = FixedFacts::default();
+            match kind {
+                0 => {
+                    fact.vision = true;
+                    fact.demands.support.native_realtime = true;
+                }
+                1 => {
+                    fact.vision = false;
+                    fact.demands.support.native_realtime = true;
+                }
+                _ => {}
+            }
+            fact
+        });
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        // Prime the multi-kind cut once per membership, then assert warm retries stay O(1).
+        let (_, primed) = pool.held_to(rt_demand);
+        let _ = primed;
+        let hard = HardExclusions {
+            places: &[0],
+            engines: &[],
+            stalled_digest: None,
+            written_stalled: false,
+        };
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let (_, cut) = pool.held_to(rt_demand);
+        let cut = cut.expect("two kinds satisfy native_realtime");
+        let cx = Constraints {
+            places: Some(&cut),
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let mut f = single();
+        f.now_micros = live.now_micros();
+        let picked = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+        assert_ne!(picked, 0);
+        assert_ne!(picked % 3, 2);
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0);
+        assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10);
+        assert!(RECORDS_WRITTEN.with(Cell::get) <= 4);
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
+    }
+}
+
+#[test]
+fn hard_retry_projected_exclusions_do_not_collide_across_reindexed_pools() {
+    use std::collections::BTreeSet;
+
+    use crate::engine::view::HardExclusions;
+
+    let (spec, clock) = (applied("round_robin"), DecisionClock::new());
+    let mk = |url: &str| -> Arc<dyn Worker> {
+        let w: Arc<dyn Worker> = Arc::new(
+            smg_worker::test_support::BasicWorkerBuilder::new(url)
+                .worker_type(WorkerType::Regular)
+                .build(),
+        );
+        w.set_status(WorkerStatus::Ready);
+        w
+    };
+    let (x, a, b, c) = (
+        mk("http://reidx-x:8000"),
+        mk("http://reidx-a:8000"),
+        mk("http://reidx-b:8000"),
+        mk("http://reidx-c:8000"),
+    );
+    let mut pool_a_workers = vec![
+        Arc::clone(&x),
+        Arc::clone(&a),
+        Arc::clone(&b),
+        Arc::clone(&c),
+    ];
+    let mut pool_b_workers = vec![
+        Arc::clone(&a),
+        Arc::clone(&b),
+        Arc::clone(&c),
+        Arc::clone(&x),
+    ];
+    for i in 0..12 {
+        let pad = mk(&format!("http://reidx-pad-{i}:8000"));
+        pool_a_workers.push(Arc::clone(&pad));
+        pool_b_workers.push(pad);
+    }
+    let pool_a = PoolRecords::new(&pool_a_workers, &spec, &clock);
+    let pool_b = PoolRecords::new(&pool_b_workers, &spec, &clock);
+    let places_a = pool_a.publish_places(&[1, 2, 3]);
+    let places_b = pool_b.publish_places(&[0, 1, 2]);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+
+    // Same projected membership `[A, B, C]` and same absolute index `1` exclude `A` vs `B`.
+    for by_engine in [false, true] {
+        let hard = if by_engine {
+            HardExclusions {
+                places: &[],
+                engines: &[1],
+                stalled_digest: None,
+                written_stalled: false,
+            }
+        } else {
+            HardExclusions {
+                places: &[1],
+                engines: &[],
+                stalled_digest: None,
+                written_stalled: false,
+            }
+        };
+        let mut seen_a = BTreeSet::new();
+        let mut seen_b = BTreeSet::new();
+        for _ in 0..6 {
+            let cx_a = Constraints {
+                places: Some(places_a.as_slice()),
+                hard_excluded: Some(&hard),
+                ..Constraints::default()
+            };
+            let mut f = single();
+            f.now_micros = live.now_micros();
+            let pa = decide(
+                spec.engine(),
+                &pool_a,
+                &pool_a_workers,
+                &live,
+                &mut f,
+                &cx_a,
+            )
+            .pick()
+            .expect("pick A")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+            assert_ne!(pa, 1, "pool A excludes A (pos 1)");
+            seen_a.insert(pool_a_workers[pa as usize].url().to_owned());
+
+            let cx_b = Constraints {
+                places: Some(places_b.as_slice()),
+                hard_excluded: Some(&hard),
+                ..Constraints::default()
+            };
+            let mut f = single();
+            f.now_micros = live.now_micros();
+            let pb = decide(
+                spec.engine(),
+                &pool_b,
+                &pool_b_workers,
+                &live,
+                &mut f,
+                &cx_b,
+            )
+            .pick()
+            .expect("pick B")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+            assert_ne!(pb, 1, "pool B excludes B (pos 1)");
+            seen_b.insert(pool_b_workers[pb as usize].url().to_owned());
+        }
+        assert_eq!(
+            seen_a,
+            BTreeSet::from([b.url().to_owned(), c.url().to_owned()]),
+            "by_engine={by_engine}: pool A must rotate across both B and C"
+        );
+        assert_eq!(
+            seen_b,
+            BTreeSet::from([a.url().to_owned(), c.url().to_owned()]),
+            "by_engine={by_engine}: pool B must rotate across both A and C"
+        );
+    }
+}
+
+#[test]
+fn hard_retry_small_subset_power_of_two_draws_uniformly() {
+    use std::collections::BTreeMap;
+
+    use crate::engine::view::HardExclusions;
+
+    let (spec, clock) = (applied("power_of_two"), DecisionClock::new());
+    let workers = fleet(16);
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+    let subset = pool.publish_places(&[0, 1, 2, 3, 4, 5]);
+    let hard = HardExclusions {
+        places: &[0, 2],
+        engines: &[],
+        stalled_digest: None,
+        written_stalled: false,
+    };
+    let cx = Constraints {
+        places: Some(subset.as_slice()),
+        hard_excluded: Some(&hard),
+        ..Constraints::default()
+    };
+    let mut pair_counts: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for seed in 0..120_000u64 {
+        let mut f = single();
+        f.seed = seed;
+        f.now_micros = live.now_micros();
+        let targets = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+            .pick()
+            .expect("pick")
+            .targets;
+        assert_eq!(targets.len(), 2);
+        let mut it = targets.iter();
+        let (a, b) = (
+            it.next().expect("a").position,
+            it.next().expect("b").position,
+        );
+        assert_ne!(a, 0);
+        assert_ne!(a, 2);
+        assert_ne!(b, 0);
+        assert_ne!(b, 2);
+        let pair = if a < b { (a, b) } else { (b, a) };
+        *pair_counts.entry(pair).or_default() += 1;
+    }
+    assert_eq!(pair_counts.len(), 6);
+    for (pair, count) in pair_counts {
+        assert!(
+            (19_200..=20_800).contains(&count),
+            "pair {pair:?} biased at {count} (expected ~20,000)"
+        );
+    }
+}
+
+#[test]
+fn hard_retry_stale_out_of_bounds_place_does_not_panic() {
+    use crate::engine::view::HardExclusions;
+
+    for preset in ["round_robin", "random", "power_of_two"] {
+        let (spec, clock) = (applied(preset), DecisionClock::new());
+        let workers = fleet(16);
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+        let hard = HardExclusions {
+            places: &[1],
+            engines: &[],
+            stalled_digest: None,
+            written_stalled: false,
+        };
+        let cx = Constraints {
+            places: Some(&[1, 6, 99]),
+            hard_excluded: Some(&hard),
+            ..Constraints::default()
+        };
+        let mut f = single();
+        f.seed = 7;
+        f.now_micros = live.now_micros();
+        let picked = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx)
+            .pick()
+            .expect("pick")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+        assert_eq!(
+            picked, 6,
+            "{preset} must ignore stale out-of-bounds place 99"
+        );
     }
 }

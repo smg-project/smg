@@ -19,7 +19,7 @@ use crate::{
         decision_engine::DecisionRefused,
         framework::{Canary, EncodeItems, NumberHolds, ShedOver},
         in_process::{call::ASKS, lists::LentList, request::WorkerRule, Loaded},
-        view::{contains_sorted_u32, Candidate, Phase},
+        view::{HardExclusions, Phase},
         Demands, EncodeLists, PairLists, WorkerLists,
     },
     tracking::Placement,
@@ -166,8 +166,19 @@ pub(crate) enum Reached {
 
 /// `None` is a text that is no number. `takes` is asked of each worker in turn as far as the worker
 /// the number reaches, and of none behind it.
+#[cfg(test)]
 pub(crate) fn reached(
     workers: &[Arc<dyn Worker>],
+    number: Option<u32>,
+    takes: impl FnMut(u32, &dyn Worker) -> bool,
+) -> Reached {
+    reached_bounded(workers, workers.len(), number, takes)
+}
+
+/// Like [`reached`], stopping after the first eligible worker whenever `number >= upper_bound`.
+pub(crate) fn reached_bounded(
+    workers: &[Arc<dyn Worker>],
+    upper_bound: usize,
     number: Option<u32>,
     mut takes: impl FnMut(u32, &dyn Worker) -> bool,
 ) -> Reached {
@@ -177,9 +188,100 @@ pub(crate) fn reached(
     let Some(first) = taking.next() else {
         return Reached::NoneToCount;
     };
-    let mut taking = iter::once(first).chain(taking);
-    let reached = number.and_then(|number| taking.nth(number as usize));
-    reached.map_or(Reached::NoWorker, Reached::Place)
+    let Some(number) = number else {
+        return Reached::NoWorker;
+    };
+    if (number as usize) >= upper_bound {
+        return Reached::NoWorker;
+    }
+    if number == 0 {
+        return Reached::Place(first);
+    }
+    taking
+        .nth((number - 1) as usize)
+        .map_or(Reached::NoWorker, Reached::Place)
+}
+
+/// Resolves a named ordinal in O((|stalled| + |excluded|) log |counted|) when every worker in the
+/// snapshot is available (`PoolRecords::stands()`), without touching per-worker metadata.
+#[cfg(feature = "controller")]
+pub(crate) fn reached_standing(
+    len: usize,
+    counted: Option<&[u32]>,
+    number: Option<u32>,
+    stalled: &[u32],
+    excluded: &[u32],
+) -> Reached {
+    let valid = counted.map(|places| {
+        let end = places.partition_point(|&p| (p as usize) < len);
+        &places[..end]
+    });
+    let total = valid.map_or(len, <[u32]>::len);
+    if total == 0 {
+        return Reached::NoneToCount;
+    }
+    let (mut si, mut ei) = (0usize, 0usize);
+    let mut last: Option<u32> = None;
+    let mut skipped = 0usize;
+    let mut target = number.map(u64::from);
+    while let Some(pos) = match (stalled.get(si).copied(), excluded.get(ei).copied()) {
+        (Some(s), Some(e)) if s < e => {
+            si += 1;
+            Some(s)
+        }
+        (Some(s), Some(e)) if e < s => {
+            ei += 1;
+            Some(e)
+        }
+        (Some(s), Some(_)) => {
+            si += 1;
+            ei += 1;
+            Some(s)
+        }
+        (Some(s), None) => {
+            si += 1;
+            Some(s)
+        }
+        (None, Some(e)) => {
+            ei += 1;
+            Some(e)
+        }
+        (None, None) => None,
+    } {
+        if (pos as usize) >= len {
+            break;
+        }
+        if last == Some(pos) {
+            continue;
+        }
+        last = Some(pos);
+        let slot = match valid {
+            Some(places) => match places.binary_search(&pos) {
+                Ok(slot) => slot as u64,
+                Err(_) => continue,
+            },
+            None => u64::from(pos),
+        };
+        skipped += 1;
+        if let Some(t) = &mut target {
+            if slot <= *t {
+                *t += 1;
+            }
+        }
+    }
+    if skipped >= total {
+        return Reached::NoneToCount;
+    }
+    match target {
+        Some(t) if t < total as u64 => {
+            let place = match valid {
+                Some(places) => places[t as usize],
+                None => t as u32,
+            };
+            Reached::Place(place)
+        }
+        _ => Reached::NoWorker,
+    }
 }
 
 #[inline(never)]
@@ -202,22 +304,30 @@ pub(super) fn single<'a>(
     let has_native_hard = request.demands.native_realtime
         && (!request.tried.is_empty() || !request.tried_engines.is_empty());
     let mut meeting = Vec::new();
-    let mut excluded_places = Vec::new();
-    let mut excluded_engines = Vec::new();
-    let mut fixed_engines: Option<&[Candidate]> = None;
+    let mut skip_places_buf = Vec::new();
     let narrowed = if !request.demands.is_none() || has_native_hard {
         engine
             .caught(|| {
                 let records = engine.members_of(list).records(spec, &engine.clock);
                 if has_native_hard {
+                    let mut excluded_places = Vec::new();
+                    let mut excluded_engines = Vec::new();
                     records.resolve_hard_exclusions(
                         request.tried.iter().copied(),
                         request.tried_engines.iter().copied(),
                         &mut excluded_places,
                         &mut excluded_engines,
                     );
-                    if !excluded_engines.is_empty() {
-                        fixed_engines = Some(records.fixed());
+                    if !excluded_places.is_empty() || !excluded_engines.is_empty() {
+                        records.expand_hard_excluded_places(
+                            HardExclusions {
+                                places: &excluded_places,
+                                engines: &excluded_engines,
+                                stalled_digest: None,
+                                written_stalled: false,
+                            },
+                            &mut skip_places_buf,
+                        );
                     }
                 }
                 if request.demands.is_none() || records.all_meet(request.demands) {
@@ -232,16 +342,16 @@ pub(super) fn single<'a>(
     } else {
         false
     };
+    let upper_bound = if narrowed {
+        meeting.len()
+    } else {
+        list.workers.len()
+    };
     let mut meets = meeting.iter().copied().peekable();
-    let mut skip_places = excluded_places.iter().copied().peekable();
-    let place = match reached(&list.workers[..], named, |place, worker| {
+    let mut skip_places = skip_places_buf.iter().copied().peekable();
+    let place = match reached_bounded(&list.workers[..], upper_bound, named, |place, worker| {
         let met = !narrowed || meets.next_if_eq(&place).is_some();
-        let skipped = skip_places.next_if_eq(&place).is_some()
-            || fixed_engines.is_some_and(|fixed| {
-                fixed
-                    .get(place as usize)
-                    .is_some_and(|row| contains_sorted_u32(&excluded_engines, row.engine))
-            });
+        let skipped = skip_places.next_if_eq(&place).is_some();
         met && !skipped && worker.is_available() && admitted(request, worker)
     }) {
         Reached::NoneToCount => {

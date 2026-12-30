@@ -1,10 +1,24 @@
+use std::sync::Arc;
+
+use arc_swap::ArcSwapOption;
+use parking_lot::Mutex;
+
 use super::HeldPlaces;
 use crate::engine::demands::{DemandFacts, Demands, UnmetDemand};
 
 /// One bit per kind. Lists with more kinds fall back to judging individual rows.
 const MOST: usize = u64::BITS as usize;
 
+const MAX_MULTI_CUTS: usize = 64;
+
 pub(super) type Stated = (bool, DemandFacts);
+
+#[derive(Debug)]
+struct MultiCut {
+    meet: u64,
+    places: Arc<[u32]>,
+    key: u64,
+}
 
 #[derive(Debug)]
 pub(super) struct Kinds {
@@ -13,6 +27,8 @@ pub(super) struct Kinds {
     places: Box<[u32]>,
     ends: Box<[u32]>,
     keys: Box<[u64]>,
+    multi: ArcSwapOption<Vec<MultiCut>>,
+    multi_lock: Mutex<()>,
 }
 
 impl Kinds {
@@ -71,6 +87,8 @@ impl Kinds {
             places: places.into(),
             ends: next.into(),
             keys: Box::default(),
+            multi: ArcSwapOption::empty(),
+            multi_lock: Mutex::new(()),
         };
         let keys = (0..kinds.stated.len()).map(|kind| key_of(kinds.places_of(kind)));
         let keys: Box<[u64]> = keys.collect();
@@ -124,6 +142,7 @@ impl Kinds {
     pub(super) fn held_to(
         &self,
         demands: Demands,
+        key_of: impl FnOnce(&[u32]) -> u64,
     ) -> (Option<UnmetDemand>, Option<HeldPlaces<'_>>) {
         let (meet, unmet) = self.judged(demands);
         if meet == 0 {
@@ -134,9 +153,56 @@ impl Kinds {
             debug_assert!(!alone.is_empty(), "each kind holds a row");
             return (unmet, Some(HeldPlaces::Lent(alone)));
         }
+        if let Some(cached) = self.multi.load().as_deref() {
+            if let Some(cut) = cached.iter().find(|cut| cut.meet == meet) {
+                return (unmet, Some(HeldPlaces::Shared(Arc::clone(&cut.places))));
+            }
+        }
         let mut kept = Vec::with_capacity(self.of_row.len());
         self.keep_several(meet, &mut kept);
-        (unmet, Some(HeldPlaces::Own(kept)))
+        let places = self.cache_multi(meet, kept, key_of);
+        (unmet, Some(HeldPlaces::Shared(places)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cache_multi(
+        &self,
+        meet: u64,
+        kept: Vec<u32>,
+        key_of: impl FnOnce(&[u32]) -> u64,
+    ) -> Arc<[u32]> {
+        let _guard = self.multi_lock.lock();
+        let existing = self.multi.load();
+        if let Some(cached) = existing.as_deref() {
+            if let Some(cut) = cached.iter().find(|cut| cut.meet == meet) {
+                return Arc::clone(&cut.places);
+            }
+            if cached.len() >= MAX_MULTI_CUTS {
+                return Arc::from(kept);
+            }
+        }
+        let key = key_of(&kept);
+        let places: Arc<[u32]> = Arc::from(kept);
+        let mut next = existing
+            .as_deref()
+            .map(|cuts| {
+                cuts.iter()
+                    .map(|cut| MultiCut {
+                        meet: cut.meet,
+                        places: Arc::clone(&cut.places),
+                        key: cut.key,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        next.push(MultiCut {
+            meet,
+            places: Arc::clone(&places),
+            key,
+        });
+        self.multi.store(Some(Arc::new(next)));
+        places
     }
 
     #[inline(always)]
@@ -159,16 +225,26 @@ impl Kinds {
         kept.extend(met.map(|(place, _)| place));
     }
 
-    /// Returns the key only for all rows of exactly one kind in list order; other slices must match
-    /// in full even when their lengths agree.
+    /// Returns the cached key for one kind's full cut or a published multi-kind cut.
     #[inline]
     pub(super) fn key_at(&self, places: &[u32]) -> Option<u64> {
         let kind = usize::from(*self.of_row.get(*places.first()? as usize)?);
         let own = self.places_of(kind);
-        if !std::ptr::eq(own, places) && own != places {
-            return None;
+        if std::ptr::eq(own, places) {
+            return self.keys.get(kind).copied();
         }
-        self.keys.get(kind).copied()
+        if let Some(multi) = self.multi.load().as_deref() {
+            if let Some(cut) = multi.iter().find(|cut| {
+                std::ptr::eq(cut.places.as_ptr(), places.as_ptr())
+                    && cut.places.len() == places.len()
+            }) {
+                return Some(cut.key);
+            }
+        }
+        if own == places {
+            return self.keys.get(kind).copied();
+        }
+        None
     }
 
     fn places_of(&self, kind: usize) -> &[u32] {

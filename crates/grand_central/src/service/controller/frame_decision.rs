@@ -1060,22 +1060,32 @@ fn decide_named(
     } else {
         held.places
     };
-    // Both run ascending, as the count walks the list: each is read in step with it.
-    let mut may = counted.map(|places| places.iter().copied().peekable());
-    let mut stalls = held.stalled.iter().copied().peekable();
-    let fixed = records.fixed();
-    let reached = named_worker::reached(workers, Some(number), |place, worker| {
-        let taken = may
-            .as_mut()
-            .is_none_or(|may| may.next_if_eq(&place).is_some());
-        let stalled = stalls.next_if_eq(&place).is_some();
-        let admitted = hard_excluded.is_none_or(|hard| {
-            fixed
-                .get(place as usize)
-                .is_some_and(|row| hard.admits(place, row.engine))
-        });
-        taken && !stalled && admitted && worker.is_available()
-    });
+    let mut expanded = Vec::new();
+    let excluded: &[u32] = match hard_excluded {
+        Some(hard) if !hard.engines.is_empty() => {
+            records.expand_hard_excluded_places(*hard, &mut expanded);
+            &expanded
+        }
+        Some(hard) => hard.places,
+        None => &[],
+    };
+    let reached = if records.stands() {
+        named_worker::reached_standing(workers.len(), counted, Some(number), held.stalled, excluded)
+    } else {
+        // Ascending slices run in lockstep with the list without touching per-worker fixed rows.
+        let upper_bound = counted.map_or(workers.len(), <[u32]>::len);
+        let mut may = counted.map(|places| places.iter().copied().peekable());
+        let mut stalls = held.stalled.iter().copied().peekable();
+        let mut skips = excluded.iter().copied().peekable();
+        named_worker::reached_bounded(workers, upper_bound, Some(number), |place, worker| {
+            let taken = may
+                .as_mut()
+                .is_none_or(|may| may.next_if_eq(&place).is_some());
+            let stalled = stalls.next_if_eq(&place).is_some();
+            let skipped = skips.next_if_eq(&place).is_some();
+            taken && !stalled && !skipped && worker.is_available()
+        })
+    };
     match reached {
         Reached::Place(place) => {
             let one = [place];

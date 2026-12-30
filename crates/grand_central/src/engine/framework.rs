@@ -4553,7 +4553,11 @@ fn run_whole_hard_turns(
             // Reuse the slot already claimed in `draw_turns_hard` when a soft filter stepped aside.
             let chosen = if let Some(idx) = reserved.and_then(|pos| kept.binary_search(&pos).ok()) {
                 idx
-            } else if let Some(places) = cx.places.filter(|p| !p.is_empty()) {
+            } else if let Some(places) = cx
+                .places
+                .map(|p| valid_places(rows, p))
+                .filter(|p| !p.is_empty())
+            {
                 let total = places.len();
                 turns.advance_to(retry_key, |cur| {
                     let at = (cur as usize) % total;
@@ -4585,6 +4589,23 @@ fn run_whole_hard_turns(
         trace,
         session_verdict: SessionVerdict::None,
     })
+}
+
+#[inline]
+fn valid_places(candidates_len: usize, places: &[u32]) -> &[u32] {
+    let end = places.partition_point(|&p| (p as usize) < candidates_len);
+    &places[..end]
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static HARD_CANDIDATE_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[inline(always)]
+fn count_hard_candidate_read() {
+    #[cfg(test)]
+    HARD_CANDIDATE_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
 }
 
 /// Domain-separated turn key for hard-excluded catalog `RoundRobin` retries, distinguishing
@@ -4622,7 +4643,8 @@ fn hard_retry_turn_key(
         key.write_u64(facts.model_fingerprint.get());
     }
     key.write_u8(facts.phase as u8);
-    let (list_key, list_len) = match cx.places {
+    let projected = cx.places.map(|p| valid_places(candidates.len(), p));
+    let (list_key, list_len) = match projected {
         Some(places) => (
             pool.places_key
                 .unwrap_or_else(|| RoundRobin::set_key(candidates, places)),
@@ -4636,19 +4658,76 @@ fn hard_retry_turn_key(
     };
     key.write_u64(list_key);
     key.write_usize(list_len);
-    key.write_usize(hard.places.len());
-    for &place in hard.places {
-        key.write_u32(place);
-    }
-    key.write_usize(hard.engines.len());
-    for &engine in hard.engines {
-        key.write_u32(engine);
+    match projected {
+        Some(places) => {
+            key.write_u8(1);
+            let mut place_count = 0usize;
+            for &place in hard.places {
+                if let Ok(slot) = places.binary_search(&place) {
+                    key.write_usize(slot);
+                    place_count += 1;
+                }
+            }
+            key.write_usize(place_count);
+            let mut engine_count = 0usize;
+            if pool.engines.is_empty() {
+                key.write_u8(2);
+                for &engine in hard.engines {
+                    let row = candidates.get(engine as usize);
+                    if row.is_some() {
+                        count_hard_candidate_read();
+                    }
+                    if row.is_some_and(|c| c.engine == engine) {
+                        if let Ok(slot) = places.binary_search(&engine) {
+                            key.write_u8(1);
+                            key.write_usize(slot);
+                            engine_count += 1;
+                        }
+                    } else {
+                        key.write_u8(2);
+                        key.write_u32(engine);
+                        key.write_u64(pool.whole_key.unwrap_or(pool.membership_epoch));
+                        engine_count += 1;
+                    }
+                }
+            } else {
+                key.write_u8(1);
+                for &engine in hard.engines {
+                    for &row in pool.engines.rows(engine as usize) {
+                        if let Ok(slot) = places.binary_search(&row) {
+                            key.write_usize(slot);
+                            engine_count += 1;
+                        }
+                    }
+                }
+            }
+            key.write_usize(engine_count);
+        }
+        None => {
+            key.write_u8(0);
+            key.write_usize(hard.places.len());
+            for &place in hard.places {
+                key.write_u32(place);
+            }
+            key.write_usize(hard.engines.len());
+            for &engine in hard.engines {
+                key.write_u32(engine);
+            }
+        }
     }
     let stalled = if !has_healthy || (cx.stalled.is_empty() && !hard.written_stalled) {
         MaskDigest::EMPTY
+    } else if let Some(digest) = hard.stalled_digest {
+        if projected.is_some() && digest != MaskDigest::EMPTY {
+            // Precomputed digests fold absolute pool indices; bind them to the pool identity.
+            key.write_u8(3);
+            key.write_u64(pool.whole_key.unwrap_or(pool.membership_epoch));
+        }
+        digest
+    } else if let Some(places) = projected {
+        MaskDigest::from_admitted_places(candidates, places, cx.stalled, *hard)
     } else {
-        hard.stalled_digest
-            .unwrap_or_else(|| MaskDigest::from_admitted(candidates, cx.stalled, *hard))
+        MaskDigest::from_admitted(candidates, cx.stalled, *hard)
     };
     key.write_u32(stalled.count);
     key.write_u64(stalled.xor);
@@ -4699,7 +4778,8 @@ fn draw_turns_hard(
     kept: &mut Vec<u32>,
     reserved: &mut Option<u32>,
 ) -> bool {
-    let total = places.map_or(candidates.len(), |p| p.len());
+    let places = places.map(|p| valid_places(candidates.len(), p));
+    let total = places.map_or(candidates.len(), <[u32]>::len);
     if total == 0 {
         return false;
     }
@@ -4713,6 +4793,7 @@ fn draw_turns_hard(
             let Some(row) = candidates.get(at) else {
                 continue;
             };
+            count_hard_candidate_read();
             if hard.admits(row.position, row.engine)
                 && masked_cx.is_none_or(|cx| !cx.masks(row.position))
             {
@@ -4725,6 +4806,7 @@ fn draw_turns_hard(
         return false;
     };
     let pick_row = row_at(pick_slot);
+    count_hard_candidate_read();
     if !keep(&candidates[pick_row]) {
         *reserved = Some(pick_row as u32);
         return false;
@@ -4737,6 +4819,7 @@ fn draw_turns_hard(
         }
         let at = row_at((pick_slot + step) % total);
         if let Some(row) = candidates.get(at) {
+            count_hard_candidate_read();
             if keep(row) {
                 kept.push(at as u32);
             } else {
@@ -4765,6 +4848,7 @@ fn draw_kept_places(
             slot += 1;
         }
         if let Some(row) = candidates.get(places[slot] as usize) {
+            count_hard_candidate_read();
             if keep(row) {
                 return Some(slot);
             }
@@ -4784,8 +4868,26 @@ fn draw_places_hard(
     kept: &mut Vec<u32>,
     draw: &mut Draw,
 ) -> bool {
+    let places = valid_places(candidates.len(), places);
     if places.is_empty() {
         return false;
+    }
+    if picker_name == PICKS_IN_ORDER {
+        let mut refused = 0u32;
+        for &place in places {
+            if kept.len() == MAX_TARGETS || refused == DRAW_BOUND {
+                break;
+            }
+            if let Some(row) = candidates.get(place as usize) {
+                count_hard_candidate_read();
+                if keep(row) {
+                    kept.push(place);
+                } else {
+                    refused += 1;
+                }
+            }
+        }
+        return !kept.is_empty();
     }
     if picker_name == "random" {
         let Some(pick_slot) = draw_kept_places(draw, candidates, places, None, keep, &mut 0) else {
@@ -4804,6 +4906,7 @@ fn draw_places_hard(
             drawn.copy_within(at..len, at + 1);
             drawn[at] = slot;
             if let Some(row) = candidates.get(places[slot] as usize) {
+                count_hard_candidate_read();
                 if keep(row) {
                     kept.push(places[slot]);
                 }
@@ -4815,21 +4918,20 @@ fn draw_places_hard(
         if places.len() < 2 {
             return false;
         }
-        let mut own = *draw;
-        let (stream, start) = if places.len() < DRAW_FROM {
+        // Advance `draw` directly so any refusal leaves an independent stream for fallback.
+        let mut refused = if places.len() < DRAW_FROM {
             use crate::policies::power_of_two::SMALL_POOL_BOUND;
 
-            (&mut own, DRAW_BOUND - SMALL_POOL_BOUND)
+            DRAW_BOUND - SMALL_POOL_BOUND
         } else {
-            (&mut *draw, 0)
+            0
         };
-        let mut refused = start;
-        let Some(first) = draw_kept_places(stream, candidates, places, None, keep, &mut refused)
+        let Some(first) = draw_kept_places(draw, candidates, places, None, keep, &mut refused)
         else {
             return false;
         };
         let Some(second) =
-            draw_kept_places(stream, candidates, places, Some(first), keep, &mut refused)
+            draw_kept_places(draw, candidates, places, Some(first), keep, &mut refused)
         else {
             return false;
         };
@@ -4875,7 +4977,9 @@ fn draw_with_hard<'e>(
     );
     let has_healthy = set.healthy || profile_has_healthy;
     let masked_cx = (has_healthy && !cx.stalled.is_empty()).then_some(cx);
-    let has_rows = cx.places.map_or(!candidates.is_empty(), |p| !p.is_empty());
+    let has_rows = cx.places.map_or(!candidates.is_empty(), |p| {
+        !valid_places(candidates.len(), p).is_empty()
+    });
     let retry_turns = has_rows
         .then(|| {
             let turns = engine.hard_retry_turns(at)?;
@@ -5247,7 +5351,6 @@ const SCORES_BY_ITS_BOOK: &str = "bucket";
 
 const PICKS_THE_BEST_SCORE: &str = "best";
 
-#[cfg(feature = "in-process")]
 const DRAWS_TWO: [&str; 2] = ["power-of-two", "power-of-two-count-first"];
 
 #[cfg(feature = "in-process")]
@@ -5664,7 +5767,11 @@ fn run_drawn_written_inner<const AGAIN: bool, const IMPLICIT_HEALTHY: bool, cons
             });
     let retry_turns = if HARD {
         cx.hard_excluded
-            .filter(|_| cx.places.map_or(!fixed.is_empty(), |p| !p.is_empty()))
+            .filter(|_| {
+                cx.places.map_or(!fixed.is_empty(), |p| {
+                    !valid_places(fixed.len(), p).is_empty()
+                })
+            })
             .and_then(|hard| {
                 let turns = engine.hard_retry_turns(at)?;
                 let has_healthy = IMPLICIT_HEALTHY || engine.has_healthy(index);
@@ -10379,16 +10486,27 @@ impl Engine {
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn can_draw_hard_places(&self, drawn: Drawn, cx: &Constraints<'_>) -> bool {
+    pub(crate) fn can_draw_hard_places(
+        &self,
+        drawn: Drawn,
+        pool_len: usize,
+        cx: &Constraints<'_>,
+    ) -> bool {
         let at = usize::from(drawn.index);
-        let Some(places) = cx.places.filter(|p| !p.is_empty()) else {
+        let Some(places) = cx
+            .places
+            .map(|p| valid_places(pool_len, p))
+            .filter(|p| !p.is_empty())
+        else {
             return false;
         };
         if self.set_turns[at] {
             return true;
         }
         let name = self.profiles[at].picker.name();
-        name == "random" || (places.len() >= 2 && DRAWS_TWO.contains(&name))
+        name == "random"
+            || name == PICKS_IN_ORDER
+            || (places.len() >= 2 && DRAWS_TWO.contains(&name))
     }
 
     #[cfg(all(test, feature = "in-process"))]

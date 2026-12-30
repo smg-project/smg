@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     hash::Hasher,
     sync::atomic::{AtomicU64, Ordering},
@@ -74,6 +76,11 @@ impl Default for RoundRobin {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SET_KEY_READS: Cell<u32> = const { Cell::new(0) };
+}
+
 impl RoundRobin {
     pub fn new() -> Self {
         Self {
@@ -85,7 +92,7 @@ impl RoundRobin {
     }
 
     pub(crate) fn set_key(candidates: &[Candidate], kept: &[u32]) -> u64 {
-        Self::key_of(kept.iter().map(|&i| &candidates[i as usize]))
+        Self::key_of(kept.iter().filter_map(|&i| candidates.get(i as usize)))
     }
 
     pub(crate) fn whole_key(rows: &[Candidate]) -> u64 {
@@ -109,6 +116,8 @@ impl RoundRobin {
     #[inline(always)]
     fn key_of<'a>(rows: impl Iterator<Item = &'a Candidate>) -> u64 {
         rows.fold(Self::KEY_OF_NONE, |key, row| {
+            #[cfg(test)]
+            SET_KEY_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
             Self::key_with(key, Self::name_of(row))
         })
     }

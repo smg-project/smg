@@ -46,8 +46,8 @@ use super::{
     demands::{DemandFacts, Demands, LeastStated, UnmetDemand},
     framework::{Engine, Scratch},
     view::{
-        Candidate, Constraints, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime,
-        Phase, PoolFacts, RequestFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
+        Candidate, DecodeKv, Engines, FixedFacts, Health, LoadRow, OverloadRegime, Phase,
+        PoolFacts, Role, WireModes, WorkerId, LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };
 use crate::{
@@ -774,6 +774,28 @@ fn cuts_of(fixed: &[Candidate], masks: Vec<u64>) -> Box<[Cut]> {
 
 type Held = Guard<Option<Arc<Reported>>>;
 
+const MAX_PUBLISHED_PLACES: usize = 64;
+
+/// Ordered subset of a [`PoolRecords`] list whose rotation identity was published once and can be
+/// reused in O(1) across retries without rescanning candidates.
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "constructed for published subset identities")
+)]
+pub(crate) struct PublishedPlaces(Arc<[u32]>);
+
+impl PublishedPlaces {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "borrowed by callers supplying published subsets")
+    )]
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u32] {
+        &self.0
+    }
+}
+
 /// One list of worker objects as the engine reads it: records built once per membership, and the
 /// list's reports as one load snapshot holds them.
 #[derive(Debug)]
@@ -786,6 +808,8 @@ pub struct PoolRecords {
     kinds: Option<Kinds>,
     places: Places,
     carrying: Box<[Cut]>,
+    published_places: ArcSwapOption<Vec<(Arc<[u32]>, u64)>>,
+    publish_lock: Mutex<()>,
     engine_rows: Box<[u32]>,
     engine_ends: Box<[u32]>,
     #[cfg(feature = "controller")]
@@ -934,6 +958,8 @@ impl PoolRecords {
             kinds,
             places,
             carrying,
+            published_places: ArcSwapOption::empty(),
+            publish_lock: Mutex::new(()),
             engine_rows,
             engine_ends,
             #[cfg(feature = "controller")]
@@ -1155,6 +1181,81 @@ impl PoolRecords {
         }
     }
 
+    /// Expands `hard.places` and `hard.engines` into sorted, deduplicated row positions within
+    /// `self.fixed.len()` without reading per-worker metadata.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn expand_hard_excluded_places(
+        &self,
+        hard: super::view::HardExclusions<'_>,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        let len = self.fixed.len();
+        out.extend(hard.places.iter().copied().filter(|&p| (p as usize) < len));
+        if !hard.engines.is_empty() {
+            if self.engine_rows.is_empty() {
+                out.extend(hard.engines.iter().copied().filter(|&e| (e as usize) < len));
+            } else {
+                let engines = Engines::new(self.number, &self.engine_rows, &self.engine_ends);
+                for &engine in hard.engines {
+                    out.extend(
+                        engines
+                            .rows(engine as usize)
+                            .iter()
+                            .copied()
+                            .filter(|&p| (p as usize) < len),
+                    );
+                }
+            }
+        }
+        if out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+
+    /// Publishes an ascending subset of valid places with a cached rotation key for O(1) reuse.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "publishes arbitrary ordered subsets for O(1) retry keying"
+        )
+    )]
+    pub(crate) fn publish_places(&self, places: &[u32]) -> PublishedPlaces {
+        let valid_len = places.partition_point(|&p| (p as usize) < self.fixed.len());
+        let valid = &places[..valid_len];
+        if let Some(existing) = self.published_places.load().as_deref() {
+            if let Some((slice, _)) = existing.iter().find(|(slice, _)| slice.as_ref() == valid) {
+                return PublishedPlaces(Arc::clone(slice));
+            }
+        }
+        let _guard = self.publish_lock.lock();
+        let existing = self.published_places.load();
+        if let Some(entries) = existing.as_deref() {
+            if let Some((slice, _)) = entries.iter().find(|(slice, _)| slice.as_ref() == valid) {
+                return PublishedPlaces(Arc::clone(slice));
+            }
+            if entries.len() >= MAX_PUBLISHED_PLACES {
+                return PublishedPlaces(Arc::from(valid));
+            }
+        }
+        let key = RoundRobin::set_key(&self.fixed, valid);
+        let slice: Arc<[u32]> = Arc::from(valid);
+        let mut next = existing
+            .as_deref()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(s, k)| (Arc::clone(s), *k))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        next.push((Arc::clone(&slice), key));
+        self.published_places.store(Some(Arc::new(next)));
+        PublishedPlaces(slice)
+    }
+
     /// Packed engine index per row in a multi-rank pool, or empty when every worker is single-rank
     /// (where each row's engine index equals its row position).
     #[cfg(feature = "controller")]
@@ -1205,7 +1306,7 @@ impl PoolRecords {
             let places = (!kept.is_empty()).then_some(HeldPlaces::Own(kept));
             return (unmet, places);
         };
-        let (unmet, places) = kinds.held_to(demands);
+        let (unmet, places) = kinds.held_to(demands, |cut| RoundRobin::set_key(&self.fixed, cut));
         debug_assert!(
             self.rows_keep(demands, None, places.as_deref().unwrap_or_default(), unmet),
             "a list's kinds lend the places its rows keep, and answer as they do"
@@ -1215,13 +1316,31 @@ impl PoolRecords {
 
     #[inline]
     pub(crate) fn key_at(&self, places: &[u32]) -> Option<u64> {
-        let key = self.kinds.as_ref()?.key_at(places)?;
-        debug_assert_eq!(
-            key,
-            RoundRobin::set_key(&self.fixed, places),
-            "the key kept of a kind is the key of the set of its rows"
-        );
-        Some(key)
+        if places.is_empty() {
+            return Some(RoundRobin::KEY_OF_NONE);
+        }
+        if places.len() == self.fixed.len()
+            && places.first() == Some(&0)
+            && places.last() == Some(&(self.fixed.len() as u32 - 1))
+        {
+            return Some(self.whole_key);
+        }
+        if let Some(key) = self.kinds.as_ref().and_then(|kinds| kinds.key_at(places)) {
+            return Some(key);
+        }
+        if let Some(cut) = self.carrying.iter().find(|cut| {
+            ptr::eq(cut.places.as_ptr(), places.as_ptr()) && cut.places.len() == places.len()
+        }) {
+            return Some(cut.key);
+        }
+        if let Some(published) = self.published_places.load().as_deref() {
+            if let Some((_, key)) = published.iter().find(|(slice, _)| {
+                ptr::eq(slice.as_ptr(), places.as_ptr()) && slice.len() == places.len()
+            }) {
+                return Some(*key);
+            }
+        }
+        None
     }
 
     fn rows_keep(
@@ -1707,7 +1826,14 @@ impl PoolRecords {
             "the records are those of the list they are written from"
         );
         if places.len().saturating_mul(Self::HELD_PART) > workers.len() {
-            return self.write_over::<true, false>(workers, live, rows, stands);
+            let (rows, facts) = self.write_over::<true, false>(workers, live, rows, stands);
+            return (
+                rows,
+                PoolFacts {
+                    places_key: self.key_at(places),
+                    ..facts
+                },
+            );
         }
         let source = match live.loads {
             Some(loads) => self
@@ -1729,7 +1855,16 @@ impl PoolRecords {
             {
                 reported
             }
-            _ => return self.write_over::<true, false>(workers, live, rows, stands),
+            _ => {
+                let (rows, facts) = self.write_over::<true, false>(workers, live, rows, stands);
+                return (
+                    rows,
+                    PoolFacts {
+                        places_key: self.key_at(places),
+                        ..facts
+                    },
+                );
+            }
         };
         // Whether a place's report is stamped its age: asked once, ahead of
         // the places, and under a snapshot alone. Rows that stand under
@@ -1766,92 +1901,6 @@ impl PoolRecords {
         (
             rows.as_mut_slice(),
             self.facts_for(live, reported, Some(places)),
-        )
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn write_admitted<'a, 'f>(
-        &'f self,
-        workers: &[Arc<dyn Worker>],
-        live: &Live<'f>,
-        rows: &'a mut Vec<Candidate>,
-        stands: &mut Standing,
-        cx: &Constraints<'_>,
-    ) -> (&'a mut [Candidate], PoolFacts<'f>) {
-        debug_assert_eq!(workers.len(), self.fixed.len());
-        let source = match live.loads {
-            Some(loads) => self
-                .reported
-                .load()
-                .as_deref()
-                .filter(|reported| reported.is_of(loads))
-                .map(|reported| (reported.serial, reported.all)),
-            None => Some((self.serial, self.fixed.is_empty())),
-        };
-        let standing = |source| Standing {
-            source: Some(source),
-            keyed: live.counted_key.is_some(),
-            sessions: live.row.sessions(),
-        };
-        let reported = match source {
-            Some((source, reported))
-                if *stands == standing(source) && rows.len() == workers.len() =>
-            {
-                reported
-            }
-            _ => {
-                let (rows, facts) = self.write_over::<true, false>(workers, live, rows, stands);
-                return (
-                    rows,
-                    PoolFacts {
-                        places_key: cx.places.and_then(|p| self.key_at(p)),
-                        ..facts
-                    },
-                );
-            }
-        };
-        let stamps = live.loads.is_some() && live.stamps();
-        let counted = self.counted();
-        let fast_states = counted.filter(|_| !live.counts_sessions() && live.verdicts.is_none());
-        let mut refresh = |place: u32| {
-            let at = place as usize;
-            let Some(fixed) = self.fixed.get(at) else {
-                return;
-            };
-            if !cx.admits_place(place, fixed.engine) {
-                return;
-            }
-            let Some(row) = rows.get_mut(at) else {
-                return;
-            };
-            if let Some(state) = fast_states.and_then(|states| states.get(at)) {
-                Live::state_as(state.as_ref(), row);
-            } else if let Some(worker) = workers.get(at) {
-                let state = counted.and_then(|states| states.get(at)).map(Arc::as_ref);
-                live.object_as::<false>(state, worker.as_ref(), row);
-            } else {
-                return;
-            }
-            if stamps {
-                live.stamp(row);
-            }
-        };
-        match cx.places {
-            Some(places) => {
-                for &place in places {
-                    refresh(place);
-                }
-            }
-            None => {
-                for place in 0..self.fixed.len() as u32 {
-                    refresh(place);
-                }
-            }
-        }
-        (
-            rows.as_mut_slice(),
-            self.facts_for(live, reported, cx.places),
         )
     }
 
@@ -2706,26 +2755,6 @@ impl Buffers {
         let (rows, facts) =
             pool.write_held(workers, live, &mut self.whole, &mut self.stands, places);
         (rows, facts, &mut self.scratch)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn write_for_hard<'f>(
-        &mut self,
-        engine: &Engine,
-        pool: &'f PoolRecords,
-        workers: &[Arc<dyn Worker>],
-        live: &Live<'f>,
-        facts: &RequestFacts<'_>,
-        cx: &Constraints<'_>,
-    ) -> (&mut [Candidate], PoolFacts<'f>, &mut Scratch) {
-        if engine.reads_for(facts.model, facts.phase).1 {
-            self.write_whole(pool, workers, live)
-        } else {
-            let (rows, facts) =
-                pool.write_admitted(workers, live, &mut self.whole, &mut self.stands, cx);
-            (rows, facts, &mut self.scratch)
-        }
     }
 
     #[inline(always)]

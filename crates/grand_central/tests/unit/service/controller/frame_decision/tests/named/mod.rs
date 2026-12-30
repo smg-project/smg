@@ -216,12 +216,24 @@ fn native_hard_exclusions_skip_excluded_workers_during_named_target_count() {
     };
     // Excluding order[0] via `tried`: ordinal 0 reaches order[1], ordinal 1 reaches order[2],
     // ordinal 2 sheds under target-worker (matching local `target::single`).
-    assert_eq!(first(&ask_named(0, vec![order[0].0], vec![])), Some(order[1]));
-    assert_eq!(first(&ask_named(1, vec![order[0].0], vec![])), Some(order[2]));
+    assert_eq!(
+        first(&ask_named(0, vec![order[0].0], vec![])),
+        Some(order[1])
+    );
+    assert_eq!(
+        first(&ask_named(1, vec![order[0].0], vec![])),
+        Some(order[2])
+    );
     assert_eq!(shed_of(&ask_named(2, vec![order[0].0], vec![])), MISSED);
     // Same via `tried_engines`:
-    assert_eq!(first(&ask_named(0, vec![], vec![order[0].0])), Some(order[1]));
-    assert_eq!(first(&ask_named(1, vec![], vec![order[0].0])), Some(order[2]));
+    assert_eq!(
+        first(&ask_named(0, vec![], vec![order[0].0])),
+        Some(order[1])
+    );
+    assert_eq!(
+        first(&ask_named(1, vec![], vec![order[0].0])),
+        Some(order[2])
+    );
 }
 
 /// The number counts, in list order, the workers the asking gateway can be sent to, passing over
@@ -752,4 +764,79 @@ fn the_number_passes_over_a_worker_that_takes_no_media_by_reference() {
         assert_eq!(reached(0, by_reference), one, "worker {takes} takes it");
         assert_eq!(reached(1, by_reference), Err(MISSED), "one is counted");
     }
+}
+
+#[test]
+fn reached_standing_matches_reached_and_skips_out_of_range_scans() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use smg_worker::{
+        identity::basic::Worker, test_support::BasicWorkerBuilder, worker::WorkerStatus,
+    };
+
+    use crate::engine::in_process::named_worker::{
+        reached, reached_bounded, reached_standing, Reached,
+    };
+
+    let workers: Vec<Arc<dyn Worker>> = (0..16)
+        .map(|i| {
+            let w: Arc<dyn Worker> = Arc::new(
+                BasicWorkerBuilder::new(format!("http://named-stand-{i}:8000"))
+                    .status(WorkerStatus::Ready)
+                    .build(),
+            );
+            w
+        })
+        .collect();
+
+    let counted_cases: [Option<&[u32]>; 3] = [None, Some(&[1, 3, 5, 7, 9, 11]), Some(&[2, 4, 99])];
+    let stalled_cases: [&[u32]; 3] = [
+        &[],
+        &[1, 7],
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    ];
+    let excluded_cases: [&[u32]; 3] = [&[], &[3, 7, 15], &[1, 2, 4, 5, 9, 11]];
+    let numbers = [
+        None,
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(5),
+        Some(15),
+        Some(10_000),
+    ];
+
+    for counted in counted_cases {
+        for stalled in stalled_cases {
+            for excluded in excluded_cases {
+                for number in numbers {
+                    let expected = {
+                        let mut may = counted.map(|p| p.iter().copied().peekable());
+                        let mut st = stalled.iter().copied().peekable();
+                        let mut ex = excluded.iter().copied().peekable();
+                        reached(&workers, number, |place, worker| {
+                            let taken = may.as_mut().is_none_or(|m| m.next_if_eq(&place).is_some());
+                            let is_stalled = st.next_if_eq(&place).is_some();
+                            let is_excluded = ex.next_if_eq(&place).is_some();
+                            taken && !is_stalled && !is_excluded && worker.is_available()
+                        })
+                    };
+                    let got = reached_standing(workers.len(), counted, number, stalled, excluded);
+                    assert_eq!(
+                        got, expected,
+                        "counted={counted:?} stalled={stalled:?} excluded={excluded:?} number={number:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Out-of-range ordinals on non-standing fallback stop after confirming one eligible worker.
+    let checks = AtomicUsize::new(0);
+    let out = reached_bounded(&workers, workers.len(), Some(10_000), |_, _| {
+        checks.fetch_add(1, Ordering::Relaxed);
+        true
+    });
+    assert_eq!(out, Reached::NoWorker);
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
 }

@@ -747,7 +747,7 @@ fn decide_lent_hard(
     .then_some(HardExclusions {
         places: &places,
         engines: &engines,
-        stalled_digest: Some(MaskDigest::EMPTY),
+        stalled_digest: cx.stalled.is_empty().then_some(MaskDigest::EMPTY),
         written_stalled: false,
     });
     let next_cx = if hard.is_some() {

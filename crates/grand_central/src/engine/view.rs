@@ -2006,6 +2006,27 @@ impl MaskDigest {
         }
         digest
     }
+
+    pub(crate) fn from_admitted_places(
+        candidates: &[Candidate],
+        valid_places: &[u32],
+        slice: &[u32],
+        hard: HardExclusions<'_>,
+    ) -> Self {
+        let mut digest = Self::EMPTY;
+        for &place in slice {
+            let Ok(slot) = valid_places.binary_search(&place) else {
+                continue;
+            };
+            if candidates
+                .get(place as usize)
+                .is_some_and(|row| hard.admits(row.position, row.engine))
+            {
+                digest.add(slot as u32);
+            }
+        }
+        digest
+    }
 }
 
 /// Ascending, deduplicated row positions and published engine indices excluded before filtering.

@@ -480,3 +480,41 @@ bindings:
         );
     }
 }
+
+#[test]
+fn decide_under_with_stalls_separates_round_robin_cursors() {
+    use crate::engine::demands::Demands;
+
+    let engine = preset("round_robin");
+    let list = pool(16);
+    let mut fact = FixedFacts::default();
+    fact.demands.support.native_realtime = true;
+    let members =
+        PublishedList::stating(Arc::clone(&list), vec![fact; list.len()].into_boxed_slice());
+    let tried = [worker_id(list[0].as_ref())];
+    let mask_a: Vec<u32> = (0..16u32).filter(|&i| i != 1 && i != 2).collect();
+    let mask_b: Vec<u32> = (0..16u32).filter(|&i| i != 8 && i != 9).collect();
+    let mut seen_a = BTreeSet::new();
+    let mut seen_b = BTreeSet::new();
+    for _ in 0..4 {
+        for (stalled, seen) in [(&mask_a[..], &mut seen_a), (&mask_b[..], &mut seen_b)] {
+            let mut req = request();
+            req.facts.attempt = 1;
+            req.facts.tried = &tried;
+            req.constraints.stalled = stalled;
+            req.constraints.demands = Demands {
+                native_realtime: true,
+                ..Demands::default()
+            };
+            let asks = Asks::of(req, Some(&members));
+            let decided = engine
+                .decide_under(GatewayId::LOCAL, &asks, Instant::now())
+                .expect("decides");
+            let whole = decided.whole().expect("whole");
+            let pick = whole.0.decision.pick().expect("pick");
+            seen.insert(pick.targets.first().expect("target").position);
+        }
+    }
+    assert_eq!(seen_a, BTreeSet::from([1, 2]));
+    assert_eq!(seen_b, BTreeSet::from([8, 9]));
+}

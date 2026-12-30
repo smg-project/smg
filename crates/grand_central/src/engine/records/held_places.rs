@@ -1,9 +1,10 @@
-use std::ops::Deref;
+use std::{ops::Deref, sync::Arc};
 
 #[derive(Debug)]
 pub(crate) enum HeldPlaces<'l> {
     Own(Vec<u32>),
     Lent(&'l [u32]),
+    Shared(Arc<[u32]>),
 }
 
 impl Deref for HeldPlaces<'_> {
@@ -13,6 +14,7 @@ impl Deref for HeldPlaces<'_> {
         match self {
             Self::Own(places) => places,
             Self::Lent(places) => places,
+            Self::Shared(places) => places,
         }
     }
 }

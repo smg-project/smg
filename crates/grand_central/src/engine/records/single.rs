@@ -300,8 +300,15 @@ impl PoolRecords {
         cx: &Constraints<'_>,
         buffers: &mut Buffers,
     ) -> Decision {
-        let (rows, pool_facts, scratch) =
-            buffers.write_for_hard(engine, self, workers, live, facts, cx);
+        let (rows, mut pool_facts, scratch) = match cx.places {
+            Some(places) if !engine.reads_for(facts.model, facts.phase).1 => {
+                buffers.write_held(self, workers, live, places)
+            }
+            _ => buffers.write_whole(self, workers, live),
+        };
+        if pool_facts.places_key.is_none() {
+            pool_facts.places_key = cx.places.and_then(|p| self.key_at(p));
+        }
         self.pass::<ASKED, true>(engine, facts, &pool_facts, rows, cx, scratch)
     }
 
@@ -515,7 +522,7 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
         if let Some(drawn) = drawn.filter(|drawn| !drawn.claims()) {
             // Hard exclusions draw in O(1) over both whole pools and `cx.places` subsets.
             if cx.places.is_none()
-                || (cx.has_hard_exclusions() && engine.can_draw_hard_places(drawn, cx))
+                || (cx.has_hard_exclusions() && engine.can_draw_hard_places(drawn, pool.len(), cx))
             {
                 return pool.draw::<AGAIN>(
                     engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
@@ -599,7 +606,8 @@ fn by_canary_as<const VETOED: bool>(
                 };
                 if !drawn.claims() {
                     if cx.places.is_none()
-                        || (cx.has_hard_exclusions() && engine.can_draw_hard_places(drawn, cx))
+                        || (cx.has_hard_exclusions()
+                            && engine.can_draw_hard_places(drawn, pool.len(), cx))
                     {
                         let (rows, written, mark, scratch) = buffers.stamped(pool.len());
                         let singly = Singly::new(pool, workers, live);
@@ -680,8 +688,15 @@ fn by_canary_hard<const VETOED: bool>(
     cx: &Constraints<'_>,
     buffers: &mut Buffers,
 ) -> Decision {
-    let (rows, pool_facts, scratch) =
-        buffers.write_for_hard(engine, pool, workers, live, facts, cx);
+    let (rows, mut pool_facts, scratch) = match cx.places {
+        Some(places) if !engine.reads_for(facts.model, facts.phase).1 => {
+            buffers.write_held(pool, workers, live, places)
+        }
+        _ => buffers.write_whole(pool, workers, live),
+    };
+    if pool_facts.places_key.is_none() {
+        pool_facts.places_key = cx.places.and_then(|p| pool.key_at(p));
+    }
     if engine.turns_a_set() {
         pool.say_whole(rows, scratch);
     }
