@@ -208,7 +208,12 @@ fn plain_tool_pairs(messages: &mut Vec<InputMessage>) {
             InputContent::Blocks(blocks) if blocks.iter().any(is_mcp_block) => {
                 let mut blocks = blocks;
                 blocks.retain(|block| !matches!(block, InputContentBlock::McpToolListing(_)));
-                if blocks.is_empty() {
+                if blocks.is_empty()
+                    && message
+                        .output_config
+                        .as_ref()
+                        .is_none_or(|cfg| cfg.effort.is_none())
+                {
                     continue;
                 }
                 if matches!(message.role, Role::Assistant) {

@@ -16,7 +16,7 @@ use openai_protocol::{
     embedding::EmbeddingRequest,
     generate::GenerateRequest,
     messages::{
-        CountMessageTokensRequest, CountMessageTokensResponse, CreateMessageRequest, Message,
+        self, CountMessageTokensRequest, CountMessageTokensResponse, CreateMessageRequest, Message,
         MessageDelta, MessageDeltaUsage, MessageStreamEvent, OutputConfig, StopReason, ToolChoice,
         Usage,
     },
@@ -643,12 +643,18 @@ impl GrpcRouter {
 
     /// Puts the level the resolved model takes in the place of a Messages `output_config.effort`.
     /// On refusal, `check_scope` runs first so a missing worker or model wins.
-    fn settle_messages_effort(
+    fn settle_messages_settings(
+        messages: &[messages::InputMessage],
+        tools: &mut Option<Vec<messages::Tool>>,
         config: &mut Option<Box<OutputConfig>>,
         requested: &str,
         canonical: Option<&str>,
         check_scope: impl FnOnce() -> Result<(), Response>,
     ) -> Result<(), Response> {
+        if let Err(refusal) = message_utils::apply_inline_settings(messages, config, tools) {
+            check_scope()?;
+            return Err(refusal);
+        }
         let Some(effort) = config.as_mut().and_then(|config| config.effort.as_mut()) else {
             return Ok(());
         };
@@ -679,14 +685,11 @@ impl GrpcRouter {
         let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_owned();
         // The handler's `Arc` is the only handle here, so this borrows the request in place.
         let canonical_body = Arc::make_mut(&mut body);
-        message_utils::apply_inline_settings(
-            &mut canonical_body.messages,
-            &mut canonical_body.output_config,
-            &mut canonical_body.tools,
-        )?;
         let local = canonical_body.max_tokens == 0;
         let messages = &canonical_body.messages;
-        if let Err(refusal) = Self::settle_messages_effort(
+        if let Err(refusal) = Self::settle_messages_settings(
+            messages,
+            &mut canonical_body.tools,
             &mut canonical_body.output_config,
             model_id,
             canonical.as_deref(),
@@ -727,14 +730,14 @@ impl GrpcRouter {
         let canonical = self.worker_registry.resolve_model_alias(model_id);
         let canonical = canonical.as_deref();
         canonical.unwrap_or(model_id).clone_into(&mut body.model);
-        message_utils::apply_inline_settings(
-            &mut body.messages,
-            &mut body.output_config,
+        Self::settle_messages_settings(
+            &body.messages,
             &mut body.tools,
+            &mut body.output_config,
+            model_id,
+            canonical,
+            || self.check_local_messages_scope(tenant_meta, &body.model),
         )?;
-        Self::settle_messages_effort(&mut body.output_config, model_id, canonical, || {
-            self.check_local_messages_scope(tenant_meta, &body.model)
-        })?;
         self.pipeline
             .check_inference_pool_scope(Some(tenant_meta), &body.model)
     }

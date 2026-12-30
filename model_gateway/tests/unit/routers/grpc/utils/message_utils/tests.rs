@@ -2612,7 +2612,7 @@ fn messages_thinking_repair_keeps_other_native_renderers_unchanged() {
 
 #[test]
 fn inline_settings_apply_before_prompt_rendering() {
-    let mut request:CreateMessageRequest = serde_json::from_value(json!({
+    let mut request: CreateMessageRequest = serde_json::from_value(json!({
         "model":"m","max_tokens":64,"output_config":{"effort":"low"},
         "messages":[
             {"role":"user","content":"old"},
@@ -2626,23 +2626,26 @@ fn inline_settings_apply_before_prompt_rendering() {
     let mut count: CountMessageTokensRequest =
         serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
     apply_inline_settings(
-        &mut request.messages,
+        &request.messages,
         &mut request.output_config,
         &mut request.tools,
     )
     .unwrap();
-    apply_inline_settings(
-        &mut count.messages,
-        &mut count.output_config,
-        &mut count.tools,
-    )
-    .unwrap();
+    apply_inline_settings(&count.messages, &mut count.output_config, &mut count.tools).unwrap();
     assert_eq!(request.reasoning_effort(), Some("max"));
     assert_eq!(
         count.output_config.as_ref().unwrap().effort.as_deref(),
         Some("max")
     );
-    assert_eq!(request.messages.len(), 2);
+    let rendered = process_message_content_format(
+        &request.messages,
+        ChatTemplateContentFormat::String,
+        None,
+        MediaPartOrder::MediaFirst,
+    )
+    .unwrap();
+    assert_eq!(rendered.len(), 2);
+    assert_eq!(rendered[1]["content"], "new");
     assert_eq!(
         serde_json::to_value(&request.messages).unwrap(),
         serde_json::to_value(&count.messages).unwrap()
@@ -2652,6 +2655,34 @@ fn inline_settings_apply_before_prompt_rendering() {
         serde_json::to_value(request.chat_tools()).unwrap(),
         serde_json::to_value(count.chat_tools()).unwrap()
     );
+}
+
+#[test]
+fn inline_controls_keep_original_indices_and_assistant_turn_boundaries() {
+    let history: Vec<InputMessage> = serde_json::from_value(json!([
+        {"role":"user","content":"q"},
+        {"role":"assistant","content":"answer "},
+        {"role":"system","output_config":{"effort":"high"}}
+    ]))
+    .unwrap();
+    apply_inline_settings(&history, &mut None, &mut None).unwrap();
+    assert!(!messages::continues_final_assistant(&history));
+    let rendered = process_message_content_format(
+        &history,
+        ChatTemplateContentFormat::String,
+        None,
+        MediaPartOrder::MediaFirst,
+    )
+    .unwrap();
+    assert_eq!(rendered.len(), 2);
+
+    for control in [
+        json!({"role":"system","content":"json","output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}),
+        json!({"role":"system","content":[{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"f","input_schema":{"type":"object"},"allowed_callers":["code_execution_20250825"]}}}]}),
+    ] {
+        let message: InputMessage = serde_json::from_value(control).unwrap();
+        assert!(apply_inline_settings(&[message], &mut None, &mut None).is_err());
+    }
 }
 
 #[test]

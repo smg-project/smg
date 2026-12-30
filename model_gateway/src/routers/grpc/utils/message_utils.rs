@@ -388,7 +388,7 @@ pub(crate) async fn count_input_tokens(
 /// Apply turn-local settings before the engine validates effort and takes its tool list.
 /// Both generation and token counting must see the same conversation.
 pub(crate) fn apply_inline_settings(
-    history: &mut Vec<InputMessage>,
+    history: &[InputMessage],
     config: &mut Option<Box<messages::OutputConfig>>,
     tools: &mut Option<Vec<messages::Tool>>,
 ) -> Result<(), Response> {
@@ -398,47 +398,48 @@ pub(crate) fn apply_inline_settings(
     if changed {
         *tools = active;
     }
-    if tools.iter().flatten().any(|tool| match tool {
-        messages::Tool::Custom(_) => false,
-        messages::Tool::BuiltinToolset(_) => true,
-        _ => changed,
-    }) {
-        return Err(PromptError::Refused(
-            "Built-in toolsets and inline provider tools require a provider route".into(),
-        )
-        .answer());
+    for tool in tools.iter().flatten() {
+        let reason = match tool {
+            messages::Tool::Custom(tool) => {
+                let Some(callers) = tool.extra.get("allowed_callers").and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                if callers.iter().any(|caller| caller == "direct") {
+                    continue;
+                }
+                format!(
+                    "Tool '{}' must allow the direct caller on an engine route",
+                    tool.name
+                )
+            }
+            messages::Tool::BuiltinToolset(_) => {
+                "Built-in toolsets require a provider route".into()
+            }
+            _ if changed => "Inline provider tools require a provider route".into(),
+            _ => continue,
+        };
+        return Err(PromptError::Refused(reason).answer());
     }
 
     let last_user = history.iter().rposition(|m| m.role == messages::Role::User);
-    let mut index = 0;
-    history.retain_mut(|message| {
-        let expired = message.expired(index, last_user);
-        index += 1;
-        if expired {
-            return false;
-        }
-        let effort = message
-            .output_config
-            .as_mut()
-            .and_then(|cfg| cfg.effort.take());
-        let effort_only = effort.is_some();
-        if let Some(value) = effort {
-            config.get_or_insert_with(Default::default).effort = Some(value);
-        }
-        let InputContent::Blocks(blocks) = &mut message.content else {
-            return true;
+    for (index, message) in history.iter().enumerate() {
+        let Some(inline) = &message.output_config else {
+            continue;
         };
-        let before = blocks.len();
-        if changed {
-            blocks.retain(|block| {
-                !matches!(
-                    block,
-                    InputContentBlock::ToolAddition(_) | InputContentBlock::ToolRemoval(_)
-                )
-            });
+        if message.expired(index, last_user) {
+            continue;
         }
-        !blocks.is_empty() || (before == 0 && !effort_only)
-    });
+        if inline.format.is_some() || !inline.other.is_empty() {
+            return Err(PromptError::Refused(format!(
+                "messages.{index}.output_config: engine routes support only inline effort"
+            ))
+            .answer());
+        }
+        if let Some(value) = &inline.effort {
+            config.get_or_insert_with(Default::default).effort = Some(value.clone());
+        }
+    }
     Ok(())
 }
 
@@ -452,12 +453,31 @@ fn process_message_content_format_keyed(
     anchors: &mut Vec<ControlSpan>,
 ) -> Result<Vec<Value>, PromptError> {
     let table = std::cell::OnceCell::new();
+    let last_user = messages
+        .iter()
+        .rposition(|m| m.role == messages::Role::User);
     let mut several_calls = false;
     let values =
         messages
             .iter()
             .enumerate()
             .try_fold(Vec::new(), |mut result, (index, message)| {
+                if message.expired(index, last_user) {
+                    return Ok(result);
+                }
+                if let InputContent::Blocks(blocks) = &message.content {
+                    if (message.output_config.is_some() || !blocks.is_empty())
+                        && blocks.iter().all(|block| {
+                            matches!(
+                                block,
+                                InputContentBlock::ToolAddition(_)
+                                    | InputContentBlock::ToolRemoval(_)
+                            )
+                        })
+                    {
+                        return Ok(result);
+                    }
+                }
                 match message.role {
                     messages::Role::User => {
                         convert_user_message(
@@ -815,8 +835,6 @@ fn refuse_provider_block(
         InputContentBlock::Fallback(_) => "fallback",
         InputContentBlock::AdvisorToolResult(_) => "advisor_tool_result",
         InputContentBlock::McpToolListing(_) => "mcp_tool_listing",
-        InputContentBlock::ToolAddition(_) => "tool_addition",
-        InputContentBlock::ToolRemoval(_) => "tool_removal",
         InputContentBlock::ToolResult(tr) => {
             let Some(ToolResultContent::Blocks(parts)) = &tr.content else {
                 return Ok(());

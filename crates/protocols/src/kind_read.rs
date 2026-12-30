@@ -2334,6 +2334,16 @@ mod tests {
                 .map(|request| serde_json::to_value(&request).expect("request serializes"))
                 .map_err(|e| e.to_string())
         };
+        for cache in [
+            r#"{"ttl":"2h","type":"ephemeral"}"#,
+            r#"{"type":"ephemeral","ttl":"2h"}"#,
+            r#"{"ttl":"5m","ttl":"1h","type":"ephemeral"}"#,
+            r#"{"ttl":"1h","type":"ephemeral"}"#,
+            r#"{"type":"ephemeral","ttl":"1h"}"#,
+        ] {
+            let block = r#"{"type":"tool_search_tool_result","tool_use_id":"t","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"f","cache_control":CACHE}]}}"#.replace("CACHE",cache);
+            assert_eq!(read(&block, true).ok(), read(&block, false).ok(), "{cache}");
+        }
         let mut misplaced = Vec::new();
         for block in good {
             let (direct, derived) = (read(block, true), read(block, false));

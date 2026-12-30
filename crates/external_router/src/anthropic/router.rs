@@ -56,11 +56,15 @@ impl ExternalRouter for AnthropicRouter {
         let request = body;
         let headers_owned = headers.cloned();
 
-        let mcp_servers = if header_utils::is_smg_mcp_enabled(headers) && request.has_mcp_toolset()
+        let managed = header_utils::is_smg_mcp_enabled(headers);
+        if managed && request.mcp_server_configs().is_some() && mcp::has_foreign_toolsets(&request)
         {
-            if mcp::has_foreign_toolsets(&request) {
-                return crate::error::bad_request("mixed_mcp_toolsets", "Gateway-managed MCP cannot dispatch browser, computer or inline tools. Use provider-managed MCP for this combination.");
-            }
+            return crate::error::bad_request(
+                "mixed_mcp_toolsets",
+                "Use provider-managed MCP with built-in or inline tools.",
+            );
+        }
+        let mcp_servers = if managed && request.has_mcp_toolset() {
             let toolset_allowed = mcp::collect_allowed_tools_per_server(request.tools.as_ref());
 
             let inputs: Vec<mcp_utils::McpServerInput> = request

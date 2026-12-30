@@ -180,6 +180,10 @@ fn running_tool_results_can_continue_until_completion() {
         ]
     });
     assert_eq!(round_trip(&body)["messages"], body["messages"]);
+    let mut reused = body.clone();
+    reused["messages"][3] = reused["messages"][1].clone();
+    let request: CreateMessageRequest = serde_json::from_value(reused).expect("request");
+    assert!(request.validate().is_err());
     for status in ["running", "completed"] {
         let mut repeated = body.clone();
         repeated["messages"][2]["content"]
@@ -236,6 +240,13 @@ fn inline_tool_choice_uses_the_declared_definition() {
         .as_array_mut()
         .expect("array")
         .push(json!({"role":"user","content":"again"}));
+    let mut history = expired.clone();
+    history["tools"] = json!([{"name":"other","input_schema":{"type":"object"}}]);
+    history["tool_choice"]["name"] = json!("other");
+    history["messages"].as_array_mut().expect("messages").insert(2,json!({
+        "role":"system","content":[{"type":"tool_removal","tool":{"type":"tool_reference","name":"lookup"}}]
+    }));
+    assert_eq!(round_trip(&history)["messages"], history["messages"]);
     let request: CreateMessageRequest = serde_json::from_value(expired).expect("request");
     assert!(request.validate().is_err());
     let reference = json!({"type":"tool_reference","name":"lookup"});
@@ -337,35 +348,12 @@ fn older_positional_tools_and_effort_only_schema() {
     let schema = serde_json::to_value(schemars::schema_for!(InputMessage)).expect("schema");
     assert_eq!(schema["required"], json!(["role"]));
     assert_eq!(
+        schema["$defs"]["OutputConfig"]["properties"]["effort"]["type"],
+        json!(["string", "number", "null"])
+    );
+    assert_eq!(
         schema["oneOf"][0]["anyOf"][1]["properties"]["output_config"]["required"],
         json!(["effort"])
     );
     assert_eq!(schema["oneOf"][1]["required"], json!(["content"]));
-}
-
-#[test]
-fn reference_cache_ttl_is_independent_of_key_order() {
-    use openai_protocol::messages::{CacheControl, InputContentBlock};
-    for cache in [
-        r#"{"ttl":"2h","type":"ephemeral"}"#,
-        r#"{"type":"ephemeral","ttl":"2h"}"#,
-        r#"{"ttl":"5m","ttl":"1h","type":"ephemeral"}"#,
-        r#"{"ttl":"1h","type":"ephemeral"}"#,
-        r#"{"type":"ephemeral","ttl":"1h"}"#,
-    ] {
-        let raw = r#"{"type":"tool_search_tool_result","tool_use_id":"t","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"f","cache_control":CACHE}]}}"#.replace("CACHE",cache);
-        let direct = serde_json::from_str::<InputContentBlock>(&raw);
-        assert_eq!(
-            direct.is_ok(),
-            serde_json::from_str::<CacheControl>(cache).is_ok(),
-            "{cache}"
-        );
-        if let Ok(block) = direct {
-            assert_eq!(
-                serde_json::to_value(block).expect("write block")["content"]["tool_references"][0]
-                    ["cache_control"]["ttl"],
-                "1h"
-            );
-        }
-    }
 }

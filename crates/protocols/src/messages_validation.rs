@@ -632,6 +632,14 @@ fn validate_tool_pairing(
         pos = start + turn.len();
         match role {
             TurnRole::Assistant => {
+                if !running.is_empty() {
+                    if let Some(id) = turn_tool_use_ids(turn).find(|id| running.contains(id)) {
+                        return Err(invalid(
+                            "duplicate_tool_use_id",
+                            format!("messages.{start}: tool use '{id}' is still running"),
+                        ));
+                    }
+                }
                 pending_turn = Some((start, turn));
             }
             TurnRole::User => {
@@ -746,14 +754,17 @@ pub(crate) fn tool_name(tool: &Tool) -> Option<&str> {
     }
 }
 
-pub(crate) fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), ValidationError> {
+pub(crate) fn validate_single_tool(
+    at: impl std::fmt::Display,
+    tool: &Tool,
+) -> Result<(), ValidationError> {
     let Tool::Custom(custom) = tool else {
         return Ok(());
     };
     if custom.name.len() > 128 && custom.name.chars().count() > 128 {
         return Err(invalid(
             "tool_name_too_long",
-            format!("tools.{index}.custom.name: String should have at most 128 characters"),
+            format!("{at}.name: String should have at most 128 characters"),
         ));
     }
     let well_formed = !custom.name.is_empty()
@@ -765,15 +776,13 @@ pub(crate) fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), Vali
     if !well_formed {
         return Err(invalid(
             "invalid_tool_name",
-            format!(
-                "tools.{index}.custom.name: String should match pattern '^[a-zA-Z0-9_-]{{1,128}}$'"
-            ),
+            format!("{at}.name: String should match pattern '^[a-zA-Z0-9_-]{{1,128}}$'"),
         ));
     }
     if custom.input_schema.schema_type != "object" {
         return Err(invalid(
             "invalid_input_schema_type",
-            format!("tools.{index}.custom.input_schema.type: Input should be 'object'"),
+            format!("{at}.input_schema.type: Input should be 'object'"),
         ));
     }
     if let Some(field) = custom
@@ -783,7 +792,7 @@ pub(crate) fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), Vali
     {
         return Err(invalid(
             "unknown_tool_field",
-            format!("tools.{index}.custom.{field}: Extra inputs are not permitted"),
+            format!("{at}.{field}: Extra inputs are not permitted"),
         ));
     }
     Ok(())
@@ -793,9 +802,9 @@ pub(crate) fn validate_single_tool(index: usize, tool: &Tool) -> Result<(), Vali
 fn validate_tools(tools: &[Tool]) -> Result<(), ValidationError> {
     match tools {
         [] => Ok(()),
-        [only] => validate_single_tool(0, only),
+        [only] => validate_single_tool("tools.0.custom", only),
         [first, second] => {
-            validate_single_tool(0, first)?;
+            validate_single_tool("tools.0.custom", first)?;
             if let (Some(a), Some(b)) = (tool_name(first), tool_name(second)) {
                 if a == b {
                     return Err(invalid(
@@ -804,7 +813,7 @@ fn validate_tools(tools: &[Tool]) -> Result<(), ValidationError> {
                     ));
                 }
             }
-            validate_single_tool(1, second)
+            validate_single_tool("tools.1.custom", second)
         }
         _ => {
             let mut names: HashSet<&str> = HashSet::with_capacity(tools.len());
@@ -817,7 +826,7 @@ fn validate_tools(tools: &[Tool]) -> Result<(), ValidationError> {
                         ));
                     }
                 }
-                validate_single_tool(index, tool)?;
+                validate_single_tool(format_args!("tools.{index}.custom"), tool)?;
             }
             Ok(())
         }

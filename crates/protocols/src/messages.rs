@@ -1361,6 +1361,7 @@ fn dated_beta_name(token: &str) -> Option<&str> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct OutputConfig {
     #[serde(default, deserialize_with = "deserialize_reasoning_effort")]
+    #[schemars(extend("type" = ["string", "number", "null"]))]
     pub effort: Option<String>,
     pub format: Option<OutputFormat>,
     #[serde(flatten)]
@@ -1805,16 +1806,27 @@ pub fn resolve_inline_tools(
 ) -> Result<Option<Vec<Tool>>, validator::ValidationError> {
     use crate::messages_validation::{tool_name, validate_single_tool};
 
-    // Keep withdrawn definitions so a later reference can re-enable them.
-    let mut catalog: Option<Vec<(Tool, bool)>> = None;
+    #[derive(Hash, PartialEq, Eq)]
+    enum Key {
+        Named(String),
+        Server(String),
+        Builtin(usize),
+    }
+    fn key(tool: &Tool, index: usize) -> Key {
+        match tool {
+            Tool::McpToolset(set) => Key::Server(set.mcp_server_name.clone()),
+            _ => tool_name(tool).map_or(Key::Builtin(index), |name| Key::Named(name.to_owned())),
+        }
+    }
+
+    // Retain inactive definitions for later references and preserve prompt order.
+    let mut catalog: Option<indexmap::IndexMap<Key, (Tool, bool)>> = None;
     let last_user = messages.iter().rposition(|m| m.role == Role::User);
     for (index, message) in messages.iter().enumerate() {
         let InputContent::Blocks(blocks) = &message.content else {
             continue;
         };
-        if message.expired(index, last_user) {
-            continue;
-        }
+        let expired = message.expired(index, last_user);
         for (position, block) in blocks.iter().enumerate() {
             let (change, enabled) = match block {
                 InputContentBlock::ToolAddition(change) => (change, true),
@@ -1827,8 +1839,13 @@ pub fn resolve_inline_tools(
                     format!("messages.{index}.content.{position}: invalid or undeclared tool"),
                 )
             };
-            let entries = catalog
-                .get_or_insert_with(|| tools.iter().cloned().map(|tool| (tool, true)).collect());
+            let entries = catalog.get_or_insert_with(|| {
+                tools
+                    .iter()
+                    .enumerate()
+                    .map(|(i, tool)| (key(tool, i), (tool.clone(), true)))
+                    .collect()
+            });
             let tool = change.get("tool").ok_or_else(malformed)?;
             let field = |key: &str| {
                 tool.get(key)
@@ -1841,41 +1858,30 @@ pub fn resolve_inline_tools(
                     let definition =
                         Tool::deserialize(tool.get("definition").ok_or_else(malformed)?)
                             .map_err(|_| malformed())?;
-                    validate_single_tool(entries.len(), &definition)?;
-                    if let Tool::McpToolset(mcp) = &definition {
-                        if mcp.toolset_type != "mcp_toolset" || mcp.mcp_server_name.is_empty() {
-                            return Err(malformed());
-                        }
-                        entries.retain(|(t, _)| {
-                            !matches!(t, Tool::McpToolset(v) if v.mcp_server_name == mcp.mcp_server_name)
-                        });
-                    } else if let Some(name) = tool_name(&definition) {
-                        if name.is_empty() {
-                            return Err(malformed());
-                        }
-                        entries.retain(|(t, _)| tool_name(t) != Some(name));
+                    validate_single_tool(
+                        format_args!("messages.{index}.content.{position}.tool.definition"),
+                        &definition,
+                    )?;
+                    let id = key(&definition, entries.len());
+                    if matches!(&id, Key::Named(name) | Key::Server(name) if name.is_empty()) {
+                        return Err(malformed());
                     }
-                    entries.push((definition, true));
+                    if expired {
+                        entries.entry(id).or_insert((definition, false));
+                    } else {
+                        entries.insert(id, (definition, true));
+                    }
                 }
+                _ if expired => continue,
                 "tool_reference" => {
-                    let name = field("name")?;
-                    let (_, active) = entries
-                        .iter_mut()
-                        .find(|(t, _)| tool_name(t) == Some(name))
-                        .ok_or_else(malformed)?;
-                    *active = enabled;
+                    let id = Key::Named(field("name")?.to_owned());
+                    entries.get_mut(&id).ok_or_else(malformed)?.1 = enabled;
                 }
                 kind @ ("mcp_tool_reference" | "mcp_toolset_reference") => {
-                    let server = field("server_name")?;
-                    let (set, active) = entries
-                        .iter_mut()
-                        .find_map(|(t, active)| match t {
-                            Tool::McpToolset(set) if set.mcp_server_name == server => {
-                                Some((set, active))
-                            }
-                            _ => None,
-                        })
-                        .ok_or_else(malformed)?;
+                    let id = Key::Server(field("server_name")?.to_owned());
+                    let Some((Tool::McpToolset(set), active)) = entries.get_mut(&id) else {
+                        return Err(malformed());
+                    };
                     if kind == "mcp_toolset_reference" {
                         *active = enabled;
                     } else {
@@ -1893,7 +1899,7 @@ pub fn resolve_inline_tools(
     }
     Ok(catalog.map(|entries| {
         entries
-            .into_iter()
+            .into_values()
             .filter_map(|(tool, enabled)| enabled.then_some(tool))
             .collect()
     }))
@@ -2071,7 +2077,7 @@ fn input_message_schema(schema: &mut schemars::Schema) {
             {"properties":{"role":{"const":"system"}}, "anyOf":[
                 {"required":["content"]},
                 {"required":["output_config"], "properties":{"output_config":{
-                    "type":"object","required":["effort"],"properties":{"effort":{"type":"string"}}
+                    "type":"object","required":["effort"],"properties":{"effort":{"type":["string","number"]}}
                 }}}
             ]},
             {"properties":{"role":{"enum":["user","assistant"]}}, "required":["content"],
