@@ -108,6 +108,7 @@ impl ReleaseTokenizerStep {
     /// and run [`Self::put_back_with_guard`] separately. A load can hold the per-name lock past
     /// the step's deadline, so waiting here risks losing the removed entry.
     fn release(app_context: &Arc<AppContext>, model_id: &str, entry_id: &str) -> bool {
+        let chat_template = app_context.tokenizer_registry.chat_template(entry_id);
         let Some((entry, restore)) = PendingRestoreGuard::take_for_release(
             Arc::clone(app_context),
             model_id,
@@ -132,6 +133,7 @@ impl ReleaseTokenizerStep {
             tokio::spawn(Self::put_back_with_guard(
                 Arc::clone(app_context),
                 entry,
+                chat_template,
                 restore,
             ));
             return false;
@@ -150,7 +152,7 @@ impl ReleaseTokenizerStep {
     #[cfg(test)]
     async fn put_back(app_context: Arc<AppContext>, entry: TokenizerEntry) {
         let restore = PendingRestoreGuard::begin(Arc::clone(&app_context), &entry.name);
-        Self::put_back_with_guard(app_context, entry, restore).await;
+        Self::put_back_with_guard(app_context, entry, None, restore).await;
     }
 
     /// Try to restore the original ID. A fresh load may have claimed the name after removal,
@@ -158,16 +160,14 @@ impl ReleaseTokenizerStep {
     async fn put_back_with_guard(
         app_context: Arc<AppContext>,
         entry: TokenizerEntry,
+        chat_template: Option<String>,
         restore: PendingRestoreGuard,
     ) {
-        let tokenizer = Arc::clone(&entry.tokenizer);
-        match app_context
-            .tokenizer_registry
-            .load(&entry.id, &entry.name, &entry.source, || async {
-                Ok(tokenizer)
-            })
-            .await
-        {
+        let (tokenizer, tpl) = (Arc::clone(&entry.tokenizer), chat_template.as_deref());
+        let load = || async { Ok(tokenizer) };
+        let reg = &app_context.tokenizer_registry;
+        let res = reg.load_or_replace(&entry.id, &entry.name, &entry.source, tpl, |_| false, load);
+        match res.await.map(|(outcome, _)| outcome) {
             Ok(LoadOutcome::Loaded { .. }) => {
                 restore.finish_success();
                 Self::release_if_unserved(&app_context, &entry.name);

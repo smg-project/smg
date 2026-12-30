@@ -78,19 +78,13 @@ impl StepExecutor<WorkerWorkflowData> for SubmitTokenizerJobStep {
                     .find(&model_id)
                     .into_iter()
                     .chain(cards.iter().find(|m| m.id == model_id))
-                    .find_map(|m| m.tokenizer_path.as_deref().filter(nonblank));
+                    .find_map(|m| m.tokenizer_path.as_deref().filter(|p| !p.trim().is_empty()));
                 // A failed load is not kept: a job for each rank would repeat all its retries.
-                if submitted.insert((model_id.clone(), card_path.map(str::to_owned), tpl.clone())) {
-                    submit_tokenizer_job(
-                        app_context,
-                        job_queue,
-                        &model_id,
-                        card_path,
-                        labels,
-                        tpl,
-                        None,
-                    )
-                    .await;
+                let key = (model_id.clone(), card_path.map(str::to_owned), tpl.clone());
+                if submitted.insert(key) {
+                    let ctx = app_context;
+                    submit_tokenizer_job(ctx, job_queue, &model_id, card_path, labels, tpl, None)
+                        .await;
                 }
             }
         }
@@ -175,10 +169,6 @@ pub(crate) async fn submit_tokenizer_job(
 /// on the worker), then the path labels, router flags, `labels["model_id"]`, and finally
 /// `fallback_model_id` unless it is blank or `UNKNOWN_MODEL_ID`. If loading that ID fails, the
 /// gateway may fetch a gRPC worker's bundle; for ZMQ it must load the ID as a path or Hub ID.
-fn nonblank(path: &&str) -> bool {
-    !path.trim().is_empty()
-}
-
 pub(crate) fn tokenizer_source<'a>(
     card_tokenizer_path: Option<&'a str>,
     labels: &'a HashMap<String, String>,
@@ -186,7 +176,7 @@ pub(crate) fn tokenizer_source<'a>(
     router_model_path: Option<&'a str>,
     fallback_model_id: Option<&'a str>,
 ) -> Option<&'a str> {
-    let usable = nonblank;
+    let usable = |path: &&str| !path.trim().is_empty();
     let label = |key: &str| labels.get(key).map(String::as_str).filter(usable);
     card_tokenizer_path
         .filter(usable)

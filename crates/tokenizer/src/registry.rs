@@ -111,6 +111,8 @@ impl TokenizerRegistry {
     }
 
     /// Like [`Self::load`], replacing an existing entry once loaded when `should_replace` holds.
+    /// `should_replace` may run while `name`'s index shard is write-locked, so it must not read or
+    /// mutate this registry's names.
     pub async fn load_or_replace<Fut>(
         &self,
         id: &str,
@@ -131,8 +133,7 @@ impl TokenizerRegistry {
         }
 
         // Fast path: already loaded by name
-        let mut kept = || self.get_by_name(name).filter(|e| !should_replace(e));
-        if let Some(existing) = kept() {
+        if let Some(existing) = self.get_by_name(name).filter(|e| !should_replace(e)) {
             debug!("Tokenizer already registered for name: {}", name);
             return Ok((LoadOutcome::AlreadyExists { id: existing.id }, None));
         }
@@ -153,10 +154,13 @@ impl TokenizerRegistry {
         let _mutex_guard = lock.lock_owned().await;
 
         // Re-check under the lock: another load may have published the name meanwhile
-        if let Some(existing) = kept() {
-            debug!("Tokenizer loaded by another thread for name: {}", name);
-            return Ok((LoadOutcome::AlreadyExists { id: existing.id }, None));
-        }
+        let replacing_id = match self.get_by_name(name) {
+            Some(existing) if !should_replace(&existing) => {
+                debug!("Tokenizer loaded by another thread for name: {}", name);
+                return Ok((LoadOutcome::AlreadyExists { id: existing.id }, None));
+            }
+            existing => existing.map(|entry| entry.id),
+        };
 
         info!("Loading tokenizer '{}' from source: {}", name, source);
         let result = loader().await;
@@ -170,12 +174,18 @@ impl TokenizerRegistry {
             tokenizer,
         };
 
-        // Hold `name_to_id`'s shard lock across check, insert, and swap.
+        // Hold `name_to_id`'s shard lock across check, insert, and swap; if a replacement's target
+        // was deleted while loading, cancel the swap instead of undoing the deletion.
         let name_entry = self.name_to_id.entry(name.to_string());
-        if let Entry::Occupied(ref occ) = name_entry {
-            if let Some(existing) = self.get_by_id(occ.get()).filter(|e| !should_replace(e)) {
-                return Ok((LoadOutcome::AlreadyExists { id: existing.id }, None));
-            }
+        let abort_id = match &name_entry {
+            Entry::Occupied(occ) => self
+                .get_by_id(occ.get())
+                .filter(|e| !should_replace(e))
+                .map(|e| e.id),
+            Entry::Vacant(_) => replacing_id,
+        };
+        if let Some(existing_id) = abort_id {
+            return Ok((LoadOutcome::AlreadyExists { id: existing_id }, None));
         }
         self.tokenizers.insert(id.to_string(), entry);
         if let Some(tpl) = chat_template {
@@ -359,7 +369,7 @@ mod tests {
     use std::{
         future::Future,
         sync::{
-            atomic::{AtomicBool, AtomicUsize, Ordering},
+            atomic::{AtomicUsize, Ordering},
             Arc,
         },
         task::{Context, Waker},
@@ -1003,22 +1013,55 @@ mod tests {
         assert_eq!(registry.get_by_name("model1").unwrap().id, id2);
         assert_eq!(registry.chat_template(&id2).as_deref(), Some("tpl2"));
 
+        // Post-load rejection under `name_to_id`'s shard lock: predicate passes before loading
+        // (fast path + lock re-check), then returns false after the loader runs.
         let id4 = TokenizerRegistry::generate_id();
-        let allow = AtomicBool::new(true);
+        let checks = AtomicUsize::new(0);
+        let loader_ran = Arc::new(AtomicUsize::new(0));
+        let loader_ran_in = Arc::clone(&loader_ran);
         let (outcome4, replaced4) = registry
             .load_or_replace(
                 &id4,
                 "model1",
                 "source4",
                 Some("tpl4"),
-                |_| allow.swap(false, Ordering::SeqCst),
-                || async { Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>) },
+                |_| checks.fetch_add(1, Ordering::SeqCst) < 2,
+                || async move {
+                    loader_ran_in.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+                },
             )
             .await
             .unwrap();
+        assert_eq!(loader_ran.load(Ordering::SeqCst), 1);
         assert!(!outcome4.is_newly_loaded());
         assert_eq!(outcome4.id(), id2);
         assert_eq!(replaced4, None);
         assert!(!registry.contains_id(&id4));
+        assert_eq!(registry.chat_template(&id4), None);
+
+        // Deleting the target while a replacement loads cancels the swap rather than undoing DELETE.
+        let id5 = TokenizerRegistry::generate_id();
+        let reg_del = Arc::clone(&registry);
+        let id2_del = id2.clone();
+        let (outcome5, replaced5) = registry
+            .load_or_replace(
+                &id5,
+                "model1",
+                "source5",
+                Some("tpl5"),
+                |_| true,
+                || async move {
+                    assert!(reg_del.remove_by_id(&id2_del).is_some());
+                    Ok(Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>)
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!outcome5.is_newly_loaded());
+        assert_eq!(replaced5, None);
+        assert!(!registry.contains("model1"));
+        assert!(!registry.contains_id(&id5));
+        assert_eq!(registry.chat_template(&id5), None);
     }
 }

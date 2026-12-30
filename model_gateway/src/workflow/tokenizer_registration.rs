@@ -1084,14 +1084,13 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let for_worker = config.for_worker;
         let attempt = for_worker.then(|| context.attempt());
 
-        let _unpublished_guard = UnpublishedGuard(&app_context, &id);
-        let template = chat_template.as_deref();
-        let replace = |existing: &TokenizerEntry| {
-            for_worker && should_replace(&app_context, existing, Some((&source, template)))
-        };
+        let mut unpublished_guard = UnpublishedGuard(&app_context, &id, true);
+        let tpl = chat_template.as_deref();
+        let replace =
+            |e: &TokenizerEntry| for_worker && should_replace(&app_context, e, (&source, tpl));
         let result = app_context
             .tokenizer_registry
-            .load_or_replace(&id, &name, &source, template, replace, || {
+            .load_or_replace(&id, &name, &source, tpl, replace, || {
                 let source = source.clone();
                 let chat_template = chat_template.clone();
                 let cache_cfg = cache_config.clone();
@@ -1121,8 +1120,9 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
 
         match result {
             Ok((outcome, replaced_id)) => {
+                unpublished_guard.2 = !outcome.is_newly_loaded();
                 if let Some(old_id) = replaced_id {
-                    drop(UnpublishedGuard(&app_context, &old_id));
+                    drop(UnpublishedGuard(&app_context, &old_id, true));
                 }
                 let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
                 // Recheck after publication. If the last worker left mid-load, its removal
@@ -1234,58 +1234,52 @@ async fn load_tokenizer(
     Ok(with_optional_cache(base_tokenizer, cache_cfg))
 }
 
-struct UnpublishedGuard<'a>(&'a AppContext, &'a str);
+struct UnpublishedGuard<'a>(&'a AppContext, &'a str, bool);
 impl Drop for UnpublishedGuard<'_> {
     fn drop(&mut self) {
-        if !self.0.tokenizer_registry.contains_id(self.1) {
+        if self.2 && !self.0.tokenizer_registry.contains_id(self.1) {
             self.0.multimodal_config_registry.remove(self.1);
             self.0.worker_loaded_tokenizers.remove(self.1);
         }
     }
 }
 
-/// Whether a worker-owned entry is no longer named by any live worker and `incoming` is.
-pub(super) fn should_replace(
-    app_context: &AppContext,
-    existing: &TokenizerEntry,
-    incoming: Option<(&str, Option<&str>)>,
-) -> bool {
-    let existing_template = app_context.tokenizer_registry.chat_template(&existing.id);
-    if !app_context.worker_loaded_tokenizers.contains(&existing.id)
-        || incoming == Some((existing.source.as_str(), existing_template.as_deref()))
-    {
+/// Whether a worker-owned entry may be replaced: every live gRPC-pipeline worker of the model is
+/// locally registered, none still names the registered pair, and at least one names `incoming`.
+fn should_replace(ctx: &AppContext, cur: &TokenizerEntry, incoming: (&str, Option<&str>)) -> bool {
+    let cur_tpl = ctx.tokenizer_registry.chat_template(&cur.id);
+    let cur_pair = (cur.source.as_str(), cur_tpl.as_deref());
+    if !ctx.worker_loaded_tokenizers.contains(&cur.id) || incoming == cur_pair {
         return false;
     }
-    let workers = &app_context.worker_registry;
-    let router = &app_context.router_config;
-    let router_tok = router.tokenizer_path.as_deref();
-    let router_model = router.model_path.as_deref();
-    let router_template = router.chat_template.as_deref();
+    let (workers, router) = (&ctx.worker_registry, &ctx.router_config);
+    let rtok = router.tokenizer_path.as_deref();
+    let rmod = router.model_path.as_deref();
+    let rtpl = router.chat_template.as_deref();
     let mut replacement_named = false;
-    for worker in workers.get_canonical_by_model(&existing.name).iter() {
-        let worker_id = workers.get_id_by_url(worker.url());
-        let Some(worker_id) = worker_id.filter(|_| worker.connection_mode().uses_grpc_pipeline())
-        else {
+    for worker in workers.get_canonical_by_model(&cur.name).iter() {
+        if !worker.connection_mode().uses_grpc_pipeline() {
+            continue;
+        }
+        let Some(id) = workers.get_id_by_url(worker.url()) else {
             continue;
         };
-        let imported = registered_by_no_workflow(app_context, &worker_id);
-        let cards = worker.models();
-        let card = cards.iter().find(|card| card.id == existing.name);
-        let card_path = card.and_then(|card| card.tokenizer_path.as_deref());
-        let fallback = (imported && card.is_some()).then_some(existing.name.as_str());
-        let labels = &worker.metadata().spec.labels;
-        let Some(source) = tokenizer_source(card_path, labels, router_tok, router_model, fallback)
-        else {
-            continue;
-        };
-        let card_template = card.and_then(|card| card.chat_template.as_deref());
-        let alt_tpl = card_template.filter(|_| imported).and(router_template);
-        let expected = card_template.or(router_template);
-        let has_tpl = |tpl| tpl == expected || alt_tpl.is_some_and(|r| tpl == Some(r));
-        if source == existing.source && has_tpl(existing_template.as_deref()) {
+        if registered_by_no_workflow(ctx, &id) {
             return false;
         }
-        replacement_named |= incoming.is_none_or(|(src, tpl)| source == src && has_tpl(tpl));
+        let cards = worker.models();
+        let card = cards.iter().find(|c| c.id == cur.name);
+        let card_path = card.and_then(|c| c.tokenizer_path.as_deref());
+        let labels = &worker.metadata().spec.labels;
+        let Some(source) = tokenizer_source(card_path, labels, rtok, rmod, None) else {
+            continue;
+        };
+        let tpl = card.and_then(|c| c.chat_template.as_deref()).or(rtpl);
+        let pair = (source, tpl);
+        if pair == cur_pair {
+            return false;
+        }
+        replacement_named |= pair == incoming;
     }
     replacement_named
 }

@@ -744,6 +744,35 @@ async fn replacement_spares_operator_startup_and_coexisting_worker_entries() {
     assert_eq!(app.tokenizer_registry.get_by_name("m").unwrap().id, op_id);
     assert!(!app.worker_loaded_tokenizers.contains(&worker_id));
 
+    // Imported (mesh) worker serving the model: leaves replacement out of scope (main's behavior).
+    let workers = WorkerRegistry::new();
+    let mut mesh_spec = openai_protocol::worker::WorkerSpec::new("grpc://mesh:1");
+    mesh_spec.connection_mode = ConnectionMode::Grpc;
+    mesh_spec.models = openai_protocol::worker::WorkerModels::Single(Box::new(ModelCard::new("m")));
+    mesh_spec
+        .labels
+        .insert("tokenizer_path".to_owned(), source_b.to_owned());
+    workers.on_remote_worker_state(&smg_worker::registry::RemoteWorkerState {
+        worker_id: "mesh-1".to_owned(),
+        model_id: "m".to_owned(),
+        url: mesh_spec.url.clone(),
+        health: true,
+        version: 1,
+        spec: serde_json::to_vec(&mesh_spec).unwrap(),
+    });
+    let app_mesh = app_context(workers);
+    let (mesh_old, _) = run_worker_step(&app_mesh, source_a, None, true)
+        .await
+        .unwrap();
+    let (mesh_new, _) = run_worker_step(&app_mesh, source_b, None, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        app_mesh.tokenizer_registry.get_by_name("m").unwrap().id,
+        mesh_old
+    );
+    assert!(!app_mesh.worker_loaded_tokenizers.contains(&mesh_new));
+
     // UnpublishedGuard cleans up an unpublished ID and spares a published one.
     let cfg = Arc::new(MultimodalModelConfig::new(
         serde_json::json!({"model_type": "test"}),
@@ -753,11 +782,17 @@ async fn replacement_spares_operator_startup_and_coexisting_worker_entries() {
     app.multimodal_config_registry
         .insert("unpub".to_owned(), Arc::clone(&cfg));
     app.worker_loaded_tokenizers.insert("unpub".to_owned());
+    app.multimodal_config_registry
+        .insert("putback".to_owned(), Arc::clone(&cfg));
+    app.worker_loaded_tokenizers.insert("putback".to_owned());
     app.multimodal_config_registry.insert(op_id.clone(), cfg);
-    drop(UnpublishedGuard(&app, "unpub"));
-    drop(UnpublishedGuard(&app, &op_id));
+    drop(UnpublishedGuard(&app, "unpub", true));
+    drop(UnpublishedGuard(&app, "putback", false));
+    drop(UnpublishedGuard(&app, &op_id, true));
     assert!(app.multimodal_config_registry.get("unpub").is_none());
     assert!(!app.worker_loaded_tokenizers.contains("unpub"));
+    assert!(app.multimodal_config_registry.get("putback").is_some());
+    assert!(app.worker_loaded_tokenizers.contains("putback"));
     assert!(app.multimodal_config_registry.get(&op_id).is_some());
 }
 

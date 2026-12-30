@@ -227,12 +227,7 @@ async fn load_tokenizer_of_import(
     // where the file stands here too; where not, this node's template is first.
     let cards = worker.models();
     for model_id in worker_model_ids(worker) {
-        let keep = |e| !super::tokenizer_registration::should_replace(context, &e, None);
-        if context
-            .tokenizer_registry
-            .get_by_name(&model_id)
-            .is_some_and(keep)
-        {
+        if context.tokenizer_registry.contains(&model_id) {
             continue;
         }
         let card = cards.iter().find(|c| c.id == model_id);
