@@ -661,7 +661,20 @@ async fn session(
                     if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
                         break Some(status);
                     }
-                    answers.alone(term, gateways).await;
+                    // The count goes alone only where no other frame is due: one that is states it.
+                    let last = answers.seq;
+                    let turns = turns.as_deref();
+                    if !tell_listed(shared, turns, || seat.replaced(), term, answers).await {
+                        break Some(replaced());
+                    }
+                    if shared.generations.generation() != pushed {
+                        pushed = push(shared, term, pushed, answers).await;
+                    }
+                    // Sizes this session was not told have a wake that it has yet to take.
+                    let sizes_due = newer(resized.borrow().epoch, sizes_told);
+                    if answers.seq == last && !sizes_due {
+                        answers.alone(term, gateways).await;
+                    }
                 }
             }
             moved = resized.changed(), if counting => {
@@ -691,10 +704,10 @@ async fn session(
                 }
                 // The seat is asked again under the list's lock: a newer session may have taken the
                 // seat since the question above.
-                if !tell_turns(turns.as_deref(), || seat.replaced(), term, answers).await {
+                let turns = turns.as_deref();
+                if !tell_listed(shared, turns, || seat.replaced(), term, answers).await {
                     break Some(replaced());
                 }
-                tell_named(shared, turns.as_deref(), term, answers).await;
             }
             () = seat.superseded() => break Some(replaced()),
         }
@@ -799,6 +812,22 @@ async fn tell_named(shared: &Shared, turns: Option<&Turned>, term: u64, answers:
         answers.frame(term, frame).await;
     }
     shared.named_sent(sent);
+}
+
+/// Tells the turns, then the named leases. `false` if a newer session took the seat, also while the
+/// turns waited for room on the stream: what is listed is then that session's to tell.
+async fn tell_listed(
+    shared: &Shared,
+    turns: Option<&Turned>,
+    replaced: impl Fn() -> bool,
+    term: u64,
+    answers: &mut Answers,
+) -> bool {
+    if !tell_turns(turns, &replaced, term, answers).await || handed_on(turns, replaced()) {
+        return false;
+    }
+    tell_named(shared, turns, term, answers).await;
+    true
 }
 
 /// `None` while the fence shows `term`.
