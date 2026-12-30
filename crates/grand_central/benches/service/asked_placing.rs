@@ -47,7 +47,6 @@ use smg_grand_central::{
     tracking::{Outcome, PlacementSide, TransportClass},
 };
 
-/// A zero wait sends no ask, so the first poll must be ready.
 fn at_once<T>(future: impl Future<Output = T>) -> T {
     let mut context = Context::from_waker(Waker::noop());
     match pin!(future).poll(&mut context) {
@@ -89,7 +88,6 @@ fn main() {
             "--requests" => requests = number().expect("a count of requests"),
             "--workers" => workers = number().expect("a count of workers"),
             "--session" => session = args.next().expect("stands, counted, ended or none"),
-            // What `cargo bench` hands every target.
             _ => {}
         }
     }

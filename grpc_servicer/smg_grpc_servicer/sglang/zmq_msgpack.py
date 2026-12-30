@@ -40,9 +40,11 @@ scheduler ranks are started by :mod:`smg_grpc_servicer.sglang.headless`.
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import math
+import operator
 import os
 import socket
 import struct
@@ -50,6 +52,7 @@ import time
 from array import array
 from collections import deque
 from collections.abc import Callable, Mapping
+from functools import reduce
 from typing import TYPE_CHECKING, Any
 
 import msgspec
@@ -558,11 +561,6 @@ class _RequestDecoder:
 
     def __init__(self) -> None:
         import torch
-        from sglang.srt.managers.io_struct import (
-            EncoderDispatchErrorReq,
-            TokenizedEmbeddingReqInput,
-            TokenizedGenerateReqInput,
-        )
         from sglang.srt.utils.msgpack_utils import dec_hook, ext_hook
 
         self._torch = torch
@@ -570,7 +568,7 @@ class _RequestDecoder:
         self._engine_ext_hook = ext_hook
         self._frames: list = []
         self._decoder = msgspec.msgpack.Decoder(
-            TokenizedGenerateReqInput | TokenizedEmbeddingReqInput | EncoderDispatchErrorReq,
+            reduce(operator.or_, _add_structs()),
             dec_hook=self._dec_hook,
             ext_hook=self._ext_hook,
         )
@@ -1287,7 +1285,7 @@ def scheduler_kv_events_config(
     if kv_wrapper is not None and not getattr(kv_wrapper, "enable_kv_cache_events", True):
         return None
 
-    raw = getattr(scheduler.server_args, "kv_events_config", None)
+    raw = getattr(resolved_server_args(scheduler.server_args), "kv_events_config", None)
     if not raw:
         return None
     try:
@@ -1513,18 +1511,24 @@ def _parallel_rank(state: Any, name: str) -> int | None:
     return int(rank) if rank is not None else None
 
 
+def _add_structs() -> tuple[type, ...]:
+    """The release's structs an ``ADD`` decodes into: the two requests, then
+    the encode-dispatch failure notice on a release that has it (0.5.20 and
+    later). The Rust servicer sends no media for the encoders to a scheduler
+    that does not declare the notice, so none arrives on 0.5.19."""
+    io_struct = importlib.import_module("sglang.srt.managers.io_struct")
+    requests = (io_struct.TokenizedGenerateReqInput, io_struct.TokenizedEmbeddingReqInput)
+    notice = getattr(io_struct, "EncoderDispatchErrorReq", None)
+    return requests if notice is None else (*requests, notice)
+
+
 def request_layouts() -> dict[str, list[str]]:
-    """The field order of the structs an ``ADD`` decodes into (the two
-    requests and the encode-dispatch failure notice), of the sampling params
+    """The field order of the structs an ``ADD`` decodes into (see
+    :func:`_add_structs`), of the sampling params
     nested in them and of the multimodal payload's two structs (the processor
     output in the ``mm_inputs`` slot and its items), from the running
     release's own classes (``__struct_fields__``: declaration order, base
     classes first, the tag not counted), by class name."""
-    from sglang.srt.managers.io_struct import (
-        EncoderDispatchErrorReq,
-        TokenizedEmbeddingReqInput,
-        TokenizedGenerateReqInput,
-    )
     from sglang.srt.sampling.sampling_params import SamplingParams
 
     from smg_grpc_servicer.sglang.compat import get_multimodal_types
@@ -1534,9 +1538,7 @@ def request_layouts() -> dict[str, list[str]]:
     return {
         cls.__name__: list(cls.__struct_fields__)
         for cls in (
-            TokenizedGenerateReqInput,
-            TokenizedEmbeddingReqInput,
-            EncoderDispatchErrorReq,
+            *_add_structs(),
             SamplingParams,
             MultimodalProcessorOutput,
             MultimodalDataItem,

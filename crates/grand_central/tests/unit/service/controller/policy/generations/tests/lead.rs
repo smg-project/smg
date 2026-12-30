@@ -1,5 +1,3 @@
-//! A shared lease fences source writes. Replication can still write while the replica follows.
-
 use std::{
     cell::{Cell, RefCell},
     sync::Arc,
@@ -24,7 +22,6 @@ use crate::{
     store::MemoryStore,
 };
 
-/// Without leadership at entry, the source skips validation and counting whatever the watch saw.
 #[test]
 fn under_a_shared_lease_the_source_writes_while_its_replica_leads() {
     let mut elector = election();
@@ -51,7 +48,6 @@ fn under_a_shared_lease_the_source_writes_while_its_replica_leads() {
     assert!(alone.source_writes());
 }
 
-/// Recheck the fence after validation, as a decision does before handing over its answer.
 #[test]
 fn a_lead_that_ends_under_a_documents_pass_applies_nothing() {
     thread_local! {
@@ -83,13 +79,10 @@ fn a_lead_that_ends_under_a_documents_pass_applies_nothing() {
 }
 
 enum Locked {
-    /// The entry has passed both fence checks at the door before it waits for the held bytes.
     Held,
-    /// A membership write can hold the store's last lock.
     Loads,
 }
 
-/// The store must recheck the fence once it holds all the locks needed for publication.
 fn a_fence_closes_behind(locked: Locked) {
     let deadline = Duration::from_millis(800);
     let mut elector = election_under(deadline);
@@ -123,7 +116,6 @@ fn a_fence_that_closes_while_the_store_waits_for_its_last_lock_publishes_nothing
     a_fence_closes_behind(Locked::Loads);
 }
 
-/// The post-validation fence check also covers an unchanged document.
 #[test]
 fn the_standing_document_passed_under_a_lead_that_ends_waits() {
     thread_local! {
@@ -156,7 +148,6 @@ fn the_standing_document_passed_under_a_lead_that_ends_waits() {
     assert_eq!(door.apply_counts(), applied(1, 0));
 }
 
-/// The source takes its lead before reading and must read again if the term changes.
 #[test]
 fn bytes_read_under_one_term_are_not_applied_under_the_next() {
     thread_local! {

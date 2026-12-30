@@ -1,11 +1,3 @@
-//! Gate-sized churn: a few hundred thousand events of block-LRU churn with decode tails, at the
-//! index's own speed, checked against the reference indexer and held to the content's shape.
-//!
-//! The churn bench (`benches/churn.rs`) runs the same generator for the series; this is the part
-//! of it that fails a gate: exactness under churn always, and the bound on runs live that keeps
-//! fragmentation from coming back silently where a divergence inside a run hangs a child off the
-//! offset and leaves the run whole.
-
 use kv_index::{
     churn::{Churn, ChurnConfig, FreeOrder},
     ReferenceIndexer, ShardedChainIndex,
@@ -35,7 +27,6 @@ fn requests() -> u64 {
         .unwrap_or(30_000)
 }
 
-/// Every lookup during and after the churn agrees with the reference, under one shard and two.
 #[test]
 fn churn_with_decode_tails_and_restarts_is_exact() {
     for shards in [1usize, 2] {
@@ -70,9 +61,7 @@ fn churn_with_decode_tails_and_restarts_is_exact() {
 }
 
 /// Runs live stay within a small multiple of the content's shape: one run per chain and per
-/// divergence point, plus the live private decode tails, each a run of its own. Before a
-/// divergence inside a run stopped splitting it, every prompt end left a boundary behind and the
-/// count ran away with the requests; this keeps that from coming back.
+/// divergence point, plus each live private decode tail.
 #[test]
 fn runs_live_stay_within_the_content_shape() {
     let index = ShardedChainIndex::new(1, 64);

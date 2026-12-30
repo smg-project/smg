@@ -25,8 +25,6 @@ use crate::{
 
 const GENERATION: u64 = 7;
 
-/// A holder of worker objects over a store of its own, and the reports
-/// the load monitor holds of its workers.
 struct Fleet {
     objects: Objects<Members>,
     store: MemoryStore,
@@ -42,8 +40,6 @@ impl Fleet {
         }
     }
 
-    /// A worker at `url` that serves `model` in `zone`, as its
-    /// registration leaves it: not ready.
     fn registered(
         &self,
         url: &str,
@@ -66,8 +62,6 @@ impl Fleet {
         (id, object.expect("an object"))
     }
 
-    /// A ready worker at `url` whose registration states `models` as they
-    /// are given: none, or one twice.
     fn stating(&self, url: &str, models: &[&str]) {
         let facts = WorkerFacts {
             key: url.to_owned(),
@@ -83,15 +77,12 @@ impl Fleet {
         self.objects.connect_row(&self.store, id, 1);
     }
 
-    /// The same worker, ready: a new row stands at its first revision.
     fn ready(&self, url: &str, model: &str, zone: Option<&str>) -> Arc<dyn Worker> {
         let (id, object) = self.registered(url, model, zone);
         self.objects.connect_row(&self.store, id, 1);
         object
     }
 
-    /// The report of the worker at `url`: its queue, its running requests
-    /// and its window, as sampled at `sampled_at`.
     fn reports(
         &mut self,
         url: &str,
@@ -112,7 +103,6 @@ impl Fleet {
         self.reports.push((url.to_owned(), report));
     }
 
-    /// One tick's frames of `models` at `now`.
     fn read(&self, models: &[&str], now: Instant) -> Vec<proto::Regime> {
         let loads = LoadSnapshot::from_loads_for_test(self.reports.clone());
         let mut models: Vec<String> = models.iter().map(|model| (*model).to_owned()).collect();
@@ -121,18 +111,14 @@ impl Fleet {
     }
 }
 
-/// Writes the overload verdict on `worker`, as the load monitor does: by
-/// the object's own call, which publishes the state a decision reads.
 fn overloaded(worker: &Arc<dyn Worker>) {
     assert!(worker.set_overloaded(true), "the verdict is new");
 }
 
-/// Writes a liveness veto on `worker`, as the load monitor does.
 fn stalled(worker: &Arc<dyn Worker>, reason: StallReason) {
     assert!(worker.set_stall(Some(reason)), "the veto is new");
 }
 
-/// A frame's model, zone, word and count of counted workers.
 fn said(frame: &proto::Regime) -> (&str, &str, Word, u32) {
     let word = Word::try_from(frame.regime).expect("a word of the contract");
     (
@@ -143,10 +129,6 @@ fn said(frame: &proto::Regime) -> (&str, &str, Word, u32) {
     )
 }
 
-/// The word counts the overload verdicts over a pair's counted workers:
-/// none refused, some, every one. A pair whose one worker is not ready
-/// counts none, and reads saturated too. The frames come by model, and
-/// each states the generation.
 #[test]
 fn a_pairs_word_counts_the_overload_verdicts_over_its_counted_workers() {
     let fleet = Fleet::new();
@@ -174,10 +156,6 @@ fn a_pairs_word_counts_the_overload_verdicts_over_its_counted_workers() {
     assert!(frames.iter().all(|frame| frame.generation == GENERATION));
 }
 
-/// A model the request names always answers: one that holds no worker is
-/// one frame of no zone, every number zero, saturated. A request that
-/// names no model is told of the models that hold a worker, and a request
-/// that names one is told of no other.
 #[test]
 fn a_named_model_that_holds_no_worker_is_one_frame_of_no_zone() {
     let fleet = Fleet::new();
@@ -212,8 +190,6 @@ fn a_named_model_that_holds_no_worker_is_one_frame_of_no_zone() {
     );
 }
 
-/// A worker that states a model id twice is one member of its pair: it is
-/// counted once, and its report is summed once.
 #[test]
 fn a_worker_that_states_a_model_twice_is_one_member_of_its_pair() {
     let mut fleet = Fleet::new();
@@ -229,9 +205,6 @@ fn a_worker_that_states_a_model_twice_is_one_member_of_its_pair() {
     assert_eq!((frame.queued, frame.headroom), (5, 0.75));
 }
 
-/// A worker that names no model is told under the id the registry lists it
-/// by: `unknown` where it carries no `model_id` label. Asked by that id,
-/// the pair answers with its worker.
 #[test]
 fn a_worker_that_names_no_model_is_told_under_the_registrys_id_of_it() {
     let mut fleet = Fleet::new();
@@ -249,9 +222,6 @@ fn a_worker_that_names_no_model_is_told_under_the_registrys_id_of_it() {
     }
 }
 
-/// A worker with no report yet is counted, stands free of the veto and
-/// adds to no sum of the reports. Its requests in flight are the
-/// controller's own count, and are summed whatever the reports say.
 #[test]
 fn a_worker_with_no_report_is_counted_and_adds_to_no_sum_of_the_reports() {
     let mut fleet = Fleet::new();
@@ -261,12 +231,13 @@ fn a_worker_with_no_report_is_counted_and_adds_to_no_sum_of_the_reports() {
     reported.increment_load();
     silent.increment_load();
     silent.increment_load();
-    fleet.reports("http://reported:1", (3, 2, 8), now);
+    fleet.reports("http://reported:1", (3, 2, 4), now);
     let report = &mut fleet.reports[0].1;
     report.dp_rank_count = 2;
     report.loads[0].sampled_at = Some(now - Duration::from_millis(1_500));
     report.loads.push(SchedulerLoadSnapshot {
         dp_rank: 1,
+        max_running_requests: 4,
         sampled_at: Some(now),
         ..Default::default()
     });
@@ -282,10 +253,6 @@ fn a_worker_with_no_report_is_counted_and_adds_to_no_sum_of_the_reports() {
     assert!((frame.headroom - 0.75).abs() < f32::EPSILON, "{frame:?}");
 }
 
-/// The headroom is zero where no counted worker's report states a window:
-/// capacity unknown. The word reads no window, and stands as it was. The
-/// median of an even count of reports is the lower of the two in the
-/// middle, and a sum stops at its field's width.
 #[test]
 fn a_pair_whose_reports_state_no_window_reads_no_headroom() {
     let mut fleet = Fleet::new();
@@ -310,9 +277,6 @@ fn a_pair_whose_reports_state_no_window_reads_no_headroom() {
     assert_eq!(frame.queued, u32::MAX);
 }
 
-/// One model in two zones and in none is three frames, by zone. A window
-/// that is full leaves no free place, and one that is over its count
-/// leaves none either.
 #[test]
 fn one_model_in_two_zones_is_a_frame_a_zone_in_order() {
     let mut fleet = Fleet::new();
@@ -349,10 +313,6 @@ fn one_model_in_two_zones_is_a_frame_a_zone_in_order() {
     );
 }
 
-/// A draining worker and one under a liveness veto are not counted: the
-/// word, the count and every sum are of the workers a decision may take
-/// before the overload veto. Their pair stands, so a zone whose every
-/// worker is left out reads saturated with no worker.
 #[test]
 fn a_draining_worker_and_one_under_a_liveness_veto_are_left_out() {
     let mut fleet = Fleet::new();
@@ -392,7 +352,6 @@ fn a_draining_worker_and_one_under_a_liveness_veto_are_left_out() {
         sums,
         [(5, 1, 0.75_f32.to_bits()), (0, 0, 0.0_f32.to_bits())]
     );
-    // The one counted worker refused: every counted worker is.
     overloaded(&kept);
     let frames = fleet.read(&["m"], now);
     assert_eq!(
@@ -401,11 +360,6 @@ fn a_draining_worker_and_one_under_a_liveness_veto_are_left_out() {
     );
 }
 
-/// The interval's three answers. None asked is the load monitor's, one
-/// second at the least: a monitor that polls every 250 milliseconds tells
-/// its streams every second, and one that polls every 2.9 seconds tells
-/// them every 2.9, no faster than its reports come. A shorter one is
-/// raised to it; one over a minute is refused by the field's name.
 #[test]
 fn the_interval_is_the_monitors_at_the_shortest_and_a_minute_at_the_longest() {
     assert_eq!(least(Duration::ZERO), Duration::from_secs(1));
@@ -440,8 +394,6 @@ fn the_interval_is_the_monitors_at_the_shortest_and_a_minute_at_the_longest() {
     );
 }
 
-/// The models are held to a watch's bounds, and a model is named once.
-/// Each refusal names the field. The list a stream keeps is in order.
 #[test]
 fn the_models_are_held_to_a_watchs_bounds_and_named_once() {
     let naming = |models: Vec<String>| {
@@ -478,9 +430,6 @@ fn the_models_are_held_to_a_watchs_bounds_and_named_once() {
     assert_eq!(most.len(), 128);
 }
 
-/// A principal holds four streams and a fifth is refused by name. A seat
-/// given back is taken again. The table holds the principals it was built
-/// for, and a principal whose last seat went back leaves no row.
 #[test]
 fn a_principal_holds_four_streams_and_the_table_its_principals() {
     let seats = Seats::new(2);

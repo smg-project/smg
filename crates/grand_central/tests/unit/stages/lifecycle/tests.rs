@@ -7,8 +7,6 @@ use crate::{
     tracking::lease::EventKind,
 };
 
-/// A stage that counts what reached it, to prove the box forwards every
-/// hook and a stateless stage needs none.
 #[derive(Default)]
 struct Counting(AtomicUsize);
 
@@ -30,7 +28,6 @@ struct Stateless;
 
 impl Lifecycle for Stateless {}
 
-/// A stage whose state the calls keep.
 struct Kept;
 
 impl Lifecycle for Kept {
@@ -47,12 +44,6 @@ fn a_boxed_stage_says_what_its_stage_says_of_the_calls() {
     assert!(!Lifecycle::needs_lifecycle(&stateless));
 }
 
-/// A stage that declares no need takes no word unless it names one,
-/// and a box says what its stage says. The two answers part: a stage
-/// that takes a release only to drop state early needs no call, and
-/// takes the word. A stage that needs the calls and names no word takes
-/// every word on a lease. A release is a word on a lease, and a signal
-/// is none.
 #[test]
 fn a_stage_takes_the_words_it_names_and_no_other() {
     use EventKind::{Completed, Dispatched, Issued, Released};
@@ -75,12 +66,6 @@ fn a_stage_takes_the_words_it_names_and_no_other() {
     );
 }
 
-/// The stock policies by the words their documents take. A rotation, a
-/// draw and a pass-through take none: a request under them is owed no
-/// word. A pick of two and least load take the dispatch, which moves
-/// their count of sends, and a bucket the issue beside it. No stock
-/// stage takes an end. The session table of `manual` takes a release:
-/// a commit that refused every target takes back its decision's claim.
 #[test]
 fn the_stock_documents_name_the_words_they_take() {
     let hears = |name: &str| {

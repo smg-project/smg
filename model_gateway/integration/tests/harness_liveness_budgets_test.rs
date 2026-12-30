@@ -1,8 +1,5 @@
-//! Building an application context applies the liveness budgets its
-//! configuration carries, for the test harness as for the server: a context
-//! built with non-default stall, wedge, stale and warm-up budgets runs under
-//! them. One test in its own binary, as the budgets are process-wide and the
-//! first context built sets them.
+//! The budgets are process-wide and the first context built sets them, so this test is alone in its
+//! binary.
 
 use std::time::Duration;
 

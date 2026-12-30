@@ -1,6 +1,5 @@
-//! Immutable adapters preloaded at startup. Public names and internal IDs
-//! resolve to the exact ID the scheduler loaded; unknown selections fail
-//! before dispatch instead of reaching its adapter lookup.
+//! Adapters preloaded at startup; unknown selections fail before dispatch instead of reaching the
+//! scheduler's adapter lookup.
 
 use std::collections::HashMap;
 

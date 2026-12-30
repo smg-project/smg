@@ -1,7 +1,8 @@
 //! Loopback decision costs for a gateway on the controller host. Each row has a session and
 //! warm `Decide` streams, each with its own client thread and connection.
 //!
-//! `DECIDE_STREAM_COUNT=<mode>:<members>:<decisions>` runs one allocator count cell
+//! `--count <mode> --members <n> --decisions <n>`, or the same three as
+//! `DECIDE_STREAM_COUNT=<mode>:<members>:<decisions>`, runs one allocator count cell
 //! (see `Road` and `count`). With `READS_LOADS` false, the wire rows below are skipped.
 //! `DECIDE_STREAM_ROWS` selects one of these `policy_decide_stream` measurements.
 //!
@@ -53,9 +54,7 @@ use clients::{ask, current_thread, offer, session, Ends, Tally, REPORTS};
 use served::{serve, HELD};
 use threads::{controller_spent, cpu_ticks, rss_mib, Cores, Counters, Spent, GIVEN};
 
-/// Deciders allocate lists that streams free, so rates depend on the allocator.
-/// Where enabled, `shipped::stands` enforces the binary's settings and allocator.
-/// Apple uses allocator defaults without a background thread. Its rows aren't representative.
+/// Apple uses allocator defaults without a background thread, so its rows aren't representative.
 #[cfg(all(
     not(target_env = "msvc"),
     not(target_env = "musl"),
@@ -103,10 +102,7 @@ const READS_LOADS: bool = false;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fleet {
-    /// Every model shares the members. With the intended bands at 8 and 64 members,
-    /// deciders book on the same least-loaded member.
     Shared,
-    /// Each model has its own fleet of `members` workers, isolating bookings by decider.
     Own,
 }
 
@@ -124,38 +120,19 @@ fn each(count: u64, decisions: u64) -> String {
     format!("{}.{:02}", hundredths / 100, hundredths % 100)
 }
 
-/// Count modes use `members` workers per role. Wire rows use `Single`.
-/// Lease descriptions assume a build that issues leases. Only `Call` requires one
-/// to ask for decode. See `clients::Ends::over` for how limits settle.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Road {
     Single,
-    /// Enter at prefill. One answer names both workers under two leases with one ID.
     Pair,
-    /// Like [`Self::Pair`], but the answer names the decode and issues only prefill.
-    /// End the lease without dispatch or a decode call.
     Later,
-    /// Subtract [`Self::Later`] to isolate prefill dispatch at the store and the decode
-    /// exchange under the pair's lease. Both exchanges together count as one decision.
     Call,
-    /// Score token block hashes by overlap with the controller's tree of sent prefixes.
     Hashed,
-    /// Like [`Self::Hashed`] with 64-byte text windows.
     HashedText,
-    /// Charge body tokens at admission and reconcile against worker counts on completion.
     Limited,
-    /// Charge the pair at prefill under [`Self::Limited`]. Decode reconciles the charge.
     PairLimited,
-    /// Enter at encode with one item, using least load on all sides as in `encode_least_load`.
-    /// The answer names the item's encoder alongside the pair and leases of [`Self::Pair`].
     Encode,
-    /// Charge [`Self::Encode`] like [`Self::PairLimited`].
     EncodeLimited,
-    /// Like [`Self::Hashed`] with a per-worker load limit counting tokens from dispatch
-    /// until successful completion.
     SentTokens,
-    /// Like [`Self::SentTokens`], counting prompt tokens minus what the worker holds per
-    /// the lease's pick record. Subtract the baseline to isolate this cost from filing to end.
     SentUncached,
 }
 
@@ -208,15 +185,11 @@ struct Shape {
     fleet: Fleet,
     streams: u32,
     in_flight: u32,
-    /// The controller's runtime threads.
     threads: usize,
-    /// Decisions per second per stream. Zero selects fixed concurrency (`in_flight`).
     offered: u64,
-    /// Warmup and measured decisions per stream.
     warm: u64,
     measured: u64,
     counted: bool,
-    /// Gateway rows report via the session. Others handle any lease at the store (see `Ends`).
     frames: bool,
     pinned: bool,
     cycles: bool,
@@ -227,24 +200,17 @@ fn model(index: u32) -> String {
     format!("model-{index}")
 }
 
-/// What a wire row measured, over all its streams.
 struct Row {
-    /// Every measured round trip, sorted.
     nanos: Vec<u64>,
     busy: u64,
     per_second: u64,
-    /// Process CPU includes both clients and controller.
     cpu_millis_per_million: Option<u64>,
-    /// The process's user and system ticks over the row.
     ticks: Option<(u64, u64)>,
-    /// Thread classes include deciders, controller runtime and gateway (clients plus session).
     deciders: Option<Spent>,
     runtime: Option<Spent>,
     gateway: Option<Spent>,
     cores: Option<String>,
-    /// Decider user-space cycles and instructions.
     counted: Option<(u64, u64)>,
-    /// The row's decisions, warm and measured, over all its streams.
     decisions: u64,
     rss_mib: Option<u64>,
     calls: u64,
@@ -253,7 +219,6 @@ struct Row {
     overtaken: u64,
     ties: [u64; 4],
     short: u64,
-    /// The leases the streams' measured picks carried.
     leases: u64,
     frames: u64,
 }
@@ -355,8 +320,6 @@ fn wire(shape: Shape) -> Row {
         leases: 0,
         frames,
     };
-    // Use the earliest measured receipt through the last stream's finish. Summing
-    // individual rates hides idle time when streams finish at different times.
     let opened = tallies.iter().map(|tally| tally.opened).min();
     let closed = tallies.iter().map(|tally| tally.closed).max();
     let shared = opened
@@ -380,21 +343,17 @@ fn wire(shape: Shape) -> Row {
         row.leases += tally.leases;
         row.nanos.extend(tally.nanos);
     }
-    // Mixing leased and unleased picks would represent neither build.
     let picks: u64 = row.ties.iter().sum();
     assert!(
         row.leases == 0 || row.leases == picks,
         "{} of the row's {picks} measured picks carried a lease",
         row.leases
     );
-    // Multiple tie patterns mean the pool moved. Leases or dispatch credits could
-    // then make builds measure different pools.
     assert!(
         row.ties.iter().filter(|count| **count > 0).count() <= 1,
         "the row's pool moved: its decisions' three best rows scored {}",
         ties(row.ties)
     );
-    // A missing trace looks like no tie. Fleets under three members lack a third score.
     assert!(
         row.short == 0 || shape.members < 3,
         "{} of the row's {picks} measured picks traced under three rows",
@@ -410,7 +369,6 @@ impl Row {
     }
 }
 
-/// Run the one-decider baseline before each fleet size's eight-decider comparisons.
 const RATE: [(u32, usize, Fleet); 7] = [
     (8, 1, Fleet::Shared),
     (64, 1, Fleet::Shared),
@@ -427,9 +385,8 @@ const TOLD: [(u32, usize, Fleet); 3] = [
 ];
 
 impl Shape {
-    /// Use as many streams and runtime threads as deciders in the eight-decider rows.
-    /// Read their rate as decider throughput only above the one-decider baseline.
-    /// Otherwise it measures the feed.
+    /// Read the eight-decider rate as decider throughput only when it is above the one-decider
+    /// baseline.
     fn bar(
         members: u32,
         deciders: usize,
@@ -459,20 +416,15 @@ impl Shape {
     }
 }
 
-/// Rate or gateway passes, each with a fresh controller.
 struct Cell {
-    /// Lower median rate among clean passes, or among all passes if none are clean.
     middle: Row,
-    /// Number of clean passes. The rate range uses the same selection as `middle`.
     clean: usize,
     least: u64,
     most: u64,
-    /// User cycles and instructions per decision from the separate one-decider pass.
     counted: Option<(u64, u64)>,
 }
 
-/// Count one decider in a separate pass. Counters cost time at each context
-/// switch, so exclude that pass from rates.
+/// Counters cost time at each context switch, so the counted pass is kept out of the rates.
 fn cell(shape: Shape, passes: usize) -> Cell {
     let mut rows: Vec<Row> = (0..passes.max(1)).map(|_| wire(shape)).collect();
     let clean = rows.iter().filter(|row| row.clean()).count();
@@ -506,7 +458,6 @@ fn cell(shape: Shape, passes: usize) -> Cell {
     }
 }
 
-/// Nearest-rank latency in microseconds to one decimal place.
 fn percentile(sorted: &[u64], numerator: usize, denominator: usize) -> String {
     let rank = (sorted.len() * numerator).div_ceil(denominator);
     micros(sorted.get(rank.saturating_sub(1)).copied().unwrap_or(0))
@@ -529,18 +480,19 @@ fn ties(counts: [u64; 4]) -> String {
     format!("{apart}/{one_then_two}/{two_then_one}/{alike}")
 }
 
-/// Count allocator calls process-wide, including the client. One request at a time
-/// keeps wakeups comparable across fleet sizes. For instructions, divide the difference
-/// in `perf stat -e instructions:u` counts by the difference in decisions across two
-/// run lengths. Single-run totals can vary by millions of instructions.
-fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
-    let mut parts = cell.split(':');
-    let mode = parts.next().unwrap_or_default();
-    let mut number = || parts.next().and_then(|part| part.parse::<u64>().ok());
-    let (Some(members), Some(decisions)) = (number(), number()) else {
-        return writeln!(out, "DECIDE_STREAM_COUNT is <mode>:<members>:<decisions>");
-    };
-    let road = match mode {
+const COUNT_CELL: &str = "a count cell is --count <mode> --members <n> --decisions <n>, or \
+     DECIDE_STREAM_COUNT=<mode>:<members>:<decisions>, of one decision or more";
+
+const COUNT_MODES: &str = "a count row's mode is stream, pair, later, call, hashed, hashed-text, \
+     limited, pair-limited, encode, encode-limited, sent-tokens or sent-uncached";
+
+fn count(cell: CountCell, out: &mut impl Write) -> io::Result<()> {
+    let CountCell {
+        mode,
+        members,
+        decisions,
+    } = cell;
+    let road = match mode.as_str() {
         "stream" => Road::Single,
         "pair" => Road::Pair,
         "later" => Road::Later,
@@ -553,16 +505,10 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
         "encode-limited" => Road::EncodeLimited,
         "sent-tokens" => Road::SentTokens,
         "sent-uncached" => Road::SentUncached,
-        _ => {
-            return writeln!(
-                out,
-                "a count row's mode is stream, pair, later, call, hashed, hashed-text, limited, \
-                 pair-limited, encode, encode-limited, sent-tokens or sent-uncached"
-            )
-        }
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidInput, COUNT_MODES)),
     };
     let shape = Shape {
-        members: u32::try_from(members).expect("a fleet that fits"),
+        members,
         deciders: 1,
         models: 1,
         fleet: Fleet::Shared,
@@ -579,17 +525,93 @@ fn count(cell: &str, out: &mut impl Write) -> io::Result<()> {
         road,
     };
     let row = wire(shape);
-    let (calls, busy) = (row.calls, row.busy);
+    if row.busy > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} asks were answered busy: a count cell counts decisions alone",
+                row.busy
+            ),
+        ));
+    }
+    let calls = row.calls;
     writeln!(
         out,
-        "policy_decide_stream/count/{mode}/{members} decisions={decisions} allocator_calls={calls} calls_per_decision={}.{:02} busy={busy}",
-        calls / decisions.max(1),
-        calls % decisions.max(1) * 100 / decisions.max(1),
+        "policy_decide_stream/count/{mode}/{members} decisions={decisions} allocator_calls={calls} calls_per_decision={}.{:02} busy=0 allocations_per_decision={:.4}",
+        calls / decisions,
+        calls % decisions * 100 / decisions,
+        calls as f64 / decisions as f64,
     )
 }
 
-/// For eight deciders, compare rate and CPU per decision with one at the same member count.
-/// Thread classes report user+system microseconds and voluntary switches per decision.
+struct CountCell {
+    mode: String,
+    members: u32,
+    decisions: u64,
+}
+
+impl CountCell {
+    fn stated(cell: &str) -> io::Result<Self> {
+        let fields: Vec<&str> = cell.split(':').collect();
+        let [mode, members, decisions] = fields[..] else {
+            return Err(count_cell_refused());
+        };
+        Self::of(mode.to_owned(), members, decisions)
+    }
+
+    fn of(mode: String, members: &str, decisions: &str) -> io::Result<Self> {
+        let members = members.parse().map_err(|_| count_cell_refused())?;
+        let decisions = decisions
+            .parse()
+            .ok()
+            .filter(|&decisions: &u64| decisions > 0);
+        let decisions = decisions.ok_or_else(count_cell_refused)?;
+        Ok(Self {
+            mode,
+            members,
+            decisions,
+        })
+    }
+}
+
+fn count_cell_refused() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, COUNT_CELL)
+}
+
+fn asked() -> io::Result<(bool, Option<CountCell>)> {
+    let (mut bench, mut test) = (false, false);
+    let (mut mode, mut members, mut decisions) = (None, None, None);
+    let mut args = env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let value = match arg.as_str() {
+            "--bench" => {
+                bench = true;
+                continue;
+            }
+            "--test" => {
+                test = true;
+                continue;
+            }
+            "--count" => &mut mode,
+            "--members" => &mut members,
+            "--decisions" => &mut decisions,
+            _ => continue,
+        };
+        *value = Some(args.next().ok_or_else(count_cell_refused)?);
+    }
+    let cell = match (mode, members, decisions) {
+        (None, None, None) => env::var("DECIDE_STREAM_COUNT")
+            .ok()
+            .map(|cell| CountCell::stated(&cell))
+            .transpose()?,
+        (Some(mode), Some(members), Some(decisions)) => {
+            Some(CountCell::of(mode, &members, &decisions)?)
+        }
+        _ => return Err(count_cell_refused()),
+    };
+    Ok((test || !bench, cell))
+}
+
 fn bar(
     out: &mut impl Write,
     kind: &str,
@@ -677,14 +699,13 @@ fn main() -> io::Result<()> {
     // Without a subscriber, transport spans take a log path absent in the binary.
     tracing::subscriber::set_global_default(tracing::subscriber::NoSubscriber::default())
         .expect("no subscriber stands before the bench's");
-    // Cargo passes `--bench` for benchmarks and neither flag when testing all targets.
-    let quick = env::args().any(|arg| arg == "--test") || !env::args().any(|arg| arg == "--bench");
+    let (quick, count_cell) = asked()?;
     if !quick {
         GIVEN.get_or_init(kernel::given);
     }
     let mut out = io::stdout().lock();
-    if let Ok(cell) = env::var("DECIDE_STREAM_COUNT") {
-        return count(&cell, &mut out);
+    if let Some(cell) = count_cell {
+        return count(cell, &mut out);
     }
     let rows = env::var("DECIDE_STREAM_ROWS").unwrap_or_default();
     let (warm, measured) = if quick {
@@ -694,7 +715,6 @@ fn main() -> io::Result<()> {
     };
     let all = rows.is_empty();
     if quick && all {
-        // Exercise short traces and modes absent from wire rows.
         let cells = [
             "stream:1:200",
             "stream:2:200",
@@ -711,7 +731,7 @@ fn main() -> io::Result<()> {
             "sent-uncached:2:200",
         ];
         for cell in cells {
-            count(cell, &mut out)?;
+            count(CountCell::stated(cell)?, &mut out)?;
         }
     }
     if !READS_LOADS {
@@ -763,8 +783,6 @@ fn main() -> io::Result<()> {
         }
     }
     if all || rows == "offered" {
-        // One model puts the full load on one decider. Compare one stream with the
-        // rate rows' four-way split.
         for (offered, streams) in [(45_000, 1), (100_000, 1), (45_000, 4), (100_000, 4)] {
             let row = wire(Shape {
                 members: 64,

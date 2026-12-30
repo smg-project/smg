@@ -706,6 +706,35 @@ def test_server_extras_hand_the_binding_the_engines_processor_kwargs(tmp_path, m
     assert extras["smg_media_processor"]["source"] == "flag"
 
 
+def test_server_extras_count_the_leaders_ranks_only_to_a_binding_that_takes_it(
+    tmp_path, monkeypatch
+):
+    """A multi-node leader tells the binding how many ranks it launched; an
+    older binding, whose constructor has no such keyword, is not told."""
+    from smg_grpc_servicer.vllm import mm_processor
+
+    monkeypatch.setattr(mm_processor, "vllm_default_video_frames", lambda: None)
+    for name in ("PROCESSOR", "MAX_INFLIGHT", "MAX_ITEM_BYTES", "MAX_ITEMS"):
+        monkeypatch.delenv(f"SMG_VLLM_MM_{name}", raising=False)
+    launcher = rust.VllmLauncher()
+    launcher.vllm_config = _engine_config()
+    launcher.multinode_launch = (
+        argparse.Namespace(data_parallel_size_local=2),
+        launcher.vllm_config,
+    )
+
+    class OlderBinding:
+        def __init__(self, *, bind_address): ...
+
+    class Binding:
+        def __init__(self, *, bind_address, data_parallel_size_local=None): ...
+
+    for binding, told in ((OlderBinding, None), (Binding, 2)):
+        _install_fake_servicer(monkeypatch, binding)
+        extras = launcher.server_extras(argparse.Namespace(mm_processor="smg"), str(tmp_path))
+        assert extras.get("data_parallel_size_local") == told, binding
+
+
 def test_model_info_advertises_device_side_normalization():
     assert rust.model_info_from_config(_config())["mm_device_do_normalize"] is False
     config = _config(
@@ -1324,14 +1353,17 @@ def _stub_engine_core_launch(
     recorded["headless_config"] = headless_config
 
     class EngineArgs:
-        disable_log_stats = False
-
         def __init__(self, args):
             self.args = args
+            self.disable_log_stats = getattr(args, "disable_log_stats", False)
 
         def create_engine_config(self, usage_context, headless=False):
             recorded["configs"].append((self.args, usage_context, headless))
-            return headless_config if headless else _config()
+            config = headless_config if headless else _config()
+            config.observability_config = SimpleNamespace(
+                otlp_traces_endpoint=getattr(self.args, "otlp_traces_endpoint", None)
+            )
+            return config
 
     class AsyncEngineArgs:
         @staticmethod
@@ -1407,20 +1439,58 @@ class _ManagerFromVllm035(_FakeManager):
         super().__init__(collect_stats=collect_stats, **kwargs)
 
 
-def test_launch_engine_cores_passes_the_stats_switch_as_collect_stats_on_vllm_035(monkeypatch):
-    """vLLM 0.35 renamed the manager's `log_stats` to `collect_stats`: the
-    launch passes `not disable_log_stats` under the new name, so the cores
-    start. The run_headless test above covers `log_stats` on older vLLM."""
+@pytest.mark.parametrize(
+    "manager, keyword", [(_FakeManager, "log_stats"), (_ManagerFromVllm035, "collect_stats")]
+)
+@pytest.mark.parametrize(
+    "disable_logs, endpoint, collect",
+    [
+        (False, None, True),
+        (True, None, False),
+        (False, "collector:4317", True),
+        (True, "collector:4317", True),
+    ],
+)
+def test_tracing_collects_engine_stats_even_when_logging_is_off(
+    monkeypatch, manager, keyword, disable_logs, endpoint, collect
+):
+    _install_fake_servicer(monkeypatch, lambda *, otlp_traces_endpoint=None: None)
     _stub_engine_core_launch(monkeypatch, _parallel())
-    _install(monkeypatch, "vllm.v1.engine.utils", CoreEngineProcManager=_ManagerFromVllm035)
+    _install(monkeypatch, "vllm.v1.engine.utils", CoreEngineProcManager=manager)
     args = argparse.Namespace(model="org/m", host=None, port=50051)
+    args.disable_log_stats = disable_logs
+    args.otlp_traces_endpoint = endpoint
+    facts = rust.VllmLauncher().facts(args)
     ns = rust.headless_namespace(args, handshake_port=24321, data_parallel_size=2)
 
     rust.launch_engine_cores(ns)
 
     (started,) = _FakeManager.instances
-    assert "log_stats" not in started.kwargs
-    assert started.kwargs["collect_stats"] is True
+    assert started.kwargs[keyword] is collect
+    assert {"collect_stats", "log_stats"}.intersection(started.kwargs) == {keyword}
+    assert facts["log_stats"] is collect
+    assert facts.get("otlp_traces_endpoint") == endpoint
+
+
+@pytest.mark.parametrize("supports_keyword", [False, True])
+def test_launcher_only_passes_thinking_budget_to_a_binding_that_accepts_it(
+    monkeypatch, supports_keyword
+):
+    server = (
+        (lambda *, supports_thinking_token_budget: None) if supports_keyword else (lambda: None)
+    )
+    _install_fake_servicer(monkeypatch, server)
+    _stub_engine_core_launch(monkeypatch, _parallel())
+    facts = rust.VllmLauncher().facts(argparse.Namespace(model="org/m", host=None, port=50051))
+    assert ("supports_thinking_token_budget" in facts) is supports_keyword
+
+
+def test_older_binding_skips_request_tracing_with_a_warning(monkeypatch, caplog):
+    _install_fake_servicer(monkeypatch, lambda *, model_path: None)
+    config = _config()
+    config.observability_config = SimpleNamespace(otlp_traces_endpoint="collector:4317")
+    assert "otlp_traces_endpoint" not in rust.model_info_from_config(config)
+    assert "Upgrade smg" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -1533,6 +1603,7 @@ def test_serve_rust_constructs_the_server_with_keywords_the_binding_takes(monkey
     signature = inspect.signature(servicer.VllmGrpcServer)
     _stub_engine_core_launch(monkeypatch, _parallel())
     _stub_engine_exceptions(monkeypatch)
+    monkeypatch.setattr(FakeServer, "__signature__", signature, raising=False)
     _install_fake_servicer(monkeypatch, FakeServer)
     monkeypatch.setattr(rust, "resolve_tokenizer_dir", lambda *a, **k: str(tmp_path))
     monkeypatch.setattr(rust_lifecycle, "free_port", lambda exclude=(): 24321)
@@ -1547,6 +1618,8 @@ def test_serve_rust_constructs_the_server_with_keywords_the_binding_takes(monkey
     args = argparse.Namespace(
         model_tag="org/m", model="org/m", grpc=True, host=None, port=50051, max_model_len=4096
     )
+    args.disable_log_stats = True
+    args.otlp_traces_endpoint = "collector:4317"
     assert asyncio.run(rust.serve_rust(args)) == 0
 
     kwargs = constructed["kwargs"]
@@ -1575,7 +1648,11 @@ def test_serve_rust_multinode_constructs_the_server_with_keywords_the_binding_ta
     )
     _stub_engine_core_launch(monkeypatch, parallel, is_moe=True)
     _stub_engine_exceptions(monkeypatch)
-    _install_fake_servicer(monkeypatch, FakeServer)
+
+    class Binding(FakeServer):
+        __signature__ = signature
+
+    _install_fake_servicer(monkeypatch, Binding)
     monkeypatch.setattr(rust, "resolve_tokenizer_dir", lambda *a, **k: str(tmp_path))
     base_facts = rust.model_info_from_config(_config())
     monkeypatch.setattr(
@@ -1611,6 +1688,8 @@ def test_serve_rust_multinode_constructs_the_server_with_keywords_the_binding_ta
 
     kwargs = constructed["kwargs"]
     assert "parallel_config" in kwargs
+    takes_the_count = "data_parallel_size_local" in signature.parameters
+    assert kwargs.get("data_parallel_size_local") == (2 if takes_the_count else None)
     unexpected = sorted(set(kwargs) - set(signature.parameters))
     assert not unexpected, f"keywords the binding's constructor does not take: {unexpected}"
     signature.bind(**kwargs)
@@ -2167,25 +2246,39 @@ KV_EVENTS_ENDPOINT = "tcp://*:5557"
 
 
 def _kv_events(config):
-    """``(enable_kv_cache_events, publisher, endpoint)`` as vLLM ends up seeing
-    them, from either form ``default_kv_events_config`` returns: the JSON dict
-    the launcher's parser takes when ``vllm.config`` is not importable (the
-    unit-test job without an engine), or vLLM's own ``KVEventsConfig`` when it
-    is (the engine-gated job, where the engine args hold the typed form)."""
+    """``(enable_kv_cache_events, publisher, endpoint, replay_endpoint)`` as
+    vLLM ends up seeing them, from either form ``default_kv_events_config``
+    returns: the JSON dict the launcher's parser takes when ``vllm.config`` is
+    not importable (the unit-test job without an engine), or vLLM's own
+    ``KVEventsConfig`` when it is (the engine-gated job, where the engine args
+    hold the typed form)."""
     if isinstance(config, dict):
         config = SimpleNamespace(**config)
-    return config.enable_kv_cache_events, config.publisher, config.endpoint
+    return (
+        config.enable_kv_cache_events,
+        config.publisher,
+        config.endpoint,
+        getattr(config, "replay_endpoint", None),
+    )
+
+
+def _publisher_ports(config) -> tuple[int, int]:
+    """Assert ``config`` enables ZMQ KV events at a free port on this
+    host, never vLLM's fixed default, paired with a distinct free replay port."""
+    enabled, publisher, endpoint, replay_endpoint = _kv_events(config)
+    assert (enabled, publisher) == (True, "zmq")
+    assert endpoint.startswith("tcp://*:") and endpoint != KV_EVENTS_ENDPOINT
+    assert replay_endpoint is not None and replay_endpoint.startswith("tcp://*:")
+    assert replay_endpoint != endpoint
+    port = int(endpoint.rpartition(":")[2])
+    replay_port = int(replay_endpoint.rpartition(":")[2])
+    assert rust_lifecycle._bindable(port)
+    assert rust_lifecycle._bindable(replay_port)
+    return port, replay_port
 
 
 def _publisher_port(config) -> int:
-    """The port of the publisher the Rust path turned on: a free one of this
-    host, never vLLM's fixed default."""
-    enabled, publisher, endpoint = _kv_events(config)
-    assert (enabled, publisher) == (True, "zmq")
-    assert endpoint.startswith("tcp://*:") and endpoint != KV_EVENTS_ENDPOINT
-    port = int(endpoint.rpartition(":")[2])
-    assert rust_lifecycle._bindable(port)
-    return port
+    return _publisher_ports(config)[0]
 
 
 def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer(monkeypatch):
@@ -2201,10 +2294,13 @@ def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer(monkeypatc
     assert args.kv_events_config is applied
     args = argparse.Namespace(model="org/m", kv_events_config=None)
     _publisher_port(rust.default_kv_events_config(args, environ={}))
-    # Three data-parallel engines publish on three consecutive ports: all free.
+    # Three data-parallel engines publish on three consecutive ports with a
+    # disjoint three-port replay block: all free.
     args = argparse.Namespace(model="org/m", data_parallel_size=3)
-    base = _publisher_port(rust.default_kv_events_config(args, environ={}))
+    base, replay_base = _publisher_ports(rust.default_kv_events_config(args, environ={}))
     assert all(rust_lifecycle._bindable(base + rank) for rank in range(3))
+    assert all(rust_lifecycle._bindable(replay_base + rank) for rank in range(3))
+    assert set(range(base, base + 3)).isdisjoint(range(replay_base, replay_base + 3))
     # The opt-out.
     for value in ("0", "false", "No", " off "):
         args = argparse.Namespace(model="org/m", kv_events_config=None)
@@ -2246,7 +2342,10 @@ def test_kv_event_publishing_is_on_by_default_under_the_rust_servicer(monkeypatc
     assert isinstance(applied, KVEventsConfig)
     _publisher_port(applied)
     assert applied == KVEventsConfig(
-        enable_kv_cache_events=True, publisher="zmq", endpoint=applied.endpoint
+        enable_kv_cache_events=True,
+        publisher="zmq",
+        endpoint=applied.endpoint,
+        replay_endpoint=applied.replay_endpoint,
     )
     assert args.kv_events_config is applied
 
@@ -2511,7 +2610,7 @@ def test_the_switch_refuses_a_host_with_no_free_publisher_port_as_the_rust_path_
             f"{refusal} after 64 draws; pass --kv-events-config with an endpoint"
         )
 
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", no_block)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", no_block)
     served = []
 
     async def serve_grpc(args):
@@ -2648,7 +2747,7 @@ def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     # engine's xgrammar takes, read off the installed distribution: `older`
     # below 0.1.33 (the first release with the optional, plus, star and token
     # nodes) under `xgrammar` and under `auto`, which runs xgrammar for a
-    # structural tag; nothing for a current one or another backend.
+    # structural tag; `xgrammar-0.2.7` from 0.2.7 on; nothing for another backend.
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.1.32")
     info = rust.model_info_from_config(_config())
     assert info["structured_outputs_backend"] == "auto"
@@ -2661,7 +2760,11 @@ def test_model_info_carries_the_structural_tag_vocabulary_of_an_older_xgrammar(m
     config.structured_outputs_config = SimpleNamespace(backend="guidance", reasoning_parser="")
     assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == ""
     monkeypatch.setattr(cd, "installed_xgrammar_version", lambda: "0.2.7")
-    assert rust.model_info_from_config(_config())["structural_tag_vocabulary"] == ""
+    assert rust.model_info_from_config(_config())["structural_tag_vocabulary"] == "xgrammar-0.2.7"
+    for refused in ("skip_tokenizer_init", "is_diffusion"):
+        config = _config()
+        setattr(config.model_config, refused, True)
+        assert rust.model_info_from_config(config)["structural_tag_vocabulary"] == ""
 
 
 def test_model_info_advertises_the_encoder_cache_connector():
@@ -3699,6 +3802,7 @@ def test_vllm_launcher_facts_normalizes_bracketed_ipv6_dp_address(monkeypatch):
         data_parallel_address="[fd00::5]",
         data_parallel_rpc_port=13345,
     )
+    _install_fake_servicer(monkeypatch, lambda: None)
     launcher = rust.VllmLauncher()
     launcher.facts(args)
     assert len(seen) == 1
@@ -3831,15 +3935,15 @@ def test_the_launchers_kv_events_default_hands_its_exclusions_to_the_draw(monkey
     to the publishers' draw."""
     asked: list = []
 
-    def endpoint(ranks=1, exclude=()):
+    def endpoint_pair(ranks=1, exclude=()):
         asked.append(set(exclude))
-        return "tcp://*:20000"
+        return "tcp://*:20000", "tcp://*:20100"
 
     monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", endpoint_pair)
     args = argparse.Namespace(model="org/m", port=50051)
     assert rust.VllmLauncher().kv_events_default(args, exclude=(29100,)) is not None
-    assert {50051, 29100} <= asked[-1]
+    assert len(asked) == 1 and {50051, 29100} <= asked[0]
 
 
 @pytest.mark.parametrize(
@@ -3869,13 +3973,13 @@ def test_the_switch_draws_the_publishers_clear_of_the_engine_handshake(monkeypat
 
     asked: list = []
 
-    def endpoint(ranks=1, exclude=()):
+    def endpoint_pair(ranks=1, exclude=()):
         asked.append(set(exclude))
-        return "tcp://*:20000"
+        return "tcp://*:20000", "tcp://*:20100"
 
     monkeypatch.setenv(rust.SERVICER_IMPL_ENV, "python")
     monkeypatch.delenv(rust.KV_EVENTS_ENV, raising=False)
-    monkeypatch.setattr(rust_lifecycle, "free_kv_events_endpoint", endpoint)
+    monkeypatch.setattr(rust_lifecycle, "_free_kv_events_endpoint_pair", endpoint_pair)
     monkeypatch.setattr(rust, "require_python_media_mode", lambda args: None)
     served = []
 
@@ -3896,4 +4000,4 @@ def test_the_switch_draws_the_publishers_clear_of_the_engine_handshake(monkeypat
         )
     )
     assert len(served) == 1
-    assert {50051, 29550} <= asked[-1]
+    assert len(asked) == 1 and {50051, 29550} <= asked[0]

@@ -1,0 +1,68 @@
+shows: Streamed chats whose x-canary header is on are placed in turn by the canary profile, and every other streamed chat, with another value or none, by the binding's profile.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # Eight canary requests and ten others: a canary that took the wrong
+  # requests, or profile labels swapped, would move a total.
+  - send:
+      as: canary
+      count: 4
+      headers: { x-canary: "on" }
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+  - send:
+      as: canary-together
+      count: 4
+      at_once: true
+      headers: { x-canary: "on" }
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+  # A value not listed, and no header at all: both stay with stable.
+  - send:
+      as: other-value
+      count: 2
+      headers: { x-canary: "off" }
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+  - send:
+      as: bare
+      count: 8
+      body: { model: mock-model, max_tokens: 4, messages: [{ role: user, content: hello }], stream: true }
+
+expect:
+  # Round robin splits the canary; passthrough keeps each other send on one
+  # worker. Which profile decided each request is counted below.
+  - answers:
+      of: canary
+      status: 200
+      worker: { a: 2, b: 2 }
+      in_turn: true
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: canary-together
+      status: 200
+      worker: { a: 2, b: 2 }
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: other-value
+      status: 200
+      one_worker: true
+      headers:
+        content-type: "text/event-stream"
+  - answers:
+      of: bare
+      status: 200
+      one_worker: true
+      headers:
+        content-type: "text/event-stream"
+  # The gateway counts each request under the profile that decided it.
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: next }
+      is: 8
+  - metric:
+      name: smg_worker_selection_total
+      labels: { policy: stable }
+      is: 10

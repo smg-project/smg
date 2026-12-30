@@ -1,9 +1,5 @@
-//! Per-record allocations can hide in idle noise. KV streams carry load at scheduler steps and
-//! when idle. This binary isolates the counting allocator and gateway recorder.
-//! Here the monitor updates existing ranks in place, copies the report once per publish window
-//! for the shared snapshot and skips the DP-rank token cache.
 //! Run `cost_per_pushed_record` under `perf stat -e instructions:u` at two `PUSHED_RECORDS` counts
-//! (default 200,000). Divide the instruction delta by the count delta to exclude startup.
+//! and divide the instruction delta by the count delta to exclude startup.
 
 #![expect(
     clippy::print_stderr,
@@ -39,7 +35,6 @@ use smg_worker::{
 };
 
 thread_local! {
-    /// Allocation and reallocation calls this thread made.
     static CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -67,20 +62,17 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
-/// What `work` returns, and the allocation calls this thread made during it.
 fn allocations_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
     let before = CALLS.with(Cell::get);
     let out = work();
     (out, CALLS.with(Cell::get) - before)
 }
 
-/// Install the recorder without its HTTP server so metrics retain handles as in the gateway.
 fn install_recorder() {
     static RECORDER: OnceLock<PrometheusHandle> = OnceLock::new();
     RECORDER.get_or_init(|| start_prometheus(PrometheusConfig::default()));
 }
 
-/// Drive `apply_pushed_load` directly as the KV-event subscription does, without the event loop.
 fn monitor() -> (Arc<WorkerRegistry>, Arc<WorkerMonitor>) {
     let registry = Arc::new(WorkerRegistry::new());
     let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
@@ -94,7 +86,6 @@ fn monitor() -> (Arc<WorkerRegistry>, Arc<WorkerMonitor>) {
     (registry, monitor)
 }
 
-/// A new report needs the current registry handle. `Ready` lets the record update gauges at once.
 fn worker(registry: &WorkerRegistry, url: &str) -> Arc<dyn Worker> {
     let worker: Arc<dyn Worker> = Arc::new(
         BasicWorkerBuilder::new(url)
@@ -114,7 +105,6 @@ fn worker(registry: &WorkerRegistry, url: &str) -> Arc<dyn Worker> {
     worker
 }
 
-/// Include heartbeat telemetry so this report carries absolute token counts.
 fn record(running: u32, sample: u64) -> EngineLoad {
     EngineLoad {
         running_requests: running,
@@ -130,7 +120,6 @@ fn record(running: u32, sample: u64) -> EngineLoad {
     }
 }
 
-/// Each push here sets only its rank's `smg_engine_*` gauges via handles kept per worker and rank.
 #[tokio::test(flavor = "current_thread")]
 async fn a_record_for_a_rank_on_file_allocates_nothing() {
     install_recorder();
@@ -138,7 +127,6 @@ async fn a_record_for_a_rank_on_file_allocates_nothing() {
     let t0 = Instant::now();
 
     let single = worker(&registry, "http://engine-a:8000");
-    // The first record creates entries and gauge handles and starts the publisher.
     let ((), first) = allocations_during(|| {
         monitor.apply_pushed_load(&single, 0, &record(2, 1), t0);
     });
@@ -170,7 +158,6 @@ async fn a_record_for_a_rank_on_file_allocates_nothing() {
     );
 }
 
-/// After this worker's first applied batch, its retained metric handles avoid rebuilding keys.
 #[test]
 fn a_batchs_records_for_a_worker_on_file_allocate_nothing() {
     const WORKER: &str = "grpc://engine-a:9000";
@@ -191,7 +178,6 @@ fn a_batchs_records_for_a_worker_on_file_allocate_nothing() {
     );
 }
 
-/// Run with `--ignored --nocapture` for allocations and time per record on an existing rank.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "a timing, not a check"]
 async fn cost_per_pushed_record() {

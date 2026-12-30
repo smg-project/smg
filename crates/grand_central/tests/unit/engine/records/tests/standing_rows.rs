@@ -1,7 +1,3 @@
-//! A whole write over standing rows must match a fresh write of the same list at the same instant.
-//! A surviving `zone` marker proves the thread reused the rows without copying them.
-//! Reuse depends on the source rows and which session counts the decision reads.
-
 use super::*;
 
 fn fresh(pool: &PoolRecords, workers: &[Arc<dyn Worker>], live: &Live<'_>) -> Vec<String> {
@@ -30,7 +26,6 @@ fn what_was_written_behind_a_write_never_shows_in_the_next() {
         ..live
     });
 
-    // A change of key must replace its count. Unused session counts must return to zero.
     let (mut rows, mut stands) = (Vec::new(), Standing::default());
     for live in [
         &live, &live, &counting, &counting, &keyed[0], &keyed[1], &live,
@@ -46,7 +41,6 @@ fn what_was_written_behind_a_write_never_shows_in_the_next() {
     }
 }
 
-/// On standing rows with saved states, the write checks once whether to read session counts.
 #[test]
 fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() {
     let clock = DecisionClock::new();
@@ -54,11 +48,8 @@ fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() 
     let mut document = PolicySpec::preset("manual").expect("a built-in preset");
     document.rule_mut(0).expect("the preset's rule").assignment = Assignment::MinGroup;
     let (grouped, plain) = (applied_of(document), applied("least_load"));
-    let pool = PoolRecords::new(&workers, &grouped, &clock);
-    assert!(
-        pool.counted(&workers).is_some(),
-        "the list hands its states"
-    );
+    let pool = pool_records(&workers, &grouped, &clock);
+    assert!(pool.counted().is_some(), "the list hands its states");
     let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
     let at = Instant::now();
     let counting = Live::at(grouped.engine(), &clock, at, Some(&loads), None);
@@ -92,7 +83,6 @@ fn a_standing_list_is_written_by_its_states_alone_where_no_session_is_counted() 
     }
 }
 
-/// With stock stages alone, `Live::of_front` skips report age on converted rows. No stage needs it.
 #[test]
 fn a_fronts_decision_stamps_no_age_under_the_stock_stages_alone() {
     let clock = DecisionClock::new();
@@ -124,7 +114,6 @@ fn a_fronts_decision_stamps_no_age_under_the_stock_stages_alone() {
         let (stamped, front) = (Live { rest, ..stamped }, Live { rest, ..front });
         let (mut rows, mut stands) = (Vec::new(), Standing::default());
         let (mut aged, mut marks) = (Vec::new(), Standing::default());
-        // Only report age may differ between the two buffers.
         for stood in [false, true] {
             write(&front, &mut rows, &mut stands);
             assert_eq!(mem::replace(&mut rows[0].zone, 0) == 9, stood);
@@ -180,7 +169,6 @@ fn a_callers_own_write_leaves_no_rows_standing() {
         let decided = decide(spec.engine(), &pool, &workers, &live, &mut facts, &cx);
         assert_eq!(picked(&decided).0, 0);
         assert_eq!(with_buffers(|buffers| stood(&mut buffers.whole)), second);
-        // A pair's own buffer must discard the previous pin, admission bits and pair class.
         let (written, _) = pool.write(&workers, &live, &mut own);
         assert!(!stood(written));
         for row in written {
@@ -201,7 +189,6 @@ fn rows_stand_for_their_own_list_and_snapshot_alone() {
     let pools = [
         PoolRecords::new(&north, &spec, &clock),
         PoolRecords::new(&south, &spec, &clock),
-        // A membership change: new records, here of the same workers.
         PoolRecords::new(&north, &spec, &clock),
     ];
     let lists = [&north, &south, &north];
@@ -209,7 +196,6 @@ fn rows_stand_for_their_own_list_and_snapshot_alone() {
     let (second, _) = reports(&[50, 40, 30, 20, 10], Duration::from_millis(5));
     let mut at = Instant::now();
     let (mut rows, mut stands) = (Vec::new(), Standing::default());
-    // Advance time so the list can convert a new snapshot.
     let mut stood = |list: usize, loads: Option<&Arc<LoadSnapshot>>| {
         at += Duration::from_micros(1);
         let live = Live::at(spec.engine(), &clock, at, loads, None);
@@ -253,7 +239,6 @@ fn a_decision_asked_inside_a_decision_leaves_its_rows_alone() {
         let (written, _) = pools[0].write_over::<true, false>(&outer, &live, whole, stands);
         let before: Vec<_> = written.iter().map(text).collect();
         let named = *stands;
-        // A nested decision on this thread must use separate buffers.
         let mut facts = single();
         let cx = Constraints::default();
         let asked = decide(spec.engine(), &pools[1], &inner, &live, &mut facts, &cx);
@@ -263,7 +248,6 @@ fn a_decision_asked_inside_a_decision_leaves_its_rows_alone() {
     });
 }
 
-/// The pair's front stamps every row after writing it, including rows that stood.
 #[cfg(feature = "in-process")]
 fn stamped(rows: &mut [Candidate], class: u32) -> Vec<String> {
     for row in rows.iter_mut() {
@@ -274,7 +258,6 @@ fn stamped(rows: &mut [Candidate], class: u32) -> Vec<String> {
     rows.iter().map(text).collect()
 }
 
-/// Changing rest mode invalidates kept rows. Reuse at rest reads no worker object or key count.
 #[cfg(feature = "in-process")]
 #[test]
 fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
@@ -284,48 +267,48 @@ fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
     workers[1].increment_load();
     let pool = PoolRecords::new(&workers, &spec, &clock);
     let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
-    // Each case gives rest mode, snapshot presence, key counting and expected reuse.
     let turns = [
-        (true, true, false, false),
-        (true, true, false, true),
-        (true, true, true, true),
-        (false, true, false, false),
-        (false, true, false, true),
-        (false, true, true, false),
-        (false, true, true, true),
-        (true, true, false, false),
-        (true, false, false, false),
-        (true, false, false, true),
-        (false, false, false, false),
-        (false, false, false, true),
-        (true, true, false, false),
+        (true, true, false, false, true),
+        (true, true, false, true, false),
+        (false, true, false, true, true),
+        (false, true, false, true, true),
+        (false, true, true, false, true),
+        (false, true, true, true, true),
+        (true, true, false, false, true),
+        (true, false, false, false, true),
+        (true, false, false, true, false),
+        (false, false, false, true, true),
+        (false, false, false, true, true),
+        (true, false, false, true, true),
+        (true, true, false, false, true),
     ];
     let mut at = Instant::now();
     let mut kept = KeptRows::default();
-    for (turn, (rest, reported, keyed, stands)) in turns.into_iter().enumerate() {
-        // Each decision is later than the one before: a report's age moves.
+    for (turn, (rest, reported, keyed, stands, writes)) in turns.into_iter().enumerate() {
+        // A whole millisecond, so each turn's report age moves.
         at += Duration::from_millis(1);
         let live = Live {
             rest,
             counted_key: keyed.then_some("key-a"),
             ..Live::at(spec.engine(), &clock, at, reported.then_some(&loads), None)
         };
+        let class = turn as u32 + 1;
         RECORDS_WRITTEN.with(|written| written.set(0));
-        let (written, _) = pool.write_kept(&workers, &live, &mut kept);
+        let prep = pool.prepare_kept((&workers, &live), (&mut kept, keyed, true));
+        let _ = stamped(kept.stamp_rows(), class);
+        let (written, _) = pool.finish_kept((&workers, &live), &mut kept, prep);
         let read = RECORDS_WRITTEN.with(Cell::get);
         let stood = mem::replace(&mut written[0].zone, 0) == 9;
         assert_eq!(stood, stands, "turn {turn}");
-        assert_eq!(read, if rest && stands { 0 } else { 3 }, "turn {turn}");
-        let class = turn as u32 + 1;
+        assert_eq!(read, if writes { 3 } else { 0 }, "turn {turn}");
         let mut fresh = Vec::new();
         let (fresh, _) = pool.write(&workers, &live, &mut fresh);
         assert_eq!(
-            stamped(written, class),
+            written.iter().map(text).collect::<Vec<_>>(),
             stamped(fresh, class),
             "turn {turn}"
         );
         written[0].zone = 9;
-        // A plugin can see the host's vetoes on rows written in full.
         if !rest {
             written[1].health.stalled = true;
             written[1].health.breaker_open = true;
@@ -334,7 +317,6 @@ fn rows_kept_for_a_pair_read_as_a_fresh_write_at_rest_and_read_whole() {
     }
 }
 
-/// A draw taking the buffer invalidates it even if the row count stays the same.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
@@ -347,7 +329,8 @@ fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
         ..Live::at(spec.engine(), &clock, Instant::now(), None, None)
     };
     let stood = |list: usize, kept: &mut KeptRows| {
-        let (written, _) = pools[list].write_kept(&lists[list], &live, kept);
+        let prep = pools[list].prepare_kept((&lists[list], &live), (kept, false, true));
+        let (written, _) = pools[list].finish_kept((&lists[list], &live), kept, prep);
         let stood = mem::replace(&mut written[0].zone, 0) == 9;
         let texts: Vec<_> = written.iter().map(text).collect();
         assert_eq!(texts, fresh(&pools[list], &lists[list], &live));
@@ -365,7 +348,91 @@ fn a_kept_buffer_another_writer_took_holds_no_standing_rows() {
     assert_eq!(turns, [false, true, false], "another list's rows");
 }
 
-/// With standing rows and at most a third of the list held, only held rows are refreshed.
+#[cfg(feature = "in-process")]
+#[test]
+fn a_contended_conversion_defers_report_lookups_until_finish_kept() {
+    use std::sync::atomic::AtomicUsize;
+
+    use smg_worker::test_support::counting_url_reads;
+
+    let clock = DecisionClock::new();
+    let spec = applied("least_load");
+    let url_reads = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<Arc<dyn Worker>> = fleet(3)
+        .into_iter()
+        .map(|w| counting_url_reads(w, Arc::clone(&url_reads)))
+        .collect();
+    workers[1].increment_load();
+    let pool = PoolRecords::new(&workers, &spec, &clock);
+    let (loads, _) = reports(&[10, 20, 30], Duration::from_millis(5));
+    let at = Instant::now();
+    let mut kept = KeptRows::default();
+    let _hold = pool.hold_conversion();
+
+    for (turn, rest) in [false, true].into_iter().enumerate() {
+        let live = Live {
+            rest,
+            ..Live::at(spec.engine(), &clock, at, Some(&loads), None)
+        };
+        let class = turn as u32 + 1;
+        url_reads.store(0, Ordering::Relaxed);
+        RECORDS_WRITTEN.with(|written| written.set(0));
+        let prep = pool.prepare_kept((&workers, &live), (&mut kept, false, true));
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            0,
+            "rest={rest}: contended prepare_kept must defer report lookups until finish_kept"
+        );
+        let _ = stamped(kept.stamp_rows(), class);
+        let (written, reported) = pool.finish_kept((&workers, &live), &mut kept, prep);
+        assert_eq!(
+            url_reads.load(Ordering::Relaxed),
+            3,
+            "rest={rest}: finish_kept must read each worker's report once"
+        );
+        assert_eq!(RECORDS_WRITTEN.with(Cell::get), 3, "rest={rest}");
+        let mut fresh_rows = Vec::new();
+        let (fresh_rows, fresh_facts) = pool.write(&workers, &live, &mut fresh_rows);
+        assert_eq!(reported, fresh_facts.reported, "rest={rest}");
+        assert_eq!(
+            written.iter().map(text).collect::<Vec<_>>(),
+            stamped(fresh_rows, class),
+            "rest={rest}"
+        );
+    }
+
+    let basic = fleet(3);
+    basic[1].increment_load();
+    let basic_pool = pool_records(&basic, &spec, &clock);
+    assert!(basic_pool.stands());
+    let _hold_basic = basic_pool.hold_conversion();
+    let live = Live::at(spec.engine(), &clock, at, Some(&loads), None);
+    let mut basic_kept = KeptRows::default();
+    let prep = basic_pool.prepare_kept((&basic, &live), (&mut basic_kept, false, true));
+    let _ = stamped(basic_kept.stamp_rows(), 7);
+    let (written, reported) = basic_pool.finish_kept((&basic, &live), &mut basic_kept, prep);
+    let mut fresh_rows = Vec::new();
+    let (fresh_rows, fresh_facts) = basic_pool.write(&basic, &live, &mut fresh_rows);
+    assert_eq!(reported, fresh_facts.reported);
+    assert_eq!(
+        written.iter().map(text).collect::<Vec<_>>(),
+        stamped(fresh_rows, 7)
+    );
+
+    let prep = basic_pool.prepare_kept((&basic, &live), (&mut basic_kept, false, true));
+    let _ = stamped(basic_kept.stamp_rows(), 8);
+    basic[2].set_status(WorkerStatus::NotReady);
+    let (written, reported) = basic_pool.finish_kept((&basic, &live), &mut basic_kept, prep);
+    assert!(written[0].health.healthy && written[1].health.healthy && !written[2].health.healthy);
+    let mut fresh_rows = Vec::new();
+    let (fresh_rows, fresh_facts) = basic_pool.write(&basic, &live, &mut fresh_rows);
+    assert_eq!(reported, fresh_facts.reported);
+    assert_eq!(
+        written.iter().map(text).collect::<Vec<_>>(),
+        stamped(fresh_rows, 8)
+    );
+}
+
 #[test]
 fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
     const PLACES: [u32; 2] = [1, 4];
@@ -421,7 +488,6 @@ fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
         "every row, written again"
     );
 
-    // Above one third of the list, a whole sweep is cheaper.
     let (read, written, fresh_rows) = write(Some(&first), None, Some(&[1, 2, 4][..]));
     assert_eq!((read, &written), (6, &fresh_rows), "three places of six");
 
@@ -429,8 +495,6 @@ fn a_write_held_to_places_writes_the_rows_at_its_places_alone() {
     assert_eq!(read, 1, "the one place on the list");
     assert_eq!(written[4], fresh_rows[4]);
 
-    // A new snapshot or a change in which counts are needed forces a whole write.
-    // A different key still uses the same count field, so the held rows can be updated in place.
     workers[4].increment_routing_key_load("key-a");
     for (loads, key) in [
         (Some(&second), None),

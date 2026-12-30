@@ -1,6 +1,3 @@
-//! `GrpcRouter::new` builds a parser resolver in every mode. Regular and PD routers also
-//! need an initialized MCP orchestrator for `/v1/responses`.
-
 use std::{
     sync::{Arc, Mutex, OnceLock},
     thread::{self, ThreadId},
@@ -24,7 +21,7 @@ use crate::{
     config::{PolicyConfig, RouterConfig, RouterConfigBuilder, RoutingMode},
     policies::PolicyRegistry,
     routers::{
-        common::snapshot::WorkerRegistry,
+        common::{placement::hold::placing_by, snapshot::WorkerRegistry},
         grpc::{
             backend_client::BasicWorkerBuilder,
             context::WorkerSelection,
@@ -38,7 +35,6 @@ pub(crate) async fn grpc_ctx(mode: RoutingMode) -> Arc<AppContext> {
     grpc_ctx_with_tool_parser(mode, None).await
 }
 
-/// [`grpc_ctx`] with a tool-call format for models without worker overrides.
 pub(crate) async fn grpc_ctx_with_tool_parser(
     mode: RoutingMode,
     tool_parser: Option<&str>,
@@ -51,7 +47,6 @@ pub(crate) async fn grpc_ctx_with_tool_parser(
     grpc_ctx_from(&builder.build_unchecked(), mcp_orchestrator)
 }
 
-/// Random policy with a 60 s HTTP timeout and the default gRPC timeout.
 pub(crate) fn grpc_config(mode: RoutingMode) -> RouterConfigBuilder {
     RouterConfig::builder()
         .mode(mode)
@@ -84,7 +79,17 @@ pub(crate) fn grpc_ctx_from(
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
 ) -> Arc<AppContext> {
+    let policies = |workers: &WorkerRegistry| placing_by(config, workers);
+    grpc_ctx_placed_by(policies, config, mcp_orchestrator)
+}
+
+pub(crate) fn grpc_ctx_placed_by(
+    policies: impl FnOnce(&WorkerRegistry) -> PolicyRegistry,
+    config: &RouterConfig,
+    mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
+) -> Arc<AppContext> {
     grpc_ctx_over_stores(
+        policies,
         config,
         mcp_orchestrator,
         Arc::new(MemoryResponseStorage::new()),
@@ -93,21 +98,23 @@ pub(crate) fn grpc_ctx_from(
     )
 }
 
-/// Pass hooked stores to observe writes.
 pub(crate) fn grpc_ctx_over_stores(
+    policies: impl FnOnce(&WorkerRegistry) -> PolicyRegistry,
     config: &RouterConfig,
     mcp_orchestrator: Arc<OnceLock<Arc<McpOrchestrator>>>,
     response_storage: Arc<dyn ResponseStorage>,
     conversation_storage: Arc<dyn ConversationStorage>,
     conversation_item_storage: Arc<dyn ConversationItemStorage>,
 ) -> Arc<AppContext> {
+    let worker_registry = Arc::new(WorkerRegistry::new());
+    let policies = policies(&worker_registry);
     Arc::new(
         AppContext::builder()
             .router_config(config.clone())
             .client(http_client())
             .tokenizer_registry(Arc::new(TokenizerRegistry::new()))
-            .worker_registry(Arc::new(WorkerRegistry::new()))
-            .policy_registry(Arc::new(PolicyRegistry::new(config.policy.clone())))
+            .worker_registry(worker_registry)
+            .policy_registry(Arc::new(policies))
             .response_storage(response_storage)
             .conversation_storage(conversation_storage)
             .conversation_item_storage(conversation_item_storage)
@@ -119,7 +126,6 @@ pub(crate) fn grpc_ctx_over_stores(
     )
 }
 
-/// Stage and parser tests read decode labels from this single regular worker.
 pub(crate) fn worker(labels: &[(&str, &str)]) -> WorkerSelection {
     let mut builder =
         BasicWorkerBuilder::new("grpc://engine:50051").worker_type(WorkerType::Regular);
@@ -131,7 +137,6 @@ pub(crate) fn worker(labels: &[(&str, &str)]) -> WorkerSelection {
     }
 }
 
-/// Supply the format and replayed prompt when bypassing request preparation.
 pub(crate) fn output_assignment(
     asks: Asks<'_>,
     tool: Option<&str>,
@@ -159,6 +164,36 @@ pub(crate) fn output_assignment(
     .expect("known response format")
 }
 
+/// A Jinja checkpoint that omits developer media only when a tools block is visible.
+pub(crate) fn tools_message_tokenizer() -> Arc<dyn Tokenizer> {
+    use llm_tokenizer::HuggingFaceTokenizer;
+
+    const TOOLS_MESSAGE_TEMPLATE: &str = "{% if not thinking is defined %}{% set thinking = false %}{% endif %}{% for message in messages %}<|{{ message['role'] }}|>{% if message['content'] is string %}{{ message['content'] }}{% else %}{% for part in message['content'] %}{% if part['type'] == 'text' %}{{ part['text'] }}{% else %}<IMG>{% endif %}{% endfor %}{% endif %}{% endfor %}{% if add_generation_prompt %}<|assistant|>{% if not thinking %}</think>{% else %}<think>{% endif %}{% endif %}";
+
+    let checkpoint = tempfile::tempdir().unwrap();
+    let tokenizer_path = checkpoint.path().join("tokenizer.json");
+    std::fs::write(
+        &tokenizer_path,
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": null, "pre_tokenizer": {"type": "Whitespace"},
+            "post_processor": null, "decoder": null,
+            "model": {"type": "BPE", "vocab": {"hello": 0}, "merges": []}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        checkpoint.path().join("config.json"),
+        r#"{"architectures": ["DeepseekV3ForCausalLM"], "model_type": "deepseek_v3"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        checkpoint.path().join("tokenizer_config.json"),
+        json!({"chat_template": TOOLS_MESSAGE_TEMPLATE}).to_string(),
+    )
+    .unwrap();
+    let tokenizer = HuggingFaceTokenizer::from_file(tokenizer_path.to_str().unwrap()).unwrap();
+    Arc::new(tokenizer)
+}
+
 pub(crate) fn tool(name: &str) -> Value {
     json!({
         "type": "function",
@@ -166,11 +201,8 @@ pub(crate) fn tool(name: &str) -> Value {
     })
 }
 
-/// Encode and decode thread IDs in recording order.
 pub(crate) type ThreadRecord = Arc<Mutex<Vec<ThreadId>>>;
 
-/// Probes the offload policy. Inputs below the threshold run on the calling thread,
-/// those at or above it on the blocking pool.
 pub(crate) struct ThreadRecordingTokenizer {
     inner: MockTokenizer,
     ran_on: ThreadRecord,
@@ -236,8 +268,7 @@ impl Tokenizer for ThreadRecordingTokenizer {
     }
 }
 
-/// Bytes allocated by this thread during `f`. Frees do not subtract.
-/// The library tests use the executable's allocator where enabled (see `lib.rs`).
+/// Frees do not subtract.
 #[cfg(all(
     feature = "jemalloc-stats",
     not(target_env = "msvc"),
@@ -250,9 +281,8 @@ pub(crate) fn bytes_allocated_during(f: impl FnOnce()) -> u64 {
     allocated.get() - before
 }
 
-/// Register the tokenizer here to keep media config lookup local. Invalid JSON simulates an
-/// unreadable checkpoint. A missing file would mean no config was found. Keep the directory
-/// alive until requests finish.
+/// Invalid JSON simulates an unreadable checkpoint; a missing file would mean no config was found.
+/// Keep the directory alive until requests finish.
 pub(crate) fn unreadable_model_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::write(dir.path().join("config.json"), "no model configuration").expect("config.json");

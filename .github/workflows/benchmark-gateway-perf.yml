@@ -44,9 +44,15 @@ permissions:
   pull-requests: write
 
 jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+
   gateway-perf:
     name: Gateway perf (advisory)
-    if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -119,14 +125,17 @@ jobs:
       # four cores for the gateway, four engines and the client together), three
       # interleaved repeats per side. The driver writes the tables to the step summary.
       # The verdict's exit code is recorded, never the job's: advisory.
-      # Both gateway binaries are read whole first: the head's is built before two more
-      # builds, which push its pages out of the page cache, and a binary with fewer cached
-      # pages reads a smaller file-backed RSS (a fault maps the cached neighbours alone).
+      # Both gateway binaries are copied first, as scripts/bench_gate.py does: the builds after the
+      # head's can push its pages out of the page cache, and the same file maps fewer pages while
+      # some are missing and more once they are read back from disk.
       - name: Measure base against head on the mock bed
         id: measure
         timeout-minutes: 30
         run: |
-          cat "$RUNNER_TEMP/gateway-perf/base/smg" "$RUNNER_TEMP/gateway-perf/pr/smg" > /dev/null
+          for side in base pr; do
+            cp "$RUNNER_TEMP/gateway-perf/$side/smg" "$RUNNER_TEMP/gateway-perf/$side/smg.copy"
+            mv "$RUNNER_TEMP/gateway-perf/$side/smg.copy" "$RUNNER_TEMP/gateway-perf/$side/smg"
+          done
           set +e
           "$RUNNER_TEMP/gateway-perf/gateway-perf" cpu --repo . \
             --base "$RUNNER_TEMP/gateway-perf/base/smg" --head "$RUNNER_TEMP/gateway-perf/pr/smg" \

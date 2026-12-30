@@ -8,7 +8,6 @@ fn mock() -> Arc<dyn Tokenizer> {
     Arc::new(MockTokenizer::new().with_tokens(&[("<|added|>", 50_000)]))
 }
 
-/// One token prompt, `field` naming it, through the stage's batch form.
 async fn token_prompt(
     tokenizer: &Arc<dyn Tokenizer>,
     ids: &[u32],
@@ -21,7 +20,6 @@ async fn token_prompt(
         .map(|mut items| items.remove(0))
 }
 
-/// The refusal of `ids` under `field`: a 400 of this route's code, its body returned.
 async fn refusal(tokenizer: &Arc<dyn Tokenizer>, ids: &[u32], field: PromptField) -> String {
     let response = match token_prompt(tokenizer, ids, field, || None).await {
         Ok(_) => panic!("{ids:?} is refused"),
@@ -36,8 +34,6 @@ async fn refusal(tokenizer: &Arc<dyn Tokenizer>, ids: &[u32], field: PromptField
     body
 }
 
-/// A token prompt keeps its ids and takes their decode as its text, the
-/// text `echo` prepends and the text-reading policies route on.
 #[tokio::test]
 async fn a_token_prompt_goes_as_given_with_its_decode_as_text() {
     let tokenizer = mock();
@@ -54,9 +50,6 @@ async fn a_token_prompt_goes_as_given_with_its_decode_as_text() {
     assert_eq!(item.text, "Hello world");
 }
 
-/// A batch of token prompts charges one in-place budget, as a batch of
-/// texts does: its lists decode on the calling thread up to the bound and
-/// on the pool past it.
 #[tokio::test]
 async fn a_token_prompt_batch_decodes_in_place_up_to_the_bound_and_the_rest_on_the_pool() {
     use crate::routers::grpc::testing::thread_recording_tokenizer;
@@ -82,8 +75,6 @@ async fn a_token_prompt_batch_decodes_in_place_up_to_the_bound_and_the_rest_on_t
     );
 }
 
-/// A prompt long enough to decode off the worker thread reads the same
-/// as the short one.
 #[tokio::test]
 async fn a_long_token_prompt_decodes_to_the_same_text() {
     let tokenizer = mock();
@@ -98,8 +89,6 @@ async fn a_long_token_prompt_decodes_to_the_same_text() {
     assert_eq!(item.text, tokenizer.decode(&ids, false).expect("decode"));
 }
 
-/// An added token above the base vocabulary is known by lookup and rides
-/// the prompt as given.
 #[tokio::test]
 async fn an_added_token_above_the_vocabulary_rides_the_prompt() {
     let tokenizer = mock();
@@ -114,8 +103,6 @@ async fn an_added_token_above_the_vocabulary_rides_the_prompt() {
     assert_eq!(item.text, tokenizer.decode(&ids, false).expect("decode"));
 }
 
-/// An id past the vocabulary is refused before the decode, naming its
-/// position, its value and the bound: the engine never sees it.
 #[tokio::test]
 async fn an_id_past_the_vocabulary_is_refused_before_the_decode() {
     let tokenizer = mock();
@@ -130,7 +117,6 @@ async fn an_id_past_the_vocabulary_is_refused_before_the_decode() {
     assert!(body.contains(&format!("holds {vocab} tokens")), "{body}");
 }
 
-/// One list of a batch is refused under its own name.
 #[tokio::test]
 async fn a_list_of_a_batch_is_refused_under_its_own_name() {
     let body = refusal(&mock(), &[2, 424_242], PromptField::Member(1)).await;
@@ -138,8 +124,6 @@ async fn a_list_of_a_batch_is_refused_under_its_own_name() {
     assert!(body.contains("prompt[1][1] = 424242 "), "{body}");
 }
 
-/// A refused list of a batch is named by its place in the batch, as the
-/// stage hands the names to the batch form.
 #[tokio::test]
 async fn a_refused_list_of_a_batch_is_named_by_its_place() {
     let tokenizer = mock();
@@ -157,8 +141,6 @@ async fn a_refused_list_of_a_batch_is_named_by_its_place() {
     assert!(body.contains("prompt[2][1] = 424242 "), "{body}");
 }
 
-/// An id the tokenizer does not know but the workers' reported embedding
-/// table holds passes, as it would on the engine; its decode is empty.
 #[tokio::test]
 async fn an_id_inside_the_reported_embedding_table_passes() {
     let tokenizer = mock();
@@ -174,8 +156,6 @@ async fn an_id_inside_the_reported_embedding_table_passes() {
     assert_eq!(item.text, "Hello", "the id without a token leaves no text");
 }
 
-/// On a tiktoken model with a padded table, an id in the gap rides the prompt and leaves
-/// no text: the decoder, which refuses such an id, never sees it.
 #[tokio::test]
 async fn a_padded_table_id_rides_a_tiktoken_prompt_and_leaves_no_text() {
     let tokenizer: Arc<dyn Tokenizer> =
@@ -195,9 +175,6 @@ async fn a_padded_table_id_rides_a_tiktoken_prompt_and_leaves_no_text() {
     assert_eq!(item.text, "Hello world", "the gap id leaves no text");
 }
 
-/// A hole of a tiktoken encoding, an id below its reported size with neither a rank nor
-/// a special token (o200k's 199998), passes the bound by range and is refused by the
-/// decode, as the client's error.
 #[tokio::test]
 async fn a_hole_in_a_tiktoken_encoding_is_refused_by_its_decode() {
     let tokenizer: Arc<dyn Tokenizer> =
@@ -219,7 +196,6 @@ async fn a_hole_in_a_tiktoken_encoding_is_refused_by_its_decode() {
     );
 }
 
-/// A real tokenizer bounds the prompt by its own vocabulary.
 #[tokio::test]
 async fn a_real_tokenizer_bounds_the_prompt_by_its_vocabulary() {
     let tokenizer: Arc<dyn Tokenizer> =

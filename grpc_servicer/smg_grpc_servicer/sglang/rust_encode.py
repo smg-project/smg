@@ -1,4 +1,4 @@
-"""The encode dispatch of a language-side worker, for the Rust servicer.
+"""The encode dispatch of a language-side worker, for both servicers.
 
 Under encode/prefill disaggregation a ``--language-only`` worker runs no
 vision tower: the frontend hands each request's media references to the
@@ -11,22 +11,26 @@ encoders, the encode request to each over HTTP or over SGLang's encoder gRPC
 service, the dispatch thread, the failure notice back to the scheduler).
 
 :class:`EncodeDispatchBridge` hosts those same two objects in the servicer
-process, where the Python servicer and the prefill side's bootstrap server
-already live, and drives them per request for the Rust server: it builds
-the ``GenerateReqInput`` the receiver reads (``rid`` and ``image_data``,
-``video_data``, ``audio_data``: the engine's own field per modality),
-calls ``send_encode_request`` and hands Rust what the receiver set on it
-(the wait flag, the per-encoder assignment, the encoder snapshot) plus the
-release the receiver's thread waits for before it may report a failure. The
-protocol is the binding's (``smg.servicer.SglangGrpcServer(encode_dispatcher=...)``).
+process and drives them per request: it builds the ``GenerateReqInput`` the
+receiver reads (``rid`` and ``image_data``, ``video_data``, ``audio_data``:
+the engine's own field per modality) and calls ``send_encode_request``. The
+Python servicer copies what the receiver set on that request onto the
+scheduler's (:meth:`EncodeDispatchBridge.send`); the Rust server takes the
+same fields in plain types (:meth:`EncodeDispatchBridge.dispatch`, the
+binding's ``smg.servicer.SglangGrpcServer(encode_dispatcher=...)``). Both
+get the release the receiver's thread waits for before it may report a
+failure.
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 from collections.abc import Callable
 from typing import Any
+
+from smg_grpc_servicer.rust_lifecycle import ServicerConfigError
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +77,21 @@ def resolve_encoder_transfer_backend(server_args: Any) -> str:
     return str(resolve(backend, model_arch, int(getattr(server_args, "tp_size", 1) or 1)))
 
 
+def refuse_a_frontend_receiver(server_args: Any, servicer: str) -> None:
+    """A language-only launch on a backend whose frontend is the receiver
+    (``zmq_to_tokenizer``), which neither servicer runs, is a configuration
+    error before the server binds: it must not start and then serve or refuse
+    every image."""
+    backend = resolve_encoder_transfer_backend(server_args)
+    if backend not in SCHEDULER_RECEIVE_BACKENDS:
+        raise ServicerConfigError(
+            f"The {servicer} servicer does not serve a language-only worker on the "
+            f"{backend!r} encoder transfer backend (the frontend receives and processes "
+            "the embeddings itself there); use one of "
+            f"{', '.join(SCHEDULER_RECEIVE_BACKENDS)}"
+        )
+
+
 def dispatches_from_the_frontend(server_args: Any) -> bool:
     """Whether a launch is a language-side worker whose frontend dispatches
     to the encoders (``--language-only`` on a backend the scheduler ranks
@@ -83,10 +102,9 @@ def dispatches_from_the_frontend(server_args: Any) -> bool:
 
 
 class EncodeDispatchBridge:
-    """SGLang's own language-side objects, driven per request for the Rust
-    server. Built before the server (it is handed in as a keyword argument),
-    started once the runtime context is published (the receiver reads the
-    disaggregation and serving config from it), stopped with the ranks."""
+    """SGLang's own language-side objects, driven per request. Started once
+    the runtime context is published (the receiver reads the disaggregation
+    and serving config from it), stopped with the servicer that holds it."""
 
     def __init__(self, server_args: Any):
         self.server_args = server_args
@@ -117,9 +135,18 @@ class EncodeDispatchBridge:
         host = getattr(self.server_args, "host", None) or "0.0.0.0"
         port = int(getattr(self.server_args, "encoder_bootstrap_port", 8997) or 8997)
         self.bootstrap_server = EncoderBootstrapServer(host=host, port=port, urls=self.encoder_urls)
-        self.mm_receiver = create_mm_receiver(
-            self.server_args, transport_mode=self.transport_mode, encode_urls=self.encoder_urls
-        )
+        try:
+            self.mm_receiver = create_mm_receiver(
+                self.server_args, transport_mode=self.transport_mode, encode_urls=self.encoder_urls
+            )
+            # SGLang 0.5.19's receiver takes no failure sink: a failed encode
+            # is left to the scheduler's receive timeout, as that release's
+            # frontend leaves it.
+            send = self.mm_receiver.send_encode_request
+            self.reports_failures = "on_dispatch_error" in inspect.signature(send).parameters
+        except BaseException:
+            self.shutdown()
+            raise
         logger.info(
             "Encode dispatch started for the language-only worker: bootstrap server on %s:%s, "
             "%d encoder URL(s) configured, receiver mode %s",
@@ -140,25 +167,22 @@ class EncodeDispatchBridge:
         if publish_role() is None:
             publish(self.server_args, role="tokenizer")
 
-    def dispatch(
+    def send(
         self,
         rid: str,
         image_urls: list[str],
         video_urls: list[str],
         audio_urls: list[str],
         on_error: Callable[[str, int], None],
-    ) -> tuple[bool, dict[int, list[int]] | None, list[str] | None, Callable[[], None] | None]:
-        """One request's dispatch, from the Rust server's blocking thread: the
-        references go to the receiver by modality, as the engine's own frontend
-        carries them (``image_data``, ``video_data``, ``audio_data``; an empty
-        list is the absent field), and back come what the receiver set on the
-        request (``need_wait_for_mm_inputs``,
-        ``num_items_assigned`` keyed by the modality's enum value,
-        ``encoder_urls``) and the release the receiver's thread waits for
-        before it reports a failure through ``on_error`` (``error_msg``,
-        ``error_code``). With no encoder registered the receiver sets the wait
-        flag off and dispatches nothing (its own warning says so); the Rust
-        side refuses the request then."""
+    ) -> tuple[Any, Callable[[], None] | None]:
+        """One request's dispatch: the references go to the receiver by
+        modality, as the engine's own frontend carries them (an empty list is
+        the absent field). Returns the request the receiver set
+        ``need_wait_for_mm_inputs``, ``num_items_assigned`` and
+        ``encoder_urls`` on, and the release its thread waits for before it
+        reports a failure through ``on_error`` (``error_msg``,
+        ``error_code``; none on 0.5.19). With no encoder registered the receiver sets the wait
+        flag off and dispatches nothing (its own warning says so)."""
         if self.mm_receiver is None:
             raise RuntimeError("the encode dispatch was not started")
         from sglang.srt.managers.io_struct import GenerateReqInput
@@ -169,12 +193,27 @@ class EncodeDispatchBridge:
             video_data=list(video_urls) or None,
             audio_data=list(audio_urls) or None,
         )
-        dispatch_ready = self.mm_receiver.send_encode_request(
-            request,
-            on_dispatch_error=lambda error: on_error(
+        sink = {}
+        if self.reports_failures:
+            sink["on_dispatch_error"] = lambda error: on_error(
                 str(getattr(error, "error_msg", error)), int(getattr(error, "error_code", 502))
-            ),
-        )
+            )
+        dispatch_ready = self.mm_receiver.send_encode_request(request, **sink)
+        return request, dispatch_ready.set if dispatch_ready is not None else None
+
+    def dispatch(
+        self,
+        rid: str,
+        image_urls: list[str],
+        video_urls: list[str],
+        audio_urls: list[str],
+        on_error: Callable[[str, int], None],
+    ) -> tuple[bool, dict[int, list[int]] | None, list[str] | None, Callable[[], None] | None]:
+        """:meth:`send` for the Rust server's blocking thread, the receiver's
+        fields in plain types (``num_items_assigned`` keyed by the modality's
+        enum value); the Rust side refuses the request when the wait flag is
+        off."""
+        request, release = self.send(rid, image_urls, video_urls, audio_urls, on_error)
         try:
             assigned = getattr(request, "num_items_assigned", None)
             num_items_assigned = (
@@ -190,14 +229,14 @@ class EncodeDispatchBridge:
                 bool(getattr(request, "need_wait_for_mm_inputs", False)),
                 num_items_assigned,
                 list(encoder_urls) if encoder_urls is not None else None,
-                dispatch_ready.set if dispatch_ready is not None else None,
+                release,
             )
         except BaseException:
             # The receiver's thread is parked on the event from the send on; an
             # answer that never reaches Rust releases it here, so the thread
             # reports instead of waiting forever.
-            if dispatch_ready is not None:
-                dispatch_ready.set()
+            if release is not None:
+                release()
             raise
 
     def shutdown(self) -> None:

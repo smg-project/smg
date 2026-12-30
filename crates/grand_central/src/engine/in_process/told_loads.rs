@@ -1,129 +1,24 @@
-//! Load reports told to the stages that keep them.
-//!
-//! A stage that keeps a number of each worker's load report says so
-//! ([`Lifecycle::keeps_loads`]), and its host tells it the reports
-//! ([`Signal::Load`]). Here the host is the
-//! engine's own task ([`InProcess::run`]). At each load snapshot the task
-//! takes from the channel its host handed ([`InProcess::set_loads`]), it
-//! tells such stages the reports that are new in it, and only then keeps the
-//! snapshot at hand. So a report told at the first snapshot that holds it
-//! is told before a decision can read it in the engine's snapshot. A report
-//! whose worker is told as joined behind that snapshot is told at the next
-//! one the task takes, or at the upkeep of a whole read that was put off
-//! (below): a decision can read it first. A decision that runs
-//! during a telling reads the snapshot before it, beside what the stages
-//! have kept of the new one so far. A request that gives a snapshot of its
-//! own ([`RequestMaker::loads`](crate::engine::RequestMaker::loads)) is
-//! outside that order: its decision reads what it was given. So is a
-//! document that comes in force behind a snapshot the task kept
-//! ([`InProcess::apply`]): its decisions read that snapshot, and the
-//! stages it built new hear the reports at the task's next upkeep.
-//!
-//! **Which workers.** Those the task told the stages as joined, by its
-//! follow of the registry the host handed ([`InProcess::set_registry`]),
-//! each under the id of its join ([`Follow::joined`]). While the follow
-//! holds two workers under one id, it names neither. A telling first hears
-//! the registry's words that stand ready ([`InProcess::follow_so_far`]):
-//! a worker registered ahead of a publication is told its report in it. The
-//! telling takes no subscription and tries no failed step of the follow
-//! again: those wait for the task's next upkeep, and until then it names
-//! the workers the follow holds. What it reads of a worker, the follow read
-//! off the worker's object where it took it: the address, the role and the
-//! rank. A stage that missed a join, behind the panic of a stage told ahead
-//! of it, is told the worker's reports all the same. An engine handed no
-//! registry, or no channel, tells no report. A registry handed behind the
-//! channel is followed from the task's next upkeep, and its workers are
-//! told their reports at the first snapshot behind it. A whole read that a
-//! panic of the host's own code put off to a later upkeep tells its workers
-//! the snapshot at hand at that upkeep: a channel's hand-over the earlier
-//! upkeep took was told ahead of the read.
-//!
-//! **Which reports.** Stages hear the first report and each change of
-//! report time, rank count or rank samples, even one that moves back. A
-//! poll can carry a push's time and change the ranks. The task compares
-//! each report with the last one told for the worker ([`Joined::told`]),
-//! so a snapshot with no report for it in between changes nothing.
-//! A store's host tells every record at every publication and leaves a
-//! stage to tell new from old.
-//! The follow reads a worker again at a registration or a
-//! replacement it hears of it, and at a whole read of the registry: the
-//! worker's report is then told once more, by the role and the rank read
-//! there. A snapshot answers by address. So a worker registered at the
-//! address of one that left is told the report that stands there, as its
-//! record states it, until the monitor's next. And a worker that takes
-//! another's address under another id has its report told under the old
-//! id until the follow hears of it.
-//!
-//! **What is told.** The worker under the id of its join, which is the id
-//! its lists name it by, its rank, and its report as a list's record states
-//! it ([`stated_report`]): the row at rest, its age left for a decision to
-//! state, and the oldest rank's sample on the engine's decision clock. A
-//! worker object that stands for several ranks is told as its one record: the
-//! ranks' sum, under the rank its registration states.
-//!
-//! **Its named values.** The report is told with the values it states
-//! under the document's names ([`ReportSignals`]) where a stage that keeps
-//! reports keeps a signal's column too. They are stated as a list's cells
-//! state them ([`stated_signals`]), by one conversion. A stated value is
-//! under the signal's own unit and in range, with its own sample instant
-//! on the engine's decision clock. A name the report does not state reads
-//! none. A report that is not the whole of its worker object states no
-//! named value, as a list's cells hold none of it: one that lists fewer
-//! ranks than it counts, and one of several rows that does not list as
-//! many as the object stands for.
-//! No age is tested here: a telling has no request's clock. Under any other
-//! document a report states none, and nothing is converted for it. A
-//! column held by a stage that keeps no report is read at decisions alone.
-//! A stage that keeps reports reads none there by a column its own build
-//! did not resolve. The values stand in one row the task keeps, written
-//! again at each report: they are lent for the stage's call, and a stage
-//! copies out what it keeps.
-//!
-//! **What can be passed over.** The host's channel keeps one snapshot, and a
-//! snapshot keeps one report a worker. So of two reports of one worker the
-//! task took no snapshot between, the earlier is told to no stage. The
-//! sample instants it is told do not say whether a report was passed over,
-//! and nothing counts them. A change in counts alone under the same rank
-//! samples and report time is passed over. The task tells at a
-//! snapshot, and at the upkeep behind a whole read that was put off: a
-//! worker told as joined behind the last snapshot of a channel that
-//! publishes no more is told no report, unless such an upkeep tells the
-//! snapshot at hand. Of two workers held
-//! under one id, the one that stays when the other goes is told from its
-//! next new sample on: a report told ahead of the other's join is not told
-//! again.
-//!
-//! **A panic.** Each report's conversion, and each stage's hearing of each
-//! report, stands under a catch of its own. A report whose conversion
-//! panics is counted ([`InProcess::upkeep_faults`]) and told to no
-//! stage, and a stage that panics at a report is counted and keeps what it
-//! wrote of the report ahead of its panic. Either report counts as told:
-//! the next told of the worker is the next the rule above names. The other
-//! reports, the other stages and the task go on, and the snapshot is kept.
-//!
-//! **What it costs.** A document none of whose stages keeps a report looks
-//! up no report and hears no word at a snapshot, and its follow reads
-//! nothing of a worker for a telling. Under a document that reads no load
-//! report and no named signal the task tells a snapshot to such a stage
-//! alone, and no decision under it reads the engine's snapshot. The task
-//! keeps the snapshot under every document, told or not: one store at a
-//! publication. While the task holds a snapshot, the host's load monitor
-//! publishes its next one as a copy and edits none in place: under every
-//! document, too. A new
-//! document owes a whole read of the registry ([`InProcess::apply`]),
-//! so each worker's report is told to its stages. Where a stage keeps reports,
-//! a snapshot is at hand for decisions behind its telling: the registry's
-//! ready words, a lookup for each joined worker, a comparison of its rank
-//! samples, one conversion of each new report, its named values where a
-//! stage reads them, and the stages' own work at each. The task allocates
-//! its row of named values at the first report and grows it only for a
-//! document with more signals. After that, one rank costs no allocation
-//! for its values. Several ranks cost one list of the document's columns.
+//! Tells the stages that keep load reports each joined worker's new report. Of two reports with no
+//! snapshot taken between, the earlier is told to no stage.
 
-use std::sync::Arc;
+#[cfg(feature = "controller")]
+use std::{collections::VecDeque, fmt, sync::atomic::AtomicU64, thread::ThreadId};
+use std::{
+    mem,
+    sync::{atomic::Ordering, Arc},
+    time::Instant,
+};
 
-use smg_worker::load::state::LoadSnapshot;
+#[cfg(feature = "controller")]
+use parking_lot::{Condvar, Mutex, MutexGuard};
+#[cfg(feature = "controller")]
+use rustc_hash::FxHashMap;
+use smg_worker::{identity::basic::Worker, load::state::LoadSnapshot, worker::WorkerLoadResponse};
+#[cfg(feature = "controller")]
+use tokio::sync::watch;
 
+#[cfg(feature = "controller")]
+use super::Loaded;
 use super::{
     document::InForce,
     membership::{Follow, Joined},
@@ -131,27 +26,18 @@ use super::{
 };
 use crate::{
     engine::{
-        records::{stated_report, stated_signals},
+        records::{stated_rank, stated_ranks, stated_report, stated_role, stated_signals},
         view::WorkerId,
     },
     load::{load_report::report_samples, ReportSignals, SignalCells},
     stages::Lifecycle,
     tracking::lease::Signal,
 };
+#[cfg(feature = "controller")]
+use crate::{load::load_report::ReportSample, tracking::lease::Membership};
 
 impl InProcess {
-    /// Tells the stages each joined worker's new report before keeping
-    /// `newest`. An upkeep repeats the snapshot at hand if the previous
-    /// upkeep owed a whole read of the registry and did not make it.
-    ///
-    /// An engine with no such stage returns at once. Else the registry's
-    /// ready words are heard first ([`Self::follow_so_far`]), and nothing
-    /// is told while the task follows no registry. Each new report is
-    /// found once and told to every such stage, ahead of the next: its
-    /// named values stand in `cells`, the one row the task keeps for them.
-    /// A stage's panic at a report is held and counted
-    /// ([`Self::upkeep_faults`]), each report under a catch of its own:
-    /// the stage hears the ones behind it.
+    /// Tells the stages each joined worker's new report before keeping `newest`.
     pub(super) fn tell_loads(
         &self,
         members: &mut Option<Follow>,
@@ -160,58 +46,548 @@ impl InProcess {
     ) {
         let document = self.document.load();
         let engine = document.spec.engine();
-        // The load limits of an admission that is on read the snapshot first,
-        // under the task's catch: each worker's new report restates its
-        // part ([`Self::admitted_loads`]).
+        // The load limits of an admission that is on read the snapshot first, under the task's
+        // catch: each worker's new report restates its part ([`Self::admitted_loads`]).
         if engine.admitted().is_some() {
             let now = tokio::time::Instant::now().into_std();
             let _restated = self.held(|| self.admitted_loads(newest, now));
         }
-        if !engine.keeps_loads() {
+        let (keeps, counts) = (engine.keeps_loads(), document.counts_ended);
+        if !keeps && !counts {
             return;
         }
         self.follow_so_far(members);
-        let Some(follow) = members.as_ref() else {
+        let Some(follow) = members.as_mut() else {
             return;
         };
-        for (id, worker) in follow.joined() {
-            let Some(report) = self.new_report(&document, id, worker, newest, cells) else {
-                continue;
-            };
-            engine.tell_loads(|tell| {
-                self.held(|| tell(&report));
-            });
+        let mut standing = None;
+        let cursor = newest.cursor();
+        let generation = document.spec.generation();
+        if !follow.tell_all && (!counts || follow.told_gen == Some(generation)) {
+            let delta = newest.changed_since(follow.told_cursor);
+            if let Some(urls) = delta.and_then(|c| self.delta_objects(follow, c)) {
+                let pending = mem::take(&mut follow.untold);
+                for object in pending.iter().chain(&urls) {
+                    if !follow.untold.contains(object) {
+                        if let Some((id, w)) =
+                            self.joined_object(follow, object, &mut standing, !counts)
+                        {
+                            self.tell_one(&document, id, w, newest, cells, (counts, keeps));
+                        }
+                    }
+                }
+                if !follow.tell_all {
+                    follow.told_cursor = cursor;
+                    follow.told_gen = counts.then_some(generation);
+                    return;
+                }
+            }
         }
+        follow.tell_all = false;
+        follow.untold.clear();
+        self.for_each_joined(follow, &mut standing, !counts, |id, worker| {
+            self.tell_one(&document, id, worker, newest, cells, (counts, keeps));
+        });
+        follow.told_cursor = cursor;
+        follow.told_gen = counts.then_some(generation);
     }
 
-    /// The new report of `worker`, known to the stages as `id`. Only a
-    /// stage that keeps a signal's column needs the named values in
-    /// `cells` ([`InForce::keepers_read_signals`]). A panic in conversion
-    /// counts as a fault ([`Self::upkeep_faults`]) and the report counts
-    /// as told, though no stage hears it.
+    fn tell_one(
+        &self,
+        document: &InForce,
+        id: WorkerId,
+        worker: Joined<'_>,
+        newest: &LoadSnapshot,
+        cells: &mut SignalCells,
+        (counts, keeps): (bool, bool),
+    ) {
+        if counts {
+            let _ = self.held(|| {
+                self.tell_ended_one(document, id, worker.0.as_ref(), worker.1.as_ref(), newest);
+            });
+        }
+        if !keeps {
+            return;
+        }
+        let Some(report) = self.new_report(document, id, worker, newest, cells) else {
+            return;
+        };
+        document.spec.engine().tell_loads(|tell| {
+            self.held(|| tell(&report));
+        });
+    }
+
+    /// A panic in conversion counts as a fault and the report counts as told, though no stage hears
+    /// it.
     fn new_report<'c>(
         &self,
         document: &InForce,
         id: WorkerId,
-        worker: &Joined,
+        worker: Joined<'_>,
         newest: &LoadSnapshot,
         cells: &'c mut SignalCells,
     ) -> Option<Signal<'c>> {
-        let (report, sampled_at) = newest.report(&worker.address)?;
-        if !report_samples(report, sampled_at, &mut worker.told.borrow_mut()) {
+        let told = worker.2?;
+        let (report, sampled_at, revision, rank_fresh_at) = self.held(|| {
+            let (r, at, _, fresh) = newest.report_fresh_for_worker(&worker.1)?;
+            Some((r, at, newest.update_with_revision_for(&worker.1)?.1, fresh))
+        })??;
+        if !report_samples(report, sampled_at, revision, &mut told.borrow_mut()) {
             return None;
         }
+        self.build_report(
+            document,
+            id,
+            worker.0.as_ref(),
+            (report, sampled_at, rank_fresh_at),
+            cells,
+        )
+    }
+
+    fn build_report<'c>(
+        &self,
+        document: &InForce,
+        id: WorkerId,
+        worker: &dyn Worker,
+        (report, sampled_at, rank_fresh_at): (
+            &WorkerLoadResponse,
+            Instant,
+            Option<&[Option<Instant>]>,
+        ),
+        cells: &'c mut SignalCells,
+    ) -> Option<Signal<'c>> {
         self.held(move || {
+            let spec = &worker.metadata().spec;
             let clock = &self.clock;
-            let (row, sampled_at_micros) = stated_report(report, sampled_at, worker.role, clock);
+            let (row, at) = stated_report(report, sampled_at, stated_role(spec), clock);
             let signals = if document.keepers_read_signals {
                 let columns = document.spec.signal_columns();
-                stated_signals(report, sampled_at, worker.ranks, columns, clock, cells)
+                stated_signals(
+                    report,
+                    (sampled_at, rank_fresh_at),
+                    stated_ranks(spec),
+                    columns,
+                    clock,
+                    cells,
+                )
             } else {
                 ReportSignals::NONE
             };
-            Signal::load(id, worker.dp_rank, row, sampled_at_micros).with_signals(signals)
+            Signal::load(id, stated_rank(spec), row, at).with_signals(signals)
         })
+    }
+
+    pub(super) fn advance_latest_sample(&self, sample_micros: u64) {
+        if sample_micros > self.loads.latest_sample.load(Ordering::Relaxed) {
+            self.loads
+                .latest_sample
+                .fetch_max(sample_micros, Ordering::Release);
+        }
+    }
+
+    fn sample_at(&self, min_ranks: usize, coverage: Option<(usize, Instant)>) -> u64 {
+        let Some((ranks, at)) = coverage else {
+            return 0;
+        };
+        if ranks < min_ranks {
+            return 0;
+        }
+        let sample_micros = self.clock.micros(at);
+        self.advance_latest_sample(sample_micros);
+        sample_micros
+    }
+
+    fn tell_ended_one(
+        &self,
+        document: &InForce,
+        id: WorkerId,
+        worker: &dyn Worker,
+        source: &dyn Worker,
+        snapshot: &LoadSnapshot,
+    ) {
+        if let Some((publication, published_at, coverage)) = snapshot.scored_coverage_for(source) {
+            let spec = &worker.metadata().spec;
+            let generation = document.spec.generation();
+            let sampled = self.sample_at(stated_ranks(spec), coverage);
+            let told_micros = self.clock.micros(published_at);
+            for (count, delay) in document.spec.engine().counting_ended() {
+                count.reported(
+                    (id, stated_rank(spec)),
+                    publication,
+                    || sampled,
+                    (generation, delay),
+                    told_micros,
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn clear_kept_loads(&self) {
+        self.loads.clear_kept();
+    }
+}
+
+#[cfg(feature = "controller")]
+pub(crate) enum RevisionChange {
+    Set(WorkerId, u64),
+    Replace {
+        old: WorkerId,
+        new: WorkerId,
+        rev: u64,
+    },
+    Remove(WorkerId),
+    Snapshot(Vec<(WorkerId, u64)>),
+    None,
+}
+
+#[cfg(feature = "controller")]
+enum OwnedMembership {
+    Added(WorkerId),
+    Removed(WorkerId),
+    Replaced { old: WorkerId, new: WorkerId },
+    Relabelled(WorkerId),
+    Resized(WorkerId),
+    Left { id: WorkerId, models: Vec<String> },
+    Snapshot(Vec<WorkerId>),
+}
+
+#[cfg(feature = "controller")]
+impl OwnedMembership {
+    fn from_ref(change: &Membership<'_>) -> Self {
+        match *change {
+            Membership::Added(id) => Self::Added(id),
+            Membership::Removed(id) => Self::Removed(id),
+            Membership::Replaced { old, new } => Self::Replaced { old, new },
+            Membership::Relabelled(id) => Self::Relabelled(id),
+            Membership::Resized(id) => Self::Resized(id),
+            Membership::Left { id, models } => Self::Left {
+                id,
+                models: models.to_vec(),
+            },
+            Membership::Snapshot(ids) => Self::Snapshot(ids.to_vec()),
+        }
+    }
+
+    fn as_ref(&self) -> Membership<'_> {
+        match self {
+            Self::Added(id) => Membership::Added(*id),
+            Self::Removed(id) => Membership::Removed(*id),
+            Self::Replaced { old, new } => Membership::replaced(*old, *new),
+            Self::Relabelled(id) => Membership::Relabelled(*id),
+            Self::Resized(id) => Membership::Resized(*id),
+            Self::Left { id, models } => Membership::left(*id, models),
+            Self::Snapshot(ids) => Membership::Snapshot(ids),
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+enum KeeperWork {
+    Membership {
+        document: Arc<InForce>,
+        change: OwnedMembership,
+    },
+    BuiltNew {
+        document: Arc<InForce>,
+        members: Vec<WorkerId>,
+        generation: u64,
+        notify: Arc<watch::Sender<u64>>,
+    },
+}
+
+#[cfg(feature = "controller")]
+#[derive(Default)]
+struct KeeperState {
+    queue: VecDeque<KeeperWork>,
+    revisions: FxHashMap<WorkerId, u64>,
+    draining: Option<ThreadId>,
+    enqueued: u64,
+    completed: u64,
+}
+
+#[cfg(feature = "controller")]
+#[derive(Default)]
+pub(super) struct KeeperDispatch {
+    state: Mutex<KeeperState>,
+    wake: Condvar,
+    enqueued: AtomicU64,
+    completed: AtomicU64,
+}
+
+#[cfg(feature = "controller")]
+impl fmt::Debug for KeeperDispatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeeperDispatch")
+            .field("enqueued", &self.enqueued.load(Ordering::Relaxed))
+            .field("completed", &self.completed.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "controller")]
+struct DrainSlot<'a> {
+    dispatch: &'a KeeperDispatch,
+    counted: bool,
+}
+
+#[cfg(feature = "controller")]
+impl Drop for DrainSlot<'_> {
+    fn drop(&mut self) {
+        let mut state = self.dispatch.state.lock();
+        if self.counted {
+            state.completed += 1;
+            self.dispatch
+                .completed
+                .store(state.completed, Ordering::Release);
+        }
+        state.draining = None;
+        self.dispatch.wake.notify_all();
+    }
+}
+
+#[cfg(feature = "controller")]
+fn apply_revision_change(revisions: &mut FxHashMap<WorkerId, u64>, change: RevisionChange) {
+    match change {
+        RevisionChange::Set(id, rev) => {
+            revisions.insert(id, rev);
+        }
+        RevisionChange::Replace { old, new, rev } => {
+            revisions.remove(&old);
+            revisions.insert(new, rev);
+        }
+        RevisionChange::Remove(id) => {
+            revisions.remove(&id);
+            shrink_revisions(revisions);
+        }
+        RevisionChange::Snapshot(rows) => {
+            revisions.clear();
+            revisions.extend(rows);
+            shrink_revisions(revisions);
+        }
+        RevisionChange::None => {}
+    }
+}
+
+#[cfg(feature = "controller")]
+fn shrink_revisions(revisions: &mut FxHashMap<WorkerId, u64>) {
+    let len = revisions.len();
+    if revisions.capacity() > len.saturating_mul(4).saturating_add(64) {
+        revisions.shrink_to(len.saturating_mul(2));
+    }
+}
+
+#[cfg(feature = "controller")]
+fn run_keeper_work(engine: &InProcess, work: KeeperWork) {
+    match work {
+        KeeperWork::Membership { document, change } => {
+            let word = change.as_ref();
+            engine.word_caught(|| document.spec.engine().membership_keepers(&word));
+        }
+        KeeperWork::BuiltNew {
+            document,
+            members,
+            generation,
+            notify,
+        } => {
+            let own = document.spec.generation();
+            let new = document.spec.engine().hearing(|made| made == own);
+            let word = Membership::Snapshot(&members);
+            engine.word_caught(|| new.membership_keepers(&word));
+            notify.send_if_modified(|cur| {
+                if generation > *cur {
+                    *cur = generation;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+impl KeeperDispatch {
+    pub(super) fn enqueue_membership(
+        &self,
+        document: Arc<InForce>,
+        change: &Membership<'_>,
+        rev: RevisionChange,
+    ) {
+        let mut state = self.state.lock();
+        apply_revision_change(&mut state.revisions, rev);
+        state.queue.push_back(KeeperWork::Membership {
+            document,
+            change: OwnedMembership::from_ref(change),
+        });
+        state.enqueued += 1;
+        self.enqueued.store(state.enqueued, Ordering::Release);
+    }
+
+    pub(super) fn enqueue_built_new(
+        &self,
+        document: Arc<InForce>,
+        members: Vec<WorkerId>,
+        revisions: Vec<(WorkerId, u64)>,
+        generation: u64,
+        notify: Arc<watch::Sender<u64>>,
+    ) {
+        let mut state = self.state.lock();
+        apply_revision_change(&mut state.revisions, RevisionChange::Snapshot(revisions));
+        state.queue.push_back(KeeperWork::BuiltNew {
+            document,
+            members,
+            generation,
+            notify,
+        });
+        state.enqueued += 1;
+        self.enqueued.store(state.enqueued, Ordering::Release);
+    }
+
+    pub(super) fn clear_revisions(&self) {
+        let mut state = self.state.lock();
+        state.revisions.clear();
+        state.revisions.shrink_to_fit();
+    }
+
+    fn run_queued<'a>(
+        &'a self,
+        engine: &InProcess,
+        mut state: MutexGuard<'a, KeeperState>,
+        me: ThreadId,
+    ) -> (MutexGuard<'a, KeeperState>, bool) {
+        let Some(work) = state.queue.pop_front() else {
+            return (state, false);
+        };
+        state.draining = Some(me);
+        drop(state);
+        let _slot = DrainSlot {
+            dispatch: self,
+            counted: true,
+        };
+        run_keeper_work(engine, work);
+        drop(_slot);
+        (self.state.lock(), true)
+    }
+
+    /// Runs queued keeper membership callbacks outside writer locks until work enqueued prior to
+    /// entry has completed. Re-entrant calls on the draining thread return immediately so the
+    /// outer loop drains the new work on unwind.
+    pub(super) fn drain(&self, engine: &InProcess) {
+        let target = self.enqueued.load(Ordering::Acquire);
+        if self.completed.load(Ordering::Acquire) >= target {
+            return;
+        }
+        let me = std::thread::current().id();
+        let mut state = self.state.lock();
+        let target = state.enqueued;
+        let mut owned_pass = false;
+        loop {
+            if state.completed >= target && (!owned_pass || state.queue.is_empty()) {
+                return;
+            }
+            if state.draining == Some(me) {
+                return;
+            }
+            if state.draining.is_some() {
+                self.wake.wait(&mut state);
+                continue;
+            }
+            let ran;
+            (state, ran) = self.run_queued(engine, state, me);
+            if !ran {
+                return;
+            }
+            owned_pass = true;
+        }
+    }
+
+    pub(super) fn dispatch_load(
+        &self,
+        engine: &InProcess,
+        still_live: impl FnOnce(&FxHashMap<WorkerId, u64>) -> bool,
+        deliver: impl FnOnce(),
+    ) -> bool {
+        let me = std::thread::current().id();
+        let mut state = self.state.lock();
+        loop {
+            if state.draining == Some(me) {
+                return false;
+            }
+            if state.draining.is_some() {
+                self.wake.wait(&mut state);
+                continue;
+            }
+            if !state.queue.is_empty() {
+                (state, _) = self.run_queued(engine, state, me);
+                continue;
+            }
+            if !still_live(&state.revisions) {
+                return false;
+            }
+            state.draining = Some(me);
+            drop(state);
+            let _slot = DrainSlot {
+                dispatch: self,
+                counted: false,
+            };
+            deliver();
+            drop(_slot);
+            state = self.state.lock();
+            while state.draining.is_none() && !state.queue.is_empty() {
+                (state, _) = self.run_queued(engine, state, me);
+            }
+            return true;
+        }
+    }
+}
+
+#[cfg(feature = "controller")]
+impl Loaded<'_, '_> {
+    /// Checks worker incarnation before deduplication, then serializes delivery with keeper
+    /// membership notifications outside writer locks and revalidates via `still_live`.
+    pub(crate) fn tell_load(
+        self,
+        (id, worker, newest): (WorkerId, &Arc<dyn Worker>, &LoadSnapshot),
+        (told, cells): (&mut Vec<ReportSample>, &mut SignalCells),
+        still_live: impl FnOnce(&FxHashMap<WorkerId, u64>) -> bool,
+    ) -> bool {
+        let Some((report, sampled_at, rank_fresh_at)) =
+            newest.report_or_kept_fresh_for_worker(worker)
+        else {
+            return true;
+        };
+        let revision = newest
+            .update_with_revision_for(worker)
+            .map_or(0, |(_, rev, _)| rev);
+        if !report_samples(report, sampled_at, revision, told) {
+            return true;
+        }
+        self.object
+            .keeper_dispatch
+            .dispatch_load(self.object, still_live, || {
+                if let Some(signal) = self.object.build_report(
+                    self.document,
+                    id,
+                    worker.as_ref(),
+                    (report, sampled_at, rank_fresh_at),
+                    cells,
+                ) {
+                    self.document.spec.engine().tell_loads(|tell| {
+                        self.object.held(|| tell(&signal));
+                    });
+                }
+            })
+    }
+
+    pub(crate) fn keep_loads_if_reads(self, newest: &Arc<LoadSnapshot>, list_revision: u64) {
+        if self.document.reads_loads {
+            let generation = self.document.spec.generation();
+            let current = || self.object.document.load().spec.generation() == generation;
+            self.object
+                .loads
+                .keep_for(generation, list_revision, current, newest);
+        }
     }
 }
 

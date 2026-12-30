@@ -1,10 +1,7 @@
-//! A send that states another size than its ticket was issued for.
-
 use super::*;
 
 #[tokio::test]
 async fn a_request_that_states_another_size_at_its_turn_counts_as_its_dispatch_states_it() {
-    // Two workers, each overloaded at a hundred tokens.
     let load_limits =
         json!({ "single": [{ "limit": 100, "metrics": [{ "name": "sent.tokens" }] }] });
     let engine = hosted(&holding(stock("round_robin"), 1, load_limits, 1));

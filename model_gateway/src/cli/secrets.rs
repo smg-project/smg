@@ -12,8 +12,7 @@ use crate::{
     server::posture::SecretSource,
 };
 
-/// Flags take precedence over their environment variables for both values and file paths.
-/// Reject a value or list alongside a file. Ranking them could silently select a stale secret.
+/// Reject a value or list alongside a file: ranking them could silently select a stale secret.
 /// Errors may name sources and paths, never secret values.
 pub(crate) struct SecretSetting {
     rules: SecretFile,
@@ -71,8 +70,7 @@ pub(crate) const REDIS_URL_SETTING: SecretSetting = SecretSetting {
     file_env: "SMG_REDIS_URL_FILE",
 };
 
-/// Return `None` only for an unset variable. Reject non-UTF-8 values by variable name.
-/// Tests supply a lookup to avoid changing the process environment.
+/// Returns `None` only for an unset variable; a non-UTF-8 value is an error naming the variable.
 pub(crate) type EnvLookup<'a> = &'a dyn Fn(&str) -> ConfigResult<Option<String>>;
 
 pub(crate) fn process_env(name: &str) -> ConfigResult<Option<String>> {
@@ -136,8 +134,6 @@ impl SecretSetting {
         }
     }
 
-    /// Use repeated flags as given. For environment values, split on commas and newlines
-    /// with [`entries_of`] and reject empty lists for the same reason as [`SecretFile::entries`].
     pub(crate) fn resolve_entries(
         &self,
         flag_values: &[String],

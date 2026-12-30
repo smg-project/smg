@@ -1,0 +1,36 @@
+shows: A load limit omitting reopen_at_percent stays overloaded at 750 permille (above 90 percent of 800) and reopens at 720 permille.
+
+not_under:
+  - file: not-under-reopen-100.yaml
+    why: At reopen_at_percent 100 worker a reopens at 0.75 instead of staying overloaded until 0.72.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  - send: { as: prime, count: 2 }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load }, is: 2 }
+  # 800 permille reaches the ceiling; summed load is 800 of 1600 with b idle.
+  - state_load: { worker: a, load: { token_usage: 0.8 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.5 }
+  - send: { as: over, count: 4 }
+  # 750 permille is below 800 but above the default 90 percent reopen mark (720): 750 of 1600.
+  - state_load: { worker: a, load: { token_usage: 0.75 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.46875 }
+  - send: { as: band, count: 4 }
+  # 720 permille hits the default 90 percent mark and reopens worker a: 720 of 1600.
+  - state_load: { worker: a, load: { token_usage: 0.72 } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_use_ratio, labels: { admission: worker_load }, is: 0.45 }
+  - send: { as: reopened, count: 4 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: over, status: 200, worker: { b: 4 } }
+  - answers: { of: band, status: 200, worker: { b: 4 } }
+  - answers: { of: reopened, status: 200, worker: { a: 2, b: 2 }, in_turn: true }
+  - received: { a: 3, b: 11 }

@@ -1,5 +1,3 @@
-//! Lease terms, ID allocation and the dispatch deadline queue.
-
 use super::*;
 
 #[test]
@@ -82,7 +80,6 @@ fn the_store_mints_a_decisions_lease_under_its_own_term_alone() {
         (filed.lease.id, filed.term, filed.target, filed.state),
         (second, 3, a, LeaseState::ISSUED)
     );
-    // Decisions skip IDs still on file for this gateway to avoid returning `Duplicate`.
     leases.set_term(4);
     let restored = lease(gateway, 4 << 32 | 2, 4, now);
     leases.issue(restored).expect("the key is free");
@@ -103,7 +100,6 @@ fn the_store_mints_a_decisions_lease_under_its_own_term_alone() {
     assert_eq!(decided(1 << 31), Err(wide));
 }
 
-/// All IDs map to one file here. Use `kept_terms` to tell whether the old table survived.
 #[test]
 fn a_rise_keeps_the_table_of_a_term_whose_lease_is_on_file() {
     let store = hosted(MemoryStore::new());
@@ -130,7 +126,6 @@ fn a_rise_keeps_the_table_of_a_term_whose_lease_is_on_file() {
     );
 }
 
-/// Like `set_term`, a restore that raises the term needs the IDs still on file before release.
 #[test]
 fn a_restore_that_raises_the_term_starts_the_blocks_under_it() {
     let standby = hosted(MemoryStore::new());
@@ -174,7 +169,6 @@ fn an_issue_ends_two_leases_past_their_dispatch_deadline_at_most() {
     for ended in [1, 3, 5] {
         assert_eq!(leases.get(gateway, id(ended)), None);
     }
-    // The five survivors are lease 2, the issue at four seconds and the three late issues.
     assert_eq!(leases.live(gateway), 5);
     assert_eq!(in_flight(&store), [(a, 5)]);
 }
@@ -215,7 +209,6 @@ fn a_lease_that_left_or_was_dispatched_leaves_the_deadline_queue_at_the_next_iss
         assert!(store.queued() <= 2, "at lease {counter}");
         assert!(leases.released(gateway, id(counter), None, ReleaseReason::ClientGone));
     }
-    // Until lease 101 moves, it blocks removal of the released entries behind it.
     assert_eq!(issued_at(&store, a, t0).0, 101);
     for counter in 102..=105 {
         assert_eq!(issued_at(&store, a, t0).0, counter);
@@ -253,7 +246,6 @@ fn the_dispatch_deadlines_fall_due_in_their_own_order_whatever_order_they_were_f
     assert_eq!(due(0), NONE);
     assert_eq!(due(2), [2]);
     assert_eq!(due(2), NONE, "an ended lease is ended once");
-    // The stale queue entry must not expire the restored lease at its original deadline.
     let again = LeaseRecord {
         dispatch_deadline: now + Duration::from_secs(9),
         ..lease(gateway, 3, 1, now)
@@ -262,4 +254,104 @@ fn the_dispatch_deadlines_fall_due_in_their_own_order_whatever_order_they_were_f
     assert_eq!(due(8), NONE, "the first lease left at the restore");
     assert_eq!(due(9), [3]);
     assert_eq!(leases.live(gateway), 0);
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn the_replayed_and_restored_marks_do_not_read_as_each_other() {
+    let store = hosted(MemoryStore::new());
+    let (p, d) = (ready(&store, "http://p:1"), ready(&store, "http://d:1"));
+    let (id, t0) = (LeaseId(1), Instant::now());
+    MemoryStore::set_term(&store, 1);
+    let (record, decode) = pair(id.0, p, &[d], t0);
+    store.issue_pair(record, decode).expect("the key is free");
+    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    assert_eq!(store.expire(end).len(), 1);
+    let late = end + Duration::from_secs(5);
+    assert!(store.dispatched(
+        GatewayId(1),
+        id,
+        Dispatch {
+            side: Side::Decode,
+            target_index: 0,
+            since_decision_micros: 0,
+        },
+        late,
+    ));
+    let replayed = store
+        .sides(GatewayId(1), id)
+        .and_then(|sides| sides.decode)
+        .expect("replayed decode on file");
+    assert_eq!(replayed.replayed_at(), Some(late));
+    assert!(
+        !replayed.picked.restored(),
+        "a replayed decode must not carry the restored mark"
+    );
+
+    let restored = DecodeSide {
+        picked: PickRecord::default().as_restored(),
+        state: LeaseState::Dispatched { at: late },
+        ..decode
+    };
+    assert!(restored.picked.restored());
+    assert_eq!(
+        restored.replayed_at(),
+        None,
+        "a restored decode must not carry the replayed mark"
+    );
+}
+
+#[cfg(feature = "controller")]
+#[test]
+fn a_prefill_replayed_decode_dates_only_index_zero_without_setting_issued_after() {
+    let store = hosted(MemoryStore::new());
+    let (p, d0, d1) = (
+        ready(&store, "http://p:1"),
+        ready(&store, "http://d:1"),
+        ready(&store, "http://d:2"),
+    );
+    let (id, t0) = (LeaseId(1), Instant::now());
+    MemoryStore::set_term(&store, 1);
+    let (record, decode) = pair(id.0, p, &[d0, d1], t0);
+    store.issue_pair(record, decode).expect("the key is free");
+    let end = t0 + DISPATCH_TTL + Duration::from_secs(1);
+    assert_eq!(store.expire(end).len(), 1);
+    let reissued = end + Duration::from_secs(5);
+    assert!(store.dispatched(
+        GatewayId(1),
+        id,
+        Dispatch {
+            side: Side::Prefill,
+            target_index: 0,
+            since_decision_micros: 0,
+        },
+        reissued,
+    ));
+    let held = store.sides(GatewayId(1), id).expect("pair on file");
+    let decode = held.decode.expect("decode side");
+    assert_eq!(decode.picked.issued_after(), 0);
+    let dated = decode
+        .reissued_at(held.record.issued_at)
+        .expect("reissue instant recorded");
+    assert!(dated <= reissued && reissued.duration_since(dated) < Duration::from_micros(2));
+
+    assert!(store.dispatched(
+        GatewayId(1),
+        id,
+        Dispatch {
+            side: Side::Decode,
+            target_index: 1,
+            since_decision_micros: 0,
+        },
+        reissued + Duration::from_secs(1),
+    ));
+    let moved = store
+        .sides(GatewayId(1), id)
+        .and_then(|sides| sides.decode)
+        .expect("moved decode");
+    assert_eq!(
+        moved.reissued_at(held.record.issued_at),
+        None,
+        "an alternate decode target is dated by its own dispatch, not prefill reissue"
+    );
 }

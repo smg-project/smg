@@ -1,0 +1,37 @@
+shows: A bare has-capacity passes over the gRPC worker whose pushed reports state a queue at its load limit, so the other serves every request.
+
+gateway:
+  # One runtime thread: no scrape or pick runs between the engine's restating
+  # of the load limit and its storing of the loads that placement reads.
+  args: [--runtime-worker-threads, "1"]
+
+workers:
+  - name: a
+    wire: grpc
+  - name: b
+    wire: grpc
+
+script:
+  # Until the load limit counts both workers: see the README (#11676).
+  - send: { as: prime, count: 2, headers: { x-setup: "on" } }
+  - until:
+      metric: { name: smg_policy_admission_load_limit_workers, labels: { admission: worker_load }, is: 2 }
+  # Eight waiting requests reach the spec's load limit; seven stay under it.
+  - state_load: { worker: a, load: { num_running_reqs: 4, num_waiting_reqs: 8 } }
+  - state_load: { worker: b, load: { num_running_reqs: 4, num_waiting_reqs: 7 } }
+  - until:
+      report_read: { worker: a, running: 4, waiting: 8 }
+  - until:
+      report_read: { worker: b, running: 4, waiting: 7 }
+  # The engine keeps a report after the gateway lists it: here 2 - 15/16.
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers{admission="worker_load"} - smg_policy_admission_load_limit_use_ratio
+        labels: { admission: worker_load }
+        is: 1.0625
+  - send: { as: burst, count: 6 }
+
+expect:
+  - answers: { of: prime, status: 200, worker: { a: 1, b: 1 } }
+  - answers: { of: burst, status: 200, worker: { b: 6 } }
+  - received: { a: 1, b: 7 }

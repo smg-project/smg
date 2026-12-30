@@ -1,16 +1,7 @@
-//! Records single requests, token counts and pairs sharing one registry and sticky map,
-//! as in `create_igw_routers`. See [`super::classic_pair_sticky_rows`] for key precedence,
-//! pin order, the per-worker cap and the sampling rule.
-//!
-//! In HTTP prefill/decode routing, `route_messages_count_tokens` uses the single role
-//! over prefills. Only the header can supply its key. Regular requests use the same
-//! role over single workers, so one key can pin a worker in each pool for that role.
-//! A pair's prefill pin is separate, but both roles share the worker's count for the key.
-//!
-//! ```text
-//! CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> \
-//!   cargo test -p smg --lib classic_pair_select_rows::classic_sticky_families_rows -- --ignored --nocapture
-//! ```
+//! Single requests, token counts and pairs share one registry and sticky map, as in
+//! `create_igw_routers`; a pair's prefill pin is separate, but both roles share the worker's count
+//! for the key. Run: `CLASSIC_ROWS_OUT=<dir> CLASSIC_ROWS_COMMIT=<commit> cargo test -p smg --lib
+//! classic_pair_select_rows::classic_sticky_families_rows -- --ignored --nocapture`.
 
 use std::sync::Arc;
 
@@ -53,7 +44,6 @@ enum Pool {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
-    /// `key` comes from the header and `id` is the caller's ID-derived key, as for a pair.
     Single {
         key: Option<&'static str>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -72,9 +62,7 @@ enum Step {
     },
     Down(Pool, usize),
     Up(Pool, usize),
-    /// Replace the pool's in-flight request counts in worker order for subsequent steps.
     Loads(Pool, Vec<u32>),
-    /// Set the cap's per-worker counts for this key and pool for subsequent steps.
     Held {
         key: &'static str,
         pool: Pool,
@@ -85,29 +73,23 @@ enum Step {
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Went {
-    /// Pool index among regular workers for a single request or prefills for a token count.
     Worker(usize),
-    /// A pair: the prefill's place in its pool, then the decode's.
     Pair(usize, usize),
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
-    /// Where each request went, in order.
     Sequence(Vec<Went>),
-    /// Counts by worker for the last request of each draw, which must be a single request.
     Counts { draws: u32, workers: Vec<u32> },
 }
 
 #[derive(Serialize)]
 struct Row {
     name: &'static str,
-    /// The main policy places both single requests and token counts.
     policy: &'static str,
     prefill_policy: &'static str,
     decode_policy: &'static str,
-    /// The sticky map's assignment mode, in its configuration spelling.
     assignment: &'static str,
     singles: Vec<Member>,
     prefills: Vec<Member>,
@@ -558,8 +540,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // Two requests for this key saturate both roles on the same prefill. Each policy
-        // picks a prefill holding none for the key, and the decode keeps its pin.
         open(
             "sticky-families-a-prefills-count-of-the-key-is-one-for-a-token-count-and-a-pair",
             COUNTS,
@@ -615,7 +595,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The single worker stays pinned when the shared prefill goes down.
         open(
             "sticky-families-delegate-a-prefill-down-moves-the-pairs-prefill-and-the-token-count",
             COUNTS,
@@ -635,7 +614,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The token count's prefill joins behind the key's single worker under map assignment.
         open(
             "sticky-families-min-load-a-new-key-takes-each-pools-least-load-and-keeps-it",
             DRAWS,
@@ -695,7 +673,6 @@ fn rows() -> Vec<Row> {
             ],
         )
         .sequence(),
-        // The pair's pins do not constrain the random draw among single workers.
         open(
             "sticky-families-random-a-keys-single-request-is-drawn-beside-its-pair",
             COUNTS,
@@ -707,7 +684,6 @@ fn rows() -> Vec<Row> {
     ]
 }
 
-/// Both models reuse one pair index, but gateway lookup excludes workers missing the model.
 #[test]
 fn every_pool_of_a_row_serves_the_sheets_two_models() {
     let row = open("a-bed", [BY_COUNT; 3], "delegate", [[0; 3]; 3], Vec::new());

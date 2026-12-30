@@ -11,8 +11,6 @@ fn now() -> Instant {
     Instant::now()
 }
 
-/// A word answers for the status it names, and for no other: a reader
-/// that finds the object in another status is told no time.
 #[test]
 fn a_word_answers_for_the_status_it_names_alone() {
     let at = now();
@@ -29,9 +27,6 @@ fn a_word_answers_for_the_status_it_names_alone() {
     }
 }
 
-/// A status that stands keeps its instant, however often the holder finds
-/// the object in it. A status the object moved to stands from the instant
-/// the holder found it there. A cut's lay dates a status that stands anew.
 #[test]
 fn a_status_that_stands_keeps_its_instant_and_a_move_dates_anew() {
     let first = now();
@@ -49,8 +44,6 @@ fn a_status_that_stands_keeps_its_instant_and_a_move_dates_anew() {
     assert_eq!(since.of(ObjectStatus::Draining), Some(cut));
 }
 
-/// An instant past the word's bits is held as their last value, and the
-/// word answers no time: never an earlier instant than its write.
 #[test]
 fn a_word_dated_past_its_bits_answers_no_time() {
     let far = now() + Duration::from_secs(74 * 365 * 24 * 3_600);

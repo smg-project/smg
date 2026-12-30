@@ -1,35 +1,44 @@
-//! The cases of the feed's own cursor: what a walk's two fields say of the
-//! reads of one pass.
-
 use super::*;
 
-/// Where a pass's cursor stands: the entry it is at, and the row it was
-/// asked last. A column keeps no cursor.
 fn cursor(reads: &Reads<'_>) -> Option<(usize, u32)> {
     match reads {
-        Reads::Named(NamedWalk(walk)) => Some((walk.at, walk.last)),
+        Reads::Named(NamedWalk(walk, _)) => Some((walk.at, walk.last)),
         Reads::Column(_) => None,
     }
 }
 
-/// Behind a draw a pass reads the rows named by a search: each row reads
-/// as the walk of a whole read reads it, and the pass's cursor stays as
-/// it was made. The walk asked in that order moves its cursor, and a row
-/// behind the row asked last starts the cursor over where a search finds
-/// that row.
-///
-/// The cursor's two fields witness which form read. `last` is the row a
-/// walk was asked last, and `at` is the first entry at or past that row.
-/// A search writes neither.
+#[test]
+fn a_holder_the_index_alone_names_is_not_cut_beside_one_of_the_record() {
+    let holders =
+        [(1, 4, 0), (4, 0, 4), (9, 7, 4)].map(|(row, overlap_blocks, predicted_blocks)| {
+            AffinityHolder {
+                row,
+                overlap_blocks,
+                predicted_blocks,
+            }
+        });
+    let rows = AffinityRows {
+        holders: &holders,
+        cut: true,
+        ..AffinityRows::default()
+    };
+    let mut walk = rows.walk();
+    for (row, cut) in [(0, false), (1, false), (4, true), (9, true), (10, false)] {
+        assert_eq!(rows.entry(row).cut, cut, "row {row}, searched");
+        assert_eq!(walk.entry(row).cut, cut, "row {row}, walked");
+    }
+}
+
 #[test]
 fn a_read_behind_a_draw_searches_the_rows_named_and_keeps_no_cursor() {
     let holders = [(1, 4), (4, 9), (9, 3)].map(|(row, overlap_blocks)| AffinityHolder {
         row,
         overlap_blocks,
-        predicted_blocks: 0,
+        predicted_blocks: u32::from(row == 4),
     });
     let whole = AffinityRows {
         holders: &holders,
+        cut: true,
         ..AffinityRows::default()
     };
     let drawn = AffinityRows {
@@ -53,8 +62,6 @@ fn a_read_behind_a_draw_searches_the_rows_named_and_keeps_no_cursor() {
             "row {row}: a search moved the cursor"
         );
     }
-    // The walk, asked in the same order: where its cursor stands behind
-    // each read. Rows 0, 1 and the last 9 are behind the row before them.
     let stands = [(2, 9), (0, 0), (1, 4), (1, 4), (0, 1), (3, 10), (2, 9)];
     for (row, stands) in order.into_iter().zip(stands) {
         assert_eq!(

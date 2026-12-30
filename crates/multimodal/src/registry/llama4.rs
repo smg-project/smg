@@ -38,8 +38,7 @@ impl Llama4Spec {
             .unwrap_or(0.5)
     }
 
-    /// The embedding positions one tile takes in the prompt: the one rule for
-    /// the expansion and for the feature count the processor reports.
+    /// The one rule for the expansion and for the feature count the processor reports.
     fn tokens_per_tile(config: &Value) -> usize {
         let tile = Self::tile_size(config) as usize;
         let patch = Self::patch_size(config) as usize;
@@ -53,9 +52,6 @@ impl Llama4Spec {
         patches / downsample
     }
 
-    /// Extract per-image `(h_tiles, w_tiles)` from the preprocessor's
-    /// `aspect_ratios` tensor.  Falls back to deriving tile counts from
-    /// the original image sizes when aspect_ratios are unavailable.
     fn extract_aspect_ratios(
         preprocessed: &PreprocessedEncoderInputs,
         tile_size: usize,
@@ -72,7 +68,6 @@ impl Llama4Spec {
                     .collect();
             }
         }
-        // Fallback: derive from original image sizes (height, width).
         preprocessed
             .item_sizes
             .iter()
@@ -163,9 +158,6 @@ impl ModelProcessorSpec for Llama4Spec {
         let tile_x_sep_id = metadata.token_id("<|tile_x_separator|>")?;
         let tile_y_sep_id = metadata.token_id("<|tile_y_separator|>")?;
 
-        // Extract aspect_ratios from preprocessor output (computed by
-        // get_best_fit, respecting max_patches cap).  This is the Llama 4
-        // analog of vLLM's out_mm_kwargs["image"][i]["aspect_ratios"].data.
         let aspect_ratios = Self::extract_aspect_ratios(preprocessed, tile_size);
 
         Ok(aspect_ratios
@@ -175,10 +167,8 @@ impl ModelProcessorSpec for Llama4Spec {
 
                 let mut tokens = Vec::new();
 
-                // <|image_start|>
                 tokens.push(image_start_id);
 
-                // Grid tiles with separators (only for multi-tile images)
                 if num_tiles > 1 {
                     for _row in 0..h_tiles {
                         for col in 0..w_tiles {
@@ -191,11 +181,9 @@ impl ModelProcessorSpec for Llama4Spec {
                     }
                 }
 
-                // Global/cover tile: <|image|> + <|patch|> * tokens_per_tile
                 tokens.push(image_id);
                 tokens.extend(std::iter::repeat_n(patch_token_id, tokens_per_tile));
 
-                // <|image_end|>
                 tokens.push(image_end_id);
 
                 PromptReplacement::sequence(Modality::Image, &placeholder, tokens)
@@ -204,8 +192,6 @@ impl ModelProcessorSpec for Llama4Spec {
     }
 
     fn field_layouts(&self) -> HashMap<String, FieldLayout> {
-        // encoder_input is [total_tiles, C, H, W] — variable tiles per image.
-        // aspect_ratios and patches_per_image are [num_images, ...].
         HashMap::from([
             (
                 "pixel_values".to_string(),
@@ -258,8 +244,6 @@ mod tests {
         let spec = registry.lookup(&metadata).expect("llama4 spec");
         assert_eq!(spec.name(), "llama4");
 
-        // Single tile (336x336): <|image_start|> <|image|> <|patch|>*144 <|image_end|>
-        // = 1 + 1 + 144 + 1 = 147 tokens
         let pp = test_preprocessed_with_aspects(&[ImageSize::new(336, 336)], &[(1, 1)]);
         let replacements = spec.prompt_replacements(&metadata, &pp).unwrap();
         assert_eq!(replacements[0].tokens.len(), 147);
@@ -282,17 +266,9 @@ mod tests {
         let registry = ModelRegistry::new();
         let spec = registry.lookup(&metadata).expect("llama4 spec");
 
-        // 672x672 = 2x2 tiles + 1 global:
-        //   <|image_start|>                                  = 1
-        //   row0: <|patch|>*144 <|tile_x_sep|> <|patch|>*144 <|tile_y_sep|>  = 290
-        //   row1: <|patch|>*144 <|tile_x_sep|> <|patch|>*144 <|tile_y_sep|>  = 290
-        //   <|image|> <|patch|>*144                          = 145
-        //   <|image_end|>                                    = 1
-        //   Total = 1 + 290 + 290 + 145 + 1 = 727
         let pp = test_preprocessed_with_aspects(&[ImageSize::new(672, 672)], &[(2, 2)]);
         let replacements = spec.prompt_replacements(&metadata, &pp).unwrap();
         assert_eq!(replacements[0].tokens.len(), 727);
-        // Verify structure: starts with image_start, ends with image_end
         assert_eq!(replacements[0].tokens[0], 200088); // <|image_start|>
         assert_eq!(*replacements[0].tokens.last().unwrap(), 200089); // <|image_end|>
                                                                      // The token before the last patch block is <|image|> (global tile marker)
@@ -314,10 +290,6 @@ mod tests {
         assert_eq!(spec.name(), "llama4");
     }
 
-    /// The feature count the processor reports for an image is the count of
-    /// embedding positions the expansion writes for it, at every pixel
-    /// shuffle ratio a model config sets: the encoder budget is held on the
-    /// first and the engine places the second.
     #[test]
     fn the_processors_feature_count_is_the_embedding_positions_of_the_expansion() {
         let tokenizer = tokenizer();
@@ -338,8 +310,6 @@ mod tests {
             let processor = spec
                 .vision_processor(&config, &preprocessor_config, crate::types::Modality::Image)
                 .expect("the image processor");
-            // One tile; two by two tiles and the global one; one by three
-            // tiles and the global one.
             for ((width, height), tiles) in [((300, 200), 1), ((672, 672), 5), ((1008, 336), 4)] {
                 let image = image::DynamicImage::new_rgb8(width, height);
                 let preprocessed = processor.preprocess(&[&image]).expect("preprocess");

@@ -1,5 +1,4 @@
-//! String-stop matching on the decoded output: what an engine that sees
-//! token ids only cannot do, so the servicer that owns the tokenizer does.
+//! String-stop matching on the decoded output, which an engine that sees token ids only cannot do.
 
 use std::sync::Arc;
 
@@ -9,9 +8,6 @@ use llm_tokenizer::{
 };
 use tonic::Status;
 
-/// A request's string stops, built once: every choice gets a matcher of its
-/// own over them ([`Self::decoder`]). Visible (included-in-output) stops only
-/// change the text the Router trims; the servicer only needs the match itself.
 pub(crate) struct RequestStops {
     tokenizer: Arc<dyn Tokenizer>,
     rules: StopRules,
@@ -19,8 +15,7 @@ pub(crate) struct RequestStops {
 }
 
 impl RequestStops {
-    /// The rules of `stops`, or `None` when the request carries no string
-    /// stops.
+    /// `None` when the request carries no string stops.
     pub(crate) fn new(
         tokenizer: Option<&Arc<dyn Tokenizer>>,
         stops: &[String],
@@ -51,8 +46,6 @@ impl RequestStops {
         }))
     }
 
-    /// One choice's matcher: a decode state of its own over the request's
-    /// rules, which it copies, not rebuilds.
     pub(crate) fn decoder(&self) -> StopSequenceDecoder {
         StopSequenceDecoder::for_stop_matching_with_rules(
             Arc::clone(&self.tokenizer),
@@ -62,12 +55,10 @@ impl RequestStops {
     }
 }
 
-/// Every stop list this test binary built rules for, one entry a build: a
-/// case counts its own request's builds by a stop list no other case sends.
+/// A test case counts its own builds by a stop list no other case sends.
 #[cfg(test)]
 static RULE_BUILDS: std::sync::Mutex<Vec<Vec<String>>> = std::sync::Mutex::new(Vec::new());
 
-/// How many times this test binary built the rules of `stops`.
 #[cfg(test)]
 pub(crate) fn rule_builds(stops: &[String]) -> usize {
     RULE_BUILDS
@@ -78,17 +69,12 @@ pub(crate) fn rule_builds(stops: &[String]) -> usize {
         .count()
 }
 
-/// One choice's stop matcher: feeds generated tokens to the decoder and
-/// honours `min_tokens` the way vLLM does (string stops are only checked
-/// once the output exceeds it, so a match inside that window is dropped;
-/// the matcher keeps its decode context and the matched text's tail, so a
-/// stop that ends past the window still matches).
+/// Honours `min_tokens` as vLLM does: a string-stop match inside that window is dropped, but the
+/// decode context is kept so a stop ending past the window still matches.
 pub(crate) struct StopMatcher {
     decoder: Option<StopSequenceDecoder>,
     min_tokens: u32,
     generated: u32,
-    /// Where the decoder puts the text it releases; the matcher only wants
-    /// the match, so the buffer is cleared before every token.
     text: String,
 }
 
@@ -102,7 +88,6 @@ impl StopMatcher {
         }
     }
 
-    /// Feed this tick's tokens; the matched stop string when one matched.
     pub(crate) fn feed(&mut self, token_ids: &[u32]) -> Result<Option<String>, Status> {
         let Some(decoder) = self.decoder.as_mut() else {
             self.generated = self
@@ -125,8 +110,6 @@ impl StopMatcher {
                 decoder.resume();
                 continue;
             }
-            // Only string sequences are registered on the decoder, so a stop
-            // always names its matched string.
             return Ok(Some(decoder.matched_stop().unwrap_or_default().to_string()));
         }
         Ok(None)

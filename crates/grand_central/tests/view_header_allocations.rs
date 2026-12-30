@@ -1,8 +1,3 @@
-//! What a request's view headers cost a decision in allocations, against the
-//! same decision under a view that lists no header: none for up to four
-//! listed headers, one call for five to eight. A separate executable, so it
-//! can declare the counting allocator it reads.
-
 #![cfg(feature = "in-process")]
 
 mod common;
@@ -26,7 +21,6 @@ const LISTED: [&str; 8] = [
     "x-tier", "x-team", "x-region", "x-canary", "x-zone", "x-plan", "x-lane", "x-shard",
 ];
 
-/// Headers the view does not list, carried in place of listed ones.
 const UNLISTED: [&str; 8] = [
     "x-other-0",
     "x-other-1",
@@ -38,10 +32,8 @@ const UNLISTED: [&str; 8] = [
     "x-other-7",
 ];
 
-/// Allocation calls beyond a decision under a view listing no header, by listed headers carried.
 const ADDED_BY_LISTED_COUNT: [usize; 9] = [0, 0, 0, 0, 0, 1, 1, 1, 1];
 
-/// Listed view headers add the table's allocations to a decision.
 #[test]
 fn listed_view_headers_add_allocations_to_a_decision_as_the_table_states() {
     let engine_listing = |listed: &[&str]| -> &'static InProcess {

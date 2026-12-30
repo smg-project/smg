@@ -1,12 +1,3 @@
-//! Priority scheduler throughput in requests/s with a dispatcher to admit waiters on slot
-//! release. During simulated service, a successful first-byte mark protects the request.
-//!
-//! ```text
-//!   admit() ──▶ pre-TTFT window (preemptible) ──▶ first byte ──▶ service ──▶ release
-//!                     │ preempted (cancel fires)                  │
-//!                     └──────────── release ───────────────────────
-//! ```
-
 #![expect(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -32,7 +23,6 @@ use smg_auth::RequestId;
 use tokio::{runtime::Runtime, sync::watch};
 use tokio_util::sync::CancellationToken;
 
-/// Keep the built-in reservations, preemption rules and queue depths for each class.
 fn settings() -> SchedulerSettings {
     use std::collections::HashMap;
 
@@ -56,7 +46,6 @@ fn build_running(capacity: u16) -> (Arc<PriorityScheduler>, watch::Sender<u16>) 
     (scheduler, cap_tx)
 }
 
-/// Approximate a gateway's request mix.
 fn pick_class(seq: u64) -> Class {
     match seq % 20 {
         0..=11 => Class::Default,      // 60%
@@ -98,8 +87,6 @@ fn pct(sorted: &[u32], p: f64) -> u32 {
     sorted[idx]
 }
 
-/// Zero service time releases the permit immediately, with no preemption window.
-/// Otherwise `ttft` is the preemptible part of `service`.
 async fn run_load(
     scheduler: &Arc<PriorityScheduler>,
     seq: &Arc<AtomicU64>,
@@ -130,9 +117,9 @@ async fn run_load(
 
                 match outcome {
                     AdmitOutcome::Admitted(permit) => {
-                        // The scheduler may win the first-byte race even if the TTFT timer
-                        // fires first. Count either form of preemption once, without a
-                        // successful admission or latency sample.
+                        // The scheduler may win the first-byte race even if the TTFT timer fires
+                        // first. Count either form of preemption once, without a successful
+                        // admission or latency sample.
                         if service.is_zero() {
                             st.admitted += 1;
                             st.lat[class as usize].push(lat);
@@ -212,8 +199,6 @@ fn print_report(label: &str, st: &mut Stats) {
     eprintln!();
 }
 
-/// With ample slots and immediate release, measure contention on the slot CAS and registry
-/// write lock as task count rises. The dispatcher can also take the per-class queue locks.
 fn bench_contended_throughput(c: &mut Criterion) {
     let rt = multi_thread_rt();
     let (scheduler, _cap_tx) = {
@@ -242,8 +227,6 @@ fn bench_contended_throughput(c: &mut Criterion) {
     group.finish();
 }
 
-/// Oversubscription and service time let queues form and preemption fire. The one-off report
-/// samples outcomes and per-class admission latency separately from timed throughput.
 fn bench_saturated_load(c: &mut Criterion) {
     const CAPACITY: u16 = 256;
     const OFFERED: usize = 1024; // 4x oversubscription

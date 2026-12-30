@@ -1,18 +1,13 @@
-//! When request facts select the binding, the live decision must retain its position for the
-//! shadow. A model alone cannot identify it. A canary decision skips the binding's shadow.
-
 use super::*;
 
-/// With request matching, callers supply no separate holder rows for a single-profile shadow.
 #[test]
 fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
     let sized = r#"{"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"first"}"#;
-    let shadowed = r#"{"profile":"second","shadow":"third"}"#;
+    let shadowed = r#"{"profile":"second","compare":"third"}"#;
     let asking = concat!(
         r#"{"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"first","#,
-        r#""shadow":"third"},{"profile":"second"}"#
+        r#""compare":"third"},{"profile":"second"}"#
     );
-    // The host supplies tenants for canary selection.
     let built = |bindings: &str| {
         let mut document = document(bindings);
         let fourth = r#"{"filter":["healthy"],"pick":"random"}"#;
@@ -60,7 +55,7 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
         assert_eq!(said(&engine, &sized_request(7)), (Some(2), None, None));
         let with_canary = concat!(
             r#"{"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"first"},"#,
-            r#"{"profile":"second","shadow":"third","#,
+            r#"{"profile":"second","compare":"third","#,
             r#""canary":{"profile":"fourth","tenants":["acme"]}}"#
         );
         let engine = built(with_canary).expect("the document validates");
@@ -89,13 +84,13 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
         document.profiles.insert("aware".to_owned(), aware());
         document.validate().map(|_| ())
     };
-    let by_holders = r#"{"profile":"second","shadow":"aware"}"#;
+    let by_holders = r#"{"profile":"second","compare":"aware"}"#;
     assert_eq!(
         holding(&format!("{sized},{by_holders}")).err(),
         Some(SpecError::NotInBuild {
-            path: "bindings[1].shadow".to_owned(),
+            path: "bindings[1].compare".to_owned(),
             what: concat!(
-                "a shadow that reads who holds a prompt in a document that matches by a fact ",
+                "a compare profile that reads who holds a prompt in a document that matches by a fact ",
                 "of the request"
             ),
         })
@@ -103,22 +98,21 @@ fn a_shadow_beside_a_request_match_is_taken_where_it_reads_no_holder() {
     assert_eq!(holding(by_holders), Ok(()));
 }
 
-/// All rows fail the live overload filter before key lookup. The shadow must see the current pin.
 #[cfg(feature = "in-process")]
 #[test]
 fn a_keeping_decision_by_a_request_that_read_no_key_leaves_no_earlier_reading() {
     use crate::tracking::lease::{Lease, Side};
 
-    let text = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"]},
+    let text = r#"{"apiVersion":"smg.policy/v1","view":{"headers":["x-talk"],"routing_key":{"sources":[{"header":"x-talk"}]}},
         "profiles":{
           "guarded":{"filter":["healthy","not-overloaded"],
                      "score":["least-requests"],"pick":"best"},
           "open":{"filter":["healthy"],"score":["least-requests"],"pick":"best"},
           "rest":{"filter":["healthy"],"pick":"random"}},
-        "sessions":{"sticky":{"sticky_header":"x-talk"}},
+        "sessions":{"sticky":{}},
         "bindings":[
           {"match":{"model":"m","prompt_tokens":{"min":8}},"profile":"guarded",
-           "shadow":"open","sessions":"sticky"},
+           "compare":"open","sessions":"sticky"},
           {"match":{"model":"m"},"profile":"rest"}]}"#;
     let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
     let by_binding = StageRegistry::builtin().keying_by_binding();
@@ -161,7 +155,6 @@ fn a_keeping_decision_by_a_request_that_read_no_key_leaves_no_earlier_reading() 
     assert_eq!(first.map(|target| target.id), Some(rows[0].id));
 }
 
-/// Opens a scope over the rows as a plugin would.
 #[derive(Debug)]
 struct Shown;
 
@@ -187,10 +180,9 @@ impl Filter for Shown {
     }
 }
 
-/// A shadow shares live rows. Showing them to a plugin rules out a veto alongside those rows.
 #[test]
 fn a_shadow_that_shows_its_rows_gives_a_matched_model_its_word() {
-    const SHADOW: &str = r#","shadow":"seen""#;
+    const SHADOW: &str = r#","compare":"seen""#;
     let mut catalog = StageRegistry::builtin();
     catalog
         .filter("shown", || Box::new(Shown))

@@ -1,6 +1,11 @@
 # A worker has room while it runs at most one request, and capacity while
-# it is under the overload thresholds. The shorter queue wins.
+# it is under the load limit of 8 waiting requests. The shorter queue wins.
 apiVersion: smg.policy/v1
+admissions:
+  worker_load:
+    load_limits:
+      single:
+        - { limit: 8, metrics: [{ name: load.queued }] }
 profiles:
   default:
     filter:
@@ -10,3 +15,7 @@ profiles:
       - has-capacity
     score: [{ least-cost: { terms: { load.queued: 1 }, unreported: missing-as-zero } }]
     pick: best
+bindings:
+  - match: { model: "*" }
+    profile: default
+    admission: worker_load

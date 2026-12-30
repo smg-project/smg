@@ -1,7 +1,3 @@
-//! The stored-Responses read routes under a query: `GET /v1/responses/{id}`
-//! reads `include` and `stream`, `GET /v1/responses/{id}/input_items` pages by
-//! `limit`, `order` and `after`. Storage-backed: no worker is needed.
-
 use axum::{
     body::Body,
     extract::Request,
@@ -14,8 +10,6 @@ use tower::ServiceExt;
 
 use crate::common::AppTestContext;
 
-/// The app over an empty fleet, with `resp_q` stored: three input messages in
-/// the order the request gave them, under the ids the store minted.
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
 async fn app_with_a_stored_response() -> (AppTestContext, axum::Router) {
     let mut config = RouterConfig::builder()
@@ -55,8 +49,6 @@ async fn app_with_a_stored_response() -> (AppTestContext, axum::Router) {
     (ctx, app)
 }
 
-/// `resp_legacy` stored beside it: twenty-five input messages without ids,
-/// the shape of a record from before ids were minted at store time.
 #[expect(clippy::expect_used, reason = "test helper: failures should panic")]
 async fn store_a_record_without_item_ids(ctx: &AppTestContext) {
     let mut legacy = StoredResponse::new(None);
@@ -83,7 +75,6 @@ async fn store_a_record_without_item_ids(ctx: &AppTestContext) {
         .expect("the response is stored");
 }
 
-/// One GET of the app: the status, the content type and the JSON body.
 #[expect(clippy::unwrap_used, reason = "test helper: failures should panic")]
 async fn get(app: &axum::Router, uri: &str) -> (StatusCode, String, Value) {
     let request = Request::builder()
@@ -121,10 +112,6 @@ fn texts(list: &Value) -> Vec<String> {
         .collect()
 }
 
-/// `limit` bounds the page and `has_more` says whether items follow it,
-/// `order` picks the direction (the newest first by default), `after` starts
-/// the page after the item named; a value outside the contract is refused in
-/// the error envelope with the parameter named.
 #[tokio::test]
 async fn an_input_items_page_follows_limit_order_and_after() {
     let (ctx, app) = app_with_a_stored_response().await;
@@ -206,17 +193,11 @@ async fn an_input_items_page_follows_limit_order_and_after() {
     ctx.shutdown().await;
 }
 
-/// A record whose items were stored without ids pages to its end: the ids the
-/// route lists for them are the same on every read, so a client that follows
-/// `after=<last_id>` sees every item once and reaches `has_more: false`, and a
-/// second walk reads the same ids.
 #[tokio::test]
 async fn a_record_without_item_ids_pages_to_its_end() {
     let (ctx, app) = app_with_a_stored_response().await;
     store_a_record_without_item_ids(&ctx).await;
 
-    /// One walk of the record, ten items to a page: the ids in the order read,
-    /// once the pages, the texts and the ids' shape are checked.
     async fn walk(app: &axum::Router) -> Vec<String> {
         let (mut ids, mut seen, mut pages): (Vec<String>, Vec<String>, usize) =
             (Vec::new(), Vec::new(), 0);
@@ -262,11 +243,6 @@ async fn a_record_without_item_ids_pages_to_its_end() {
     ctx.shutdown().await;
 }
 
-/// `GET /v1/responses/{id}?stream=true` is refused in the error envelope (the
-/// gateway keeps no event stream of a stored response to join), never answered
-/// as a JSON object to a client that asked for events; an unknown `include`
-/// value is refused as the conversation item routes refuse it; `stream=false`
-/// and a valid `include` read the stored object.
 #[tokio::test]
 async fn a_stored_response_read_as_a_stream_is_refused_in_the_envelope() {
     let (ctx, app) = app_with_a_stored_response().await;

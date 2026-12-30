@@ -1,7 +1,3 @@
-//! A plain generate request names at most one structured constraint (a JSON
-//! schema, a regex or an EBNF grammar). Every engine client refuses two with the
-//! same words, so the gateway's answer does not depend on the worker's engine.
-
 use openai_protocol::generate::GenerateRequest;
 use smg_grpc_client::{
     sglang_scheduler::SglangSchedulerClient, tokenspeed_scheduler::TokenSpeedSchedulerClient,

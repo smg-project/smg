@@ -1,0 +1,147 @@
+shows: Under a first-fit queue when the head ticket is too large for the worker's remaining token room, the earliest ticket that fits goes ahead of both a smaller later ticket and a tighter-fitting later ticket.
+
+workers:
+  # One decode pass every 250 ms: a request of 16 output tokens runs 4 seconds.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "250", --decode-per-req-ms, "0"]
+
+script:
+  # State num_resident_tokens: 0 so HTTP load reports include the field.
+  - state_load: { worker: a, load: { num_resident_tokens: 0 } }
+  - send:
+      as: prime
+      headers: { x-smg-priority: bulk, x-smg-routing-tokens: "1" }
+      body: { model: mock-model, max_tokens: 1, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_workers
+        labels: { admission: gate }
+        # One worker counted on each of the two load_limits rows; the harness sums the rows.
+        is: 2
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0
+  # Keep 10 resident tokens on `a` (leaving 10 tokens of room) and fill the
+  # running slot with `ahead` for 4 seconds.
+  - state_load: { worker: a, load: { num_resident_tokens: 10 } }
+  - until:
+      metric:
+        name: smg_policy_admission_load_limit_use_ratio
+        labels: { admission: gate }
+        is: 0.5
+  - send:
+      as: ahead
+      open: true
+      headers: { x-smg-routing-tokens: "1" }
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - until:
+      report_read: { worker: a, running: 1 }
+  # Hold four tickets: 15 (does not fit), 6 (first fit), 2 (smallest), 8 (best fit).
+  - send:
+      as: too-big
+      open: true
+      held: true
+      headers: { x-cell-request: too-big, x-smg-routing-tokens: "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15" }
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 1
+  - send:
+      as: fits-first
+      open: true
+      held: true
+      headers: { x-cell-request: fits-first, x-smg-routing-tokens: "1,2,3,4,5,6" }
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 2
+  - send:
+      as: fits-smallest
+      open: true
+      held: true
+      headers: { x-cell-request: fits-smallest, x-smg-routing-tokens: "1,2" }
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 3
+  - send:
+      as: fits-better
+      open: true
+      held: true
+      headers: { x-cell-request: fits-better, x-smg-routing-tokens: "1,2,3,4,5,6,7,8" }
+      body: { model: mock-model, max_tokens: 16, messages: [{ role: user, content: hello }] }
+  - until:
+      metric:
+        name: smg_policy_admission_requests_total
+        labels: { admission: gate, band: "0", result: held }
+        is: 4
+  # `ahead` ends: `too-big` (15) does not fit in 10, so first-fit picks `fits-first` (6),
+  # where smallest-first would pick `fits-smallest` (2) and best-fit `fits-better` (8).
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 1
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: fits-first }
+        is: 1
+      within_ms: 2000
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 2
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: fits-smallest }
+        is: 1
+      within_ms: 2000
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 3
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: fits-better }
+        is: 1
+      within_ms: 2000
+  # Free the resident tokens so `too-big` (15 <= 20) drains cleanly.
+  - state_load: { worker: a, load: { num_resident_tokens: 0 } }
+  - until:
+      metric:
+        name: smg_policy_admission_tickets_total
+        labels: { admission: gate, band: "0", end: turn }
+        is: 4
+      within_ms: 15000
+  - until:
+      metric:
+        name: smg_worker_selection_total
+        labels: { policy: too-big }
+        is: 1
+      within_ms: 2000
+  - until:
+      metric:
+        name: smg_policy_admission_held
+        labels: { admission: gate }
+        is: 0
+
+expect:
+  - answers:
+      of: prime
+      status: 200

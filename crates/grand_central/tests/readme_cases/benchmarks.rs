@@ -1,6 +1,3 @@
-//! Check the benchmarks page against Cargo.toml and the gate files. Literal matches can
-//! miss errors or flag valid TOML and Markdown written in other forms.
-
 use std::{fs, io, path::Path};
 
 use crate::{benchmarks, command_faults, commands, fence, spans};
@@ -22,7 +19,6 @@ struct Entry<'a> {
     text: &'a str,
 }
 
-/// Only the first assignment to `key` counts, even if it has no double-quoted values.
 fn quoted<'a>(entry: &'a str, key: &str) -> Vec<&'a str> {
     entry
         .lines()
@@ -33,8 +29,7 @@ fn quoted<'a>(entry: &'a str, key: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// Expect `[[bench]]` alone on a line and a double-quoted name. A leading `[` ends the entry.
-/// If no path is read, use Cargo's default `benches/<name>.rs`.
+/// If a bench entry has no path, Cargo's default `benches/<name>.rs` is used.
 fn entries(manifest: &str) -> Vec<Entry<'_>> {
     manifest
         .split("\n[[bench]]\n")
@@ -55,8 +50,6 @@ fn entries(manifest: &str) -> Vec<Entry<'_>> {
         .collect()
 }
 
-/// Count lines starting with `[[bench]]` after indentation to catch skipped entries.
-/// In parsed entries, `required-features` must close on the line that `quoted` reads.
 fn unread(manifest: &str, entries: &[Entry<'_>]) -> Vec<String> {
     let mut faults = Vec::new();
     let heads = manifest
@@ -95,10 +88,6 @@ fn ruled(line: &str) -> bool {
     line.contains('-') && line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
 }
 
-/// Outside fences, the last heading's first code span sets the folder, or none if absent.
-/// Read consecutive `|` lines after `TARGETS`. A bare header is allowed. If the first line
-/// isn't a separator, flag it but still read it as data. Separator cell counts don't matter.
-/// In the first cell, the first code span names the target and the rest name features.
 fn rows(page: &str) -> (Vec<Row<'_>>, Vec<String>) {
     let (mut rows, mut faults) = (Vec::new(), Vec::new());
     let (mut folder, mut fenced) = ("", false);
@@ -145,8 +134,6 @@ fn rows(page: &str) -> (Vec<Row<'_>>, Vec<String>) {
     (rows, faults)
 }
 
-/// Rows must match parsed manifest targets one to one, with required features in any order.
-/// The heading must name the source folder with a trailing slash. File and target names may differ.
 fn faults(rows: &[Row<'_>], entries: &[Entry<'_>]) -> Vec<String> {
     let mut faults = Vec::new();
     for (at, row) in rows.iter().enumerate() {
@@ -188,9 +175,7 @@ struct GateFile {
     text: String,
 }
 
-/// Report the minimum and maximum as whole percentages (`10–15%` or `10%` if equal).
-/// Expect `threshold` at column one and `0.` with up to two digits after `=` (`0.4` is 40%).
-/// Return `None` if no assignment matches or any matching value is unreadable.
+/// `threshold` is read as a fraction with up to two digits after `0.`, so `0.4` is 40%.
 fn thresholds(text: &str) -> Option<String> {
     let mut percents = Vec::new();
     for line in text.lines() {
@@ -215,10 +200,6 @@ fn thresholds(text: &str) -> Option<String> {
     })
 }
 
-/// Require a row for each gate file containing the path prefix `SOURCES`. Match links by file
-/// name and reject duplicates. The file must quote the manifest target's source path, and cell
-/// four must match `thresholds`. Read consecutive `|` lines after the first `GATES` header even
-/// inside a fence, skipping separator lines.
 fn gate_faults(page: &str, entries: &[Entry<'_>], files: &[GateFile]) -> Vec<String> {
     let mut faults = Vec::new();
     let mut linked: Vec<&str> = Vec::new();
@@ -276,9 +257,6 @@ fn gate_faults(page: &str, entries: &[Entry<'_>], files: &[GateFile]) -> Vec<Str
     faults
 }
 
-/// `command_faults` checks the whole line. Cargo passes words after `--` to the benchmark.
-/// Before `--`, read the word after each flag's first occurrence. `--bench` must name a
-/// manifest target. List any required features explicitly in `--features`, even if implied.
 fn bench_faults(command: &str, entries: &[Entry<'_>]) -> Vec<String> {
     let mut faults = command_faults(command);
     let words: Vec<&str> = command
@@ -398,7 +376,6 @@ fn rust_files(crate_dir: &Path, dir: &Path, files: &mut Vec<String>) -> io::Resu
     Ok(())
 }
 
-/// Cargo.toml reserves separate folders for bench modules.
 #[test]
 fn a_folder_of_bench_targets_holds_no_module() {
     let entries = entries(include_str!("../../Cargo.toml"));
@@ -459,7 +436,6 @@ fn the_check_of_the_targets_holds_each_rule_on_a_short_text() {
     assert_eq!(count("| `one` | A row. |\n| `three` | None. |", two), 1);
     assert_eq!(count(one, "| `two` | A row. |"), 1);
     assert_eq!(count(&format!("{one}\n{two}"), ""), 1);
-    // An unnamed row in place of a required one also leaves a target missing.
     assert_eq!(count(&format!("{one}\n| plain | No target. |"), two), 1);
     assert_eq!(count(one, "| plain | No target. |"), 2);
     let unruled = page(one, two).replacen("|---|---|\n", "", 1);
@@ -560,7 +536,6 @@ fn the_check_of_the_gates_holds_each_rule_on_a_short_text() {
     assert_eq!(count(&one.replace("15%", "20%"), two), 1);
     assert_eq!(count(one, ""), 1);
     assert_eq!(count(one, one), 2);
-    // An unknown file name here also leaves the expected gate file without a row.
     assert_eq!(count(one, &two.replace("two.toml", "gone.toml")), 2);
     assert_eq!(gate_faults("No table.\n", &entries, &files).len(), 2);
 }

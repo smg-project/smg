@@ -1,7 +1,3 @@
-//! The kernel's calls a row asks for itself, on a target that has them: a
-//! thread's core, and one thread's cycles and instructions in user space.
-//! The bench's root keeps the stand-in for a target without them.
-
 use std::ffi::{c_int, c_long, c_ulong, c_void};
 
 extern "C" {
@@ -12,10 +8,8 @@ extern "C" {
     fn close(file: c_int) -> c_int;
 }
 
-/// A core mask as the kernel reads one: 1,024 cores.
 type Mask = [u64; 16];
 
-/// The cores the calling thread may run on, in their order.
 pub(super) fn given() -> Vec<usize> {
     let mut mask: Mask = [0; 16];
     // SAFETY: the mask is `size_of_val(&mask)` writable bytes, and thread 0 is the caller.
@@ -29,8 +23,6 @@ pub(super) fn given() -> Vec<usize> {
     cores.collect()
 }
 
-/// Pins `thread` to `core` alone, the caller for thread 0; whether the
-/// kernel took it.
 pub(super) fn pin(thread: c_int, core: usize) -> bool {
     let mut mask: Mask = [0; 16];
     let Some(word) = mask.get_mut(core / 64) else {
@@ -41,13 +33,11 @@ pub(super) fn pin(thread: c_int, core: usize) -> bool {
     unsafe { sched_setaffinity(thread, size_of_val(&mask), mask.as_ptr()) == 0 }
 }
 
-/// The number of `perf_event_open`, which the C library wraps in no call.
 #[cfg(target_arch = "x86_64")]
 const PERF_EVENT_OPEN: c_long = 298;
 #[cfg(target_arch = "aarch64")]
 const PERF_EVENT_OPEN: c_long = 241;
 
-/// The first version of the kernel's `perf_event_attr`: 64 bytes.
 #[repr(C)]
 #[derive(Default)]
 struct Attr {
@@ -63,14 +53,9 @@ struct Attr {
     config1: u64,
 }
 
-/// One hardware counter over one thread's own work: user space, no
-/// kernel and no hypervisor.
 pub(super) struct Counter(c_int);
 
 impl Counter {
-    /// A counter of `thread`'s cycles (`event` 0) or instructions (1),
-    /// counting from now; none where the kernel or the host has none
-    /// to give.
     pub(super) fn open(thread: c_int, event: u64) -> Option<Self> {
         let attr = Attr {
             size: 64,
@@ -98,7 +83,6 @@ impl Counter {
             .map(Self)
     }
 
-    /// The count so far.
     pub(super) fn count(&self) -> Option<u64> {
         let mut count = 0_u64;
         // SAFETY: the buffer is the eight bytes of `count`.

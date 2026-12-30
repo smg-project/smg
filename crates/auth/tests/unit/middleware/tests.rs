@@ -133,8 +133,6 @@ fn test_control_plane_auth_state_with_api_keys() {
     assert!(state.is_auth_required());
 }
 
-/// The handler the middleware admits to answers with the principal it
-/// finds in the request, so the test sees what reached it.
 async fn whoami(request: Request<Body>) -> String {
     request
         .principal()
@@ -170,10 +168,6 @@ async fn call(
     (status, challenge, String::from_utf8(body.to_vec()).unwrap())
 }
 
-/// The API-key credential through the one admission path: a missing or
-/// unknown token is refused with the realm's challenge, a role short of
-/// the method is forbidden, and an admitted caller reaches the handler as
-/// the principal its key names.
 #[tokio::test]
 async fn an_api_key_caller_is_refused_forbidden_or_admitted_through_one_path() {
     use axum::{middleware::from_fn_with_state, routing::get, Router};
@@ -232,10 +226,6 @@ async fn an_api_key_caller_is_refused_forbidden_or_admitted_through_one_path() {
     );
 }
 
-/// The JWT credential through the same path: a signed token is admitted
-/// as the principal its claims name, and a token that is a JWT in shape
-/// but does not verify is refused at once with the challenge and the
-/// reason, with no fall-back to the API keys.
 #[tokio::test]
 async fn a_jwt_caller_is_admitted_or_refused_through_the_same_path() {
     use axum::{middleware::from_fn_with_state, routing::get, Router};
@@ -278,7 +268,6 @@ async fn a_jwt_caller_is_admitted_or_refused_through_the_same_path() {
     );
     assert!(body.starts_with("Invalid JWT: "), "{body}");
 
-    // A token that is not a JWT in shape still reaches the API keys.
     let (status, _, body) = call(&app, "GET", Some("ops-key")).await;
     assert_eq!(
         (status, body),
@@ -286,9 +275,6 @@ async fn a_jwt_caller_is_admitted_or_refused_through_the_same_path() {
     );
 }
 
-/// The audit lines one call through the middleware writes, with its
-/// status: `method` on `/workers` with `key`, carrying the request id the
-/// gateway's edge layer would have set.
 async fn audited_call(
     audit_enabled: bool,
     method: &str,
@@ -431,10 +417,6 @@ async fn a_read_writes_the_admission_line_alone() {
     );
 }
 
-/// The audit lines of a mutation whose client leaves after the first
-/// poll: `handler` waits at a gate, the middleware's future is polled
-/// once and dropped, the gate opens, and the lines are read once the
-/// task has written its outcome (or after a thousand yields).
 async fn lines_after_the_client_left(
     handler: axum::routing::MethodRouter<Arc<tokio::sync::Notify>>,
 ) -> Vec<Vec<(String, String)>> {
@@ -492,9 +474,6 @@ async fn lines_after_the_client_left(
     events
 }
 
-/// The client of a mutation leaves after the first poll: the handler's
-/// gate opens, and the outcome line still reaches the audit log under the
-/// request's subscriber.
 #[tokio::test]
 async fn a_mutation_whose_client_leaves_still_writes_its_outcome_line() {
     use axum::routing::post;
@@ -525,10 +504,6 @@ async fn a_mutation_whose_client_leaves_still_writes_its_outcome_line() {
     assert_eq!(field(outcome, "request_id"), Some("req-7"), "{outcome:?}");
 }
 
-/// The client of a mutation leaves after the first poll: the record keeps
-/// the hold the state hands out until its outcome line is written and
-/// releases it after the line, whether the handler answers or panics,
-/// so a shutdown drain that waits on the hold waits for the line.
 #[tokio::test]
 async fn a_departed_clients_mutation_keeps_its_hold_until_the_outcome_line() {
     use std::{
@@ -547,8 +522,6 @@ async fn a_departed_clients_mutation_keeps_its_hold_until_the_outcome_line() {
         config::ApiKeyEntry,
     };
 
-    /// A hold that counts itself while it lives and notes, when it goes,
-    /// how many audit lines the capture held by then.
     struct Held {
         count: Arc<AtomicUsize>,
         lines: Arc<FieldCapture>,
@@ -617,7 +590,6 @@ async fn a_departed_clients_mutation_keeps_its_hold_until_the_outcome_line() {
             "the handler waits at its gate"
         );
         assert_eq!(held.load(Ordering::Acquire), 1, "the record took its hold");
-        // The client leaves; the task runs on to its gate with the hold.
         drop(call);
         for _ in 0..8 {
             tokio::task::yield_now().await;
@@ -654,8 +626,6 @@ async fn a_departed_clients_mutation_keeps_its_hold_until_the_outcome_line() {
     }
 }
 
-/// The client leaves, then the handler panics: the task's record still
-/// writes the outcome line, at 500 with no resource.
 #[tokio::test]
 async fn a_handler_that_panics_after_the_client_left_still_writes_its_outcome_line() {
     use axum::routing::post;
@@ -680,10 +650,6 @@ async fn a_handler_that_panics_after_the_client_left_still_writes_its_outcome_li
     assert_eq!(field(outcome, "resource"), None, "{outcome:?}");
 }
 
-/// The runtime drops the task of a mutation in flight (the process stops
-/// with the handler at work, no panic): the record writes no outcome
-/// line. No client was answered a 500, so the audit trail keeps the
-/// admission line alone.
 #[test]
 fn a_task_the_runtime_drops_writes_no_outcome_line() {
     use std::{
@@ -736,14 +702,11 @@ fn a_task_the_runtime_drops_writes_no_outcome_line() {
             call.as_mut().poll(&mut cx).is_pending(),
             "the handler waits at its gate"
         );
-        // The client leaves; the task runs on to its gate.
         drop(call);
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
     });
-    // The runtime goes with the task at its gate: the task's future is
-    // dropped on this thread, under the capture, with no panic.
     tracing::subscriber::with_default(capture.clone(), || drop(runtime));
 
     let events = capture.events.lock().unwrap().clone();
@@ -755,8 +718,6 @@ fn a_task_the_runtime_drops_writes_no_outcome_line() {
     );
 }
 
-/// A handler that ends without an answer: the request answers 500 and
-/// the outcome line says so, with no resource.
 #[tokio::test]
 async fn a_handler_that_ends_without_an_answer_is_recorded_as_a_500() {
     use crate::audit::tests::field;
@@ -771,9 +732,6 @@ async fn a_handler_that_ends_without_an_answer_is_recorded_as_a_500() {
     assert_eq!(field(outcome, "resource"), None, "{outcome:?}");
 }
 
-/// A read the gateway named admin-only: the `user` role is refused by
-/// the gate with the denial line and no admission line, as for a
-/// mutation; the `admin` role reads it with the admission line alone.
 #[tokio::test]
 async fn an_admin_only_read_refuses_the_user_role_with_the_denial_line() {
     use axum::{middleware::from_fn_with_state, routing::get, Router};

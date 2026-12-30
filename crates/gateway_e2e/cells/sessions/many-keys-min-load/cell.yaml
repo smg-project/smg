@@ -1,0 +1,92 @@
+shows: Under min_load, forty new keys sent while one key holds four requests on a worker fill the other worker first, and both end at twenty-two.
+
+workers:
+  # A decode pass of 4 seconds: a request of the default 4 output tokens
+  # runs 12 seconds or more, so each placement sees every request placed
+  # before it in flight, and all of them end by themselves after the last.
+  - name: a
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "4000", --decode-per-req-ms, "0"]
+  - name: b
+    args: [--engine, realistic, --timing, linear, --decode-base-ms, "4000", --decode-per-req-ms, "0"]
+
+# One open send a request: a step ends when a worker has counted its
+# request, so the next placement reads it in flight. Requests that left
+# together would read the same counts and could land on one worker.
+script:
+  # One key's four requests: they follow its pin, so its worker carries
+  # four requests in flight and one session.
+  - send: { as: heavy-1, open: true, headers: { x-session-id: heavy } }
+  - send: { as: heavy-2, open: true, headers: { x-session-id: heavy } }
+  - send: { as: heavy-3, open: true, headers: { x-session-id: heavy } }
+  - send: { as: heavy-4, open: true, headers: { x-session-id: heavy } }
+  # The key is in flight on one worker alone.
+  - until:
+      metric: { name: smg_worker_routing_keys_active, is: 1 }
+      within_ms: 1000
+  # Each new key goes to the worker with fewer in flight: the first four to
+  # the other worker, then each worker in turn. Placed by the sessions each
+  # worker holds (`min_group`), the first alone would go there, and the
+  # heavy key's worker would end with 23 or 24. Placed by round-robin
+  # (`delegate`), the keys would take the workers in turn, and it would end
+  # with 24.
+  - send: { as: k-0, open: true, headers: { x-session-id: k-0 } }
+  - send: { as: k-1, open: true, headers: { x-session-id: k-1 } }
+  - send: { as: k-2, open: true, headers: { x-session-id: k-2 } }
+  - send: { as: k-3, open: true, headers: { x-session-id: k-3 } }
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${a}" }, is: 4 }
+      within_ms: 1000
+  - until:
+      metric: { name: smg_worker_requests_active, labels: { worker: "${b}" }, is: 4 }
+      within_ms: 1000
+  - send: { as: k-4, open: true, headers: { x-session-id: k-4 } }
+  - send: { as: k-5, open: true, headers: { x-session-id: k-5 } }
+  - send: { as: k-6, open: true, headers: { x-session-id: k-6 } }
+  - send: { as: k-7, open: true, headers: { x-session-id: k-7 } }
+  - send: { as: k-8, open: true, headers: { x-session-id: k-8 } }
+  - send: { as: k-9, open: true, headers: { x-session-id: k-9 } }
+  - send: { as: k-10, open: true, headers: { x-session-id: k-10 } }
+  - send: { as: k-11, open: true, headers: { x-session-id: k-11 } }
+  - send: { as: k-12, open: true, headers: { x-session-id: k-12 } }
+  - send: { as: k-13, open: true, headers: { x-session-id: k-13 } }
+  - send: { as: k-14, open: true, headers: { x-session-id: k-14 } }
+  - send: { as: k-15, open: true, headers: { x-session-id: k-15 } }
+  - send: { as: k-16, open: true, headers: { x-session-id: k-16 } }
+  - send: { as: k-17, open: true, headers: { x-session-id: k-17 } }
+  - send: { as: k-18, open: true, headers: { x-session-id: k-18 } }
+  - send: { as: k-19, open: true, headers: { x-session-id: k-19 } }
+  - send: { as: k-20, open: true, headers: { x-session-id: k-20 } }
+  - send: { as: k-21, open: true, headers: { x-session-id: k-21 } }
+  - send: { as: k-22, open: true, headers: { x-session-id: k-22 } }
+  - send: { as: k-23, open: true, headers: { x-session-id: k-23 } }
+  - send: { as: k-24, open: true, headers: { x-session-id: k-24 } }
+  - send: { as: k-25, open: true, headers: { x-session-id: k-25 } }
+  - send: { as: k-26, open: true, headers: { x-session-id: k-26 } }
+  - send: { as: k-27, open: true, headers: { x-session-id: k-27 } }
+  - send: { as: k-28, open: true, headers: { x-session-id: k-28 } }
+  - send: { as: k-29, open: true, headers: { x-session-id: k-29 } }
+  - send: { as: k-30, open: true, headers: { x-session-id: k-30 } }
+  - send: { as: k-31, open: true, headers: { x-session-id: k-31 } }
+  - send: { as: k-32, open: true, headers: { x-session-id: k-32 } }
+  - send: { as: k-33, open: true, headers: { x-session-id: k-33 } }
+  - send: { as: k-34, open: true, headers: { x-session-id: k-34 } }
+  - send: { as: k-35, open: true, headers: { x-session-id: k-35 } }
+  - send: { as: k-36, open: true, headers: { x-session-id: k-36 } }
+  - send: { as: k-37, open: true, headers: { x-session-id: k-37 } }
+  - send: { as: k-38, open: true, headers: { x-session-id: k-38 } }
+  - send: { as: k-39, open: true, headers: { x-session-id: k-39 } }
+  # The forty-four end by themselves; the cell ends with none open.
+  - until:
+      report_read: { worker: a, running: 0, waiting: 0 }
+      within_ms: 30000
+  - until:
+      report_read: { worker: b, running: 0, waiting: 0 }
+      within_ms: 30000
+
+expect:
+  # 4 + 18 on the heavy key's worker, 22 on the other.
+  - received: { a: 22, b: 22 }
+  # Each key pins its worker: forty-one keys in the table.
+  - metric:
+      name: smg_manual_policy_cache_entries
+      is: 41

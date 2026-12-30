@@ -1,14 +1,14 @@
-shows: A shadow that picks the overloaded worker for half the requests sends it none, and its series counts each request once.
+shows: A compare profile that picks the overloaded worker for half the requests sends it none, and its series counts each request once.
 
 workers:
   - name: a
   - name: b
 
 script:
-  # Eight waiting requests put b at the default overload threshold.
+  # Eight waiting requests put b at the spec's load limit.
   - state_load: { worker: b, load: { num_waiting_reqs: 8 } }
   - until:
-      metric: { name: smg_workers_overloaded, labels: { model: mock-model }, is: 1 }
+      report_read: { worker: b, waiting: 8 }
   # One after the other, so twin's turns alternate.
   - send: { as: chats, count: 10 }
 
@@ -23,20 +23,20 @@ expect:
       name: smg_worker_selection_total
       labels: { policy: live }
       is: 10
-  # A shadow's pick is no selection.
+  # A compare profile's pick is no selection.
   - metric:
       name: smg_worker_selection_total
       is: 10
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       is: 10
   # Over an even count, twin's turns meet a on every second request.
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: agreed }
       is: 5
   - metric:
-      name: smg_policy_shadow_decisions_total
+      name: smg_policy_compare_decisions_total
       labels: { binding: "0", side: single, kind: other-target }
       is: 5
   # No request to the gateway stays open, so it reads every body whole.
@@ -44,3 +44,10 @@ expect:
       name: smg_router_request_body_path_total
       labels: { path: buffered }
       is: 10
+
+mutants:
+  - name: drop-live-filter
+    spec:
+      profiles:
+        live:
+          filter: null

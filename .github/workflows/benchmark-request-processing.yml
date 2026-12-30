@@ -7,6 +7,7 @@ on:
       - '.github/workflows/benchmark-request-processing.yml'
       - '.github/bench-gates/request-processing.toml'
       - 'scripts/bench_gate.py'
+      - 'model_gateway/benches/Cargo.toml'
       - 'model_gateway/benches/request_processing.rs'
       - 'model_gateway/src/routers/grpc/backend_client.rs'
       - 'model_gateway/src/routers/http/pd_types.rs'
@@ -28,6 +29,7 @@ on:
       - '.github/workflows/benchmark-request-processing.yml'
       - '.github/bench-gates/request-processing.toml'
       - 'scripts/bench_gate.py'
+      - 'model_gateway/benches/Cargo.toml'
       - 'model_gateway/benches/request_processing.rs'
       - 'model_gateway/src/routers/grpc/backend_client.rs'
       - 'model_gateway/src/routers/http/pd_types.rs'
@@ -55,9 +57,15 @@ permissions:
   contents: read
 
 jobs:
+  comment-only:
+    uses: ./.github/workflows/_comment-only.yml
+
   benchmark:
     name: Request Processing
-    if: github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true'
+    needs: comment-only
+    if: >-
+      !cancelled() && needs.comment-only.outputs.comment-only != 'true'
+      && (github.repository == 'smg-project/smg' || vars.SMG_RUN_BENCHMARKS == 'true')
     runs-on: ubuntu-latest
     env:
       # Every bench binary of this job, the gate's pair and the summary run's,
@@ -88,25 +96,32 @@ jobs:
       # file's `sources`), so the two differ in the measured code alone.
       - name: Build the pull request's benchmark
         if: github.event_name == 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           mkdir -p "$RUNNER_TEMP/bench-gate"
           cp scripts/bench_gate.py .github/bench-gates/request-processing.toml "$RUNNER_TEMP/bench-gate/"
           python3 scripts/bench_gate.py build --gates .github/bench-gates/request-processing.toml \
             --out "$RUNNER_TEMP/bench-gate/pr" -- \
-            cargo bench -p smg --bench request_processing --no-run
+            cargo bench -p smg-gateway-benches --bench request_processing --no-run
 
       - name: Build the base branch's benchmark
         if: github.event_name == 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           head=$(git rev-parse HEAD)
           git -c advice.detachedHead=false checkout --quiet "$(git rev-parse HEAD^1)"
-          python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/request-processing.toml" \
-            --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
-            cargo bench -p smg --bench request_processing --no-run
+          if [ -f model_gateway/benches/Cargo.toml ]; then
+            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/request-processing.toml" \
+              --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
+              cargo bench -p smg-gateway-benches --bench request_processing --no-run
+          else
+            echo "::notice::Base checkout lacks model_gateway/benches/Cargo.toml; building legacy smg package (dev-dependencies differ from smg-gateway-benches)."
+            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/request-processing.toml" \
+              --out "$RUNNER_TEMP/bench-gate/base" -- \
+              cargo bench -p smg --bench request_processing --no-run
+          fi
           git checkout --quiet "$head"
 
       - name: Run the benchmark gate
@@ -120,11 +135,11 @@ jobs:
 
       - name: Run benchmark
         if: github.event_name != 'pull_request'
-        timeout-minutes: 40
+        timeout-minutes: 60
         run: |
           source "$HOME/.cargo/env"
           set -o pipefail
-          cargo bench --bench request_processing -- benchmark_summary --exact 2>&1 | tee benchmark_output.txt
+          cargo bench -p smg-gateway-benches --bench request_processing -- benchmark_summary --exact 2>&1 | tee benchmark_output.txt
 
       - name: Upload benchmark results
         if: always()

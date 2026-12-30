@@ -18,8 +18,8 @@
 //! again counts generations anew). From there it pushes each generation that enters while it
 //! stands, once, under the fence's verdict at that instant ([`push`]); one whose spec the door does
 //! not hold yet is pushed once it does. A `SpecAck` is kept with the seat and ends nothing
-//! ([`acked`]); no push waits for one. Ticket turns and leases to put out go out as `Turns` and
-//! `Preempt` ([`tell_turns`], [`tell_named`]); each frame states the count of present gateways
+//! ([`acked`]); no push waits for one. Turns, preempts and moved block sizes go out as `Turns`,
+//! `Preempt` and `HashingPush` ([`tell_turns`], [`tell_named`]); each frame states the count
 //! ([`Answers`]). The lifecycle's three frames are served in [`lifecycle`](super::lifecycle).
 //!
 //! # Invariants
@@ -42,6 +42,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use prost::{encoding, Message as _};
 use tokio::{sync::mpsc, time};
 use tonic::{codegen::tokio_stream::Stream, Code, Status, Streaming};
 use tracing::{debug, info, warn};
@@ -56,6 +57,7 @@ use super::{
     hello_pages::{holds_nothing, KeysRead, Pages},
     principal::Principal,
     service::{LeaseHand, Shared},
+    settings::Mismatch,
     wire::{millis, spec_push},
     PROTOCOL_FLOOR, PROTOCOL_VERSION,
 };
@@ -66,50 +68,36 @@ use crate::{
         protocol::{frame_ranges::VETOES_MAX, SESSION_REPLACED, TAKES_TICKETS},
     },
     tracking::lease::DISPATCH_TTL,
+    worker_host::KvTables,
 };
 
-/// How long a gateway stays present after its session ended with no new `Hello`; a session a
-/// newer one replaced that still runs holds it one period more at most.
 pub(crate) const GRACE_PERIOD: Duration = Duration::from_secs(10);
 
-/// How many gateways are present at most, each with a standing session or
-/// inside its grace period: a `Hello` that would add one past it is refused.
 pub(crate) const PRESENT_MAX: usize = 4_096;
 
-/// The longest release string of a peer that the log reads.
 const RELEASE_MAX: usize = 64;
 
-/// How long a stream may stand with no `Hello`: one that says none is
-/// ended, so a silent stream holds no listener past it.
 pub(crate) const HELLO_DEADLINE: Duration = Duration::from_secs(5);
 
 /// How long a `Hello`'s pages may take in all, in [`HELLO_DEADLINE`]s: each page has that
 /// deadline whole, so a stream that drips them would else hold its listener with no end.
 const PAGES_DEADLINES: u32 = 6;
 
-/// The refusal of a `Hello` on a replica that does not lead.
 const NOT_LEADING: &str = "this controller does not lead: find the leader through Leader";
 
-/// How many vetoes a `Hello` lists at most: what a gateway holds.
 const LISTED_MAX: usize = VETOES_MAX;
 
-/// How often a gateway polls `Leader` for its term floor.
 const LEADER_POLL: Duration = Duration::from_secs(1);
 
 /// The frames a session sends before its loop reads again: a `Welcome` and the spec behind it, or
 /// a `NotLeader`, then the status the stream ends with. A frame past them waits for room.
 const OUT_QUEUE: usize = 4;
 
-/// The tickets one `Turns` frame names at most: eight thousand bytes of
-/// them.
 const TURNS_MAX: usize = 1_024;
 
 type Out = Result<proto::ControllerFrame, Status>;
 
-/// The stream a `Session` call answers on: the session's frames, and the
-/// session's loop polled with them.
 pub(crate) struct Frames {
-    /// `None` once the session ended.
     session: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     out: mpsc::Receiver<Out>,
 }
@@ -121,7 +109,6 @@ impl Stream for Frames {
         let this = self.get_mut();
         if let Some(session) = this.session.as_mut() {
             if session.as_mut().poll(cx).is_ready() {
-                // Its sender goes with it: the queue drains, then ends.
                 this.session = None;
             }
         }
@@ -129,7 +116,6 @@ impl Stream for Frames {
     }
 }
 
-/// Serves one `Session` stream of `principal`.
 pub(crate) fn serve(
     shared: Arc<Shared>,
     principal: Principal,
@@ -147,27 +133,16 @@ pub(crate) fn serve(
     }
 }
 
-/// The session's side of its stream. Each frame is numbered here, carries the term its caller read
-/// from the fence, and states in `ControllerFrame.gateways` the count of present gateways
-/// ([`Gateways::stated`]), its own among them. The field is always written, 0 where the table
-/// states no count and on a `NotLeader`, so a gateway reads off its `Welcome` that this controller
-/// states counts; a build that predates the field reads past it. A count other than the last frame
-/// stated goes at the sweep's next pass in a frame with no member ([`Self::alone`]), only on a
-/// session whose `Hello` sets `reads_counts`: a client that reads no frame behind its `Welcome`
-/// never sets it, so no such frame fills its stream's window.
+/// `ControllerFrame.gateways` is always written, 0 where the table states no count and on a
+/// `NotLeader`, so a gateway reads off its `Welcome` that this controller states counts.
 struct Answers {
     sender: mpsc::Sender<Out>,
     seq: u64,
-    /// The table whose count each frame states.
     gateways: Arc<Gateways>,
-    /// The count the session's last frame stated, 0 before its first
-    /// ([`Self::moved`]).
     told: u32,
 }
 
 impl Answers {
-    /// The side of a session whose stream `sender` feeds, ahead of its
-    /// first frame: each frame states the count of `gateways`.
     fn over(sender: mpsc::Sender<Out>, gateways: &Arc<Gateways>) -> Self {
         Self {
             sender,
@@ -177,8 +152,6 @@ impl Answers {
         }
     }
 
-    /// Sends one frame under `term`. A stream that is gone takes nothing:
-    /// the loop then ends by its reader.
     async fn frame(&mut self, term: u64, frame: controller_frame::Frame) {
         let gateways = self.gateways.stated();
         self.envelope(term, gateways, Some(frame)).await;
@@ -191,24 +164,15 @@ impl Answers {
         let _ = self.sender.try_send(Ok(answer));
     }
 
-    /// The count that the table states, where it is another than the
-    /// session's last frame stated: the count a frame with no member is
-    /// owed for ([`Self::alone`]), on a session whose gateway reads its
-    /// counts. One load.
     fn moved(&self) -> Option<u32> {
         let gateways = self.gateways.stated();
         (gateways != self.told).then_some(gateways)
     }
 
-    /// Sends one frame with no member under `term`, stating `gateways`, a
-    /// count that moved ([`Self::moved`]). A reader of any build takes it.
-    /// Its caller sends it only behind the session's `Welcome`.
     async fn alone(&mut self, term: u64, gateways: u32) {
         self.envelope(term, gateways, None).await;
     }
 
-    /// Numbers and sends one frame of `frame`, or of no member, that states
-    /// `gateways`, a 0 too.
     async fn envelope(&mut self, term: u64, gateways: u32, frame: Option<controller_frame::Frame>) {
         let answer = self.numbered(term, gateways, frame);
         let _ = self.sender.send(Ok(answer)).await;
@@ -230,9 +194,6 @@ impl Answers {
         }
     }
 
-    /// The `NotLeader` of a replica whose fence read closed: the leader
-    /// `Leader` names, under the highest term this replica knows. It states
-    /// a count of 0: only a leader holds one.
     async fn not_leader(&mut self, shared: &Shared) {
         let leader = shared.leader_elsewhere();
         let frame = controller_frame::Frame::NotLeader(proto::NotLeader {
@@ -247,11 +208,8 @@ impl Answers {
     }
 }
 
-/// Pushes the door's spec of the standing generation, under `term` (its caller read the fence),
-/// unless that is `pushed`, the generation this session pushed last; returns the one pushed last.
-/// The door shows the number and the bytes together, so no push names one generation over
-/// another's bytes. Nothing is pushed where the store runs no generation or the door does not hold
-/// the spec of the one it runs.
+/// Returns the generation pushed last; the door shows the number and the bytes together, so no push
+/// names one generation over another's bytes.
 async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) -> u64 {
     match shared.generations.document(0) {
         Ok(document) if document.generation != pushed => {
@@ -261,6 +219,87 @@ async fn push(shared: &Shared, term: u64, pushed: u64, answers: &mut Answers) ->
             generation
         }
         _ => pushed,
+    }
+}
+
+type Hashing = Vec<proto::ModelHashing>;
+
+/// Shared `HashingPush` built once per sweep against the minimum envelope (`seq = 1`, `gw = 0`)
+/// so each session can only trim, never grow, the list.
+#[derive(Clone, Default)]
+pub(crate) struct HashingSnapshot {
+    pub(crate) epoch: u32,
+    total: usize,
+    bytes: usize,
+    models: Arc<[proto::ModelHashing]>,
+}
+
+/// True when `epoch` is ahead of `told` in wrapping `u32` order.
+pub(crate) fn newer(epoch: u32, told: u32) -> bool {
+    epoch.wrapping_sub(told).cast_signed() > 0
+}
+
+fn max_member(seq: u64, term: u64, gw: u32) -> usize {
+    let v = encoding::encoded_len_varint;
+    // Tags 1, 2, 8 and 3/9 take 1 byte each; a 4 MiB member length varint takes 4 bytes.
+    4 * 1024 * 1024 - 8 - v(seq) - v(term) - v(u64::from(gw))
+}
+
+fn warn_cut(gateway: &str, told: usize, total: usize) {
+    if let Some(left_out) = total.checked_sub(told).filter(|&n| n > 0) {
+        warn!(
+            %gateway,
+            told,
+            left_out,
+            "the block sizes of record pass a Session frame's 4 MiB: the gateway is told no size for the models left out"
+        );
+    }
+}
+
+fn hashing_of(mut sizes: Vec<(String, u32)>, mut used: usize, cap: usize) -> (Hashing, usize) {
+    sizes.sort_unstable();
+    let mut models = Vec::with_capacity(sizes.len());
+    for (model, block_size) in sizes {
+        let entry = proto::ModelHashing {
+            model,
+            block_size,
+            kind: proto::HashKind::Token.into(),
+            seed_rule: String::new(),
+        };
+        // Tags 6 (`Welcome.hashing`) and 1 (`HashingPush.models`) both use a 1-byte key.
+        let next = used.saturating_add(encoding::message::encoded_len(1, &entry));
+        if next > cap {
+            break;
+        }
+        used = next;
+        models.push(entry);
+    }
+    (models, used)
+}
+
+fn trim_hashing(models: &mut Hashing, mut used: usize, cap: usize) {
+    while used > cap {
+        let Some(dropped) = models.pop() else { break };
+        used = used.saturating_sub(encoding::message::encoded_len(1, &dropped));
+    }
+}
+
+pub(crate) fn hashing_snapshot(tables: &KvTables, term: u64) -> HashingSnapshot {
+    let (epoch, sizes) = tables.block_sizes();
+    let total = sizes.len();
+    let (models, bytes) = hashing_of(sizes, 0, max_member(1, term, 0));
+    if let Some(left_out) = total.checked_sub(models.len()).filter(|&n| n > 0) {
+        warn!(
+            told = models.len(),
+            left_out,
+            "the block sizes of record pass a HashingPush's 4 MiB: no reading gateway is told a size for the models left out"
+        );
+    }
+    HashingSnapshot {
+        epoch,
+        total,
+        bytes,
+        models: Arc::from(models),
     }
 }
 
@@ -290,7 +329,6 @@ fn acked(subject: &str, seat: &SessionPlace, ack: &proto::SpecAck) {
     }
 }
 
-/// The status for a refused `Hello`.
 fn refusal(refused: Refused) -> Status {
     match refused {
         Refused::AnotherSubject => Status::already_exists(
@@ -313,10 +351,8 @@ fn refusal(refused: Refused) -> Status {
     }
 }
 
-/// The status of a frame a stream could not read, `frame` naming the
-/// stream's kind of frame. The transport's own stands, but for a message
-/// over the transport's limit: the contract never raises the transport's
-/// code for that one, and the code alone tells the case.
+/// A message over the transport's limit becomes `resource_exhausted`: the contract never raises the
+/// transport's code for that one.
 pub(crate) fn unread(frame: &str, status: Status) -> Status {
     if status.code() == Code::OutOfRange {
         Status::resource_exhausted(format!(
@@ -328,8 +364,6 @@ pub(crate) fn unread(frame: &str, status: Status) -> Status {
     }
 }
 
-/// The answer to a `Hello` on a replica that does not lead: the
-/// `NotLeader` goes out, and the status follows it.
 async fn not_leading(shared: &Shared, answers: &mut Answers) -> Status {
     answers.not_leader(shared).await;
     Status::failed_precondition(NOT_LEADING)
@@ -342,9 +376,6 @@ async fn refused_hello(shared: &Shared, answers: &mut Answers, why: Refused) -> 
     }
 }
 
-/// A peer's release string as the log reads it: at most [`RELEASE_MAX`]
-/// bytes of visible ASCII, else a fixed word. A peer writes no line of its
-/// own making into the controller's log.
 fn release(version: &str) -> &str {
     if version.len() <= RELEASE_MAX && version.bytes().all(|byte| byte.is_ascii_graphic()) {
         version
@@ -353,7 +384,6 @@ fn release(version: &str) -> &str {
     }
 }
 
-/// A frame's kind as the contract names it.
 const fn kind(frame: &Frame) -> &'static str {
     match frame {
         Frame::Hello(_) => "Hello",
@@ -366,30 +396,25 @@ const fn kind(frame: &Frame) -> &'static str {
     }
 }
 
-/// One session, from its first frame to its end. `Some` is the status the
-/// stream ends with; `None` is a stream the gateway closed.
+/// `Some` is the status the stream ends with; `None` is a stream the gateway closed.
 async fn session(
     shared: &Shared,
     principal: &Principal,
     mut inbound: Streaming<proto::GatewayFrame>,
     answers: &mut Answers,
 ) -> Option<Status> {
-    // The election's steps, marked seen at the stream's open: the waits before the Welcome and
-    // the loop after it hear each later step. Every mark is made before the session's read of
-    // the fence, so no step after that read is missed.
+    // Steps are marked seen here, before the session's read of the fence, so no step after that
+    // read is missed.
     let mut steps = shared.steps();
     steps.mark_unchanged();
     let mut election = true;
     // Only a page already has a term. Err(None) means the gateway closed the stream.
     let mut awaited = async |term: Option<u64>, since: &'static str, left: Duration| {
-        // The deadline's timer lives as long as the wait: each wait has the
-        // stream's deadline whole, or `left`, the rest of the pages' wait.
         let deadline = time::sleep(shared.hello_deadline.min(left));
         tokio::pin!(deadline);
         loop {
             tokio::select! {
-                // Polled in order: frame, deadline, step. A late poll that finds the deadline
-                // ended beside a frame reads the frame; with no frame the deadline ends the
+                // Polled in order: frame, deadline, step; with no frame the deadline ends the
                 // stream whatever step stands, so steps that keep coming hold no silent stream.
                 biased;
                 first = inbound.message() => match first {
@@ -406,8 +431,6 @@ async fn session(
                 }
                 stepped = steps.changed(), if election => {
                     if stepped.is_err() {
-                        // The election is gone with the run loop: the deadline
-                        // bounds the wait.
                         election = false;
                         continue;
                     }
@@ -459,8 +482,6 @@ async fn session(
         return Some(not_leading(shared, answers).await);
     };
     let mut said_floor = first.term_floor;
-    // Each page's wait ends with its own deadline, or with the pages' wait
-    // in all where that is sooner: no wait for a page begins behind it.
     let pages_end = time::Instant::now() + shared.hello_deadline * PAGES_DEADLINES;
     let since = "the frame before it, or within six times that of its Hello";
     while let Some(open) = pages.as_mut().filter(|pages| !pages.whole()) {
@@ -499,7 +520,6 @@ async fn session(
         Ok(seat) => seat,
         Err(why) => return Some(refused_hello(shared, answers, why).await),
     };
-    // The gateway's vetoes, whole, held before the Welcome leaves.
     let vetoes: Vec<(WorkerId, i32, Instant)> = hello
         .vetoes
         .iter()
@@ -518,22 +538,23 @@ async fn session(
             return Some(refused_hello(shared, answers, why).await);
         }
     };
-    // The generations that enter from here on, taken ahead of the read of
-    // the one that stands: one that enters between the two is shown by the
-    // read or told by the wake.
+    // Taken ahead of the read of the standing generation: one that enters between the two is shown
+    // by the read or told by the wake.
     let mut entries = shared.generations.entries();
     let mut entering = true;
     // The passes of the sweep that find the count of gateways moved, taken
     // ahead of the Welcome, which states the count first: a pass between
     // the two is told by the wake.
     let mut counts = shared.gateways.counts();
+    // So are the passes that find a block size of record moved: the Welcome states the sizes.
+    let mut resized = shared.gateways.resized();
     // Only a session whose `Hello` says it reads counts waits on the passes, pushed a spec or
     // not: a client that reads no frame would keep each one in its stream's window.
     let mut counting = hello.reads_counts;
-    let (generation, _mismatch) = shared.compare_gateway(&hello);
+    let (generation, mut mismatch) = shared.compare_gateway(&hello);
     // The hello stands for the whole session; its digest is not read again.
     hello.settings_digest = Vec::new();
-    let welcome = proto::Welcome {
+    let mut welcome = proto::Welcome {
         protocol,
         generation,
         controller_id: shared.controller_id.clone(),
@@ -545,8 +566,6 @@ async fn session(
         }),
         needs: None,
         hashing: Vec::new(),
-        // A decide stream's credit at its open, the streams a gateway holds
-        // at most, and the time it has to name the dispatch of a lease.
         decide_window: decide::WINDOW,
         max_decide_streams: decide::MAX_STREAMS,
         dispatch_ttl_ms: millis(DISPATCH_TTL),
@@ -556,10 +575,27 @@ async fn session(
         pins_restored,
         vetoes_restored: u32::try_from(vetoes_restored).unwrap_or(u32::MAX),
     };
-    if let Err(why) = seat.send_welcome(term, |gateways| answers.welcome(term, gateways, welcome)) {
+    let (mut sizes_told, mut total, mut bytes) = (0, 0, welcome.encoded_len());
+    if let Some(tables) = shared.objects.kv_tables() {
+        let (moves, sizes) = tables.block_sizes();
+        (sizes_told, total) = (moves, sizes.len());
+        (welcome.hashing, bytes) = hashing_of(sizes, bytes, max_member(1, term, 0));
+    }
+    let mut kept = 0;
+    if let Err(why) = seat.send_welcome(term, |gateways| {
+        trim_hashing(&mut welcome.hashing, bytes, max_member(1, term, gateways));
+        kept = welcome.hashing.len();
+        answers.welcome(term, gateways, welcome);
+    }) {
         hand.back();
         return Some(refused_hello(shared, answers, why).await);
     }
+    warn_cut(&principal.subject, kept, total);
+    let leases = pages.as_ref().map_or(0, Pages::leases);
+    let pins = pages.as_ref().map_or(0, Pages::pins);
+    shared
+        .restores
+        .welcomed([leases, pins], [leases_restored, pins_restored]);
     info!(
         gateway = %principal.subject,
         version = %release(&hello.version),
@@ -568,22 +604,17 @@ async fn session(
         gateway_generation = hello.generation,
         vetoes = hello.vetoes.len(),
         vetoes_restored,
-        leases = pages.as_ref().map_or(0, Pages::leases),
+        leases,
         leases_restored,
-        pins = pages.as_ref().map_or(0, Pages::pins),
+        pins,
         pins_restored,
         "a gateway is welcomed"
     );
-    // The pages' lists leave here, the leases' and the pins': the restore
-    // read them last, and the session lives on while its gateway stays.
     drop(pages);
-    // The document the gateway's own engine decides under, behind the
-    // Welcome and under its read of the fence, whatever number the Hello
-    // states: no generation was pushed on this session yet.
+    // Pushed behind the Welcome from generation 0, whatever number the Hello states: no generation
+    // was pushed on this session yet.
     let mut pushed = push(shared, term, 0, answers).await;
 
-    // The turns of the tickets the gateway holds, on a session that takes
-    // tickets: over an older one no ticket is issued.
     let turns = (protocol >= TAKES_TICKETS).then(|| shared.turned_of(gateway));
 
     let status = loop {
@@ -597,11 +628,18 @@ async fn session(
                 if let Some(status) = judge(shared, &principal.subject, &mut hand, term, &seat, &frame, answers).await {
                     break Some(status);
                 }
+                if let Some(Frame::SpecAck(ack)) = &frame.frame {
+                    if ack.accepted
+                        && pushed != 0
+                        && ack.generation == pushed
+                        && shared.generations.generation() == pushed
+                    {
+                        Mismatch::clear_on_convergence(&mut mismatch);
+                    }
+                }
             }
             stepped = steps.changed(), if election => {
                 if stepped.is_err() {
-                    // The election is gone with the run loop: the drain
-                    // closes the stream.
                     election = false;
                 } else if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
                     break Some(status);
@@ -609,11 +647,8 @@ async fn session(
             }
             entered = entries.changed(), if entering => {
                 if entered.is_err() {
-                    // The door is gone with the serve: nothing enters.
                     entering = false;
                 } else if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
-                    // A replica that leads no more under the session's term
-                    // pushes nothing: the session ends as at a step.
                     break Some(status);
                 } else {
                     pushed = push(shared, term, pushed, answers).await;
@@ -621,16 +656,30 @@ async fn session(
             }
             counted = counts.changed(), if counting => {
                 if counted.is_err() {
-                    // The table is gone with the serve: no count moves.
                     counting = false;
                 } else if let Some(gateways) = answers.moved() {
-                    // The moved count goes on a session of any version, in a frame with no
-                    // member. A replica that leads no more under the session's term states none:
-                    // the session ends as at a step.
                     if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
                         break Some(status);
                     }
                     answers.alone(term, gateways).await;
+                }
+            }
+            moved = resized.changed(), if counting => {
+                let snap = resized.borrow().clone();
+                if moved.is_err() {
+                    counting = false;
+                } else if newer(snap.epoch, sizes_told) {
+                    if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
+                        break Some(status);
+                    }
+                    sizes_told = snap.epoch;
+                    let (gw, mut models) = (answers.gateways.stated(), snap.models.to_vec());
+                    trim_hashing(&mut models, snap.bytes, max_member(answers.seq + 1, term, gw));
+                    if models.len() < snap.models.len() {
+                        warn_cut(&principal.subject, models.len(), snap.total);
+                    }
+                    let push = controller_frame::Frame::Hashing(proto::HashingPush { models });
+                    answers.envelope(term, gw, Some(push)).await;
                 }
             }
             () = told(turns.as_deref()), if turns.is_some() => {
@@ -638,18 +687,13 @@ async fn session(
                     break Some(replaced());
                 }
                 if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
-                    // A replica that leads no more under the session's term
-                    // tells no turn: the session ends as at a step.
                     break Some(status);
                 }
-                // The seat is asked once more where the list is taken,
-                // under the list's lock: a newer session may have taken
-                // the seat since the question above.
+                // The seat is asked again under the list's lock: a newer session may have taken the
+                // seat since the question above.
                 if !tell_turns(turns.as_deref(), || seat.replaced(), term, answers).await {
                     break Some(replaced());
                 }
-                // The leases that an arrival named to be put out, behind
-                // the turns and under the seat's word of that take.
                 tell_named(shared, turns.as_deref(), term, answers).await;
             }
             () = seat.superseded() => break Some(replaced()),
@@ -703,8 +747,6 @@ async fn restore_hello(
     Ok((leases, pins))
 }
 
-/// Ends where a turn was listed for the session's gateway ([`Turned`]),
-/// and never on a session that takes no ticket.
 async fn told(turns: Option<&Turned>) {
     match turns {
         Some(turns) => turns.told().await,
@@ -712,10 +754,6 @@ async fn told(turns: Option<&Turned>) {
     }
 }
 
-/// Whether a session that its gateway's list woke leaves the list to the
-/// session in its place: a newer session `replaced` it. It tells no turn
-/// then, since a frame on its stream may reach no reader. The list's word
-/// is said again, and the newer session tells the list.
 fn handed_on(turns: Option<&Turned>, replaced: bool) -> bool {
     if let (Some(turns), true) = (turns, replaced) {
         turns.again();
@@ -723,11 +761,8 @@ fn handed_on(turns: Option<&Turned>, replaced: bool) -> bool {
     replaced
 }
 
-/// Tells the gateway's listed turns, [`TURNS_MAX`] tickets a frame in order, under `term` (its
-/// caller read the fence). `replaced` is asked under the list's lock ([`Turned::take_unless`]): if
-/// a newer session took the seat, this one takes and writes nothing, wakes the list and returns
-/// `false`, so no turn is left on a dead stream while the newer session finds its list empty. An
-/// uncarried frame's turn is told again to a next session while it stands.
+/// If a newer session took the seat, this one writes nothing, wakes the list and returns `false`,
+/// so no turn is left on a dead stream.
 async fn tell_turns(
     turns: Option<&Turned>,
     replaced: impl FnOnce() -> bool,
@@ -749,11 +784,6 @@ async fn tell_turns(
     true
 }
 
-/// Tells the leases an arrival named to be put out ([`Turned::take_named`]) under `term`: the
-/// gateway puts a request out only where no byte of its answer went, and the lease's end says which
-/// it was. Off the turns' list, so only on protocol 3 or later. A session replaced after
-/// [`tell_turns`] asked may write a frame no one reads: the request runs on and nothing names its
-/// lease again. Each frame counts as a try sent in the engine's log alone ([`Shared::named_sent`]).
 async fn tell_named(shared: &Shared, turns: Option<&Turned>, term: u64, answers: &mut Answers) {
     let Some(turns) = turns else {
         return;
@@ -771,8 +801,7 @@ async fn tell_named(shared: &Shared, turns: Option<&Turned>, term: u64, answers:
     shared.named_sent(sent);
 }
 
-/// The fence's verdict at `now` on a session welcomed under `term`:
-/// `None` while the fence shows that term.
+/// `None` while the fence shows `term`.
 async fn fenced(shared: &Shared, term: u64, now: Instant, answers: &mut Answers) -> Option<Status> {
     match shared.leading(now) {
         Some(shown) if shown == term => None,
@@ -788,9 +817,6 @@ async fn fenced(shared: &Shared, term: u64, now: Instant, answers: &mut Answers)
     }
 }
 
-/// A higher floor can reveal a missed loss or a wiped lease. An [`unbelieved`]
-/// floor names the bad field. Floors beyond the budget or reach leave the lease
-/// alone. If the clock blocks a floor, the gateway learns when to retry.
 fn floor(shared: &Shared, subject: &str, floor: u64, term: u64) -> Option<Status> {
     if floor <= term {
         return None;
@@ -844,14 +870,10 @@ fn floor(shared: &Shared, subject: &str, floor: u64, term: u64) -> Option<Status
     )))
 }
 
-/// The end of a session a newer one of its gateway replaced.
 fn replaced() -> Status {
     Status::aborted(SESSION_REPLACED)
 }
 
-/// The protocol version a session speaks: the newest that a `Hello`'s range
-/// from `min` to `max` and this build's own have in common, and `None`
-/// where they share none.
 const fn spoken(min: u32, max: u32) -> Option<u32> {
     let newest = if max < PROTOCOL_VERSION {
         max
@@ -865,10 +887,6 @@ const fn spoken(min: u32, max: u32) -> Option<u32> {
     }
 }
 
-/// The form of a `Hello`'s veto list, judged before anything is applied and
-/// before a presence is made: its count is the list's length, it holds
-/// [`LISTED_MAX`] vetoes at most, no entry is a veto of no kind, and no
-/// worker holds more than [`KINDS_MAX`] kinds in it.
 fn listed(hello: &proto::Hello) -> Option<Status> {
     if usize::try_from(hello.veto_count).ok() != Some(hello.vetoes.len()) {
         return Some(Status::invalid_argument(format!(
@@ -888,8 +906,7 @@ fn listed(hello: &proto::Hello) -> Option<Status> {
             "Hello lists a veto of no kind: KIND_UNSPECIFIED is not a veto",
         ));
     }
-    // An entry with nothing remaining is no veto: it takes no place among
-    // a worker's kinds.
+    // An entry with nothing remaining is no veto: it takes no place among a worker's kinds.
     let kinds = hello
         .vetoes
         .iter()
@@ -902,10 +919,8 @@ fn listed(hello: &proto::Hello) -> Option<Status> {
     })
 }
 
-/// The `GatewayVeto` arm: one kind's veto set from the frame's instant, or
-/// lifted by `clear`. A duration of zero ends at that instant, which the
-/// table reads as no veto: it lifts as `clear` does. `Some` ends the
-/// session: a veto of no kind is neither kept nor dropped in silence.
+/// A duration of zero ends at the frame's instant, which the table reads as no veto: it lifts as
+/// `clear` does.
 fn vetoed(seat: &SessionPlace, veto: &proto::GatewayVeto, now: Instant) -> Option<Status> {
     if veto.kind == 0 {
         return Some(Status::invalid_argument(
@@ -915,8 +930,6 @@ fn vetoed(seat: &SessionPlace, veto: &proto::GatewayVeto, now: Instant) -> Optio
     let until = (!veto.clear).then(|| now + Duration::from_micros(veto.for_micros.into()));
     match seat.veto(WorkerId(veto.worker_id), veto.kind, until, now) {
         Vetoed::Shown => None,
-        // The table's lock asked the seat's question again and a newer
-        // session stands: the same end.
         Vetoed::Replaced => Some(replaced()),
         Vetoed::NoWorker => {
             debug!(
@@ -926,9 +939,8 @@ fn vetoed(seat: &SessionPlace, veto: &proto::GatewayVeto, now: Instant) -> Optio
             );
             None
         }
-        // A veto frame has no answer in the stream, and one dropped in
-        // silence would leave the gateway believing a veto stands that the
-        // store does not hold: the session ends by name.
+        // A veto dropped in silence would leave the gateway believing a veto stands that the store
+        // does not hold, so the session ends by name.
         Vetoed::Full => Some(Status::resource_exhausted(format!(
             "GatewayVeto would stand one kind more than the {KINDS_MAX} a worker holds for one gateway"
         ))),
@@ -938,10 +950,6 @@ fn vetoed(seat: &SessionPlace, veto: &proto::GatewayVeto, now: Instant) -> Optio
     }
 }
 
-/// The `Completed` arm ([`LeaseHand::completed`]). The first failed end of a request the gateway
-/// placed itself that meets the session's bound writes one line with the gateway and the worker:
-/// such an end has no answer in the stream, and a bound that bites in silence would hide the fault
-/// it bounds. Each later one writes a `debug!` line alone.
 fn completed(subject: &str, hand: &mut LeaseHand, frame: &proto::Completed) -> Option<Status> {
     match hand.completed(frame) {
         Ok(None) => None,
@@ -957,8 +965,7 @@ fn completed(subject: &str, hand: &mut LeaseHand, frame: &proto::Completed) -> O
     }
 }
 
-/// One frame after the `Welcome`: the seat, the fence, the floor, then its
-/// kind's arm. `Some` ends the session; the frame is then not applied.
+/// `Some` ends the session; the frame is then not applied.
 async fn judge(
     shared: &Shared,
     subject: &str,
@@ -968,8 +975,6 @@ async fn judge(
     frame: &proto::GatewayFrame,
     answers: &mut Answers,
 ) -> Option<Status> {
-    // A session that was replaced applies no frame: the gateway's frames
-    // are the newer session's from the instant this one is told.
     if seat.replaced() {
         return Some(replaced());
     }
@@ -1008,7 +1013,6 @@ async fn judge(
     }
 }
 
-/// A frame's change to the gateway's leases, refused once a newer session took the seat.
 async fn unless_replaced(
     seat: &SessionPlace,
     write: impl FnOnce() -> Option<Status>,

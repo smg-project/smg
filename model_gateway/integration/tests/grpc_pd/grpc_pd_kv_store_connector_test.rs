@@ -1,7 +1,3 @@
-//! With store connectors on both sides, decode reads blocks by prefix hash. The gateway
-//! must run decode after prefill writes to the shared store. It creates no handoff and
-//! sends neither side KV transfer parameters.
-//!
 //! Run on the current thread so the thread-local Prometheus recorder captures the mode.
 
 use std::sync::{Arc, Mutex};
@@ -26,12 +22,10 @@ use tonic::{Request, Response, Status};
 use crate::common;
 
 const MODEL: &str = "pd-kv-store-connector-test-model";
-/// The mock tokenizer knows token IDs 1 through 3.
 const OUTPUT_TOKENS: u32 = 3;
 const STORE_CONNECTOR: &str = "MooncakeStoreConnector";
 const RENDEZVOUS_CONNECTOR: &str = "MooncakeConnector";
 
-/// Check both KV transfer formats. `typed` tracks the legacy field.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SeenParams {
     json: Option<String>,
@@ -98,7 +92,6 @@ struct PairWorker {
     bootstrap_port: Option<u16>,
 }
 
-/// vLLM dispatches sequentially with the default pairing mode here.
 async fn build_pd_router(workers: &[PairWorker]) -> Box<dyn RouterTrait> {
     let config = grpc_router_config()
         .prefill_decode_mode(vec![], vec![])
@@ -163,7 +156,6 @@ fn mode_count(rendered: &str, mode: &str) -> Option<u64> {
         .and_then(|value| value.parse().ok())
 }
 
-/// A prefill engine ID and bootstrap port alone must not trigger a rendezvous in store mode.
 #[test]
 fn a_store_pair_runs_prefill_then_decode_with_no_handoff_params() {
     let prefill = RecordingEngine::default();
@@ -198,8 +190,6 @@ fn a_store_pair_runs_prefill_then_decode_with_no_handoff_params() {
     assert_eq!(mode_count(&rendered, "passthrough"), None, "{rendered}");
 }
 
-/// Reject this pair at placement. The store decode never dials the bootstrap address,
-/// so the rendezvous prefill would pin its blocks for a pull that never comes.
 #[test]
 fn a_store_worker_never_pairs_with_a_rendezvous_worker_of_the_same_family() {
     let prefill = RecordingEngine::default();

@@ -1,22 +1,6 @@
-//! Step 3: the thought the prompt opens and `</think>` closes, then the answer, or the calls in
-//! one block between `<｜tool_calls_begin｜>` and `<｜tool_calls_end｜>`. Each call stands between
-//! `<｜tool_call_begin｜>` and `<｜tool_call_end｜>`: the word `function`, `<｜tool_sep｜>`, and one
-//! invoke whose parameters are tags of their own, `<steptml:parameter name="city">Paris`
-//! and `</steptml:parameter>`, as Step 3's chat template spells the block to the model:
-//!
-//! ```text
-//! <｜tool_calls_begin｜>
-//! <｜tool_call_begin｜>
-//! function<｜tool_sep｜><steptml:invoke name="get_weather">…</steptml:invoke><｜tool_call_end｜>
-//! <｜tool_calls_end｜>
-//! ```
-//!
-//! The format of the gateway's older `step3` parsers, whose tests write `function` right behind
-//! `<｜tool_call_begin｜>` and each tag on a line of its own: a call's opener is a terminal in
-//! both spellings, and the table reads both. A value is typed by what the request's tool
-//! declares, as MiniMax M2's is.
-//!
-//! Notes on this table, and on what it leaves open: `docs/tables.md`.
+//! Step 3: calls between `<｜tool_calls_begin｜>` and `<｜tool_calls_end｜>` with steptml tags; a
+//! call's opener is read with the template's newline before `function` and without it, as the
+//! tests of the older `step3` parsers write it.
 
 use crate::{
     format::{CallSyntax, Emits, Format},
@@ -92,7 +76,6 @@ mod tests {
                 &[output],
             )
         };
-        // The template's spelling: a newline before `function`, a call's tags on one line.
         let events = run(
             "Two lookups.\n</think>\n<｜tool_calls_begin｜>\n<｜tool_call_begin｜>\nfunction<｜tool_sep｜>\
              <steptml:invoke name=\"get_weather\"><steptml:parameter name=\"city\">Paris\
@@ -116,8 +99,6 @@ mod tests {
             ]
         );
         assert_eq!(content(&events), "");
-        // The older parser's tests: `function` right behind the opener, each tag on its own
-        // line; a declared string that looks like a number stays a string.
         let events = run(
             "Short.\n</think>\nLet me check.\n<｜tool_calls_begin｜>\n<｜tool_call_begin｜>function\
              <｜tool_sep｜><steptml:invoke name=\"get_weather\">\n<steptml:parameter name=\"city\">75001\

@@ -5,9 +5,6 @@ use smg_worker::{
 
 use super::{facts, stated, URL};
 
-/// Another engine that answers at a found worker's address is read for its
-/// own runtime, labels and block size. The standing row's go with the engine
-/// that stated them.
 #[test]
 fn a_next_engine_at_the_address_states_its_own_runtime_labels_and_block_size() {
     let mut first = WorkerSpec::new(URL.to_owned());
