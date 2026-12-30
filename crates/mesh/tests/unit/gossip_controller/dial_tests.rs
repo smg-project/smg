@@ -751,6 +751,9 @@ async fn serve_headers_then_stall(
                 }
             }
             (1, _) => {
+                if ping_stream.is_some() {
+                    return Err("client sent a second request to the stalled peer".into());
+                }
                 ping_stream = Some(sid);
                 let hpack = b"\x88\x0f\x10\x10application/grpc";
                 let resp = [
@@ -831,34 +834,43 @@ async fn a_stalled_named_ping_times_out_and_allows_the_next_lookup() {
                     .await
                     .expect("first lookup ran")
                     .expect("started instant");
-                tokio::time::timeout(Duration::from_secs(5), headers_rx)
+                let deadline = first_started + super::PING_TIMEOUT;
+                let cancel_slack = Duration::from_secs(2);
+                let cancel_deadline = deadline + cancel_slack;
+                let retry_deadline = deadline + Duration::from_secs(5);
+                tokio::time::timeout_at(cancel_deadline, headers_rx)
                     .await
                     .expect("the stalled peer sent response headers")
                     .expect("headers signal");
-                let before_timeout =
-                    first_started + super::PING_TIMEOUT - Duration::from_millis(500);
-                assert!(
-                    tokio::time::timeout_at(before_timeout, membership_rx.changed())
-                        .await
-                        .is_err(),
-                    "first attempt ended before PING_TIMEOUT"
-                );
-                assert!(
-                    !sought.load(Ordering::Acquire),
-                    "sought before PING_TIMEOUT"
-                );
-                assert_eq!(lookups.load(Ordering::Relaxed), 1, "retried early");
-                let cancelled_at = tokio::time::timeout(Duration::from_secs(10), cancelled_rx)
+                let before_timeout = deadline - Duration::from_millis(500);
+                let notified = tokio::time::timeout_at(before_timeout, membership_rx.changed())
                     .await
-                    .expect("the stalled ping cancelled after PING_TIMEOUT")
+                    .is_ok();
+                let sought_now = sought.load(Ordering::Acquire);
+                let lookups_now = lookups.load(Ordering::Relaxed);
+                if tokio::time::Instant::now() < deadline {
+                    assert!(!notified, "first attempt notified before PING_TIMEOUT");
+                    assert!(!sought_now, "sought before PING_TIMEOUT");
+                    assert_eq!(lookups_now, 1, "retried before PING_TIMEOUT");
+                }
+                let cancelled_at = tokio::time::timeout_at(cancel_deadline, cancelled_rx)
+                    .await
+                    .expect("the stalled ping cancelled within PING_TIMEOUT plus slack")
                     .expect("cancel instant");
+                let elapsed = cancelled_at.saturating_duration_since(first_started);
                 assert!(
-                    cancelled_at.duration_since(first_started) >= super::PING_TIMEOUT,
-                    "cancelled after {:?}, before {:?}",
-                    cancelled_at.duration_since(first_started),
-                    super::PING_TIMEOUT
+                    elapsed >= super::PING_TIMEOUT && elapsed <= super::PING_TIMEOUT + cancel_slack,
+                    "cancelled after {elapsed:?}, expected {:?}..={:?}",
+                    super::PING_TIMEOUT,
+                    super::PING_TIMEOUT + cancel_slack
                 );
-                holds(&b_table, "A", 8).await;
+                tokio::time::timeout_at(retry_deadline, async {
+                    while !b_table.read().contains_key("A") {
+                        membership_rx.changed().await.expect("watch stays open");
+                    }
+                })
+                .await
+                .expect("next lookup joined A before the retry deadline");
             } => {}
         }
     })
