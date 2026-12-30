@@ -17,7 +17,15 @@ use crate::gemma::Spelling;
 const LITERALS: &str = r"-?[0-9]+(\.[0-9]+)?([eE][-+]?[0-9]+)?|true|false";
 const KEY_STAR: &str = r"[^:,{}\[\]<]*";
 const KEY: &str = r"[^:,{}\[\]<]+";
-const APPLICATORS: [&str; 5] = ["allOf", "if", "then", "else", "dependentSchemas"];
+const APPLICATORS: [&str; 7] = [
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "if",
+    "then",
+    "else",
+    "dependentSchemas",
+];
 /// The walk recurses once per level on the request's thread: [`VALUES`] levels of distinct
 /// definitions can overflow a two-megabyte debug stack.
 const DEPTH: usize = 8;
@@ -26,8 +34,9 @@ const TYPES: [&str; 7] = [
 ];
 /// Nested container levels admitted inside an open object, open list or untyped parameter.
 const OPEN_DEPTH: usize = 2;
-/// How many values a kept tag spells before the rest give way to a string or a bare literal;
-/// [`WORK`] bounds total visits across open-depth retries without draining this budget.
+/// How many values a kept tag spells before the rest give way to a string or a bare literal.
+/// Past [`WORK`] visits a retry drops straight to depth 0, so each [`fit_slots`] walks its open
+/// slots at most once more.
 const VALUES: usize = 256;
 const WORK: usize = VALUES * 2;
 
@@ -91,9 +100,9 @@ struct Ends<'a> {
 impl Ends<'_> {
     /// Sorted ignoring case, as the template's `dictsort` does. Past [`NODES`] (estimated before
     /// [`joined`] copies the pairs) any member that wrote an open value above the next level is
-    /// written again a level shallower, restoring its [`VALUES`] spend; the object takes any pairs
-    /// only when no level fits. Without named members, a closed object is empty and a map follows
-    /// its key patterns and `additionalProperties` within [`NODES`].
+    /// rewritten shallower (or at depth 0 past [`WORK`]), restoring its [`VALUES`] spend; the
+    /// object takes any pairs only when no level fits. Without named members, a closed object is
+    /// empty and a map follows its key patterns and `additionalProperties` within [`NODES`].
     fn members(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
         let target = definitions.target_of(schema);
         let properties = keyword(schema, target, "properties")
@@ -145,26 +154,50 @@ impl Ends<'_> {
         definitions: Definitions<'_>,
         walk: &mut Walk,
     ) -> Grammar {
+        let extra = keyword(schema, target, "additionalProperties");
+        let extra_min = match extra {
+            Some(Value::Bool(false)) => 0,
+            Some(values) if values.is_object() => 4,
+            _ => 8,
+        };
+        let open_extra = extra_min == 8;
         let mut rules: Vec<(String, Option<&Value>)> = Vec::new();
+        let mut min_sum = extra_min;
         if let Some(patterns) =
             keyword(schema, target, "patternProperties").and_then(Value::as_object)
         {
             for (pattern, value) in patterns {
-                if value.is_object() {
-                    rules.push((pattern_key(pattern), Some(value)));
-                } else if value == &Value::Bool(true) {
-                    rules.push((pattern_key(pattern), None));
+                let open_rule = value == &Value::Bool(true)
+                    || value.as_object().is_some_and(serde_json::Map::is_empty);
+                let rule_schema = if open_rule {
+                    if open_extra {
+                        continue;
+                    }
+                    None
+                } else if value.is_object() {
+                    Some(value)
+                } else {
+                    continue;
+                };
+                // Even at depth 0 an open pair is 8 nodes and a typed pair is at least 4.
+                min_sum += if rule_schema.is_none() { 8 } else { 4 };
+                if (extra_min > 0 || !rules.is_empty()) && 2 * (1 + min_sum) + 5 > NODES {
+                    return any_pairs(self.open_value(walk));
                 }
+                rules.push((pattern_key(pattern), rule_schema));
             }
         }
-        match keyword(schema, target, "additionalProperties") {
+        match extra {
             Some(Value::Bool(false)) => {
                 if !rules.is_empty() {
                     self.map_members(&rules, definitions, walk)
-                } else if APPLICATORS
-                    .iter()
-                    .any(|name| keyword(schema, target, name).is_some())
-                {
+                } else if applicators_declare_members(
+                    schema,
+                    target,
+                    definitions,
+                    DEPTH,
+                    &mut VALUES.clone(),
+                ) {
                     any_pairs(self.open_value(walk))
                 } else {
                     Grammar::ConstString(String::new())
@@ -197,7 +230,10 @@ impl Ends<'_> {
             |(key, schema), walk| {
                 let value = match schema {
                     Some(schema) => self.value(schema, definitions, walk),
-                    None => self.open_value(walk),
+                    None => {
+                        walk.work = walk.work.saturating_sub(1);
+                        self.open_value(walk)
+                    }
                 };
                 Grammar::Sequence(vec![
                     Grammar::Regex(key.clone()),
@@ -447,8 +483,8 @@ fn fit_slots<T>(
     None
 }
 
-/// Translates a delimiter-safe JSON Schema key pattern into a full-match Gemma key regex;
-/// uncompiled or delimiter-matching patterns fall back to [`KEY`].
+/// Translates a delimiter-safe JSON Schema key pattern into a non-empty full-match Gemma key
+/// regex; uncompiled, nullable, or delimiter-matching patterns fall back to [`KEY`].
 fn pattern_key(pattern: &str) -> String {
     if !compiles(pattern) {
         return KEY.to_string();
@@ -464,12 +500,157 @@ fn pattern_key(pattern: &str) -> String {
         let (suf, body) = rest
             .strip_suffix('$')
             .map_or((KEY_STAR, rest), |body| ("", body));
-        if body.is_empty() || !safe_key_body(body) {
+        if body.is_empty() || !safe_key_body(body) || nullable_key_body(body) {
             return KEY.to_string();
         }
         out.push(format!("{pre}{body}{suf}"));
     }
     out.join("|")
+}
+
+fn nullable_key_body(body: &str) -> bool {
+    let mut at = 0;
+    nullable_alt(body, &mut at)
+}
+
+fn nullable_alt(body: &str, at: &mut usize) -> bool {
+    let mut any = nullable_seq(body, at);
+    while body.as_bytes().get(*at) == Some(&b'|') {
+        *at += 1;
+        any |= nullable_seq(body, at);
+    }
+    any
+}
+
+fn nullable_seq(body: &str, at: &mut usize) -> bool {
+    let bytes = body.as_bytes();
+    let mut all = true;
+    while let Some(&b) = bytes.get(*at) {
+        if matches!(b, b'|' | b')') {
+            break;
+        }
+        let mut item = match b {
+            b'(' => {
+                *at += 1;
+                if bytes.get(*at..*at + 2) == Some(b"?:") {
+                    *at += 2;
+                }
+                let inner = nullable_alt(body, at);
+                if bytes.get(*at) == Some(&b')') {
+                    *at += 1;
+                }
+                inner
+            }
+            b'[' => {
+                *at += 1;
+                while let Some(&c) = bytes.get(*at) {
+                    *at += 1;
+                    if c == b'\\' {
+                        *at = (*at + 1).min(bytes.len());
+                    } else if c == b']' {
+                        break;
+                    }
+                }
+                false
+            }
+            b'\\' => {
+                *at = (*at + 2).min(bytes.len());
+                false
+            }
+            _ => {
+                *at += body[*at..].chars().next().map_or(1, char::len_utf8);
+                false
+            }
+        };
+        match bytes.get(*at) {
+            Some(b'*' | b'?') => {
+                *at += 1;
+                item = true;
+            }
+            Some(b'+') => *at += 1,
+            Some(b'{') => {
+                *at += 1;
+                let start = *at;
+                while bytes.get(*at).is_some_and(|&c| c != b'}') {
+                    *at += 1;
+                }
+                let lo = bytes[start..*at]
+                    .split(|&c| c == b',')
+                    .next()
+                    .unwrap_or_default();
+                if bytes.get(*at) == Some(&b'}') {
+                    *at += 1;
+                }
+                if lo.iter().all(|&c| c == b'0') {
+                    item = true;
+                }
+            }
+            _ => {}
+        }
+        all &= item;
+    }
+    all
+}
+
+/// Whether any applicator subschema declares members (`properties`, `patternProperties`, or open
+/// `additionalProperties`), keeping no-op applicators such as `allOf: [{}]` closed.
+fn applicators_declare_members(
+    schema: &Value,
+    target: Option<&Value>,
+    definitions: Definitions<'_>,
+    depth: usize,
+    budget: &mut usize,
+) -> bool {
+    let Some(next) = depth.checked_sub(1) else {
+        return false;
+    };
+    let mut declares = |sub: &Value| schema_declares_members(sub, definitions, next, budget);
+    for name in APPLICATORS {
+        let Some(val) = keyword(schema, target, name) else {
+            continue;
+        };
+        let found = match name {
+            "allOf" | "anyOf" | "oneOf" => val
+                .as_array()
+                .is_some_and(|items| items.iter().any(&mut declares)),
+            "if" | "then" | "else" => declares(val),
+            "dependentSchemas" => val
+                .as_object()
+                .is_some_and(|map| map.values().any(&mut declares)),
+            _ => false,
+        };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+fn schema_declares_members(
+    schema: &Value,
+    definitions: Definitions<'_>,
+    depth: usize,
+    budget: &mut usize,
+) -> bool {
+    let Some(remaining) = budget.checked_sub(1) else {
+        return false;
+    };
+    *budget = remaining;
+    let target = definitions.target_of(schema);
+    let has_props = keyword(schema, target, "properties")
+        .and_then(Value::as_object)
+        .is_some_and(|map| !map.is_empty());
+    let has_patterns = keyword(schema, target, "patternProperties")
+        .and_then(Value::as_object)
+        .is_some_and(|map| !map.is_empty());
+    let has_open_extra = matches!(
+        keyword(schema, target, "additionalProperties"),
+        Some(Value::Bool(true) | Value::Object(_))
+    );
+    has_props
+        || has_patterns
+        || has_open_extra
+        || applicators_declare_members(schema, target, definitions, depth, budget)
 }
 
 fn split_key_branches(pattern: &str) -> Option<Vec<&str>> {
@@ -515,7 +696,7 @@ fn safe_key_body(body: &str) -> bool {
             let Some(esc) = chars.next() else {
                 return false;
             };
-            if DELIMS.contains(esc) || matches!(esc, 's' | 'S' | 'D' | 'W') {
+            if !matches!(esc, 'd' | 'w') && !(esc.is_ascii_punctuation() && !DELIMS.contains(esc)) {
                 return false;
             }
             if in_class {
@@ -1316,6 +1497,23 @@ mod tests {
             ("^a**$", KEY),
             ("^{1}$", KEY),
             ("^a{3,1}$", KEY),
+            (r"^\Afoo\z$", KEY),
+            (r"^a\x3Ab$", KEY),
+            (r"^\u003a$", KEY),
+            (r"^\x2c$", KEY),
+            (r"^\x7d$", KEY),
+            (r"^[a-\x3a]$", KEY),
+            ("^a*$", KEY),
+            ("^[a-z]*$", KEY),
+            ("x?", KEY),
+            ("^a?b?$", KEY),
+            ("^a{0,3}$", KEY),
+            ("^(a?)+$", KEY),
+            ("^(?:a|)$", KEY),
+            ("^é?$", KEY),
+            (r"^\d+$", r"\d+"),
+            (r"^\w+$", r"\w+"),
+            (r"^a\.b$", r"a\.b"),
         ] {
             assert_eq!(pattern_key(raw), expected, "{raw}");
         }
@@ -1335,16 +1533,111 @@ mod tests {
         ]})
         .to_string();
         assert!(closed_written.contains(&empty_object), "{closed_written}");
-        for applicator in APPLICATORS {
-            let mut map = serde_json::Map::new();
-            map.insert("type".to_string(), value!("object"));
-            map.insert(applicator.to_string(), value!([]));
-            map.insert("additionalProperties".to_string(), value!(false));
+        // Hardcode the literal applicator names so dropping any entry from `APPLICATORS` fails.
+        let decl = value!({"properties": {"a": {"type": "string"}}});
+        let noop = value!({});
+        let empty_const = value!({"type": "const_string", "value": ""});
+        for (applicator, open_val, closed_val) in [
+            ("allOf", value!([decl]), value!([noop])),
+            ("anyOf", value!([decl]), value!([noop])),
+            ("oneOf", value!([decl]), value!([noop])),
+            ("if", decl.clone(), noop.clone()),
+            ("then", decl.clone(), noop.clone()),
+            ("else", decl.clone(), noop.clone()),
+            ("dependentSchemas", value!({"k": decl}), value!({"k": noop})),
+        ] {
+            let mut open_map = serde_json::Map::new();
+            open_map.insert("type".to_string(), value!("object"));
+            open_map.insert(applicator.to_string(), open_val);
+            open_map.insert("additionalProperties".to_string(), value!(false));
             assert_eq!(
-                members(&Value::Object(map), OPEN_DEPTH).to_json(),
+                members(&Value::Object(open_map), OPEN_DEPTH).to_json(),
                 any_pairs(),
-                "{applicator}"
+                "open {applicator}"
             );
+            let mut closed_map = serde_json::Map::new();
+            closed_map.insert("type".to_string(), value!("object"));
+            closed_map.insert(applicator.to_string(), closed_val);
+            closed_map.insert("additionalProperties".to_string(), value!(false));
+            assert_eq!(
+                members(&Value::Object(closed_map), OPEN_DEPTH).to_json(),
+                empty_const,
+                "closed {applicator}"
+            );
+        }
+        // Applicator subschemas declaring `patternProperties`, open `additionalProperties`, or
+        // `$ref` also keep the object open, while a cyclic `$ref` stays bounded and closed.
+        for open_case in [
+            value!({"type": "object", "allOf": [{"patternProperties": {"^a": {"type": "string"}}}], "additionalProperties": false}),
+            value!({"type": "object", "allOf": [{"additionalProperties": true}], "additionalProperties": false}),
+            value!({"type": "object", "allOf": [{"$ref": "#/$defs/A"}], "additionalProperties": false, "$defs": {"A": {"properties": {"x": {"type": "string"}}}}}),
+        ] {
+            assert_eq!(
+                members(&open_case, OPEN_DEPTH).to_json(),
+                any_pairs(),
+                "{open_case}"
+            );
+        }
+        let cyc_app = value!({
+            "type": "object",
+            "allOf": [{"$ref": "#/$defs/Self"}],
+            "additionalProperties": false,
+            "$defs": {"Self": {"allOf": [{"$ref": "#/$defs/Self"}]}},
+        });
+        assert_eq!(members(&cyc_app, OPEN_DEPTH).to_json(), empty_const);
+        // Root `oneOf` / `anyOf` + `additionalProperties: false` must stay open on Gemma 4.
+        for union_key in ["oneOf", "anyOf"] {
+            let root = value!({
+                "type": "object",
+                "additionalProperties": false,
+                union_key: [
+                    {"properties": {"id": {"type": "string"}}, "required": ["id"]},
+                    {"properties": {"name": {"type": "string"}}, "required": ["name"]},
+                ],
+            });
+            let tag = formats::gemma4()
+                .grammar(&[tool("f", root)], true, false)
+                .expect("a tag")
+                .payload();
+            assert_ne!(
+                tag["format"]["tags"][0]["content"], empty_const,
+                "root {union_key}"
+            );
+        }
+
+        // Redundant open `patternProperties` (`true` / `{}`) under open `additionalProperties`
+        // must be elided so 13 optional such properties + required `z` keep `z` required.
+        let mut props13: serde_json::Map<String, Value> = (0..13)
+            .map(|at| {
+                (
+                    format!("a{at:02}"),
+                    value!({"type": "object", "patternProperties": {"^n$": true}}),
+                )
+            })
+            .collect();
+        props13.insert("z".to_string(), value!({"type": "string"}));
+        let redundant = value!({"type": "object", "required": ["z"], "properties": props13});
+        let redundant_written = members(&redundant, OPEN_DEPTH).to_json().to_string();
+        assert!(redundant_written.contains("\"z:\""), "{redundant_written}");
+
+        // 256 and 10,000 `true` patterns with `additionalProperties: false` bail in O(1) without expanding.
+        for count in [256usize, 10_000] {
+            let patterns_many: serde_json::Map<String, Value> = (0..count)
+                .map(|at| (format!("^k{at:04}$"), value!(true)))
+                .collect();
+            let dos_map = value!({
+                "type": "object",
+                "patternProperties": patterns_many,
+                "additionalProperties": false,
+            });
+            let mut walk = Walk::new();
+            assert_eq!(
+                ends.members(&dos_map, Definitions::of(&dos_map), &mut walk)
+                    .to_json(),
+                any_pairs()
+            );
+            assert_eq!(walk.calls, 0);
+            assert_eq!(walk.work, WORK);
         }
 
         // Every open-value site must record its depth so an enclosing object shrinks instead of
