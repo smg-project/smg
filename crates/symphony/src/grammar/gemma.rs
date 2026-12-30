@@ -2,6 +2,8 @@
 //! them; every bound falls back to a string or a bare literal (an object's members to any pairs
 //! of a key and one), since the tag format has no rule that names itself.
 
+use std::collections::{BinaryHeap, HashSet};
+
 use openai_protocol::common::Tool;
 use serde_json::Value;
 
@@ -29,6 +31,53 @@ const VALUES: usize = 256;
 const WORK: usize = VALUES * 2;
 const VISITS: usize = VALUES * 16;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShrinkKind {
+    Object,
+    Array,
+    ContainerUnion { has_obj: bool, has_arr: bool },
+    Any,
+}
+
+struct OpenSizes {
+    object: [usize; OPEN_DEPTH + 1],
+    array: [usize; OPEN_DEPTH + 1],
+    any: [usize; OPEN_DEPTH + 1],
+    any_tag: [usize; OPEN_DEPTH + 1],
+}
+
+impl OpenSizes {
+    fn nodes(&self, kind: ShrinkKind, depth: usize, in_tag: bool) -> usize {
+        match kind {
+            ShrinkKind::Object => self.object[depth],
+            ShrinkKind::Array => self.array[depth],
+            ShrinkKind::ContainerUnion {
+                has_obj: true,
+                has_arr: true,
+            } => 1 + self.object[depth] + self.array[depth],
+            ShrinkKind::ContainerUnion {
+                has_obj: true,
+                has_arr: false,
+            } => self.object[depth],
+            ShrinkKind::ContainerUnion {
+                has_obj: false,
+                has_arr: true,
+            } => self.array[depth],
+            ShrinkKind::ContainerUnion {
+                has_obj: false,
+                has_arr: false,
+            }
+            | ShrinkKind::Any => {
+                if in_tag {
+                    self.any_tag[depth]
+                } else {
+                    self.any[depth]
+                }
+            }
+        }
+    }
+}
+
 struct Walk {
     expanding: Vec<String>,
     depth: usize,
@@ -38,6 +87,9 @@ struct Walk {
     open: usize,
     used_open: usize,
     in_tag: bool,
+    has_required: bool,
+    starved: bool,
+    fallback_open: bool,
     #[cfg(test)]
     calls: usize,
 }
@@ -53,6 +105,9 @@ impl Walk {
             open: OPEN_DEPTH,
             used_open: 0,
             in_tag: false,
+            has_required: false,
+            starved: false,
+            fallback_open: false,
             #[cfg(test)]
             calls: 0,
         }
@@ -102,17 +157,151 @@ impl Ends<'_> {
 
     fn object(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
         if let Some(body) = self.members_named(schema, definitions, walk) {
+            walk.fallback_open = false;
             return Grammar::Sequence(vec![
                 Grammar::ConstString("{".to_string()),
                 body,
                 Grammar::ConstString("}".to_string()),
             ]);
         }
-        let was = walk.in_tag;
-        walk.in_tag = true;
-        let body = any_pairs(self.open_value(walk));
-        walk.in_tag = was;
-        Grammar::Tag(Tag::new("{".to_string(), body, "}".to_string()))
+        walk.used_open = walk.used_open.max(walk.open);
+        walk.fallback_open = true;
+        self.open_object(walk.open)
+    }
+
+    fn open_object(&self, depth: usize) -> Grammar {
+        Grammar::Tag(Tag::new(
+            "{".to_string(),
+            any_pairs(self.any_value(depth, true)),
+            "}".to_string(),
+        ))
+    }
+
+    fn open_array(&self, depth: usize) -> Grammar {
+        Grammar::Tag(Tag::new(
+            "[".to_string(),
+            Grammar::Optional(Box::new(repeated(self.any_value(depth, true), ","))),
+            "]".to_string(),
+        ))
+    }
+
+    fn open_sizes(&self) -> OpenSizes {
+        OpenSizes {
+            object: std::array::from_fn(|d| self.open_object(d).nodes()),
+            array: std::array::from_fn(|d| self.open_array(d).nodes()),
+            any: std::array::from_fn(|d| self.any_value(d, false).nodes()),
+            any_tag: std::array::from_fn(|d| self.any_value(d, true).nodes()),
+        }
+    }
+
+    fn materialize_shrink(&self, kind: ShrinkKind, depth: usize, in_tag: bool) -> Grammar {
+        match kind {
+            ShrinkKind::Object => self.open_object(depth),
+            ShrinkKind::Array => self.open_array(depth),
+            ShrinkKind::ContainerUnion {
+                has_obj: true,
+                has_arr: true,
+            } => Grammar::Or(vec![self.open_object(depth), self.open_array(depth)]),
+            ShrinkKind::ContainerUnion {
+                has_obj: true,
+                has_arr: false,
+            } => self.open_object(depth),
+            ShrinkKind::ContainerUnion {
+                has_obj: false,
+                has_arr: true,
+            } => self.open_array(depth),
+            ShrinkKind::ContainerUnion {
+                has_obj: false,
+                has_arr: false,
+            }
+            | ShrinkKind::Any => self.any_value(depth, in_tag),
+        }
+    }
+
+    fn schema_fallback(
+        &self,
+        schema: &Value,
+        definitions: Definitions<'_>,
+        depth: usize,
+        in_tag: bool,
+    ) -> Grammar {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut node = schema;
+        for _ in 0..=DEPTH {
+            let target = definitions.target_of(node);
+            if let Some(ty) = keyword(node, target, "type").and_then(Value::as_str) {
+                return match ty {
+                    "object" => self.open_object(depth),
+                    "array" => self.open_array(depth),
+                    _ => self.any_value(depth, in_tag),
+                };
+            }
+            if let Some(types) = keyword(node, target, "type").and_then(Value::as_array) {
+                let mut has_obj = false;
+                let mut has_arr = false;
+                let all_containers = !types.is_empty()
+                    && types.iter().all(|one| match one.as_str() {
+                        Some("object") => {
+                            has_obj = true;
+                            true
+                        }
+                        Some("array") => {
+                            has_arr = true;
+                            true
+                        }
+                        _ => false,
+                    });
+                if all_containers {
+                    return self.materialize_shrink(
+                        ShrinkKind::ContainerUnion { has_obj, has_arr },
+                        depth,
+                        in_tag,
+                    );
+                }
+                return self.any_value(depth, in_tag);
+            }
+            for union in ["anyOf", "oneOf"] {
+                if let Some(members) = keyword(node, target, union).and_then(Value::as_array) {
+                    let mut has_obj = false;
+                    let mut has_arr = false;
+                    let all_containers = !members.is_empty()
+                        && members.iter().all(|member| {
+                            let mt = definitions.target_of(member);
+                            match keyword(member, mt, "type").and_then(Value::as_str) {
+                                Some("object") => {
+                                    has_obj = true;
+                                    true
+                                }
+                                Some("array") => {
+                                    has_arr = true;
+                                    true
+                                }
+                                _ => false,
+                            }
+                        });
+                    if all_containers {
+                        return self.materialize_shrink(
+                            ShrinkKind::ContainerUnion { has_obj, has_arr },
+                            depth,
+                            in_tag,
+                        );
+                    }
+                    return self.any_value(depth, in_tag);
+                }
+            }
+            let Some(pointer) = node.get("$ref").and_then(Value::as_str) else {
+                break;
+            };
+            if seen.contains(&pointer) {
+                break;
+            }
+            seen.push(pointer);
+            let Some(next) = target else {
+                break;
+            };
+            node = next;
+        }
+        self.any_value(depth, in_tag)
     }
 
     fn members_named(
@@ -121,11 +310,10 @@ impl Ends<'_> {
         definitions: Definitions<'_>,
         walk: &mut Walk,
     ) -> Option<Grammar> {
-        let target = definitions.target_of(schema);
-        let properties = keyword(schema, target, "properties")
-            .and_then(Value::as_object)
-            .filter(|properties| !properties.is_empty())?;
         let mut required: Vec<&str> = Vec::new();
+        let mut sorted: Vec<(&String, &Value)> = Vec::new();
+        let mut seen_keys: HashSet<&str> = HashSet::new();
+        let mut seen_refs: Vec<&str> = Vec::new();
         let mut source = Some(schema);
         for _ in 0..=DEPTH {
             let Some(node) = source else {
@@ -134,12 +322,32 @@ impl Ends<'_> {
             if let Some(names) = node.get("required").and_then(Value::as_array) {
                 required.extend(names.iter().filter_map(Value::as_str));
             }
+            if let Some(map) = node.get("properties").and_then(Value::as_object) {
+                if std::ptr::eq(node, schema) && map.is_empty() {
+                    return None;
+                }
+                for (key, prop) in map {
+                    if seen_keys.insert(key.as_str()) {
+                        sorted.push((key, prop));
+                    }
+                }
+            }
+            let Some(pointer) = node.get("$ref").and_then(Value::as_str) else {
+                break;
+            };
+            if seen_refs.contains(&pointer) {
+                break;
+            }
+            seen_refs.push(pointer);
             source = definitions.target_of(node);
         }
+        if sorted.is_empty() {
+            return None;
+        }
         let required = Required::from(required);
-        let mut sorted: Vec<(&String, &Value)> = properties.iter().collect();
         sorted.sort_by_cached_key(|(key, _)| key.to_lowercase());
         let flags: Vec<bool> = sorted.iter().map(|(key, _)| required.holds(key)).collect();
+        let any_required = flags.iter().any(|&r| r);
         let join_if_fits = |pairs: &[Grammar]| {
             let weights: Vec<(usize, bool)> = pairs
                 .iter()
@@ -165,40 +373,143 @@ impl Ends<'_> {
                     self.value(property, definitions, walk),
                 ])
             },
+            |pair, depth| {
+                if let Grammar::Sequence(elements) = pair {
+                    elements[1] = self.open_object(depth);
+                }
+            },
             join_if_fits,
         ) {
-            Ok(grammar) => Some(grammar),
-            Err((mut pairs, mut spent)) => {
-                if flags.iter().any(|&required| required) {
-                    let mut shrunk_depth = vec![0usize; pairs.len()];
-                    loop {
-                        let pick = pairs
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, pair)| {
-                                let Grammar::Sequence(elements) = pair else {
-                                    return None;
-                                };
-                                let (replacement, depth) =
-                                    self.shrink_value(&elements[1], walk.open, walk.in_tag)?;
-                                Some((pair.nodes(), index, replacement, depth))
-                            })
-                            .max_by_key(|(nodes, index, _, _)| (*nodes, *index));
-                        let Some((_, index, replacement, depth)) = pick else {
+            Ok(grammar) => {
+                walk.has_required |= any_required;
+                Some(grammar)
+            }
+            Err(mut state) => {
+                if any_required {
+                    let n = state.grammars.len();
+                    let sizes = self.open_sizes();
+                    let may_start = flags.iter().position(|&r| r).map_or(n, |at| at + 1);
+                    let mult: Vec<usize> = (0..n).map(|i| (i + 1).min(may_start)).collect();
+                    let mut val_nodes: Vec<usize> = state
+                        .grammars
+                        .iter()
+                        .map(|pair| match pair {
+                            Grammar::Sequence(el) => el[1].nodes(),
+                            _ => 0,
+                        })
+                        .collect();
+                    let kinds: Vec<ShrinkKind> = state
+                        .grammars
+                        .iter()
+                        .map(|pair| match pair {
+                            Grammar::Sequence(el) => classify(&el[1]),
+                            _ => ShrinkKind::Any,
+                        })
+                        .collect();
+                    let weights: Vec<(usize, bool)> = val_nodes
+                        .iter()
+                        .zip(&flags)
+                        .map(|(&vn, &r)| (vn + 2, r))
+                        .collect();
+                    let mut total_nodes = joined_nodes(&weights);
+                    let mut shrunk_depth: Vec<Option<usize>> = vec![None; n];
+                    let next_cand = |kind: ShrinkKind, cur: usize| {
+                        (0..=walk.open)
+                            .rev()
+                            .map(|d| (sizes.nodes(kind, d, walk.in_tag), d))
+                            .find(|&(c, _)| c < cur)
+                    };
+                    let mut heap: BinaryHeap<((bool, usize, usize), usize, usize)> = (0..n)
+                        .filter_map(|i| {
+                            let (cand, depth) = next_cand(kinds[i], val_nodes[i])?;
+                            Some(((!state.has_req[i], val_nodes[i] + 2, i), cand, depth))
+                        })
+                        .collect();
+                    while total_nodes > NODES {
+                        let Some(((_, _, index), new_vn, depth)) = heap.pop() else {
                             break;
                         };
-                        if let Grammar::Sequence(elements) = &mut pairs[index] {
-                            elements[1] = replacement;
+                        total_nodes -= mult[index] * (val_nodes[index] - new_vn);
+                        val_nodes[index] = new_vn;
+                        shrunk_depth[index] = Some(depth);
+                        state.has_req[index] = false;
+                        state.starved[index] = false;
+                        walk.values += state.spent[index];
+                        state.spent[index] = 0;
+                        if let Some((cand, next_depth)) = next_cand(kinds[index], val_nodes[index])
+                        {
+                            heap.push(((true, val_nodes[index] + 2, index), cand, next_depth));
                         }
-                        walk.values += spent[index];
-                        spent[index] = 0;
-                        shrunk_depth[index] = depth;
-                        if let Some(grammar) = join_if_fits(&pairs) {
-                            walk.used_open = walk
-                                .used_open
-                                .max(shrunk_depth.into_iter().max().unwrap_or(0));
-                            return Some(grammar);
+                    }
+                    if total_nodes <= NODES {
+                        let mut max_open = 0usize;
+                        for (index, maybe_depth) in shrunk_depth.iter().enumerate() {
+                            if let Some(depth) = *maybe_depth {
+                                if let Grammar::Sequence(elements) = &mut state.grammars[index] {
+                                    elements[1] =
+                                        self.materialize_shrink(kinds[index], depth, walk.in_tag);
+                                }
+                                max_open = max_open.max(depth);
+                            }
                         }
+                        // Rebuild slots that hit `VALUES` before refunds, required ones first.
+                        let mut starved_order: Vec<usize> = (0..n)
+                            .filter(|&i| state.starved[i] && shrunk_depth[i].is_none())
+                            .collect();
+                        starved_order.sort_by_key(|&i| !flags[i]);
+                        for index in starved_order {
+                            if walk.values == 0 {
+                                break;
+                            }
+                            let (key, property) = sorted[index];
+                            let saved_j = (
+                                walk.values,
+                                walk.used_open,
+                                walk.has_required,
+                                walk.starved,
+                                walk.fallback_open,
+                            );
+                            walk.used_open = 0;
+                            walk.has_required = false;
+                            walk.starved = false;
+                            walk.fallback_open = false;
+                            let rebuilt = Grammar::Sequence(vec![
+                                Grammar::ConstString(format!("{key}:")),
+                                self.value(property, definitions, walk),
+                            ]);
+                            let new_vn = match &rebuilt {
+                                Grammar::Sequence(el) => el[1].nodes(),
+                                _ => 0,
+                            };
+                            let new_total =
+                                total_nodes + mult[index] * new_vn - mult[index] * val_nodes[index];
+                            if new_total <= NODES {
+                                total_nodes = new_total;
+                                val_nodes[index] = new_vn;
+                                max_open = max_open.max(walk.used_open);
+                                state.has_req[index] = walk.has_required;
+                                state.starved[index] = walk.starved;
+                                state.grammars[index] = rebuilt;
+                            } else {
+                                (
+                                    walk.values,
+                                    walk.used_open,
+                                    walk.has_required,
+                                    walk.starved,
+                                    walk.fallback_open,
+                                ) = saved_j;
+                            }
+                        }
+                        walk.used_open = walk.used_open.max(max_open);
+                        walk.has_required = true;
+                        walk.starved |= state.starved.iter().any(|&s| s);
+                        let tagged: Vec<(Grammar, bool)> = state
+                            .grammars
+                            .into_iter()
+                            .zip(&flags)
+                            .map(|(pair, &r)| (pair, r))
+                            .collect();
+                        return Some(joined(&tagged, ","));
                     }
                 }
                 walk.values = saved_values;
@@ -207,51 +518,22 @@ impl Ends<'_> {
         }
     }
 
-    fn shrink_value(&self, value: &Grammar, open: usize, in_tag: bool) -> Option<(Grammar, usize)> {
-        let current = value.nodes();
-        let is_object = match value {
-            Grammar::Sequence(elements) => {
-                matches!(elements.first(), Some(Grammar::ConstString(s)) if s == "{")
-                    && matches!(elements.last(), Some(Grammar::ConstString(s)) if s == "}")
-            }
-            Grammar::Tag(tag) => tag.begin == "{",
-            _ => false,
-        };
-        let make = |depth: usize| {
-            if is_object {
-                Grammar::Tag(Tag::new(
-                    "{".to_string(),
-                    any_pairs(self.any_value(depth, true)),
-                    "}".to_string(),
-                ))
-            } else if matches!(value, Grammar::Tag(tag) if tag.begin == "[") {
-                Grammar::Tag(Tag::new(
-                    "[".to_string(),
-                    Grammar::Optional(Box::new(repeated(self.any_value(depth, true), ","))),
-                    "]".to_string(),
-                ))
-            } else {
-                self.any_value(depth, in_tag)
-            }
-        };
-        (0..=open)
-            .rev()
-            .map(|depth| (make(depth), depth))
-            .find(|(candidate, _)| candidate.nodes() < current)
-    }
-
     fn value(&self, schema: &Value, definitions: Definitions<'_>, walk: &mut Walk) -> Grammar {
         #[cfg(test)]
         {
             walk.calls += 1;
         }
+        walk.fallback_open = false;
         walk.work = walk.work.saturating_sub(1);
-        let (Some(depth), Some(values), Some(visits)) = (
-            walk.depth.checked_sub(1),
-            walk.values.checked_sub(1),
-            walk.visits.checked_sub(1),
-        ) else {
+        let Some(depth) = walk.depth.checked_sub(1) else {
             return self.any_value(0, walk.in_tag);
+        };
+        let Some(values) = walk.values.checked_sub(1) else {
+            walk.starved = true;
+            return self.any_value(0, walk.in_tag);
+        };
+        let Some(visits) = walk.visits.checked_sub(1) else {
+            return self.schema_fallback(schema, definitions, 0, walk.in_tag);
         };
         walk.values = values;
         walk.visits = visits;
@@ -304,6 +586,7 @@ impl Ends<'_> {
                     Some(self.typed(&single, definitions, walk))
                 })
                 .collect();
+            walk.fallback_open = false;
             return one_of(branches, || self.open_value(walk));
         }
         for union in ["anyOf", "oneOf"] {
@@ -312,6 +595,7 @@ impl Ends<'_> {
                     .iter()
                     .map(|member| self.value(member, definitions, walk))
                     .collect();
+                walk.fallback_open = false;
                 return one_of(branches, || self.open_value(walk));
             }
         }
@@ -361,16 +645,19 @@ impl Ends<'_> {
                 &[items],
                 walk,
                 |items, walk| self.value(items, definitions, walk),
+                |slot, depth| *slot = self.open_object(depth),
                 |built| (2 * built[0].nodes() + 6 <= NODES).then(|| built[0].clone()),
             )
             .unwrap_or_else(|_| {
                 walk.values = saved_values;
-                self.open_value(walk)
+                walk.used_open = walk.used_open.max(walk.open);
+                self.schema_fallback(items, definitions, walk.open, true)
             })
         } else {
             self.open_value(walk)
         };
         walk.in_tag = was;
+        walk.fallback_open = false;
         Grammar::Tag(Tag::new(
             "[".to_string(),
             Grammar::Optional(Box::new(repeated(item, ","))),
@@ -442,28 +729,49 @@ impl Ends<'_> {
     }
 }
 
+struct FitFailure {
+    grammars: Vec<Grammar>,
+    spent: Vec<usize>,
+    has_req: Vec<bool>,
+    starved: Vec<bool>,
+}
+
 fn fit_slots<T>(
     items: &[T],
     walk: &mut Walk,
     mut build: impl FnMut(&T, &mut Walk) -> Grammar,
+    mut shrink_fallback: impl FnMut(&mut Grammar, usize),
     fits: impl Fn(&[Grammar]) -> Option<Grammar>,
-) -> Result<Grammar, (Vec<Grammar>, Vec<usize>)> {
-    let (open, outer_used) = (walk.open, walk.used_open);
+) -> Result<Grammar, FitFailure> {
+    let (open, outer_used, outer_req, outer_starved) =
+        (walk.open, walk.used_open, walk.has_required, walk.starved);
     let mut grammars = Vec::with_capacity(items.len());
     let mut used = Vec::with_capacity(items.len());
     let mut spent = Vec::with_capacity(items.len());
+    let mut has_req = Vec::with_capacity(items.len());
+    let mut starved = Vec::with_capacity(items.len());
+    let mut fallback = Vec::with_capacity(items.len());
     for item in items {
         let before = walk.values;
         walk.used_open = 0;
+        walk.has_required = false;
+        walk.starved = false;
+        walk.fallback_open = false;
         grammars.push(build(item, walk));
         used.push(walk.used_open);
         spent.push(before.saturating_sub(walk.values));
+        has_req.push(walk.has_required);
+        starved.push(walk.starved);
+        fallback.push(walk.fallback_open);
     }
     let mut depth = open;
     loop {
         if let Some(grammar) = fits(&grammars) {
             walk.open = open;
             walk.used_open = outer_used.max(used.into_iter().max().unwrap_or(0));
+            walk.has_required = outer_req || has_req.into_iter().any(|r| r);
+            walk.starved = outer_starved || starved.into_iter().any(|s| s);
+            walk.fallback_open = false;
             return Ok(grammar);
         }
         let next = used.iter().copied().max().unwrap_or(0).min(depth);
@@ -472,20 +780,85 @@ fn fit_slots<T>(
         };
         depth = if walk.work == 0 { 0 } else { shallower };
         walk.open = depth;
-        for (index, item) in items.iter().enumerate() {
-            if used[index] > depth {
+        let mut order: Vec<usize> = (0..items.len()).filter(|&i| used[i] > depth).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse((grammars[i].nodes(), i)));
+        for index in order {
+            if fallback[index] {
+                shrink_fallback(&mut grammars[index], depth);
+                used[index] = depth;
+            } else {
                 walk.values += spent[index];
                 let before = walk.values;
                 walk.used_open = 0;
-                grammars[index] = build(item, walk);
+                walk.has_required = false;
+                walk.starved = false;
+                walk.fallback_open = false;
+                grammars[index] = build(&items[index], walk);
                 used[index] = walk.used_open;
                 spent[index] = before.saturating_sub(walk.values);
+                has_req[index] = walk.has_required;
+                starved[index] = walk.starved;
+                fallback[index] = walk.fallback_open;
+            }
+            if let Some(grammar) = fits(&grammars) {
+                walk.open = open;
+                walk.used_open = outer_used.max(used.into_iter().max().unwrap_or(0));
+                walk.has_required = outer_req || has_req.into_iter().any(|r| r);
+                walk.starved = outer_starved || starved.into_iter().any(|s| s);
+                walk.fallback_open = false;
+                return Ok(grammar);
             }
         }
     }
     walk.open = open;
     walk.used_open = outer_used;
-    Err((grammars, spent))
+    walk.has_required = outer_req;
+    walk.starved = outer_starved;
+    walk.fallback_open = false;
+    Err(FitFailure {
+        grammars,
+        spent,
+        has_req,
+        starved,
+    })
+}
+
+fn classify(value: &Grammar) -> ShrinkKind {
+    let is_obj = |g: &Grammar| match g {
+        Grammar::Sequence(el) => {
+            matches!(el.first(), Some(Grammar::ConstString(s)) if s == "{")
+                && matches!(el.last(), Some(Grammar::ConstString(s)) if s == "}")
+        }
+        Grammar::Tag(tag) => tag.begin == "{",
+        _ => false,
+    };
+    let is_arr = |g: &Grammar| matches!(g, Grammar::Tag(tag) if tag.begin == "[");
+    if is_obj(value) {
+        return ShrinkKind::Object;
+    }
+    if is_arr(value) {
+        return ShrinkKind::Array;
+    }
+    if let Grammar::Or(branches) = value {
+        let mut has_obj = false;
+        let mut has_arr = false;
+        let all_containers = !branches.is_empty()
+            && branches.iter().all(|b| {
+                if is_obj(b) {
+                    has_obj = true;
+                    true
+                } else if is_arr(b) {
+                    has_arr = true;
+                    true
+                } else {
+                    false
+                }
+            });
+        if all_containers {
+            return ShrinkKind::ContainerUnion { has_obj, has_arr };
+        }
+    }
+    ShrinkKind::Any
 }
 
 fn any_pairs(value: Grammar) -> Grammar {
@@ -1105,7 +1478,7 @@ mod tests {
         assert_eq!(http_grammar.to_json()["type"], "or");
         assert!(http_grammar.to_json().to_string().contains("\"url:\""));
         let five_open = object(5, &open);
-        assert_eq!(members(&five_open, OPEN_DEPTH), members(&five_open, 1));
+        assert!(members(&five_open, OPEN_DEPTH).nodes() <= NODES);
         let after_shrunk = value!({
             "type": "object",
             "required": ["a", "b"],
@@ -1132,11 +1505,11 @@ mod tests {
             text()
         );
 
-        // Nine open objects fit at depth 0 without falling back to `any_pairs`.
+        // Nine open objects fit without falling back to `any_pairs`.
         let nine = object(9, &open);
         let nine_grammar = members(&nine, OPEN_DEPTH);
         assert!(nine_grammar.nodes() <= NODES);
-        assert_eq!(nine_grammar, members(&nine, 0));
+        assert!(nine_grammar.to_json().to_string().contains("\"k08:\""));
 
         // A required list of objects with three open members keeps `rows` required.
         let rows = value!({
@@ -1238,9 +1611,14 @@ mod tests {
             &mut beside_walk,
         );
         assert!(beside_walk.work > 0);
+        let beside_b =
+            &beside_grammar.to_json()["elements"][1]["elements"][1]["elements"][1]["elements"][1];
         assert_eq!(
-            beside_grammar.to_json()["elements"][1]["elements"][1]["elements"][1]["elements"][1],
-            members(&sibling_b, 1).to_json()
+            beside_b["content"]["elements"][0]["elements"][0]["elements"][1]["elements"]
+                .as_array()
+                .expect("x0 choices")
+                .len(),
+            4
         );
 
         let mut nine_and_rows: serde_json::Map<String, Value> = (0..9)
@@ -1381,7 +1759,9 @@ mod tests {
             "required": ["a", "b", "c", "d", "e", "f"],
             "properties": {"a": child, "b": child, "c": child, "d": child, "e": child, "f": child},
         });
-        assert_eq!(members(&six, OPEN_DEPTH), members(&six, 0));
+        let six_grammar = members(&six, OPEN_DEPTH);
+        assert!(six_grammar.nodes() <= NODES);
+        assert!(six_grammar.to_json().to_string().contains("\"f:\""));
 
         // 251-value schema with a retrying sibling: restoring `VALUES` keeps `z_nested`'s `id`.
         let mut s_props = serde_json::Map::new();
@@ -1430,7 +1810,8 @@ mod tests {
         }
         let mut walk = Walk::new();
         let chain_grammar = ends.members(&chain, Definitions::of(&chain), &mut walk);
-        assert_eq!(chain_grammar, members(&chain, 0));
+        assert!(chain_grammar.nodes() <= NODES);
+        assert!(chain_grammar.to_json().to_string().contains("\"next:\""));
         assert!(walk.calls < 800, "walked {} values", walk.calls);
 
         // A non-refundable `VISITS` cap bounds repeated list fallbacks across nested `$defs`.
@@ -1463,7 +1844,7 @@ mod tests {
             "required": r_req,
         });
         let mut visits_walk = Walk::new();
-        let _ = ends.members(
+        let nested_grammar = ends.members(
             &nested_lists,
             Definitions::of(&nested_lists),
             &mut visits_walk,
@@ -1474,6 +1855,15 @@ mod tests {
             "walked {} values",
             visits_walk.calls
         );
+        let nested_json = nested_grammar.to_json();
+        assert_eq!(nested_json["type"], "sequence");
+        assert_eq!(nested_json["elements"][0]["elements"][1]["begin"], "[");
+        for at in 1..5 {
+            assert_eq!(
+                nested_json["elements"][at]["elements"][1]["elements"][1]["begin"], "[",
+                "required array a{at:02} stays an array after VISITS exhaustion"
+            );
+        }
 
         // A `$ref` wrapper unions its `required` list with its target chain before fitting.
         let k23: serde_json::Map<String, Value> = (0..23)
@@ -1536,6 +1926,265 @@ mod tests {
         assert_eq!(
             members(&two_hop_req, OPEN_DEPTH).to_json(),
             value!({"type": "sequence", "elements": [pair("a", text()), then(pair("b", text()))]})
+        );
+
+        let mid32: serde_json::Map<String, Value> = (0..32)
+            .map(|at| (format!("k{at:02}"), value!({"type": "boolean"})))
+            .collect();
+        let two_hop_leaf_prop = value!({
+            "$defs": {
+                "Mid": {
+                    "$ref": "#/$defs/Leaf",
+                    "type": "object",
+                    "properties": mid32,
+                    "required": ["k00"],
+                },
+                "Leaf": {
+                    "type": "object",
+                    "properties": {"id": {"type": "integer"}},
+                    "required": ["id"],
+                },
+            },
+            "$ref": "#/$defs/Mid",
+            "required": ["k31"],
+        });
+        let leaf_prop_json = members(&two_hop_leaf_prop, OPEN_DEPTH).to_json();
+        assert_eq!(leaf_prop_json["type"], "sequence");
+        assert_eq!(leaf_prop_json["elements"][0]["elements"][0]["value"], "id:");
+        assert_eq!(leaf_prop_json["elements"][1]["type"], "sequence");
+        assert_eq!(
+            leaf_prop_json["elements"][1]["elements"][1]["elements"][0]["value"],
+            "k00:"
+        );
+        assert_eq!(leaf_prop_json["elements"][32]["type"], "sequence");
+        assert_eq!(
+            leaf_prop_json["elements"][32]["elements"][1]["elements"][0]["value"],
+            "k31:"
+        );
+
+        // Incremental O(1) shrink handles 256 refs to a 40-string enum without quadratic work.
+        let enum40: Vec<String> = (0..40).map(|i| format!("v{i:02}")).collect();
+        let ref256_props: serde_json::Map<String, Value> = (0..256)
+            .map(|i| (format!("p{i:03}"), value!({"$ref": "#/$defs/E"})))
+            .collect();
+        let ref256_req: Vec<String> = (0..256).map(|i| format!("p{i:03}")).collect();
+        let ref256 = value!({
+            "$defs": {"E": {"type": "string", "enum": enum40}},
+            "type": "object",
+            "properties": ref256_props,
+            "required": ref256_req,
+        });
+        let ref256_grammar = members(&ref256, OPEN_DEPTH);
+        assert!(ref256_grammar.nodes() <= NODES);
+        assert_eq!(ref256_grammar.to_json()["type"], "sequence");
+
+        // Shrinking prefers optional-only `a` over `b` which enforces a required `payload.x.y`.
+        let mut b_req_props: serde_json::Map<String, Value> = (0..25)
+            .map(|i| (format!("k{i:02}"), value!({"type": "string"})))
+            .collect();
+        b_req_props.insert(
+            "payload".to_string(),
+            value!({
+                "type": "object",
+                "required": ["x"],
+                "properties": {
+                    "x": {
+                        "type": "object",
+                        "required": ["y"],
+                        "properties": {"y": {"type": "array", "items": {"type": "string"}}},
+                    }
+                },
+            }),
+        );
+        let pref_opt_shrink = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": object(16, &open),
+                "b": {"type": "object", "required": ["payload"], "properties": b_req_props.clone()},
+            },
+        });
+        let pref_grammar = members(&pref_opt_shrink, OPEN_DEPTH);
+        assert!(pref_grammar.nodes() <= NODES);
+        let pref_json = pref_grammar.to_json();
+        assert_eq!(pref_json["elements"][0]["elements"][1], open_obj);
+        assert!(
+            pref_json["elements"][1]
+                .to_string()
+                .contains("\"payload:\""),
+            "b keeps mandatory payload: {pref_json}"
+        );
+        let pref_nested_req = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": object(16, &open),
+                "b": {"type": "object", "properties": b_req_props},
+            },
+        });
+        let pref_nested_json = members(&pref_nested_req, OPEN_DEPTH).to_json();
+        assert_eq!(pref_nested_json["elements"][0]["elements"][1], open_obj);
+        assert!(pref_nested_json["elements"][1]
+            .to_string()
+            .contains("\"payload:\""));
+
+        // Shrinking `a` and refunding `VALUES` rebuilds starved required string array `b`.
+        let mut heavy_a_props = serde_json::Map::new();
+        let mut heavy_a_req = Vec::new();
+        for i in 0..239 {
+            let k = format!("b{i:03}");
+            heavy_a_props.insert(k.clone(), value!({"type": "boolean"}));
+            heavy_a_req.push(k);
+        }
+        for i in 0..15 {
+            heavy_a_props.insert(format!("o{i:02}"), open.clone());
+        }
+        let rebuild_starved = value!({
+            "type": "object",
+            "required": ["b"],
+            "properties": {
+                "a": {
+                    "type": "array",
+                    "items": {"type": "object", "required": heavy_a_req, "properties": heavy_a_props},
+                },
+                "b": {"type": "array", "items": {"type": "string"}},
+            },
+        });
+        let rebuilt_grammar = members(&rebuild_starved, OPEN_DEPTH);
+        assert!(rebuilt_grammar.nodes() <= NODES);
+        let rebuilt_json = rebuilt_grammar.to_json();
+        assert_eq!(rebuilt_json["type"], "or");
+        assert_eq!(
+            rebuilt_json["elements"][1]["elements"][0]["elements"][1]["begin"],
+            "["
+        );
+        let mut exact_a_props = serde_json::Map::new();
+        let mut exact_a_req = Vec::new();
+        for i in 0..254 {
+            let k = format!("e{i:03}");
+            let en = if i < 250 {
+                value!({"type": "string", "enum": ["a", "b", "c"]})
+            } else {
+                value!({"type": "string", "enum": ["a", "b", "c", "d"]})
+            };
+            exact_a_props.insert(k.clone(), en);
+            exact_a_req.push(k);
+        }
+        let rebuild_starved_exact = value!({
+            "type": "object",
+            "required": ["b"],
+            "properties": {
+                "a": {
+                    "type": "array",
+                    "items": {"type": "object", "required": exact_a_req, "properties": exact_a_props},
+                },
+                "b": {"type": "array", "items": {"type": "string"}},
+            },
+        });
+        let exact_rebuilt = members(&rebuild_starved_exact, OPEN_DEPTH);
+        assert!(exact_rebuilt.nodes() <= NODES);
+        assert_eq!(
+            exact_rebuilt.to_json()["elements"][1]["elements"][0]["elements"][1]["begin"],
+            "["
+        );
+
+        // Shrinking a container-only `anyOf` keeps both `{...}` and `[...]` branches instead of scalars.
+        let enum8: Vec<String> = (0..8).map(|i| format!("e{i}")).collect();
+        let mut cu_props: serde_json::Map<String, Value> = (0..21)
+            .map(|i| {
+                (
+                    format!("a{i:02}"),
+                    value!({"type": "string", "enum": enum8}),
+                )
+            })
+            .collect();
+        cu_props.insert(
+            "z".to_string(),
+            value!({
+                "anyOf": [
+                    {"type": "array", "items": {"type": "integer"}},
+                    object(16, &open),
+                ]
+            }),
+        );
+        let container_union = value!({
+            "type": "object",
+            "required": ["z"],
+            "properties": cu_props,
+        });
+        let cu_grammar = members(&container_union, OPEN_DEPTH);
+        assert!(cu_grammar.nodes() <= NODES);
+        let cu_z = &cu_grammar.to_json()["elements"][21]["elements"][0]["elements"][1];
+        assert_eq!(cu_z["type"], "or");
+        assert_eq!(cu_z["elements"][0]["begin"], "{");
+        assert_eq!(cu_z["elements"][1]["begin"], "[");
+
+        // An oversized repeated object item in `list()` falls back to an open object, never scalars.
+        let mut rows17_props: serde_json::Map<String, Value> = (0..23)
+            .map(|i| (format!("a{i:02}"), value!({"type": "string"})))
+            .collect();
+        rows17_props.insert(
+            "rows".to_string(),
+            value!({"type": "array", "minItems": 1, "items": object(17, &open)}),
+        );
+        let rows17 = value!({
+            "type": "object",
+            "required": ["rows"],
+            "properties": rows17_props,
+        });
+        let rows17_grammar = members(&rows17, OPEN_DEPTH);
+        assert!(rows17_grammar.nodes() <= NODES);
+        let rows17_json = rows17_grammar.to_json();
+        assert_eq!(rows17_json["type"], "or");
+        assert_eq!(
+            rows17_json["elements"][23]["elements"][0]["elements"][1]["content"]["content"]
+                ["elements"][0]["begin"],
+            "{"
+        );
+
+        // Depth-independent fallback child `z` shrinks in O(1) without burning `WORK` for sibling `b`.
+        let nine_strings: serde_json::Map<String, Value> = (0..9)
+            .map(|i| (format!("n{i}"), value!({"type": "string"})))
+            .collect();
+        let z_lists: serde_json::Map<String, Value> = (0..15)
+            .map(|i| {
+                (
+                    format!("l{i:02}"),
+                    value!({"type": "array", "items": {"type": "object", "properties": nine_strings}}),
+                )
+            })
+            .collect();
+        let mut a21_props: serde_json::Map<String, Value> = (0..21)
+            .map(|i| (format!("s{i:02}"), value!({"type": "string"})))
+            .collect();
+        a21_props.insert(
+            "z".to_string(),
+            value!({"type": "object", "properties": z_lists}),
+        );
+        let fallback_work = value!({
+            "type": "object",
+            "required": ["a", "b"],
+            "properties": {
+                "a": {"type": "object", "properties": a21_props},
+                "b": sibling_b,
+            },
+        });
+        let mut fw_walk = Walk::new();
+        let fw_grammar = ends.members(
+            &fallback_work,
+            Definitions::of(&fallback_work),
+            &mut fw_walk,
+        );
+        assert!(fw_walk.work > 0);
+        assert!(fw_grammar.nodes() <= NODES);
+        let fw_b =
+            &fw_grammar.to_json()["elements"][1]["elements"][1]["elements"][1]["elements"][1];
+        assert_eq!(
+            fw_b["content"]["elements"][0]["elements"][0]["elements"][1]["elements"]
+                .as_array()
+                .expect("x0 choices")
+                .len(),
+            4
         );
 
         // Propertyless objects with `allOf`, `patternProperties`, or `$ref + properties: {}` keep
