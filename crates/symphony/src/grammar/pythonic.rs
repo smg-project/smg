@@ -12,7 +12,7 @@ use super::{
         alternatives, joined, joined_nodes, keyword, shape, takes_alternatives, Definitions,
         Required, NODES,
     },
-    words, CallMarkers, Count, Grammar, Tag,
+    words, Bound, CallMarkers, Count, Grammar, Tag,
 };
 use crate::{
     format::Whitespace,
@@ -180,30 +180,35 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
             )
         })
         .collect();
+    let base_weights: Vec<(usize, bool)> = pairs.iter().map(|(p, r)| (p.nodes(), *r)).collect();
+    let base_uses_alt = takes_alternatives(&base_weights);
     if matches!(keys, Keys::Dict) {
-        let base_weights: Vec<(usize, bool)> = pairs.iter().map(|(p, r)| (p.nodes(), *r)).collect();
         let base_joined = joined_nodes(&base_weights);
         let may_start = properties
             .keys()
             .position(|k| required.holds(k))
             .map_or(properties.len(), |at| at + 1);
-        let mut walk = PythonWalk::with_budget(
+        let mut walk = PythonWalk::with_budget(if base_uses_alt {
             NODES
-                .saturating_sub(base_joined)
-                .max(if base_joined <= NODES { 0 } else { NODES }),
-        );
+        } else {
+            NODES.saturating_sub(base_joined)
+        });
         for (at, ((key, schema), (pair, _))) in properties.iter().zip(&mut pairs).enumerate() {
-            walk.copies = if base_joined <= NODES {
-                copies_at(at, may_start)
-            } else {
+            walk.copies = if base_uses_alt {
                 2
+            } else {
+                copies_at(at, may_start)
             };
             let saved = (walk.nodes, walk.bytes);
-            walk.nodes = walk
-                .nodes
-                .saturating_add(pair.nodes().saturating_sub(2).saturating_mul(walk.copies));
+            if !base_uses_alt {
+                walk.nodes = walk
+                    .nodes
+                    .saturating_add(pair.nodes().saturating_sub(2).saturating_mul(walk.copies));
+            }
             if let Some(py_val) = python_value_opt(schema, definitions, &mut walk, true) {
-                walk.nodes = walk.nodes.min(saved.0);
+                if !base_uses_alt && base_joined > NODES {
+                    walk.nodes = 0;
+                }
                 *pair = Grammar::Sequence(vec![
                     Grammar::ConstString(format!("'{}': ", escape(key, '\''))),
                     py_val,
@@ -213,8 +218,7 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
             }
         }
     }
-    let weights: Vec<(usize, bool)> = pairs.iter().map(|(p, r)| (p.nodes(), *r)).collect();
-    Some(if takes_alternatives(&weights) {
+    Some(if base_uses_alt {
         alternatives(&pairs, ", ")
     } else {
         joined(&pairs, ", ")
@@ -320,32 +324,182 @@ impl PythonWalk<'_> {
     }
 }
 
+const SCOPE_KEYS: [&str; 7] = [
+    "$defs",
+    "definitions",
+    "$id",
+    "id",
+    "$anchor",
+    "$dynamicAnchor",
+    "$recursiveAnchor",
+];
+
+fn declares_scope(node: &Value) -> bool {
+    node.as_object()
+        .is_some_and(|map| SCOPE_KEYS.iter().any(|k| map.contains_key(*k)))
+}
+
+fn has_control(text: &str) -> bool {
+    text.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn json_str_bytes(text: &str) -> usize {
+    text.len().saturating_add(2).saturating_add(
+        text.bytes()
+            .map(|b| match b {
+                b'"' | b'\\' => 1,
+                0..=0x1f => 5,
+                _ => 0,
+            })
+            .sum::<usize>(),
+    )
+}
+
 fn grammar_bytes(grammar: &Grammar) -> usize {
     match grammar {
-        Grammar::ConstString(text) => text.len() + 36,
-        Grammar::Regex(pattern) => pattern.len() + 32,
+        Grammar::ConstString(text) => 34 + json_str_bytes(text),
+        Grammar::Regex(pattern) => 30 + json_str_bytes(pattern),
         Grammar::JsonSchema { schema, .. } => 48 + json_bytes(schema),
         Grammar::Sequence(els) | Grammar::Or(els) => {
             32 + els.iter().map(grammar_bytes).sum::<usize>()
         }
         Grammar::Optional(g) | Grammar::Star(g) | Grammar::Plus(g) => 32 + grammar_bytes(g),
+        Grammar::Tag(tag) => {
+            let end = match &tag.end {
+                Bound::Text(text) => json_str_bytes(text),
+                Bound::Texts(texts) => {
+                    2 + texts.iter().map(|t| json_str_bytes(t) + 1).sum::<usize>()
+                }
+            };
+            42 + json_str_bytes(&tag.begin) + end + grammar_bytes(&tag.content)
+        }
         _ => 64,
     }
 }
 
 fn json_bytes(value: &Value) -> usize {
+    let mut total = 0;
+    add_json_bytes(value, usize::MAX, &mut total);
+    total
+}
+
+fn add_json_bytes(value: &Value, limit: usize, total: &mut usize) -> bool {
+    let add = |total: &mut usize, n: usize| -> bool {
+        *total = total.saturating_add(n);
+        *total <= limit
+    };
     match value {
-        Value::Null | Value::Bool(_) => 5,
-        Value::Number(_) => 8,
-        Value::String(s) => s.len() + 2,
-        Value::Array(items) => 2 + items.iter().map(|v| json_bytes(v) + 1).sum::<usize>(),
+        Value::Null => add(total, 4),
+        Value::Bool(b) => add(total, if *b { 4 } else { 5 }),
+        Value::Number(n) => add(total, n.to_string().len()),
+        Value::String(s) => {
+            if !add(total, s.len().saturating_add(2)) {
+                return false;
+            }
+            for b in s.bytes() {
+                let extra = match b {
+                    b'"' | b'\\' => 1,
+                    0..=0x1f => 5,
+                    _ => 0,
+                };
+                if extra != 0 && !add(total, extra) {
+                    return false;
+                }
+            }
+            true
+        }
+        Value::Array(items) => {
+            add(total, 2 + items.len().saturating_sub(1))
+                && items.iter().all(|v| add_json_bytes(v, limit, total))
+        }
         Value::Object(map) => {
-            2 + map
-                .iter()
-                .map(|(k, v)| k.len() + 4 + json_bytes(v))
-                .sum::<usize>()
+            add(total, 2 + map.len().saturating_sub(1))
+                && map.iter().all(|(k, v)| {
+                    add(total, json_str_bytes(k).saturating_add(1))
+                        && add_json_bytes(v, limit, total)
+                })
         }
     }
+}
+
+fn schema_bytes_capped(schema: &Value, limit: usize) -> usize {
+    let mut total = 0;
+    if add_schema_bytes(schema, limit, &mut total) {
+        total
+    } else {
+        limit.saturating_add(1)
+    }
+}
+
+fn add_schema_bytes(schema: &Value, limit: usize, total: &mut usize) -> bool {
+    let Value::Object(map) = schema else {
+        return add_json_bytes(schema, limit, total);
+    };
+    let add = |total: &mut usize, n: usize| -> bool {
+        *total = total.saturating_add(n);
+        *total <= limit
+    };
+    if !add(total, 2) {
+        return false;
+    }
+    let mut first = true;
+    for (key, value) in map {
+        if matches!(
+            key.as_str(),
+            "title" | "description" | "examples" | "$comment"
+        ) {
+            continue;
+        }
+        if !first && !add(total, 1) {
+            return false;
+        }
+        first = false;
+        if !add(total, json_str_bytes(key).saturating_add(1)) {
+            return false;
+        }
+        let ok = match key.as_str() {
+            "items"
+            | "additionalItems"
+            | "additionalProperties"
+            | "unevaluatedProperties"
+            | "unevaluatedItems"
+            | "contains"
+            | "propertyNames"
+            | "not"
+            | "if"
+            | "then"
+            | "else" => match value {
+                Value::Array(items) => {
+                    add(total, 2 + items.len().saturating_sub(1))
+                        && items.iter().all(|v| add_schema_bytes(v, limit, total))
+                }
+                one => add_schema_bytes(one, limit, total),
+            },
+            "properties" | "patternProperties" | "dependentSchemas" | "dependencies" | "$defs"
+            | "definitions" => match value {
+                Value::Object(named) => {
+                    add(total, 2 + named.len().saturating_sub(1))
+                        && named.iter().all(|(k, v)| {
+                            add(total, json_str_bytes(k).saturating_add(1))
+                                && add_schema_bytes(v, limit, total)
+                        })
+                }
+                other => add_json_bytes(other, limit, total),
+            },
+            "anyOf" | "oneOf" | "allOf" | "prefixItems" => match value {
+                Value::Array(items) => {
+                    add(total, 2 + items.len().saturating_sub(1))
+                        && items.iter().all(|v| add_schema_bytes(v, limit, total))
+                }
+                other => add_json_bytes(other, limit, total),
+            },
+            _ => add_json_bytes(value, limit, total),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn has_only(node: &Value, allowed: &[&str]) -> bool {
@@ -398,23 +552,44 @@ fn python_value<'a>(
     schema: &'a Value,
     definitions: Definitions<'a>,
     walk: &mut PythonWalk<'a>,
-) -> Grammar {
+) -> Option<Grammar> {
     if !definitions.pointers_resolve(schema) {
-        return open_json(json!({}));
+        let leaf = open_json(json!({}));
+        walk.charge(0, grammar_bytes(&leaf))?;
+        return Some(leaf);
     }
     let saved = (walk.nodes, walk.bytes);
-    python_value_opt(schema, definitions, walk, false).unwrap_or_else(|| {
-        (walk.nodes, walk.bytes) = saved;
-        open_json(definitions.attached_to(schema))
-    })
+    if let Some(py) = python_value_opt(schema, definitions, walk, false) {
+        return Some(py);
+    }
+    (walk.nodes, walk.bytes) = saved;
+    if declares_scope(schema) {
+        return None;
+    }
+    let byte_limit = walk.bytes / walk.copies.max(1);
+    let schema_limit = byte_limit.checked_sub(48)?;
+    definitions.reached_within(schema, schema_limit, |v| {
+        schema_bytes_capped(v, schema_limit)
+    })?;
+    let leaf = open_json(definitions.attached_to(schema));
+    walk.charge(leaf.nodes().saturating_sub(1), grammar_bytes(&leaf))?;
+    Some(leaf)
 }
 
 fn python_enum_or_const(node: &Value, walk: &mut PythonWalk<'_>) -> Option<Grammar> {
     if !has_only(node, &["type", "const", "enum"]) {
         return None;
     }
-    let ty = node.get("type").and_then(Value::as_str);
-    let list = node.get("enum").and_then(Value::as_array);
+    let ty = match node.get("type") {
+        None => None,
+        Some(Value::String(t)) => Some(t.as_str()),
+        Some(_) => return None,
+    };
+    let list = match node.get("enum") {
+        None => None,
+        Some(Value::Array(a)) => Some(a.as_slice()),
+        Some(_) => return None,
+    };
     let fixed = node.get("const");
     if ty.is_none_or(|t| t == "string") {
         let words_list: Vec<&str> = match (fixed, list) {
@@ -428,11 +603,19 @@ fn python_enum_or_const(node: &Value, walk: &mut PythonWalk<'_>) -> Option<Gramm
             _ => Vec::new(),
         };
         if !words_list.is_empty() {
-            let bytes = 32
-                + words_list
+            if words_list.iter().any(|w| has_control(w)) {
+                return None;
+            }
+            let bytes = 32usize.saturating_add(
+                words_list
                     .iter()
-                    .map(|w| escape(w, '"').len() + escape(w, '\'').len() + 76)
-                    .sum::<usize>();
+                    .map(|w| {
+                        json_str_bytes(&escape(w, '"'))
+                            .saturating_add(json_str_bytes(&escape(w, '\'')))
+                            .saturating_add(72)
+                    })
+                    .sum::<usize>(),
+            );
             walk.charge(2 * words_list.len(), bytes)?;
             return Some(Grammar::Or(
                 words_list
@@ -506,6 +689,9 @@ fn python_object<'a>(
         .get("properties")
         .and_then(Value::as_object)
         .filter(|p| !p.is_empty())?;
+    if properties.keys().any(|key| has_control(key)) {
+        return None;
+    }
     let required_names: Vec<&str> = match node.get("required") {
         None => Vec::new(),
         Some(Value::Array(names)) => names
@@ -523,10 +709,8 @@ fn python_object<'a>(
     let required = Required::from(required_names);
     let min_weights: Vec<(usize, bool)> =
         properties.keys().map(|k| (3, required.holds(k))).collect();
-    let base = (
-        joined_nodes(&min_weights),
-        joined_nodes(&min_weights).saturating_mul(32),
-    );
+    let min_nodes = 1 + joined_nodes(&min_weights);
+    let base = (min_nodes, min_nodes.saturating_mul(32));
     walk.charge(base.0, base.1)?;
     let may_start = properties
         .keys()
@@ -534,24 +718,22 @@ fn python_object<'a>(
         .map_or(properties.len(), |at| at + 1);
     let (saved_depth, saved_copies, after) = (walk.depth, walk.copies, (walk.nodes, walk.bytes));
     walk.depth = next_depth;
-    let pairs: Vec<(Grammar, bool)> = properties
+    let built: Option<Vec<(Grammar, bool)>> = properties
         .iter()
         .enumerate()
         .map(|(at, (key, prop))| {
             walk.copies = saved_copies.saturating_mul(copies_at(at, may_start));
+            walk.charge(0, json_str_bytes(key))?;
             let pair = Grammar::Sequence(vec![
                 Grammar::ConstString(format!("'{}': ", escape(key, '\''))),
-                python_value(prop, definitions, walk),
+                python_value(prop, definitions, walk)?,
             ]);
-            (pair, required.holds(key))
+            Some((pair, required.holds(key)))
         })
         .collect();
     (walk.depth, walk.copies) = (saved_depth, saved_copies);
-    let obj = Grammar::Sequence(vec![
-        Grammar::ConstString("{".to_string()),
-        joined(&pairs, ", "),
-        Grammar::ConstString("}".to_string()),
-    ]);
+    let pairs = built?;
+    let obj = Grammar::Tag(Tag::new("{", joined(&pairs, ", "), "}"));
     walk.reconcile(after, base, (obj.nodes(), grammar_bytes(&obj)))?;
     Some(obj)
 }
@@ -581,16 +763,17 @@ fn python_array<'a>(
     (walk.depth, walk.copies) = (next_depth, saved_copies.saturating_mul(2));
     let item = python_value(items, definitions, walk);
     (walk.depth, walk.copies) = (saved_depth, saved_copies);
+    let item = item?;
     let body = repeated(item, ", ");
-    let list = Grammar::Sequence(vec![
-        Grammar::ConstString("[".to_string()),
+    let list = Grammar::Tag(Tag::new(
+        "[",
         if non_empty {
             body
         } else {
             Grammar::Optional(Box::new(body))
         },
-        Grammar::ConstString("]".to_string()),
-    ]);
+        "]",
+    ));
     walk.reconcile(after, base, (list.nodes(), grammar_bytes(&list)))?;
     Some(list)
 }
@@ -679,19 +862,16 @@ fn python_string() -> Grammar {
     Grammar::Regex(r#""([^"\\]|\\.)*"|'([^'\\]|\\.)*'"#.to_string())
 }
 
-/// Nested Python strings allow only reader-valid escapes, written as runs of plain characters
-/// between escapes so xgrammar's token mask stays fast.
+/// Flat escape arms with unrolled hex digits keep xgrammar's post-backslash token mask pre-cached.
 fn nested_python_string() -> Grammar {
     const ESC: &str = concat!(
-        r#"\\(["'\\/abfnrtv0-7]"#,
-        r"|x[0-9a-fA-F]{2}",
-        r"|u([0-9a-cA-Ce-fE-F][0-9a-fA-F]{3}|[dD][0-7][0-9a-fA-F]{2}",
-        r"|[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2})",
-        r"|U(0000([0-9a-cA-Ce-fE-F][0-9a-fA-F]{3}|[dD][0-7][0-9a-fA-F]{2})",
-        r"|00(0[1-9a-fA-F]|10)[0-9a-fA-F]{4}))",
+        r#"\\["'\\/abfnrtv]"#,
+        r"|\\x[0-9a-fA-F][0-9a-fA-F]",
+        r"|\\u[0-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]",
+        r"|\\u[dD][0-7][0-9a-fA-F][0-9a-fA-F]",
     );
     Grammar::Regex(format!(
-        r#""[^"\\\n\r]*({ESC}[^"\\\n\r]*)*"|'[^'\\\n\r]*({ESC}[^'\\\n\r]*)*'"#
+        r#""[^"\\\n\r]*(({ESC})[^"\\\n\r]*)*"|'[^'\\\n\r]*(({ESC})[^'\\\n\r]*)*'"#
     ))
 }
 
@@ -1265,37 +1445,35 @@ mod tests {
         let payload = json.to_string();
         let dict_args = &json["elements"][1]["elements"][0]["elements"][0]["elements"][1];
         let env_list = &dict_args["elements"][0]["elements"][1];
+        assert_eq!(env_list["type"], "tag");
+        assert_eq!(env_list["begin"], "[");
+        assert_eq!(env_list["end"], "]");
+        assert_eq!(env_list["content"]["type"], "optional");
         assert_eq!(
-            env_list["elements"][0],
-            value!({"type": "const_string", "value": "["})
-        );
-        assert_eq!(env_list["elements"][1]["type"], "optional");
-        assert_eq!(
-            env_list["elements"][1]["content"]["elements"][0],
+            env_list["content"]["content"]["elements"][0],
             nested_python_string().to_json()
         );
         assert_eq!(
-            env_list["elements"][1]["content"]["elements"][1]["type"],
+            env_list["content"]["content"]["elements"][1]["type"],
             "star"
         );
-        assert_eq!(
-            env_list["elements"][2],
-            value!({"type": "const_string", "value": "]"})
-        );
         let cfg = &dict_args["elements"][1]["elements"][1]["elements"][1];
+        assert_eq!(cfg["type"], "tag");
+        assert_eq!(cfg["begin"], "{");
+        assert_eq!(cfg["end"], "}");
         assert_eq!(
-            cfg["elements"][1]["elements"][0]["elements"][0]["value"],
+            cfg["content"]["elements"][0]["elements"][0]["value"],
             "'user\\'s': "
         );
         assert_eq!(
-            cfg["elements"][1]["elements"][0]["elements"][1],
+            cfg["content"]["elements"][0]["elements"][1],
             value!({"type": "or", "elements": [
                 {"type": "const_string", "value": "True"},
                 {"type": "const_string", "value": "False"},
             ]})
         );
-        assert_eq!(cfg["elements"][1]["type"], "sequence");
-        assert_eq!(cfg["elements"][1]["elements"][1]["type"], "optional");
+        assert_eq!(cfg["content"]["type"], "sequence");
+        assert_eq!(cfg["content"]["elements"][1]["type"], "optional");
         assert!(payload.contains(r#""value":"'ok': "#), "{payload}");
         assert!(payload.contains(r#""value":"True""#), "{payload}");
         assert!(payload.contains(r#""properties":{}"#), "{payload}");
@@ -1376,44 +1554,45 @@ mod tests {
                 &elems[at]["elements"][1]["elements"][1]
             }
         };
-        assert_eq!(val_at(0)["elements"][1]["type"], "sequence");
+        assert_eq!(val_at(0)["type"], "tag");
+        assert_eq!(val_at(0)["content"]["type"], "sequence");
         for at in [1, 2, 3, 4, 5, 6, 10] {
             assert_eq!(val_at(at)["type"], "json_schema", "at {at}");
         }
         assert_eq!(
-            val_at(7)["elements"][1]["elements"][0]["elements"][1],
+            val_at(7)["content"]["elements"][0]["elements"][1],
             value!({"type": "const_string", "value": "True"})
         );
         assert_eq!(
-            val_at(8)["elements"][1]["elements"][0]["elements"][1]["type"],
+            val_at(8)["content"]["elements"][0]["elements"][1]["type"],
             "json_schema"
         );
         assert_eq!(
-            val_at(9)["elements"][1]["elements"][0]["elements"][1],
+            val_at(9)["content"]["elements"][0]["elements"][1],
             value!({"type": "const_string", "value": "True"})
         );
         assert_eq!(val_at(11)["type"], "or");
-        assert_eq!(val_at(12)["type"], "sequence");
+        assert_eq!(val_at(12)["type"], "tag");
         assert_eq!(
-            val_at(13)["elements"][1]["elements"][0]["elements"][1],
+            val_at(13)["content"]["elements"][0]["elements"][1],
             value!({"type": "or", "elements": [
                 {"type": "const_string", "value": "\"circle\""},
                 {"type": "const_string", "value": "'circle'"},
             ]})
         );
         assert_eq!(
-            val_at(13)["elements"][1]["elements"][1]["elements"][1]["elements"][1],
+            val_at(13)["content"]["elements"][1]["elements"][1]["elements"][1],
             value!({"type": "or", "elements": [
                 {"type": "const_string", "value": "\"v1\""},
                 {"type": "const_string", "value": "'v1'"},
             ]})
         );
         assert_eq!(
-            val_at(14)["elements"][1]["elements"][0]["elements"][1]["type"],
+            val_at(14)["content"]["elements"][0]["elements"][1]["type"],
             "json_schema"
         );
         assert_eq!(
-            val_at(15)["elements"][1]["elements"][0]["elements"][1]["type"],
+            val_at(15)["content"]["elements"][0]["elements"][1]["type"],
             "json_schema"
         );
         let hop = value!({
@@ -1459,7 +1638,9 @@ mod tests {
         assert!(hop_py.contains(r#""minProperties":2"#), "{hop_py}");
         assert!(hop_py.contains(r#""required":["missing"]"#), "{hop_py}");
         assert!(
-            hop_py.contains(r#""value":"'min_zero': "},{"type":"sequence","elements":[{"type":"const_string","value":"["},{"type":"optional""#),
+            hop_py.contains(
+                r#""value":"'min_zero': "},{"type":"tag","begin":"[","content":{"type":"optional""#
+            ),
             "{hop_py}"
         );
         assert!(hop_py.contains(r#""minLength":1"#), "{hop_py}");
@@ -1809,12 +1990,14 @@ mod tests {
         let Grammar::Regex(pattern) = nested_python_string() else {
             panic!("regex");
         };
+        assert!(!pattern.contains('{'), "unrolled hex keeps masks cached");
         let re = regex::Regex::new(&format!("^(?:{pattern})$")).expect("valid regex");
         for valid in [
             r"'hello'",
             r#""hello""#,
-            r"'a\nb\tc\'d\\e\/f\0\7'",
-            r"'\x41\u0041\uD83D\uDE00\U0001F600'",
+            r"'a\nb\tc\'d\\e\/f\a\b\f\r\v'",
+            r"'\x41\u0041\uD7FF'",
+            r#""a]b}c""#,
         ] {
             assert!(re.is_match(valid), "should match {valid}");
             let call =
@@ -1840,13 +2023,14 @@ mod tests {
             r"'\uZZZZ'",
             r"'\uD800'",
             r"'\uDC00'",
-            r"'\UZZZZZZZZ'",
-            r"'\U00110000'",
-            r"'\U0000D800'",
+            "'a\nb'",
+            "'a\rb'",
         ] {
             assert!(!re.is_match(invalid), "should refuse {invalid}");
+        }
+        for malformed in [r"'\xZZ'", r"'\x4'", r"'\uZZZZ'", r"'\uD800'", r"'\uDC00'"] {
             let call =
-                format!("<|tool_calls|>[{{'name': 'f', 'arguments': {{'env': [{invalid}]}}}}]");
+                format!("<|tool_calls|>[{{'name': 'f', 'arguments': {{'env': [{malformed}]}}}}]");
             let evs = drive(
                 &mut Engine::new(formats::sarashina(), Declared::default()),
                 "",
@@ -1854,9 +2038,410 @@ mod tests {
             );
             assert!(
                 evs.iter().any(|e| matches!(e, Event::Malformed { .. })),
-                "reader should refuse {invalid}: {evs:?}"
+                "reader should refuse {malformed}: {evs:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_dicts_nested_layout_types_controls_scopes_and_budgets_hold() {
+        let enum_vals =
+            |n: usize| -> Vec<Value> { (0..n).map(|i| value!(format!("v{i}"))).collect() };
+
+        // N1: `base_joined > NODES && !takes_alternatives` stays `joined`, never dropping `required`.
+        let codex1 = value!({
+            "type": "object",
+            "properties": {
+                "e8": {"type": "string", "enum": enum_vals(8)},
+                "e1024": {"type": "string", "enum": enum_vals(1024)},
+                "req": {"type": "array", "items": {"type": "string", "const": "x"}},
+            },
+            "required": ["req"],
+        });
+        let mut exact4097_props = serde_json::Map::new();
+        exact4097_props.insert(
+            "p00".into(),
+            value!({"type": "string", "enum": enum_vals(1260)}),
+        );
+        for i in 1..=19 {
+            exact4097_props.insert(format!("p{i:02}"), value!({"type": "null"}));
+        }
+        let mut six_nulls = serde_json::Map::new();
+        for i in 0..6 {
+            six_nulls.insert(format!("u{i}"), value!({"type": "null"}));
+        }
+        exact4097_props.insert(
+            "req_obj".into(),
+            value!({"type": "object", "properties": six_nulls}),
+        );
+        exact4097_props.insert("tail".into(), value!({"type": "null"}));
+        let exact4097 = value!({
+            "type": "object",
+            "properties": exact4097_props,
+            "required": ["req_obj", "tail"],
+        });
+        for (name, schema) in [("codex1", codex1), ("exact4097", exact4097)] {
+            let dict = pairs(&schema, Values::Python, Keys::Dict).expect("pairs");
+            assert_eq!(dict.to_json()["type"], "or", "{name} flipped out of joined");
+            assert!(
+                dict.to_json()
+                    .to_string()
+                    .contains(r#""type":"json_schema""#),
+                "{name} expanded past baseline weight"
+            );
+        }
+
+        // N7: `base_uses_alt` stays `alternatives`, never flipping to `joined` (no 2.3 MB blow-up).
+        let mut nulls33 = serde_json::Map::new();
+        for i in 0..33 {
+            nulls33.insert(format!("n{i:02}"), value!({"type": "null"}));
+        }
+        nulls33.insert(
+            "arr".into(),
+            value!({"type": "array", "items": {"type": "string", "const": "a".repeat(7500)}}),
+        );
+        let codex2 = value!({"type": "object", "properties": nulls33, "required": ["arr"]});
+        let c2_dict = pairs(&codex2, Values::Python, Keys::Dict).expect("pairs");
+        assert_eq!(
+            c2_dict.to_json()["type"],
+            "optional",
+            "codex2 flipped to joined"
+        );
+        let c2_g = formats::sarashina()
+            .grammar(&[tool("f", codex2)], true, false)
+            .expect("grammar");
+        assert!(
+            c2_g.payload_len() < 160 * 1024,
+            "codex2: {} B",
+            c2_g.payload_len()
+        );
+
+        // M10 & M11: under `base_uses_alt`, `copies = 2` caps 9 KB const while small arrays expand.
+        let mut alt_small = serde_json::Map::new();
+        let mut alt_big = serde_json::Map::new();
+        for i in 0..38 {
+            alt_small.insert(format!("n{i:02}"), value!({"type": "null"}));
+            alt_big.insert(format!("n{i:02}"), value!({"type": "null"}));
+        }
+        alt_small.insert(
+            "tags".into(),
+            value!({"type": "array", "items": {"type": "string"}}),
+        );
+        alt_big.insert(
+            "arr".into(),
+            value!({"type": "array", "items": {"type": "string", "const": "z".repeat(9000)}}),
+        );
+        let alt_small_d = pairs(
+            &value!({"type": "object", "properties": alt_small, "required": ["tags"]}),
+            Values::Python,
+            Keys::Dict,
+        )
+        .expect("pairs");
+        assert_eq!(alt_small_d.to_json()["type"], "optional");
+        assert!(
+            alt_small_d
+                .to_json()
+                .to_string()
+                .contains(r#""type":"tag","begin":"[""#),
+            "alternatives tool should still expand small arrays"
+        );
+        let alt_big_d = pairs(
+            &value!({"type": "object", "properties": alt_big, "required": ["arr"]}),
+            Values::Python,
+            Keys::Dict,
+        )
+        .expect("pairs");
+        assert_eq!(alt_big_d.to_json()["type"], "optional");
+        assert!(
+            alt_big_d
+                .to_json()
+                .to_string()
+                .contains(r#""type":"json_schema""#),
+            "alternatives 2-copy byte cap should reject 9 KB const"
+        );
+
+        // M08 & M09: credit lets shrinking container expand near `NODES`; > `NODES` resets credit.
+        let big_default: Vec<Value> = (0..80).map(|i| value!(i)).collect();
+        let mut m08_props = serde_json::Map::new();
+        m08_props.insert(
+            "e".into(),
+            value!({"type": "string", "enum": enum_vals(2019)}),
+        );
+        m08_props.insert(
+            "shrink".into(),
+            value!({"type": "array", "items": {"type": "string"}, "default": big_default}),
+        );
+        let m08_d = pairs(
+            &value!({"type": "object", "properties": m08_props, "required": ["shrink"]}),
+            Values::Python,
+            Keys::Dict,
+        )
+        .expect("pairs");
+        assert_eq!(m08_d.to_json()["type"], "or");
+        assert!(
+            m08_d
+                .to_json()
+                .to_string()
+                .contains(r#""type":"tag","begin":"[""#),
+            "baseline weight credit lets shrinking array expand"
+        );
+        let mut m09_props = serde_json::Map::new();
+        m09_props.insert(
+            "e".into(),
+            value!({"type": "string", "enum": enum_vals(2030)}),
+        );
+        m09_props.insert(
+            "shrink".into(),
+            value!({"type": "array", "items": {"type": "string"}, "default": big_default}),
+        );
+        m09_props.insert(
+            "grow".into(),
+            value!({"type": "array", "items": {"type": "string"}}),
+        );
+        let m09_d = pairs(
+            &value!({"type": "object", "properties": m09_props, "required": ["shrink", "grow"]}),
+            Values::Python,
+            Keys::Dict,
+        )
+        .expect("pairs");
+        assert_eq!(m09_d.to_json()["type"], "or");
+        let m09_s = m09_d.to_json().to_string();
+        assert!(
+            m09_s.contains(r#""value":"'shrink': "},{"type":"tag""#),
+            "{m09_s}"
+        );
+        assert!(
+            m09_s.contains(r#""value":"'grow': "},{"type":"json_schema""#),
+            "{m09_s}"
+        );
+
+        // N2: non-string `type` (e.g. union array) and non-array `enum` fall back to JSON.
+        let bad_types = value!({
+            "type": "object",
+            "properties": {
+                "u_bool_enum": {"type": "array", "items": {"type": ["boolean", "null"], "enum": ["x"]}},
+                "u_int_const": {"type": "array", "items": {"type": ["integer", "null"], "const": "hello"}},
+                "num_type": {"type": "array", "items": {"type": 123, "const": "hello"}},
+                "bad_enum": {"type": "array", "items": {"enum": "x", "const": "only"}},
+            },
+            "required": ["u_bool_enum", "u_int_const", "num_type", "bad_enum"],
+        });
+        let bt = dicts_payload(&[tool("f", bad_types)], true);
+        for tok in ["'x'", "'hello'", "'only'"] {
+            assert!(!bt.contains(tok), "unexpected Python literal {tok} in {bt}");
+        }
+
+        // N3 & N4: control chars in nested const/enum/keys fall back to JSON and count 6x escaping.
+        let controls = value!({
+            "type": "object",
+            "properties": {
+                "c_nl": {"type": "array", "items": {"type": "string", "const": "a\nb"}},
+                "c_nul": {"type": "array", "items": {"type": "string", "const": "a\x00b"}},
+                "c_del": {"type": "array", "items": {"type": "string", "const": "a\x7fb"}},
+                "e_nl": {"type": "array", "items": {"type": "string", "enum": ["line1\nline2", "ok"]}},
+                "k_nl": {"type": "object", "properties": {"a\nb": {"type": "boolean"}}, "required": ["a\nb"]},
+            },
+            "required": ["c_nl", "c_nul", "c_del", "e_nl", "k_nl"],
+        });
+        let ctrl_s = dicts_payload(&[tool("f", controls)], true);
+        assert!(!ctrl_s.contains(r#""value":"'ok'""#), "{ctrl_s}");
+        assert!(!ctrl_s.contains(r#""value":"True""#), "{ctrl_s}");
+        assert!(!ctrl_s.contains(r#""value":"'a\nb'""#), "{ctrl_s}");
+        assert!(!ctrl_s.contains("'a\x7fb'"), "{ctrl_s}");
+        assert!(!ctrl_s.contains("'a\\u0000b'"), "{ctrl_s}");
+        let ctrl10k = "\x01".repeat(10 * 1024);
+        let ctrl_3x = value!({
+            "type": "object",
+            "properties": {
+                "box": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string", "const": ctrl10k},
+                        "b": {"type": "string", "const": ctrl10k},
+                        "c": {"type": "string", "const": ctrl10k},
+                    },
+                    "required": ["a", "b", "c"],
+                }
+            },
+            "required": ["box"],
+        });
+        let c3x = dicts_payload(&[tool("f", ctrl_3x)], true);
+        assert!(
+            !c3x.contains(r#""value":"'a': ""#),
+            "6x escaped control leaf should abort box"
+        );
+
+        // N8: leaf `$defs` shadowing root `$defs` aborts expansion so `attached_to` cannot rebind.
+        let codex3 = value!({
+            "type": "object",
+            "$defs": {
+                "A": {"$ref": "#/$defs/B"},
+                "B": {"type": "boolean"},
+            },
+            "properties": {
+                "arr": {
+                    "type": "array",
+                    "items": {"$ref": "#/$defs/A", "$defs": {"B": {"type": "string"}}},
+                }
+            },
+            "required": ["arr"],
+        });
+        let c3_dict = pairs(&codex3, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        let c3_val = &c3_dict["elements"][0]["elements"][1];
+        assert_eq!(c3_val["type"], "json_schema");
+        assert_eq!(
+            c3_val["json_schema"]["$defs"]["B"],
+            value!({"type": "boolean"})
+        );
+        assert_eq!(
+            c3_val["json_schema"]["items"]["$defs"]["B"],
+            value!({"type": "string"})
+        );
+
+        // N9: 256 required refs to 512 KiB default fall back cleanly via `reached_within`.
+        let mut req256 = serde_json::Map::new();
+        let mut req256_names = Vec::new();
+        for i in 0..256 {
+            let k = format!("f{i:03}");
+            req256.insert(k.clone(), value!({"$ref": "#/$defs/S"}));
+            req256_names.push(value!(k));
+        }
+        let codex4 = value!({
+            "type": "object",
+            "$defs": {"S": {"type": "string", "default": "x".repeat(512 * 1024)}},
+            "properties": {
+                "box": {"type": "object", "properties": req256, "required": req256_names},
+            },
+            "required": ["box"],
+        });
+        let c4_dict = pairs(&codex4, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(c4_dict["elements"][0]["elements"][1]["type"], "json_schema");
+        assert!(
+            schema_bytes_capped(
+                &value!({"type": "integer", "description": "d".repeat(100_000)}),
+                100,
+            ) <= 100
+        );
+        assert_eq!(
+            schema_bytes_capped(
+                &value!({"type": "string", "default": "x".repeat(512 * 1024)}),
+                1024,
+            ),
+            1025
+        );
+        assert!(
+            schema_bytes_capped(
+                &value!({"type": "object", "properties": {"description": {"type": "string", "description": "d".repeat(1000)}}}),
+                200,
+            ) < 100
+        );
+        assert!(
+            schema_bytes_capped(&value!({"const": "\x01".repeat(100)}), 500) > 500,
+            "control-char JSON escaping must be counted"
+        );
+
+        // M15: diamond `$ref` DAG reuses the shared definition across sibling properties.
+        let diamond = value!({
+            "type": "object",
+            "$defs": {
+                "Shared": {"type": "object", "properties": {"v": {"type": "boolean"}}, "required": ["v"]},
+            },
+            "properties": {
+                "box": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"$ref": "#/$defs/Shared"},
+                        "b": {"$ref": "#/$defs/Shared"},
+                    },
+                    "required": ["a", "b"],
+                }
+            },
+            "required": ["box"],
+        });
+        let dia_s = dicts_payload(&[tool("f", diamond)], true);
+        assert!(
+            !dia_s.contains("json_schema"),
+            "diamond DAG fell back: {dia_s}"
+        );
+
+        // M23: boolean `enum` charges node/byte budget so a later sibling falls back while `box` stays Python.
+        let mut bool_sib = serde_json::Map::new();
+        for i in 0..19 {
+            bool_sib.insert(
+                format!("b{i:02}"),
+                value!({"type": "boolean", "enum": [true, false]}),
+            );
+        }
+        bool_sib.insert(
+            "tail".into(),
+            value!({"type": "object", "properties": {"u0": {"type": "null"}, "u1": {"type": "null"}}}),
+        );
+        let bool_schema = value!({
+            "type": "object",
+            "properties": {"box": {"type": "object", "properties": bool_sib, "required": ["tail"]}},
+            "required": ["box"],
+        });
+        let bs_dict = pairs(&bool_schema, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(bs_dict["elements"][0]["elements"][1]["type"], "tag");
+        assert!(
+            bs_dict
+                .to_string()
+                .contains(r#""value":"'tail': "},{"type":"json_schema""#),
+            "tail should fall back once bool enums consume byte budget"
+        );
+
+        // C11: JSON fallback leaf charges its bytes so a later sibling stays within `BYTES` and `box` stays Python.
+        let leaf_sib = value!({
+            "type": "object",
+            "properties": {
+                "box": {
+                    "type": "object",
+                    "properties": {
+                        "pat": {"type": "string", "pattern": "^a+$", "default": "x".repeat(30_000)},
+                        "lit": {"type": "string", "const": "y".repeat(20_000)},
+                    },
+                    "required": ["pat", "lit"],
+                }
+            },
+            "required": ["box"],
+        });
+        let ls_dict = pairs(&leaf_sib, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(ls_dict["elements"][0]["elements"][1]["type"], "tag");
+        assert!(
+            ls_dict
+                .to_string()
+                .contains(r#""value":"'lit': "},{"type":"json_schema""#),
+            "lit should fall back once pat leaf consumes 30 KB"
+        );
+
+        // M29: `reconcile` byte check catches escaped-key surplus when loop charges stayed below `BYTES`.
+        let mut rec_props = serde_json::Map::new();
+        for i in 0..22 {
+            rec_props.insert(
+                format!("{}{i:02}", "'".repeat(20)),
+                value!({"type": "null"}),
+            );
+        }
+        let rec_schema = value!({
+            "type": "object",
+            "properties": {"box": {"type": "object", "properties": rec_props}},
+            "required": ["box"],
+        });
+        let rec_dict = pairs(&rec_schema, Values::Python, Keys::Dict)
+            .expect("pairs")
+            .to_json();
+        assert_eq!(
+            rec_dict["elements"][0]["elements"][1]["type"],
+            "json_schema"
+        );
     }
 
     #[test]
