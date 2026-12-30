@@ -2027,6 +2027,69 @@ fn thinking_enabled_beats_reasoning_effort_none() {
     assert_eq!(resolved_template_thinking(&request), Some(false));
 }
 
+pub(crate) const QWEN4_TEMPLATE: &str = "\
+{%- set enable_thinking = enable_thinking | default(none) -%}\
+{%- set reasoning_effort = reasoning_effort | default(none) -%}\
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}\
+{{- raise_exception('bad effort ' ~ reasoning_effort) -}}\
+{%- endif -%}\
+{%- if enable_thinking is none -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- elif enable_thinking -%}\
+{%- if reasoning_effort == 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = reasoning_effort if reasoning_effort is not none else 'high' -%}\
+{%- else -%}\
+{%- if reasoning_effort is not none and reasoning_effort != 'off' -%}{{- raise_exception('conflict') -}}{%- endif -%}\
+{%- set effort = 'off' -%}\
+{%- endif -%}effort={{ effort }}:<think>{% if effort == 'off' %}</think>{% endif %}";
+
+#[test]
+fn qwen4_chat_translates_bare_efforts_and_keeps_explicit_thinking_toggle() {
+    use crate::routers::grpc::utils::chat_reasoning_starts_in_rendered_prefill;
+    let mut tokenizer =
+        llm_tokenizer::TiktokenTokenizer::new(llm_tokenizer::TiktokenModel::Cl100kBase).unwrap();
+    tokenizer
+        .set_chat_template(QWEN4_TEMPLATE.to_string())
+        .unwrap();
+
+    for (body, expected) in [
+        (
+            json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "minimal"}),
+            Some("effort=low:<think>"),
+        ),
+        (
+            json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "none"}),
+            Some("effort=off:<think></think>"),
+        ),
+        (
+            json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}, "reasoning_effort": "none"}),
+            Some("effort=off:<think></think>"),
+        ),
+        (
+            json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "disabled"}, "reasoning_effort": "high"}),
+            None,
+        ),
+        (
+            json!({"model": "qwen4", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "enabled"}, "reasoning_effort": "none"}),
+            None,
+        ),
+    ] {
+        let req: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+        let res = process_chat_messages(&req, &tokenizer, None);
+        match expected {
+            Some(want) => {
+                assert_eq!(res.unwrap().text, want);
+                assert_eq!(
+                    chat_reasoning_starts_in_rendered_prefill(&req, true, false, &tokenizer),
+                    !want.ends_with("</think>"),
+                    "{want}"
+                );
+            }
+            None => assert!(res.is_err(), "{res:?}"),
+        }
+    }
+}
+
 #[test]
 fn tool_and_output_controls_are_forwarded_to_renderer() {
     let request: ChatCompletionRequest = serde_json::from_value(json!({

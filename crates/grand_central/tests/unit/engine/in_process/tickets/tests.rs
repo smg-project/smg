@@ -73,7 +73,7 @@ impl Turned {
     }
 
     #[cfg(feature = "controller")]
-    pub(crate) fn lock_named(&self) -> MutexGuard<'_, Vec<u64>> {
+    pub(crate) fn lock_named(&self) -> MutexGuard<'_, VecDeque<u64>> {
         self.named.lock()
     }
 }

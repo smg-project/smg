@@ -6762,6 +6762,7 @@ fn an_encode_requests_ring_is_the_one_of_the_generation_it_holds() {
     let now = registry.get_routing_snapshot(MODEL);
 
     let encode = EncodeAsk {
+        retained: None,
         generation: &held,
         columns: held.encode_columns(false, false, |_| Default::default()),
         items: EncodeItems::default(),
@@ -9410,7 +9411,7 @@ fn a_wire_pinned_retry_reads_the_snapshots_list() {
 #[test]
 fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
     use smg_grand_central::{
-        engine::WorkerLists,
+        engine::{WorkerId, WorkerLists},
         store::{EncodeHandoff, EncodeOffer},
     };
 
@@ -9455,6 +9456,7 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
             of
         });
         let encode = EncodeAsk {
+            retained: prepared.then_some([0, 0]),
             generation: &snap,
             columns,
             items: EncodeItems::default(),
@@ -9471,11 +9473,20 @@ fn with_pair_request_forwards_the_snapshots_prepared_input_bit() {
             None,
             None,
             None,
-            PlacementInputs::default(),
+            PlacementInputs {
+                tried: &["grpc://gone:1".into()],
+                ..Default::default()
+            },
             Stated::nothing(),
             Some(encode),
             |request| match request.lists {
-                WorkerLists::Encode(lists) => lists.prepared_input,
+                WorkerLists::Encode(lists) => {
+                    if prepared {
+                        assert_eq!(request.tried, [WorkerId::from_address("grpc://gone:1")]);
+                        assert!(lists.encoders_stalled.is_empty());
+                    }
+                    lists.prepared_input
+                }
                 _ => panic!("expected encode lists"),
             },
             no_id,

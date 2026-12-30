@@ -4,7 +4,7 @@
 //! configurations embed it next to the model facts they advertise, and the
 //! per-engine servers validate it the same way before they bind.
 
-use std::{path::Path, time::Duration};
+use std::time::Duration;
 
 use engine_zmq_adapter::{zmq_handshake_address, ZmqEngineClient};
 
@@ -94,14 +94,13 @@ impl ServicerConfig {
             return Err(invalid(
                 "handshake_address must be tcp://host:port or ipc://<path>",
             ));
-        } else if is_invalid_ipc(&self.ipc_base_url, "-in.sock") {
+        } else if is_invalid_ipc(&self.handshake_address) {
             return Err(invalid(
-                "ipc_base_url has an empty or reserved '.smg-' socket name",
+                "handshake_address has an empty, reserved '.smg-', or overlong ipc:// socket path",
             ));
-        } else if is_invalid_ipc(&self.handshake_address, "") {
-            return Err(invalid(
-                "handshake_address has an empty or reserved '.smg-' socket name",
-            ));
+        } else {
+            zmq_handshake_address(&self.ipc_base_url, None)
+                .map_err(ServicerError::InvalidConfig)?;
         }
         if self.engine_count == 0 {
             return Err(invalid("engine_count must be positive"));
@@ -155,14 +154,23 @@ impl SilenceBounds {
     }
 }
 
-fn is_invalid_ipc(address: &str, suffix: &str) -> bool {
-    let Some(path) = address.strip_prefix("ipc://") else {
+fn is_invalid_ipc(address: &str) -> bool {
+    let Some(raw) = address.strip_prefix("ipc://") else {
         return false;
     };
-    path.is_empty()
-        || Path::new(&format!("{path}{suffix}"))
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().starts_with(b".smg-"))
+    let path = std::path::Path::new(raw);
+    let bad_name = path
+        .file_name()
+        .is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-"));
+    #[cfg(unix)]
+    let no_room = {
+        use std::os::unix::net::SocketAddr;
+        SocketAddr::from_pathname(path).is_err()
+            || SocketAddr::from_pathname(path.with_file_name(".smg-0")).is_err()
+    };
+    #[cfg(not(unix))]
+    let no_room = false;
+    raw.is_empty() || bad_name || no_room
 }
 
 #[cfg(test)]

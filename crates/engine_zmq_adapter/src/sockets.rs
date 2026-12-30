@@ -82,25 +82,32 @@ pub(crate) fn zmq_socket_addresses(
     let output = format!("ipc://{path}-out.sock");
     validate_ipc_socket_address(&handshake)?;
     validate_ipc_socket_address(&input)?;
+    validate_ipc_socket_address(&output)?;
     Ok((handshake, input, output))
 }
 
 fn validate_ipc_socket_address(address: &str) -> Result<(), String> {
-    let Some(socket_path) = address.strip_prefix("ipc://") else {
+    let Some(raw) = address.strip_prefix("ipc://") else {
         return Ok(());
     };
-    if socket_path.is_empty() {
+    let path = Path::new(raw);
+    let Some(name) = path.file_name().filter(|_| !raw.is_empty()) else {
         return Err("ipc:// socket address must include a socket path".to_string());
-    }
-    if Path::new(socket_path)
-        .file_name()
-        .is_some_and(|name| name.as_encoded_bytes().starts_with(b".smg-"))
-    {
+    };
+    let shown = masked(address);
+    if name.as_encoded_bytes().starts_with(b".smg-") {
         return Err(format!(
-            "ipc:// socket file name must not start with '.smg-' (reserved for internal socket \
-             files), got '{}'",
-            masked(address)
+            "ipc:// name must not start with '.smg-': '{shown}'"
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::SocketAddr;
+        if SocketAddr::from_pathname(path).is_err()
+            || SocketAddr::from_pathname(path.with_file_name(".smg-0")).is_err()
+        {
+            return Err(format!("ipc:// path has no room for '.smg-?': '{shown}'"));
+        }
     }
     Ok(())
 }
@@ -740,5 +747,69 @@ mod tests {
             stale_hs.exists(),
             "stale socket cleanup must not run for a rejected handshake url"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_paths_without_side_name_room_in_sun_path_are_rejected_before_cleanup() {
+        use std::{
+            os::unix::net::{SocketAddr, UnixListener},
+            time::Duration,
+        };
+
+        use openai_protocol::worker::RuntimeType;
+
+        let dir = tempfile::tempdir().unwrap();
+        let max_len = (1..200)
+            .map(|n| dir.path().join("d".repeat(n)).join("hsock"))
+            .take_while(|p| SocketAddr::from_pathname(p).is_ok())
+            .last()
+            .unwrap();
+        let max_dir = max_len.parent().unwrap();
+        std::fs::create_dir(max_dir).unwrap();
+        drop(UnixListener::bind(&max_len).unwrap());
+
+        let hsock_url = format!("ipc://{}", max_len.display());
+        let err =
+            zmq_socket_addresses("ipc:///tmp/engine", Handshake::TcpOrIpc(&hsock_url)).unwrap_err();
+        assert!(err.contains(".smg-?"), "{err}");
+
+        let conn_err = crate::connect_with_eos(
+            &format!("ipc://{}", dir.path().join("engine").display()),
+            "model".to_string(),
+            RuntimeType::Vllm,
+            Handshake::TcpOrIpc(&hsock_url),
+            1_usize,
+            crate::EosTokenIds::default(),
+            Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .expect("overlong hsock rejected");
+        assert!(conn_err.contains(".smg-?"), "{conn_err}");
+        assert!(
+            max_len.exists(),
+            "stale socket cleanup must not run for an unbindable handshake path"
+        );
+
+        let one_shorter = max_dir.to_str().unwrap();
+        let fit_hsock = format!("ipc://{}/hsock", &one_shorter[..one_shorter.len() - 1]);
+        assert!(zmq_socket_addresses("ipc:///tmp/engine", Handshake::TcpOrIpc(&fit_hsock)).is_ok());
+
+        let fit_6 = format!("ipc://{}/h.sock", &one_shorter[..one_shorter.len() - 1]);
+        assert!(zmq_socket_addresses("ipc:///tmp/engine", Handshake::TcpOrIpc(&fit_6)).is_ok());
+
+        // -out.sock is 1 byte longer than -in.sock: test the exact 1-byte boundary.
+        let max_out_base = (1..200)
+            .map(|n| format!("/{}/e", "d".repeat(n)))
+            .take_while(|b| SocketAddr::from_pathname(format!("{b}-out.sock")).is_ok())
+            .last()
+            .unwrap();
+        assert!(zmq_socket_addresses(&format!("ipc://{max_out_base}"), Handshake::Derived).is_ok());
+        assert!(
+            zmq_socket_addresses(&format!("ipc://{max_out_base}x"), Handshake::Derived).is_err()
+        );
+        assert!(zmq_socket_addresses("ipc:///", Handshake::Derived).is_ok());
+        assert!(zmq_socket_addresses("ipc:///tmp/e", Handshake::TcpOrIpc("ipc:///")).is_err());
     }
 }

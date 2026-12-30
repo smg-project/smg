@@ -206,3 +206,58 @@ fn ipc_endpoints_with_empty_paths_or_reserved_smg_names_are_rejected() {
     );
     allowed.validate().expect("parent directory name is free");
 }
+
+#[cfg(unix)]
+#[test]
+fn ipc_endpoints_without_side_name_room_in_sun_path_are_rejected() {
+    use std::os::unix::net::SocketAddr;
+
+    let max_hsock = (1..200)
+        .map(|n| format!("/{}/hsock", "d".repeat(n)))
+        .take_while(|p| SocketAddr::from_pathname(p).is_ok())
+        .last()
+        .unwrap();
+    let cfg = ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/e", format!("ipc://{max_hsock}"));
+    assert!(
+        matches!(cfg.validate(), Err(ServicerError::InvalidConfig(_))),
+        "max-length 5-byte hsock leaves no room for .smg-?"
+    );
+
+    let fit_hsock = max_hsock.replacen("/d", "/", 1);
+    ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/e", format!("ipc://{fit_hsock}"))
+        .validate()
+        .expect("1 byte shorter fits .smg-?");
+
+    let fit_6 = fit_hsock.replace("hsock", "h.sock");
+    ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/e", format!("ipc://{fit_6}"))
+        .validate()
+        .expect("max-length 6-byte name fits .smg-?");
+
+    let root_hs = ServicerConfig::new("127.0.0.1:0", "ipc:///tmp/e", "ipc:///");
+    assert!(matches!(
+        root_hs.validate(),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+
+    let max_base = (1..200)
+        .map(|n| format!("/{}/e", "d".repeat(n)))
+        .take_while(|b| SocketAddr::from_pathname(format!("{b}-out.sock")).is_ok())
+        .last()
+        .unwrap();
+    ServicerConfig::new(
+        "127.0.0.1:0",
+        format!("ipc://{max_base}"),
+        "tcp://127.0.0.1:1",
+    )
+    .validate()
+    .expect("exact max -out.sock fits");
+    let over_base = ServicerConfig::new(
+        "127.0.0.1:0",
+        format!("ipc://{max_base}x"),
+        "tcp://127.0.0.1:1",
+    );
+    assert!(matches!(
+        over_base.validate(),
+        Err(ServicerError::InvalidConfig(_))
+    ));
+}

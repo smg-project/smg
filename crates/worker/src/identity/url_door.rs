@@ -6,7 +6,7 @@
 //! an address that has none. The other ways ask of the address as written,
 //! so `HTTP://` passes from a manifest and is refused from the worker API.
 
-use std::{net::IpAddr, path::Path};
+use std::net::IpAddr;
 
 use super::endpoint::{Endpoint, EndpointError, Host as EndpointHost, Scheme};
 
@@ -110,16 +110,25 @@ pub fn worker_url_refusal_under(url: &str, settings: DoorSettings) -> Option<Url
                 "ipc:// worker URL must include a socket path",
             ));
         }
-        let derived = format!("{path}-in.sock");
-        if Path::new(&derived)
+        let derived = format!("{path}-out.sock");
+        let socket = std::path::Path::new(&derived);
+        let reason = if socket
             .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().starts_with(b".smg-"))
+            .is_none_or(|n| n.as_encoded_bytes().starts_with(b".smg-"))
         {
-            return Some(UrlRefusal::new(
-                named_in_a_refusal(url),
-                "ipc:// socket file name must not start with '.smg-' (reserved for internal \
-                 socket files)",
-            ));
+            Some("ipc:// socket file name must not start with '.smg-' (reserved)")
+        } else {
+            #[cfg(unix)]
+            let too_long = {
+                use std::os::unix::net::SocketAddr;
+                SocketAddr::from_pathname(socket).is_err()
+            };
+            #[cfg(not(unix))]
+            let too_long = false;
+            too_long.then_some("ipc:// socket path leaves no room in sun_path")
+        };
+        if let Some(reason) = reason {
+            return Some(UrlRefusal::new(named_in_a_refusal(url), reason));
         }
         return None;
     }
@@ -379,5 +388,25 @@ mod tests {
             assert_eq!(worker_url_refusal(url), None, "{url}");
             assert_eq!(listed_worker_url_refusal(url), None, "{url}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ipc_urls_exceeding_sun_path_capacity_are_refused() {
+        use std::os::unix::net::SocketAddr;
+
+        let max_base = (1..200)
+            .map(|n| format!("/{}/e", "d".repeat(n)))
+            .take_while(|b| SocketAddr::from_pathname(format!("{b}-out.sock")).is_ok())
+            .last()
+            .unwrap();
+        let ok_url = format!("ipc://{max_base}");
+        assert_eq!(worker_url_refusal(&ok_url), None, "{ok_url}");
+        assert_eq!(listed_worker_url_refusal(&ok_url), None, "{ok_url}");
+
+        let over_url = format!("ipc://{max_base}x");
+        let refusal = worker_url_refusal(&over_url).expect("overlong ipc url refused");
+        assert!(refusal.reason.contains("sun_path"), "{}", refusal.reason);
+        assert!(listed_worker_url_refusal(&over_url).is_some());
     }
 }
