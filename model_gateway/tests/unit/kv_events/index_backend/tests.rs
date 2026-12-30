@@ -259,6 +259,13 @@ fn score_into_and_cap_scores_by_groups_match_allocating_paths_and_zero_alloc() {
         index.score_into(&[], false, |w, s| empty_out.push((w, s)));
         assert!(empty_out.is_empty(), "{name}: empty request");
 
+        let mut ungrouped = index.find_matches(&req_a, false);
+        assert_zero_alloc(|| {
+            let caps = index.cap_by_groups(&req_a, 4, &mut ungrouped);
+            assert!(caps.is_empty(), "{name}: no group, no cap");
+        });
+        assert_eq!(ungrouped.scores.len(), ids.len(), "{name}: no group");
+
         // Pre-populated `caps` clears even when `groups().is_empty()`.
         let mut scores = vec![(ids[0], 1), (ids[1], 6)];
         let mut prefixes = Vec::new();

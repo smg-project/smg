@@ -8522,29 +8522,50 @@ fn a_held_empty_result_keeps_no_scratch() {
         .intern_worker("http://alloc-new:8000")
         .unwrap();
     assert!(!stale.table.rows().numbered(&stale.indexer));
+    let refused = setup_lookup_fixture(8, 1, false);
+    refused.workers[0].set_status(WorkerStatus::NotReady);
+    let mut outside = setup_lookup_fixture(8, 1, false);
+    outside.workers.remove(0);
+    let pool = WorkersTable::build(&outside.workers, &outside.indexer, 1_000);
+    outside.table = PoolTable::Workers(Arc::new(pool));
     let hit = setup_lookup_fixture(32, 32, true);
     std::thread::spawn(move || {
         force_on_this_thread(Some(true));
         let info = SelectWorkerInfo::default();
-        let look = |fixture: &LookupFixture| {
+        let look = |fixture: &LookupFixture, gather: Gather| {
             CacheAwarePolicy::overlap_holders(
                 &fixture.workers,
                 &fixture.hashes,
                 &fixture.table,
                 &fixture.indexer,
                 4,
-                Gather::All { cap: None },
+                gather,
                 &info,
             )
         };
-        for (name, outer) in [("miss", &miss), ("capped", &capped), ("stale", &stale)] {
-            drop_scratch_with_caps(1, 0);
-            let empty = look(outer);
-            assert!(empty.is_empty(), "{name}");
-            assert_eq!(look(&hit).len(), 32, "{name}");
-            drop(empty);
-            let bytes = alloc_bytes_of(|| assert_eq!(look(&hit).len(), 32));
-            assert_eq!(bytes, 0, "{name}: the next lookup allocates again");
+        let all = Gather::All { cap: None };
+        for (name, outer) in [
+            ("miss", &miss),
+            ("capped", &capped),
+            ("stale", &stale),
+            ("refused", &refused),
+            ("outside the pool", &outside),
+        ] {
+            let found = !outer
+                .indexer
+                .find_matches(&outer.hashes, false)
+                .scores
+                .is_empty();
+            assert_eq!(found, name != "miss", "{name}: the index knows a holder");
+            for gather in [all, Gather::TopGroup { cap: None }] {
+                drop_scratch_with_caps(1, 0);
+                let empty = look(outer, gather);
+                assert!(empty.is_empty(), "{name}");
+                assert_eq!(look(&hit, all).len(), 32, "{name}");
+                drop(empty);
+                let bytes = alloc_bytes_of(|| assert_eq!(look(&hit, all).len(), 32));
+                assert_eq!(bytes, 0, "{name}: the next lookup allocates again");
+            }
         }
         force_on_this_thread(None);
     })

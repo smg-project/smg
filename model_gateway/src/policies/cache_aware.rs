@@ -2694,6 +2694,10 @@ impl CacheAwarePolicy {
                 Self::all_holders(workers, table, &scratch.scores, cap, info, candidates);
             }
         }
+        if candidates.is_empty() {
+            buf.hand_back();
+            return buf;
+        }
         for cap in &scratch.caps {
             let Some(idx) = table.candidate(cap.worker, workers) else {
                 continue;

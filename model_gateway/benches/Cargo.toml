@@ -23,9 +23,9 @@ provider-anthropic = ["smg/provider-anthropic"]
 provider-gemini = ["smg/provider-gemini"]
 providers = ["smg/providers", "provider-openai", "provider-anthropic", "provider-gemini"]
 test-util = ["smg/test-util", "smg-worker/test-util"]
-# Opt-in heavy dependencies needed only by `kv_index_decision` (mock engine streams, the
-# `CacheIndex` lookup) and `decision_paths` (Grand Central controller on Linux/macOS), kept off
-# default bench builds.
+# Opt-in heavy dependencies needed only by `kv_index_decision` (mock engine streams, Grand
+# Central's `CacheIndex`) and `decision_paths` (Grand Central's controller), kept off default bench
+# builds. Either feature builds the controller on Linux/macOS: `dep:` turns on both entries.
 kv-index-bench = [
     "test-util",
     "tokio/test-util",

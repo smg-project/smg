@@ -249,6 +249,9 @@ impl KvIndex {
         block_size: usize,
         overlap: &mut OverlapScores,
     ) -> Vec<GroupCap> {
+        if self.groups().is_empty() {
+            return Vec::new();
+        }
         let mut scores: Vec<(u32, u32)> = overlap.scores.drain().collect();
         let (mut prefixes, mut caps) = (Vec::new(), Vec::new());
         self.cap_scores_by_groups(
