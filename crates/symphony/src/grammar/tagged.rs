@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 
 use super::{
     calls,
+    pythonic::{self, PythonWalk},
     schema::{self, shape, Definitions},
     CallMarkers, Count, Grammar, Tag, WayIn,
 };
@@ -94,21 +95,32 @@ impl Values<'_> {
         self.spelling == Spelling::Json && self.placement == Placement::Direct
     }
 
-    /// A parameter's opener ends the value at its word, before its `=`: a model that runs on writes
-    /// the word first, and a stop at the `=` would leave the word in the value.
-    fn text(&self) -> Slot {
+    fn text_excludes(&self) -> Vec<String> {
         let mut excludes = vec![
             PARAMETER_CLOSE.to_string(),
             PARAMETER_OPEN.trim_end_matches('=').to_string(),
         ];
         excludes.extend(self.call_exits.iter().map(|exit| exit.to_string()));
+        excludes
+    }
+
+    /// A parameter's opener ends the value at its word, before its `=`: a model that runs on writes
+    /// the word first, and a stop at the `=` would leave the word in the value.
+    fn text(&self) -> Slot {
         Slot {
-            value: Grammar::AnyText { excludes },
+            value: Grammar::AnyText {
+                excludes: self.text_excludes(),
+            },
             newlines: false,
         }
     }
 
-    fn of(&self, property: &Value, definitions: &Definitions<'_>) -> Slot {
+    fn of<'a>(
+        &self,
+        property: &'a Value,
+        definitions: &Definitions<'a>,
+        walk: &mut PythonWalk<'a>,
+    ) -> Slot {
         let pinned = |value| Slot {
             value,
             newlines: true,
@@ -125,7 +137,10 @@ impl Values<'_> {
             Some(("null", _)) => pinned(words_only(["null", "None"])),
             Some(("object" | "array", value)) => match self.spelling {
                 Spelling::Json => pinned(value),
-                Spelling::Python => self.text(),
+                Spelling::Python => {
+                    pythonic::python_container(property, definitions, &self.text_excludes(), walk)
+                        .map_or_else(|| self.text(), pinned)
+                }
             },
             Some((_, value)) => pinned(value),
             None => self.text(),
@@ -170,12 +185,13 @@ fn call(
     )
 }
 
-fn arguments(values: &Values<'_>, parameters: &Value) -> Grammar {
+fn arguments<'a>(values: &Values<'_>, parameters: &'a Value) -> Grammar {
     let framing_optional = values.framing_optional();
-    let parameter = |key: &str, property: &Value, definitions: &Definitions<'_>| {
+    let mut walk = PythonWalk::with_budget(schema::NODES);
+    let parameter = |key: &str, property: &'a Value, definitions: &Definitions<'a>| {
         argument(
             Grammar::ConstString(key.to_string()),
-            values.of(property, definitions),
+            values.of(property, definitions, &mut walk),
             framing_optional,
         )
     };
@@ -330,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_oss_writes_objects_as_pythons_text_under_its_own_markers() {
+    fn seed_oss_writes_objects_as_python_under_its_own_markers() {
         let payload = formats::seed_oss()
             .grammar(&weather_tools(), false, false)
             .expect("a grammar")
@@ -361,10 +377,236 @@ mod tests {
             slots[2]["elements"][4]["type"], "or",
             "a boolean, newlines allowed"
         );
+        let place = value!({
+            "type": "tag",
+            "begin": "{",
+            "content": {"type": "optional", "content": {"type": "sequence", "elements": [
+                {"type": "sequence", "elements": [
+                    {"type": "const_string", "value": "'lat': "},
+                    {"type": "json_schema", "json_schema": {"type": "number"}},
+                ]},
+            ]}},
+            "end": "}",
+        });
         assert_eq!(
-            slots[3]["content"]["elements"][3], text,
-            "an object as Python's text"
+            slots[3]["content"],
+            slot("where", place),
+            "an object in Python's form, newlines allowed"
         );
+    }
+
+    #[test]
+    fn seed_oss_keeps_markers_out_of_nested_values_and_bounds_expansion() {
+        let save = formats::seed_oss()
+            .grammar(
+                &[tool(
+                    "save",
+                    value!({
+                        "type": "object",
+                        "properties": {
+                            "tags": {"type": "array", "items": {"type": "string"}},
+                            "meta": {"type": "object"},
+                            "open_obj": {"type": "object", "properties": {}, "additionalProperties": true},
+                            "open_arr": {"type": "array", "items": true, "minItems": 0},
+                            "open_ref": {"$ref": "#/$defs/Open"},
+                            "closed_empty": {"type": "object", "properties": {}, "additionalProperties": false},
+                            "non_empty_arr": {"type": "array", "minItems": 1},
+                            "min_props": {"type": "object", "minProperties": 1},
+                            "bad_ref": {"$ref": "#/$defs/Open", "minProperties": 1},
+                            "with_id": {"type": "object", "$id": "https://example.com/a", "properties": {"x": {"type": "string"}}},
+                            "with_local_defs": {
+                                "type": "object",
+                                "$defs": {"S": {"type": "string"}},
+                                "properties": {"x": {"$ref": "#/$defs/S"}},
+                            },
+                            "marker_key": {"type": "object", "properties": {"</parameter>": {"type": "string"}}},
+                            "marker_const": {"type": "array", "items": {"type": "string", "const": "a</parameter>b"}},
+                        },
+                        "required": ["tags"],
+                        "$defs": {"Open": {"type": "object"}},
+                    }),
+                )],
+                false,
+                false,
+            )
+            .expect("a grammar");
+        assert!(save.check().is_ok());
+        assert!(save.clone().in_older_vocabulary().check().is_ok());
+        let slots = save.payload()["format"]["tags"][0]["content"]["elements"]
+            .as_array()
+            .expect("thirteen slots")
+            .clone();
+        let tags_str = slots[0].to_string();
+        assert!(
+            tags_str.contains(
+                r#""excludes":["\n","\r","</parameter>","<parameter","</seed:tool_call>","<seed:tool_call>"]"#
+            ),
+            "tags must exclude line breaks and call markers: {tags_str}"
+        );
+        let esc_pattern = slots[0]["elements"][4]["content"]["content"]["elements"][0]["elements"]
+            [0]["content"]["tags"][0]["content"]["pattern"]
+            .as_str()
+            .expect("escape regex pattern");
+        let esc_re = regex::Regex::new(&format!("^(?:{esc_pattern})$")).expect("valid regex");
+        for valid in [
+            "n",
+            "t",
+            "x41",
+            "u0041",
+            "uD7FF",
+            r"uD83D\uDE00",
+            "U00000041",
+            "U0000D7FF",
+            "U000f0000",
+            "U0010ffff",
+        ] {
+            assert!(esc_re.is_match(valid), "should match escape \\{valid}");
+        }
+        for invalid in ["xZZ", "uD800", "uDC00", "U00110000", "U0000D800", "<"] {
+            assert!(
+                !esc_re.is_match(invalid),
+                "should refuse escape \\{invalid}"
+            );
+        }
+        for (at, slot) in slots[1..=4].iter().enumerate() {
+            assert_eq!(
+                slot["content"]["elements"][3]["type"],
+                "any_text",
+                "open container slot {} stays any_text",
+                at + 1
+            );
+        }
+        for (at, slot) in slots[5..=8].iter().enumerate() {
+            assert_eq!(
+                slot["content"]["elements"][4]["type"],
+                "json_schema",
+                "constrained container slot {} uses json_schema",
+                at + 5
+            );
+            assert_eq!(
+                slot["content"]["elements"][4]["excludes"],
+                value!([
+                    "</parameter>",
+                    "<parameter",
+                    "</seed:tool_call>",
+                    "<seed:tool_call>"
+                ]),
+                "slot {} excludes markers",
+                at + 5
+            );
+        }
+        assert_eq!(
+            slots[6]["content"]["elements"][4]["json_schema"]["items"],
+            value!(true),
+            "minItems > 0 without items gets items: true"
+        );
+        assert_eq!(
+            slots[7]["content"]["elements"][4]["json_schema"]["additionalProperties"],
+            value!(true),
+            "minProperties > declared properties without additionalProperties gets additionalProperties: true"
+        );
+        assert_eq!(
+            slots[9]["content"]["elements"][3]["type"], "any_text",
+            "$id resource schema stays any_text"
+        );
+        assert_eq!(
+            slots[10]["content"]["elements"][3]["type"], "any_text",
+            "local $defs + local $ref stays any_text"
+        );
+        assert_eq!(
+            slots[11]["content"]["elements"][4]["type"], "json_schema",
+            "marker in object key declines Python literal"
+        );
+        assert_eq!(
+            slots[12]["content"]["elements"][4]["content"]["content"]["elements"][0]["type"],
+            "json_schema",
+            "marker in nested const declines Python literal"
+        );
+
+        let mut cyc_props = serde_json::Map::new();
+        cyc_props.insert("val".to_string(), value!({"type": "string"}));
+        for at in 0..4 {
+            cyc_props.insert(format!("b{at}"), value!({"$ref": "#/$defs/Node"}));
+        }
+        let cyclic = value!({
+            "type": "object",
+            "$defs": {"Node": {"type": "object", "properties": cyc_props}},
+            "properties": {"root": {"$ref": "#/$defs/Node"}},
+            "required": ["root"],
+        });
+        let fan_level = |next: Option<&str>| {
+            let mut props = serde_json::Map::new();
+            for at in 0..12 {
+                props.insert(
+                    format!("k{at}"),
+                    next.map_or_else(
+                        || value!({"type": "string"}),
+                        |target| value!({"$ref": format!("#/$defs/{target}")}),
+                    ),
+                );
+            }
+            value!({"type": "object", "properties": props})
+        };
+        let fan12 = value!({
+            "type": "object",
+            "$defs": {
+                "L1": fan_level(Some("L2")),
+                "L2": fan_level(Some("L3")),
+                "L3": fan_level(Some("L4")),
+                "L4": fan_level(None),
+            },
+            "properties": {"a": {"$ref": "#/$defs/L1"}},
+            "required": ["a"],
+        });
+        let mut req37_props = serde_json::Map::new();
+        for at in 0..36 {
+            req37_props.insert(format!("o{at}"), value!({"type": "string"}));
+        }
+        req37_props.insert("must".to_string(), value!({"type": "string"}));
+        let req37 = value!({
+            "type": "object",
+            "properties": {"box": {
+                "type": "object",
+                "properties": req37_props,
+                "required": ["must"],
+                "additionalProperties": false,
+            }},
+            "required": ["box"],
+        });
+        let mut wide_tool_props = serde_json::Map::new();
+        let big_str = "x".repeat(20 * 1024);
+        for at in 0..8 {
+            wide_tool_props.insert(
+                format!("p{at}"),
+                value!({"type": "object", "properties": {"s": {"type": "string", "const": big_str}}}),
+            );
+        }
+        let shared_budget = value!({"type": "object", "properties": wide_tool_props});
+        for (name, schema, max_bytes) in [
+            ("cyclic_4", cyclic, 512 * 1024),
+            ("fan_12", fan12, 512 * 1024),
+            ("req37", req37, 512 * 1024),
+            ("shared_budget", shared_budget, 128 * 1024),
+        ] {
+            let grammar = formats::seed_oss()
+                .grammar(&[tool("f", schema)], true, false)
+                .expect("a grammar");
+            assert!(grammar.check().is_ok(), "{name}");
+            assert!(
+                grammar.clone().in_older_vocabulary().check().is_ok(),
+                "{name}"
+            );
+            assert!(
+                grammar.nodes() <= 3 * schema::NODES,
+                "{name}: {} nodes",
+                grammar.nodes()
+            );
+            assert!(
+                grammar.payload_len() < max_bytes,
+                "{name}: {} bytes >= {max_bytes}",
+                grammar.payload_len()
+            );
+        }
     }
 
     #[test]

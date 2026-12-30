@@ -12,9 +12,9 @@ use serde_json::{json, Value};
 use super::Grammar;
 use crate::format::Whitespace;
 
-pub(super) fn arguments(
-    parameters: &Value,
-    each: impl Fn(&str, &Value, &Definitions<'_>) -> Grammar,
+pub(super) fn arguments<'a>(
+    parameters: &'a Value,
+    mut each: impl FnMut(&str, &'a Value, &Definitions<'a>) -> Grammar,
     none: impl FnOnce() -> Grammar,
 ) -> Grammar {
     let properties = parameters

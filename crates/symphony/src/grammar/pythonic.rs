@@ -84,7 +84,7 @@ pub(super) fn dicts_alone(tools: &[&Tool], count: Count<'_>, marker: Option<&str
                         }
                         Grammar::Sequence(vec![
                             Grammar::ConstString(head),
-                            open_json(narrowed),
+                            open_json(narrowed, &[]),
                             Grammar::ConstString("}".to_string()),
                         ])
                     }
@@ -211,7 +211,7 @@ fn pairs(parameters: &Value, values: Values, keys: Keys) -> Option<Grammar> {
             walk.nodes = walk
                 .nodes
                 .saturating_add(pair.nodes().saturating_sub(2).saturating_mul(walk.copies));
-            if let Some(py_val) = python_value_opt(schema, &definitions, &mut walk, true) {
+            if let Some(py_val) = python_value_opt(schema, &definitions, &[], &mut walk, true) {
                 if base_nodes > NODES {
                     walk.nodes = 0;
                 }
@@ -249,11 +249,14 @@ fn argument(
         Keys::Dict => (
             format!("'{}': ", escape(key, '\'')),
             pinned(schema, definitions, values).unwrap_or_else(|| {
-                open_json(if definitions.pointers_resolve(schema) {
-                    definitions.attached_to(schema)
-                } else {
-                    json!({})
-                })
+                open_json(
+                    if definitions.pointers_resolve(schema) {
+                        definitions.attached_to(schema)
+                    } else {
+                        json!({})
+                    },
+                    &[],
+                )
             }),
         ),
     };
@@ -278,7 +281,7 @@ const METADATA: [&str; 9] = [
 ];
 
 /// Bounds nested Python-value expansion across depth, `$ref` cycles/hops, nodes, and bytes.
-struct PythonWalk<'a> {
+pub(super) struct PythonWalk<'a> {
     expanding: HashSet<&'a str>,
     depth: usize,
     nodes: usize,
@@ -288,7 +291,7 @@ struct PythonWalk<'a> {
 }
 
 impl PythonWalk<'_> {
-    fn with_budget(nodes: usize) -> Self {
+    pub(super) fn with_budget(nodes: usize) -> Self {
         Self {
             expanding: HashSet::new(),
             depth: NESTED,
@@ -341,6 +344,56 @@ fn has_control(text: &str) -> bool {
     text.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
+fn holds_excluded(text: &str, excludes: &[String]) -> bool {
+    excludes.iter().any(|word| text.contains(word.as_str()))
+}
+
+fn is_open_container(schema: &Value, definitions: &Definitions<'_>) -> bool {
+    let mut seen = Vec::new();
+    let mut node = schema;
+    while let Some(pointer) = node.get("$ref").and_then(Value::as_str) {
+        if !has_only(node, &["$ref"]) || seen.len() >= HOPS || seen.contains(&pointer) {
+            return false;
+        }
+        let Some(target) = definitions.target_of(node) else {
+            return false;
+        };
+        seen.push(pointer);
+        node = target;
+    }
+    match node.get("type").and_then(Value::as_str) {
+        Some("object") => {
+            has_only(node, &["type", "properties", "additionalProperties"])
+                && node
+                    .get("properties")
+                    .is_none_or(|p| p.as_object().is_some_and(serde_json::Map::is_empty))
+                && node
+                    .get("additionalProperties")
+                    .is_none_or(|a| a == &Value::Bool(true))
+        }
+        Some("array") => {
+            has_only(node, &["type", "items", "minItems"])
+                && node.get("items").is_none_or(|i| i == &Value::Bool(true))
+                && node.get("minItems").is_none_or(|m| m.as_u64() == Some(0))
+        }
+        _ => false,
+    }
+}
+
+/// Bounded Python object or array for a tagged Python-spelling parameter; returns `None` for open
+/// containers, resource/URI `$ref`s, local `$defs` refs, or exhausted tool budgets.
+pub(super) fn python_container<'a>(
+    schema: &'a Value,
+    definitions: &Definitions<'a>,
+    excludes: &[String],
+    walk: &mut PythonWalk<'a>,
+) -> Option<Grammar> {
+    if is_open_container(schema, definitions) || definitions.reaches_resource_or_uri_ref(schema) {
+        return None;
+    }
+    python_value(schema, definitions, excludes, walk)
+}
+
 struct Pieces {
     json_schema: usize,
     sequence: usize,
@@ -379,7 +432,7 @@ fn pieces() -> &'static Pieces {
         let arr_ne = Grammar::Tag(Tag::new("[", arr_body.clone(), "]"));
         let arr_opt = Grammar::Tag(Tag::new("[", Grammar::Optional(Box::new(arr_body)), "]"));
         Pieces {
-            json_schema: json_len(&open_json(Value::Null)) - json_len(&Value::Null),
+            json_schema: json_len(&open_json(Value::Null, &[])) - json_len(&Value::Null),
             sequence,
             or,
             optional,
@@ -410,6 +463,7 @@ fn has_only(node: &Value, allowed: &[&str]) -> bool {
 fn python_value_opt<'a>(
     schema: &'a Value,
     definitions: &Definitions<'a>,
+    excludes: &[String],
     walk: &mut PythonWalk<'a>,
     containers_only: bool,
 ) -> Option<Grammar> {
@@ -432,12 +486,12 @@ fn python_value_opt<'a>(
         }
         if containers_only {
             match node.get("type").and_then(Value::as_str)? {
-                "object" => python_object(node, definitions, walk),
-                "array" => python_array(node, definitions, walk),
+                "object" => python_object(node, definitions, excludes, walk),
+                "array" => python_array(node, definitions, excludes, walk),
                 _ => None,
             }
         } else {
-            python_typed(node, definitions, walk)
+            python_typed(node, definitions, excludes, walk)
         }
     })();
     for pointer in pushed {
@@ -449,15 +503,16 @@ fn python_value_opt<'a>(
 fn python_value<'a>(
     schema: &'a Value,
     definitions: &Definitions<'a>,
+    excludes: &[String],
     walk: &mut PythonWalk<'a>,
 ) -> Option<Grammar> {
     if !definitions.pointers_resolve(schema) {
-        let leaf = open_json(json!({}));
+        let leaf = open_json(json!({}), excludes);
         walk.charge(leaf.nodes(), json_len(&leaf))?;
         return Some(leaf);
     }
     let saved = (walk.nodes, walk.bytes);
-    if let Some(py) = python_value_opt(schema, definitions, walk, false) {
+    if let Some(py) = python_value_opt(schema, definitions, excludes, walk, false) {
         return Some(py);
     }
     (walk.nodes, walk.bytes) = saved;
@@ -465,14 +520,23 @@ fn python_value<'a>(
         return None;
     }
     let byte_limit = walk.bytes / walk.copies.max(1);
-    let schema_limit = byte_limit.checked_sub(pieces().json_schema)?;
+    let overhead = if excludes.is_empty() {
+        pieces().json_schema
+    } else {
+        json_len(&open_json(Value::Null, excludes)) - json_len(&Value::Null)
+    };
+    let schema_limit = byte_limit.checked_sub(overhead)?;
     definitions.reached_within(schema, schema_limit, |v| sent_bytes_within(v, schema_limit))?;
-    let leaf = open_json(definitions.attached_to(schema));
+    let leaf = open_json(definitions.attached_to(schema), excludes);
     walk.charge(leaf.nodes(), json_len(&leaf))?;
     Some(leaf)
 }
 
-fn python_enum_or_const(node: &Value, walk: &mut PythonWalk<'_>) -> Option<Grammar> {
+fn python_enum_or_const(
+    node: &Value,
+    excludes: &[String],
+    walk: &mut PythonWalk<'_>,
+) -> Option<Grammar> {
     if !has_only(node, &["type", "const", "enum"]) {
         return None;
     }
@@ -499,7 +563,10 @@ fn python_enum_or_const(node: &Value, walk: &mut PythonWalk<'_>) -> Option<Gramm
             _ => Vec::new(),
         };
         if !words_list.is_empty() {
-            if words_list.iter().any(|w| has_control(w)) {
+            if words_list
+                .iter()
+                .any(|w| has_control(w) || holds_excluded(w, excludes))
+            {
                 return None;
             }
             let p = pieces();
@@ -550,17 +617,24 @@ fn python_enum_or_const(node: &Value, walk: &mut PythonWalk<'_>) -> Option<Gramm
 fn python_typed<'a>(
     node: &'a Value,
     definitions: &Definitions<'a>,
+    excludes: &[String],
     walk: &mut PythonWalk<'a>,
 ) -> Option<Grammar> {
     if node.get("const").is_some() || node.get("enum").is_some() {
-        return python_enum_or_const(node, walk);
+        return python_enum_or_const(node, excludes, walk);
     }
     let g = match node.get("type").and_then(Value::as_str)? {
-        "string" if has_only(node, &["type"]) => nested_python_string(),
+        "string" if has_only(node, &["type"]) => {
+            if excludes.is_empty() {
+                nested_python_string()
+            } else {
+                excluded_python_string(excludes)
+            }
+        }
         "boolean" if has_only(node, &["type"]) => words(&["True", "False"]),
         "null" if has_only(node, &["type"]) => Grammar::ConstString("None".to_string()),
-        "object" => return python_object(node, definitions, walk),
-        "array" => return python_array(node, definitions, walk),
+        "object" => return python_object(node, definitions, excludes, walk),
+        "array" => return python_array(node, definitions, excludes, walk),
         _ => return None,
     };
     walk.charge(g.nodes(), json_len(&g))?;
@@ -570,6 +644,7 @@ fn python_typed<'a>(
 fn python_object<'a>(
     node: &'a Value,
     definitions: &Definitions<'a>,
+    excludes: &[String],
     walk: &mut PythonWalk<'a>,
 ) -> Option<Grammar> {
     let next_depth = walk.depth.checked_sub(1)?;
@@ -586,7 +661,10 @@ fn python_object<'a>(
         .get("properties")
         .and_then(Value::as_object)
         .filter(|p| !p.is_empty())?;
-    if properties.keys().any(|key| has_control(key)) {
+    if properties
+        .keys()
+        .any(|key| has_control(key) || holds_excluded(key, excludes))
+    {
         return None;
     }
     let required_names: Vec<&str> = match node.get("required") {
@@ -635,7 +713,7 @@ fn python_object<'a>(
             walk.copies = saved_copies.saturating_mul(copies_at(at, may_start));
             let pair = Grammar::Sequence(vec![
                 Grammar::ConstString(key_str),
-                python_value(prop, definitions, walk)?,
+                python_value(prop, definitions, excludes, walk)?,
             ]);
             Some((pair, required.holds(key)))
         })
@@ -682,6 +760,7 @@ fn object_framing_bytes(pairs: &[(usize, bool)]) -> usize {
 fn python_array<'a>(
     node: &'a Value,
     definitions: &Definitions<'a>,
+    excludes: &[String],
     walk: &mut PythonWalk<'a>,
 ) -> Option<Grammar> {
     let next_depth = walk.depth.checked_sub(1)?;
@@ -706,7 +785,7 @@ fn python_array<'a>(
     walk.charge(base.0, base.1)?;
     let (saved_depth, saved_copies, after) = (walk.depth, walk.copies, (walk.nodes, walk.bytes));
     (walk.depth, walk.copies) = (next_depth, saved_copies.saturating_mul(2));
-    let item = python_value(items, definitions, walk);
+    let item = python_value(items, definitions, excludes, walk);
     (walk.depth, walk.copies) = (saved_depth, saved_copies);
     let item = item?;
     let body = repeated(item, ", ");
@@ -825,6 +904,37 @@ fn nested_python_string() -> Grammar {
     ))
 }
 
+fn excluded_python_string(excludes: &[String]) -> Grammar {
+    const ESC_BODY: &str = concat!(
+        r#"["'\\/abfnrtv]"#,
+        r"|x[0-9a-fA-F][0-9a-fA-F]",
+        r"|u[0-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]",
+        r"|u[dD][0-7][0-9a-fA-F][0-9a-fA-F]",
+        r"|u[dD][89aAbB][0-9a-fA-F][0-9a-fA-F]\\u[dD][c-fC-F][0-9a-fA-F][0-9a-fA-F]",
+        r"|U0000[0-9a-ce-fA-CE-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]",
+        r"|U0000[dD][0-7][0-9a-fA-F][0-9a-fA-F]",
+        r"|U000[1-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]",
+        r"|U0010[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]",
+    );
+    let mut stopped = vec!["\n".to_string(), "\r".to_string()];
+    stopped.extend(excludes.iter().cloned());
+    let escape = Grammar::Regex(ESC_BODY.to_string());
+    let quoted = |quote: &str| {
+        Grammar::Tag(Tag::new(
+            quote,
+            Grammar::TriggeredTags {
+                triggers: vec!["\\".to_string()],
+                excludes: stopped.clone(),
+                tags: vec![Tag::new("\\", escape.clone(), String::new())],
+                at_least_one: false,
+                stop_after_first: false,
+            },
+            quote,
+        ))
+    };
+    Grammar::Or(vec![quoted("\""), quoted("'")])
+}
+
 /// Between the template's `quote` the reader decodes no escape, so none is written and a backslash
 /// may stand anywhere, right before the closing quote included.
 fn quoted_string(quote: char) -> Grammar {
@@ -855,11 +965,52 @@ fn any_arguments() -> Grammar {
 
 /// A double-quoted string that is a JSON string is read by the strict JSON read first, so JSON's
 /// escapes apply there.
-fn open_json(schema: Value) -> Grammar {
+fn open_json(mut schema: Value, excludes: &[String]) -> Grammar {
+    if !excludes.is_empty() {
+        if let Some(map) = schema.as_object_mut() {
+            match map.get("type").and_then(Value::as_str) {
+                Some("array")
+                    if !map.contains_key("items")
+                        && !map.contains_key("prefixItems")
+                        && map
+                            .get("minItems")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|n| n > 0) =>
+                {
+                    map.insert("items".to_string(), Value::Bool(true));
+                }
+                Some("object")
+                    if !map.contains_key("additionalProperties")
+                        && !map.contains_key("patternProperties")
+                        && map
+                            .get("minProperties")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|n| {
+                                let declared = map
+                                    .get("properties")
+                                    .and_then(Value::as_object)
+                                    .map_or(0, |p| p.len() as u64);
+                                n > declared
+                            }) =>
+                {
+                    map.insert("additionalProperties".to_string(), Value::Bool(true));
+                }
+                _ => {}
+            }
+        }
+    }
+    let scalar = matches!(
+        schema.get("type").and_then(Value::as_str),
+        Some("integer" | "number" | "boolean" | "null")
+    );
     Grammar::JsonSchema {
         schema: Arc::new(schema),
         style: None,
-        excludes: Vec::new(),
+        excludes: if scalar {
+            Vec::new()
+        } else {
+            excludes.to_vec()
+        },
         whitespace: Whitespace::Free,
     }
 }
