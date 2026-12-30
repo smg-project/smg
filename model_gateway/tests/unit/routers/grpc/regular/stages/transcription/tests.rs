@@ -187,8 +187,9 @@ const NEMOTRON_LABELS: &[(&str, &str)] = &[
 ];
 
 fn family_name(registry: &WorkerRegistry, model_id: &str) -> Option<&'static str> {
-    let snapshot = registry.model_generation(model_id);
-    resolve_family(snapshot.as_deref(), model_id).map(TranscriptionFamily::name)
+    let canonical = registry.resolve_model_alias(model_id);
+    let id = canonical.as_deref().unwrap_or(model_id);
+    resolve_in(registry, id).map(TranscriptionFamily::name)
 }
 
 fn mesh_import_worker(origin: &Arc<dyn Worker>) -> Arc<dyn Worker> {
@@ -440,6 +441,22 @@ fn resolve_family_takes_the_lowest_family_across_id_and_workers() {
         assert_eq!(family_name(reg, "asr-primary-alias"), Some("Qwen3-ASR"));
         assert_eq!(family_name(reg, "speech-secondary"), Some("Qwen3-ASR"));
     }
+
+    // Production canonicalizes an alias before calling `resolve_family`, so a Qwen-named alias for
+    // a Nemotron-labeled model resolves from the canonical model's labels, not the alias string.
+    let cross_alias = WorkerRegistry::new();
+    cross_alias
+        .register(worker_with_cards(
+            "grpc://cross-alias:9000",
+            ConnectionMode::Grpc,
+            vec![ModelCard::new("speech-y").with_aliases(vec!["qwen3-asr-alias".to_string()])],
+            NEMOTRON_LABELS,
+        ))
+        .unwrap();
+    assert_eq!(
+        family_name(&cross_alias, "qwen3-asr-alias"),
+        Some("Nemotron-3.5-Transcribe")
+    );
 
     // A Qwen3-ASR label on a multi-card worker with a neutral primary outranks a recognized
     // Nemotron secondary card locally and after mesh import.
