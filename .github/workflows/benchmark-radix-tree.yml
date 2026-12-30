@@ -7,6 +7,7 @@ on:
       - '.github/workflows/benchmark-radix-tree.yml'
       - '.github/bench-gates/radix-tree.toml'
       - 'scripts/bench_gate.py'
+      - 'model_gateway/benches/Cargo.toml'
       - 'model_gateway/benches/radix_tree_benchmark.rs'
       - 'crates/kv_index/Cargo.toml'
       - 'crates/kv_index/src/**'
@@ -21,6 +22,7 @@ on:
       - '.github/workflows/benchmark-radix-tree.yml'
       - '.github/bench-gates/radix-tree.toml'
       - 'scripts/bench_gate.py'
+      - 'model_gateway/benches/Cargo.toml'
       - 'model_gateway/benches/radix_tree_benchmark.rs'
       - 'crates/kv_index/Cargo.toml'
       - 'crates/kv_index/src/**'
@@ -92,7 +94,7 @@ jobs:
           cp scripts/bench_gate.py .github/bench-gates/radix-tree.toml "$RUNNER_TEMP/bench-gate/"
           python3 scripts/bench_gate.py build --gates .github/bench-gates/radix-tree.toml \
             --out "$RUNNER_TEMP/bench-gate/pr" -- \
-            cargo bench -p smg --bench radix_tree_benchmark --no-run
+            cargo bench -p smg-gateway-benches --bench radix_tree_benchmark --no-run
 
       - name: Build the base branch's benchmark
         if: github.event_name == 'pull_request'
@@ -101,9 +103,16 @@ jobs:
           source "$HOME/.cargo/env"
           head=$(git rev-parse HEAD)
           git -c advice.detachedHead=false checkout --quiet "$(git rev-parse HEAD^1)"
-          python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/radix-tree.toml" \
-            --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
-            cargo bench -p smg --bench radix_tree_benchmark --no-run
+          if [ -f model_gateway/benches/Cargo.toml ]; then
+            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/radix-tree.toml" \
+              --sources-from "$head" --out "$RUNNER_TEMP/bench-gate/base" -- \
+              cargo bench -p smg-gateway-benches --bench radix_tree_benchmark --no-run
+          else
+            echo "::notice::Base checkout lacks model_gateway/benches/Cargo.toml; building legacy smg package (dev-dependencies differ from smg-gateway-benches)."
+            python3 "$RUNNER_TEMP/bench-gate/bench_gate.py" build --gates "$RUNNER_TEMP/bench-gate/radix-tree.toml" \
+              --out "$RUNNER_TEMP/bench-gate/base" -- \
+              cargo bench -p smg --bench radix_tree_benchmark --no-run
+          fi
           git checkout --quiet "$head"
 
       - name: Run the benchmark gate
@@ -121,7 +130,7 @@ jobs:
         run: |
           source "$HOME/.cargo/env"
           set -o pipefail
-          cargo bench --bench radix_tree_benchmark -- benchmark_summary 2>&1 | tee benchmark_output.txt
+          cargo bench -p smg-gateway-benches --bench radix_tree_benchmark -- benchmark_summary 2>&1 | tee benchmark_output.txt
 
       - name: Run throughput benchmark (synthetic)
         # Heavy throughput sweep OOM-kills the CPU runner on PRs; run on main/nightly only.

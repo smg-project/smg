@@ -35,7 +35,27 @@ struct ClipStamps<'a> {
 }
 
 impl ClipStamps<'_> {
+    /// Per-group timestamps in seconds, matching `minimax_m3_vl.py:video_frame_timestamps`.
+    fn seconds(&self, grid_t: usize) -> Option<Vec<f64>> {
+        if grid_t == 0 {
+            return None;
+        }
+        (0..grid_t)
+            .map(|frame| {
+                MiniMaxM3VisionSpec::timestamp_seconds(
+                    frame,
+                    self.temporal_patch_size,
+                    self.sampling,
+                )
+            })
+            .collect()
+    }
+
+    /// Formatted `]<]X.X seconds[>[` markers for each temporal group.
     fn texts(&self, grid_t: usize) -> Option<Vec<String>> {
+        if grid_t == 0 {
+            return None;
+        }
         (0..grid_t)
             .map(|frame| {
                 MiniMaxM3VisionSpec::timestamp_text(frame, self.temporal_patch_size, self.sampling)
@@ -78,15 +98,25 @@ impl MiniMaxM3VisionSpec {
             || metadata.token_id(Self::VIDEO_TOKEN).is_ok()
     }
 
+    /// The timestamp in seconds for one temporal frame, from its first sampled source frame
+    /// clamped to the last one; `None` when nothing was sampled.
+    fn timestamp_seconds(
+        frame: usize,
+        temporal_patch_size: usize,
+        sampling: &VideoSamplingInfo,
+    ) -> Option<f64> {
+        let last = sampling.frame_indices.len().checked_sub(1)?;
+        let source_index = sampling.frame_indices[(frame * temporal_patch_size).min(last)];
+        Some(source_index as f64 / sampling.source_fps)
+    }
+
     /// The `]<]X.X seconds[>[` stamp for one temporal frame, from its first sampled source frame clamped to the last one; `None` when nothing was sampled.
     fn timestamp_text(
         frame: usize,
         temporal_patch_size: usize,
         sampling: &VideoSamplingInfo,
     ) -> Option<String> {
-        let last = sampling.frame_indices.len().checked_sub(1)?;
-        let source_index = sampling.frame_indices[(frame * temporal_patch_size).min(last)];
-        let seconds = source_index as f64 / sampling.source_fps;
+        let seconds = Self::timestamp_seconds(frame, temporal_patch_size, sampling)?;
         Some(format!("]<]{seconds:.1} seconds[>["))
     }
 
@@ -420,6 +450,52 @@ impl ModelProcessorSpec for MiniMaxM3VisionSpec {
         }
     }
 
+    fn video_timestamps(
+        &self,
+        _metadata: &ModelMetadata,
+        preprocessed: &PreprocessedEncoderInputs,
+        media: &[MediaItemInfo],
+        preprocessor_config: &PreProcessorConfig,
+    ) -> RegistryResult<Option<Vec<Option<Vec<f64>>>>> {
+        if preprocessed.feature_token_counts.is_empty() {
+            return Ok(None);
+        }
+        let grid_ts = Self::video_grid_ts(preprocessed)?;
+        if grid_ts.len() != preprocessed.feature_token_counts.len() {
+            return Err(ModelRegistryError::InvalidPreprocessedField {
+                field: "video_grid_thw".to_string(),
+            });
+        }
+        let temporal_patch_size = MiniMaxM3VisionProcessor::temporal_patch_size_from(
+            preprocessor_config,
+        )
+        .map_err(|error| ModelRegistryError::InvalidConfigField {
+            field: "img_token_compression_config.temporal_patch_size".to_string(),
+            reason: error.to_string(),
+        })?;
+        let mut timestamps = Vec::with_capacity(grid_ts.len());
+        for (index, grid_t) in grid_ts.into_iter().enumerate() {
+            if grid_t == 0 {
+                return Err(ModelRegistryError::InvalidPreprocessedField {
+                    field: "video_grid_thw".to_string(),
+                });
+            }
+            let clip_timestamps =
+                media
+                    .get(index)
+                    .and_then(Self::video_sampling)
+                    .and_then(|sampling| {
+                        (ClipStamps {
+                            sampling,
+                            temporal_patch_size,
+                        })
+                        .seconds(grid_t)
+                    });
+            timestamps.push(clip_timestamps);
+        }
+        Ok(Some(timestamps))
+    }
+
     fn encoder_field_layouts_for(&self, modality: Modality) -> EncoderFieldLayouts {
         // One map per modality: a video batch must not advertise the image sizes key, or a request
         // carrying both is sliced by a tensor the batch does not have.
@@ -702,6 +778,7 @@ mod tests {
                 source_fps,
                 frame_indices: frame_indices.to_vec(),
             }),
+            ..MediaItemInfo::default()
         }
     }
 
@@ -1293,5 +1370,43 @@ mod tests {
 
         assert!(keys.contains(&"image_grid_thw".to_string()));
         assert!(keys.contains(&"video_grid_thw".to_string()));
+    }
+
+    #[test]
+    fn minimax_m3_video_timestamps_match_sampled_frame_formula() {
+        let spec = MiniMaxM3VisionSpec;
+        let config = PreProcessorConfig::default();
+        let batch = preprocessed(vec![8, 12]).with_extra(
+            "video_grid_thw",
+            ModelSpecificValue::int_2d(vec![2, 4, 4, 3, 4, 4], 2, 3),
+        );
+        let media = [
+            sampled(&[0, 15, 30, 45], 30.0),
+            sampled(&[0, 10, 20, 30, 40], 20.0),
+        ];
+
+        let timestamps = spec
+            .video_timestamps(&metadata(), &batch, &media, &config)
+            .unwrap()
+            .expect("MiniMax-M3 emits per-frame video timestamps");
+        assert_eq!(
+            timestamps,
+            vec![Some(vec![0.0, 1.0]), Some(vec![0.0, 1.0, 2.0])]
+        );
+
+        // Mixed multi-video request preserves sampled clips while leaving unsampled clips as None.
+        let mixed = [sampled(&[0, 15, 30, 45], 30.0), MediaItemInfo::default()];
+        assert_eq!(
+            spec.video_timestamps(&metadata(), &batch, &mixed, &config)
+                .unwrap(),
+            Some(vec![Some(vec![0.0, 1.0]), None])
+        );
+
+        // Unsampled batch still emits per-clip None entries (matching SGLang's minimax_m3_vl.py).
+        assert_eq!(
+            spec.video_timestamps(&metadata(), &batch, &[], &config)
+                .unwrap(),
+            Some(vec![None, None])
+        );
     }
 }

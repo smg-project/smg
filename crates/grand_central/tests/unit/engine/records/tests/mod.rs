@@ -34,6 +34,7 @@ mod held_to_places;
 mod kinds;
 mod refused_draws;
 mod retries;
+mod running_windows;
 mod session_affinity;
 mod standing_rows;
 mod taken_up;

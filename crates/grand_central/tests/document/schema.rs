@@ -231,9 +231,23 @@ fn the_committed_schema_admits_a_filter_by_its_name_and_by_its_name_with_paramet
     let capacity = &defs["HasCapacityParams"];
     assert_eq!(capacity["additionalProperties"], false);
     assert_eq!(
+        capacity["properties"]["limits"]["items"]["$ref"],
+        "#/$defs/CapacityLimit"
+    );
+    assert_eq!(capacity["properties"]["limits"]["maxItems"], 6);
+    assert_eq!(
         capacity["properties"]["refusal"]["$ref"],
         "#/$defs/RefusalSpec"
     );
+    let cap_limit = &defs["CapacityLimit"];
+    assert_eq!(cap_limit["additionalProperties"], false);
+    assert_eq!(
+        cap_limit["required"],
+        serde_json::json!(["limit", "metrics"])
+    );
+    assert_eq!(cap_limit["properties"]["reopen_at_percent"]["type"], "null");
+    assert_eq!(cap_limit["properties"]["headroom_percent"]["minimum"], 0);
+    assert_eq!(cap_limit["properties"]["headroom_percent"]["maximum"], 99);
 }
 
 fn objects_are_closed(value: &Value, at: &str, open: &mut Vec<String>) {

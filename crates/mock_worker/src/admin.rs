@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     future::{pending, Future},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use axum::{
@@ -13,7 +13,7 @@ use axum::{
     Json, Router,
 };
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, time::Instant};
 
 use crate::{
     admin_ops::AdminOps,
@@ -21,7 +21,7 @@ use crate::{
     engine::{self, Engine, FaultScope, RequestFault},
     overrides::for_port,
     script, stated_load,
-    zmq::rank_output_counts,
+    zmq::{rank_output_counts, send_engine_dead},
 };
 
 struct AdminState {
@@ -70,6 +70,7 @@ fn router(state: Arc<AdminState>) -> Router {
         )
         .route("/admin/serving/{port}", get(serving_get).post(serving_set))
         .route("/admin/zmq/{worker}", get(zmq_rank))
+        .route("/admin/zmq/{worker}/engine-dead", post(zmq_engine_dead))
         .route("/admin/info/{port}", get(info_get).post(info_patch))
         .with_state(state)
 }
@@ -485,6 +486,14 @@ async fn zmq_rank(Path(worker): Path<String>) -> Response {
             .into_response()
         }
         None => (StatusCode::NOT_FOUND, "unknown ZMQ rank").into_response(),
+    }
+}
+
+async fn zmq_engine_dead(Path(worker): Path<String>) -> Response {
+    if send_engine_dead(&worker) {
+        Json(json!({ "worker": worker, "dead": true })).into_response()
+    } else {
+        (StatusCode::NOT_FOUND, "unknown ZMQ rank").into_response()
     }
 }
 
@@ -1087,6 +1096,116 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn admin_engine_dead_triggers_once_and_rejects_unknown_all_and_exited_ranks() {
+        use engine_zmq_client::{connect_handshake, ENGINE_CORE_DEAD_SENTINEL};
+        use zeromq::prelude::SocketRecv;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (admin_stop, admin_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let admin_task = tokio::spawn(serve_with_listener_until(
+            Arc::new(Config::default()),
+            listener,
+            async move {
+                let _ = admin_stopped.await;
+            },
+        ));
+        install_crypto_provider();
+        #[expect(clippy::disallowed_methods, reason = "crypto provider installed above")]
+        let http = reqwest::Client::builder().no_proxy().build().expect("http");
+        let post = |worker: &str| {
+            http.post(format!(
+                "http://127.0.0.1:{port}/admin/zmq/{worker}/engine-dead"
+            ))
+            .send()
+        };
+
+        assert_eq!(post("zmq:9999").await.expect("unknown").status(), 404);
+        assert_eq!(post("all").await.expect("all").status(), 404);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ep = |n: &str| format!("ipc://{}", dir.path().join(n).display());
+        let cfg = Arc::new(Config {
+            realistic: true,
+            ..Config::default()
+        });
+
+        let (ex_stop, ex_stopped) = oneshot::channel::<()>();
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let exited = tokio::spawn(crate::zmq::serve_until(
+            Arc::clone(&cfg),
+            ep("hs-ex.sock"),
+            4_607,
+            async move {
+                let _ = ex_stopped.await;
+            },
+        ));
+        let _ex_t = connect_handshake(
+            &ep("hs-ex.sock"),
+            1,
+            &ep("in-ex.sock"),
+            &ep("out-ex.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("exited handshake");
+        let _ = ex_stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), exited)
+            .await
+            .expect("exited rank stops")
+            .expect("join exited");
+        assert_eq!(post("zmq:4607").await.expect("gone").status(), 404);
+
+        #[expect(clippy::disallowed_methods, reason = "joined before returning")]
+        let live = tokio::spawn(crate::zmq::serve_until(
+            cfg,
+            ep("hs-live.sock"),
+            4_606,
+            pending(),
+        ));
+        let mut transport = connect_handshake(
+            &ep("hs-live.sock"),
+            1,
+            &ep("in-live.sock"),
+            &ep("out-live.sock"),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("live handshake");
+
+        let resp = post("zmq:4606").await.expect("first dead");
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.expect("json");
+        assert_eq!(body, json!({ "worker": "zmq:4606", "dead": true }));
+        assert_eq!(post("zmq:4606").await.expect("second dead").status(), 404);
+
+        let frames = tokio::time::timeout(Duration::from_secs(10), transport.output_socket.recv())
+            .await
+            .expect("dead frame arrives")
+            .expect("recv")
+            .into_vec();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].as_ref(), ENGINE_CORE_DEAD_SENTINEL);
+        tokio::time::timeout(Duration::from_secs(10), live)
+            .await
+            .expect("live rank exits")
+            .expect("join live");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), transport.output_socket.recv())
+                .await
+                .is_err(),
+            "no message after ENGINE_CORE_DEAD"
+        );
+
+        let _ = admin_stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), admin_task)
+            .await
+            .expect("admin stops")
+            .expect("join admin");
+    }
+
     #[test]
     fn fail_query_arms_counts_and_clears() {
         assert_eq!(fail_query(&query(&[("status", "0")])), Ok(None));
@@ -1123,6 +1242,25 @@ mod tests {
             .unwrap()
             .expect("armed");
         assert!(matches!(timed.scope, FaultScope::Until(at) if at > Instant::now()));
+        let finish_default = fail_query(&query(&[("finish", "error")]))
+            .unwrap()
+            .expect("armed");
+        assert_eq!(
+            (
+                finish_default.status,
+                finish_default.after_tokens,
+                finish_default.finish_error,
+                finish_default.scope,
+            ),
+            (0, Some(0), true, FaultScope::Open)
+        );
+        let finish_after = fail_query(&query(&[("finish", "error"), ("after_tokens", "2")]))
+            .unwrap()
+            .expect("armed");
+        assert_eq!(
+            (finish_after.after_tokens, finish_after.finish_error),
+            (Some(2), true)
+        );
     }
 
     #[test]
@@ -1138,5 +1276,75 @@ mod tests {
         ] {
             assert!(fail_query(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_clock_advances_admin_fail_until_expiry() {
+        let engine = Engine::spawn(engine::EngineParams::default());
+        let fault = fail_query(&query(&[("status", "503"), ("secs", "10")]))
+            .unwrap()
+            .expect("armed");
+        engine.fault_fail(Some(fault));
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        let mid = status_json(&engine);
+        let left = mid["fail_secs_left"].as_f64().expect("remaining seconds");
+        assert!(
+            (5.5..=6.5).contains(&left),
+            "expected ~6s left after 4s advance, got {left}"
+        );
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let expired = status_json(&engine);
+        assert_eq!(expired["fail_status"], 0);
+        assert!(expired["fail_secs_left"].is_null());
+        assert_eq!(engine.inject(), None);
+    }
+
+    #[test]
+    fn admin_and_engine_clocks_do_not_panic_outside_tokio_runtime() {
+        let engine = std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .start_paused(true)
+                .build()
+                .expect("build paused runtime");
+            rt.block_on(async {
+                tokio::time::advance(Duration::from_secs(10)).await;
+                let engine = Engine::spawn(engine::EngineParams::default());
+                engine.pause();
+                let (tx, _rx) = mpsc::unbounded_channel();
+                engine.submit(NewRequest {
+                    request_id: "sync-probe".to_string(),
+                    prompt_token_ids: vec![1; 16],
+                    max_new: 2,
+                    choice: 0,
+                    events: tx,
+                });
+                tokio::task::yield_now().await;
+                engine
+            })
+        })
+        .join()
+        .expect("paused runtime thread");
+
+        let fault = fail_query(&query(&[("status", "503"), ("secs", "5")]))
+            .unwrap()
+            .expect("armed");
+        engine.fault_fail(Some(fault));
+        let status = status_json(&engine);
+        assert_eq!(status["fail_status"], 503);
+        let left = status["fail_secs_left"]
+            .as_f64()
+            .expect("remaining seconds");
+        assert!((0.0..=5.0).contains(&left), "unexpected left: {left}");
+        assert!(engine.inject().is_some());
+        assert!(engine.fault_status().fail.is_some());
+        assert!(engine.output_silence().is_some());
+        engine.fault_load_lag_ms(100);
+        let _ = engine.load();
+        let _ = engine.load_truth();
+        engine.fault_load_freeze(true);
+        let _ = engine.load();
     }
 }

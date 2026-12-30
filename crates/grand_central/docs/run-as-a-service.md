@@ -57,7 +57,7 @@ target/release/smg-grand-central --controller-id controller-0 --spec-file policy
 
 | Listener | Default | Who uses it |
 |---|---|---|
-| `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, and the worker list. |
+| `--gateway-listen` | `0.0.0.0:30100` | Gateways: their connections, their requests for a worker, the worker list, and `FlushWorkerCache`. |
 | `--control-listen` | `0.0.0.0:30101` | Operators: worker registration and the spec's calls. |
 | `--replication-listen` | `0.0.0.0:30102` | [Standby controllers](#6-run-more-than-one-controller): replicas that copy the leader's state and can take its place. |
 | `--admin-listen` | `0.0.0.0:30103` | Health probes and `/metrics`, over HTTP. |
@@ -362,13 +362,13 @@ The controller and the gateway can both charge a request when the answer arrives
 ## Holds under the controller
 
 A policy spec can also *hold* low-priority requests in a queue while the workers are busy.
-An admission of the spec in the mode `enforce` does that: [Admissions](policy-spec.md#admissions) has its fields.
+An admission of the spec with a written `scheduler` does that: [Admissions](policy-spec.md#admissions) has its fields.
 Holds work in remote mode.
 The controller keeps one queue for all its gateways together, and judges the workers' load once for all of them.
 The gateway sends the [priority number](policy-spec.md#tenants) its request asks for, and the controller applies its own spec's cap and counts the cut.
 
 A gateway whose priority scheduler is on (`--priority-scheduler-enabled`) cannot hold requests for a spec: that scheduler is the gateway's own queue by priority.
-It refuses a spec with an admission in `enforce`, at its start and when the controller sends one.
+It refuses a spec with a written `scheduler`, at its start and when the controller sends one.
 
 - A held request waits at its gateway with a *ticket* from the controller: its place in the queue.
   When the ticket's turn comes, the gateway asks the controller again, with the ticket.
@@ -384,6 +384,36 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 
 [Under a controller](admission.md#under-a-controller) is the full design, with what a change of leader does to a held request.
 
+## Upgrade controllers and gateways
+
+In a rolling upgrade, upgrade the controllers first and the gateways second.
+With several controller replicas, upgrade the standbys first and the leader last.
+From v1.16 or earlier, upgrade every controller and gateway together instead: [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) has the steps.
+
+Before upgrading the first controller, remove any key the new release refuses from `--spec-file` and each gateway's `--policy-spec`, and end any open audit.
+[A compare profile](policy-spec.md#a-compare-profile) has the steps for v1.18 `shadow`.
+Wait until every gateway runs the new release before adding new spec fields to `--spec-file`.
+
+A new gateway can ask for fields or features that only a new controller knows.
+An older gateway goes on as before against a newer controller.
+Each controller accepts its own wire protocol version and the preceding one (currently 2 and 3), and picks the newest version both speak.
+On an older session, the controller withholds newer features, such as a held request's ticket and its turn.
+Upgrade one protocol step at a time: a gateway speaking only an earlier version outside that window is refused with `FAILED_PRECONDITION`.
+
+While controllers run the new build and gateways still run the older one, you will see:
+
+- The controller logs `peer and controller settings differ` for each older peer that sends a settings digest and raises `smg_grand_central_settings_mismatches`.
+  `/readiness` includes `settings_mismatches` while still answering 200, and every session stays open.
+- If a pushed spec uses a field an older gateway does not know, that gateway keeps its running spec and replies with a rejected `SpecAck`.
+  Its session stays open, and the controller keeps deciding for it.
+- As each gateway upgrades and reconnects, `smg_grand_central_settings_mismatches` returns to 0.
+
+To roll back, reverse the order: downgrade the gateways first, then the controllers.
+If you added spec fields that the older release does not read, remove them from `--spec-file` and each gateway's `--policy-spec` before downgrading.
+Downgrading the gateways while the newer controller still runs keeps every session compatible during the rollback.
+With several controller replicas, downgrade the standbys first and the leader last.
+To roll back to v1.16 or earlier, stop every gateway and controller and clear the lease as [When a gateway meets a new leader](guarantees.md#when-a-gateway-meets-a-new-leader) describes.
+
 ## What remote mode cannot do yet
 
 | What | Today |
@@ -391,8 +421,6 @@ It refuses a spec with an admission in `enforce`, at its start and when the cont
 | Keep the record of sent prefixes through a change of leader | A standby that takes the lead starts with an empty record. |
 | Present a client certificate or an API key to a worker | A gateway presents neither to a worker of the controller's list. |
 | Reserve the lease for a named successor | Other standbys that read the name check again after one renew period. If unsynced, they wait two renew periods from their first sight of the release. |
-| Run a canary profile whose hash ring differs from its binding's | A controller refuses the spec, by the canary's path. |
-| Run a stage of your own that keeps load reports | A controller tells such a stage no report yet. Under it a spec that holds one reads no load report. No stock stage keeps reports. |
 | Reach a worker over ZMQ | The gateway refuses `--grand-central-address` beside ZMQ settings, and the controller refuses ZMQ workers. That wire is host-local to one gateway. |
 | Speak HTTP/2 over clear text to a worker registered by a control call | The gateway dials it over HTTP/1.1, also under `--upstream-http2`. Under that flag a clear-text HTTP worker that discovery found is dialed over HTTP/2 where it answered HTTP/2. |
 | Keep a worker's count of failed health probes through a change of leader | A new leader counts from nothing. |

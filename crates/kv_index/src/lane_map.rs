@@ -178,7 +178,7 @@ impl ChainBlockMap {
     fn probe_keys(keys: &[u64], shift: u32, mixed: u64) -> Result<usize, usize> {
         debug_assert_ne!(mixed, 0, "the key that mixes to 0 lives in `zero`");
         let mask = keys.len() - 1;
-        let mut index = (mixed >> shift) as usize & mask;
+        let mut index = slot_home(mixed, shift) & mask;
         loop {
             let key = keys[index];
             if key == 0 {
@@ -248,7 +248,7 @@ impl ChainBlockMap {
         let old_v = std::mem::replace(vals, vec![blank; keys.len()].into_boxed_slice());
         let mask = keys.len() - 1;
         for (&key, &val) in old_k.iter().zip(&old_v).filter(|&(&k, _)| k != 0) {
-            let mut index = (key >> shift) as usize & mask;
+            let mut index = slot_home(key, shift) & mask;
             while keys[index] != 0 {
                 index = (index + 1) & mask;
             }
@@ -315,6 +315,7 @@ impl ChainBlockMap {
     /// Vacate `hole` with backward-shift deletion; the caller updates `len`.
     #[inline(always)]
     fn remove_at<V: Copy>(keys: &mut [u64], vals: &mut [V], shift: u32, mut hole: usize) -> V {
+        debug_assert_eq!(keys.len(), vals.len());
         let removed = vals[hole];
         // Backward-shift deletion: pull later entries of the probe run into the hole whenever
         // the hole lies between their home slot and their current slot.
@@ -443,9 +444,7 @@ impl ChainBlockMap {
         base: V,
         mut on_moved: impl FnMut(BlockRef, BlockRef),
     ) {
-        if k.is_empty() {
-            return;
-        }
+        assert!(!k.is_empty());
         let count = ahead.len();
         let v = &mut vals[..k.len()];
         let mut ring = [0u64; AHEAD];

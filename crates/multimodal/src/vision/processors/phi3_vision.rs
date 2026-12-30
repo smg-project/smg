@@ -432,17 +432,27 @@ impl Phi3VisionProcessor {
             for index in 0..tiles {
                 let (grid_y, grid_x) = (index / columns, index % columns);
                 let x0 = grid_x * tile;
-                let tile_rows = grid_y * tile..(grid_y + 1) * tile;
                 for plane in planes.chunks_exact(h * w) {
                     let Some(block) = blocks.next() else {
                         break;
                     };
                     if dtype == EncoderDtype::BFloat16 {
-                        write_bf16_strided_rows(block, plane, w, x0, tile, tile_rows.clone());
+                        write_bf16_strided_rows(
+                            block,
+                            plane,
+                            w,
+                            x0,
+                            tile,
+                            grid_y * tile..(grid_y + 1) * tile,
+                        );
                     } else {
-                        for (y, run) in tile_rows.clone().zip(block.chunks_exact_mut(run_bytes)) {
-                            let start = y * w + x0;
-                            write_floats(run, &plane[start..start + tile], dtype);
+                        for (row, run) in plane
+                            .chunks_exact(w)
+                            .skip(grid_y * tile)
+                            .take(tile)
+                            .zip(block.chunks_exact_mut(run_bytes))
+                        {
+                            write_floats(run, &row[x0..x0 + tile], dtype);
                         }
                     }
                 }
@@ -798,7 +808,12 @@ mod avx2 {
         debug_assert_eq!(pixels, g_plane.len());
         debug_assert_eq!(pixels, b_plane.len());
         debug_assert_eq!(rgb.len(), pixels * 3);
-        let nthreads = transforms::par_threads(pixels * 3 * 4, pixels);
+        let nthreads = execution::task_count_above(
+            transforms::DEINTERLEAVE_SPLIT_MIN_BYTES,
+            pixels.saturating_mul(3 * 4),
+            pixels,
+            transforms::DEINTERLEAVE_GRAIN,
+        );
         if nthreads <= 1 {
             deinterleave_normalize(rgb, [r_plane, g_plane, b_plane], mean, std);
             return;
@@ -2467,6 +2482,37 @@ mod tests {
             ref_wide,
             "white-banded bfloat16 wire mismatch"
         );
+    }
+
+    #[test]
+    fn unpadded_float32_and_float16_multi_tile_rows_match_two_pass_tensor() {
+        use crate::test_support::lcg_rgb_image;
+
+        let p4 = Phi3VisionProcessor::with_config(4);
+        let grid = lcg_rgb_image(TILE_SIZE * 2, TILE_SIZE * 2, 19);
+        assert!(
+            p4.hd_transform(&grid).white.is_none(),
+            "2x2 grid fixture must take the unpadded tile walk"
+        );
+        for dtype in [EncoderDtype::Float32, EncoderDtype::Float16] {
+            // `None` keeps float16 off the table writer `preprocess_wire` picks without F16C.
+            let wire = p4
+                .preprocess_into_wire(&[&grid], dtype, None)
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            let reference = p4
+                .preprocess(&[&grid])
+                .unwrap()
+                .encoder_input
+                .into_bytes_as(dtype)
+                .unwrap();
+            assert_eq!(
+                wire, reference,
+                "unpadded 2x2 tile walk mismatch on {dtype:?}"
+            );
+        }
     }
 
     #[test]

@@ -31,11 +31,11 @@ pub(crate) use smg_grand_central::{
 };
 use smg_grand_central::{
     engine::{
-        Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists, Filter, InProcess,
-        IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource, PairAdmission,
-        PairLists, PairSide, Phase, PlaceRequest, References, Refusal as EngineRefusal,
-        RefusalBlock, RequestHold as EngineHold, SelectionClass, ShedReason, Ticket, Turn,
-        Unplaced, WorkerLists,
+        fingerprint, Asked, ByHost, Declined, DecodeAsked, Demands, EncodeItems, EncodeLists,
+        Filter, InProcess, IssuedSession, LiftedVeto, LimitAmount, MediaCounts, OverlapSource,
+        PairAdmission, PairLists, PairSide, Phase, PlaceRequest, Prompt, References,
+        Refusal as EngineRefusal, RefusalBlock, RequestHold as EngineHold, SelectionClass,
+        ShedReason, Ticket, TokenCharge, Turn, Unplaced, WorkerLists,
     },
     policies::consistent_hashing::LentRing,
     stages::NotOverloaded,
@@ -56,27 +56,29 @@ use tracing::{debug, warn};
 
 pub(crate) use super::place_request::stating;
 use crate::{
+    config::policy_document::extend_refusal_headers,
+    engine_host::hash_ring::{HashRing, Unfilled},
     middleware::{
-        scheduler::HEADER_X_SMG_PREEMPTED, shutdown_notice::shutting_down, sse_keepalive,
-        ReportedRefusal,
+        shutdown_notice::shutting_down, sse_keepalive, ReportedRefusal, TenantRequestMeta,
+        HEADER_X_SMG_PREEMPTED,
     },
     observability::{
         cache_trace,
         log_throttle::KeyedLogThrottle,
         metrics::{intern_model_label, metrics_labels, Metrics},
+        selection_tag::{self, PickClass},
     },
     policies::{
-        as_consistent_hashing,
-        hash_ring::{HashRing, Unfilled},
-        policy_filters_unavailable_workers, policy_misses_only_on_availability,
-        policy_reads_hash_ring,
-        selection_tag::{self, PickClass},
-        CacheNamespace, LoadBalancingPolicy, NamedList, PolicyRegistry, PrefillImagePrefix,
-        SelectWorkerInfo, UnderController, WorkerRole,
+        as_consistent_hashing, policy_filters_unavailable_workers,
+        policy_misses_only_on_availability, policy_reads_hash_ring, LoadBalancingPolicy, NamedList,
+        PolicyRegistry, SelectWorkerInfo, UnderController,
     },
     routers::{
         common::{
-            header_utils, overload,
+            cache_namespace::{CacheNamespace, PrefillImagePrefix},
+            header_utils,
+            kv_transfer::is_moriio_worker,
+            overload,
             pair_index::PdPairIndex,
             pd_admission,
             place_request::{named_profile, place_request, tried_ids, TriedIds, PROFILE_HEADER},
@@ -87,7 +89,11 @@ use crate::{
             },
         },
         error,
-        grpc::utils::{error_reason_for_response, error_type_for_response},
+        grpc::{
+            common::stages::pd_protocol::PdProtocol,
+            utils::{error_reason_for_response, error_type_for_response},
+        },
+        http::{router::take_paid_admission, tenant_rate_limit::TenantCharge},
     },
 };
 
@@ -152,6 +158,20 @@ pub(crate) struct PlacementInputs<'a> {
     pub hold: Option<&'a RequestHold>,
     pub asked_again: bool,
     pub missed: Option<&'a OnceLock<ByHost>>,
+    pub paid_admission: Option<&'a Arc<str>>,
+    pub paid_admission_kept: Option<&'a OnceLock<Arc<str>>>,
+    pub one_decode_room: OneDecodeRoom,
+}
+
+/// The pairs on which a request can wait for a decode room: it takes one there, and no check behind
+/// the pick can refuse the pair's workers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OneDecodeRoom {
+    #[default]
+    Never,
+    /// Several samples: the pairs whose dispatch does not split them.
+    Sequential,
+    Always,
 }
 
 #[derive(Default)]
@@ -356,6 +376,26 @@ impl From<Pair> for PlacedPair {
     #[inline(always)]
     fn from(pair: Pair) -> Self {
         Self::of(pair.prefill.into(), pair.decode.into(), pair.runtime)
+    }
+}
+
+/// Which PD role a selection is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkerRole {
+    #[default]
+    Single,
+    Prefill,
+    Decode,
+}
+
+impl WorkerRole {
+    /// Prefix that namespaces sticky routing IDs per role; empty for `Single`.
+    pub fn routing_id_prefix(self) -> &'static str {
+        match self {
+            WorkerRole::Single => "",
+            WorkerRole::Prefill => "prefill:",
+            WorkerRole::Decode => "decode:",
+        }
     }
 }
 
@@ -764,6 +804,7 @@ fn with_single_request<const REALTIME: bool, R>(
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let paid = Cell::new(inputs.paid_admission.map(Arc::clone));
     let mut request = place_request(
         model_id,
         WorkerLists::Single(lent),
@@ -779,15 +820,25 @@ fn with_single_request<const REALTIME: bool, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
+    if inputs.paid_admission.is_some() || inputs.paid_admission_kept.is_some() {
+        request.paid_admission = Some(&paid);
+    }
     request.ticket = inputs.hold.and_then(RequestHold::stated);
-    if !REALTIME && engine.issues_session_ids() {
+    let answer = if !REALTIME && engine.issues_session_ids() {
         let own_id = request.explain_id_header.unwrap_or_default();
         let issued = IssuedSession::over(request.headers, own_id);
         request.issued_session = Some(&issued);
         let answer = with(&mut request);
-        return says(answer, &issued);
+        says(answer, &issued)
+    } else {
+        with(&mut request)
+    };
+    if let Some(kept) = inputs.paid_admission_kept {
+        if let Some(name) = paid.into_inner() {
+            let _ = kept.set(name);
+        }
     }
-    with(&mut request)
+    answer
 }
 
 fn no_id<R>(answer: R, _: &IssuedSession<'_>) -> R {
@@ -934,6 +985,25 @@ fn single_over_by_engine<'k, const COUNTED: bool>(
     )
 }
 
+/// Asks `engine` for a request's copy: it writes none of the series of the live placements.
+pub(crate) fn with_copy_request<R>(
+    engine: &'static InProcess,
+    registry: &WorkerRegistry,
+    policies: &PolicyRegistry,
+    model_id: &str,
+    inputs: &PlacementInputs<'_>,
+    stated: Stated,
+    ask: impl FnOnce(&PlaceRequest<'_>) -> R,
+) -> R {
+    let list = registry.get_routing_snapshot(model_id);
+    let pool = RoutingPool::HttpRegular;
+    let ring = ModelRing::of(engine, policies, model_id, &list, &[Phase::Single]);
+    let (ring, ask) = (ring.lent(), |request: &mut PlaceRequest<'_>| ask(request));
+    with_single_request::<false, _>(
+        engine, model_id, &list, pool, ring, None, inputs, stated, ask, no_id,
+    )
+}
+
 #[inline(always)]
 pub(crate) fn select_single(
     registry: &WorkerRegistry,
@@ -946,6 +1016,55 @@ pub(crate) fn select_single(
 ) -> Result<Placed, SingleMiss> {
     let own = OwnPlacer(policies.engine());
     own.select_single(registry, policies, model_id, pool, wire, inputs, stated)
+}
+
+/// Charges a request that goes to a provider's router in the rate limits of its admission, in this
+/// gateway's own engine, or answers the refusal. No profile, hold or load limit is asked.
+pub(crate) fn charge_provider(
+    engine: Option<&InProcess>,
+    headers: Option<&HeaderMap>,
+    caller: &TenantRequestMeta,
+    request: &impl TenantCharge,
+    model: &str,
+) -> Result<Option<TokenCharge>, Response> {
+    use std::cell::{Cell, OnceCell};
+
+    let Some(engine) = engine.filter(|engine| engine.limits_rates()) else {
+        return Ok(None);
+    };
+    let (hint, text) = (OnceCell::new(), OnceCell::new());
+    let paid = Cell::new(take_paid_admission(caller));
+    let (amount, block) = (Cell::new(None), Cell::new(None));
+    let mut asked = PlaceRequest::of(model, WorkerLists::None);
+    if let Some(headers) = headers {
+        asked.headers = headers;
+    }
+    // Stated under every spec: the charge alone reads the spec, once.
+    asked.tenant_hash = fingerprint(caller.tenant_key().as_str().as_bytes());
+    asked.paid_admission = Some(&paid);
+    asked.refusal_amount_kept = Some(&amount);
+    asked.refusal_block_kept = Some(&block);
+    let prompt = || {
+        let hinted = || header_utils::parse_routing_tokens_hint(headers);
+        let mut prompt = Prompt::NONE;
+        prompt.tokens = hint.get_or_init(hinted).as_deref();
+        if prompt.tokens.is_none() {
+            prompt.text = Some(text.get_or_init(|| request.routing_text()));
+        }
+        prompt
+    };
+    let size = || request.estimated_input_tokens(text.get().map(AsRef::as_ref));
+    let refused = match engine.charge(&mut asked, prompt, size) {
+        Ok(charge) => return Ok(charge),
+        Err(refused) => refused,
+    };
+    let details = RefusalDetails {
+        amount: asked.refusal_amount(),
+        block: asked.refusal_block(),
+    };
+    let answer = refused.refusal();
+    let answer = answer.and_then(|refusal| refusal_answer(refusal, Some(&details)));
+    Err(answer.unwrap_or_else(|| decision_failed(model)))
 }
 
 #[derive(Clone, Copy)]
@@ -1216,8 +1335,22 @@ fn single_ask<'k, const REALTIME: bool>(
             })),
         )
     };
+    let ask_inputs = PlacementInputs {
+        paid_admission: None,
+        paid_admission_kept: None,
+        ..*inputs
+    };
     let ask = with_single_request::<REALTIME, _>(
-        engine, model_id, snapshot, pool, ring, wire, inputs, stated, asks, no_id,
+        engine,
+        model_id,
+        snapshot,
+        pool,
+        ring,
+        wire,
+        &ask_inputs,
+        stated,
+        asks,
+        no_id,
     );
     Box::pin(async move {
         let asked = ask.await;
@@ -1758,9 +1891,7 @@ fn admission_error(
     let status = block.map_or(StatusCode::TOO_MANY_REQUESTS, RefusalBlock::status);
     let mut response = error::create_error(status, code, message);
     if let Some(block) = block {
-        response
-            .headers_mut()
-            .extend(block.headers().iter().cloned());
+        extend_refusal_headers(response.headers_mut(), block);
     }
     spec_refusal(response, retry_after)
 }
@@ -2700,6 +2831,39 @@ pub(crate) fn report_refusal(
     }
 }
 
+enum RefusalCounts {
+    LiveState,
+    RoleLengths,
+    Candidates(usize),
+}
+
+/// A missing role is known from membership alone. Keep the usual throttle and marker
+/// without reading the health of every worker on the other side.
+pub(crate) fn report_role_refusal(
+    registry: &WorkerRegistry,
+    site: RefusalSite<'_>,
+    request_id: Option<&str>,
+    model_id: &str,
+    refusal: Response,
+) -> Response {
+    match Refusal::of(&refusal) {
+        Some(kind) if refusal.extensions().get::<ReportedRefusal>().is_none() => {
+            kind.under(|throttle| {
+                report_refusal_with_counts(
+                    throttle,
+                    registry,
+                    site,
+                    request_id,
+                    model_id,
+                    RefusalCounts::RoleLengths,
+                    refusal,
+                )
+            })
+        }
+        _ => refusal,
+    }
+}
+
 pub(crate) fn report_candidate_overload_shed(
     registry: &WorkerRegistry,
     site: RefusalSite<'_>,
@@ -2718,7 +2882,7 @@ pub(crate) fn report_candidate_overload_shed(
                     site,
                     None,
                     model_id,
-                    Some(candidates),
+                    RefusalCounts::Candidates(candidates),
                     refusal,
                 )
             })
@@ -2736,7 +2900,13 @@ pub(crate) fn report_refusal_under(
     refusal: Response,
 ) -> Response {
     report_refusal_with_counts(
-        throttle, registry, site, request_id, model_id, None, refusal,
+        throttle,
+        registry,
+        site,
+        request_id,
+        model_id,
+        RefusalCounts::LiveState,
+        refusal,
     )
 }
 
@@ -2746,7 +2916,7 @@ fn report_refusal_with_counts(
     site: RefusalSite<'_>,
     request_id: Option<&str>,
     model_id: &str,
-    candidate_count: Option<usize>,
+    counts: RefusalCounts,
     mut refusal: Response,
 ) -> Response {
     let Some(kind) = Refusal::of(&refusal) else {
@@ -2781,15 +2951,17 @@ fn report_refusal_with_counts(
         let reason = refusal_reason(&refusal);
         // The model is the caller's text: as a string field it is written quoted, so a line break
         // in it never starts a line of its own.
-        if matches!(kind, Refusal::OverloadShed) {
-            let pool = match candidate_count {
-                Some(candidates) => {
+        if matches!(kind, Refusal::OverloadShed) || matches!(counts, RefusalCounts::RoleLengths) {
+            let pool = match counts {
+                RefusalCounts::Candidates(candidates) => {
                     let role = site.pools.first().map_or("regular", |(role, _)| *role);
                     ShedPoolState {
                         roles: vec![(role, candidates)],
                     }
                 }
-                None => ShedPoolState::of(&snapshot, site.pools),
+                RefusalCounts::LiveState | RefusalCounts::RoleLengths => {
+                    ShedPoolState::of(&snapshot, site.pools)
+                }
             };
             warn!(
                 function = site.function,
@@ -2859,8 +3031,8 @@ struct PoolState {
 struct RoleState {
     role: &'static str,
     workers: usize,
-    healthy: usize,
-    available: usize,
+    healthy: Option<usize>,
+    available: Option<usize>,
 }
 
 impl PoolState {
@@ -2870,11 +3042,16 @@ impl PoolState {
                 .iter()
                 .map(|(role, pool)| {
                     let workers = snapshot.pool(*pool);
+                    let summary = snapshot.routing().pool_summary(*pool);
+                    let kept =
+                        summary.and_then(|kept| kept.try_snapshot()?.healthy_and_available());
+                    let nobody = workers.is_empty().then_some((0, 0));
+                    let (healthy, available) = kept.or(nobody).unzip();
                     RoleState {
                         role,
                         workers: workers.len(),
-                        healthy: workers.iter().filter(|w| w.is_healthy()).count(),
-                        available: workers.iter().filter(|w| w.is_available()).count(),
+                        healthy,
+                        available,
                     }
                 })
                 .collect(),
@@ -2885,21 +3062,24 @@ impl PoolState {
         self.roles.iter().map(|role| role.workers).sum()
     }
 
-    fn available(&self) -> usize {
+    fn available(&self) -> Option<usize> {
         self.roles.iter().map(|role| role.available).sum()
     }
 }
 
 impl fmt::Display for PoolState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // A count that only a read of each worker would tell is written as not known.
+        let text = |count: Option<usize>| count.map_or_else(|| "?".to_owned(), |n| n.to_string());
         for (i, role) in self.roles.iter().enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
             }
+            let (healthy, available) = (text(role.healthy), text(role.available));
             write!(
                 f,
-                "{} {}/{} available ({} healthy)",
-                role.role, role.available, role.workers, role.healthy
+                "{} {available}/{} available ({healthy} healthy)",
+                role.role, role.workers
             )?;
         }
         Ok(())
@@ -2919,13 +3099,15 @@ fn relaxed_pair(
     if !overload::all_vetoed(failed_pool) || (shedding && overload::all_overloaded(failed_pool)) {
         return None;
     }
-    let eligible = |w: &Arc<dyn Worker>| {
-        w.is_healthy()
-            && w.circuit_breaker_can_execute()
+    let eligible = |w: &Arc<dyn Worker>, takes: &dyn Fn(_) -> bool| {
+        let state = overload::live_routing_state(w.as_ref());
+        state.healthy
+            && state.can_execute
             && WireConstraint::admits(wire, w.as_ref())
             && inputs
                 .candidate_filter
                 .is_none_or(|accepts| accepts(w.as_ref()))
+            && takes(state)
     };
     let mut rng = rand::rng();
     let mut search = |routable: &dyn Fn(&Arc<dyn Worker>) -> bool| {
@@ -2959,12 +3141,12 @@ fn relaxed_pair(
         best
     };
     let overloaded_first = (!shedding)
-        .then(|| search(&|w| eligible(w) && w.stall_reason().is_none()))
+        .then(|| search(&|w| eligible(w, &|state| !state.stalled)))
         .flatten();
     let ((prefill, decode), branch) = match overloaded_first {
         Some(pair) => (pair, BRANCH_ALL_OVERLOADED_FALLBACK),
         None => (
-            search(&|w| eligible(w) && !(shedding && w.is_overloaded()))?,
+            search(&|w| eligible(w, &|state| !(shedding && state.overloaded)))?,
             BRANCH_ALL_STALLED_FALLBACK,
         ),
     };
@@ -3328,9 +3510,11 @@ fn unpairable(
 }
 
 struct PairGates<'a> {
+    retained: Option<[u32; 2]>,
     prefills: &'a [Arc<dyn Worker>],
     decodes: &'a [Arc<dyn Worker>],
     capacity: Option<&'a PrefillSelectionContext<'a>>,
+    one_decode_room: OneDecodeRoom,
 }
 
 impl fmt::Debug for PairGates<'_> {
@@ -3348,12 +3532,18 @@ impl PairAdmission for PairGates<'_> {
         let Some(capacity) = self.capacity else {
             return true;
         };
+        if self.retained.is_some_and(|[p, _]| p as usize != prefill) {
+            return true;
+        }
         self.prefills
             .get(prefill)
             .is_some_and(|worker| capacity.has_capacity(worker))
     }
 
     fn has_room(&self, decode: usize) -> bool {
+        if self.retained.is_some_and(|[_, d]| d as usize != decode) {
+            return true;
+        }
         self.decodes
             .get(decode)
             .is_some_and(|worker| pd_admission::has_free_room(worker.as_ref()))
@@ -3363,6 +3553,25 @@ impl PairAdmission for PairGates<'_> {
     // `capacity` is `None`, and `has_free_room` is true while PD admission is disabled.
     fn open_sides(&self) -> (bool, bool) {
         (self.capacity.is_none(), pd_admission::is_disabled())
+    }
+
+    // A pair that dispatch would refuse never waits: dispatch reads the runtime of the prefill,
+    // and `SequentialPlan::decide` refuses a MoRIIO side.
+    fn waits_for_room(&self, prefill: usize, decode: usize) -> bool {
+        let (Some(prefill), Some(decode)) = (self.prefills.get(prefill), self.decodes.get(decode))
+        else {
+            return false;
+        };
+        let runtime = prefill.metadata().spec.runtime_type;
+        PdProtocol::for_runtime(runtime).is_some_and(|protocol| match self.one_decode_room {
+            OneDecodeRoom::Never => false,
+            OneDecodeRoom::Sequential => !protocol.dispatch.splits_samples(),
+            OneDecodeRoom::Always => true,
+        }) && !pd_admission::admission_wait().is_zero()
+            && decode.metadata().spec.runtime_type == runtime
+            && pd_admission::admission_window(decode.as_ref()).is_some_and(|window| window >= 1)
+            && !is_moriio_worker(prefill.as_ref())
+            && !is_moriio_worker(decode.as_ref())
     }
 }
 
@@ -3396,10 +3605,31 @@ impl PairAdmission for ClaimedGates<'_> {
     fn open_sides(&self) -> (bool, bool) {
         self.gates.open_sides()
     }
+
+    fn waits_for_room(&self, prefill: usize, decode: usize) -> bool {
+        self.gates.waits_for_room(prefill, decode)
+    }
+}
+
+/// Exclude every rank of each refused encoder without scanning the serving pool.
+fn tried_encode_positions(snap: &ModelWorkerSnapshot, tried: &[String]) -> Vec<u32> {
+    let Some(idx) = snap.routing().pool_member_index(RoutingPool::GrpcEncode) else {
+        return Vec::new();
+    };
+    let pool = snap.pool(RoutingPool::GrpcEncode);
+    let mut out: Vec<u32> = tried
+        .iter()
+        .flat_map(|u| snap.routing().ranks_at(RoutingPool::GrpcEncode, u))
+        .filter_map(|w| idx.position_of(pool, w)?.try_into().ok())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct EncodeAsk<'a> {
+    pub retained: Option<[u32; 2]>,
     pub generation: &'a ModelWorkerSnapshot,
     pub columns: &'a EncodeColumns,
     pub items: EncodeItems<'a>,
@@ -3439,10 +3669,14 @@ fn with_pair_request<'e, R>(
     use std::cell::Cell;
 
     let ([prefill, decode], classes) = pairs.lent();
+    let encode = encode.map(Into::into);
+    let retained = encode.and_then(|e| e.retained);
     let gates = PairGates {
+        retained,
         prefills: prefill.workers,
         decodes: decode.workers,
         capacity: prefill_capacity,
+        one_decode_room: inputs.one_decode_room,
     };
     let claimed = claimed.map(|claimed| ClaimedGates {
         gates: &gates,
@@ -3453,20 +3687,24 @@ fn with_pair_request<'e, R>(
         None => &gates,
     };
     let lists = PairLists::of(prefill, decode, classes, admission);
-    let (mut tried, mut decodes_tried) = (TriedIds::new(), TriedIds::new());
-    let (prefills, decodes) = pairs.wire.pools();
-    tried_ids(pairs.generation(), prefills, inputs.tried, &mut tried);
-    tried_ids(
-        pairs.generation(),
-        decodes,
-        inputs.tried,
-        &mut decodes_tried,
-    );
-    tried.append(&mut decodes_tried);
+    let mut tried = TriedIds::new();
+    if retained.is_some() {
+        use smg_grand_central::engine::WorkerId;
+        // Settlement still needs the tried engine if it left during backoff.
+        tried.extend(inputs.tried.iter().map(|url| WorkerId::from_address(url)));
+    } else {
+        let mut side = TriedIds::new();
+        let (prefills, decodes) = pairs.wire.pools();
+        tried_ids(pairs.generation(), prefills, inputs.tried, &mut tried);
+        tried_ids(pairs.generation(), decodes, inputs.tried, &mut side);
+        tried.append(&mut side);
+    }
     let ring;
     let lacking = Cell::new(None);
     let block = Cell::new(None);
     let lifted = Cell::new(LiftedVeto::None);
+    let paid = Cell::new(inputs.paid_admission.map(Arc::clone));
+    let excluded;
     let mut request = match encode {
         None => {
             let sides = [Phase::Prefill, Phase::Decode];
@@ -3481,7 +3719,6 @@ fn with_pair_request<'e, R>(
             )
         }
         Some(encode) => {
-            let encode: EncodeAsk<'_> = encode.into();
             let sides = [Phase::Encode, Phase::Prefill, Phase::Decode];
             ring = ModelRing::of(engine, policies, model_id, encode.generation, &sides);
             let mut lists = EncodeLists::of(
@@ -3491,8 +3728,19 @@ fn with_pair_request<'e, R>(
                 &encode.columns.prefill_classes,
             );
             lists.prepared_input = encode.columns.prepared_input;
+            if let Some([p, d]) = &retained {
+                lists.pair.prefill_places = Some(std::slice::from_ref(p));
+                lists.pair.decode_places = Some(std::slice::from_ref(d));
+                excluded = tried_encode_positions(encode.generation, inputs.tried);
+                lists.encoders_stalled = &excluded;
+                lists.encoders_held = &excluded;
+            }
             let lists = WorkerLists::Encode(lists);
             let mut request = place_request(model_id, lists, &inputs, &tried, wire, stated);
+            if retained.is_some() {
+                request.pair_already_targeted = true;
+                request.admits = None;
+            }
             request.encode = Some(encode.items);
             request.media = encode.media;
             request.demands.references = encode.references;
@@ -3504,7 +3752,15 @@ fn with_pair_request<'e, R>(
     request.refusal_amount_kept = Some(&lacking);
     request.refusal_block_kept = Some(&block);
     request.lifted_veto_kept = Some(&lifted);
-    request.attempt = u8::try_from(inputs.tried.len().div_ceil(2)).unwrap_or(u8::MAX);
+    if inputs.paid_admission.is_some() {
+        request.paid_admission = Some(&paid);
+    }
+    let attempts = if request.pair_already_targeted {
+        inputs.tried.len()
+    } else {
+        inputs.tried.len().div_ceil(2)
+    };
+    request.attempt = u8::try_from(attempts).unwrap_or(u8::MAX);
     request.decode_again = true;
     // An ask made again at this attempt says so: the engine then judges
     // and charges the request at its first ask alone.
@@ -4229,6 +4485,20 @@ fn pair_pass(
     let nobody_open = |role: WorkerRole, verdict: PlacementFailure| {
         PairMiss::NobodyOpen(Box::new(PairFailure { role, verdict }))
     };
+    let record = |pair: &Pair| {
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_PREFILL,
+            pair.prefill.connection_mode().as_metric_label(),
+            model_id,
+            prefill_policy.name(),
+        );
+        Metrics::record_worker_selection(
+            metrics_labels::WORKER_DECODE,
+            pair.decode.connection_mode().as_metric_label(),
+            model_id,
+            decode_policy.name(),
+        );
+    };
 
     if let Some(failure) = unpairable(policies, model_id, pairs) {
         return Err(PairMiss::Final(failure));
@@ -4251,7 +4521,7 @@ fn pair_pass(
             inputs,
             &admitted,
         ) {
-            return pair.map_err(PairMiss::Final);
+            return pair.map_err(PairMiss::Final).inspect(record);
         }
         debug!(role = ?WorkerRole::Prefill, "No available PD pair");
         return Err(nobody_open(
@@ -4293,7 +4563,7 @@ fn pair_pass(
             inputs,
             &admitted,
         ) {
-            return pair.map_err(PairMiss::Final);
+            return pair.map_err(PairMiss::Final).inspect(record);
         }
         debug!(?role, "No available PD pair");
         return Err(nobody_open(
@@ -4352,7 +4622,7 @@ fn pair_pass(
                 inputs,
                 &admitted,
             ) {
-                return pair.map_err(PairMiss::Final);
+                return pair.map_err(PairMiss::Final).inspect(record);
             }
         }
         return Err(declined(WorkerRole::Prefill, prefill_policy.name()));
@@ -4405,31 +4675,19 @@ fn pair_pass(
         );
     }
     let runtime = selected_prefill.metadata().spec.runtime_type;
-    Metrics::record_worker_selection(
-        metrics_labels::WORKER_PREFILL,
-        selected_prefill.connection_mode().as_metric_label(),
-        model_id,
-        prefill_policy.name(),
-    );
-    if !lift_decode {
-        Metrics::record_worker_selection(
-            metrics_labels::WORKER_DECODE,
-            selected_decode.connection_mode().as_metric_label(),
-            model_id,
-            decode_policy.name(),
-        );
-    }
-
-    debug!(
-        prefill = %selected_prefill.redacted_url(),
-        decode = %selected_decode.redacted_url(),
-        "Selected PD pair"
-    );
-    Ok(Pair {
+    let pair = Pair {
         prefill: selected_prefill,
         decode: selected_decode,
         runtime,
-    })
+    };
+    record(&pair);
+
+    debug!(
+        prefill = %pair.prefill.redacted_url(),
+        decode = %pair.decode.redacted_url(),
+        "Selected PD pair"
+    );
+    Ok(pair)
 }
 
 /// Each candidate's gate is read once: a room taken between two reads of the same worker could

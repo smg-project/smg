@@ -1,7 +1,7 @@
 # Grand Central: the target design of the policy spec
 
 **Main reads this target spec but for the keys and names below; [What changes against main](#what-changes-against-main) lists the changes, and main has made some already.**
-**Unread on main: `has-capacity.limits` and `candidate.in_flight` in a `decode` load limit.**
+**Unread on main: `candidate.in_flight` in a `decode` load limit.**
 
 Section 17 of [the design](design.md), on a page of its own.
 [The full spec in one file](full-spec.md) shows every key of the target spec at once.
@@ -927,7 +927,7 @@ It is taken once a call, ahead of the binding.
 | `sessions` | One rule of the block `sessions`, by its name. |
 | `labels` | The labels that a worker must carry to serve the binding's requests. |
 | `override` | Whether a request may name the profile that decides it: `locked` or `allowed`. |
-| `shadow` | A second profile that decides beside the live one. Its choice is only counted, and no request is sent twice. |
+| `compare` | A second profile that decides beside the live one. Its choice is only counted, and no request is sent twice. |
 | `canary` | A second profile that decides a share of the requests. Exactly one of `percent`, `tenants` and `header` chooses the share. |
 
 The rules:
@@ -1108,14 +1108,11 @@ The interfaces that a gateway or a plugin builds on stay.
 | Where the numbers stand | The gateway's flags or a worker's registration, a rule of `has-room`, and a load limit. | Load limits. Today's two defaults stay built in where a spec writes no limit on a load. |
 | A load limit's test | Each worker by itself, for the scheduler alone: a filter judges a worker by a rule of its own. | One test for both: the filter `has-capacity` reads the load limits too. |
 | Load limits and a scheduler | Load limits may stand with no scheduler. A scheduler needs a `sent.` metric, or `candidate.in_flight` on `single` or `prefill`, for each listed non-`encode` role. | Load limits may stand with no scheduler. |
-| `scheduler.mode` | A scheduler only counts until `mode: enforce` is written. | A scheduler that is written holds requests. |
-| Eviction | A request can be evicted until its answer's first data frame. It is refused with 503, or its stream ends where the head has already left. | It is put back in its queue. `preemptible` says how far an eviction reaches. |
-| The default of `preemptible` | Main reaches every request of a lower queue, until its answer's first data frame. | `never`. A spec that evicts today writes `before_first_byte` on the queue that may be evicted. |
+| Eviction | `preemptible` sets how far eviction reaches, and an embedded host requeues eligible requests before first byte. The SMG gateway and controller never requeue and read `always` as `before_first_byte`. | The gateway also puts a request evicted before its first byte back in its queue, and under `always` ends a started stream with an error. |
 | A rate limit | A named tenant may override any amount that its limit states. | A named tenant may override any of the six amounts. The rest come from the limit. |
 | A request of no tenant, at a rate limit | It counts under one shared fallback budget of the limit's default amounts (and tenants past 65,536 share another). | It counts under one budget that such requests share. |
-| A refusal's status | Fixed: 429 for a rate limit and for a queue, 503 for overload. | A block `refusal` at each place. |
 | Several gateways with no controller | `share` is `auto` by default. A gateway states its count of gateways only with a mesh or `--router-selector`: under `auto` any other takes the whole. | Under `share: auto` a gateway takes one part in as many as there are gateways. |
-| Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`. | `refuse_when_all_overloaded`, on the filter. |
+| Refusing where every worker is overloaded | A binding's `overload.shed_when_all_vetoed`, or `refuse_when_all_overloaded` on the filter `has-capacity`. | `refuse_when_all_overloaded`, on the filter alone. |
 | A request that is sent anyway, where every worker is overloaded | Past the overload veto the profile's scorers and picker choose; fewest requests in flight remains past the liveness veto, for a sessions rule, or under an assignment picker. | Workers under their cap come first, and the profile's scorers and picker choose among them. |
 | A pair's wait for a prefill or decode worker | A line of the gateway's own, set by five flags. Beside `--policy-spec` the gateway refuses the prefill line's three. The decode line stands, so a request can wait twice. | The scheduler's queue: one wait. A gateway that runs a spec refuses the five flags. |
 | A decode worker's free places | Each decode worker states its own number, and a request takes one place for each sub-request. | A load limit on `candidate.in_flight`, against the worker's own number by `load.max_running`. A request counts once. |

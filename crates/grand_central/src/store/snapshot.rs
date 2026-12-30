@@ -6,6 +6,10 @@ use std::{mem, sync::Arc, time::Instant};
 use rustc_hash::FxHashMap;
 #[cfg(feature = "controller")]
 use rustc_hash::FxHashSet;
+#[cfg(any(feature = "in-process", feature = "worker-host"))]
+use smg_worker::UNKNOWN_MODEL_ID;
+#[cfg(not(any(feature = "in-process", feature = "worker-host")))]
+const UNKNOWN_MODEL_ID: &str = "unknown";
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::Loaded;
@@ -481,6 +485,21 @@ impl StoreSnapshot {
 pub(super) fn left_models(old: &mut WorkerFacts, new: &WorkerFacts) -> Vec<String> {
     let moved = old.role != new.role;
     let left = |model: &mut String| moved || !new.models.contains(model);
+    if old.models.is_empty() {
+        let old_m = old
+            .labels
+            .get("model_id")
+            .map_or(UNKNOWN_MODEL_ID, String::as_str);
+        let new_m = new
+            .labels
+            .get("model_id")
+            .map_or(UNKNOWN_MODEL_ID, String::as_str);
+        let same =
+            new.models.iter().any(|m| m == old_m) || (new.models.is_empty() && new_m == old_m);
+        return (!moved && same)
+            .then(Vec::new)
+            .unwrap_or_else(|| vec![old_m.to_owned()]);
+    }
     old.models.extract_if(.., left).collect()
 }
 
@@ -532,6 +551,7 @@ impl Writer {
     /// The cell's swap pays each reader's borrow of the outgoing world into its count before it
     /// returns, so the count read here is every reader's.
     pub(super) fn replaced(&mut self, world: Arc<StoreSnapshot>) {
+        self.publications += 1;
         if let Err(held) = Arc::try_unwrap(world) {
             self.worlds.push(held);
         }
@@ -660,7 +680,6 @@ impl Writer {
     fn publish(&mut self) -> Arc<StoreSnapshot> {
         self.worlds
             .retain_mut(|world| Arc::get_mut(world).is_none());
-        self.publications += 1;
         self.world()
     }
 

@@ -15,6 +15,8 @@ use parking_lot::Mutex;
 #[cfg(feature = "in-process")]
 use crate::engine::view::WorkerId;
 #[cfg(feature = "in-process")]
+use crate::stages::cost_terms::Coefficients;
+#[cfg(feature = "in-process")]
 use crate::tracking::rank_credit::RankSend;
 #[cfg(all(test, feature = "in-process"))]
 use crate::tracking::rank_credit::SentCredit;
@@ -139,7 +141,7 @@ impl DispatchCredit {
         self.counts_ended.get().is_some()
     }
 
-    #[cfg(feature = "controller")]
+    #[cfg(feature = "in-process")]
     pub(crate) fn reported(
         &self,
         rank: (WorkerId, u16),
@@ -197,13 +199,29 @@ impl DispatchCredit {
         self.credits.copy_fullest(rows);
     }
 
+    /// A push replaces an engine that may still tell a send: behind the push's sweep
+    /// ([`Self::ends_from`]) such a send is born ended, as no end of it is taken. The cutoff is
+    /// read under the row's lock, which the sweep takes behind its store of the cutoff.
+    #[inline(always)]
+    #[cfg_attr(
+        not(feature = "in-process"),
+        expect(clippy::unused_self, reason = "no count of such a build ends a send")
+    )]
+    fn record(&self, generation: u64, row: &RankCredit, at_micros: u64, size: SendSize) {
+        #[cfg(feature = "in-process")]
+        let cutoff = || self.ends_since();
+        #[cfg(not(feature = "in-process"))]
+        let cutoff = || 0;
+        row.record_ahead(at_micros, size, || generation < cutoff());
+    }
+
     #[inline(always)]
     pub(crate) fn dispatched(
         &self,
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: impl FnOnce() -> bool,
     ) {
         self.credits().dispatched(
@@ -212,25 +230,26 @@ impl DispatchCredit {
             side,
             since_decision_micros,
             present,
-            |since, at_micros, size| since.record(at_micros, size),
+            |since, at_micros, size| self.record(lease.generation, since, at_micros, size),
         );
     }
 
     #[cfg(feature = "in-process")]
-    pub(crate) fn sent(&self, sent: RankSend, present: impl FnOnce() -> bool) {
+    pub(crate) fn sent(&self, teller: u64, sent: RankSend, present: impl FnOnce() -> bool) {
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                since.record(at_micros, size);
+                self.record(teller, since, at_micros, size);
             });
     }
 
     #[cfg(feature = "in-process")]
     #[inline(always)]
-    pub(crate) fn sent_holding(&self, sent: RankSend, present: impl FnOnce() -> bool) {
+    pub(crate) fn sent_holding(&self, teller: u64, sent: RankSend, present: impl FnOnce() -> bool) {
         let held = sent.held();
         self.credits()
             .sent(sent, present, |since, at_micros, size| {
-                since.record(at_micros, self.remainder(Side::Single, size, held));
+                let size = self.remainder(Side::Single, size, held);
+                self.record(teller, since, at_micros, size);
             });
     }
 
@@ -240,7 +259,7 @@ impl DispatchCredit {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: impl FnOnce() -> bool,
         held: u32,
     ) {
@@ -250,26 +269,11 @@ impl DispatchCredit {
             side,
             since_decision_micros,
             present,
-            |since, at_micros, size| since.record(at_micros, self.remainder(side, size, held)),
+            |since, at_micros, size| {
+                let size = self.remainder(side, size, held);
+                self.record(lease.generation, since, at_micros, size);
+            },
         );
-    }
-
-    #[cfg(feature = "controller")]
-    #[inline(always)]
-    pub(crate) fn dispatched_issued(
-        &self,
-        lease: &Lease,
-        target: &Target,
-        side: Side,
-        present: impl FnOnce() -> bool,
-        held: u32,
-    ) {
-        self.credits()
-            .dispatched(lease, target, side, 0, present, |row, at_micros, size| {
-                row.record_ahead(at_micros, self.remainder(side, size, held), || {
-                    self.ahead(lease)
-                });
-            });
     }
 
     fn remainder(&self, side: Side, size: SendSize, held: u32) -> SendSize {
@@ -278,10 +282,10 @@ impl DispatchCredit {
             return size;
         }
         if tokens != 0 {
-            return SendSize::stated(left(tokens, held, self.floor));
+            return size.cut_to(left(tokens, held, self.floor));
         }
         if self.settings.credits_text {
-            return SendSize::estimated(left(size.estimate(), held, self.floor));
+            return size.cut_to(left(size.estimate(), held, self.floor));
         }
         size
     }
@@ -354,7 +358,7 @@ impl DispatchCredit {
         lease: &Lease,
         target: &Target,
         side: Side,
-        since_decision_micros: u32,
+        since_decision_micros: impl Into<Option<u32>>,
         present: &impl Fn() -> bool,
     ) {
         let (teller, held) = told;
@@ -605,6 +609,35 @@ impl DispatchCreditPass<'_> {
                 let sample = row.load.map_or(0, |_| row.load_sampled_at_micros);
                 since.counts_through(self.through(sample))
             })
+    }
+
+    /// [`Self::counts`] for a row that holds an estimate of its only rank's queue. The tokens that
+    /// the estimate and the sends both hold leave the cheaper of the two terms: `row`'s waiting
+    /// tokens, or the count.
+    #[cfg(feature = "in-process")]
+    pub(crate) fn reconciled(&self, row: &mut Candidate, terms: &Coefficients) -> DispatchCounts {
+        let sampled_at = row.load_sampled_at_micros;
+        let (waiting, sent) = (terms.waiting_uncached_tokens, terms.sent_tokens);
+        // A report older than the clock reads 0, which is no date to count from.
+        let counts_both = sampled_at > 0 && waiting > 0.0 && sent > 0.0;
+        let since = self.tally.get(&(row.id, row.dp_rank));
+        let (Some(load), Some(since)) = (&mut row.load, since.filter(|_| counts_both)) else {
+            return self.counts(row);
+        };
+        let observed_at = sampled_at + u64::from(load.lone_estimate_lead_ms) * 1_000;
+        let (mut counts, shared, _) = since.counts_reconciling_single(
+            self.through(sampled_at),
+            self.through(observed_at),
+            load.waiting_uncached_tokens.into(),
+            // A report delay dates a send that was counted ahead of its dispatch.
+            self.delay > 0,
+        );
+        if waiting < sent {
+            load.waiting_uncached_tokens -= shared as u32;
+        } else {
+            counts.tokens -= shared;
+        }
+        counts
     }
 
     /// Past the row's far bound the ended sends may stand under zero: the row then holds fewer

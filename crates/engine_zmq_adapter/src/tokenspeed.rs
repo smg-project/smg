@@ -414,6 +414,11 @@ pub(crate) fn translate_request_tokenspeed_for(
         ),
         None => (None, None, None),
     };
+    let (peer_holder, peer_expected_tokens) = req
+        .peer_prefix_hint
+        .filter(|hint| !hint.holder.is_empty())
+        .map(|hint| (hint.holder, hint.expected_tokens))
+        .unzip();
     let data_parallel_rank = match rendezvous_rank(
         bootstrap_room,
         req.data_parallel_rank,
@@ -530,6 +535,8 @@ pub(crate) fn translate_request_tokenspeed_for(
         bootstrap_host,
         bootstrap_port,
         bootstrap_room,
+        peer_holder,
+        peer_expected_tokens,
         data_parallel_rank,
         // Every other field keeps its neutral default (text requests do not
         // even emit the fields after `stream`; the engine fills them from
@@ -565,19 +572,21 @@ impl LogprobColumns {
 }
 
 /// Indices follow the ranks' declared order, not connection order: the decode receiver looks up KV
-/// on the prefill rank of the room's residue, so a mismatch is a silent transfer miss.
+/// on the prefill rank of the room's residue, so a mismatch is a silent transfer miss. Outputs
+/// arrive on one shared PULL socket without a ZMQ identity, so `batch.engine_index` is the only
+/// attribution (engine index for indexed peers, declared rank for opaque encoders).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RankIndices {
-    indices: Vec<u32>,
+    indices: Vec<Option<u32>>,
     rank_by_index: std::collections::HashMap<u32, u32>,
     decode: bool,
 }
 
 impl RankIndices {
-    fn from_indices(indices: Vec<u32>, decode: bool) -> Self {
+    fn from_slots(indices: Vec<Option<u32>>, decode: bool) -> Self {
         let mut rank_by_index = std::collections::HashMap::with_capacity(indices.len());
-        for (rank, &index) in indices.iter().enumerate() {
-            if let Ok(rank) = u32::try_from(rank) {
+        for (rank, slot) in indices.iter().enumerate() {
+            if let (Ok(rank), Some(index)) = (u32::try_from(rank), *slot) {
                 rank_by_index.insert(index, rank);
             }
         }
@@ -595,24 +604,33 @@ impl RankIndices {
             });
         let mut declared: Vec<(u32, u32)> = engines
             .iter()
-            .filter_map(|engine| {
-                Some((
-                    engine.ready_response.data_parallel_rank,
-                    engine.engine_id.engine_index()?,
-                ))
+            .map(|e| {
+                let r = e.ready_response.data_parallel_rank;
+                (r, e.engine_id.engine_index().unwrap_or(r))
             })
             .collect();
         declared.sort_unstable();
-        let permutation = declared.len() == engines.len()
-            && declared
-                .iter()
-                .enumerate()
-                .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
-        if permutation {
-            return Self::from_indices(
-                declared.into_iter().map(|(_, index)| index).collect(),
-                decode,
-            );
+        if declared
+            .iter()
+            .enumerate()
+            .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank))
+        {
+            let mut by_key: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+            for &(rank, key) in &declared {
+                by_key.entry(key).or_default().push(rank);
+            }
+            for (&wire_key, ranks) in by_key.iter().filter(|(_, r)| r.len() > 1) {
+                warn!(
+                    wire_key,
+                    ?ranks,
+                    "TokenSpeed peers share a wire load key; omitting rank loads"
+                );
+            }
+            let slots = declared
+                .into_iter()
+                .map(|(_, k)| (by_key[&k].len() == 1).then_some(k))
+                .collect();
+            return Self::from_slots(slots, decode);
         }
         let mut indices: Vec<u32> = engines
             .iter()
@@ -620,6 +638,10 @@ impl RankIndices {
             .collect();
         indices.sort_unstable();
         Self::from_indices(indices, decode)
+    }
+
+    fn from_indices(indices: Vec<u32>, decode: bool) -> Self {
+        Self::from_slots(indices.into_iter().map(Some).collect(), decode)
     }
 
     #[cfg(test)]
@@ -640,8 +662,12 @@ impl RankIndices {
         self.decode
     }
 
+    pub(crate) fn load_keys(&self) -> std::collections::HashSet<u32> {
+        self.rank_by_index.keys().copied().collect()
+    }
+
     pub(crate) fn index_of(&self, rank: u32) -> Option<u32> {
-        self.indices.get(usize::try_from(rank).ok()?).copied()
+        self.indices.get(usize::try_from(rank).ok()?).copied()?
     }
 
     pub(crate) fn rank_of_index(&self, index: u32) -> Option<u32> {
@@ -652,6 +678,7 @@ impl RankIndices {
 #[derive(Debug)]
 pub(crate) struct TokenSpeedHandshakes {
     pub(crate) can_tag_sessions: bool,
+    pub(crate) takes_peer_holder: bool,
     pub(crate) takes_generate: bool,
     pub(crate) ranks: RankIndices,
     pub(crate) encoders: Vec<EngineId>,
@@ -669,25 +696,59 @@ impl TokenSpeedHandshakes {
         };
         // A room minted for a rank must follow its declared rank even if the ZMQ identities are
         // numbered in a different order.
-        let encoders = if ranks.len() == engines.len() && engines.iter().all(takes_encode) {
+        let encoders = if ranks.len() == engines.len()
+            && engines
+                .iter()
+                .all(|e| takes_encode(e) && e.engine_id.engine_index().is_some())
+        {
             ranks
                 .indices
                 .iter()
+                .flatten()
                 .copied()
                 .map(EngineId::from_engine_index)
                 .collect()
         } else {
-            engines
+            let mut encoders: Vec<&ConnectedEngine> = engines
                 .iter()
                 .filter(|engine| takes_encode(engine))
+                .collect();
+            let mut by_rank = encoders.clone();
+            by_rank.sort_by_key(|engine| engine.ready_response.data_parallel_rank);
+            if by_rank
+                .iter()
+                .zip(0..)
+                .all(|(engine, rank)| engine.ready_response.data_parallel_rank == rank)
+            {
+                encoders = by_rank;
+            } else if encoders.len() > 1
+                && encoders
+                    .iter()
+                    .any(|engine| engine.engine_id.engine_index().is_none())
+            {
+                warn!(
+                    encoders = encoders.len(),
+                    "Encode rooms follow the order of the encoders' identities: their declared \
+                     ranks are not 0 to n-1, and an identity is not an engine index"
+                );
+            }
+            encoders
+                .into_iter()
                 .map(|engine| engine.engine_id.clone())
                 .collect()
         };
+        let every_engine = |declares: fn(&EngineCoreReadyResponse) -> bool| {
+            !engines.is_empty()
+                && engines
+                    .iter()
+                    .all(|engine| declares(&engine.ready_response))
+        };
         Self {
-            can_tag_sessions: !engines.is_empty()
-                && engines.iter().all(|engine| {
-                    TokenSpeedProtocol::supports_cache_session_id(&engine.ready_response)
-                }),
+            can_tag_sessions: every_engine(TokenSpeedProtocol::supports_cache_session_id),
+            // A decode engine reads from no peer, and a pair sends it a copy of the prefill's
+            // request, hint and all.
+            takes_peer_holder: !ranks.is_decode()
+                && every_engine(TokenSpeedProtocol::supports_peer_holder),
             takes_generate: engines
                 .iter()
                 .any(|engine| engine.ready_response.takes_generate()),
@@ -857,8 +918,8 @@ pub(crate) fn translate_tokenspeed_multimodal(
             if grid_tensors == GridTensors::Positions && model_specific_data.contains_key(key) {
                 return Err(format!(
                     "multimodal item carries {key:?}: MRoPE position tensors of this model are \
-                     not derivable over the TokenSpeed ZMQ wire (the Qwen3.5 lineage's and \
-                     Qwen3-Omni's are); use the gRPC transport for this model"
+                     not derivable over the TokenSpeed ZMQ wire (the Qwen3.5 lineage's, \
+                     Qwen3-Omni's and GLM-5.4's are); use the gRPC transport for this model"
                 ));
             }
         }
@@ -1277,6 +1338,52 @@ pub(crate) mod tests {
             serde_json::json!([{"session_ids":["child"],"ended":false}])
         );
         read_add(&input.recv_frames().await.unwrap(), "r2", "parent");
+    }
+
+    #[tokio::test]
+    async fn a_peer_hint_reaches_only_an_engine_that_declares_its_fields() {
+        use crate::test_support::connected_pair_declaring;
+
+        let mut peer_ready = cache_ready();
+        let fields = peer_ready
+            .positional_layouts
+            .get_mut("TokenizedGenerateReqInput")
+            .unwrap();
+        fields.extend(
+            "cache_group_id shared_prefix_tokens peer_holder peer_expected_tokens"
+                .split_whitespace()
+                .map(str::to_owned),
+        );
+        let hinted = |holder: &str| tokenspeed_proto::GenerateRequest {
+            peer_prefix_hint: Some(tokenspeed_proto::PeerPrefixHint {
+                holder: holder.into(),
+                expected_tokens: 4096,
+            }),
+            ..ts_tokenized_req(Default::default())
+        };
+        let decode_ready = EngineCoreReadyResponse {
+            disaggregation_mode: Some("decode".into()),
+            ..peer_ready.clone()
+        };
+        for (ready, holder, arity) in [
+            (peer_ready.clone(), "10.0.0.2:7100", 30),
+            (peer_ready, "", 11),
+            (decode_ready, "10.0.0.2:7100", 11),
+            (cache_ready(), "10.0.0.2:7100", 11),
+            (default_ready_response(), "10.0.0.2:7100", 11),
+        ] {
+            let (client, engine, _dir) =
+                connected_pair_declaring(RuntimeType::TokenSpeed, ready).await;
+            let (mut input, _output) = engine.split();
+            let _stream = client.generate_tokenspeed(hinted(holder)).await.unwrap();
+            let frames = input.recv_frames().await.unwrap();
+            let add = engine_zmq_client::codec::decode_value(&frames[1]).unwrap();
+            assert_eq!(add.as_array().map(Vec::len), Some(arity), "{holder:?}");
+            if arity == 30 {
+                assert_eq!(add[28].as_str(), Some(holder));
+                assert_eq!(add[29].as_u64(), Some(4096));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2112,6 +2219,211 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn encoders_with_opaque_identities_follow_their_declared_ranks() {
+        use engine_zmq_client::EngineId;
+
+        let a = || EngineId::from(b"enc-a");
+        let b = || EngineId::from(b"enc-b");
+        let c = || EngineId::from(b"enc-c");
+        let indexed = EngineId::from_engine_index;
+        let encoders_of = |peers: Vec<(EngineId, u32)>, generates: Option<u32>| {
+            let engine = |engine_id, rank, kind: &str| {
+                let mut ready_response = default_ready_response();
+                ready_response.data_parallel_rank = rank;
+                ready_response.request_types = vec![kind.to_string()];
+                ConnectedEngine {
+                    engine_id,
+                    ready_response,
+                }
+            };
+            let engines: Vec<_> = peers
+                .into_iter()
+                .map(|(id, rank)| engine(id, rank, REQUEST_KIND_ENCODE))
+                .chain(generates.map(|rank| engine(indexed(9), rank, "add")))
+                .collect();
+            TokenSpeedHandshakes::declared(&engines).encoders
+        };
+        assert_eq!(encoders_of(vec![(a(), 1), (b(), 0)], None), [b(), a()]);
+        assert_eq!(
+            encoders_of(vec![(a(), 1), (b(), 2), (c(), 0)], None),
+            [c(), a(), b()],
+            "a rotation, not a swap"
+        );
+        assert_eq!(
+            encoders_of(vec![(indexed(4), 1), (b(), 0)], None),
+            [b(), indexed(4)],
+            "one opaque identity among indexed ones"
+        );
+        assert_eq!(
+            encoders_of(vec![(indexed(4), 1), (indexed(5), 0)], Some(2)),
+            [indexed(5), indexed(4)],
+            "beside an engine that takes no encode"
+        );
+        for ranks in [[0, 0], [1, 1], [2, 0], [2, 1]] {
+            assert_eq!(
+                encoders_of(vec![(a(), ranks[0]), (b(), ranks[1])], None),
+                [a(), b()],
+                "{ranks:?} are not the ranks of two encoders: the order of the identities"
+            );
+        }
+    }
+
+    #[test]
+    fn rank_indices_and_loads_follow_declared_ranks_with_opaque_identities() {
+        use engine_zmq_client::EngineId;
+        use openai_protocol::worker::SchedulerLoadSnapshot;
+
+        let peer = |engine_id: EngineId, rank: u32| {
+            let mut ready_response = default_ready_response();
+            ready_response.data_parallel_rank = rank;
+            ready_response.request_types = vec![REQUEST_KIND_ENCODE.to_string()];
+            ConnectedEngine {
+                engine_id,
+                ready_response,
+            }
+        };
+        let load_of = |index: u32| {
+            Some(ObservedRankLoad {
+                snapshot: SchedulerLoadSnapshot {
+                    dp_rank: i32::try_from(index).unwrap(),
+                    num_running_reqs: i32::try_from(index).unwrap() * 10 + 1,
+                    ..Default::default()
+                },
+                waiting_uncached_tokens: None,
+            })
+        };
+        let running = |ranks: &RankIndices| -> Vec<(i32, i32)> {
+            loads_by_rank(ranks, load_of)
+                .into_iter()
+                .map(|row| (row.snapshot.dp_rank, row.snapshot.num_running_reqs))
+                .collect()
+        };
+
+        let mixed = TokenSpeedHandshakes::declared(&[
+            peer(EngineId::from_engine_index(4), 1),
+            peer(EngineId::from(b"enc-b"), 0),
+        ]);
+        assert_eq!(
+            mixed.encoders,
+            [EngineId::from(b"enc-b"), EngineId::from_engine_index(4)],
+            "mixed group encoder order"
+        );
+        assert_eq!(
+            (
+                mixed.ranks.len(),
+                mixed.ranks.index_of(0),
+                mixed.ranks.index_of(1),
+                mixed.ranks.rank_of_index(0),
+                mixed.ranks.rank_of_index(4),
+            ),
+            (2, Some(0), Some(4), Some(0), Some(1)),
+            "mixed group rank mapping"
+        );
+        assert_eq!(
+            running(&mixed.ranks),
+            vec![(0, 1), (1, 41)],
+            "mixed group rank loads"
+        );
+
+        let opaque = TokenSpeedHandshakes::declared(&[
+            peer(EngineId::from(b"enc-a"), 1),
+            peer(EngineId::from(b"enc-b"), 0),
+        ]);
+        assert_eq!(
+            opaque.encoders,
+            [EngineId::from(b"enc-b"), EngineId::from(b"enc-a")],
+            "all-opaque group encoder order"
+        );
+        assert_eq!(
+            (
+                opaque.ranks.len(),
+                opaque.ranks.index_of(0),
+                opaque.ranks.index_of(1),
+            ),
+            (2, Some(0), Some(1)),
+            "all-opaque group rank mapping"
+        );
+        assert_eq!(
+            running(&opaque.ranks),
+            vec![(0, 1), (1, 11)],
+            "all-opaque group rank loads"
+        );
+
+        // Colliding wire key: indexed(0) at rank 1 and opaque enc-b at rank 0 both map to 0.
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let colliding = {
+            use std::fmt::Write as _;
+
+            use tracing::{
+                field::{Field, Visit},
+                span, Event, Metadata, Subscriber,
+            };
+
+            struct Capture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+            struct Fields(String);
+            impl Visit for Fields {
+                fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                    write!(self.0, " {}={value:?}", field.name()).unwrap();
+                }
+            }
+            impl Subscriber for Capture {
+                fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                    metadata.target() == "engine_zmq_adapter::tokenspeed"
+                }
+                fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                    span::Id::from_u64(1)
+                }
+                fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+                fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+                fn event(&self, event: &Event<'_>) {
+                    let mut fields = Fields(String::new());
+                    event.record(&mut fields);
+                    self.0.lock().unwrap().push(fields.0);
+                }
+                fn enter(&self, _: &span::Id) {}
+                fn exit(&self, _: &span::Id) {}
+            }
+
+            // Keep a second live dispatcher so tracing-core cannot cache the warn!
+            // callsite as disabled on another parallel test thread.
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+            tracing::subscriber::with_default(Capture(std::sync::Arc::clone(&events)), || {
+                RankIndices::of(&[
+                    peer(EngineId::from_engine_index(0), 1),
+                    peer(EngineId::from(b"enc-b"), 0),
+                ])
+            })
+        };
+        assert_eq!(
+            (
+                colliding.len(),
+                colliding.index_of(0),
+                colliding.index_of(1),
+                colliding.rank_of_index(0),
+            ),
+            (2, None, None, None)
+        );
+        assert!(running(&colliding).is_empty());
+        let logged = events.lock().unwrap();
+        assert_eq!(
+            logged.len(),
+            1,
+            "expected one collision warning: {logged:?}"
+        );
+        assert!(
+            logged[0].contains("wire_key=0") && logged[0].contains("ranks=[0, 1]"),
+            "warning must name shared wire key and colliding ranks: {:?}",
+            logged[0]
+        );
+
+        let invalid = RankIndices::of(&[
+            peer(EngineId::from(b"enc-a"), 0),
+            peer(EngineId::from(b"enc-b"), 0),
+        ]);
+        assert_eq!(invalid.len(), 0, "non-permutation opaque group");
+    }
+
+    #[test]
     fn tokenspeed_attaches_each_items_encode_rendezvous() {
         let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
         req.tokenized.as_mut().unwrap().input_ids = vec![10, 20, 30, 40, 50, 60];
@@ -2650,6 +2962,36 @@ pub(crate) mod tests {
             GridTensors::declared(&omni),
             GridTensors::Unavailable(RuleFamily::Qwen3Omni)
         );
+        let mut glm = default_ready_response();
+        glm.architectures = vec!["GlmLoopForConditionalGeneration".to_string()];
+        assert_eq!(
+            GridTensors::declared(&glm),
+            GridTensors::Unavailable(RuleFamily::GlmLoop)
+        );
+        glm.spatial_merge_size = Some(QWEN35.spatial_merge_size);
+        glm.image_token_id = Some(QWEN35.image_token_id);
+        let glm_rule = GridTensors::declared(&glm);
+        assert_eq!(
+            glm_rule,
+            GridTensors::Computed(PositionRule::Qwen35(MropeLayout {
+                video_token_id: QWEN35.image_token_id,
+                ..QWEN35
+            }))
+        );
+        let mut video = qwen35_grid_item(&[[1, 4, 4]], 1, 4);
+        video.modality = common::Modality::Video as i32;
+        let grid = video
+            .model_specific_tensors
+            .remove("image_grid_thw")
+            .unwrap();
+        video
+            .model_specific_tensors
+            .insert("video_grid_thw".to_string(), grid);
+        let id = QWEN35.image_token_id;
+        let mut req = ts_tokenized_req(tokenspeed_proto::SamplingParams::default());
+        req.tokenized.as_mut().unwrap().input_ids = vec![1, id, id, id, id, 2];
+        req.mm_inputs = Some(tokenspeed_proto::MultimodalInputs { items: vec![video] });
+        assert!(translate_for(req, glm_rule).is_ok());
     }
 
     #[test]

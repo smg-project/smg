@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 
 use super::{check_header_outside, At};
+#[cfg(feature = "controller")]
+use crate::document::spec::PolicySpec;
 use crate::document::spec::{
     Admission, AdmissionMode, AdmissionRateLimit, FilterSpec, ProfileSpec, RefusalSpec, SpecError,
 };
@@ -50,8 +52,7 @@ pub(super) fn check_refusal(refusal: &RefusalSpec, at: &At) -> Result<(), SpecEr
         if RefusalSpec::KEPT_HEADERS.contains(&name.as_str()) {
             return Err(at.bad("headers", name, KEPT_HEADER));
         }
-        let printable = text.bytes().all(|byte| (b' '..=b'~').contains(&byte));
-        if !printable || text.starts_with(' ') || text.ends_with(' ') {
+        if !RefusalSpec::is_header_value(text) {
             let path = format!("{}.headers.{name}", at.0);
             let value = format!("{text:?}");
             return Err(SpecError::BadField {
@@ -151,4 +152,38 @@ pub(super) fn check_capacity_refusals(profile: &ProfileSpec, at: &At) -> Result<
 pub(super) fn capacity_written_at(profile: &ProfileSpec, name: &str) -> Option<String> {
     let (i, _) = capacity_refusals(profile).next()?;
     Some(format!("profiles.{name}.filter[{i}].has-capacity.refusal"))
+}
+
+#[cfg(feature = "controller")]
+impl PolicySpec {
+    pub(crate) fn check_gateway_refusal_headers(&self) -> Result<(), SpecError> {
+        const WHY: &str = "a header a refusal may set (the gateway reserves this name)";
+        fn hit(r: &RefusalSpec) -> Option<&String> {
+            r.headers
+                .keys()
+                .find(|k| RefusalSpec::is_gateway_reserved(k))
+        }
+        let bad = |s, v: &String| Err(At::new(s).bad("headers", v, WHY));
+        for (n, a) in &self.admissions {
+            if self.names_admission(n) {
+                for (i, l) in a.rate_limits.iter().enumerate() {
+                    if let Some(v) = hit(&l.refusal) {
+                        return bad(format!("admissions.{n}.rate_limits[{i}].refusal"), v);
+                    }
+                }
+                if let Some(v) = a.scheduler.as_ref().and_then(|s| hit(&s.refusal)) {
+                    return bad(format!("admissions.{n}.scheduler.refusal"), v);
+                }
+            }
+        }
+        let reached = self.reached_profiles();
+        for (n, p) in self.profiles.iter().filter(|(n, _)| reached(n)) {
+            for (i, r) in capacity_refusals(p) {
+                if let Some(v) = hit(r) {
+                    return bad(format!("profiles.{n}.filter[{i}].has-capacity.refusal"), v);
+                }
+            }
+        }
+        Ok(())
+    }
 }

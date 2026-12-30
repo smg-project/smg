@@ -8,14 +8,16 @@ profiles:
   default:
     score: [least-load]
     pick: best
+    # Keep the send counted through the five-second prefill, even if a load
+    # report arrives before the worker counts the stream as running.
+    sent_report_delay_ms: 10000
 admissions:
   gate:
     load_limits:
       single:
         - limit: 1
-          metrics: [{ name: load.running }, { name: sent.requests }]
+          metrics: [{ name: sent.requests }]
     scheduler:
-      mode: enforce
       retry_after_s: { min: 1, max: 5 }
       queues:
         - priority: 0

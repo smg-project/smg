@@ -19,7 +19,7 @@ use symphony::grammar::GrammarStart;
 
 use crate::{
     endpoints::models::ServedModels,
-    policies::hash_ring::HashRing,
+    engine_host::hash_ring::HashRing,
     routers::{
         common::{
             pair_index::{PdPairIndex, PdWire},
@@ -48,7 +48,6 @@ pub(crate) struct ModelLabels {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BodyFacts {
-    pub(crate) aliased: bool,
     pub(crate) mutates: bool,
 }
 
@@ -77,6 +76,9 @@ pub struct ModelWorkerSnapshot {
     encode_rules: [RuleCell; 4],
     hash_ring: OnceLock<Arc<HashRing>>,
     body_facts: OnceLock<Option<BodyFacts>>,
+    /// Whether the registry published this fleet with an active model alias; `false` on per-model
+    /// generations.
+    aliased: bool,
     /// Published model entries for fleet generations; `None` on per-model generations.
     served_models: Option<Arc<ServedModels>>,
 }
@@ -98,6 +100,7 @@ impl ModelWorkerSnapshot {
             encode_rules: std::array::from_fn(|_| RuleCell::new()),
             hash_ring: OnceLock::new(),
             body_facts: OnceLock::new(),
+            aliased: false,
             served_models: None,
         }
     }
@@ -154,6 +157,10 @@ impl ModelWorkerSnapshot {
         *self
             .body_facts
             .get_or_init(|| read(self.pool(RoutingPool::HttpRegular)))
+    }
+
+    pub(crate) fn aliased(&self) -> bool {
+        self.aliased
     }
 
     /// Filled once a generation for each `(hinted, detailed)` by its first caller, so `offer`
@@ -296,8 +303,11 @@ impl Generation for ModelWorkerSnapshot {
         members: &Arc<[Arc<dyn Worker>]>,
         aliases: impl FnOnce() -> Vec<PublishedModelAlias>,
     ) -> Option<Self> {
-        let mut fleet = Self::new(Arc::clone(members));
-        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases())));
+        let mut fleet =
+            Self::from_routing(Arc::new(RoutingSnapshot::of_fleet(Arc::clone(members))));
+        let aliases = aliases();
+        fleet.aliased = !aliases.is_empty();
+        fleet.served_models = Some(Arc::new(ServedModels::of(members, &aliases)));
         Some(fleet)
     }
 
@@ -307,6 +317,7 @@ impl Generation for ModelWorkerSnapshot {
 
     fn again_fleet(&self, _aliases: impl FnOnce() -> Vec<PublishedModelAlias>) -> Option<Self> {
         let mut fleet = self.again();
+        fleet.aliased = self.aliased;
         fleet.served_models.clone_from(&self.served_models);
         Some(fleet)
     }

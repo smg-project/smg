@@ -665,6 +665,7 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
         fn needs(&self) -> Needs {
             Needs {
                 text: self.0 == 3,
+                prompt_size: matches!(self.0, 11 | 12),
                 ..Needs::default()
             }
         }
@@ -719,7 +720,7 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
     let mut own = StageRegistry::builtin();
     let added = own.scorer_with("says", move |build| {
         let said = scorer.load(Relaxed);
-        if said != 10 {
+        if !matches!(said, 10 | 12) {
             let _count = build.dispatch_credit();
         }
         Ok(Box::new(Says(said)))
@@ -775,6 +776,52 @@ fn a_profile_whose_factory_builds_a_stage_that_says_otherwise_is_built_new() {
         refused.to_string(),
         r#"profiles.p.filter[0].guest: filter registered as "guest" answers the name "healthy""#
     );
+
+    let shared_credit_doc = doc(
+        r#"{"apiVersion":"smg.policy/v1","plans":{"pd-pair":{"pairing":"lenient","decode":"with-prefill"}},"profiles":{"p":{"filter":["guest"],"score":["says",{"least-cost":{"terms":{"sent.requests":1.0}}}],"pick":"best"},"q":{"score":["least-load"],"pick":"best"}},"bindings":[{"match":{"model":"*"},"plan":"pd-pair","profile":{"prefill":"p","decode":"q"}}]}"#,
+    );
+    let validate_shared = || AppliedSpec::validate_in(&shared_credit_doc, &own, &[]);
+    for (from, to, from_sizes, to_sizes, what) in [
+        (
+            11,
+            12,
+            true,
+            false,
+            "drops dispatch_credit beside sent.requests",
+        ),
+        (
+            12,
+            11,
+            false,
+            true,
+            "gains dispatch_credit beside sent.requests",
+        ),
+    ] {
+        says.store(from, Relaxed);
+        let standing = validate_shared().expect("a valid document");
+        assert_eq!(
+            standing.engine().sizes_prefill_sends(),
+            from_sizes,
+            "{what}: standing"
+        );
+        says.store(to, Relaxed);
+        let mut next = validate_shared().expect("a valid document");
+        assert_eq!(
+            next.engine().sizes_prefill_sends(),
+            to_sizes,
+            "{what}: incoming"
+        );
+        next.keep_from(&standing);
+        assert_eq!(kept(&next, &standing), beside, "{what}: `p` rebuilt anew");
+        assert_eq!(
+            next.engine().sizes_prefill_sends(),
+            to_sizes,
+            "{what}: after keep"
+        );
+        let mut third = validate_shared().expect("a valid document");
+        third.keep_from(&next);
+        assert_eq!(kept(&third, &next), all, "{what}: unchanged rebuild kept");
+    }
 }
 
 /// Reload rebuilds a profile when its factory changes `match_threshold` for unchanged profile text.

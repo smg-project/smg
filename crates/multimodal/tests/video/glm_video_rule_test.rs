@@ -140,6 +140,7 @@ fn clip_through_the_family(
             source_fps: fps,
             frame_indices: picks.to_vec(),
         }),
+        ..MediaItemInfo::default()
     }];
     let replacement = spec
         .prompt_replacements_with_media(&metadata, &output, Modality::Video, &media, &config)

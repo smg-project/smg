@@ -18,7 +18,7 @@ pub(super) fn admitting(mut document: PolicySpec, written: Value) -> &'static In
     document.generation = 1;
     document.admissions.insert("batch".to_owned(), admission);
     document.bindings[0].admission = Some("batch".to_owned());
-    let catalog = StageRegistry::builtin().holding_labels();
+    let catalog = StageRegistry::builtin().holding_labels().holding_requests();
     let applied = AppliedSpec::validate_in(&document, &catalog, &[]);
     hosted(InProcess::new(applied.expect("the document validates")))
 }
@@ -39,8 +39,8 @@ pub(super) fn counted(engine: &InProcess) -> (u64, u64) {
         if row.admission == "batch" && row.band == Some(-100) {
             match row.result {
                 AdmissionResult::Passed => counts.0 = row.count,
-                AdmissionResult::WouldHold => counts.1 = row.count,
-                AdmissionResult::Held
+                AdmissionResult::Held => counts.1 = row.count,
+                AdmissionResult::WouldHold
                 | AdmissionResult::Full
                 | AdmissionResult::Closed
                 | AdmissionResult::BandFull => {}
@@ -77,22 +77,22 @@ fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
             encode,
             ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
         };
-        engine.place(&request).expect("a placement")
+        engine.place(&request)
     };
     let sent = |priority: i32, encode: Option<EncodeItems<'static>>| {
-        let mut placement = place(priority, encode);
+        let mut placement = place(priority, encode).expect("a placement");
         placement.sent(Side::Prefill);
         placement.sent(Side::Decode);
         placement
     };
 
-    let mut first = place(-100, Some(item));
+    let mut first = place(-100, Some(item)).expect("a placement");
     assert_eq!(first.encoders.workers().len(), 1, "the item's encoder");
     assert_eq!(counted(engine), (1, 0));
     assert_eq!(
         load_limits_of(engine),
-        [(0.0, 2.0), (1.0, 4.0)],
-        "the decode at its issue, and no prefill ahead of its send"
+        [(1.0, 2.0), (1.0, 4.0)],
+        "both sides booked at issue"
     );
     first.sent(Side::Prefill);
     first.sent(Side::Decode);
@@ -105,9 +105,9 @@ fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
     assert_eq!(counted(engine), (2, 0), "one answer a request");
     assert_eq!(load_limits_of(engine), [(2.0, 2.0), (2.0, 4.0)]);
 
-    let third = sent(-100, Some(item));
+    assert!(matches!(place(-100, Some(item)), Err(Unplaced::Held(_))));
     assert_eq!(counted(engine), (2, 1), "the prefills' load limit is full");
-    assert_eq!(load_limits_of(engine), [(3.0, 2.0), (3.0, 4.0)]);
+    assert_eq!(load_limits_of(engine), [(2.0, 2.0), (2.0, 4.0)]);
     let other = sent(0, Some(item));
     assert_eq!(
         counted(engine),
@@ -115,11 +115,10 @@ fn an_encode_request_is_judged_once_over_the_pools_of_its_pair() {
         "a band the admission does not hold"
     );
 
-    let bare = sent(-100, None);
-    assert!(bare.encoders.workers().is_empty(), "no item: no encoder");
+    assert!(matches!(place(-100, None), Err(Unplaced::Held(_))));
     assert_eq!(counted(engine), (2, 2), "judged on the pair's road");
-    assert_eq!(load_limits_of(engine), [(5.0, 2.0), (5.0, 4.0)]);
-    drop((first, second, third, other, bare));
+    assert_eq!(load_limits_of(engine), [(3.0, 2.0), (3.0, 4.0)]);
+    drop((first, second, other));
 }
 
 #[test]
@@ -137,14 +136,17 @@ fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels()
         keys: &KEYS,
         ..EncodeItems::default()
     };
-    let sent = || {
+    let try_place = || {
         let lists = three.lists((&[PLAIN; 1], &[1; 3]));
         let request = PlaceRequest {
             priority: -100,
             encode: Some(item),
             ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
         };
-        let mut placement = engine.place(&request).expect("a placement");
+        engine.place(&request)
+    };
+    let sent = || {
+        let mut placement = try_place().expect("a placement");
         placement.sent(Side::Prefill);
         placement.sent(Side::Decode);
         let (prefill, decode, encoders) = three.places(&placement);
@@ -162,14 +164,13 @@ fn a_labelled_epd_bindings_load_limits_count_the_workers_that_carry_its_labels()
     );
     let second = sent();
     assert_eq!(counted(engine), (2, 0));
-    let third = sent();
+    assert!(matches!(try_place(), Err(Unplaced::Held(_))));
     assert_eq!(
         counted(engine),
         (2, 1),
         "full over the workers that carry it"
     );
-    assert_eq!(load_limits_of(engine), [(3.0, 2.0), (3.0, 2.0)]);
-    drop((first, second, third));
+    drop((first, second));
 }
 
 #[test]
@@ -284,25 +285,33 @@ fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
             encode,
             ..PlaceRequest::of(MODEL, WorkerLists::Encode(lists))
         };
-        engine.place(&request).expect("a placement")
+        engine.place(&request)
     };
 
-    let mut with_item: Vec<_> = (0..2).map(|_| place(Some(item))).collect();
+    let mut with_item: Vec<_> = (0..2)
+        .map(|_| place(Some(item)).expect("a placement"))
+        .collect();
     assert_eq!(counted(engine), (2, 0));
     assert_eq!(
         load_limits_of(engine),
         [(2.0, 4.0)],
         "two parts stand booked"
     );
-    let third = place(Some(item));
+    let Err(Unplaced::Held(third)) = place(Some(item)) else {
+        panic!("third must hold");
+    };
     assert_eq!(counted(engine), (2, 1), "no room behind the kept bookings");
-    let late = place(None);
+    let Err(Unplaced::Held(late)) = place(None) else {
+        panic!("late must hold");
+    };
     assert_eq!(
         counted(engine),
         (2, 2),
         "three lists with no item are judged against that room too"
     );
     assert_eq!(load_limits_of(engine), [(2.0, 4.0)], "neither books a part");
+    engine.give_up(third, ReleaseReason::ClientGone);
+    engine.give_up(late, ReleaseReason::ClientGone);
 
     drop(with_item.pop());
     assert_eq!(
@@ -310,12 +319,12 @@ fn at_a_share_under_one_an_encode_request_books_as_its_pair_does() {
         [(1.0, 4.0)],
         "the given-up part ended"
     );
-    let bare = place(None);
+    let bare = place(None).expect("a placement");
     assert_eq!(counted(engine), (3, 2));
     assert_eq!(
         load_limits_of(engine),
         [(2.0, 4.0)],
         "its part stands booked"
     );
-    drop((with_item, bare, third, late));
+    drop((with_item, bare));
 }

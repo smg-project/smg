@@ -8,11 +8,14 @@ keeps one GitHub issue per active check under the ``ci-node-health`` label. Slac
 the GitHub Slack app subscribed to that label, so the only notifications are
 "issue opened" and "issue closed".
 
-Runs on the in-cluster CPU runner set, which reaches Prometheus over
-its ClusterIP without auth. Needs no kubeconfig and no secret beyond GITHUB_TOKEN.
+The GitHub queue and runner-status scope runs on a GitHub-hosted runner so it
+keeps alerting during self-hosted runner outages; the Prometheus scope runs on
+the in-cluster CPU runner set to reach Prometheus over its ClusterIP without
+auth. Needs no kubeconfig and no secret beyond GITHUB_TOKEN.
 
 Usage:
-    ci_node_health.py [--dry-run] [--prom-url URL] [--repo OWNER/NAME]
+    ci_node_health.py [--dry-run] [--scope {all,github-and-runners,prometheus}]
+                      [--prom-url URL] [--repo OWNER/NAME]
 
 Environment:
     GITHUB_TOKEN         required to write issues (reads work without it)
@@ -48,6 +51,8 @@ REPOSITORY_RUNNER_POOLS = (*REPOSITORY_H100_LABELS, "k8s-runner-cpu", "k8s-runne
 ORGANIZATION_RUNNER_POOLS = (*ORGANIZATION_H100_LABELS, "smg-org-ci-cpu", "smg-org-review")
 RUNNER_POOLS = (*REPOSITORY_RUNNER_POOLS, *ORGANIZATION_RUNNER_POOLS)
 RUNNER_FAILURE_CHECKS = {"runner_failed", "runner_monitor_blind"}
+GITHUB_CHECK_KEYS: frozenset[str] = frozenset({"runner_starved", "queue_wait", "stale_queued_runs"})
+SCOPES = ("all", "github-and-runners", "prometheus")
 CLOSE_AFTER = timedelta(minutes=90)
 COMMENT_EVERY = timedelta(hours=24)
 EVENT_REOPEN_GRACE = timedelta(hours=1)  # the gpu_xid lookback window
@@ -341,6 +346,7 @@ PROM_CHECKS: tuple[PromCheck, ...] = (
 
 
 PROM_CHECK_KEYS: frozenset[str] = frozenset(pc.check.key for pc in PROM_CHECKS)
+PROM_SCOPE_CHECK_KEYS: frozenset[str] = PROM_CHECK_KEYS | {"monitor_blind", "node_discovery_gap"}
 
 
 def h100_nodes(prom: Prom) -> set[str]:
@@ -389,7 +395,7 @@ def runner_failure_findings(snapshot: str, now: datetime) -> tuple[list[Finding]
             raise ValueError("snapshot must be an object")
         if data.get("error"):
             raise ValueError(str(data["error"])[:200])
-        # Snapshots run in collection order (workflow concurrency group), so age is the only check.
+        # Snapshots run in collection order (job concurrency group), so age is the only check.
         checked_at = datetime.fromisoformat(data["checked_at"])
         if checked_at.tzinfo is None or not -timedelta(minutes=5) <= now - checked_at <= timedelta(
             hours=2
@@ -1041,37 +1047,50 @@ def _p95(values: list[float]) -> float:
 
 
 def render_summary(
-    rows: list[dict], stats: QueueStats, findings: list[Finding], now: datetime
+    rows: list[dict] | None,
+    stats: QueueStats | None,
+    findings: list[Finding],
+    now: datetime,
+    *,
+    scope: str = "all",
 ) -> str:
     """Markdown for the job summary: fleet table, queue numbers, active findings."""
-    lines = [
-        f"## H100 CI node health · {_fmt(now)}",
-        "",
-        "| Node | Ready | Cordoned | GPUs | NPD true | NPD unknown | root | /raid | "
-        "runner pods | XID 24h | OOM 24h |",
-        "|---|---|---|---|---|---|---|---|---|---|---|",
-    ]
-    for r in rows:
-        lines.append(
-            f"| {r['node']} | {'yes' if r['ready'] else 'NO'} | {'yes' if r['cordoned'] else '-'} | "
-            f"{_cell(r['gpus'])} | {_cell(r['npd_true'])} | {_cell(r['npd_unknown'])} | "
-            f"{_pct(r['root_pct'])} | {_pct(r['raid_pct'])} | {_cell(r['runner_pods'])} | "
-            f"{_cell(r['xid_24h'])} | {_cell(r['oom_24h'])} |"
-        )
-    lines.append("")
-    if stats.waits_min:
-        lines.append(
-            f"Runner queue wait, last 2h ({len(stats.waits_min)} H100 jobs): "
-            f"p50 {statistics.median(stats.waits_min):.0f} min, "
-            f"p95 {_p95(stats.waits_min):.0f} min. Queued now: {stats.queued_h100}."
-        )
-    else:
-        lines.append(f"No H100 jobs started in the last 2h. Queued now: {stats.queued_h100}.")
-    lines.append(
-        f"Wait statistics from {stats.sampled_runs} recent runs (cap {MAX_RECENT_RUNS}); "
-        f"{stats.active_runs} queued or in-progress runs scanned for starvation."
+    heading = (
+        f"## H100 CI node health ({scope}) · {_fmt(now)}"
+        if scope != "all"
+        else f"## H100 CI node health · {_fmt(now)}"
     )
-    lines.append("")
+    lines = [heading, ""]
+    if rows is not None:
+        lines.extend(
+            [
+                "| Node | Ready | Cordoned | GPUs | NPD true | NPD unknown | root | /raid | "
+                "runner pods | XID 24h | OOM 24h |",
+                "|---|---|---|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for r in rows:
+            lines.append(
+                f"| {r['node']} | {'yes' if r['ready'] else 'NO'} | {'yes' if r['cordoned'] else '-'} | "
+                f"{_cell(r['gpus'])} | {_cell(r['npd_true'])} | {_cell(r['npd_unknown'])} | "
+                f"{_pct(r['root_pct'])} | {_pct(r['raid_pct'])} | {_cell(r['runner_pods'])} | "
+                f"{_cell(r['xid_24h'])} | {_cell(r['oom_24h'])} |"
+            )
+        lines.append("")
+    if stats is not None:
+        if stats.waits_min:
+            lines.append(
+                f"Runner queue wait, last 2h ({len(stats.waits_min)} H100 jobs): "
+                f"p50 {statistics.median(stats.waits_min):.0f} min, "
+                f"p95 {_p95(stats.waits_min):.0f} min. Queued now: {stats.queued_h100}."
+            )
+        else:
+            lines.append(f"No H100 jobs started in the last 2h. Queued now: {stats.queued_h100}.")
+        lines.append(
+            f"Wait statistics from {stats.sampled_runs} recent runs (cap {MAX_RECENT_RUNS}); "
+            f"{stats.active_runs} queued or in-progress runs scanned for starvation."
+        )
+        lines.append("")
     if findings:
         lines.append("### Active findings")
         for f in sorted(findings, key=lambda f: (f.check.severity, f.check.key, f.scope)):
@@ -1107,52 +1126,72 @@ def _write_summary(text: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run every check once and reconcile issues. Exit 1 on Prometheus/gap/runner errors, 2 on GitHub errors."""
+    """Run checks for the selected scope and reconcile issues.
+
+    Exit 1 on Prometheus/gap/runner errors, 2 on GitHub errors.
+    """
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--dry-run", action="store_true", help="print issue ops, write nothing")
+    parser.add_argument(
+        "--scope",
+        choices=SCOPES,
+        default="all",
+        help="checks to evaluate: all, github-and-runners, or prometheus (default: all)",
+    )
     parser.add_argument("--prom-url", default=os.environ.get("PROM_URL", DEFAULT_PROM_URL))
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY"))
     args = parser.parse_args(argv)
     if not args.repo:
         parser.error("--repo or GITHUB_REPOSITORY is required")
 
+    run_prom = args.scope in ("all", "prometheus")
+    run_github = args.scope in ("all", "github-and-runners")
+    run_runners = args.scope in ("all", "github-and-runners")
+
     now = datetime.now(UTC)
     run_url = _run_url()
-    prom = Prom(args.prom_url)
     gh = GitHub(args.repo, os.environ.get("GITHUB_TOKEN"))
 
     findings: list[Finding] = []
-    rows: list[dict] = []
-    evaluated = set(CHECKS) - RUNNER_FAILURE_CHECKS
-    runner_findings, runner_evaluated = runner_failure_findings(
-        os.environ.get("RUNNER_FAILURES_JSON", ""), now
-    )
-    findings.extend(runner_findings)
-    evaluated |= runner_evaluated
-    runner_ok = not any(f.check.key == "runner_monitor_blind" for f in runner_findings)
+    rows: list[dict] | None = [] if run_prom else None
+    evaluated: set[str] = set()
+    runner_ok = True
+    if run_runners:
+        runner_findings, runner_evaluated = runner_failure_findings(
+            os.environ.get("RUNNER_FAILURES_JSON", ""), now
+        )
+        findings.extend(runner_findings)
+        evaluated |= runner_evaluated
+        runner_ok = not any(f.check.key == "runner_monitor_blind" for f in runner_findings)
 
     discovered_nodes: set[str] | None = None
     raw_prom: list[tuple[PromCheck, list[dict]]] = []
     raw_fleet: dict[str, list[dict]] | None = None
     prom_ok = True
-    try:
-        discovered_nodes = h100_nodes(prom)
-        raw_prom = _query_prom_samples(prom)
+    if run_prom:
+        prom = Prom(args.prom_url)
+        evaluated |= PROM_SCOPE_CHECK_KEYS
         try:
-            raw_fleet = _query_fleet_samples(prom)
+            discovered_nodes = h100_nodes(prom)
+            raw_prom = _query_prom_samples(prom)
+            try:
+                raw_fleet = _query_fleet_samples(prom)
+            except PromError as exc:
+                prom_ok = False
+                print(f"::error::fleet summary failed: {exc}")
         except PromError as exc:
             prom_ok = False
-            print(f"::error::fleet summary failed: {exc}")
-    except PromError as exc:
-        prom_ok = False
-        discovered_nodes = None
-        evaluated -= PROM_CHECK_KEYS | {"node_discovery_gap"}
-        print(f"::error::{exc}")
-        findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
+            discovered_nodes = None
+            evaluated -= PROM_CHECK_KEYS | {"node_discovery_gap"}
+            print(f"::error::{exc}")
+            findings.append(Finding(CHECKS["monitor_blind"], "prometheus", str(exc)[:200]))
 
+    stats: QueueStats | None = None
     try:
-        gh_findings, stats = github_findings(gh, now)
-        findings.extend(gh_findings)
+        if run_github:
+            gh_findings, stats = github_findings(gh, now)
+            findings.extend(gh_findings)
+            evaluated |= GITHUB_CHECK_KEYS
         ensure_label(gh, args.dry_run)
         open_states, recently_closed = issue_states(gh)
     except GitHubError as exc:
@@ -1201,7 +1240,7 @@ def main(argv: list[str] | None = None) -> int:
         write_ok = False
         print(f"::error::{exc}")
 
-    _write_summary(render_summary(rows, stats, findings, now))
+    _write_summary(render_summary(rows, stats, findings, now, scope=args.scope))
     if not write_ok:
         return 2
     return 0 if prom_ok and runner_ok else 1

@@ -157,6 +157,11 @@ impl Refusal {
     }
 }
 
+fn refuse_continue(refusal: Refusal, previous_message_id: &str) -> Response {
+    Metrics::record_message_thread_turn("continue", refusal.outcome());
+    refusal.into_response(previous_message_id)
+}
+
 /// Keep `details.error_code` in sync with the header and metric label from `create_error`.
 fn refused(status: StatusCode, code: &str, message: String) -> Response {
     let mut response = route_error::create_error(status, code, message.as_str());
@@ -196,7 +201,8 @@ fn fresh_thread_token() -> String {
 pub(crate) struct ThreadTurn {
     op: &'static str,
     trace: Option<String>,
-    record: TurnRecord,
+    /// `None` when the gateway keeps no turns.
+    record: Option<TurnRecord>,
     streamed: bool,
 }
 
@@ -241,6 +247,7 @@ impl TurnRecord {
 
 pub(crate) struct MessageThreads {
     store: MemoryResponseStorage,
+    keeps_turns: bool,
     max_turns: usize,
     answer_limit: usize,
 }
@@ -254,8 +261,17 @@ impl MessageThreads {
     pub(crate) fn from_config(config: &MemoryConfig) -> Self {
         Self {
             store: MemoryResponseStorage::with_config(config),
+            keeps_turns: true,
             max_turns: config.max_responses,
             answer_limit: ANSWER_LIMIT,
+        }
+    }
+
+    /// Each turn is answered and none is stored, so a continuation gets 404 `thread_not_found`.
+    pub(crate) fn keeping_none() -> Self {
+        Self {
+            keeps_turns: false,
+            ..Self::new()
         }
     }
 
@@ -296,13 +312,13 @@ impl MessageThreads {
         let trace = request.rid.replace(fresh_message_id());
         match thread {
             MessageThread::Create => {
-                let record = TurnRecord {
+                let record = self.keeps_turns.then(|| TurnRecord {
                     previous: None,
                     input: TurnInput::record(&request, true),
                     model,
                     tenant,
                     thread: fresh_thread_token(),
-                };
+                });
                 Ok((
                     request,
                     Some(ThreadTurn {
@@ -316,6 +332,10 @@ impl MessageThreads {
             MessageThread::Continue {
                 previous_message_id,
             } => {
+                if !self.keeps_turns {
+                    let refusal = Refusal::NotFound("the history backend is none".to_string());
+                    return Err(refuse_continue(refusal, &previous_message_id));
+                }
                 let input = TurnInput::record(&request, false);
                 match self
                     .continue_from(&previous_message_id, tenant.as_deref(), &mut request)
@@ -334,15 +354,12 @@ impl MessageThreads {
                             Some(ThreadTurn {
                                 op: "continue",
                                 trace,
-                                record,
+                                record: Some(record),
                                 streamed,
                             }),
                         ))
                     }
-                    Err(refusal) => {
-                        Metrics::record_message_thread_turn("continue", refusal.outcome());
-                        Err(refusal.into_response(&previous_message_id))
-                    }
+                    Err(refusal) => Err(refuse_continue(refusal, &previous_message_id)),
                 }
             }
         }
@@ -432,17 +449,17 @@ impl MessageThreads {
             response.headers_mut().entry(&REQUEST_ID).or_insert(value);
         }
         let op = turn.op;
-        if response.status() != StatusCode::OK {
+        let record = turn.record.filter(|_| response.status() == StatusCode::OK);
+        let Some(record) = record else {
             Metrics::record_message_thread_turn(op, "unstored");
             return response;
-        }
+        };
         if turn.streamed {
             let (parts, body) = response.into_parts();
             let streamed =
-                StreamedTurn::new(body, turn.record, op, self.store.clone(), self.answer_limit);
+                StreamedTurn::new(body, record, op, self.store.clone(), self.answer_limit);
             return Response::from_parts(parts, Body::new(streamed));
         }
-        let turn = turn.record;
         let (mut parts, body) = response.into_parts();
         let bytes = match to_bytes(body, self.answer_limit).await {
             Ok(bytes) => bytes,
@@ -456,7 +473,7 @@ impl MessageThreads {
             }
         };
         let (outcome, bytes) = match serde_json::from_slice::<Value>(&bytes) {
-            Ok(answer) => match self.store(turn, answer) {
+            Ok(answer) => match self.store(record, answer) {
                 Written::Kept => ("stored", bytes),
                 Written::Reissued(reissued) => {
                     parts.headers.remove(header::CONTENT_LENGTH);

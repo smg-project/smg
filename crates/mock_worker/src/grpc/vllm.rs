@@ -129,6 +129,7 @@ pub(super) type Server = VllmEngineServer<MockScheduler>;
 type GenStream = Pin<Box<dyn Stream<Item = Result<vllm::GenerateResponse, Status>> + Send>>;
 
 const SERVER_TYPE: &str = "vllm-grpc";
+#[cfg(test)]
 const KV_CONNECTOR: &str = "MooncakeConnector";
 const EC_CONNECTOR: &str = "ECCPUConnector";
 const MOCK_PROCESSOR: &str = "mock";
@@ -399,7 +400,7 @@ impl VllmEngine for MockScheduler {
                 Role::Encode => None,
             };
             if let Some(kv_role) = kv_role {
-                info.kv_connector = KV_CONNECTOR.to_string();
+                info.kv_connector = self.cfg.kv_connector.vllm_name().to_string();
                 info.kv_role = kv_role.to_string();
             }
             let ec_role = match role {
@@ -1270,6 +1271,30 @@ mod tests {
             !info.supports_ec_transfer && info.ec_connector.is_empty() && info.ec_role.is_empty(),
             "a decode worker takes no part in the encoder-cache handoff"
         );
+        for (connector, want, port) in [
+            (crate::config::KvConnector::Nixl, "NixlConnector", 65_209),
+            (
+                crate::config::KvConnector::MoriIo,
+                "MoRIIOConnector",
+                65_210,
+            ),
+        ] {
+            let (worker, _stop) = MockScheduler::for_tests(
+                Config {
+                    role: Some(Role::Prefill),
+                    kv_connector: connector,
+                    ..Config::default()
+                },
+                port,
+            );
+            let info = worker
+                .get_server_info(Request::new(vllm::GetServerInfoRequest {}))
+                .await
+                .expect("info")
+                .into_inner();
+            assert_eq!(info.kv_connector, want);
+            assert_eq!(info.kv_role, "kv_producer");
+        }
         let (encode, _stop) = MockScheduler::for_tests(
             Config {
                 role: Some(Role::Encode),
@@ -1769,16 +1794,20 @@ mod tests {
         }
         let expected = [0, 64, 16, 64, 16, 16, 16, 16, 32, 64, 0, 64, 0, 64, 0].map(Some);
         assert_eq!(cached, expected);
-        let stored = loop {
-            let batch = events.next().await.expect("an item").expect("a batch");
-            let stored = batch.events.into_iter().find_map(|event| match event.data {
-                Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
-                _ => None,
-            });
-            if let Some(stored) = stored {
-                break stored;
+        let stored = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let batch = events.next().await.expect("an item").expect("a batch");
+                let stored = batch.events.into_iter().find_map(|event| match event.data {
+                    Some(common::kv_cache_event::Data::Stored(stored)) => Some(stored),
+                    _ => None,
+                });
+                if let Some(stored) = stored {
+                    break stored;
+                }
             }
-        };
+        })
+        .await
+        .expect("a stored batch in time");
         assert_eq!(stored.blocks[1].token_ids, [9; 16]);
     }
 

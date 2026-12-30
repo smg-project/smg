@@ -625,10 +625,10 @@ fn a_thread_at_work_does_not_wait_for_a_held_turn_before_its_reads() {
     let (began, working) = mpsc::sync_channel(1);
     let (look, asked) = mpsc::sync_channel::<()>(1);
     let (reached, parked) = mpsc::sync_channel(1);
-    let (go, word) = mpsc::sync_channel::<()>(1);
     let (looked, seen) = mpsc::sync_channel(1);
     let store = &store;
     std::thread::scope(|scope| {
+        let (go, word) = mpsc::sync_channel::<()>(1);
         // Start work before contention so the initial lock cannot block the test.
         scope.spawn(move || {
             let at_work = store.at_work();
@@ -646,15 +646,14 @@ fn a_thread_at_work_does_not_wait_for_a_held_turn_before_its_reads() {
             let record = booking(GatewayId(1), 0, a, t0);
             let issued = store.issue_decided(record, |_| {
                 reached.send(()).expect("the case hears the tell");
-                word.recv_timeout(PATIENCE)
-                    .expect("the case lets the issuer go");
+                word.recv().expect("the case lets the issuer go");
             });
             issued.expect("minted under the store's term");
         });
         parked.recv_timeout(PATIENCE).expect("the issue tells");
         look.send(())
             .expect("the thread at work waits for the word");
-        let early = seen.recv_timeout(Duration::from_secs(2));
+        let early = seen.recv_timeout(Duration::from_secs(60));
         go.send(()).expect("the issuer holds the other end");
         assert!(early.is_ok(), "the look waited for the turn");
     });

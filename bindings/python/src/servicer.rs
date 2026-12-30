@@ -957,6 +957,37 @@ fn native_media_options(
                 .map_err(PyValueError::new_err)
         })
         .transpose()?;
+    let positive_int_opt = |key: &str| -> PyResult<Option<usize>> {
+        let Some(value) = item(key)? else {
+            return Ok(None);
+        };
+        if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+            return Err(PyValueError::new_err(format!(
+                "{key} must be a positive integer"
+            )));
+        }
+        let parsed = value
+            .extract::<usize>()
+            .map_err(|_| PyValueError::new_err(format!("{key} must be a positive integer")))?;
+        if parsed == 0 {
+            return Err(PyValueError::new_err(format!(
+                "{key} must be a positive integer"
+            )));
+        }
+        Ok(Some(parsed))
+    };
+    let expected_vision_geometry = match (
+        positive_int_opt("vision_patch_size")?,
+        positive_int_opt("vision_downsample_ratio")?,
+    ) {
+        (Some(patch_size), Some(downsample_ratio)) => Some((patch_size, downsample_ratio)),
+        (None, None) => None,
+        _ => {
+            return Err(PyValueError::new_err(
+                "vision_patch_size and vision_downsample_ratio must both be set",
+            ));
+        }
+    };
     Ok(NativeMediaOptions {
         settings: WorkerMediaSettings {
             model_dir: required("model_dir")?,
@@ -981,6 +1012,7 @@ fn native_media_options(
             video_loader_rule: string("video_loader_rule")?,
             encoder_budget,
             turbojpeg,
+            expected_vision_geometry,
         },
         source: string("source")?.unwrap_or_else(|| "default".to_string()),
         max_inflight: count("max_inflight")?.unwrap_or(4).max(1),
@@ -1057,6 +1089,7 @@ impl PyVllmGrpcServer {
         engine_prefill_tokens_per_sec = None,
         metrics_bind_address = None,
         warmup_nonce = None,
+        otlp_traces_endpoint = None,
     ))]
     #[expect(clippy::too_many_arguments)]
     fn new(
@@ -1119,6 +1152,7 @@ impl PyVllmGrpcServer {
         engine_prefill_tokens_per_sec: Option<i64>,
         metrics_bind_address: Option<String>,
         warmup_nonce: Option<String>,
+        otlp_traces_endpoint: Option<String>,
     ) -> PyResult<Self> {
         if media_processor.is_some() && smg_media_processor.is_some() {
             return Err(PyValueError::new_err(
@@ -1179,6 +1213,7 @@ impl PyVllmGrpcServer {
             constrained_decoding_start,
             structural_tag_vocabulary,
             log_stats,
+            otlp_traces_endpoint,
         };
         let servicer = ServicerConfig {
             bind_address,
@@ -2291,6 +2326,20 @@ fn encoder_items_to_worker_items(
         .collect()
 }
 
+/// Apply the worker media pipeline's effective image item limit onto `EncoderConfig`,
+/// tightening any pre-configured bound without relaxing it.
+fn apply_effective_image_limit(config: &mut EncoderConfig, limit: Option<(usize, String)>) {
+    if let Some((limit, source)) = limit {
+        if config
+            .max_image_items
+            .is_none_or(|configured| limit <= configured)
+        {
+            config.max_image_items = Some(limit);
+            config.max_image_items_source = Some(source);
+        }
+    }
+}
+
 /// Keeps a native CPU buffer charged until its Python owners drop the reservation.
 #[pyclass(name = "EncoderCpuMemory")]
 struct PyEncoderMemory {
@@ -2402,6 +2451,10 @@ impl PyManagedEncoderServer {
                         )
                     })?;
             }
+            apply_effective_image_limit(
+                &mut config,
+                pipeline.effective_item_limit(Modality::Image),
+            );
             let tp_size = config.capabilities.tp_size as usize;
             let process: EncoderProcessor = Arc::new(
                 move |modality: EncoderModality,
@@ -2450,6 +2503,7 @@ impl PyManagedEncoderServer {
                                     placeholder_lengths: batch.placeholder_lengths,
                                     second_per_grid_ts,
                                     second_per_grid_shape,
+                                    video_timestamps: batch.video_timestamps,
                                     item_hashes: batch.item_hashes,
                                 }
                             })
@@ -2734,5 +2788,53 @@ mod managed_encoder_tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    /// Applying the pipeline's effective image limit tightens `EncoderConfig` without relaxing it.
+    #[test]
+    fn apply_effective_image_limit_populates_and_tightens_config() {
+        let mut config: EncoderConfig = serde_json::from_str(
+            r#"{
+                "max_active": 4,
+                "max_cpu": 2,
+                "execution_capacity": 1,
+                "max_images": 1024,
+                "max_control_bytes": 1024,
+                "role": "encoder",
+                "model_revision": "rev1",
+                "processor_contract": "smg-image-grid-v1",
+                "embedding_dtype": "bfloat16",
+                "kv_backend": "mooncake",
+                "embedding_backend": "mooncake",
+                "topology_contract": "single-host-tp1",
+                "receive_endpoint": "http://127.0.0.1:9000",
+                "tp_size": 1
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(config.max_image_items, None);
+        assert!(!config.partial_cache_hit);
+
+        apply_effective_image_limit(&mut config, Some((4, "the model spec".into())));
+        assert_eq!(config.max_image_items, Some(4));
+        assert_eq!(
+            config.max_image_items_source.as_deref(),
+            Some("the model spec")
+        );
+
+        apply_effective_image_limit(&mut config, Some((1, "SMG_IMAGE_MAX_COUNT".into())));
+        assert_eq!(config.max_image_items, Some(1));
+        assert_eq!(
+            config.max_image_items_source.as_deref(),
+            Some("SMG_IMAGE_MAX_COUNT")
+        );
+
+        // A looser limit must not relax a stricter configured bound.
+        apply_effective_image_limit(&mut config, Some((8, "the model spec".into())));
+        assert_eq!(config.max_image_items, Some(1));
+        assert_eq!(
+            config.max_image_items_source.as_deref(),
+            Some("SMG_IMAGE_MAX_COUNT")
+        );
     }
 }

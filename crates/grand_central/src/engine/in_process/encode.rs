@@ -352,7 +352,7 @@ impl EncodeLists<'_> {
         let verdicts = (!flags.passed()).then(read).flatten();
         let live = Live::of_front(spec.engine(), clock, now, loads, prefill_key)
             .judged_by(Role::Prefill, verdicts.as_ref().map(|v| v.as_dyn()));
-        request.facts.now_micros = live.now_micros();
+        live.date(&mut request.facts);
         request.facts.budget_micros = super::budget::shown(request.facts.budget_micros);
         let (facts, cx) = (&request.facts, &request.constraints);
         let [prefill_cx, decode_cx] = pair.sides_of(cx);
@@ -402,7 +402,10 @@ impl EncodeLists<'_> {
                 (items.keys.len() < 2 || !self.prepared_input)
                     && pair.prefill_stalled.is_empty()
                     && pair.decode_stalled.is_empty()
-                    && self.encoders_stalled.is_empty()
+                    // A pinned retry checks encoder holds in the encode pass, outside the cached rows.
+                    && (self.encoders_stalled.is_empty()
+                        || (facts.retry_prefill(pair.prefill_places, pair.decode_places).is_some()
+                            && self.encoders_stalled == self.encoders_held))
                     && prefill_records.all_three_stand(decode_records, records)
             });
             let named;

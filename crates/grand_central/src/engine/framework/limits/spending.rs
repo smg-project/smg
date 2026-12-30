@@ -1,5 +1,6 @@
 use super::{
-    tenants::SHARDS, Amount, Budget, Counter, Counters, Limit, RateLimitBy, Slot, TENANTS,
+    tenants::{Drained, SHARDS},
+    Amount, Budget, Counter, Counters, Limit, RateLimitBy, Slot, AMOUNTS, TENANTS, TIME,
 };
 
 fn amount_bits(amount: &Amount) -> [u64; 4] {
@@ -126,7 +127,7 @@ impl Limit {
             }
         }
         counter.refill(budget, age);
-        counter.refilled_at = now;
+        counter.refilled_at = now.min(TIME);
         counter
     }
 
@@ -160,42 +161,84 @@ impl Limit {
     }
 }
 
-/// Every counter is projected to one instant: `now`, or the latest refill the scan found after
-/// `now`; a counter dated before its own refill would be paid that interval twice.
-pub(crate) fn sample(limit: &Limit, now: u64) -> Option<(Vec<u64>, Vec<f64>, u32, u64)> {
+pub(crate) fn reset_dirty(limit: &Limit) {
     match &limit.state().counters {
-        Slot::Plain(counters) => sample_from(counters, limit, now),
-        Slot::ByKind(counters) => sample_from(counters, limit, now),
+        Slot::Plain(Counters::Tenants(t)) => t.reset_dirty(),
+        Slot::ByKind(Counters::Tenants(t)) => t.reset_dirty(),
+        _ => {}
     }
 }
 
-fn sample_from<const N: usize>(
-    counters: &Counters<N>,
+type SampledRows = (Vec<u64>, Vec<f64>, u32, u64);
+
+#[derive(Clone, Copy)]
+pub(crate) enum Track<'a> {
+    Off,
+    Restart,
+    Since {
+        base_seq: u64,
+        refund_mask: u32,
+        at: u64,
+        fallbacks: &'a [f64],
+    },
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Sampled {
+    Unchanged,
+    Whole(SampledRows),
+    Delta(u64, SampledRows),
+}
+
+/// Every counter is projected to one instant: `now`, or the latest refill the scan found after
+/// `now`; a counter dated before its own refill would be paid that interval twice.
+pub(crate) fn sample(limit: &Limit, now: u64) -> Option<SampledRows> {
+    match sample_delta(limit, now, Track::Off)? {
+        Sampled::Whole(rows) => Some(rows),
+        _ => None,
+    }
+}
+
+pub(crate) fn sample_delta(limit: &Limit, now: u64, mode: Track<'_>) -> Option<Sampled> {
+    match &limit.state().counters {
+        Slot::Plain(counters) => sample_from(counters, limit, now, mode),
+        Slot::ByKind(counters) => sample_from(counters, limit, now, mode),
+    }
+}
+
+fn fallbacks_unchanged<const N: usize>(
     limit: &Limit,
-    now: u64,
-) -> Option<(Vec<u64>, Vec<f64>, u32, u64)> {
-    let mut spent = Vec::new();
-    let tenants = match counters {
-        Counters::Admission(whole) => {
-            let counter = whole.lock().0;
-            let at = now.max(counter.refilled_at);
-            limit.pack(&limit.budget, counter, at, &mut spent);
-            return Some((Vec::new(), spent, 0, at));
-        }
-        Counters::Tenants(tenants) => tenants,
-    };
-    let (rows, blocked, fallbacks) = tenants.rows()?;
-    let at = rows
-        .iter()
-        .fold(now, |at, (_, counter)| at.max(counter.refilled_at));
-    let at = fallbacks.iter().fold(at, |at, c| at.max(c.refilled_at));
-    let mut keys = Vec::with_capacity(rows.len());
-    spent.reserve((rows.len() + 2) * limit.amount_mask().count_ones() as usize);
-    for (key, counter) in rows {
-        if limit.pack(limit.budget_of(key), counter, at, &mut spent) {
-            keys.push(key);
+    fallbacks: [Counter<N>; 2],
+    at: u64,
+    prev_at: u64,
+    prev_fb: &[f64],
+) -> bool {
+    let check_at = at.max(prev_at);
+    let mut cur = [0.0; 2 * AMOUNTS.len()];
+    let mut len = 0;
+    for mut fb in fallbacks {
+        fb.refill(&limit.budget, check_at);
+        for (value, set) in fb.spent.into_iter().zip(limit.budget.states()) {
+            if set {
+                cur[len] = value;
+                len += 1;
+            }
         }
     }
+    let cur = &cur[..len];
+    if prev_fb.is_empty() {
+        cur.iter().all(|&v| v == 0.0)
+    } else {
+        limit.refilled_to(&[], prev_fb, check_at - prev_at, cur)
+    }
+}
+
+fn pack_fallbacks<const N: usize>(
+    limit: &Limit,
+    fallbacks: [Counter<N>; 2],
+    at: u64,
+    spent: &mut Vec<f64>,
+) {
     let start = spent.len();
     for mut fallback in fallbacks {
         fallback.refill(&limit.budget, at);
@@ -205,7 +248,81 @@ fn sample_from<const N: usize>(
     if spent[start..].iter().all(|&value| value == 0.0) {
         spent.truncate(start);
     }
-    Some((keys, spent, blocked, at))
+}
+
+fn sample_from<const N: usize>(
+    counters: &Counters<N>,
+    limit: &Limit,
+    now: u64,
+    mode: Track<'_>,
+) -> Option<Sampled> {
+    let mut spent = Vec::new();
+    let tenants = match counters {
+        Counters::Admission(whole) => {
+            let counter = whole.lock().0;
+            let at = now.max(counter.refilled_at & TIME);
+            limit.pack(&limit.budget, counter, at, &mut spent);
+            return Some(Sampled::Whole((Vec::new(), spent, 0, at)));
+        }
+        Counters::Tenants(tenants) => tenants,
+    };
+    if let Track::Since {
+        base_seq,
+        refund_mask,
+        at: prev_at,
+        fallbacks: prev_fb,
+    } = mode
+    {
+        match tenants.drain_dirty(refund_mask) {
+            Drained::Unchanged(fallbacks) => {
+                let at = fallbacks
+                    .into_iter()
+                    .fold(now, |a, c| a.max(c.refilled_at & TIME));
+                if fallbacks_unchanged(limit, fallbacks, at, prev_at, prev_fb) {
+                    return Some(Sampled::Unchanged);
+                }
+                pack_fallbacks(limit, fallbacks, at, &mut spent);
+                return Some(Sampled::Delta(
+                    base_seq,
+                    (Vec::new(), spent, refund_mask, at),
+                ));
+            }
+            Drained::Rows(rows, refund_mask, fallbacks) => {
+                let at = rows
+                    .iter()
+                    .filter_map(|r| r.1)
+                    .chain(fallbacks)
+                    .fold(now, |a, c| a.max(c.refilled_at & TIME));
+                let width = limit.amount_mask().count_ones() as usize;
+                let mut keys = Vec::with_capacity(rows.len());
+                spent.reserve((rows.len() + 2) * width);
+                for (key, c) in rows {
+                    if !c.is_some_and(|c| limit.pack(limit.budget_of(key), c, at, &mut spent)) {
+                        spent.resize(spent.len() + width, 0.0);
+                    }
+                    keys.push(key);
+                }
+                pack_fallbacks(limit, fallbacks, at, &mut spent);
+                return Some(Sampled::Delta(base_seq, (keys, spent, refund_mask, at)));
+            }
+            Drained::Fallback => {}
+        }
+    }
+    let (rows, blocked, fallbacks) = tenants.rows(!matches!(mode, Track::Off))?;
+    let at = rows
+        .iter()
+        .map(|(_, counter)| *counter)
+        .chain(fallbacks)
+        .fold(now, |at, counter| at.max(counter.refilled_at & TIME));
+    let mut keys = Vec::with_capacity(rows.len());
+    spent.reserve((rows.len() + 2) * limit.amount_mask().count_ones() as usize);
+    for (key, counter) in rows {
+        if limit.pack(limit.budget_of(key), counter, at, &mut spent) {
+            keys.push(key);
+        }
+    }
+    pack_fallbacks(limit, fallbacks, at, &mut spent);
+    Some(Sampled::Whole((keys, spent, blocked, at)))
 }
 
 struct Rows<'a> {
@@ -248,8 +365,13 @@ impl Rows<'_> {
     }
 }
 
+enum Mode {
+    Whole(Slot),
+    Delta(Slot),
+}
+
 /// Build maps and check even repaid rows for duplicate keys before locking the journal.
-pub(crate) struct Replacement(Slot);
+pub(crate) struct Replacement(Mode);
 
 impl Replacement {
     pub(crate) fn prepare(
@@ -259,6 +381,7 @@ impl Replacement {
         refund_mask: u32,
         age: u64,
         now: u64,
+        delta: bool,
     ) -> Option<Self> {
         let width = limit.amount_mask().count_ones() as usize;
         if width == 0
@@ -278,7 +401,7 @@ impl Replacement {
                 }
             }
             RateLimitBy::Admission => {
-                if !keys.is_empty() || !(spent.is_empty() || spent.len() == width) {
+                if delta || !keys.is_empty() || !(spent.is_empty() || spent.len() == width) {
                     return None;
                 }
             }
@@ -296,14 +419,19 @@ impl Replacement {
         } else {
             Slot::Plain(rows.prepare(limit)?)
         };
-        Some(Self(slot))
+        let make = if delta { Mode::Delta } else { Mode::Whole };
+        Some(Self(make(slot)))
     }
 
     /// Read `now` after publishing this policy so an older sweep cannot refill the copy.
     pub(crate) fn install(self, limit: &Limit, now: u64) -> bool {
+        use Counters::Tenants as T;
+        use Slot::{ByKind, Plain};
         match (&limit.state().counters, self.0) {
-            (Slot::Plain(held), Slot::Plain(new)) => Self::install_in(limit, held, new, now),
-            (Slot::ByKind(held), Slot::ByKind(new)) => Self::install_in(limit, held, new, now),
+            (Plain(h), Mode::Whole(Plain(n))) => Self::install_in(limit, h, n, now),
+            (ByKind(h), Mode::Whole(ByKind(n))) => Self::install_in(limit, h, n, now),
+            (Plain(T(t)), Mode::Delta(Plain(T(mut p)))) => t.apply_delta(&mut p, limit, now),
+            (ByKind(T(t)), Mode::Delta(ByKind(T(mut p)))) => t.apply_delta(&mut p, limit, now),
             _ => false,
         }
     }

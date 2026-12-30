@@ -26,11 +26,13 @@ use super::{
     *,
 };
 use crate::{
-    config::types::{PolicyConfig, RetryConfig},
+    config::types::RetryConfig,
     observability::metrics::metrics_labels,
-    policies::PolicyRegistry,
     routers::{
-        common::{pd_failure::PdSide, placement::tests::hearing_pairs_on},
+        common::{
+            pd_failure::PdSide,
+            placement::tests::{engine_registry, hearing_pairs_on, stock_engine_on},
+        },
         error::extract_error_code_from_response,
         grpc::{backend_client::BasicWorkerBuilder, utils::error_reason_for_response},
     },
@@ -39,9 +41,7 @@ use crate::{
 };
 
 fn strict_router(max_retries: u32) -> PDRouter {
-    let policy_registry = Arc::new(
-        PolicyRegistry::new(PolicyConfig::RoundRobin).with_pd_pairing_mode(PdPairingMode::Strict),
-    );
+    let policy_registry = Arc::new(engine_registry().with_pd_pairing_mode(PdPairingMode::Strict));
     PDRouter {
         policy_registry,
         retry_config: RetryConfig {
@@ -52,6 +52,12 @@ fn strict_router(max_retries: u32) -> PDRouter {
         },
         ..create_test_pd_router()
     }
+}
+
+fn placing_strict_router(max_retries: u32) -> PDRouter {
+    let router = strict_router(max_retries);
+    stock_engine_on(&router.policy_registry, "round_robin");
+    router
 }
 
 fn vllm_worker(url: &str, worker_type: WorkerType, protocol: &str) -> Arc<dyn Worker> {
@@ -139,7 +145,7 @@ async fn deregistered_and_replaced_decode_at_same_url_is_not_dispatched() {
     let (decode_url, decode_sent) =
         spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
 
-    let router = strict_router(1);
+    let router = placing_strict_router(1);
     let prefill = vllm_worker(&prefill_stub.url, WorkerType::Prefill, "v1");
     let d1 = vllm_worker(&decode_url, WorkerType::Decode, "v1");
     router.worker_registry.register(Arc::clone(&prefill));
@@ -241,7 +247,7 @@ async fn in_place_replaced_decode_is_not_dispatched_and_does_not_trip_shared_bre
     let (decode_url, decode_sent) =
         spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
 
-    let router = strict_router(1);
+    let router = placing_strict_router(1);
     let prefill = vllm_worker(&prefill_stub.url, WorkerType::Prefill, "v1");
     let d1 = vllm_worker(&decode_url, WorkerType::Decode, "v1");
     router.worker_registry.register(Arc::clone(&prefill));
@@ -277,7 +283,7 @@ async fn retried_sequential_pd_reselects_live_compatible_decode_after_replacemen
     let (survivor_url, survivor_sent) =
         spawn_recording_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
 
-    let router = strict_router(2);
+    let router = placing_strict_router(2);
     let prefill = vllm_worker(&prefill_stub.url, WorkerType::Prefill, "v1");
     let d1 = vllm_worker(&replaced_url, WorkerType::Decode, "v1");
     router.worker_registry.register(Arc::clone(&prefill));
@@ -311,7 +317,7 @@ async fn registered_and_draining_decode_still_succeeds_sequential_pd() {
             spawn_held_stub(healthy_answer(Shape::Sequential, PdSide::Prefill)).await;
         let decode_stub = spawn_held_stub(healthy_answer(Shape::Sequential, PdSide::Decode)).await;
 
-        let router = strict_router(1);
+        let router = placing_strict_router(1);
         let prefill = vllm_worker(&prefill_stub.url, WorkerType::Prefill, "v1");
         let d1 = vllm_worker(&decode_stub.url, WorkerType::Decode, "v1");
         router.worker_registry.register(Arc::clone(&prefill));
@@ -485,7 +491,7 @@ async fn stale_connection_retry_resends_when_decode_stays_registered() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let decode_url = format!("http://{}", listener.local_addr().expect("addr"));
 
-    let router = strict_router(1);
+    let router = placing_strict_router(1);
     let prefill = vllm_worker(&prefill_url, WorkerType::Prefill, "v1");
     let d1 = vllm_worker(&decode_url, WorkerType::Decode, "v1");
     router.worker_registry.register(Arc::clone(&prefill));

@@ -186,6 +186,57 @@ fn a_request_none_of_whose_workers_carries_the_labels_is_shed_under_their_name()
 }
 
 #[test]
+fn the_engine_of_the_copies_places_on_the_shadows_workers_alone() {
+    let text = r#"{"apiVersion":"smg.policy/v1","generation":1,
+        "view":{"labels":["tier=gold","tier=silver"]},
+        "profiles":{"live":{"filter":["healthy","not-tried"],"pick":"round-robin"}},
+        "bindings":[
+          {"match":{"model":"gold-*"},"labels":["tier=gold"],"profile":"live"},
+          {"labels":["tier=gold"],"profile":"live","shadow":{"labels":["tier=silver"]}}]}"#;
+    let document: PolicySpec = serde_json::from_str(text).expect("a well-formed document");
+    let engine = holding(&document.for_copies().expect("a binding has a shadow"));
+    let list = six();
+    let members = PublishedList::new(Arc::clone(&list));
+    let lists = WorkerLists::Single(members.lent());
+    for model in [MODEL, GOLD] {
+        let placed = engine.place(&PlaceRequest::of(model, lists));
+        assert_eq!(went(&list, placed), (2, "live"), "{model}");
+    }
+    let live: Arc<[Arc<dyn Worker>]> = list.iter().take(2).cloned().collect();
+    let members = PublishedList::new(live);
+    let lists = WorkerLists::Single(members.lent());
+    let shed = engine.place(&PlaceRequest::of(MODEL, lists)).err();
+    assert_eq!(shed, Some(NONE_CARRIES), "no live worker stands in");
+}
+
+#[test]
+fn a_copy_that_names_a_live_worker_is_refused() {
+    let mut document = PolicySpec::preset("consistent_hashing").expect("a built-in preset");
+    document.generation = 1;
+    document.view.labels = vec!["tier=gold".to_owned(), "tier=silver".to_owned()];
+    document.bindings[0].labels = vec!["tier=gold".to_owned()];
+    let shadow = r#"{"labels":["tier=silver"]}"#;
+    document.bindings[0].shadow = serde_json::from_str(shadow).expect("a shadow");
+    let engine = holding(&document.for_copies().expect("a binding has a shadow"));
+    let list = six();
+    let members = PublishedList::new(Arc::clone(&list));
+    let copy = |number: &str| {
+        let headers = [(TARGET, number)];
+        let request = PlaceRequest {
+            headers: &headers,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        engine
+            .place(&request)
+            .map(|placed| went(&list, Ok(placed)).0)
+    };
+    for live in ["0", "1", "4"] {
+        assert_eq!(copy(live), Err(MISSED), "{live}");
+    }
+    assert_eq!(copy("2"), Ok(2), "the shadow's own worker");
+}
+
+#[test]
 fn a_labelled_binding_takes_the_requests_its_other_fields_take() {
     let engine = long_held();
     let list = six();
@@ -506,7 +557,7 @@ fn a_canary_a_shadow_and_a_named_profile_decide_among_the_labelled_workers() {
         assert_eq!(went(&list, placed), (4, "next"));
     }
 
-    let shadowed = with_second(r#"["tier=gold","zone=c"]"#, r#""shadow":"next""#);
+    let shadowed = with_second(r#"["tier=gold","zone=c"]"#, r#""compare":"next""#);
     let (list, members) = busy(&[4]);
     let request = PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()));
     for _ in 0..8 {

@@ -974,7 +974,20 @@ fn ended_after_token_violations(name: &str, cell: &Cell) -> Vec<String> {
             (true, "/v1/chat/completions") => top_level(&["max_completion_tokens", "max_tokens"]),
             (true, "/v1/responses") => top_level(&["max_output_tokens"]),
             (true, _) => top_level(&["max_tokens"]),
-            (false, _) => top_level(&["max_completion_tokens", "max_tokens", "max_new_tokens"]),
+            (false, _) => ["max_completion_tokens", "max_tokens", "max_new_tokens"]
+                .iter()
+                .find_map(|key| {
+                    body.get(*key)
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                })
+                .or_else(|| {
+                    body.get("sampling_params")
+                        .and_then(|params| params.get("max_new_tokens"))
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                })
+                .map(u64::from),
         };
         let effective_tokens = body_tokens.unwrap_or(fallback_tokens);
         if effective_tokens <= 1 {
@@ -1123,6 +1136,87 @@ expect:
     )
     .unwrap();
     assert!(ended_after_token_violations("grpc-generate-query", &grpc_generate_query).is_empty());
+
+    let http_generate_one = parse(
+        "shows: HTTP generate with sampling_params.max_new_tokens of 1 is caught.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 1 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("http-generate-one", &http_generate_one),
+        vec!["http-generate-one: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
+
+    let http_generate_override = parse(
+        "shows: HTTP generate honors sampling_params.max_new_tokens over worker fallback.
+workers:
+  - name: a
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 2 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(ended_after_token_violations("http-generate-ok", &http_generate_override).is_empty());
+
+    let http_generate_top_level_wins = parse(
+        "shows: HTTP top-level token limit wins over nested sampling_params.max_new_tokens.
+workers:
+  - name: a
+    args: [--engine, realistic]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, max_tokens: 2, sampling_params: { max_new_tokens: 1 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert!(
+        ended_after_token_violations("http-generate-top-level", &http_generate_top_level_wins)
+            .is_empty()
+    );
+
+    let http_generate_overflow = parse(
+        "shows: HTTP generate ignores an oversized nested limit and falls back to worker output-tokens.
+workers:
+  - name: a
+    args: [--engine, realistic, --output-tokens, \"1\"]
+script:
+  - send: { as: ahead, open: true }
+  - send:
+      as: behind
+      path: /generate
+      body: { model: mock-model, text: hello, sampling_params: { max_new_tokens: 4294967298 } }
+expect:
+  - answers: { of: behind, status: 200, ended_after: ahead }
+",
+    )
+    .unwrap();
+    assert_eq!(
+        ended_after_token_violations("http-generate-overflow", &http_generate_overflow),
+        vec!["http-generate-overflow: `behind` checks `ended_after` with only 1 output token(s)"]
+    );
 
     let trtllm_generate = parse(
         "shows: TRT-LLM supplies its own default limit instead of the worker output-tokens fallback.
@@ -1366,6 +1460,29 @@ fn in_turn_of_a_send_at_once_is_refused() {
         "entry 1 of the expected answers: `in_turn` is null: write `true` or `false`, or leave \
          the key out"
     );
+}
+
+#[test]
+fn answers_param_and_message_written_as_null_are_refused() {
+    for (key, expected) in [
+        (
+            "param",
+            "`answers.param` is null: name a parameter, or leave the key out",
+        ),
+        (
+            "message",
+            "`answers.message` is null: write a message, or leave the key out",
+        ),
+    ] {
+        for value in ["null", "~", ""] {
+            let null = edited(
+                "      code: rate_limited\n",
+                &format!("      code: rate_limited\n      {key}: {value}\n"),
+            );
+            let got = refusal(&null);
+            assert!(got.contains(expected), "{key}={value:?}: {got}");
+        }
+    }
 }
 
 #[test]
@@ -1851,7 +1968,23 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
         (worker("ranks: 2"), "the worker `idle`: `workers[].ranks`"),
         (
             worker("provider: openai"),
-            "the worker `idle`: `workers[].provider`",
+            "the worker `idle`: `workers[].provider` without `joins: later`",
+        ),
+        (
+            worker("provider: openai\n    joins: later\n    wire: grpc"),
+            "the worker `idle`: `workers[].provider` with `wire: grpc` or a `role`",
+        ),
+        (
+            worker("provider: openai\n    joins: later\n    role: decode"),
+            "the worker `idle`: `workers[].provider` with `wire: grpc` or a `role`",
+        ),
+        (
+            worker("provider: openai").replacen(
+                "workers:",
+                "controller: { replicas: [lead] }\nworkers:",
+                1,
+            ),
+            "`workers[].provider` under `controller`",
         ),
         (
             step("pause: idle"),
@@ -1941,10 +2074,6 @@ fn a_key_the_harness_cannot_run_yet_is_refused_by_name() {
             "entry 2 of the expected answers: `received.fleet`",
         ),
         (worker("ranks: ~"), "the worker `idle`: `workers[].ranks`"),
-        (
-            worker("provider: ~"),
-            "the worker `idle`: `workers[].provider`",
-        ),
         (
             step("state_load: { worker: busy, rank: ~, load: { num_waiting_reqs: 8 } }"),
             "step 3 of the script: `state_load.rank`",
@@ -2582,6 +2711,10 @@ expect:
         (
             "shows: Null joins.\nworkers: [{ name: a, joins: ~ }]\nscript: [{ send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
             "the worker `a`: `joins` is null",
+        ),
+        (
+            "shows: Null provider.\nworkers: [{ name: a, provider: ~ }]\nscript: [{ send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",
+            "the worker `a`: `provider` is null",
         ),
         (
             "shows: No start worker.\nworkers: [{ name: a, joins: later }]\nscript: [{ join: a }, { send: { as: s } }]\nexpect: [{ answers: { of: s, status: 200 } }]",

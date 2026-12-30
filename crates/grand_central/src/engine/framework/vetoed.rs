@@ -24,6 +24,8 @@
 //!
 //! [`Scorer::balances_load_against_affinity`]: super::Scorer::balances_load_against_affinity
 
+use std::{any::Any, cell::Cell};
+
 #[cfg(feature = "in-process")]
 use super::pair;
 use super::{
@@ -40,7 +42,7 @@ use crate::{
         view::{Candidate, Constraints, Health, PoolFacts, RequestFacts, Role, WorkerId},
     },
     stages::{
-        filters::{HasCapacity, Healthy, NotOverloaded, NotTried},
+        filters::{HasCapacity, HasCapacityLimits, Healthy, NotOverloaded, NotTried},
         pickers::Best,
         scorers::LeastRequests,
     },
@@ -232,12 +234,48 @@ pub(super) fn all_vetoed(
     buf: &mut Buffers,
 ) -> bool {
     let candidates = set.candidates;
-    let stands = |row: u32| NotOverloaded.keep(facts, &candidates[row as usize], cx);
+    let stands = |row: u32| overload_keeps_row(profile, facts, &candidates[row as usize], cx);
     !buf.any_kept(stands) && filter(profile, facts, cx, buf, set.shedding()).is_some()
 }
 
 fn tests_veto(stage: &str, veto: &str) -> bool {
     stage == veto || (veto == NotOverloaded.name() && stage == HasCapacity.name())
+}
+
+pub(super) fn is_limits(h: &dyn Filter) -> bool {
+    (h as &dyn Any).is::<HasCapacityLimits>()
+}
+
+#[inline(always)]
+pub(super) fn overload_keeps_row(
+    p: Planned<'_>,
+    f: &RequestFacts<'_>,
+    r: &Candidate,
+    cx: &Constraints<'_>,
+) -> bool {
+    if !p.has_capacity_limits() {
+        return NotOverloaded.keep(f, r, cx);
+    }
+    p.hard_filters().all(|h| {
+        if is_limits(h) {
+            h.keep(f, r, cx)
+        } else {
+            !tests_veto(h.name(), NotOverloaded.name()) || NotOverloaded.keep(f, r, cx)
+        }
+    })
+}
+
+/// [`overload_keeps_row`] for a ring walk under a profile with limits. It is out of line and writes
+/// `stands` itself, so the walk holds no value across this call: every row would pay for one.
+#[inline(never)]
+pub(super) fn stands_under_limits(
+    p: Planned<'_>,
+    f: &RequestFacts<'_>,
+    r: &Candidate,
+    cx: &Constraints<'_>,
+    stands: &Cell<bool>,
+) {
+    stands.set(overload_keeps_row(p, f, r, cx));
 }
 
 #[inline(always)]
@@ -280,6 +318,24 @@ pub(super) fn emptied(
 ) -> &'static str {
     if let Some(classes) = set.partnered {
         if emptied_by == HasCapacity.name() && !cx.overload_lifted {
+            // Limits answer only when asked, lifted and standing; the plain filter's answer is two
+            // row bits.
+            if profile.has_capacity_limits() {
+                let lifted = lifted_cx(cx, true, false);
+                for row in places::rows(set.candidates, cx) {
+                    if classed(classes, row.pair_class)
+                        && earlier_hard_keep(profile, emptied_by, facts, row, cx)
+                        && profile.hard_filters().any(|h| {
+                            h.name() == HasCapacity.name()
+                                && h.keep(facts, row, &lifted)
+                                && !h.keep(facts, row, cx)
+                        })
+                    {
+                        return NotOverloaded.name();
+                    }
+                }
+                return emptied_by;
+            }
             for row in places::rows(set.candidates, cx) {
                 if row.has_capacity
                     && row.health.overloaded
@@ -298,7 +354,7 @@ pub(super) fn emptied(
     let mut ended = emptied_by;
     if steers
         && veto_ran(profile, NotOverloaded.name(), emptied_by)
-        && places::rows(candidates, cx).any(|row| !NotOverloaded.keep(facts, row, cx))
+        && places::rows(candidates, cx).any(|row| !overload_keeps_row(profile, facts, row, cx))
     {
         let pass = lifted_cx(cx, true, false);
         // Under a profile that lists the tried filter its kept partners pass it all or none, so
@@ -329,7 +385,8 @@ pub(super) fn emptied(
         places::rows(candidates, cx)
             .any(|row| doubted_alone(row.health) && !held.contains(row.position))
     };
-    if set.vetoed != AllVetoed::Unasked && veto_ran(profile, Healthy.name(), ended) {
+    if set.vetoed != AllVetoed::Unasked && (veto_ran(profile, Healthy.name(), ended) || set.healthy)
+    {
         let own = own();
         // Every held row must be a row of the mask; a host that fills the constraints owes it.
         debug_assert!(
@@ -557,6 +614,7 @@ pub(super) struct Half<'a> {
     rows: &'a [Candidate],
     cx: &'a Constraints<'a>,
     placed: bool,
+    healthy: bool,
     limit_aside: bool,
 }
 
@@ -575,6 +633,7 @@ impl<'a> Half<'a> {
             rows,
             cx,
             placed: false,
+            healthy: false,
             limit_aside: false,
         }
     }
@@ -583,15 +642,26 @@ impl<'a> Half<'a> {
         Self { placed, ..self }
     }
 
+    pub(super) const fn with_healthy(self, healthy: bool) -> Self {
+        Self { healthy, ..self }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn keeps_healthy(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
+        Healthy.keep(self.facts, row, cx)
+    }
+
     fn stands(&self, row: &Candidate, cx: &Constraints<'_>) -> bool {
-        self.hard().all(|f| f.keep(self.facts, row, cx))
+        (!self.healthy || self.keeps_healthy(row, cx))
+            && self.hard().all(|f| f.keep(self.facts, row, cx))
     }
 
     fn hard(&self) -> impl Iterator<Item = &'a dyn Filter> + '_ {
         let aside = self.limit_aside;
         let filters = &self.profile.filters;
         self.profile.hard_filters().filter_map(move |f| {
-            if aside && f.name() == HasCapacity.name() {
+            if aside && f.name() == HasCapacity.name() && !is_limits(f) {
                 let listed = filters
                     .iter()
                     .any(|other| other.name() == NotOverloaded.name());
@@ -637,7 +707,7 @@ impl<'a> Half<'a> {
             if !Healthy.keep(self.facts, &with_no_doubt(row), &lifted) {
                 continue;
             }
-            if !veto || NotOverloaded.keep(self.facts, row, self.cx) {
+            if !veto || overload_keeps_row(self.profile, self.facts, row, self.cx) {
                 return Count::Room(row);
             }
             over = over.or(Some(row));
@@ -654,7 +724,11 @@ impl<'a> Half<'a> {
         };
         let pass = lifted_cx(self.cx, true, false);
         let judged = self.limit_aside();
-        let refused = |row| judged.hard().find(|f| !f.keep(self.facts, row, &pass));
+        let refused = |row| {
+            (self.healthy && !Healthy.keep(self.facts, row, &pass))
+                .then_some(&Healthy as &dyn Filter)
+                .or_else(|| judged.hard().find(|f| !f.keep(self.facts, row, &pass)))
+        };
         row.and_then(refused)
             .map_or(PARTNERED, |stage| stage.name())
     }
@@ -667,11 +741,21 @@ impl<'a> Half<'a> {
         if buf.is_empty() {
             return None;
         }
+        if self.healthy {
+            buf.retain_by(&Healthy, self.facts, self.rows, self.cx);
+            if buf.is_empty() {
+                return Some(Healthy.name());
+            }
+        }
         let aside = self.limit_aside();
         for hard in aside.hard() {
             buf.retain_by(hard, self.facts, self.rows, self.cx);
             if buf.is_empty() {
-                return Some(hard.name());
+                return Some(if hard.name() == HasCapacity.name() {
+                    NotOverloaded.name()
+                } else {
+                    hard.name()
+                });
             }
         }
         None
@@ -778,7 +862,7 @@ impl<'a> Half<'a> {
     fn checks_capacity(&self) -> bool {
         self.profile
             .hard_filters()
-            .any(|f| f.name() == HasCapacity.name())
+            .any(|f| f.name() == HasCapacity.name() && !is_limits(f))
     }
 
     fn tests_overload(&self) -> bool {
@@ -796,7 +880,7 @@ impl<'a> Half<'a> {
                 return None;
             }
             let slot = !capacity || row.has_capacity;
-            let under = !veto || NotOverloaded.keep(self.facts, row, self.cx);
+            let under = !veto || overload_keeps_row(self.profile, self.facts, row, self.cx);
             Some((slot, under))
         })
     }

@@ -56,7 +56,6 @@ use ts::token_speed_scheduler_server::{TokenSpeedScheduler, TokenSpeedSchedulerS
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig,
     observability::logging::test_support::test_subscriber,
     routers::{
         common::{
@@ -72,7 +71,7 @@ use crate::{
             multimodal::{MultimodalComponents, MultimodalConfigRegistry, MultimodalSettings},
             proto_wrapper::ENGINE_ERROR_MESSAGE,
             regular::{
-                responses::{route_responses, route_responses_background_stream},
+                responses::{route_responses, route_responses_background_stream, ResponsesProfile},
                 symphony::template::Templates,
             },
             test_engine::serve_on_loopback,
@@ -746,7 +745,7 @@ async fn chat_pipeline_over(
     register_worker_of_runtime(&worker_registry, port, WorkerType::Regular, runtime, labels);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -764,6 +763,7 @@ async fn chat_response(
 ) -> Response {
     let request: Arc<ChatCompletionRequest> =
         Arc::new(serde_json::from_value(request).expect("chat request"));
+    let provider = ProviderProfile::for_model(&request.model);
     tokio::time::timeout(
         Duration::from_secs(10),
         pipeline.execute_chat(
@@ -771,6 +771,7 @@ async fn chat_response(
             None,
             None,
             MODEL.to_string(),
+            provider,
             components,
             None,
             None,
@@ -893,7 +894,7 @@ async fn messages_image_to_a_pool_whose_engine_takes_no_image_is_refused_before_
         register_worker_of_runtime(&worker_registry, port, WorkerType::Regular, runtime, &[]);
         let deps = PipelineDeps::new(
             worker_registry.clone(),
-            Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+            placing_by("random"),
             None,
             None,
             Duration::from_secs(60),
@@ -963,6 +964,10 @@ fn completion_request(stream: bool) -> Arc<CompletionRequest> {
     )
 }
 
+fn placing_by(preset: &str) -> Arc<PolicyRegistry> {
+    Arc::new(placement::tests::placing(preset))
+}
+
 fn completion_pipeline(worker_registry: &Arc<WorkerRegistry>, mode: Mode) -> RequestPipeline {
     completion_pipeline_with_admission(worker_registry, mode, None)
 }
@@ -974,7 +979,7 @@ fn completion_pipeline_with_admission(
 ) -> RequestPipeline {
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         prefill_admission,
         None,
         Duration::from_secs(60),
@@ -984,11 +989,11 @@ fn completion_pipeline_with_admission(
 
 fn completion_pipeline_with_policy(
     worker_registry: &Arc<WorkerRegistry>,
-    policy: PolicyConfig,
+    preset: &str,
 ) -> RequestPipeline {
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(policy)),
+        placing_by(preset),
         None,
         None,
         Duration::from_secs(60),
@@ -1023,8 +1028,7 @@ async fn text_retry_with_optional_prepared_adapter(prepared: bool) {
     let worker_registry = Arc::new(WorkerRegistry::new());
     register_worker(&worker_registry, refusing_port, WorkerType::Regular);
     register_worker(&worker_registry, serving_port, WorkerType::Regular);
-    let mut pipeline =
-        completion_pipeline_with_policy(&worker_registry, PolicyConfig::ConsistentHashing);
+    let mut pipeline = completion_pipeline_with_policy(&worker_registry, "consistent_hashing");
     if prepared {
         pipeline.prepared_input = true;
     }
@@ -1089,7 +1093,7 @@ async fn a_pinned_pd_retry_moves_to_another_prefill_after_an_unavailable_start()
     register_worker(&worker_registry, decode_port, WorkerType::Decode);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::ConsistentHashing)),
+        placing_by("consistent_hashing"),
         None,
         None,
         Duration::from_secs(60),
@@ -1743,7 +1747,7 @@ async fn a_request_header_opts_into_the_decision_record_with_its_worker() {
         serde_json::from_str(response.headers()["x-smg-cache-trace"].to_str().unwrap()).unwrap();
     assert_eq!(trace["attempt"], 0);
     assert_eq!(trace["selections"][0]["worker"], worker.url());
-    assert_eq!(trace["selections"][0]["origin"], "policy");
+    assert_eq!(trace["selections"][0]["origin"], "engine");
     assert!(trace["selections"][0].get("candidates").is_none());
     assert_eq!(response.headers()["x-smg-routed-worker-id"], worker.url());
 
@@ -2388,7 +2392,7 @@ async fn responses_context_over(
 ) -> ResponsesContext {
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -2484,6 +2488,13 @@ async fn background_generation_completes_unaborted(
     wait_for_load_released(worker, deadline).await;
 }
 
+fn responses_profile(model: &str) -> ResponsesProfile {
+    ResponsesProfile {
+        provider: ProviderProfile::for_model(model),
+        prompt_effort: None,
+    }
+}
+
 #[tokio::test]
 async fn a_client_that_leaves_a_stalled_responses_stream_aborts_it_on_the_engine_at_once() {
     let scheduler = GatedScheduler {
@@ -2501,6 +2512,7 @@ async fn a_client_that_leaves_a_stalled_responses_stream_aborts_it_on_the_engine
         None,
         anonymous(),
         MODEL.to_string(),
+        responses_profile(MODEL),
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);
@@ -2553,6 +2565,7 @@ async fn a_client_that_leaves_a_background_responses_stream_leaves_its_generatio
         None,
         anonymous(),
         MODEL.to_string(),
+        responses_profile(MODEL),
         BackgroundStream::new(slot),
     )
     .await;
@@ -2751,7 +2764,7 @@ async fn v41_run_chat_on(
     register_worker_with_labels(&worker_registry, port, WorkerType::Regular, worker_labels);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -2761,12 +2774,14 @@ async fn v41_run_chat_on(
     let components = v41_components(dir, worker_registry, with_multimodal).await;
     let request: Arc<ChatCompletionRequest> =
         Arc::new(serde_json::from_value(request).expect("chat request"));
+    let provider = ProviderProfile::for_model(&request.model);
     let response = pipeline
         .execute_chat(
             request,
             None,
             None,
             MODEL.to_string(),
+            provider,
             components,
             None,
             None,
@@ -3425,7 +3440,7 @@ async fn a_non_streamed_request_cut_at_the_request_timeout_counts_against_the_wo
     let decode = register_worker(&registry, decode_port, WorkerType::Decode);
     let deps = PipelineDeps::new(
         registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -3528,7 +3543,7 @@ async fn a_request_that_completes_before_the_request_timeout_is_unchanged() {
     let worker = register_worker(&worker_registry, port, WorkerType::Regular);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -3579,19 +3594,22 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
     register_worker(&worker_registry, port, WorkerType::Regular);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
     )
     .with_request_timeout(REQUEST_TIMEOUT);
     let ctx = responses_context_with_deps(Endpoint::Chat, Mode::Regular, &deps, 0).await;
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let _guard = metrics::set_default_local_recorder(&recorder);
     let response = route_responses(
         &ctx,
         responses_request(false),
         None,
         anonymous(),
         MODEL.to_string(),
+        responses_profile(MODEL),
     )
     .await;
     assert_eq!(response.status(), http::StatusCode::OK);
@@ -3606,6 +3624,16 @@ async fn a_responses_stream_to_a_silent_worker_names_the_request_timeout() {
     assert!(
         body.contains("\"code\":\"call_upstream_timeout\""),
         "the event names the timeout as the 504 does: {body}"
+    );
+    let rendered = recorder.handle().render();
+    let errors: Vec<_> = rendered
+        .lines()
+        .filter(|line| line.starts_with("smg_router_request_errors_total{"))
+        .collect();
+    assert_eq!(errors.len(), 1, "{rendered}");
+    assert!(
+        errors[0].contains(r#"endpoint="responses""#) && errors[0].ends_with(" 1"),
+        "{rendered}"
     );
 }
 
@@ -3627,7 +3655,7 @@ async fn a_refused_dial_is_answered_without_the_workers_address() {
     register_worker(&worker_registry, address.port(), WorkerType::Regular);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),
@@ -3758,7 +3786,7 @@ async fn silent_worker_pipeline(
     let worker = register_worker(&worker_registry, port, WorkerType::Regular);
     let deps = PipelineDeps::new(
         worker_registry.clone(),
-        Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+        placing_by("random"),
         None,
         None,
         Duration::from_secs(60),

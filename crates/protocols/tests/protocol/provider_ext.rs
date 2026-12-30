@@ -1483,6 +1483,29 @@ fn k3_ids_in_paths_and_prefixes_get_the_sampling_pins() {
 }
 
 #[test]
+fn medium_thinking_effort_belongs_to_k31_and_not_k3_or_k310() {
+    use openai_protocol::profile::ProviderProfile;
+    const K31_OVER_K3: &str = "version-pin/kimi-k3.1-pro";
+    const K3_OVER_K31: &str = "version-pin/kimi-k3";
+    ProviderProfile::register_model_aliases([
+        (K31_OVER_K3, "version-target/kimi-k3"),
+        (K3_OVER_K31, "version-target/kimi-k3.1-pro"),
+    ]);
+    for (model, accepts) in [
+        (K31_OVER_K3, false),
+        (K3_OVER_K31, true),
+        ("moonshotai/Kimi-K3.1-Pro", true),
+        ("nvidia/Kimi-K3.1-Pro-NVFP4", true),
+        ("kimi_k3.1", true),
+        ("kimi-k3", false),
+        ("kimi-k3.10", false),
+    ] {
+        let req = sampling_request(model, json!({"thinking":{"effort":"medium"}}));
+        assert_eq!(req.validate().is_ok(), accepts, "{model}");
+    }
+}
+
+#[test]
 fn k3_rejects_invalid_thinking_effort_and_adaptive_type() {
     for (thinking, code) in [
         (

@@ -203,7 +203,7 @@ pub struct Status {
     pub audit: bool,
 }
 
-#[cfg(feature = "controller")]
+#[cfg(all(test, feature = "controller"))]
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) enum Stored {
     Read(Document),

@@ -184,11 +184,11 @@ fn usage_chunk(events: &[Value]) -> Value {
     event["usage"].clone()
 }
 
-async fn streamed_chat_usage(
+async fn streamed_chat_events(
     (stream, server): Scripted,
     request: &ChatCompletionRequest,
     reservation: Option<Arc<SharedReservationHandle>>,
-) -> Value {
+) -> Vec<Value> {
     let (tx, rx) = sse_channel();
     let result = processor()
         .process_streaming_chunks(
@@ -209,7 +209,15 @@ async fn streamed_chat_usage(
     let events = collect_events(rx).await;
     server.abort();
     assert!(result.is_ok(), "{result:?}");
-    usage_chunk(&events)
+    events
+}
+
+async fn streamed_chat_usage(
+    scripted: Scripted,
+    request: &ChatCompletionRequest,
+    reservation: Option<Arc<SharedReservationHandle>>,
+) -> Value {
+    usage_chunk(&streamed_chat_events(scripted, request, reservation).await)
 }
 
 async fn non_streamed_chat(
@@ -1363,12 +1371,22 @@ async fn chat_settlement_carries_the_engines_counts_streamed_and_not() {
         "stream_options": {"include_usage": true},
     }))
     .expect("chat request");
-    streamed_chat_usage(
+    let events = streamed_chat_events(
         engine_stream(vec![chunk(0, "hi")]).await,
         &request,
         Some(handle),
     )
     .await;
+    assert!(
+        events.iter().all(|event| event["usage"].is_null()),
+        "incomplete stream must not emit usage: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| event["choices"].as_array().is_some_and(Vec::is_empty)),
+        "incomplete stream must not emit a usage-only chunk: {events:?}"
+    );
     assert!(backend.settlements().is_empty());
     assert_eq!(backend.closes(), 1);
 }

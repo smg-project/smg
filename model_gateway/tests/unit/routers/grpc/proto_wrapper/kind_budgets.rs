@@ -1,7 +1,10 @@
 use smg_grand_central::engine::fingerprint;
 
 use super::*;
-use crate::routers::common::{placement::hold::engine_under, snapshot::test_support::grpc_worker};
+use crate::routers::common::{
+    placement::{hold::engine_under, tests::engine_registry},
+    snapshot::test_support::grpc_worker,
+};
 
 type Gateway = (Arc<WorkerRegistry>, PolicyRegistry);
 
@@ -11,7 +14,7 @@ fn gateway_under(limit: serde_json::Value) -> Gateway {
     let registry = Arc::new(WorkerRegistry::new());
     let worker = grpc_worker("grpc://w:30000", MODEL, RuntimeType::Vllm, &[]);
     registry.register(worker).expect("worker registers");
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     let spec = limited_spec(document, serde_json::json!([limit]));
     policies.set_engine(engine_under(&registry, &spec));

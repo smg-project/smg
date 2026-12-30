@@ -4,7 +4,10 @@ use std::{
     iter::once,
     mem,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     thread::panicking,
     time::Duration,
 };
@@ -35,7 +38,8 @@ use crate::{
     service::{
         proto::{
             gateway_frame, gateway_veto, released, Busy, DecideRequest, Decision, Demands,
-            EncodePlaced, Pin, Released, Side, SpecPush, WatchWorkersRequest, Welcome,
+            EncodePlaced, FlushWorkerCacheRequest, FlushWorkerCacheResponse, Pin, Released, Side,
+            SpecPush, WatchWorkersRequest, Welcome,
         },
         protocol::{
             frame_ranges::{self, Refusal, HELLO_LEASES, MAX_FRAME, MAX_REQUEST_ID},
@@ -49,12 +53,22 @@ use crate::{
 mod records;
 mod session;
 
-const FRAME_QUEUE: usize = 65_536;
+pub(crate) const FRAME_QUEUE: usize = 65_536;
 
 /// Most reports kept with no session open: half a queue, so the next takes all and has room left.
 const LINE: usize = FRAME_QUEUE / 2;
 
 type Queued = (gateway_frame::Frame, Option<Instant>);
+
+/// Why a session-pinned `Dispatched` report was refused without enqueueing or buffering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionGone {
+    /// No controller session is currently open, or its report queue rejected the frame.
+    Closed,
+    /// A newer controller session has replaced the session that issued the lease.
+    Changed,
+}
 
 const UNANSWERED: usize = 4_096;
 
@@ -158,10 +172,16 @@ impl Link {
     /// Opens the next session at `endpoint`, sending first the reports that waited, in order; an
     /// open one is let go ([`Error::Redialed`]) once the dial and `Leader` ask have answered.
     pub async fn redial(&self, endpoint: Endpoint, gateway_id: &str) -> Result<(), Error> {
-        self.dial(endpoint, gateway_id, false).await
+        self.dial(endpoint, gateway_id, false, ANSWER_WAIT).await
     }
 
-    pub(crate) async fn dial(&self, ep: Endpoint, id: &str, mtls: bool) -> Result<(), Error> {
+    pub(crate) async fn dial(
+        &self,
+        ep: Endpoint,
+        id: &str,
+        mtls: bool,
+        connect_wait: Duration,
+    ) -> Result<(), Error> {
         let (endpoint, gateway_id) = (ep, id);
         let shared = &self.shared;
         // One open at a time: a later dial's hello leaves after an earlier one's welcome, so
@@ -169,7 +189,8 @@ impl Link {
         let _dialing = shared.dialing().await;
         let endpoint = kept_alive(endpoint);
         let told = (!mtls).then_some(gateway_id);
-        let (mut stub, floor, offered) = dial_leader(endpoint.connect(), told, ANSWER_WAIT).await?;
+        let (mut stub, floor, offered) =
+            dial_leader(endpoint.connect(), told, connect_wait, ANSWER_WAIT).await?;
         let (report, reports) = mpsc::channel(FRAME_QUEUE);
         let (request, requests) = mpsc::unbounded_channel();
         let (seat, floor) = shared.seat(stub.clone(), floor, report, request);
@@ -281,6 +302,16 @@ impl Link {
         Watch::open(&mut stub, request, ANSWER_WAIT).await
     }
 
+    /// Purges controller sent-prefix trees and predictors for `request`'s workers within `wait`.
+    pub async fn flush_worker_cache(
+        &self,
+        request: FlushWorkerCacheRequest,
+        wait: Duration,
+    ) -> Result<FlushWorkerCacheResponse, Error> {
+        let mut stub = self.shared.watch_stub()?;
+        super::flush_worker_cache(&mut stub, request, wait).await
+    }
+
     /// The highest term an answer carried.
     pub fn term_floor(&self) -> u64 {
         self.shared.term_floor()
@@ -362,6 +393,30 @@ impl Link {
     /// here is lifted by the next hello: use [`Self::veto`].
     pub fn queue_frame(&self, frame: gateway_frame::Frame) {
         self.shared.report(frame, false);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_dispatched_on_session(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), SessionGone> {
+        self.shared
+            .report_dispatched_on_session(expected, frame)
+            .map_err(|(gone, teardown)| {
+                if let Some(teardown) = teardown {
+                    teardown.finish();
+                }
+                gone
+            })
+    }
+
+    pub(crate) fn queue_dispatched_on_session_deferred(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), (SessionGone, Option<DeferredClose>)> {
+        self.shared.report_dispatched_on_session(expected, frame)
     }
 
     pub(crate) fn tell(&self, frame: gateway_frame::Frame) {
@@ -479,7 +534,22 @@ fn in_range(request: &DecideRequest) -> Result<(), Error> {
         if let Some(stated) = &request.demands {
             frame_ranges::stated_demands(stated)?;
         }
-        frame_ranges::named_profile(&request.named_profile)
+        frame_ranges::named_profile(&request.named_profile)?;
+        frame_ranges::canary_ring_positions(&request.canary_ring_positions)?;
+        let effective_phase = if decode_of != 0 {
+            Phase::Decode
+        } else if request.encode.is_some() {
+            Phase::Prefill
+        } else {
+            phase
+        };
+        let native_realtime = request.demands.as_ref().is_some_and(|d| d.native_realtime);
+        frame_ranges::tried_engines(
+            &request.tried_engines,
+            effective_phase,
+            native_realtime,
+            request.decode_later && decode_of == 0,
+        )
     });
     match checked {
         Ok(()) => Ok(()),
@@ -526,6 +596,7 @@ struct State {
     ended: Option<Arc<Error>>,
     cut: usize,
     session: u64,
+    current_session: Arc<AtomicU64>,
     welcome: Arc<Welcome>,
     // 0 until a frame of the controller states a count, and 1 where no controller is to state one.
     gateways: u32,
@@ -548,8 +619,10 @@ struct State {
     tickets: FxHashMap<u64, Filed>,
     unfiled: VecDeque<(u64, Instant)>,
     unfiled_until: Option<Instant>,
-    turned: Vec<(u64, Instant)>,
-    gone: VecDeque<u64>,
+    turned: FxHashMap<u64, Instant>,
+    gone: VecDeque<(u64, u64)>,
+    gone_ids: FxHashMap<u64, u64>,
+    gone_seq: u64,
     roomless: BTreeSet<u64>,
 }
 
@@ -713,23 +786,58 @@ impl State {
             .is_some_and(|gateways| mem::replace(&mut self.gateways, gateways) != gateways)
     }
 
+    fn sync_current(&self) {
+        let on = self.open.is_some() || self.seated.is_some();
+        self.current_session
+            .store(if on { self.session } else { 0 }, Ordering::Release);
+    }
+
+    fn prune_turned(&mut self, now: Instant) {
+        self.turned
+            .retain(|_, came| now.saturating_duration_since(*came) < DISPATCH_TTL);
+    }
+
     /// Returns `false` where [`TURNS`] are kept already: the reader then ends the session.
-    fn turn(&mut self, id: u64, now: Instant, wakes: &mut Wakes) -> bool {
+    fn turn(&mut self, id: u64, now: Instant, pruned: &mut bool, wakes: &mut Wakes) -> bool {
         if let Some(filed) = self.tickets.get_mut(&id) {
             filed.turned |= !wakes.mark(&filed.waiter);
             return true;
         }
-        if self.gone.contains(&id) {
+        if self.gone_ids.contains_key(&id) {
             return true;
         }
-        let fresh =
-            |(_, came): &(u64, Instant)| now.saturating_duration_since(*came) < DISPATCH_TTL;
-        self.turned.retain(fresh);
-        let room = self.turned.len() < TURNS;
-        if room {
-            self.turned.push((id, now));
+        if !*pruned {
+            self.prune_turned(now);
+            *pruned = true;
         }
-        room
+        if let Some(came) = self.turned.get_mut(&id) {
+            *came = now;
+            return true;
+        }
+        if self.turned.len() >= TURNS {
+            return false;
+        }
+        self.turned.insert(id, now);
+        true
+    }
+
+    fn remember_gone(&mut self, id: u64) {
+        self.gone_seq += 1;
+        let seq = self.gone_seq;
+        self.gone_ids.insert(id, seq);
+        while self.gone_ids.len() > TURNS {
+            let Some((old_seq, oldest)) = self.gone.pop_front() else {
+                break;
+            };
+            if self.gone_ids.get(&oldest) == Some(&old_seq) {
+                self.gone_ids.remove(&oldest);
+            }
+        }
+        if self.gone.len() >= 2 * TURNS {
+            self.gone
+                .retain(|(old_seq, old_id)| self.gone_ids.get(old_id) == Some(old_seq));
+        }
+        self.gone.push_back((seq, id));
     }
 
     /// Lowest ticket first, as a new leader holds no ticket until asked.
@@ -743,10 +851,7 @@ impl State {
     }
 
     fn files(&mut self, id: u64, waiter: &Arc<Waiter>) -> bool {
-        let early = self.turned.iter().position(|(turn, _)| *turn == id);
-        if let Some(early) = early {
-            self.turned.swap_remove(early);
-        }
+        let early = self.turned.remove(&id);
         let filed = Filed {
             waiter: Arc::clone(waiter),
             turned: false,
@@ -782,13 +887,12 @@ impl State {
         self.unfiled.push_back((id, until));
     }
 
-    fn is_current(&self, session: u64) -> bool {
-        self.session == session && (self.open.is_some() || self.seated.is_some())
-    }
-
     /// Takes the open session's queues and waiters for the caller to drop outside the lock.
     fn close(&mut self, why: Error) -> Option<Open> {
         let mut open = self.open.take()?;
+        self.sync_current();
+        #[cfg(test)]
+        tests::run_at_the_close();
         self.hand_back(open.unread.as_mut(), &mut open.retired);
         self.refused(&why);
         self.ended = Some(Arc::new(why));
@@ -1130,6 +1234,30 @@ impl Open {
         }
         if let Some(panic) = first {
             resume_unwind(panic);
+        }
+    }
+}
+
+/// Session teardown returned to callers that must drop their own lock before waking `Link::closed`.
+#[must_use = "finish after dropping any caller lock"]
+pub(crate) struct DeferredClose(Option<Box<Open>>);
+
+impl DeferredClose {
+    fn new(open: Open) -> Self {
+        Self(Some(Box::new(open)))
+    }
+
+    pub(crate) fn finish(mut self) {
+        if let Some(open) = self.0.take() {
+            open.drop_contained();
+        }
+    }
+}
+
+impl Drop for DeferredClose {
+    fn drop(&mut self) {
+        if let Some(open) = self.0.take() {
+            open.drop_contained();
         }
     }
 }

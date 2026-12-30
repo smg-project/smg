@@ -435,6 +435,12 @@ pub(crate) trait TagForStart: fmt::Debug + Send + Sync {
     fn starts_at_once(&self) -> bool {
         false
     }
+
+    /// Whether the tag is left out for an engine that does not say it compiles one
+    /// ([`utils::WorkerDecoding::strict_tools`]).
+    fn only_where_compiled(&self) -> bool {
+        false
+    }
 }
 
 /// Both variants retain the requested `require_reasoning` before a first-token grammar
@@ -523,9 +529,12 @@ impl ToolConstraintStamp {
                 require_reasoning,
             } => {
                 let decoding = utils::WorkerDecoding::of(Some(workers));
-                let shaped = tag
-                    .tag_for(decoding.start, decoding.vocabulary)
-                    .map_err(failed)?;
+                let shaped = if tag.only_where_compiled() && !decoding.strict_tools {
+                    None
+                } else {
+                    tag.tag_for(decoding.start, decoding.vocabulary)
+                        .map_err(failed)?
+                };
                 let first_token = tag.starts_at_once()
                     || (shaped.is_some() && decoding.start == GrammarStart::FirstToken);
                 match (shaped, tag.schema()) {

@@ -168,7 +168,7 @@ impl Row {
                 overlap_decay: 0.0,
                 selection_temperature: 0.0,
                 cache_index: IndexKind::Tree,
-                cache_ttl_secs: 180,
+                cache_ttl_secs: None,
                 cache_boundaries: Vec::new(),
                 selection_policy: None,
                 selection_accounting_ttl_ms: 0,

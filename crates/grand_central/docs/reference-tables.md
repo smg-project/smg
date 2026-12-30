@@ -109,7 +109,7 @@ A controller built with worker discovery also accepts the gateway's discovery fl
 ## What the gateway answers
 
 With a policy spec or a controller, an SMG gateway can also answer a request in these ways.
-When the gateway decides locally, a `refusal` block can change the status and add headers for the three 429 responses and overload refusals (default 503).
+A `refusal` block can change the status and add headers for the three 429 responses and overload refusals (default 503), both locally and under a controller.
 The JSON `error.type` follows the status.
 The error code and retry hint stay the same.
 
@@ -171,7 +171,7 @@ Grand Central refuses under these names of its own, which no built-in stage has:
 | `decoding` | A retry with an output constraint found no worker that handles the constraint as its first worker did. |
 | `realtime` | The request sets up a realtime session, and no worker accepts one. |
 | `written-rows` | A worker is under a veto that a plugin stage of the profile cannot see, as on the prefill or decode side of an `epd` request. |
-| `shadow-frames` | A shadow profile with a plugin stage was skipped, because the request had too little time left for the plugin's calls; no request is refused by it. |
+| `shadow-frames` | A compare profile with a plugin stage was skipped, because the request had too little time left for the plugin's calls; no request is refused by it. |
 | `budget` | Earlier decisions of the same call used up the request's time budget. |
 | `controller` | On a gateway under a controller, the controller refused the request under a name that the gateway does not pass on. |
 

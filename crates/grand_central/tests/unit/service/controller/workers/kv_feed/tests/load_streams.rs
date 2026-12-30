@@ -16,6 +16,7 @@ use crate::{
         },
         elector::ElectionSettings,
     },
+    tests::shutdown,
     worker_host::KvHost,
 };
 
@@ -154,9 +155,7 @@ async fn served<F: Future<Output = ()>>(
         series,
     });
     let (stop, stopped) = oneshot::channel();
-    let serve = Box::pin(controller.serve(async {
-        let _ = stopped.await;
-    }));
+    let serve = Box::pin(controller.serve(shutdown::requested(stopped)));
     let case = async {
         case(replica).await;
         stop.send(()).expect("the controller is still serving");
@@ -190,7 +189,7 @@ async fn held_by_another() -> (tempfile::TempDir, Config, Running) {
         .expect("the lease's directory stands");
     let (standing, mut stood) = watch::channel(ElectionObservation::default());
     let deadline = Instant::now() + WHOLE;
-    let held = election::start(other, Arc::new(MemoryStore::new()), standing)
+    let held = election::start(other, Arc::new(MemoryStore::new()), None, standing)
         .expect("the election's thread starts");
 
     let taken = stood.wait_for(|seen| seen.holder == holder);

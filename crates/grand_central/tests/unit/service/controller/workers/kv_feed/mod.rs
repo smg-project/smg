@@ -29,6 +29,7 @@ mod tests {
             workers::worker_objects::WorkerObjects, Controller,
         },
         store::{MemoryStore, Registrant, Signals, WorkerFacts, WorkerStatus},
+        tests::shutdown,
         worker_host::{
             tests::HolderDoor, KvFeed, KvTables, Members, MembershipWriter as _, Objects,
             Precondition,
@@ -163,11 +164,16 @@ mod tests {
             .collector()
             .on_worker_added(&old, SubscriptionKind::Events)
             .await;
+        let old = f.streaming(FIRST).await;
+        let permits = removals_held().await;
         f.lay(facts(FIRST, WireModes::GRPC, true));
         f.check(async {
-            assert!(f.feed.collector().slot_ids(FIRST).await.1.is_some());
+            while f.feed.collector().slot_ids(FIRST).await != (None, Some(old)) {
+                sleep(POLL).await;
+            }
             f.lay(facts(SECOND, WireModes::GRPC, true));
             f.new_slot(SECOND, None).await;
+            drop(permits);
         })
         .await
         .expect("the worker laid during the first turn takes a slot");
@@ -199,13 +205,11 @@ mod tests {
             assert!(!f.feed.collector().task_ended(FIRST).await);
             assert_eq!(f.lay(facts(FIRST, WireModes::HTTP, true)), row);
             assert_eq!(f.objects.object(row).as_ref(), Some(&id));
-            f.lay(facts(SECOND, WireModes::GRPC, true));
-            f.new_slot(SECOND, None).await;
-            assert_eq!(f.feed.collector().slot_ids(FIRST).await, (None, None));
+            f.freed(FIRST).await;
             assert!(f.feed.collector().task_ended(FIRST).await);
         })
         .await
-        .expect("the feed starts and processes the next worker");
+        .expect("the feed ends the former stream");
     }
 
     #[tokio::test]
@@ -273,6 +277,25 @@ mod tests {
             .await
             .expect("the feed processes the indexed worker behind the other");
         }
+    }
+
+    #[tokio::test]
+    async fn a_monitor_set_while_the_feed_runs_counts_for_the_next_worker() {
+        let f = Fixture::new();
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(f.objects.registry()),
+            Arc::new(LoadReaders::Blind),
+            1,
+            false,
+            true,
+        ));
+        f.check(async {
+            f.feed.set_loads_wanted(&monitor);
+            f.lay(facts(FIRST, WireModes::GRPC, false));
+            f.new_slot(FIRST, None).await;
+        })
+        .await
+        .expect("the worker laid behind the monitor streams its loads");
     }
 
     #[tokio::test]
@@ -471,6 +494,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replacement_behind_a_slow_teardown_holds_up_no_other_worker() {
+        let f = Fixture::new();
+        f.lay(facts(FIRST, WireModes::GRPC, true));
+        f.check(async {
+            let old = f.streaming(FIRST).await;
+            let permits = removals_held().await;
+            f.lay(facts(FIRST, WireModes::GRPC, true));
+            while f.feed.collector().slot_ids(FIRST).await != (None, Some(old)) {
+                sleep(POLL).await;
+            }
+            // The stream of the worker laid behind each change shows that the feed read the change.
+            for (wire, behind) in [(WireModes::HTTP, SECOND), (WireModes::GRPC, LAST)] {
+                f.lay(facts(FIRST, wire, true));
+                f.lay(facts(behind, WireModes::GRPC, true));
+                f.new_slot(behind, None).await;
+                assert_eq!(f.feed.collector().slot_ids(FIRST).await, (None, Some(old)));
+            }
+            drop(permits);
+            let new = f.new_slot(FIRST, Some(old)).await;
+            let registry = f.objects.registry();
+            let id = registry.get_id_by_url(FIRST).expect("the last worker's id");
+            let last = registry.get_by_url(FIRST).expect("the last worker");
+            f.feed.tell(&id, &last).await;
+            assert_eq!(f.feed.collector().slot_ids(FIRST).await, (Some(new), None));
+        })
+        .await
+        .expect("the second worker streams while the first one's teardown waits");
+    }
+
+    #[tokio::test]
     async fn a_removal_and_a_later_add_of_one_address_keep_their_order() {
         let f = Fixture::new();
         let row = f.lay(facts(FIRST, WireModes::GRPC, true));
@@ -563,9 +616,7 @@ mod tests {
         let applied = AppliedSpec::validate(&spec).expect("the preset validates");
         store.apply(applied).expect("the first generation");
         let (stop, stopped) = oneshot::channel();
-        let serve = Box::pin(controller.serve(async {
-            let _ = stopped.await;
-        }));
+        let serve = Box::pin(controller.serve(shutdown::requested(stopped)));
         let case = async {
             let ready = |facts: WorkerFacts| {
                 let written = objects.upsert(&store, facts, Registrant::Control);
@@ -698,9 +749,7 @@ mod tests {
         let (store, objects) = (controller.store(), controller.workers.holder());
         let readiness = controller.readiness();
         let (stop, stopped) = oneshot::channel();
-        let serve = Box::pin(controller.serve(async {
-            let _ = stopped.await;
-        }));
+        let serve = Box::pin(controller.serve(shutdown::requested(stopped)));
         let case = async {
             // The worker is laid after the take: a quiet stream's first records come within its
             // first seconds, and a standby drops them.

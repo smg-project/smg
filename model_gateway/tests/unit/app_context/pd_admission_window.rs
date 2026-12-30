@@ -95,9 +95,7 @@ fn remote_follower_publishes_decode_windows_warns_once_and_updates_on_change() {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -353,9 +351,7 @@ fn remote_follower_clears_decode_window_on_removal_and_same_url_role_change() {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -505,9 +501,7 @@ fn remote_follower_with_pd_admission_disabled_publishes_zero_and_never_warns() {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));
@@ -593,9 +587,7 @@ fn remote_follower_warns_again_for_new_controller_incarnation_at_same_url() {
             let mut readiness = controller.readiness();
             let (store, holder) = (controller.store(), controller.workers());
             let (stop, stopped) = oneshot::channel::<()>();
-            let served = controller.serve(async {
-                let _ = stopped.await;
-            });
+            let served = controller.serve(controller_shutdown(stopped));
 
             let gateway = async {
                 assert_eq!(readiness.wait_for(State::Leader).await, Some(State::Leader));

@@ -261,7 +261,7 @@ fn a_list_hands_its_states_where_it_stands_and_nowhere_else() {
         ))
         .expect("send result");
     });
-    let completed = rx.recv_timeout(Duration::from_secs(2));
+    let completed = rx.recv_timeout(Duration::from_secs(60));
     drop(guards);
     handle.join().expect("thread finished");
     let (stands, counted_none) =

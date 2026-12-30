@@ -6,7 +6,10 @@ use std::{
 use axum::response::Response;
 use openai_protocol::responses::{McpAllowedTools, ResponseTool, ResponsesRequest};
 use serde_json::{json, Value};
-use smg_mcp::{BuiltinToolType, McpOrchestrator, McpServerBinding, McpServerConfig, McpTransport};
+use smg_mcp::{
+    core::orchestrator::printable_label, BuiltinToolType, McpOrchestrator, McpServerBinding,
+    McpServerConfig, McpTransport,
+};
 use tracing::{debug, warn};
 use url::Url;
 
@@ -16,7 +19,6 @@ use crate::{
         self, apply_hosted_tool_overrides, extract_hosted_tool_overrides, FormatRegistry,
         ResponseFormat,
     },
-    worker::redacted_url,
 };
 
 /// Default maximum tool loop iterations (safety limit).
@@ -76,18 +78,13 @@ pub async fn connect_mcp_servers(
             .filter(|s| !s.is_empty())
         {
             if !is_http_server_url(server_url) {
-                warn!(
-                    "Ignoring MCP server_url with unsupported scheme: {}",
-                    redacted_url(server_url)
-                );
+                warn!("Ignoring an MCP server_url that does not start with http:// or https://");
                 continue;
             }
 
-            let Ok(parsed_url) = Url::parse(server_url) else {
-                warn!(
-                    "Ignoring malformed MCP server_url: {}",
-                    redacted_url(server_url)
-                );
+            let parsed = Url::parse(server_url)
+                .inspect_err(|reason| warn!("Ignoring malformed MCP server_url: {reason}"));
+            let Ok(parsed_url) = parsed else {
                 continue;
             };
 
@@ -145,7 +142,9 @@ pub async fn connect_mcp_servers(
                     }
                 }
                 Err(err) => {
-                    warn!("Failed to connect MCP server {}: {}", server_key, err);
+                    // A caller may put a credential in any part of the URL but its origin.
+                    let server = parsed_url.origin().ascii_serialization();
+                    warn!("Failed to connect MCP server {server}: {err}");
                 }
             }
         }
@@ -154,7 +153,7 @@ pub async fn connect_mcp_servers(
         else if !mcp_orchestrator.has_static_server(&input.label) {
             warn!(
                 "Ignoring MCP tool '{}': no server_url and no connected MCP server of that name",
-                input.label
+                printable_label(&input.label)
             );
         } else if !mcp_servers.iter().any(|b| b.server_key == input.label) {
             mcp_servers.push(McpServerBinding {
@@ -234,6 +233,14 @@ pub fn extract_builtin_types(tools: &[ResponseTool]) -> Vec<BuiltinToolType> {
 pub fn request_uses_mcp_routing(tools: &[ResponseTool]) -> bool {
     tools.iter().any(|t| matches!(t, ResponseTool::Mcp(_)))
         || !extract_builtin_types(tools).is_empty()
+}
+
+/// The gateway handles explicit MCP tools and built-ins with a configured server.
+/// A built-in without a configured server does not trigger MCP routing.
+pub fn is_gateway_managed(orchestrator: &McpOrchestrator, tool: &ResponseTool) -> bool {
+    matches!(tool, ResponseTool::Mcp(_))
+        || openai_bridge::builtin_type_for_response_tool(tool)
+            .is_some_and(|kind| orchestrator.find_builtin_server(kind).is_some())
 }
 
 /// Function names the request declares itself; a namespace member is `namespace.name`.
@@ -331,7 +338,7 @@ pub async fn ensure_request_mcp_client(
 }
 
 /// A gateway-managed tool must allow the `direct` caller, else 400; no binding with an `mcp` tool
-/// fails before forwarding (424). `Ok(None)`: built-ins pass through to the model.
+/// fails before forwarding (424). `Ok(None)` means no MCP server was bound.
 pub async fn ensure_request_mcp_routing(
     mcp_orchestrator: &Arc<McpOrchestrator>,
     format_registry: &FormatRegistry,
@@ -341,10 +348,7 @@ pub async fn ensure_request_mcp_routing(
         if tool.allows_direct_calls() {
             continue;
         }
-        let gateway_managed = matches!(tool, ResponseTool::Mcp(_))
-            || openai_bridge::builtin_type_for_response_tool(tool)
-                .is_some_and(|kind| mcp_orchestrator.find_builtin_server(kind).is_some());
-        if gateway_managed {
+        if is_gateway_managed(mcp_orchestrator, tool) {
             return Err(error::bad_request(
                 "tool_not_supported",
                 format!(

@@ -6,18 +6,66 @@ use std::{
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 
-use super::{
-    tell, Answer, Ask, Budget, Counter, End, Judged, LimitAmount, Marks, Passed, Size, TakingAlone,
-    Told, Wait, Whole, EVERY, TENANTS,
-};
-// `Charged` and `Limit` are named only by doc links of this module.
+// `Charged` is named only by doc links of this module, and so is `Limit` without `controller`.
 #[cfg(doc)]
-use super::{Charged, Limit};
+use super::Charged;
+#[cfg(any(doc, feature = "controller"))]
+use super::Limit;
+use super::{
+    is_superseded, tell, Answer, Ask, Budget, Counter, End, Judged, LimitAmount, Marks, Passed,
+    Size, Superseded, TakingAlone, Told, Wait, Whole, EVERY, TENANTS,
+};
+#[cfg(feature = "controller")]
+use super::{DIRTY, TIME};
 
 pub(super) const SHARDS: usize = 16;
 
 #[cfg(feature = "controller")]
 type Row<const N: usize> = (u64, Counter<N>);
+#[cfg(feature = "controller")]
+type DeltaRow<const N: usize> = (u64, Option<Counter<N>>);
+
+#[cfg(feature = "controller")]
+pub(super) enum Drained<const N: usize> {
+    Fallback,
+    Unchanged([Counter<N>; 2]),
+    Rows(Vec<DeltaRow<N>>, u32, [Counter<N>; 2]),
+}
+#[cfg(feature = "controller")]
+type Dirty = Option<Box<Vec<u64>>>;
+#[cfg(not(feature = "controller"))]
+type Dirty = ();
+
+#[cfg(feature = "controller")]
+#[inline(always)]
+fn mark<const N: usize>(tenant: u64, counter: &mut Counter<N>, dirty: &mut Dirty) {
+    if let Some(list) = dirty.as_mut().filter(|_| counter.refilled_at & DIRTY == 0) {
+        counter.refilled_at |= DIRTY;
+        if list.len() < TENANTS {
+            list.push(tenant);
+        } else {
+            *dirty = None;
+        }
+    }
+}
+#[cfg(not(feature = "controller"))]
+fn mark<const N: usize>(_: u64, _: &mut Counter<N>, _: &mut Dirty) {}
+
+#[cfg(feature = "controller")]
+#[inline(always)]
+fn mark_fallback<const N: usize>(counter: &mut Counter<N>) {
+    counter.refilled_at |= DIRTY;
+}
+#[cfg(not(feature = "controller"))]
+fn mark_fallback<const N: usize>(_: &mut Counter<N>) {}
+
+#[cfg(feature = "controller")]
+#[inline(always)]
+fn clear_dirty(dirty: &mut Dirty) {
+    *dirty = None;
+}
+#[cfg(not(feature = "controller"))]
+fn clear_dirty(_: &mut Dirty) {}
 
 #[derive(Debug, Default)]
 #[repr(align(128))]
@@ -29,6 +77,7 @@ struct Counted<const N: usize> {
     judged: Judged<N>,
     past_bound: bool,
     inherited: bool,
+    dirty: Dirty,
     told: Told,
 }
 
@@ -39,6 +88,7 @@ impl<const N: usize> Default for Counted<N> {
             judged: Judged::default(),
             past_bound: false,
             inherited: false,
+            dirty: Dirty::default(),
             told: Told::default(),
         }
     }
@@ -70,9 +120,14 @@ impl<const N: usize> Tenants<N> {
         &self,
         (slot, budget): (usize, &Budget),
         (tokens, now): (impl Size, u64),
+        superseded: &Superseded,
     ) -> (Answer, Option<LimitAmount>, u8) {
         let (c, j, _) = &mut *self.fallbacks[slot].lock();
+        let before = c.refilled_at;
         let room = c.charge(budget, tokens, now);
+        if room || (c.refilled_at != before && is_superseded(superseded)) {
+            mark_fallback(c);
+        }
         match j.count(room, || c.lacks(budget, tokens)) {
             None => ([Answer::NoTenant, Answer::PastBound][slot], None, 1 << slot),
             lacked => (Answer::WouldRefuse, lacked, 1 << slot),
@@ -87,29 +142,35 @@ impl<const N: usize> Tenants<N> {
         (budget, default): (&Budget, &Budget),
         tokens: impl Size,
         now: u64,
+        superseded: &Superseded,
     ) -> (Answer, Option<LimitAmount>, u8) {
         if tenant == 0 {
-            return self.charge_fallback((0, default), (tokens, now));
+            return self.charge_fallback((0, default), (tokens, now), superseded);
         }
         let mut shard = self.shard(tenant).0.lock();
         let Counted {
             counters,
             judged,
             past_bound,
+            dirty,
             ..
         } = &mut *shard;
         let counter = match counters.entry(tenant) {
             Entry::Occupied(held) => held.into_mut(),
             Entry::Vacant(free) => {
                 if !self.takes_place() {
-                    let out = self.charge_fallback((1, default), (tokens, now));
+                    let out = self.charge_fallback((1, default), (tokens, now), superseded);
                     *past_bound |= out.0 == Answer::PastBound;
                     return out;
                 }
                 free.insert(Counter::default())
             }
         };
+        let before = counter.refilled_at;
         let room = counter.charge(budget, tokens, now);
+        if room || (counter.refilled_at != before && is_superseded(superseded)) {
+            mark(tenant, counter, dirty);
+        }
         match judged.count(room, || counter.lacks(budget, tokens)) {
             None => (Answer::Passed, None, 0),
             lacked => (Answer::WouldRefuse, lacked, 0),
@@ -127,13 +188,17 @@ impl<const N: usize> Tenants<N> {
         &self,
         (slot, budget): (usize, &Budget),
         (ask, longest): (Ask<S>, &mut Wait),
+        superseded: &Superseded,
         rest: impl FnOnce(&mut Wait) -> Passed<W>,
     ) -> (Passed<W>, u8) {
         let (c, j, _) = &mut *self.fallbacks[slot].lock();
-        c.refill(budget, ask.now);
+        let refilled = c.refill(budget, ask.now);
         let wait = c.wait(budget, ask.tokens);
         *longest = (*longest).max(wait);
         let passed = j.settle(c, budget, ask.tokens, wait, rest(longest));
+        if passed.is_ok() || (refilled && is_superseded(superseded)) {
+            mark_fallback(c);
+        }
         let cause = u8::from(passed.is_ok() || wait != Wait::None) << slot;
         (passed, cause)
     }
@@ -144,31 +209,36 @@ impl<const N: usize> Tenants<N> {
         (budget, default): (&Budget, &Budget),
         ask: Ask<S>,
         longest: &mut Wait,
+        superseded: &Superseded,
         rest: impl FnOnce(&mut Wait) -> Passed<W>,
     ) -> (Passed<W>, u8) {
         if ask.tenant == 0 {
-            return self.enforce_fallback((0, default), (ask, longest), rest);
+            return self.enforce_fallback((0, default), (ask, longest), superseded, rest);
         }
         let mut shard = self.shard(ask.tenant).0.lock();
         let Counted {
             counters,
             judged,
             past_bound,
+            dirty,
             ..
         } = &mut *shard;
         match counters.entry(ask.tenant) {
             Entry::Occupied(held) => {
                 let counter = held.into_mut();
-                counter.refill(budget, ask.now);
+                let refilled = counter.refill(budget, ask.now);
                 let wait = counter.wait(budget, ask.tokens);
                 *longest = (*longest).max(wait);
                 let passed = rest(longest);
                 let passed = judged.settle(counter, budget, ask.tokens, wait, passed);
+                if passed.is_ok() || (refilled && is_superseded(superseded)) {
+                    mark(ask.tenant, counter, dirty);
+                }
                 (passed, 0)
             }
             Entry::Vacant(free) => {
                 if !self.takes_place() {
-                    let out = self.enforce_fallback((1, default), (ask, longest), rest);
+                    let out = self.enforce_fallback((1, default), (ask, longest), superseded, rest);
                     *past_bound |= out.0.is_ok();
                     return out;
                 }
@@ -179,6 +249,7 @@ impl<const N: usize> Tenants<N> {
                 let passed = rest(longest);
                 let passed = judged.settle(&mut counter, budget, ask.tokens, wait, passed);
                 if passed.is_ok() {
+                    mark(ask.tenant, &mut counter, dirty);
                     free.insert(counter);
                 } else {
                     self.held.fetch_sub(1, Relaxed);
@@ -195,6 +266,7 @@ impl<const N: usize> Tenants<N> {
             tell(told, end);
         }
         c.true_up(budget, end, now);
+        mark_fallback(c);
     }
 
     /// A word made again ([`Charged::again`]) cannot say whether the tenant's own slot saw the
@@ -212,6 +284,7 @@ impl<const N: usize> Tenants<N> {
             counters,
             past_bound,
             inherited,
+            dirty,
             told,
             ..
         } = &mut *shard;
@@ -222,6 +295,9 @@ impl<const N: usize> Tenants<N> {
             self.settle_taking(counters, tenant, budgets, end, now);
         } else {
             self.settle_end(counters, tenant, budgets, end, now);
+        }
+        if let Some(counter) = counters.get_mut(&tenant) {
+            mark(tenant, counter, dirty);
         }
     }
 
@@ -254,8 +330,10 @@ impl<const N: usize> Tenants<N> {
             Entry::Vacant(_) if !Counter::<N>::taken_from_by(end) => return,
             Entry::Vacant(free) => {
                 if !self.takes_place() {
-                    let fb = &self.fallbacks[1];
-                    return fb.lock().0.true_up(default, TakingAlone(end), now);
+                    let c = &mut self.fallbacks[1].lock().0;
+                    c.true_up(default, TakingAlone(end), now);
+                    mark_fallback(c);
+                    return;
                 }
                 free.insert(Counter::default())
             }
@@ -268,11 +346,14 @@ impl<const N: usize> Tenants<N> {
         &self,
         (budget, default): (&Budget, &Budget),
         ask: Ask<impl Size>,
+        superseded: &Superseded,
         read: F,
     ) -> R {
         let fallback = |slot: usize, read: F| {
             let (counter, judged, _) = &mut *self.fallbacks[slot].lock();
-            counter.refill(default, ask.now);
+            if counter.refill(default, ask.now) && is_superseded(superseded) {
+                mark_fallback(counter);
+            }
             read(default, counter, judged, 1 << slot)
         };
         if ask.tenant == 0 {
@@ -280,11 +361,16 @@ impl<const N: usize> Tenants<N> {
         }
         let mut shard = self.shard(ask.tenant).0.lock();
         let Counted {
-            counters, judged, ..
+            counters,
+            judged,
+            dirty,
+            ..
         } = &mut *shard;
         match counters.get_mut(&ask.tenant) {
             Some(counter) => {
-                counter.refill(budget, ask.now);
+                if counter.refill(budget, ask.now) && is_superseded(superseded) {
+                    mark(ask.tenant, counter, dirty);
+                }
                 read(budget, counter, judged, 0)
             }
             None if self.held.load(Relaxed) >= TENANTS => {
@@ -297,12 +383,30 @@ impl<const N: usize> Tenants<N> {
 
     /// Return places under the shard's lock so a concurrent install cannot replace `held` before
     /// the debit.
-    pub(super) fn sweep<'a>(&self, budget: impl Fn(u64) -> &'a Budget, now: u64) {
+    pub(super) fn sweep<'a>(
+        &self,
+        budget: impl Fn(u64) -> &'a Budget,
+        now: u64,
+        superseded: &Superseded,
+    ) {
         for shard in &self.shards {
             let mut shard = shard.0.lock();
-            let counters = &mut shard.counters;
+            let s = &mut *shard;
+            let (counters, dirty) = (&mut s.counters, &mut s.dirty);
             let held = counters.len();
-            counters.retain(|tenant, counter| !counter.filled(budget(*tenant), now));
+            let mark_refill = is_superseded(superseded);
+            counters.retain(|&t, c| {
+                let before = c.refilled_at;
+                if c.filled(budget(t), now) {
+                    mark(t, c, dirty);
+                    false
+                } else {
+                    if mark_refill && c.refilled_at != before {
+                        clear_dirty(dirty);
+                    }
+                    true
+                }
+            });
             let dropped = held - counters.len();
             if dropped != 0 && counters.len().saturating_mul(4) <= counters.capacity() {
                 counters.shrink_to_fit();
@@ -312,7 +416,10 @@ impl<const N: usize> Tenants<N> {
             }
         }
         for slot in &self.fallbacks {
-            slot.lock().0.refill(budget(0), now);
+            let c = &mut slot.lock().0;
+            if c.refill(budget(0), now) && is_superseded(superseded) {
+                mark_fallback(c);
+            }
         }
     }
 
@@ -342,21 +449,34 @@ impl<const N: usize> Tenants<N> {
     }
 
     #[cfg(feature = "controller")]
-    pub(super) fn rows(&self) -> Option<(Vec<Row<N>>, u32, [Counter<N>; 2])> {
+    pub(super) fn rows(&self, track: bool) -> Option<(Vec<Row<N>>, u32, [Counter<N>; 2])> {
         let mut rows = Vec::with_capacity(self.held.load(Relaxed));
         let mut blocked = 0;
         for (index, shard) in self.shards.iter().enumerate() {
-            let shard = shard.0.lock();
+            let mut shard = shard.0.lock();
             if shard.past_bound || shard.inherited {
                 blocked |= 1 << index;
             }
             if rows.len() + shard.counters.len() > TENANTS {
                 return None;
             }
+            if track {
+                shard.dirty.get_or_insert_with(Box::default).clear();
+                for c in shard.counters.values_mut() {
+                    c.refilled_at &= TIME;
+                }
+            }
             rows.extend(shard.counters.iter().map(|(&key, &counter)| (key, counter)));
         }
         rows.sort_unstable_by_key(|&(key, _)| key);
-        Some((rows, blocked, self.fallbacks.each_ref().map(|s| s.lock().0)))
+        let fallbacks = self.fallbacks.each_ref().map(|s| {
+            let c = &mut s.lock().0;
+            if track {
+                c.refilled_at &= TIME;
+            }
+            *c
+        });
+        Some((rows, blocked, fallbacks))
     }
 
     #[cfg(feature = "controller")]
@@ -391,11 +511,96 @@ impl<const N: usize> Tenants<N> {
             let next = next.0.get_mut();
             std::mem::swap(&mut held.counters, &mut next.counters);
             held.inherited = next.inherited;
+            held.dirty = None;
         }
         for (held, next) in fallbacks.iter_mut().zip(&mut next.fallbacks) {
             held.0 = next.get_mut().0;
         }
         self.held.store(*next.held.get_mut(), Relaxed);
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn drain_dirty(&self, last_mask: u32) -> Drained<N> {
+        let (mut rows, mut blocked, mut total) = (Vec::new(), 0, 0);
+        for (index, shard) in self.shards.iter().enumerate() {
+            let s = &mut *shard.0.lock();
+            blocked |= u32::from(s.past_bound || s.inherited) << index;
+            total += s.counters.len();
+            let Some(list) = s.dirty.as_mut() else {
+                return Drained::Fallback;
+            };
+            if total > TENANTS || rows.len() + list.len() > TENANTS {
+                s.dirty = None;
+                return Drained::Fallback;
+            }
+            for k in list.drain(..) {
+                let c = s.counters.get_mut(&k).map(|c| {
+                    c.refilled_at &= TIME;
+                    *c
+                });
+                rows.push((k, c));
+            }
+            list.shrink_to(256);
+        }
+        let mut fb_dirty = false;
+        let fallbacks = self.fallbacks.each_ref().map(|s| {
+            let c = &mut s.lock().0;
+            fb_dirty |= c.refilled_at & DIRTY != 0;
+            c.refilled_at &= TIME;
+            *c
+        });
+        if rows.is_empty() && blocked == last_mask && !fb_dirty {
+            return Drained::Unchanged(fallbacks);
+        }
+        rows.sort_unstable_by_key(|&(key, _)| key);
+        rows.dedup_by_key(|(key, _)| *key);
+        Drained::Rows(rows, blocked, fallbacks)
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn reset_dirty(&self) {
+        self.shards[0].0.lock().dirty = None;
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn apply_delta(&self, next: &mut Self, limit: &Limit, now: u64) -> bool {
+        let mut locked = self.shards.each_ref().map(|shard| shard.0.lock());
+        let mut fallbacks = self.fallbacks.each_ref().map(Mutex::lock);
+        let mut net = 0isize;
+        for (held, patch) in locked.iter().zip(&mut next.shards) {
+            for (&k, c) in &mut patch.0.get_mut().counters {
+                net += isize::from(!c.filled(limit.budget_of(k), now))
+                    - isize::from(held.counters.contains_key(&k));
+            }
+        }
+        let held = self.held.load(Relaxed);
+        let Some(next_held) = held.checked_add_signed(net).filter(|&n| n <= TENANTS) else {
+            return false;
+        };
+        for (held, patch) in locked.iter_mut().zip(&mut next.shards) {
+            let patch = patch.0.get_mut();
+            held.inherited = patch.inherited;
+            held.dirty = None;
+            let c = &mut held.counters;
+            let before = c.len();
+            for (k, row) in patch.counters.drain() {
+                if row.spent.iter().all(|&s| s <= 0.0) {
+                    c.remove(&k);
+                } else {
+                    c.insert(k, row);
+                }
+            }
+            if c.len() < before && c.len().saturating_mul(4) <= c.capacity() {
+                c.shrink_to_fit();
+            }
+        }
+        for (held, patch) in fallbacks.iter_mut().zip(&mut next.fallbacks) {
+            let mut row = patch.get_mut().0;
+            row.refill(&limit.budget, now);
+            held.0 = row;
+        }
+        self.held.store(next_held, Relaxed);
+        true
     }
 }
 

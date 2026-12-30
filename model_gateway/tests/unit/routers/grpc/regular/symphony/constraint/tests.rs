@@ -3,6 +3,12 @@ use openai_protocol::worker::GrammarStart;
 use super::*;
 use crate::routers::grpc::regular::symphony::testing::{assign, constraint, *};
 
+/// A chat request's `auto` tag request, under the profile its own model name selects.
+fn auto_chat(request: ChatCompletionRequest) -> AutoRequest {
+    let provider = ProviderProfile::for_model(&request.model);
+    AutoRequest::Chat(Arc::new(request), provider)
+}
+
 /// A tag the worker's grammar backend has no spelling of counts as a tag the table does not
 /// have: a registry table's request goes out as before, whatever it asked (the older registry
 /// decides a forced call or an answer, `auto` asks for no constraint); the response template's
@@ -508,15 +514,7 @@ fn a_forced_call_on_the_kimi_k2_table_takes_its_tag_and_the_table_reads_the_answ
             "built for the gate behind the reasoning parser"
         );
         let format = serde_json::from_str::<Value>(&tag).expect("JSON");
-        let format = if one_call {
-            &format["format"]
-        } else {
-            assert_eq!(
-                format["format"]["elements"][0],
-                json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
-            );
-            &format["format"]["elements"][1]
-        };
+        let format = &format["format"];
         assert_eq!(
             format["type"],
             if one_call {
@@ -528,7 +526,7 @@ fn a_forced_call_on_the_kimi_k2_table_takes_its_tag_and_the_table_reads_the_answ
         assert_eq!(
             format["triggers"],
             if one_call {
-                json!(["<|tool_calls_section_begin|>", "</think>"])
+                json!(["<|tool_calls_section_begin|>"])
             } else {
                 Value::Null
             }
@@ -593,21 +591,10 @@ fn a_forced_call_on_the_deepseek_v3_1_table_takes_its_tag_and_the_table_reads_th
             "built for the gate behind the reasoning parser"
         );
         let format = serde_json::from_str::<Value>(&tag).expect("JSON");
-        let format = if one_call {
-            &format["format"]
-        } else {
-            assert_eq!(
-                format["format"]["elements"][0],
-                json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
-            );
-            &format["format"]["elements"][1]
-        };
+        let format = &format["format"];
         if one_call {
             assert_eq!(format["type"], "triggered_tags");
-            assert_eq!(
-                format["triggers"],
-                json!(["<｜tool▁calls▁begin｜>", "</think>"])
-            );
+            assert_eq!(format["triggers"], json!(["<｜tool▁calls▁begin｜>"]));
         } else {
             assert_eq!(format["type"], "tags_with_separator");
             assert_eq!(format["separator"], "");
@@ -698,11 +685,7 @@ fn several_required_calls_on_the_deepseek_v3_table_take_its_blocks_and_no_free_t
         panic!("the table's tag, not the older registry's schema");
     };
     let format = serde_json::from_str::<Value>(&tag).expect("JSON");
-    assert_eq!(
-        format["format"]["elements"][0],
-        json!({"type": "optional", "content": {"type": "const_string", "value": "</think>"}})
-    );
-    let format = &format["format"]["elements"][1];
+    let format = &format["format"];
     assert_eq!(format["type"], "tags_with_separator");
     assert_eq!(format["separator"], "");
     assert_eq!(format["triggers"], Value::Null);
@@ -944,6 +927,7 @@ fn found_where_the_thought_is_the_models(
             open,
             false,
             closed,
+            false,
             start,
             TagVocabulary::Current,
             &templates(),
@@ -1451,6 +1435,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         false,
         false,
         false,
+        false,
         symphony::GrammarStart::Unknown,
         TagVocabulary::Current,
         &templates(),
@@ -1478,6 +1463,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         false,
         false,
         false,
+        false,
         symphony::GrammarStart::Unknown,
         TagVocabulary::Current,
         &templates()
@@ -1488,6 +1474,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &ModelNames::default(),
         Asks::Chat(&request(json!({"tool_choice": "none"}))),
         &tools(),
+        false,
         false,
         false,
         false,
@@ -1517,6 +1504,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
                 false,
                 false,
                 false,
+                false,
                 symphony::GrammarStart::Unknown,
                 TagVocabulary::Current,
                 &templates()
@@ -1542,6 +1530,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
             false,
             false,
             false,
+            false,
             symphony::GrammarStart::Unknown,
             TagVocabulary::Current,
             &templates()
@@ -1553,6 +1542,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &ModelNames::default(),
         Asks::for_messages(&messages_auto, true),
         &tools,
+        false,
         false,
         false,
         false,
@@ -1570,6 +1560,7 @@ fn an_always_worker_takes_the_tables_tag_for_the_calls_auto_allows() {
         &ModelNames::default(),
         Asks::for_messages(&messages_any, false),
         &tools,
+        false,
         false,
         false,
         false,
@@ -1816,10 +1807,11 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
         labels: pair(Some("deepseek_v4"), Some("deepseek_v4")),
         flags: Names::default(),
         by_alias: None,
-        request: AutoRequest::Chat(Arc::new(request(json!({"tools": tools()})))),
+        request: auto_chat(request(json!({"tools": tools()}))),
         reasoning_open: true,
         model_opens_thought: false,
         thought_closed: false,
+        only_strict: false,
         templates: Arc::clone(&templates),
     };
     let decided = |policy, start, turn: Option<ToolConstraint>| {
@@ -1828,6 +1820,7 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
                 policy,
                 start,
                 vocabulary: TagVocabulary::Current,
+                strict_tools: false,
             },
             Ok(Prepared::None),
             || Ok(turn),
@@ -1859,6 +1852,7 @@ fn the_decision_says_when_its_constraint_starts_at_the_first_token() {
                     policy: Requested,
                     start,
                     vocabulary: TagVocabulary::Current,
+                    strict_tools: false,
                 },
                 Ok(Prepared::Constraint {
                     constraint: ToolConstraint::StructuralTag("prepared".to_string()),
@@ -1893,10 +1887,11 @@ fn the_selected_workers_policy_decides_once() {
         labels: pair(Some("deepseek_v4"), Some("deepseek_v4")),
         flags: Names::default(),
         by_alias: None,
-        request: AutoRequest::Chat(Arc::new(request(json!({"tools": tools()})))),
+        request: auto_chat(request(json!({"tools": tools()}))),
         reasoning_open: true,
         model_opens_thought: false,
         thought_closed: false,
+        only_strict: false,
         templates: Arc::clone(&templates),
     };
     let decide = |policy,
@@ -1909,6 +1904,7 @@ fn the_selected_workers_policy_decides_once() {
                 policy,
                 start,
                 vocabulary: TagVocabulary::Current,
+                strict_tools: false,
             },
             prepared,
             || {
@@ -2045,6 +2041,7 @@ fn the_selected_workers_policy_decides_once() {
             policy: Always,
             start: AfterReasoning,
             vocabulary: TagVocabulary::Current,
+            strict_tools: false,
         },
         Ok(Prepared::None),
         || Ok(None),
@@ -2052,10 +2049,11 @@ fn the_selected_workers_policy_decides_once() {
             labels: pair(Some("deepseek_v4"), Some("deepseek_v4")),
             flags: Names::default(),
             by_alias: None,
-            request: AutoRequest::Chat(Arc::new(request(json!({})))),
+            request: auto_chat(request(json!({}))),
             reasoning_open: true,
             model_opens_thought: false,
             thought_closed: false,
+            only_strict: false,
             templates: Arc::clone(&templates),
         },
     )
@@ -2104,6 +2102,7 @@ fn a_json_answers_tag_derives_for_the_selected_worker_and_the_worker_a_retry_tak
                 policy: ConstrainedDecoding::Requested,
                 start,
                 vocabulary: TagVocabulary::Current,
+                strict_tools: false,
             },
             Ok(Prepared::Answer(Arc::clone(&answer))),
             || panic!("requested: the whole turn is not asked"),
@@ -2205,10 +2204,11 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
             labels: names.labels.clone(),
             flags: Names::default(),
             by_alias: None,
-            request: AutoRequest::Chat(Arc::new(chat.clone())),
+            request: auto_chat(chat.clone()),
             reasoning_open: true,
             model_opens_thought: false,
             thought_closed: false,
+            only_strict: false,
             templates: Arc::clone(&templates),
         },
         AutoTag {
@@ -2224,17 +2224,19 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
             reasoning_open: true,
             model_opens_thought: false,
             thought_closed: false,
+            only_strict: false,
             templates: Arc::clone(&templates),
         },
     ];
     for auto_tag in &tags {
         let built = |start| {
             let constraint = match &auto_tag.request {
-                AutoRequest::Chat(_) => auto_constraint(
+                AutoRequest::Chat(..) => auto_constraint(
                     &names,
                     Asks::Chat(&chat),
                     &chat.callable_tools(),
                     true,
+                    false,
                     false,
                     false,
                     start,
@@ -2246,6 +2248,7 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
                     Asks::for_messages(&messages, false),
                     &tools(),
                     true,
+                    false,
                     false,
                     false,
                     start,
@@ -2267,10 +2270,9 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
             built(symphony::GrammarStart::Unknown),
             "{auto_tag:?}"
         );
-        assert_eq!(unknown["format"]["elements"][0]["type"], "any_text");
         let bare = derived(AfterReasoning);
         assert_eq!(bare, built(symphony::GrammarStart::AfterReasoning));
-        assert_ne!(bare["format"]["elements"][0]["type"], "any_text", "{bare}");
+        assert_ne!(bare, unknown);
         let first = derived(FirstToken);
         assert_eq!(first, built(symphony::GrammarStart::FirstToken));
         assert_eq!(first["format"]["elements"][0]["end"], "</think>", "{first}");
@@ -2280,10 +2282,11 @@ fn the_auto_tag_derives_again_for_the_start_of_the_worker_a_retry_takes() {
         labels: names.labels,
         flags: Names::default(),
         by_alias: None,
-        request: AutoRequest::Chat(Arc::new(request(json!({})))),
+        request: auto_chat(request(json!({}))),
         reasoning_open: true,
         model_opens_thought: false,
         thought_closed: false,
+        only_strict: false,
         templates,
     };
     for start in [Unknown, AfterReasoning, FirstToken] {
@@ -2603,6 +2606,7 @@ fn a_worker_of_the_older_vocabulary_gets_its_tags_without_the_newer_nodes() {
                 false,
                 false,
                 false,
+                false,
                 symphony::GrammarStart::Unknown,
                 vocabulary,
                 &templates(),
@@ -2645,6 +2649,7 @@ fn the_older_registrys_constraint_is_not_the_tables() {
                 policy: Requested,
                 start: Unknown,
                 vocabulary: TagVocabulary::Current,
+                strict_tools: false,
             },
             Ok(Prepared::from(Some(constraint.clone()))),
             || panic!("requested: the whole turn is not asked"),

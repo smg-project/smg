@@ -280,6 +280,12 @@ impl RouterConfigBuilder {
         self
     }
 
+    /// Set the HTTP/2 receive window shared by requests on each data connection.
+    pub fn http2_connection_window_bytes(mut self, bytes: Option<u32>) -> Self {
+        self.config.http2_connection_window_bytes = bytes;
+        self
+    }
+
     /// `0` is no bound.
     pub fn max_connections(mut self, max_connections: usize) -> Self {
         self.config.max_connections = max_connections;

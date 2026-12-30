@@ -9,7 +9,7 @@ use smg_worker::test_support::worker_with_model_aliases;
 
 use super::{
     hold::limited_spec,
-    tests::{engine_on, http_registry, one_pair, pairs_of, pd_registry, MODEL},
+    tests::{engine_on, engine_registry, http_registry, one_pair, pairs_of, pd_registry, MODEL},
     *,
 };
 use crate::{
@@ -111,7 +111,7 @@ fn the_same_reason_under_another_name_is_answered_as_before() {
 #[test]
 fn a_pair_a_limit_refused_is_answered_429_for_no_side() {
     let registry = one_pair();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     let inputs = PlacementInputs::default();
     let refused = limited(3);
@@ -159,7 +159,7 @@ fn limited_by(document: PolicySpec, limits: serde_json::Value) -> AppliedSpec {
 
 fn pair_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
     let registry = one_pair();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let document = PolicySpec::pair_presets("round_robin", "round_robin").expect("presets");
     engine_on(&policies, limited_by(document, limits));
     (registry, policies)
@@ -260,7 +260,7 @@ fn enforced(unit: &str, amount: u32) -> serde_json::Value {
 
 pub(super) fn single_under(limits: serde_json::Value) -> (WorkerRegistry, PolicyRegistry) {
     let registry = pd_registry(&[("http://w:1", WorkerType::Regular, None)]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     engine_on(&policies, limited_by(document, limits));
     (registry, policies)
@@ -466,7 +466,7 @@ fn turns_under(limits: Option<serde_json::Value>) -> (WorkerRegistry, PolicyRegi
         ("http://w:1", WorkerType::Regular, None),
         ("http://w:2", WorkerType::Regular, None),
     ]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let document = PolicySpec::preset("round_robin").expect("a stock preset");
     let spec = match limits {
         Some(limits) => limited_by(document, limits),
@@ -532,7 +532,7 @@ fn turns_beside(
         ("http://w:1", WorkerType::Regular, None),
         ("http://w:2", WorkerType::Regular, None),
     ]);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let mut document = PolicySpec::preset("round_robin").expect("a stock preset");
     let mut source = KeySourceSpec::default();
     source.rid = true;
@@ -825,7 +825,7 @@ async fn a_token_count_records_a_shed_only_when_the_route_returns_it() {
 #[test]
 fn a_saturated_pair_is_refused_for_overload_only_where_both_sides_take_the_request() {
     let registry = one_pair();
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     assert!(!refuses_overloaded(&shed(
         ShedReason::NoEndpoints,
@@ -975,7 +975,7 @@ async fn has_capacity_refusal_sets_custom_status_and_headers_on_single_and_pair(
     let applied = config
         .hosted_policy(&pair_spec, &stages)
         .expect("pair spec validates");
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     engine_on(&policies, applied);
 
     let single_reg = http_registry(&["http://127.0.0.1:9713"]);
@@ -1122,7 +1122,7 @@ fn pair_unplaced_all_overloaded_prefill_uses_summaries_without_scanning() {
         assert!(w.set_overloaded(true));
     }
     registry.set_overload_shed(true);
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     let inputs = PlacementInputs::default();
     let unplaced = Unplaced::Shed {
@@ -1206,7 +1206,7 @@ fn pair_came_free_uses_summaries_without_scanning() {
         .register(Arc::clone(&d_ready))
         .expect("register decode");
 
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     assert!(
         Arc::ptr_eq(&pairs.prefill[0], &p_open),
@@ -1306,7 +1306,7 @@ fn pair_unplaced_uses_captured_shedding_across_pairs_over_vetoes_and_verdict() {
         .get_by_url("grpc://p:1")
         .expect("registered prefill");
     assert!(prefill.set_overloaded(true));
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let pairs = pairs_of(&registry, &policies);
     let unplaced = Unplaced::Shed {
         reason: ShedReason::NoEndpoints,
@@ -1372,4 +1372,158 @@ fn pair_unplaced_uses_captured_shedding_across_pairs_over_vetoes_and_verdict() {
         "shedding true->false flip mid-refusal must keep pairs_over_vetoes on captured true"
     );
     assert!(matches!(verdict, PlacementFailure::AllOverloaded(_)));
+}
+
+#[test]
+fn a_remote_refusal_block_cannot_overwrite_gateway_owned_headers() {
+    use std::cell::Cell;
+
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        engine::{InProcess, PlaceRequest, PublishedList, RefusalBlock, WorkerLists},
+        stages::StageRegistry,
+    };
+
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": { "p": { "pick": "round-robin" } },
+        "admissions": { "batch": { "rate_limits": [{
+            "shared": true,
+            "requests_per_minute": 1,
+            "mode": "enforce",
+            "refusal": {
+                "status": 403,
+                "headers": {
+                    "x-busy": "remote",
+                    "x-smg-error-code": "spoof",
+                    "x-request-id": "spoof",
+                    "traceparent": "00-spoof",
+                    "access-control-allow-origin": "*"
+                }
+            }
+        }] } },
+        "bindings": [{ "profile": "p", "admission": "batch" }]
+    }))
+    .expect("spec");
+    let catalog = StageRegistry::builtin().answering_refusal_blocks();
+    let applied =
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates without gw judge");
+    let engine: &'static InProcess = Box::leak(Box::new(InProcess::new(applied)));
+    let registry = http_registry(&["http://127.0.0.1:9180"]);
+    let pool: Arc<[Arc<dyn Worker>]> = registry
+        .get_workers_filtered(Some(MODEL), None, None, None, false)
+        .into();
+    let workers = PublishedList::new(pool);
+    let kept: Cell<Option<RefusalBlock>> = Cell::new(None);
+    let mut req = PlaceRequest::of(MODEL, WorkerLists::Single(workers.lent()));
+    req.refusal_block_kept = Some(&kept);
+    drop(engine.place(&req).expect("first request passes"));
+    assert!(engine.place(&req).is_err(), "second request hits limit");
+    let block = req.refusal_block().expect("limit refusal block");
+
+    let details = RefusalDetails {
+        amount: None,
+        block: Some(block.clone()),
+    };
+    let rate = rate_limited(NonZeroU16::new(5), Some(&details));
+    assert_eq!(rate.status(), StatusCode::FORBIDDEN);
+    assert_eq!(rate.headers()["x-busy"], "remote");
+    assert_eq!(rate.headers()["x-smg-error-code"], POLICY_RATE_LIMIT_CODE);
+    assert_eq!(rate.headers().get_all("x-smg-error-code").iter().count(), 1);
+    assert!(rate.headers().get("x-request-id").is_none());
+    assert!(rate.headers().get("traceparent").is_none());
+    assert!(rate.headers().get("access-control-allow-origin").is_none());
+
+    let shed = overload::selection_shed_with(MODEL, Some(&block));
+    assert_eq!(shed.status(), StatusCode::FORBIDDEN);
+    assert_eq!(shed.headers()["x-busy"], "remote");
+    assert_eq!(
+        shed.headers()["x-smg-error-code"],
+        overload::WORKER_OVERLOAD_PROTECTION_SHED_ERROR_CODE
+    );
+    assert_eq!(shed.headers().get_all("x-smg-error-code").iter().count(), 1);
+    assert!(shed.headers().get("x-request-id").is_none());
+    assert!(shed.headers().get("traceparent").is_none());
+    assert!(shed.headers().get("access-control-allow-origin").is_none());
+}
+
+#[tokio::test]
+async fn pd_token_count_overload_strips_gateway_owned_headers_from_remote_refusal_block() {
+    use smg_grand_central::{
+        document::{AppliedSpec, PolicySpec},
+        stages::StageRegistry,
+    };
+
+    let app = create_test_app_context();
+    let worker =
+        worker_with_model_aliases("http://127.0.0.1:9715", MODEL, &[], WorkerType::Prefill);
+    app.worker_registry
+        .register(Arc::clone(&worker))
+        .expect("registered");
+    assert!(app.worker_registry.set_worker_overloaded(&worker, true));
+    let spec: PolicySpec = serde_json::from_value(serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "prefill_remote": {
+                "filter": ["healthy", {
+                    "has-capacity": {
+                        "refuse_when_all_overloaded": true,
+                        "refusal": {
+                            "status": 529,
+                            "headers": {
+                                "x-busy": "remote",
+                                "x-smg-error-code": "spoof",
+                                "x-request-id": "spoof",
+                                "request-id": "spoof",
+                                "traceparent": "00-spoof",
+                                "tracestate": "k=v",
+                                "access-control-allow-origin": "*"
+                            }
+                        }
+                    }
+                }],
+                "pick": "round-robin"
+            }
+        },
+        "bindings": [{ "match": { "model": MODEL }, "profile": "prefill_remote" }]
+    }))
+    .expect("spec parses");
+    let catalog = StageRegistry::builtin().answering_refusal_blocks();
+    let applied =
+        AppliedSpec::validate_in(&spec, &catalog, &[]).expect("validates without gw judge");
+    engine_on(&app.policy_registry, applied);
+    let pair = PDRouter::new(&app).await.expect("the pair router");
+    let tenant = TenantRequestMeta::new(TenantKey::new("test-tenant"));
+    let body = serde_json::from_value(serde_json::json!({
+        "model": MODEL, "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect("a token count");
+    let response = pair
+        .route_messages_count_tokens(None, &tenant, body, MODEL)
+        .await;
+    assert_eq!(response.status(), StatusCode::from_u16(529).unwrap());
+    assert_eq!(response.headers()["x-busy"], "remote");
+    assert_eq!(response.headers()["x-smg-error-code"], "no_prefill_servers");
+    assert_eq!(
+        response
+            .headers()
+            .get_all("x-smg-error-code")
+            .iter()
+            .count(),
+        1
+    );
+    for reserved in [
+        "x-request-id",
+        "request-id",
+        "traceparent",
+        "tracestate",
+        "access-control-allow-origin",
+    ] {
+        assert!(
+            response.headers().get(reserved).is_none(),
+            "expected {reserved} to be stripped"
+        );
+    }
 }

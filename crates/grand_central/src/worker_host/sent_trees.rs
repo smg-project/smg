@@ -7,7 +7,7 @@ use std::{
     collections::HashMap,
     mem,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant},
@@ -27,12 +27,14 @@ struct Kept {
 struct Standing {
     models: HashMap<Box<str>, Kept>,
     left: Vec<TenantId>,
+    retired: Vec<Arc<TokenTree>>,
 }
 
 #[derive(Default)]
 pub(crate) struct SentTrees {
     standing: Mutex<Standing>,
     passing: Arc<AtomicBool>,
+    generation: AtomicU64,
 }
 
 impl SentTrees {
@@ -59,6 +61,43 @@ impl SentTrees {
         self.standing.lock().left.push(TenantId::from(address));
     }
 
+    fn trees_for(&self, model: Option<&str>) -> Vec<Arc<TokenTree>> {
+        let s = self.standing.lock();
+        let pick = |k: &Kept| Arc::clone(&k.tree);
+        match model {
+            Some(n) => s.models.get(n).map(pick).into_iter().collect(),
+            None => s.models.values().map(pick).collect(),
+        }
+    }
+
+    pub(crate) fn forget_workers<S: AsRef<str>>(&self, addresses: &[S], model: Option<&str>) {
+        if !addresses.is_empty() {
+            for tree in self.trees_for(model) {
+                for a in addresses {
+                    tree.remove_tenant_all(&TenantId::from(a.as_ref()));
+                }
+            }
+        }
+    }
+
+    pub(crate) fn forget_all(&self, model: Option<&str>) {
+        for tree in self.trees_for(model) {
+            tree.evict_tenant_by_size(0);
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn reset(&self) {
+        let mut s = self.standing.lock();
+        s.left.clear();
+        let old = mem::take(&mut s.models);
+        s.retired.extend(old.into_values().map(|kept| kept.tree));
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
     /// `None` if nothing is due or a pass is outstanding; `u32::MAX` for `sweep_s` disables sizing.
     pub(crate) fn due(&self, spec: &AppliedSpec, now: Instant) -> Option<Pass> {
         if self.passing.load(Ordering::Acquire) {
@@ -66,6 +105,7 @@ impl SentTrees {
         }
         let mut standing = self.standing.lock();
         let left = mem::take(&mut standing.left);
+        let retired = mem::take(&mut standing.retired);
         let mut trees = Vec::new();
         let mut sized = Vec::new();
         let block = u64::from(spec.block_size().max(1));
@@ -81,7 +121,7 @@ impl SentTrees {
                 sized.push((Arc::clone(&kept.tree), pages.saturating_mul(Self::PAGE)));
             }
         }
-        if trees.is_empty() && sized.is_empty() {
+        if trees.is_empty() && sized.is_empty() && retired.is_empty() {
             return None;
         }
         self.passing.store(true, Ordering::Release);
@@ -89,6 +129,7 @@ impl SentTrees {
             left,
             trees,
             sized,
+            retired,
             passing: Arc::clone(&self.passing),
         })
     }
@@ -99,11 +140,12 @@ pub(crate) struct Pass {
     left: Vec<TenantId>,
     trees: Vec<Arc<TokenTree>>,
     sized: Vec<(Arc<TokenTree>, usize)>,
+    retired: Vec<Arc<TokenTree>>,
     passing: Arc<AtomicBool>,
 }
 
 impl Pass {
-    pub(crate) fn run(self) {
+    pub(crate) fn run(mut self) {
         for tree in &self.trees {
             for worker in &self.left {
                 tree.remove_tenant_all(worker);
@@ -111,6 +153,11 @@ impl Pass {
         }
         for (tree, size) in &self.sized {
             tree.evict_tenant_by_size(*size);
+        }
+        for tree in self.retired.drain(..) {
+            if let Err(tree) = Arc::try_unwrap(tree) {
+                tree.evict_tenant_by_size(0);
+            }
         }
     }
 }

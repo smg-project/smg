@@ -8,7 +8,7 @@ use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     pin::{pin, Pin},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
     },
     task::{ready, Context, Poll},
@@ -31,9 +31,9 @@ use tracing::warn;
 use super::{
     catching,
     records::{ended, Held, Id, Keys, Pins, Unanswered},
-    states_demand, DecisionUnavailable, Delivered, Marks, Open, Provisional, Queued, State,
-    Waiting, Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED,
-    TICKET_KEPT, TURNS, WINDOW_GRAIN,
+    states_demand, DecisionUnavailable, Delivered, Marks, Open, Provisional, Queued, SessionGone,
+    State, Waiting, Wakes, DECIDE_ENDED, ENTRY_MAX, LINE, PAGE_LEASES, PAGE_PINS, SESSION_ENDED,
+    TICKET_KEPT, WINDOW_GRAIN,
 };
 use crate::{
     engine::{
@@ -66,6 +66,8 @@ use crate::{
 #[derive(Debug)]
 pub(super) struct Shared {
     state: Mutex<State>,
+    // Active session id (`open` or `seated`), else 0; shared with `State::current_session` and read unlocked.
+    current_session: Arc<AtomicU64>,
     dialing: AsyncMutex<()>,
     spec: watch::Sender<Option<(u64, Arc<SpecPush>)>>,
     // Mirrors `State::gateways` outside the state lock (`Self::publish_gateways`).
@@ -201,6 +203,7 @@ impl Shared {
     pub(super) fn new() -> Arc<Self> {
         // No session is seated: who waits for one's end returns at once.
         let (_, stopped) = watch::channel(());
+        let current_session = Arc::new(AtomicU64::new(0));
         Arc::new(Self {
             state: Mutex::new(State {
                 floor: 0,
@@ -209,6 +212,7 @@ impl Shared {
                 ended: None,
                 cut: 0,
                 session: 0,
+                current_session: Arc::clone(&current_session),
                 welcome: Arc::default(),
                 gateways: 0,
                 spec: None,
@@ -230,10 +234,13 @@ impl Shared {
                 tickets: FxHashMap::default(),
                 unfiled: VecDeque::new(),
                 unfiled_until: None,
-                turned: Vec::new(),
+                turned: FxHashMap::default(),
                 gone: VecDeque::new(),
+                gone_ids: FxHashMap::default(),
+                gone_seq: 0,
                 roomless: BTreeSet::new(),
             }),
+            current_session,
             dialing: AsyncMutex::new(()),
             spec: watch::Sender::new(None),
             gateways: watch::Sender::new(0),
@@ -390,6 +397,15 @@ impl Shared {
         self.keys.lock().rows(listed);
     }
 
+    fn session_is_current(current: &AtomicU64, session: u64) -> bool {
+        session != 0 && current.load(Ordering::Acquire) == session
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_current_session(&self, session: u64) -> bool {
+        Self::session_is_current(&self.current_session, session)
+    }
+
     pub(super) fn seat(
         &self,
         stub: Stub,
@@ -417,6 +433,7 @@ impl Shared {
             _stop: stop,
             retired: Marks::default(),
         });
+        state.sync_current();
         let (session, floor) = (state.session, state.floor);
         drop(state);
         let seat = SessionPlace {
@@ -434,6 +451,7 @@ impl Shared {
         } else {
             None
         };
+        state.sync_current();
         drop(state);
         if let Some(seated) = seated {
             seated.drop_contained();
@@ -458,14 +476,13 @@ impl Shared {
     }
 
     pub(super) fn decide_requests(
-        self: &Arc<Self>,
+        &self,
         session: u64,
         queued: mpsc::UnboundedReceiver<DecideRequest>,
     ) -> impl Stream<Item = DecideRequest> + use<> {
-        let shared = Arc::downgrade(self);
+        let current = Arc::clone(&self.current_session);
         UnboundedReceiverStream::new(queued).map_while(move |request| {
-            let current = shared.upgrade()?.state.lock().is_current(session);
-            current.then_some(request)
+            Self::session_is_current(&current, session).then_some(request)
         })
     }
 
@@ -542,6 +559,7 @@ impl Shared {
             state.unpaged = false;
             state.welcome = Arc::clone(&welcome);
             state.open = Some(open);
+            state.sync_current();
             state.ended = None;
             state.asks_again(&mut wakes);
             (state.stopped.clone(), line, welcome)
@@ -809,6 +827,7 @@ impl Shared {
             return Ok(());
         }
         let gone = (state.close(Error::FrameQueueFull), state.seated.take());
+        state.sync_current();
         drop(state);
         Open::drop_pair(gone);
         Ok(())
@@ -854,6 +873,58 @@ impl Shared {
         }
     }
 
+    fn record_dispatched(state: &mut State, side: Side, lease_id: u64, target_index: u32) {
+        let named = match side {
+            Side::Decode => state
+                .decodes
+                .get_mut(&lease_id)
+                .and_then(|decode| decode.dispatched(target_index)),
+            Side::Encode => None,
+            _ => state
+                .leases
+                .get_mut(&lease_id)
+                .and_then(|held| held.dispatched(target_index)),
+        };
+        if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
+            state.pins.sent(key, target, Instant::now());
+        }
+    }
+
+    pub(super) fn report_dispatched_on_session(
+        &self,
+        expected: u64,
+        frame: gateway_frame::Frame,
+    ) -> Result<(), (SessionGone, Option<super::DeferredClose>)> {
+        let info = match &frame {
+            gateway_frame::Frame::Dispatched(sent) => {
+                Some((sent.side(), sent.lease_id, sent.target_index))
+            }
+            _ => None,
+        };
+        let mut state = self.state.lock();
+        let Some(open) = state.open.as_ref() else {
+            return Err((SessionGone::Closed, None));
+        };
+        if state.session != expected {
+            return Err((SessionGone::Changed, None));
+        }
+        let close_full = match open.reports.try_send((frame, None)) {
+            Ok(()) => {
+                if let Some((side, lease_id, target_index)) = info {
+                    Self::record_dispatched(&mut state, side, lease_id, target_index);
+                }
+                return Ok(());
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => state.close(Error::FrameQueueFull),
+            Err(mpsc::error::TrySendError::Closed(_)) => None,
+        };
+        drop(state);
+        Err((
+            SessionGone::Closed,
+            close_full.map(super::DeferredClose::new),
+        ))
+    }
+
     pub(super) fn report(&self, frame: gateway_frame::Frame, single: bool) {
         let mut retired = Marks::default();
         Self::report_locked(self.state.lock(), frame, single, &mut retired);
@@ -873,20 +944,7 @@ impl Shared {
             }
         }
         if let gateway_frame::Frame::Dispatched(sent) = &frame {
-            let named = match sent.side() {
-                Side::Decode => {
-                    let decode = state.decodes.get_mut(&sent.lease_id);
-                    decode.and_then(|decode| decode.dispatched(sent.target_index))
-                }
-                Side::Encode => None,
-                _ => {
-                    let held = state.leases.get_mut(&sent.lease_id);
-                    held.and_then(|held| held.dispatched(sent.target_index))
-                }
-            };
-            if let Some((key, target)) = named.filter(|(key, _)| *key != 0) {
-                state.pins.sent(key, target, Instant::now());
-            }
+            Self::record_dispatched(&mut state, sent.side(), sent.lease_id, sent.target_index);
         }
         let lease = ended(&frame);
         let single = single
@@ -983,6 +1041,12 @@ impl Shared {
         // decide the frame that names a lease as a new pair's.
         if !reads_demands(protocol) && request.decode_of.is_some() {
             return Err(DecisionUnavailable::Unsent(Error::OutOfRange("decode_of")));
+        }
+        // Never drop whole-engine exclusions silently after a reconnect to an older controller.
+        if !state.welcome.supports_tried_engines && !request.tried_engines.is_empty() {
+            return Err(DecisionUnavailable::Unsent(Error::OutOfRange(
+                "tried_engines",
+            )));
         }
         if !reads_names(protocol) {
             request.named_profile.clear();
@@ -1136,7 +1200,8 @@ impl Shared {
             // kept here go with this one.
             Some(controller_frame::Frame::Turns(turns)) => {
                 let now = Instant::now();
-                let mut turn = |id| state.turn(id, now, &mut wakes);
+                let mut pruned = false;
+                let mut turn = |id| state.turn(id, now, &mut pruned, &mut wakes);
                 if !turns.tickets.into_iter().all(&mut turn) {
                     state.turned.clear();
                     closed = state.close(Error::FrameQueueFull);
@@ -1359,9 +1424,8 @@ impl Shared {
         let mut state = self.state.lock();
         state.tickets.remove(&id);
         state.unfiled.retain(|(read, _)| *read != id);
-        state.turned.retain(|(turn, _)| *turn != id);
-        state.gone.push_front(id);
-        state.gone.truncate(TURNS);
+        state.turned.remove(&id);
+        state.remember_gone(id);
         if let Some(frame) = frame {
             Self::report_locked(state, frame, false, &mut retired);
         } else {
@@ -1378,6 +1442,7 @@ impl Drop for Shared {
         let state = self.state.get_mut();
         let open = state.open.take();
         let seated = state.seated.take();
+        state.sync_current();
         let spec = mem::replace(&mut self.spec, watch::Sender::new(None));
         let gateways = mem::replace(&mut self.gateways, watch::Sender::new(0));
         let mut first = None;

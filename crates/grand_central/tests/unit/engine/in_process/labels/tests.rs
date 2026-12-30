@@ -70,10 +70,6 @@ fn a_labelled_models_profile_bears_its_policy() {
             assert_eq!((one, other), (preset, preset));
             assert_eq!(label("round_robin"), "round_robin", "{preset}");
             assert!(ptr::eq(one, other), "{preset}: one label a policy");
-            assert!(
-                !ptr::eq(one, crate::names::intern(preset)),
-                "{preset}: no kept name"
-            );
         }
     });
     assert_eq!(

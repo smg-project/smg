@@ -74,13 +74,18 @@ impl ChainIndex {
         walked
     }
 
+    #[inline(never)]
     pub(crate) fn head_entry(&self, first: u64) -> Option<(u32, u32)> {
-        let (root_id, key) = self.root_for_key(first);
-        let root = self.slab.run(root_id);
+        let (shard, key) = self.root_for_key(first);
+        let root = &self.roots[shard as usize].run;
         loop {
-            let (window, version) = root.snapshot();
-            let found = self.arena.table_find(window.children, key);
-            if root.confirm(version) {
+            let (window, version) = root.run.snapshot();
+            let found = if window.children == NONE {
+                root.find_single(key)
+            } else {
+                self.arena.table_find(window.children, key)
+            };
+            if root.run.confirm(version) {
                 return found;
             }
         }
@@ -130,38 +135,30 @@ impl ChainIndex {
                 }
                 let len = window.len as usize;
                 let available = len.min(content_hashes.len() - position);
-                let hashes = self.arena.words(window.block + window.base, available);
-                let matched = content_hashes[position..position + available]
-                    .iter()
-                    .zip(hashes)
-                    .take_while(|(content, slot)| hash_of(content) == slot.load(Ordering::Relaxed))
-                    .count();
+                let matched = self.matched_blocks(
+                    window.block + window.base,
+                    &content_hashes[position..position + available],
+                    &hash_of,
+                );
                 let mut held = [0u64; MAX_WORDS];
-                for (index, word) in held[..words].iter_mut().enumerate() {
-                    *word = coverage.word(index);
-                }
+                coverage.read_into(&mut held[..words]);
                 // A worker moving from a prefix to the whole run gains its bit before it loses its
-                // entry, so the coverage word is read again after the partial table and a bit seen
+                // entry, so the coverage word is read again after a partial table and a bit seen
                 // either time counts.
                 let mut partials = 0usize;
-                if window.partials != NONE
+                if is_inline_partial(window.partials) {
+                    // Inline words change only inside a version step, after any bit they hand to
+                    // coverage is set: the snapshot settles them, so coverage is not read again.
+                    partials = Self::load_inline_partial(window.partials, &mut partial);
+                } else if window.partials != NONE
                     && (position == 0
                         || alive[..words]
                             .iter()
                             .zip(&held)
                             .any(|(word, whole)| word & !whole != 0))
                 {
-                    let (_, used) = self.arena.partials_shape(window.partials);
-                    for slot in self.arena.words(window.partials + 2, used) {
-                        let entry = slot.load(Ordering::Relaxed);
-                        if entry != 0 && entry != TOMB && partials < MAX_PARTIAL {
-                            partial[partials] = entry;
-                            partials += 1;
-                        }
-                    }
-                    for (index, word) in held[..words].iter_mut().enumerate() {
-                        *word |= coverage.word(index);
-                    }
+                    partials = self.arena.read_partial_table(window.partials, &mut partial);
+                    coverage.or_into(&mut held[..words]);
                 }
                 let next = if position + matched < content_hashes.len() {
                     self.arena.table_find(
@@ -192,7 +189,6 @@ impl ChainIndex {
                 }
                 // A split cuts a run before it makes the holders that reach the cut whole, so the
                 // stretch may be the whole run.
-                let mut through = [0u64; MAX_WORDS];
                 for &entry in &partial[..partials] {
                     let worker = entry as u32;
                     let (index, bit) = ((worker / 64) as usize, 1u64 << (worker % 64));
@@ -201,29 +197,32 @@ impl ChainIndex {
                     }
                     let cutoff = (entry >> 32) as usize;
                     if cutoff >= matched {
-                        through[index] |= bit;
+                        held[index] |= bit;
                     } else {
                         holders.one(worker, (position + cutoff) as u32);
                         // Reported here: not among the holders dropped below.
                         alive[index] &= !bit;
                     }
                 }
+                let mut any = 0u64;
                 if position > 0 {
                     for (index, word) in alive[..words].iter_mut().enumerate() {
-                        let dropped = *word & !held[index] & !through[index];
+                        let kept = *word & held[index];
+                        let dropped = *word & !kept;
+                        *word = kept;
+                        any |= kept;
                         if dropped != 0 {
                             holders.word(index, dropped, position as u32);
                         }
                     }
-                    for (index, word) in alive[..words].iter_mut().enumerate() {
-                        *word &= held[index] | through[index];
-                    }
                 } else {
                     for (index, word) in alive[..words].iter_mut().enumerate() {
-                        *word = held[index] | through[index];
+                        let kept = held[index];
+                        *word = kept;
+                        any |= kept;
                     }
                 }
-                if alive[..words].iter().all(|word| *word == 0) {
+                if any == 0 {
                     return walked;
                 }
                 position += matched;
@@ -238,6 +237,24 @@ impl ChainIndex {
             emit(&alive[..words], position as u32, holders);
             walked
         })
+    }
+
+    /// Kept out of the walk: inlined there, the loop takes six or eight instructions a block, by
+    /// what else needs a register.
+    #[inline(never)]
+    fn matched_blocks<T>(&self, at: u32, contents: &[T], hash_of: impl Fn(&T) -> u64) -> usize {
+        contents
+            .iter()
+            .zip(self.arena.words(at, contents.len()))
+            .take_while(|(content, slot)| hash_of(content) == slot.load(Ordering::Relaxed))
+            .count()
+    }
+
+    #[cold]
+    fn load_inline_partial(raw: u32, partial: &mut [u64; MAX_PARTIAL]) -> usize {
+        let (worker, cutoff) = decode_inline_partial(raw);
+        partial[0] = (u64::from(cutoff) << 32) + u64::from(worker);
+        1
     }
 }
 

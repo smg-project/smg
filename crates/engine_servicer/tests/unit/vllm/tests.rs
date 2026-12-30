@@ -650,6 +650,7 @@ async fn health_gates_on_the_engine_link_and_the_drain_flag() {
         .await
         .expect("mock engine handshake");
     wait_until(|| server.engine_ready()).await;
+    assert!(server.state.trace.get().is_none());
 
     let after = client
         .health_check(vllm::HealthCheckRequest::default())
@@ -835,8 +836,11 @@ async fn non_streaming_yields_only_the_complete() {
 
 #[tokio::test]
 async fn string_stops_are_matched_by_the_servicer() {
+    use opentelemetry::KeyValue;
+
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
     let mut h = harness(model_info(), Some(tokenizer)).await;
+    let exporter = Trace::capture(&h.server.state.trace);
     let mut stream = h
         .client
         .generate(generate_request(
@@ -880,6 +884,13 @@ async fn string_stops_are_matched_by_the_servicer() {
     );
     assert!(stream.message().bounded().await.unwrap().is_none());
     assert_eq!(recv_abort(&mut h.engine_in).await, vec!["r3".to_string()]);
+
+    let mut spans = exporter.get_finished_spans().unwrap();
+    spans.retain(|span| span.name == "llm_request");
+    assert_eq!(spans.len(), 1);
+    let attrs = &spans[0].attributes;
+    assert!(attrs.contains(&KeyValue::new("gen_ai.request.id", "r3")));
+    assert!(attrs.contains(&KeyValue::new("gen_ai.usage.completion_tokens", 2_i64)));
 }
 
 #[tokio::test]
@@ -1273,8 +1284,29 @@ async fn kv_transfer_params_pass_through_both_ways() {
 
 #[tokio::test]
 async fn trace_context_metadata_reaches_the_engine_request() {
+    use engine_zmq_client::protocol::vllm::output::{EngineCoreEvent, EngineCoreEventType};
+    use opentelemetry::{trace::SpanId, Value};
+
+    async fn finish(engine: &mut MockEngineOutput, id: &str) {
+        let event = |r#type, timestamp| EngineCoreEvent { r#type, timestamp };
+        let mut first = batch(id, vec![7], None, None).into_request_batch().unwrap();
+        first.timestamp = 7.0;
+        first.outputs[0].events = Some(vec![
+            event(EngineCoreEventType::Queued, 1.0),
+            event(EngineCoreEventType::Scheduled, 3.0),
+        ]);
+        engine.send_outputs(&first.into()).await.unwrap();
+
+        let mut last = batch(id, vec![8], Some(EngineCoreFinishReason::Length), None)
+            .into_request_batch()
+            .unwrap();
+        last.timestamp = 10.0;
+        engine.send_outputs(&last.into()).await.unwrap();
+    }
+
     const TRACEPARENT: &str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     let mut h = harness(model_info(), None).await;
+    let exporter = Trace::capture(&h.server.state.trace);
     let mut request = tonic::Request::new(generate_request("tr1", false, Vec::new()));
     request
         .metadata_mut()
@@ -1296,15 +1328,7 @@ async fn trace_context_metadata_reaches_the_engine_request() {
             ("tracestate".to_string(), "vendor=a".to_string()),
         ]))
     );
-    h.engine_out
-        .send_outputs(&batch(
-            "tr1",
-            vec![7],
-            Some(EngineCoreFinishReason::Length),
-            None,
-        ))
-        .await
-        .unwrap();
+    finish(&mut h.engine_out, "tr1").await;
     assert_eq!(
         complete(stream.message().bounded().await.unwrap().unwrap()).finish_reason,
         "length"
@@ -1318,17 +1342,38 @@ async fn trace_context_metadata_reaches_the_engine_request() {
         .expect("generate")
         .into_inner();
     assert_eq!(recv_add(&mut h.engine_in).await.trace_headers, None);
-    h.engine_out
-        .send_outputs(&batch(
-            "tr2",
-            vec![7],
-            Some(EngineCoreFinishReason::Length),
-            None,
-        ))
-        .await
-        .unwrap();
+    finish(&mut h.engine_out, "tr2").await;
     assert!(stream.message().bounded().await.unwrap().is_some());
     assert!(stream.message().bounded().await.unwrap().is_none());
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 2);
+    let trace_id = spans[0].span_context.trace_id();
+    let parent = spans[0].parent_span_id;
+    let flags = spans[0].span_context.trace_flags();
+    assert!(spans[0].parent_span_is_remote);
+    assert_eq!(format!("00-{trace_id}-{parent}-{flags:02x}"), TRACEPARENT);
+    assert_eq!(spans[1].parent_span_id, SpanId::INVALID);
+    assert_ne!(spans[1].span_context.trace_id(), trace_id);
+    for (span, id) in spans.iter().zip(["tr1", "tr2"]) {
+        assert_eq!(span.name, "llm_request");
+        let attrs = &span.attributes;
+        let attr = |k: &str| &attrs.iter().find(|a| a.key.as_str() == k).expect(k).value;
+        assert_eq!(attr("gen_ai.request.id").as_str(), id);
+        assert_eq!(attr("gen_ai.usage.prompt_tokens"), &Value::I64(3));
+        assert_eq!(attr("gen_ai.usage.completion_tokens"), &Value::I64(2));
+        for (key, seconds) in [
+            ("gen_ai.latency.time_in_queue", 2.0),
+            ("gen_ai.latency.time_in_model_prefill", 4.0),
+            ("gen_ai.latency.time_in_model_decode", 3.0),
+            ("gen_ai.latency.time_in_model_inference", 7.0),
+        ] {
+            assert_eq!(attr(key), &Value::F64(seconds), "{key}");
+        }
+        let ttft = attr("gen_ai.latency.time_to_first_token");
+        let e2e = attr("gen_ai.latency.e2e");
+        assert!(matches!((ttft, e2e), (Value::F64(t), Value::F64(e)) if *t >= 0.0 && t <= e));
+    }
     h.server.stop(Duration::from_secs(5)).expect("clean stop");
 }
 
@@ -3539,6 +3584,7 @@ async fn subscribe_kv_events_relays_a_publisher_or_is_unimplemented() {
                 load_records_before_first_batch: false,
                 loads_only: false,
                 content_hashes_only: false,
+                publisher_incarnation: 0,
             }),
     )
     .await
@@ -5177,10 +5223,102 @@ async fn an_engine_that_never_dials_in_fails_the_link_at_the_startup_bound() {
 }
 
 #[tokio::test]
+async fn stop_exports_the_last_span() {
+    use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL;
+    use opentelemetry_proto::tonic::{
+        collector::trace::v1::{
+            trace_service_server::{TraceService, TraceServiceServer},
+            ExportTraceServiceRequest, ExportTraceServiceResponse,
+        },
+        common::v1::any_value::Value,
+    };
+    use tokio::{net::TcpListener, sync::mpsc};
+    use tokio_stream::wrappers::TcpListenerStream;
+    use tonic::{Request, Response, Status};
+
+    struct Collector(mpsc::UnboundedSender<ExportTraceServiceRequest>);
+
+    #[tonic::async_trait]
+    impl TraceService for Collector {
+        async fn export(
+            &self,
+            request: Request<ExportTraceServiceRequest>,
+        ) -> Result<Response<ExportTraceServiceResponse>, Status> {
+            self.0.send(request.into_inner()).unwrap();
+            Ok(Response::new(ExportTraceServiceResponse::default()))
+        }
+    }
+
+    // The collector speaks gRPC only: unless the shell pins gRPC, a process of its own does.
+    if std::env::var(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL).as_deref() != Ok("grpc") {
+        let this = std::env::current_exe().expect("this executable");
+        let child = std::process::Command::new(this)
+            .args(["--exact", "vllm::tests::stop_exports_the_last_span"])
+            .env(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL, "grpc")
+            .output()
+            .expect("the run over gRPC");
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut model = model_info();
+    model.otlp_traces_endpoint = Some(listener.local_addr().unwrap().to_string());
+    let (exported, mut exports) = mpsc::unbounded_channel();
+    #[expect(clippy::disallowed_methods, reason = "aborted at the end of the test")]
+    let collector = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(TraceServiceServer::new(Collector(exported)))
+            .serve_with_incoming(TcpListenerStream::new(listener)),
+    );
+    let mut h = harness(model, None).await;
+    let mut stream = h
+        .client
+        .generate(generate_request("last", false, Vec::new()))
+        .await
+        .expect("generate")
+        .into_inner();
+    recv_add(&mut h.engine_in).await;
+    let done = batch("last", vec![7], Some(EngineCoreFinishReason::Length), None);
+    h.engine_out.send_outputs(&done).await.unwrap();
+    assert!(stream.message().bounded().await.unwrap().is_some());
+
+    let stop = tokio::task::spawn_blocking(move || h.server.stop(Duration::from_secs(20)));
+    stop.bounded().await.unwrap().expect("clean stop");
+    let export = exports.try_recv().expect("an export before stop returned");
+    let span = &export.resource_spans[0].scope_spans[0].spans[0];
+    assert_eq!(span.name, "llm_request");
+    let mut attributes = span.attributes.iter();
+    let id = attributes.find(|a| a.key == "gen_ai.request.id");
+    let id = id.and_then(|a| a.value.clone()?.value);
+    assert_eq!(id, Some(Value::StringValue("last".into())));
+    collector.abort();
+}
+
+#[tokio::test]
+async fn trace_init_failure_does_not_block_engine_connection() {
+    let mut model = model_info();
+    model.otlp_traces_endpoint = Some("invalid://collector".into());
+    let h = harness(model, None).await;
+    assert!(h.server.state.trace.get().is_none());
+}
+
+#[tokio::test]
 async fn a_stop_during_the_handshake_wait_releases_the_handshake_endpoint() {
+    use opentelemetry::trace::{Span, Tracer};
+    use opentelemetry_otlp::OTEL_EXPORTER_OTLP_TRACES_PROTOCOL;
+
     let dir = tempfile::tempdir().unwrap();
     let handshake = handshake_address(dir.path());
-    let config = config(dir.path(), &handshake, model_info());
+    let mut config = config(dir.path(), &handshake, model_info());
+    let collector = match std::env::var(OTEL_EXPORTER_OTLP_TRACES_PROTOCOL).as_deref() {
+        Ok("http/protobuf") => "http://127.0.0.1:1/v1/traces",
+        _ => "grpc://127.0.0.1:1",
+    };
+    config.model.otlp_traces_endpoint = Some(collector.into());
     let server = VllmServicerServer::start(config).unwrap();
     let endpoint = handshake.trim_start_matches("ipc://").to_string();
     wait_until(|| fs::metadata(&endpoint).is_ok()).await;
@@ -5189,7 +5327,10 @@ async fn a_stop_during_the_handshake_wait_releases_the_handshake_endpoint() {
         "the link is still waiting for the engine"
     );
 
+    let tracer = &server.state.trace.get().unwrap().tracer;
+    assert!(tracer.start("before").span_context().is_valid());
     server.stop(Duration::from_secs(5)).unwrap();
+    assert!(!tracer.start("after").span_context().is_valid());
     assert!(
         fs::metadata(&endpoint).is_err(),
         "the handshake endpoint file outlived stop"

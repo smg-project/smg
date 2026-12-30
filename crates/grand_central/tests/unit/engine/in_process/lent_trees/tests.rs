@@ -36,7 +36,8 @@ impl Host {
 }
 
 impl TreeHost for Host {
-    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize) {
+    fn hold_to_size(&self, trees: &ModelTrees, max_size: usize, ttl: Duration) {
+        assert_eq!(ttl, Duration::from_secs(24 * 60 * 60), "a tree's default");
         self.held.lock().push(std::ptr::from_ref(trees).addr());
         trees.evict_string_trees(max_size, |_, _| {});
         trees.evict_token_trees(max_size, |_, _| {});
@@ -125,7 +126,7 @@ fn document(max_tree_size: usize, every_secs: u64) -> PolicySpec {
         overlap_decay: 0.0,
         selection_temperature: 0.0,
         cache_index: IndexKind::Tree,
-        cache_ttl_secs: 180,
+        cache_ttl_secs: None,
         cache_boundaries: Vec::new(),
         selection_policy: None,
         selection_accounting_ttl_ms: 0,
@@ -789,6 +790,32 @@ fn the_stores_a_document_names_no_more_are_let_go_with_their_timers() {
 }
 
 #[test]
+fn a_changed_ttl_starts_new_trees() {
+    let start = document(128, 3_600);
+    let trees = owner(start.clone());
+    let before = trees.token_tree(MODEL);
+    let mut later = start;
+    let ttl_s = 60;
+    later.index.insert(
+        MODEL.to_owned(),
+        IndexSpec {
+            ttl_s: Some(ttl_s),
+            ..entry(128, 3_600)
+        },
+    );
+    trees.follow(later);
+
+    assert!(!Arc::ptr_eq(&trees.token_tree(MODEL), &before));
+    let kept: Vec<_> = trees
+        .stores
+        .lock()
+        .iter()
+        .map(|store| store.ttl_s)
+        .collect();
+    assert!(kept.contains(&ttl_s), "{kept:?}");
+}
+
+#[test]
 fn a_store_that_stays_is_emptied_of_the_model_that_left_it() {
     let start = document(1_000_000, 3_600);
     let trees = owner(start.clone());
@@ -995,7 +1022,7 @@ fn under_a_standing_owner_the_page_is_the_documents_and_not_the_one_handed() {
 fn hashed(ttl_s: u32, sweep_s: u32) -> IndexSpec {
     IndexSpec {
         kind: IndexKind::Hash,
-        ttl_s,
+        ttl_s: Some(ttl_s),
         sweep_s,
         ..IndexSpec::default()
     }
@@ -1050,7 +1077,11 @@ fn a_model_is_handed_one_placement_map() {
         .map(|store| (store.ttl_s, store.sweep_s))
         .collect();
     let unwritten = IndexSpec::default();
-    let stated = [(unwritten.ttl_s, unwritten.sweep_s), (60, 2), (60, 1)];
+    let stated = [
+        (unwritten.ttl_seconds(), unwritten.sweep_s),
+        (60, 2),
+        (60, 1),
+    ];
     assert_eq!(numbers, stated);
     assert!(stores[0].maps.get("another").is_some());
     assert!(stores[0].maps.get(UNKNOWN_MODEL_ID).is_some() && stores[0].maps.get("").is_none());
@@ -1285,7 +1316,7 @@ fn a_store_no_sweep_bounds_is_said_to_the_host_when_its_first_map_is_lent() {
     stated.index.insert("swept*".to_owned(), hashed(60, 1));
     stated.index.insert("longer*".to_owned(), hashed(90, 1));
     let mut tree = entry(1_000, u32::MAX);
-    tree.ttl_s = 60;
+    tree.ttl_s = Some(60);
     stated.index.insert("tree*".to_owned(), tree);
     let maps = owner(stated);
     maps.placement_map("swept-a");

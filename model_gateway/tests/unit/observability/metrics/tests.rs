@@ -28,12 +28,12 @@ use super::{
     *,
 };
 use crate::{
-    config::types::{PolicyConfig, RouterConfig},
+    config::types::RouterConfig,
     policies::PolicyRegistry,
     routers::common::{
         placement::{
             decode_again, select_pair, select_single,
-            tests::{engine_on, one_pair, pairs_of, MODEL},
+            tests::{engine_on, engine_registry, one_pair, pairs_of, MODEL},
             PlacementInputs, Stated,
         },
         snapshot::{RoutingPool, WorkerRegistry},
@@ -95,7 +95,7 @@ impl Shadowing {
         let workers = WorkerRegistry::new();
         let worker = ready_worker("http://h:1", "m");
         workers.register(worker).expect("the worker registers");
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         policies.set_engine(Box::leak(Box::new(InProcess::new(shadowing_spec()))));
         let engine = policies.engine().expect("the engine that was set");
         Self {
@@ -136,14 +136,15 @@ fn the_engines_shadow_counts_are_published_from_zero_and_added_by_their_growth()
         let agreed = |count| [Some(count), Some(0), Some(0), Some(0)];
         assert!(!handle
             .render()
-            .contains("smg_policy_shadow_decisions_total"));
+            .contains("smg_policy_compare_decisions_total"));
 
         let first = Shadowing::new();
         assert_eq!(scraped(&first), agreed(0));
         let rendered = handle.render();
-        let help = "# HELP smg_policy_shadow_decisions_total Shadow decisions of Grand Central";
+        let help =
+            "# HELP smg_policy_compare_decisions_total Compare profiles' decisions beside the";
         assert!(rendered.contains(help));
-        let series = |line: &&str| line.starts_with("smg_policy_shadow_decisions_total{");
+        let series = |line: &&str| line.starts_with("smg_policy_compare_decisions_total{");
         assert_eq!(rendered.lines().filter(series).count(), 4, "{rendered}");
         first.place(3);
         assert_eq!(scraped(&first), agreed(3));
@@ -173,11 +174,11 @@ fn a_pair_bindings_shadow_counts_are_published_by_side() {
             document.profiles.insert(next.clone(), twin);
             (side.to_owned(), next)
         });
-        document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into()));
+        document.bindings[0].compare = Some(ShadowSpec::Sides(sides.into()));
         let config = RouterConfig::default();
         let spec = config.hosted_policy(&document, &StageRegistry::builtin());
         let registry = one_pair();
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         engine_on(&policies, spec.expect("the gateway loads a pair's shadows"));
         let engine = policies.engine().expect("the engine that was set");
 
@@ -297,7 +298,7 @@ impl Faulty {
         }
         let spec = AppliedSpec::validate_in(&document, &stages, &[]);
         let spec = spec.expect("the stages hold the scorer");
-        let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+        let policies = engine_registry();
         policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
         let engine = policies.engine().expect("the engine that was set");
         engine.set_registry(Arc::new(PanicsAtItsEvents));
@@ -1622,6 +1623,37 @@ fn time_per_http_record() {
 }
 
 #[test]
+fn an_http_answer_has_its_times_and_joins_no_token_series() {
+    let record = || {
+        Metrics::record_streaming_metrics(StreamingMetricsParams {
+            router_type: metrics_labels::ROUTER_HTTP,
+            backend_type: metrics_labels::BACKEND_REGULAR,
+            model_id: "m1",
+            endpoint: metrics_labels::ENDPOINT_CHAT,
+            ttft: Some(Duration::from_millis(10)),
+            generation_duration: Duration::from_millis(50),
+            input_tokens: Some(7),
+            cached_tokens: Some(3),
+            output_tokens: 5,
+            ..Default::default()
+        });
+    };
+    let built = render_with_recorder(record);
+    let kept = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        record();
+        handles::reset();
+    });
+    for rendered in [built, kept] {
+        for series in ["ttft", "tpot", "generation_duration"] {
+            let line = format!("smg_router_{series}_seconds_count{{router_type=\"http\"");
+            assert!(rendered.contains(&line), "missing {line} in:\n{rendered}");
+        }
+        assert!(!rendered.contains("smg_router_tokens_total"), "{rendered}");
+    }
+}
+
+#[test]
 fn the_stream_timing_set_renders_the_same_through_kept_handles() {
     let records = || {
         for (ttft, dispatch_wait, output_tokens, input_tokens) in [
@@ -2113,7 +2145,7 @@ fn gateway_under(model: &str, profile: &str) -> (WorkerRegistry, PolicyRegistry)
     let workers = WorkerRegistry::new();
     let registered = workers.register(ready_worker("http://h:1", model));
     assert!(registered.is_some(), "the worker registers");
-    let policies = PolicyRegistry::new(PolicyConfig::RoundRobin);
+    let policies = engine_registry();
     let (_, spec) = spec_of_profile(profile, 1);
     policies.set_engine(Box::leak(Box::new(InProcess::new(spec))));
     (workers, policies)
@@ -2284,6 +2316,99 @@ fn a_thread_keeps_the_handles_of_no_more_label_sets_than_the_cap() {
         assert!(
             rendered.lines().any(|line| line == expected),
             "missing {expected}"
+        );
+    }
+}
+
+/// Runs in a process of its own so filling the global custom profile table does not affect sibling tests.
+#[test]
+fn reloading_over_cap_custom_profiles_bounds_selection_handles_and_series() {
+    use std::{env, process::Command};
+
+    const NAME: &str = "observability::metrics::tests::\
+                        reloading_over_cap_custom_profiles_bounds_selection_handles_and_series";
+    const ALONE: &str = "SMG_GATEWAY_PROFILE_SERIES_CAP_ALONE";
+
+    if env::var_os(ALONE).is_none() {
+        let child = Command::new(env::current_exe().expect("this test binary"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(ALONE, "1")
+            .output()
+            .expect("the case's own process");
+        let mut said = String::from_utf8_lossy(&child.stdout).into_owned();
+        said.push_str(&String::from_utf8_lossy(&child.stderr));
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+        return;
+    }
+
+    const CUSTOM_CAP: usize = 1024;
+    const TOTAL_CUSTOM: usize = 1050;
+    let model = "m_profile_series_capped";
+    let (workers, policies) = gateway_under(model, "overflow_profile_0");
+    let mut max_kept = 0;
+    let rendered = render_with_recorder(|| {
+        handles::force_on_this_thread(Some(true));
+        select_one(&workers, &policies, model);
+        max_kept = max_kept.max(selection_handles());
+        for at in 1..TOTAL_CUSTOM {
+            reload(
+                &workers,
+                &policies,
+                &format!("overflow_profile_{at}"),
+                (at + 1) as u64,
+            );
+            select_one(&workers, &policies, model);
+            max_kept = max_kept.max(selection_handles());
+        }
+        reload(
+            &workers,
+            &policies,
+            "overflow_profile_0",
+            (TOTAL_CUSTOM + 1) as u64,
+        );
+        select_one(&workers, &policies, model);
+        max_kept = max_kept.max(selection_handles());
+        reload(
+            &workers,
+            &policies,
+            "round_robin",
+            (TOTAL_CUSTOM + 2) as u64,
+        );
+        select_one(&workers, &policies, model);
+        max_kept = max_kept.max(selection_handles());
+        handles::reset();
+    });
+
+    assert_eq!(
+        max_kept, 1,
+        "reloads must keep at most one selection handle"
+    );
+    let prefix = format!(
+        "smg_worker_selection_total{{worker_type=\"regular\",connection_mode=\"http\",\
+         model=\"{model}\",policy=\""
+    );
+    let series: Vec<&str> = rendered
+        .lines()
+        .filter(|line| line.starts_with(&prefix))
+        .collect();
+    assert_eq!(
+        series.len(),
+        CUSTOM_CAP + 2,
+        "expected {CUSTOM_CAP} custom + other + round_robin series, got {}",
+        series.len()
+    );
+    for expected in [
+        selections_line(model, "overflow_profile_0", 2),
+        selections_line(model, "other", TOTAL_CUSTOM - CUSTOM_CAP),
+        selections_line(model, "round_robin", 1),
+    ] {
+        assert!(
+            series.contains(&expected.as_str()),
+            "missing {expected} among {} series",
+            series.len()
         );
     }
 }

@@ -75,7 +75,7 @@ use crate::{
         protocol::{frame_ranges::VETOES_MAX, settings_digest, SpecState, PAGE_NAMED},
     },
     store::{identity, LeaseState, LookOutcome, MemoryStore},
-    tests::logs::CapturedLogs,
+    tests::logs::{subscribe, CapturedLogs},
     tracking::lease::LeaseId,
 };
 
@@ -94,6 +94,9 @@ const ID: &str = "controller-0";
 const ADDRESS: &str = "10.0.0.7:30100";
 const IDENTITY: &str = "controller-0@10.0.0.7:30100";
 const GATEWAY: &str = "gateway-a";
+
+/// A grace period that outlasts a stalled test and ends inside a [`PATIENT`] lease.
+const LONG_GRACE: Duration = Duration::from_secs(600);
 
 struct Bed {
     elector: Elector,
@@ -131,12 +134,8 @@ async fn bed_with(
     )
     .expect("the deciders start");
     if let Some((grace, ceiling)) = table {
-        shared.gateways = Arc::new(Gateways::new(
-            grace,
-            ceiling,
-            elector.fence(),
-            Arc::clone(&store),
-        ));
+        let gateways = Gateways::new(grace, ceiling, elector.fence(), Arc::clone(&store));
+        shared.gateways = Arc::new(gateways.reading(shared.objects.kv_tables()));
     }
     if let Some(hello_deadline) = hello_deadline {
         shared.hello_deadline = hello_deadline;
@@ -338,8 +337,9 @@ fn not_leader(seq: u64, term: u64, leader_address: &str) -> proto::ControllerFra
 #[tokio::test]
 async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() {
     let mut bed = bed(PATIENT).await;
-    bed.leads(1);
+    // Ahead of the take: a look behind it would start the grace period before the Hello comes.
     assert!(!bed.present(Instant::now()));
+    bed.leads(1);
 
     let mut session = open(bed.addr).await;
     session.send(hello(GATEWAY)).await;
@@ -368,6 +368,7 @@ async fn a_hello_is_welcomed_under_the_fences_term_and_the_gateway_is_present() 
                 leases_restored: 0,
                 pins_restored: 0,
                 vetoes_restored: 0,
+                supports_tried_engines: false,
             })),
             gateways: Some(0),
         }
@@ -668,8 +669,8 @@ async fn a_second_session_ends_the_first_and_the_last_streams_end_starts_the_gra
     );
     assert!(bed.present(Instant::now() + 100 * GRACE_PERIOD));
 
-    drop(second);
     let started = Instant::now();
+    drop(second);
     while bed.present(Instant::now() + GRACE_PERIOD) {
         assert!(
             started.elapsed() < Duration::from_secs(20),
@@ -677,7 +678,8 @@ async fn a_second_session_ends_the_first_and_the_last_streams_end_starts_the_gra
         );
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    assert!(bed.present(Instant::now()));
+    // The stream ended behind `started`, so its period covers this instant however late the look.
+    assert!(bed.present(started + GRACE_PERIOD - Duration::from_nanos(1)));
 }
 
 #[tokio::test]
@@ -1207,9 +1209,7 @@ async fn a_sessions_bound_on_its_failed_ends_under_own_ids_logs_one_line() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     let mut bed = bed(PATIENT).await;
     bed.leads(1);
@@ -1562,16 +1562,14 @@ impl io::Write for Logged {
 
 #[tokio::test]
 async fn the_welcomes_log_line_reads_a_forged_release_string_as_the_fixed_word() {
-    // A subscriber of the case's own keeps the lines of this thread. A second one stays registered
-    // beside it: with one alone a line is on or off by the thread that reaches it first.
+    // A subscriber of the case's own keeps the lines of this thread.
     let lines = Logged::default();
     let writer = lines.clone();
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     let mut bed = bed(PATIENT).await;
     bed.leads(1);

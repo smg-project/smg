@@ -19,6 +19,7 @@ use openai_protocol::{
     embedding::EmbeddingRequest,
     generate::{GenerateRequest, GenerateResponse},
     messages::CreateMessageRequest,
+    profile::ProviderProfile,
 };
 use smg_external_router::header_utils::insert_routed_worker_id;
 use smg_grand_central::tracking::Placed;
@@ -34,6 +35,7 @@ use super::{
     regular::{
         processor,
         stages::{
+            chat::ProfileContentRefusal,
             classify::ClassifyResponseProcessingStage,
             completion::{
                 CompletionPreparationStage, CompletionRequestBuildingStage,
@@ -67,8 +69,9 @@ use crate::{
     observability::{
         cache_trace,
         metrics::{bool_to_static_str, metrics_labels, Metrics},
+        selection_tag,
     },
-    policies::{selection_tag, PolicyRegistry},
+    policies::PolicyRegistry,
     rate_limit::{RateLimitManager, UsageSettlement},
     routers::{
         common::{
@@ -76,12 +79,18 @@ use crate::{
             placement::{Candidates, IssuedHeader, WireConstraint},
             prefill_admission::PrefillAdmission,
             retry::{is_retryable_response, BackoffCalculator},
-            snapshot::{RoutingPool, WorkerRegistry},
+            snapshot::{RoutingPool, WorkerRegistry, WorkerRegistryExt},
         },
         error,
-        inference_pool::scope_of_meta,
+        inference_pool::{
+            backend_tls_unsupported, pool_unavailable, pool_unsupported_mode, scope_of_meta,
+            InferencePoolScope,
+        },
     },
 };
+
+/// A streaming Responses turn carries the original input indices, unlike a direct Chat call.
+pub(crate) struct ResponsesInputs(pub(super) Arc<Vec<Option<usize>>>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Endpoint {
@@ -164,11 +173,11 @@ impl PipelineDeps {
 
     #[cfg(test)]
     fn test_default() -> Self {
-        use crate::config::types::PolicyConfig;
+        use crate::routers::common::placement::tests::placing;
         Self {
             prepared_input: false,
             worker_registry: Arc::new(WorkerRegistry::new()),
-            policy_registry: Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+            policy_registry: Arc::new(placing("round_robin")),
             prefill_admission: None,
             rate_limit_manager: None,
             queue_timeout: Duration::from_secs(60),
@@ -354,6 +363,75 @@ impl RequestPipeline {
         self.grouped_dp_sticky
     }
 
+    /// Unsupported scopes never reach placement and must not reserve tenant quota.
+    pub(super) fn check_pool_support(&self, scope: &InferencePoolScope) -> Result<(), Response> {
+        if self.mode != Mode::Regular {
+            return Err(pool_unsupported_mode(format!(
+                "InferencePool {scope} is not supported in disaggregated gRPC mode ({})",
+                self.mode.router_type()
+            )));
+        }
+        if scope.has_tls() {
+            return Err(backend_tls_unsupported(format!(
+                "BackendTLSPolicy on InferencePool {scope} is not supported for gRPC workers"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check the admitted model only when a refusal or early reply would skip placement.
+    pub(super) fn check_inference_pool_scope(
+        &self,
+        tenant_meta: Option<&TenantRequestMeta>,
+        canonical_model_id: &str,
+    ) -> Result<(), Response> {
+        let Some(scope) = scope_of_meta(tenant_meta) else {
+            return Ok(());
+        };
+        self.check_pool_support(scope)?;
+        let snapshot = self
+            .worker_registry
+            .get_canonical_routing_snapshot(canonical_model_id);
+        let counts = snapshot.routing().inference_pool(scope.key());
+        if counts.is_none_or(|pool| pool.grpc() == 0) {
+            return Err(pool_unavailable(format!(
+                "No eligible workers in InferencePool {scope} for model '{canonical_model_id}'"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_validation_scope(
+        &self,
+        tenant: &TenantRequestMeta,
+        model: &str,
+        components: &SharedComponents,
+        has_media: impl FnOnce() -> bool,
+    ) -> Result<(), Response> {
+        use llm_tokenizer::traits::MediaHandling;
+
+        if scope_of_meta(Some(tenant)).is_some() {
+            return self.check_inference_pool_scope(Some(tenant), model);
+        }
+        self.stages.worker_selection.check_chat_roles(
+            model,
+            helpers::middleware_request_id(Some(tenant)),
+            || {
+                // Prepared input lists media before rendering. Until the tokenizer loads,
+                // media may still need an encoder. Only a known text renderer rules it out.
+                let processes_media = self.prepared_input
+                    || components
+                        .tokenizer_registry
+                        .get(model)
+                        .is_none_or(|tokenizer| {
+                            tokenizer.renderer_capabilities().media_handling
+                                == MediaHandling::Preprocess
+                        });
+                processes_media && has_media()
+            },
+        )
+    }
+
     fn stage_refusal(response: &Response) -> bool {
         let code = error::extract_error_code_from_response(response);
         response.extensions().get::<ReportedRefusal>().is_some()
@@ -399,10 +477,39 @@ impl RequestPipeline {
             "CachePartition",
             cache_partition::refuse_unforwarded(&ctx.input.request_type)
         )?;
-        step!(
-            stages.preparation.name(),
-            stages.preparation.execute(ctx).await
-        )?;
+        // A changed profile can reject content that the canonical name alone accepted.
+        // Keep unrelated tokenizer errors and already-reported template refusals intact.
+        let prepared = stages.preparation.execute(ctx).await.or_else(|response| {
+            if response.status() != http::StatusCode::BAD_REQUEST
+                || response.extensions().get::<ReportedRefusal>().is_some()
+                || error::extract_error_code_from_response(&response) != "unsupported_content_part"
+            {
+                return Err(response);
+            }
+            if let (RequestType::Chat(request), Some(tenant)) = (
+                &ctx.input.request_type,
+                ctx.input.tenant_request_meta.as_ref(),
+            ) {
+                if scope_of_meta(Some(tenant)).is_some()
+                    || response
+                        .extensions()
+                        .get::<ProfileContentRefusal>()
+                        .is_some()
+                {
+                    self.check_validation_scope(
+                        tenant,
+                        &ctx.input.model_id,
+                        &ctx.components,
+                        || {
+                            !super::multimodal::media_plan_chat(&request.messages, &request.other)
+                                .is_empty()
+                        },
+                    )?;
+                }
+            }
+            Err(response)
+        });
+        step!(stages.preparation.name(), prepared)?;
         step!("RateLimitReserve", stages.rate_limit.execute(ctx).await)?;
         step!(
             "WorkerSelection",
@@ -606,10 +713,10 @@ impl RequestPipeline {
             // Skip retries that cannot safely replay an encoder's replica-bound handoff (the
             // selected runtime's encode handoff decides).
             let encode_handoff = PdProtocol::encode_handoff(dctx.wire.runtime);
+            let prepared = matches!(dctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)));
             let retry_config = retry_config.filter(|_| {
-                // Only this request's prepared operation is not replayable;
-                // installing the adapter must not change ordinary text retries.
-                !matches!(dctx.encode_outputs, Some(EncodeOutputs::PreparedInput(_)))
+                (!prepared
+                    || request_execution::plan_sub_requests(&plan, dctx.workers.as_ref()) == 1)
                     && !plan.replays_replica_bound_handoff(encode_handoff)
             });
             let max_attempts = retry_config.map_or(1, |config| config.max_retries.max(1));
@@ -659,10 +766,10 @@ impl RequestPipeline {
                 }
                 // The failed attempt's worker load must not stay elevated through the backoff; this
                 // also releases its PD admission claim, so the retry is not queued behind its own
-                // bootstrap rooms.
+                // bootstrap rooms. The charge comes first: the released place wakes a held request.
+                dctx.ledger.charge_pending(&failure);
                 dctx.load_guards = None;
                 dctx.pd_prefill_guard = None;
-                dctx.ledger.charge_pending(&failure);
                 if let Some(workers) = dctx.workers.as_ref() {
                     let pools = self.retry_pools(&dctx.model_id, dctx.wire);
                     let decided_on = dctx.constraint_decided_on;
@@ -690,7 +797,12 @@ impl RequestPipeline {
                 // follows: counted once, here, under its class and reason, as
                 // the HTTP routers count the answer of a route; the attempts
                 // are the retry families' count.
-                let retryable = retry_config.filter(|_| is_retryable_response(&failure));
+                let refused = failure
+                    .extensions()
+                    .get::<request_execution::FailedEncode>();
+                let retryable = retry_config.filter(|_| {
+                    (!prepared || refused.is_some()) && is_retryable_response(&failure)
+                });
                 let Some(config) = retryable.filter(|_| !last_attempt) else {
                     self.record_error(metrics_endpoint, &dctx.model_id, &failure);
                     if retryable.is_some() {
@@ -701,15 +813,26 @@ impl RequestPipeline {
                     return Err(failure);
                 };
 
-                for engine in dctx.workers.iter().flat_map(WorkerSelection::engines) {
+                if let Some(request_execution::FailedEncode(engine)) = refused {
                     placement::note_tried(&mut dctx.tried, engine);
-                }
-                if let Some(stated) = dctx
-                    .workers
-                    .take()
-                    .and_then(|workers| workers.decode().map(Placed::stated))
-                {
-                    dctx.pd_stated = stated;
+                    if let Some(WorkerSelection::Disaggregated {
+                        decode,
+                        encode_assignments,
+                        ..
+                    }) = &mut dctx.workers
+                    {
+                        dctx.pd_stated = decode.stated();
+                        // Keep the pair's identity, releasing its placement lease before backoff.
+                        *decode = Placed::from(Arc::clone(decode.worker()));
+                        *encode_assignments = None;
+                    }
+                } else if let Some(workers) = dctx.workers.take() {
+                    for engine in workers.engines() {
+                        placement::note_tried(&mut dctx.tried, engine);
+                    }
+                    if let Some(decode) = workers.decode() {
+                        dctx.pd_stated = decode.stated();
+                    }
                 }
 
                 let next_attempt = attempt + 1;
@@ -770,11 +893,24 @@ impl RequestPipeline {
     }
 
     pub(crate) fn record_request(&self, endpoint: &'static str, model: &str, streaming: bool) {
+        self.record_labeled_request(
+            endpoint,
+            self.worker_registry.metric_model_label(model),
+            streaming,
+        );
+    }
+
+    pub(super) fn record_labeled_request(
+        &self,
+        endpoint: &'static str,
+        label: &str,
+        streaming: bool,
+    ) {
         Metrics::record_router_request(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,
             metrics_labels::CONNECTION_GRPC,
-            self.worker_registry.metric_model_label(model),
+            label,
             endpoint,
             bool_to_static_str(streaming),
         );
@@ -787,16 +923,30 @@ impl RequestPipeline {
         response: &Response,
     ) {
         if let Some(endpoint) = endpoint {
-            Metrics::record_router_error(
-                metrics_labels::ROUTER_GRPC,
-                self.backend_type,
-                metrics_labels::CONNECTION_GRPC,
-                self.worker_registry.metric_model_label(model),
+            self.record_labeled_error(
                 endpoint,
-                error_type_for_response(response),
-                error_reason_for_response(response),
+                self.worker_registry.metric_model_label(model),
+                response,
             );
         }
+    }
+
+    /// The label was bounded at admission. The last serving worker may have left since then.
+    pub(super) fn record_labeled_error(
+        &self,
+        endpoint: &'static str,
+        label: &str,
+        response: &Response,
+    ) {
+        Metrics::record_router_error(
+            metrics_labels::ROUTER_GRPC,
+            self.backend_type,
+            metrics_labels::CONNECTION_GRPC,
+            label,
+            endpoint,
+            error_type_for_response(response),
+            error_reason_for_response(response),
+        );
     }
 
     /// PD/EPD retries record `prefill` and `decode` labels, never `encode`.
@@ -825,11 +975,24 @@ impl RequestPipeline {
     }
 
     pub(crate) fn record_duration(&self, endpoint: &'static str, model: &str, start: Instant) {
+        self.record_labeled_duration(
+            endpoint,
+            self.worker_registry.metric_model_label(model),
+            start,
+        );
+    }
+
+    pub(super) fn record_labeled_duration(
+        &self,
+        endpoint: &'static str,
+        label: &str,
+        start: Instant,
+    ) {
         Metrics::record_router_duration(
             metrics_labels::ROUTER_GRPC,
             self.backend_type,
             metrics_labels::CONNECTION_GRPC,
-            self.worker_registry.metric_model_label(model),
+            label,
             endpoint,
             start.elapsed(),
         );
@@ -940,23 +1103,26 @@ impl RequestPipeline {
     pub async fn execute_chat(
         &self,
         request: Arc<ChatCompletionRequest>,
-        message_index_map: Option<Arc<Vec<Option<usize>>>>,
+        responses_inputs: Option<ResponsesInputs>,
         headers: Option<http::HeaderMap>,
         model_id: String,
+        provider: ProviderProfile,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
         rate_limit_cell: Option<Arc<RateLimitCell>>,
         retry_config: Option<&RetryConfig>,
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_CHAT;
+        // The outer Responses route counts the request once, not once per tool turn.
+        let metrics_endpoint = responses_inputs.is_none().then_some(ENDPOINT);
         let run = {
             let mut ctx = Box::new(RequestContext::for_resolved_chat(
-                request, headers, model_id, components,
+                request, headers, model_id, provider, components,
             ));
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
-            ctx.input.message_index_map = message_index_map;
-            self.run(ctx, Some(ENDPOINT), retry_config)
+            ctx.input.message_index_map = responses_inputs.map(|inputs| inputs.0);
+            self.run(ctx, metrics_endpoint, retry_config)
         };
         match run.await {
             Ok(RunOutcome::Early(response)) => response,
@@ -967,8 +1133,14 @@ impl RequestPipeline {
                         Self::recorded_settlement(&dctx.response),
                     )
                     .await;
-                    self.record_duration(ENDPOINT, &dctx.model_id, start);
+                    if let Some(endpoint) = metrics_endpoint {
+                        self.record_duration(endpoint, &dctx.model_id, start);
+                    }
                     Self::routed_response(&dctx, json_response(&response))
+                }
+                Some(_) | None if metrics_endpoint.is_none() => {
+                    error!("Responses iteration produced no Chat response");
+                    error::internal_error("no_response_produced", "No Chat response produced")
                 }
                 Some(other) => self.wrong_response_type(
                     "execute_chat",
@@ -1328,19 +1500,21 @@ impl RequestPipeline {
 
     /// Runs one non-streaming chat iteration of the Responses tool loop and returns the chat
     /// response with any issued session header, or the error response to send.
+    #[expect(clippy::too_many_arguments)]
     pub async fn execute_chat_for_responses(
         &self,
         request: Arc<ChatCompletionRequest>,
         message_index_map: Option<Arc<Vec<Option<usize>>>>,
         headers: Option<http::HeaderMap>,
         model_id: String,
+        provider: ProviderProfile,
         components: Arc<SharedComponents>,
         tenant_request_meta: Option<TenantRequestMeta>,
     ) -> Result<(ChatCompletionResponse, Option<IssuedHeader>), Response> {
         let rate_limit_cell = Arc::new(RateLimitCell::new());
         let run = {
             let mut ctx = Box::new(RequestContext::for_resolved_chat(
-                request, headers, model_id, components,
+                request, headers, model_id, provider, components,
             ));
             ctx.input.tenant_request_meta = tenant_request_meta.as_ref().map(iteration_charge);
             ctx.input.rate_limit_cell = Some(rate_limit_cell.clone());

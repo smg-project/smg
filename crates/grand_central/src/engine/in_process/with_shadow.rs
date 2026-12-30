@@ -185,6 +185,14 @@ pub(super) fn decide<S: Stepped>(
             return (decision, None);
         }
         let rows = engine.names_holders(&request.facts);
+        if engine.canary_places_apart() {
+            if let Some(profile) = engine.canary_ring_of(&request.facts) {
+                let decision = super::by_canary::decide_apart_by_request(
+                    own, profile, rows, request, members, maker, late, loads, now, stepped,
+                );
+                return (decision, None);
+            }
+        }
         if binding.0 == Engine::SHADOW_BY_REQUEST.0 {
             return by_request(
                 own, request, members, maker, late, loads, now, rows, stepped,

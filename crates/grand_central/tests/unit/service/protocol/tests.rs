@@ -585,3 +585,11 @@ fn certificate_subject_extracts_uri_dns_or_cn_and_refuses_ambiguous_or_invalid()
     trailing.push(0x00);
     assert_eq!(certificate_subject(&CertificateDer::from(trailing)), None);
 }
+
+// gRPC writes five bytes ahead of each message.
+#[cfg(any(feature = "controller", feature = "follower"))]
+const _: () = assert!(
+    super::frame_ranges::MAX_FRAME + 5 <= super::HTTP2_MAX_FRAME_SIZE as usize
+        && super::HTTP2_MAX_FRAME_SIZE <= super::HTTP2_STREAM_WINDOW
+        && super::HTTP2_STREAM_WINDOW <= super::HTTP2_CONNECTION_WINDOW
+);

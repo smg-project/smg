@@ -122,7 +122,7 @@ fn a_shadow_that_reads_affinity_states_nothing_of_the_live_pick() {
         document.generation = 1;
         let other = PolicySpec::preset(shadow).expect("the preset");
         document.profiles.extend(other.profiles);
-        document.bindings[0].shadow = Some(ShadowSpec::Profile(shadow.into()));
+        document.bindings[0].compare = Some(ShadowSpec::Profile(shadow.into()));
         AppliedSpec::validate(&document).expect("the document validates")
     };
     let asked = prompt(1_000, 4);

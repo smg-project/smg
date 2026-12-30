@@ -54,12 +54,10 @@ fn every_path_has_a_rate_a_client_mode_and_an_answer() {
 }
 
 #[test]
-fn answers_are_one_per_request_served_one_token_a_frame() {
+fn answer_is_served_one_token_a_frame() {
     let stream = path_named("stream").unwrap();
-    let items = answers(stream, 12, "grpc");
-    assert_eq!(items.len(), 12);
     assert_eq!(
-        items[0],
+        answer(stream, "grpc"),
         json!({
             "output_text": stream.answer,
             "finish_reason": "length",
@@ -83,41 +81,84 @@ fn the_text_wire_gets_the_answer_as_one_piece_per_word() {
     // The HTTP wire streams and cuts by text pieces, so a 128-token stream frames 128 times only
     // when the text arrives as 128 pieces.
     let stream = path_named("stream").unwrap();
-    let http = answers(stream, 2, "http");
-    assert_eq!(http.len(), 2);
-    let pieces = http[0]["output_text"].as_array().unwrap();
+    let http = answer(stream, "http");
+    let pieces = http["output_text"].as_array().unwrap();
     assert_eq!(pieces.len(), 128);
     assert_eq!(pieces[0], json!("The"));
     assert_eq!(pieces[1], json!(" quick"));
     let joined: String = pieces.iter().map(|p| p.as_str().unwrap()).collect();
     assert_eq!(joined, stream.answer);
-    assert_eq!(http[0]["chunk_tokens"], json!(1));
+    assert_eq!(http["chunk_tokens"], json!(1));
     let logprobs = path_named("stream_logprobs").unwrap();
-    let http = answers(logprobs, 1, "http");
+    let http = answer(logprobs, "http");
     assert_eq!(
-        http[0]["logprobs"].as_array().unwrap().len(),
-        http[0]["output_text"].as_array().unwrap().len()
+        http["logprobs"].as_array().unwrap().len(),
+        http["output_text"].as_array().unwrap().len()
     );
-    assert_eq!(
-        answers(logprobs, 1, "grpc")[0]["logprobs"],
-        json!("sampled")
-    );
-    let tools = answers(path_named("tools").unwrap(), 1, "http");
-    let joined: String = tools[0]["output_text"]
+    assert_eq!(answer(logprobs, "grpc")["logprobs"], json!("sampled"));
+    let tools = answer(path_named("tools").unwrap(), "http");
+    let joined: String = tools["output_text"]
         .as_array()
         .unwrap()
         .iter()
         .map(|p| p.as_str().unwrap())
         .collect();
     assert_eq!(joined, TOOL_CALL_ANSWER);
-    assert_eq!(
-        answers(stream, 1, "grpc")[0]["output_text"],
-        json!(stream.answer)
-    );
+    assert_eq!(answer(stream, "grpc")["output_text"], json!(stream.answer));
 }
 
 #[test]
-fn a_fleet_names_its_default_paths_and_refuses_the_ones_it_does_not_serve() {
+fn generate_paths_on_the_http_wire_script_one_output_id_per_piece() {
+    const GENERATE_PATHS: [(&str, usize, u64); 4] = [
+        ("generate_stream", 300, 0),
+        ("generate_stream_long", 2000, 0),
+        ("generate_stream_spaced", 300, 20),
+        ("generate_stream_spaced_long", 5000, 20),
+    ];
+    for (name, tokens, delay_ms) in GENERATE_PATHS {
+        let spec = path_named(name).unwrap();
+        let max_tokens = spec
+            .client
+            .windows(2)
+            .find_map(|w| (w[0] == "--max-tokens").then_some(w[1]))
+            .unwrap();
+        assert_eq!(max_tokens, tokens.to_string(), "{name}");
+        let http = answer(spec, "http");
+        let pieces = http["output_text"].as_array().unwrap();
+        assert_eq!(pieces.len(), tokens, "{name}");
+        assert_eq!(pieces[0], json!("The"), "{name}");
+        assert_eq!(pieces[1], json!(" quick"), "{name}");
+        let joined: String = pieces.iter().map(|p| p.as_str().unwrap()).collect();
+        assert_eq!(joined, spec.answer, "{name}");
+        assert_eq!(
+            http["output_ids"],
+            json!((1000..1000 + tokens).collect::<Vec<_>>()),
+            "{name}"
+        );
+        assert_eq!(http["chunk_tokens"], json!(1), "{name}");
+        assert_eq!(http["finish_reason"], json!(spec.finish), "{name}");
+        assert_eq!(http["delay_ms"], json!(delay_ms), "{name}");
+    }
+    for spec in &*PATHS {
+        assert_eq!(
+            answer(spec, "grpc").get("output_ids"),
+            None,
+            "grpc {}",
+            spec.name
+        );
+        if !GENERATE_PATHS.iter().any(|(name, _, _)| *name == spec.name) {
+            assert_eq!(
+                answer(spec, "http").get("output_ids"),
+                None,
+                "http {}",
+                spec.name
+            );
+        }
+    }
+}
+
+#[test]
+fn a_fleet_names_its_default_paths_and_refuses_unknown_ones() {
     let names = |paths: Vec<PathSpec>| paths.iter().map(|p| p.name).collect::<Vec<_>>();
     assert_eq!(
         names(fleet_paths(Fleet::Grpc, None).unwrap()),
@@ -135,40 +176,35 @@ fn a_fleet_names_its_default_paths_and_refuses_the_ones_it_does_not_serve() {
         names(fleet_paths(Fleet::Http, Some("chat,messages")).unwrap()),
         ["chat", "messages"]
     );
-    let err = fleet_paths(Fleet::Http, Some("chat,generate_stream_spaced_long"))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        err.contains("generate_stream_spaced_long path is not served on the http fleet"),
-        "{err}"
+    assert_eq!(
+        names(
+            fleet_paths(
+                Fleet::Http,
+                Some("chat,generate_stream,generate_stream_spaced_long")
+            )
+            .unwrap()
+        ),
+        ["chat", "generate_stream", "generate_stream_spaced_long"]
     );
-    assert!(fleet_paths(Fleet::Http, Some("nosuch")).is_err());
+    for fleet in [Fleet::Grpc, Fleet::Http, Fleet::PrefillDecode] {
+        let err = fleet_paths(fleet, Some("nosuch")).unwrap_err().to_string();
+        assert!(err.contains("unknown path"), "{fleet:?}: {err}");
+    }
 }
 
 #[test]
-fn the_http_fleet_refuses_the_generate_paths_and_every_fleet_drives_the_same_defaults() {
-    for path in ["generate_stream", "generate_stream_spaced_long"] {
-        assert!(!Fleet::Http.serves(path), "{path}");
-        assert!(Fleet::PrefillDecode.serves(path), "{path}");
+fn every_fleet_serves_every_path_and_drives_the_same_defaults() {
+    let all: Vec<&str> = PATHS.iter().map(|p| p.name).collect();
+    let joined = all.join(",");
+    for fleet in [Fleet::Grpc, Fleet::Http, Fleet::PrefillDecode] {
+        let served: Vec<&str> = fleet_paths(fleet, Some(&joined))
+            .unwrap()
+            .iter()
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(served, all, "{fleet:?}");
+        assert_eq!(fleet.default_paths(), DEFAULT_PATHS, "{fleet:?}");
     }
-    for path in [
-        "chat",
-        "stream",
-        "tools",
-        "json",
-        "completion_stream",
-        "stream_logprobs",
-        "messages",
-        "messages_stream",
-        "messages_stream_spaced",
-    ] {
-        assert!(Fleet::Http.serves(path), "{path}");
-    }
-    assert!(!Fleet::Http.serves("generate_stream_spaced"));
-    assert!(Fleet::Grpc.serves("messages") && Fleet::PrefillDecode.serves("messages_stream"));
-    assert_eq!(Fleet::Http.default_paths(), DEFAULT_PATHS);
-    assert_eq!(Fleet::Grpc.default_paths(), DEFAULT_PATHS);
-    assert_eq!(Fleet::PrefillDecode.default_paths(), DEFAULT_PATHS);
 }
 
 #[test]
@@ -182,20 +218,11 @@ fn the_spaced_streams_pace_their_frames_and_the_burst_paths_do_not() {
     ] {
         let spaced = path_named(name).unwrap();
         assert_eq!(spaced.frame_pause_ms, 20, "{name}");
-        assert_eq!(
-            answers(spaced, 1, "grpc")[0]["delay_ms"],
-            json!(20),
-            "{name}"
-        );
+        assert_eq!(answer(spaced, "grpc")["delay_ms"], json!(20), "{name}");
     }
     for spec in PATHS.iter().filter(|p| !p.name.contains("_spaced")) {
         assert_eq!(spec.frame_pause_ms, 0, "{}", spec.name);
-        assert_eq!(
-            answers(spec, 1, "grpc")[0]["delay_ms"],
-            json!(0),
-            "{}",
-            spec.name
-        );
+        assert_eq!(answer(spec, "grpc")["delay_ms"], json!(0), "{}", spec.name);
     }
 }
 
@@ -234,11 +261,10 @@ fn the_logprobs_stream_is_opt_in_and_its_answers_carry_sampled_logprobs() {
         !DEFAULT_PATHS.split(',').any(|p| p == "stream_logprobs"),
         "opt-in"
     );
-    let scripted = answers(spec, 2, "grpc");
-    assert_eq!(scripted.len(), 2);
-    assert_eq!(scripted[0]["logprobs"], json!("sampled"));
+    let scripted = answer(spec, "grpc");
+    assert_eq!(scripted["logprobs"], json!("sampled"));
     assert_eq!(
-        answers(path_named("stream").unwrap(), 1, "grpc")[0].get("logprobs"),
+        answer(path_named("stream").unwrap(), "grpc").get("logprobs"),
         None,
         "the plain stream scripts none"
     );

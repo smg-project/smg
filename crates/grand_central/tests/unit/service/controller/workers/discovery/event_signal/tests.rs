@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     convert::Infallible,
     future::{self, Future},
     mem,
@@ -24,18 +25,14 @@ use tokio::{
     time::{self, sleep, timeout},
 };
 use tonic::Status;
-use tracing::{
-    subscriber::{DefaultGuard, NoSubscriber},
-    Dispatch,
-};
 
 use super::{
     super::{host::Host, Discovery, Started},
     EventSignals, Passed,
 };
 use crate::{
-    document::operator::test_support::Logged,
-    engine::view::{WireModes, WorkerId},
+    document::{operator::test_support::Logged, spec::PolicySpec, AppliedSpec},
+    engine::view::{Role, WireModes, WorkerId},
     service::{
         controller::{
             decision_slots::tests::{holder, preset},
@@ -50,6 +47,7 @@ use crate::{
         replication::{Event, Log},
     },
     store::{MemoryStore, Position, Registrant, WorkerFacts, WorkerRow},
+    tests::logs::{subscribe, ThreadSubscriber},
     worker_host::{
         KvFeed, KvHost, Members, MembershipWriteOutcome, MembershipWriteRefused, MembershipWriter,
         Objects, Over, Precondition, Remover, RowRevision, DISCOVERY,
@@ -195,16 +193,22 @@ impl Bed {
     }
 
     fn lay_ranks(&self, engine: &str) {
-        for rank in 0..2_u16 {
-            let facts = WorkerFacts {
+        self.lay_ranks_of(engine, 2, Role::Single, false);
+    }
+
+    fn lay_ranks_of(&self, engine: &str, ranks: u16, role: Role, events: bool) {
+        for rank in 0..ranks {
+            let mut facts = WorkerFacts {
                 key: rank_url(engine, usize::from(rank)),
                 engine: engine.to_owned(),
                 models: vec![MODEL.to_owned()],
                 wire_modes: WireModes::GRPC,
+                role,
                 dp_rank: rank,
-                dp_size: 2,
+                dp_size: ranks,
                 ..WorkerFacts::default()
             };
+            facts.signals.events = events;
             let laid = self.objects.upsert(&self.store, facts, discovery(engine));
             assert!(laid.is_some(), "the store takes rank {rank} of {engine}");
         }
@@ -462,9 +466,7 @@ async fn served(mut serving: impl Future<Output = ()> + Unpin, times: usize) {
 
 struct Lines {
     written: Logged,
-    /// A second dispatcher keeps callsite interest per thread, whoever reaches the line first.
-    _beside: Dispatch,
-    _kept: DefaultGuard,
+    _kept: ThreadSubscriber,
 }
 
 impl Lines {
@@ -477,8 +479,7 @@ impl Lines {
             .finish();
         Self {
             written,
-            _beside: Dispatch::new(NoSubscriber::default()),
-            _kept: tracing::subscriber::set_default(subscriber),
+            _kept: subscribe(subscriber),
         }
     }
 
@@ -786,6 +787,46 @@ async fn a_pass_at_the_indexs_bound_asks_one_turn_and_one_write_a_moved_word() {
         .filter(|(url, before)| !Arc::ptr_eq(&bed.object(url), before))
         .count();
     assert_eq!(laid_again, BOUND);
+}
+
+#[tokio::test]
+async fn a_switch_at_the_indexs_bound_leaves_every_enabled_rank_a_lane() {
+    const RANKS: u16 = 16;
+    let bed = Bed::new();
+    let lay = |net: usize, engines: usize, role: Role, events: bool| -> HashSet<WorkerId> {
+        let mut rows = HashSet::new();
+        for host in 0..engines {
+            let engine = format!("grpc://10.{net}.0.{host}:9000");
+            bed.lay_ranks_of(&engine, RANKS, role, events);
+            rows.extend((0..usize::from(RANKS)).map(|rank| bed.row(&rank_url(&engine, rank)).id));
+        }
+        rows
+    };
+    let prefill = lay(4, BOUND / usize::from(RANKS), Role::Prefill, true);
+    let decode = lay(5, 8, Role::Decode, false);
+    let tables = bed.objects.kv_tables().expect("the holder's tables");
+    let lanes = || -> HashSet<WorkerId> { tables.lane_metrics().into_keys().collect() };
+    assert_eq!((prefill.len(), lanes()), (BOUND, prefill));
+
+    let document = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "profiles": {
+            "reads": { "filter": ["healthy"], "score": ["prefix-affinity"], "pick": "best" },
+            "plain": { "filter": ["healthy"], "score": ["least-load"], "pick": "best" },
+        },
+        "bindings": [{
+            "plan": "pd-pair",
+            "profile": { "prefill": "plain", "decode": "reads" },
+        }],
+    });
+    let document: PolicySpec = serde_json::from_value(document).expect("a policy document");
+    let spec = AppliedSpec::validate(&document).expect("the document validates");
+    bed.store.apply(spec).expect("a newer policy");
+    assert_eq!(bed.signals.pass().await, Ok(moved(BOUND + decode.len())));
+    let without = decode.difference(&lanes()).count();
+    assert_eq!(without, 0, "enabled ranks without a lane");
+    assert_eq!(lanes(), decode);
 }
 
 #[tokio::test]
@@ -1158,11 +1199,7 @@ async fn a_term_that_ends_in_the_wait_passes_no_more() {
 async fn an_uncached_tokens_match_turns_the_event_signal_and_stream_on() {
     use smg_worker::kv_events::SubscriptionKind;
 
-    use crate::{
-        document::spec::{AppliedSpec, PolicySpec},
-        service::controller::Controller,
-        stages::registry::StageRegistry,
-    };
+    use crate::{service::controller::Controller, stages::registry::StageRegistry};
 
     let bed = Bed::new();
     bed.lay(STREAMS, WireModes::GRPC, discovery(STREAMS));
@@ -1200,4 +1237,91 @@ async fn an_uncached_tokens_match_turns_the_event_signal_and_stream_on() {
         .find(|(_, w)| w.url() == STREAMS)
         .expect("the worker's object");
     assert_eq!(feed.stream_of(&id, &worker), Some(SubscriptionKind::Events));
+}
+
+#[tokio::test]
+async fn generations_reload_at_512_workers_restates_signals_in_place_without_replacing_objects() {
+    use crate::{
+        service::controller::{
+            policy::generations::{Format, Generations},
+            replication::standby::Lag,
+        },
+        stages::registry::StageRegistry,
+    };
+
+    const FLEET: usize = 512;
+    let bed = Bed::new();
+    let urls: Vec<String> = (0..FLEET)
+        .map(|row| format!("grpc://10.3.{}.{}:9000", row / 256, row % 256))
+        .collect();
+    for url in &urls {
+        bed.lay(url, WireModes::GRPC, discovery(url));
+    }
+    let standing: Vec<_> = urls.iter().map(|url| bed.object(url)).collect();
+    let rev_before: Vec<u64> = urls.iter().map(|url| bed.row(url).revision).collect();
+    let lag = Lag::new(Duration::ZERO).1;
+    let generations = Generations::stating(
+        Arc::clone(&bed.store),
+        Arc::new(StageRegistry::builtin()),
+        Arc::clone(&bed.objects),
+        None,
+        lag,
+        None,
+    );
+    let mut cache_spec = PolicySpec::preset("cache_aware").expect("preset");
+    cache_spec.generation = 0;
+    let cache_aware = serde_yaml::to_string(&cache_spec)
+        .expect("yaml")
+        .into_bytes();
+    let mut least_spec = PolicySpec::preset("least_load").expect("preset");
+    least_spec.generation = 0;
+    let least_load = serde_yaml::to_string(&least_spec)
+        .expect("yaml")
+        .into_bytes();
+    let tables = bed.objects.kv_tables().expect("tables");
+
+    let epoch_before = bed.store.epoch();
+    let seq_before = bed.log.head().seq;
+    #[cfg(feature = "test-util")]
+    let builds_before = bed.objects.registry().fleet_builds();
+
+    generations
+        .apply(cache_aware, Format::Yaml)
+        .expect("apply cache_aware");
+    let first_pass = bed.signals.pass().await;
+
+    let rows = u64::try_from(FLEET).expect("fleet count");
+    assert_eq!(bed.store.epoch() - epoch_before, rows);
+    assert_eq!(bed.log.head().seq - seq_before, rows + 1);
+    #[cfg(feature = "test-util")]
+    assert_eq!(bed.objects.registry().fleet_builds() - builds_before, 1);
+    let replaced = urls
+        .iter()
+        .zip(&standing)
+        .filter(|(url, before)| !Arc::ptr_eq(&bed.object(url), before))
+        .count();
+    assert_eq!(replaced, 0);
+    assert!(urls
+        .iter()
+        .zip(&rev_before)
+        .all(|(url, rev)| bed.asks(url) && bed.row(url).revision == rev + 1));
+    assert_eq!(tables.lane_metrics().len(), FLEET);
+    assert_eq!(first_pass, Ok(moved(0)));
+    assert_eq!(bed.turns(), 0);
+
+    let epoch_off = bed.store.epoch();
+    let seq_off = bed.log.head().seq;
+    generations
+        .apply(least_load, Format::Yaml)
+        .expect("apply least_load");
+
+    assert_eq!(bed.store.epoch() - epoch_off, rows);
+    assert_eq!(bed.log.head().seq - seq_off, rows + 1);
+    assert!(urls
+        .iter()
+        .zip(&rev_before)
+        .all(|(url, rev)| !bed.asks(url) && bed.row(url).revision == rev + 2));
+    assert_eq!(tables.lane_metrics().len(), 0);
+    assert_eq!(bed.signals.pass().await, Ok(moved(0)));
+    assert_eq!(bed.turns(), 0);
 }

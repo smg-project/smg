@@ -48,6 +48,10 @@ impl Worker {
         self.listed
     }
 
+    pub(crate) fn is_provider(&self) -> bool {
+        self.place.spec.is_provider()
+    }
+
     pub(crate) fn role(&self) -> cell::Role {
         self.place.spec.role()
     }
@@ -102,6 +106,11 @@ impl Worker {
     #[cfg(test)]
     pub(crate) fn set_prior_before_registration(&mut self, count: u64) {
         self.prior_received_at_replace = count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn serve_a_provider(&mut self) {
+        self.place.spec.provider = Some(Some(cell::Provider::Openai));
     }
 
     #[cfg(test)]

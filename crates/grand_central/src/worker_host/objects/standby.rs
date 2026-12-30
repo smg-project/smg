@@ -6,6 +6,8 @@ use std::sync::{atomic::Ordering::Release, Arc};
 use smg_worker::{identity::basic::BasicWorker, registry::Generation};
 
 use super::{card_labels_changed, leave_whole, status::served, Objects, OldLife, Since};
+#[cfg(test)]
+use crate::store::RestoredSpec;
 use crate::{
     engine::view::WorkerId,
     store::{MembershipChange, MemoryStore, Position, StoreCheckpoint, WorkerRow},
@@ -28,8 +30,8 @@ impl<G: Generation> Objects<G> {
         change: MembershipChange,
         row: Option<WorkerRow>,
     ) -> bool {
-        let _turn = self.turn.lock();
-        match (change, row) {
+        let turn = self.turn.lock();
+        let out = match (change, row) {
             (MembershipChange::Removed { id }, None) => {
                 let mut before = self.row_before(id);
                 let told = || store.follow_landed(at, epoch, change, None, before.as_mut());
@@ -92,6 +94,8 @@ impl<G: Generation> Objects<G> {
                 } else if landed {
                     self.copy_status(store, row.id);
                 }
+                #[cfg(feature = "controller")]
+                self.idle.ask_rescan(landed, row.status);
                 landed
             }
             // A status journals model ids without a row. If no object is
@@ -110,6 +114,8 @@ impl<G: Generation> Objects<G> {
                 if landed && !self.resume_followed_overload_locked(store) {
                     self.copy_status(store, id);
                 }
+                #[cfg(feature = "controller")]
+                self.idle.ask_rescan(landed, to);
                 landed
             }
             (change, None) => {
@@ -119,7 +125,11 @@ impl<G: Generation> Objects<G> {
                 }
                 landed
             }
-        }
+        };
+        drop(turn);
+        #[cfg(feature = "controller")]
+        store.drain_keepers();
+        out
     }
 
     /// The turn prevents replacement on a follower but permits concurrent edits to model cards.
@@ -135,9 +145,37 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn restore_from(&self, store: &MemoryStore, cut: StoreCheckpoint) -> bool {
-        let _turn = self.turn.lock();
-        self.laid_whole(store, cut, MemoryStore::restore_handed, OldLife::Ends)
+        self.restore_from_with(store, cut, |s, c, d| {
+            s.restore_handed(c, d, RestoredSpec::None, || {})
+        })
+        .unwrap_or(false)
+    }
+
+    pub(crate) fn restore_from_with<E>(
+        &self,
+        store: &MemoryStore,
+        cut: StoreCheckpoint,
+        lay: impl FnOnce(&MemoryStore, StoreCheckpoint, Vec<WorkerRow>) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let turn = self.turn.lock();
+        let mut failed = None;
+        let landed = self.laid_whole(
+            store,
+            cut,
+            |s, c, d| {
+                lay(s, c, d).unwrap_or_else(|e| {
+                    failed = Some(e);
+                    false
+                })
+            },
+            OldLife::Ends,
+        );
+        drop(turn);
+        #[cfg(feature = "controller")]
+        store.drain_keepers();
+        failed.map_or(Ok(landed), Err)
     }
 
     #[cfg_attr(
@@ -145,12 +183,16 @@ impl<G: Generation> Objects<G> {
         expect(dead_code, reason = "a gateway's watcher lays its snapshot here")
     )]
     pub(crate) fn watch_from(&self, store: &MemoryStore, mut cut: StoreCheckpoint) -> bool {
-        let _turn = self.turn.lock();
+        let turn = self.turn.lock();
         self.follow_overload();
         for row in &mut cut.rows {
             self.keep_admitted(row);
         }
-        self.laid_whole(store, cut, MemoryStore::watch_handed, OldLife::HandsOn)
+        let out = self.laid_whole(store, cut, MemoryStore::watch_handed, OldLife::HandsOn);
+        drop(turn);
+        #[cfg(feature = "controller")]
+        store.drain_keepers();
+        out
     }
 
     fn laid_whole(

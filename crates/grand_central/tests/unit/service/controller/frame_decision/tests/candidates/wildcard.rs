@@ -391,10 +391,10 @@ fn concurrent_removal_after_wildcard_generation_acquisition_builds_zero_wire_sli
     let world = store.snapshot();
 
     // Two wildcard requests acquire the generation before a concurrent removal.
-    let (_, first_gen) =
-        super::super::leaving_then_generation((&store, &world), &objects, UNKNOWN_MODEL_ID);
-    let (_, second_gen) =
-        super::super::leaving_then_generation((&store, &world), &objects, UNKNOWN_MODEL_ID);
+    let (_, first_gen, _) =
+        super::super::leaving_then_generation((&store, &world), &objects, UNKNOWN_MODEL_ID, false);
+    let (_, second_gen, _) =
+        super::super::leaving_then_generation((&store, &world), &objects, UNKNOWN_MODEL_ID, false);
     let first_gen = first_gen.expect("fleet generation");
     let second_gen = second_gen.expect("fleet generation");
 

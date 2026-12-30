@@ -558,7 +558,7 @@ fn shadow_resolves_session_affinity_against_its_own_filters_and_reuses_live_snap
         "bindings": [{
             "match": { "model": "*" },
             "profile": "live",
-            "shadow": "shadow"
+            "compare": "shadow"
         }]
     });
     let doc: PolicySpec = serde_json::from_value(json).expect("shadow spec parses");
@@ -956,7 +956,7 @@ fn nested_epd_encode_decisions_do_not_inherit_outer_session_pins() {
                 "prefill": "weighted",
                 "decode": "weighted"
             },
-            "shadow": { "prefill": "shadow", "decode": "shadow" }
+            "compare": { "prefill": "shadow", "decode": "shadow" }
         }]
     });
     let inner_doc: PolicySpec = serde_json::from_value(inner_json).expect("inner spec parses");

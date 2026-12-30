@@ -84,7 +84,7 @@ fn decided_on(
         decided.expect("the engine decides").0
     };
     let (id, placed) = frames.answered(request, &decision);
-    let answer = wire::decided(id, 1, &decision, None, placed, None);
+    let answer = wire::decided(id, 1, &decision, None, placed, None, None);
     (decision, answer.encode)
 }
 
@@ -374,7 +374,7 @@ fn shadowed_encode_by_size(named: [bool; 2], long: u32, rest: Option<Bounds<u32>
     document.bindings.insert(0, first);
     for (binding, named) in document.bindings.iter_mut().zip(named) {
         if !named {
-            binding.shadow = None;
+            binding.compare = None;
         }
     }
     staged(&document, &StageRegistry::builtin())
@@ -393,7 +393,7 @@ fn shadowed_encode_document() -> PolicySpec {
       "bindings": [
         { "plan": "epd",
           "profile": { "encode": "encoders", "prefill": "prefills", "decode": "decodes" },
-          "shadow": { "prefill": "next", "decode": "next" } }
+          "compare": { "prefill": "next", "decode": "next" } }
       ]
     }"#;
     serde_json::from_str(document).expect("a document of this build")
@@ -768,7 +768,7 @@ fn the_encoders_a_gateways_wires_take_are_counted_for_a_request_with_a_key() {
             decided.expect("the engine decides").0
         };
         let (id, placed) = frames.answered(request, &decision);
-        let answer = wire::decided(id, 1, &decision, None, placed, None);
+        let answer = wire::decided(id, 1, &decision, None, placed, None, None);
         (
             encoders_of(answer.encode.as_ref()),
             own.undialed.load(Ordering::Relaxed),

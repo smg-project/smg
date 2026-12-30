@@ -37,7 +37,7 @@ use smg_data_connector::{
     ResponseStorage,
 };
 use smg_mcp::{McpServerBinding, McpToolSession, ToolExecutionInput};
-use tracing::{debug, trace, warn};
+use tracing::{debug, trace, warn, Instrument as _};
 use uuid::Uuid;
 
 use super::{
@@ -51,7 +51,7 @@ use super::{
 };
 use crate::{
     middleware::{ReportedRefusal, RequestStarted},
-    observability::metrics::Metrics,
+    observability::metrics::{metrics_labels, Metrics},
     routers::{
         common::{
             mcp_utils::DEFAULT_MAX_ITERATIONS,
@@ -75,6 +75,7 @@ use crate::{
                 },
                 stages::{iteration_charge, RateLimitCell},
             },
+            pipeline::ResponsesInputs,
             proto_wrapper::ClientGone,
             utils,
         },
@@ -99,9 +100,10 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
         .pipeline
         .execute_chat(
             chat_request,
-            Some(message_index_map),
+            Some(ResponsesInputs(message_index_map)),
             params.headers,
             params.model_id,
+            params.profile.provider,
             ctx.components.clone(),
             Some(iteration_charge(&params.tenant_request_meta)),
             Some(reservation.clone()),
@@ -163,7 +165,7 @@ pub(super) async fn convert_chat_stream_to_responses_stream(
             tokio::spawn(run.run(storage, request_context, transform));
         }
         None => {
-            tokio::spawn(transform);
+            tokio::spawn(transform.in_current_span());
         }
     }
 
@@ -641,7 +643,7 @@ pub(super) async fn execute_tool_loop_streaming(
             tokio::spawn(run.run(storage, request_context, tool_loop));
         }
         None => {
-            tokio::spawn(tool_loop);
+            tokio::spawn(tool_loop.in_current_span());
         }
     }
 
@@ -817,11 +819,26 @@ async fn stream_mcp_call(
             .clone()
             .unwrap_or_else(|| output_str.clone())
     });
+    if let Some(err_text) = &failure {
+        let tool = &tool_output.tool_name;
+        warn!(
+            response_id = %emitter.response_id,
+            item_id,
+            error_kind = tool_output.error_kind.unwrap_or("tool_error"),
+            tool = &tool[..tool.floor_char_boundary(128)],
+            error_bytes = err_text.len(),
+            "Tool execution returned error"
+        );
+        debug!(
+            response_id = %emitter.response_id,
+            item_id,
+            error = &err_text[..err_text.floor_char_boundary(8 * 1024)],
+            "Tool error text"
+        );
+    }
     record_mcp_call(state, site.request, tool_output, output_str, output_item);
 
     if let Some(err_text) = failure {
-        warn!("Tool execution returned error: {}", err_text);
-
         // Only passthrough MCP calls emit `response.mcp_call.failed`. Hosted builtins use
         // `*.completed` even on failure to match OpenAI, with any failure details in the item.
         if matches!(response_format, ResponseFormat::Passthrough) {
@@ -931,6 +948,7 @@ async fn execute_tool_loop_streaming_internal(
             &mcp_chat_tools,
             &mut folded,
             &input_item_indices,
+            params.profile,
         );
         let (mut chat_request, input_indices) = match converted {
             Ok(converted) => converted,
@@ -958,9 +976,10 @@ async fn execute_tool_loop_streaming_internal(
         let input_indices = Arc::new(input_indices);
         let generation = ctx.pipeline.execute_chat(
             Arc::clone(&chat_request),
-            Some(Arc::clone(&input_indices)),
+            Some(ResponsesInputs(Arc::clone(&input_indices))),
             params.headers.clone(),
             params.model_id.clone(),
+            params.profile.provider,
             ctx.components.clone(),
             Some(iteration_charge(&params.tenant_request_meta)),
             Some(reservation.clone()),
@@ -979,6 +998,13 @@ async fn execute_tool_loop_streaming_internal(
                     reject_before_start(startup, response, is_background).await,
                 ));
             }
+            // The outer route already returned 200. A refused follow-up has no stream
+            // source of its own to account for this error.
+            ctx.pipeline.record_labeled_error(
+                metrics_labels::ENDPOINT_RESPONSES,
+                &params.model_id,
+                &response,
+            );
             if response.extensions().get::<ReportedRefusal>().is_some() {
                 debug!(
                     "Streaming tool loop error: Pipeline execution failed with status {}",
