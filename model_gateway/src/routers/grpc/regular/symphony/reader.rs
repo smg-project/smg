@@ -426,6 +426,40 @@ struct Undecided {
     held: Delta,
 }
 
+#[derive(Default)]
+struct FoldedLead {
+    begun: bool,
+    held: Option<Text<'static>>,
+}
+
+impl FoldedLead {
+    fn hold(&mut self, text: Text<'_>) {
+        match &mut self.held {
+            Some(held) => append_text(held, text),
+            None => self.held = Some(text.into_owned()),
+        }
+    }
+
+    fn take_with<'d>(&mut self, text: Text<'d>) -> Text<'d> {
+        match self.held.take() {
+            Some(mut held) => {
+                append_text(&mut held, text);
+                held
+            }
+            None => text,
+        }
+    }
+}
+
+fn append_text(dst: &mut Text<'static>, src: Text<'_>) {
+    dst.text.to_mut().push_str(&src.text);
+    dst.tokens = dst.tokens.zip(src.tokens).map(|(a, b)| a + b);
+}
+
+fn is_strip_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
 pub(crate) struct Reader {
     engine: Engine,
     table: &'static str,
@@ -433,7 +467,7 @@ pub(crate) struct Reader {
     last_token: Option<u32>,
     read: usize,
     ended: bool,
-    fold_reasoning: bool,
+    fold: Option<FoldedLead>,
     first_call_only: bool,
     forbidden: ForbiddenCalls,
     forced_ids: Option<(CallIdFamily, usize)>,
@@ -474,7 +508,7 @@ impl Reader {
             last_token: None,
             read: 0,
             ended: false,
-            fold_reasoning: assignment.fold_reasoning,
+            fold: assignment.fold_reasoning.then(FoldedLead::default),
             first_call_only: false,
             forbidden: ForbiddenCalls {
                 any: forbids != Forbids::Nothing,
@@ -752,14 +786,40 @@ impl Reader {
         if fresh.is_empty() {
             return Ok(());
         }
-        if self.fold_reasoning {
+        if let Some(fold) = &mut self.fold {
             for event in fresh.iter_mut() {
                 match event {
-                    Event::Reasoning(text) => *event = Event::Content(std::mem::take(text)),
-                    Event::ReasoningStart | Event::ReasoningEnd => {
+                    Event::Reasoning(text)
+                        if !fold.begun && text.text.chars().all(is_strip_space) =>
+                    {
+                        fold.hold(std::mem::take(text));
                         *event = Event::Dropped {
                             text: Text::default(),
                             why: DropReason::Wrapper,
+                        };
+                    }
+                    Event::Reasoning(text) => {
+                        fold.begun = true;
+                        let content = fold.take_with(std::mem::take(text));
+                        *event = Event::Content(content);
+                    }
+                    Event::ReasoningStart => {
+                        *event = Event::Dropped {
+                            text: Text::default(),
+                            why: DropReason::Wrapper,
+                        };
+                    }
+                    Event::ReasoningEnd => {
+                        fold.begun = false;
+                        *event = match fold.held.take() {
+                            Some(held) => Event::Dropped {
+                                text: held,
+                                why: DropReason::Whitespace,
+                            },
+                            None => Event::Dropped {
+                                text: Text::default(),
+                                why: DropReason::Wrapper,
+                            },
                         };
                     }
                     Event::Finish {

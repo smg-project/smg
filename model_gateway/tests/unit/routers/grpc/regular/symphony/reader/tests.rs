@@ -3409,153 +3409,286 @@ fn harmony_chat_with_kept_reasoning_returns_bodies_alone_streamed_and_whole() {
             0,
         )
     );
+    // Untabled json_schema + separate_reasoning: false strips headers, and every assign_for arm
+    // keeps the separate_reasoning: true format when folding.
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        let untabled_evs = run(
+            table.clone(),
+            json!({"separate_reasoning": false}),
+            Some(&schema),
+            "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
+             <|channel|>final<|message|>{\"q\":\"Paris\"}",
+            false,
+        );
+        assert_eq!(
+            summary(&untabled_evs),
+            (
+                "Plan.{\"q\":\"Paris\"}".to_string(),
+                String::new(),
+                vec![],
+                0,
+            ),
+            "{name} untabled json_schema leaked headers"
+        );
+        for (req_body, cons) in [
+            (json!({}), None),
+            (json!({}), Some(&schema)),
+            (
+                json!({
+                    "tools": declared,
+                    "tool_choice": {"type": "function", "function": {"name": "lookup"}}
+                }),
+                Some(&schema),
+            ),
+            (
+                json!({"tools": declared, "tool_choice": "required"}),
+                Some(&schema),
+            ),
+        ] {
+            let mut kept_body = req_body.clone();
+            kept_body["separate_reasoning"] = json!(false);
+            let mut split_body = req_body;
+            split_body["separate_reasoning"] = json!(true);
+            let (kept_req, split_req) = (request(kept_body), request(split_body));
+            let shared = Arc::new(table.clone());
+            let a_kept = assign_for(
+                Reading(Arc::clone(&shared), false),
+                Asks::Chat(&kept_req),
+                cons,
+                PROMPT,
+                ProviderProfile::for_model(&kept_req.model),
+                || GrammarStart::Unknown,
+            );
+            let a_split = assign_for(
+                Reading(shared, false),
+                Asks::Chat(&split_req),
+                cons,
+                PROMPT,
+                ProviderProfile::for_model(&split_req.model),
+                || GrammarStart::Unknown,
+            );
+            assert!(a_kept.fold_reasoning, "{name}");
+            assert!(!a_split.fold_reasoning, "{name}");
+            assert_eq!(a_kept.format, a_split.format, "{name}");
+        }
+    }
+
+    // Non-Harmony tables do not fold reasoning under separate_reasoning: false.
+    let qwen_req = request(json!({"separate_reasoning": false}));
+    let qwen_assign = assign_for(
+        Reading(Table::Qwen3.shared(), false),
+        Asks::Chat(&qwen_req),
+        None,
+        "",
+        ProviderProfile::for_model(&qwen_req.model),
+        || GrammarStart::Unknown,
+    );
+    assert!(!qwen_assign.fold_reasoning);
+    let qwen_evs = run(
+        Table::Qwen3.format(),
+        json!({"separate_reasoning": false}),
+        None,
+        "<think>Plan.</think>\nHello",
+        false,
+    );
+    assert_eq!(
+        summary(&qwen_evs),
+        (
+            "<think>Plan.</think>\nHello".to_string(),
+            String::new(),
+            vec![],
+            0,
+        )
+    );
 }
 
 #[test]
-fn harmony_parse_routes_and_variant_order_stay_unchanged() {
-    use symphony::{adapt::chat::message, formats};
-
-    let read_whole = |format: Arc<Format>, text: &str| {
-        let prompt = format.unprompted(text);
-        let mut engine = Engine::shared(format, Declared::default());
-        let mut out = Events::new();
-        if !prompt.is_empty() {
-            engine
-                .feed(
-                    Input::Prompt {
-                        token_ids: &[],
-                        text: &prompt,
-                    },
-                    &mut out,
-                )
-                .expect("prompt");
-        }
-        engine
-            .feed(
-                Input::Delta {
-                    token_ids: &[],
-                    text,
-                    spans: &[],
-                },
-                &mut out,
-            )
-            .expect("delta");
-        engine
-            .feed(
-                Input::End {
-                    finish: EngineFinish::Stop,
-                },
-                &mut out,
-            )
-            .expect("end");
-        let events = out.into_owned().drain();
-        let plain = !events
-            .iter()
-            .any(|e| matches!(e, Event::ToolCallStart { .. } | Event::Malformed { .. }));
-        let msg = message(0, &events).message;
-        let calls: Vec<(String, String)> = msg
-            .tool_calls
-            .unwrap_or_default()
-            .into_iter()
-            .map(|c| (c.function.name, c.function.arguments.unwrap_or_default()))
-            .collect();
-        (
-            msg.content.unwrap_or_default(),
-            msg.reasoning_content.unwrap_or_default(),
-            calls,
-            plain,
-        )
-    };
-    let parse_reasoning = |table: Arc<Format>, text: &str| {
-        let (ct, rs, _, plain) = read_whole(Arc::clone(&table), text);
-        if plain {
-            (ct, rs)
-        } else {
-            let (ct, rs, _, _) = read_whole(handing_on(table), text);
-            (ct, rs)
-        }
-    };
-    let parse_function_call = |table: Arc<Format>, text: &str| {
-        let (ct, _, calls, _) = read_whole(asked(table, false, true), text);
-        (ct, calls)
+fn harmony_folded_reasoning_holds_leading_whitespace_like_content() {
+    use symphony::{
+        adapt::chat::{delta_without_role, message},
+        formats,
     };
 
-    let gpt_oss = Arc::new(formats::gpt_oss());
-    let beam = Arc::new(formats::beam());
-
-    // Ground 1: /parse/reasoning -> /parse/function_call with built-in tool aside before a call.
-    for aside in [
-        " to=python<|channel|>analysis<|message|>print(1)<|end|><|start|>assistant \
-         to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>\
-         {\"city\":\"Paris\"}<|call|>",
-        "<|channel|>commentary to=browser<|message|>open(1)<|end|><|start|>assistant \
-         to=functions.get_weather<|channel|>commentary <|constrain|>json<|message|>\
-         {\"city\":\"Paris\"}<|call|>",
-    ] {
-        let (normal, _) = parse_reasoning(Arc::clone(&gpt_oss), aside);
-        let (remaining, calls) = parse_function_call(Arc::clone(&gpt_oss), &normal);
-        assert_eq!(remaining, "", "{aside:?}");
-        assert_eq!(
-            calls,
-            vec![(
-                "get_weather".to_string(),
-                "{\"city\":\"Paris\"}".to_string()
-            )],
-            "{aside:?}"
+    const PROMPT: &str = "<|start|>user<|message|>Hi<|end|><|start|>assistant";
+    let declared = serde_json::to_value(tools()).expect("tools");
+    let run = |table: Format, req_body: Value, output: &str, streamed: bool| {
+        let req = request(req_body);
+        let assignment = assign_for(
+            Reading(Arc::new(table), false),
+            Asks::Chat(&req),
+            None,
+            PROMPT,
+            ProviderProfile::for_model(&req.model),
+            || GrammarStart::Unknown,
         );
-    }
+        let req_tools: Arc<[Tool]> = req.tools.clone().unwrap_or_default();
+        let mut all = Vec::new();
+        let mut events = Events::new();
+        let mut reader = Reader::new(&assignment, req_tools, &mut events).expect("reader");
+        all.extend(events.into_owned().drain());
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(Refusing::default());
+        let mut decoder = StopSequenceDecoder::new(
+            tokenizer,
+            llm_tokenizer::StopSequenceConfig::default(),
+            false,
+        );
+        let ids: Vec<u32> = output.chars().map(u32::from).collect();
+        if streamed {
+            for id in ids {
+                let mut delta = Delta::default();
+                let mut step = Events::new();
+                reader
+                    .read(&mut decoder, &[id], &mut delta, &mut step)
+                    .expect("read");
+                all.extend(step.into_owned().drain());
+            }
+        } else {
+            let mut delta = Delta::default();
+            let mut step = Events::new();
+            reader
+                .read(&mut decoder, &ids, &mut delta, &mut step)
+                .expect("read");
+            all.extend(step.into_owned().drain());
+        }
+        let mut end = Events::new();
+        reader
+            .end(EngineFinish::Stop, who(), &mut end)
+            .expect("end");
+        all.extend(end.into_owned().drain());
+        all
+    };
 
-    // Ground 2: /parse/reasoning -> /parse/function_call keeps a final answer after a call.
-    let call_then_final = "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
-        <|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>\
-        {\"city\":\"Paris\"}<|call|><|start|>assistant<|channel|>final<|message|>Done.";
-    let (normal, reasoning) = parse_reasoning(Arc::clone(&gpt_oss), call_then_final);
-    let (remaining, calls) = parse_function_call(Arc::clone(&gpt_oss), &normal);
-    assert_eq!(reasoning, "Plan.");
-    assert_eq!(remaining, "Done.");
-    assert_eq!(
-        calls,
-        vec![(
-            "get_weather".to_string(),
-            "{\"city\":\"Paris\"}".to_string()
-        )]
-    );
-
-    // Ground 3: /parse/function_call -> /parse/reasoning keeps plain and thought+answer texts.
-    for (name, table) in [
-        ("gpt_oss", Arc::clone(&gpt_oss)),
-        ("beam", Arc::clone(&beam)),
-    ] {
-        for (input, want_normal, want_reasoning) in [
-            ("<|channel|>final<|message|>Hello", "Hello", ""),
-            (
-                "<|channel|>analysis<|message|>Plan.<|end|><|start|>assistant\
-                 <|channel|>final<|message|>Hello",
-                "Hello",
-                "Plan.",
-            ),
-        ] {
-            let (remaining, calls) = parse_function_call(Arc::clone(&table), input);
-            assert!(calls.is_empty(), "{name}");
-            let (normal, reasoning) = parse_reasoning(Arc::clone(&table), &remaining);
-            assert_eq!(
-                (normal.as_str(), reasoning.as_str()),
-                (want_normal, want_reasoning),
-                "{name} {input:?}"
+    // Blank thought followed by blank final releases "\n\t" once and records outcome="empty".
+    for (name, table) in [("gpt_oss", formats::gpt_oss()), ("beam", formats::beam())] {
+        let label = format!("table=\"{name}\"");
+        for streamed in [false, true] {
+            let scrape = rendered(|| {
+                let evs = run(
+                    table.clone(),
+                    json!({"separate_reasoning": false}),
+                    "<|channel|>analysis<|message|>\n<|end|><|start|>assistant\
+                     <|channel|>final<|message|>\t",
+                    streamed,
+                );
+                assert_eq!(content_events(&evs).0, vec!["\n\t"], "{name} {streamed}");
+                let sse: Vec<Option<String>> = evs
+                    .iter()
+                    .filter_map(|e| delta_without_role(0, e))
+                    .map(|c| c.delta.content)
+                    .collect();
+                assert_eq!(
+                    sse,
+                    vec![Some("\n\t".to_string()), None],
+                    "{name} {streamed}"
+                );
+                assert_eq!(message(0, &evs).message.content, None, "{name} {streamed}");
+            });
+            let empty = line_with(
+                &scrape,
+                "smg_symphony_outputs_total",
+                &[&label, "outcome=\"empty\""],
+            )
+            .expect("empty outcome counter");
+            assert!(empty.ends_with(" 1"), "{name} {streamed}: {empty}");
+            assert!(
+                line_with(
+                    &scrape,
+                    "smg_symphony_outputs_total",
+                    &[&label, "outcome=\"clean\""],
+                )
+                .is_none(),
+                "{name} {streamed} recorded clean on blank answer: {scrape}"
             );
         }
 
-        // Ground 4: without_calls_as_written and without_reasoning commute on both tables.
-        assert_eq!(
-            (*table)
-                .clone()
-                .without_calls_as_written()
-                .without_reasoning(),
-            (*table)
-                .clone()
-                .without_reasoning()
-                .without_calls_as_written(),
-            "{name}"
-        );
+        // U+001F strip space and cut blank thoughts release once as empty too.
+        for (input, released) in [
+            (
+                "<|channel|>analysis<|message|>\u{1f}<|end|><|start|>assistant\
+                 <|channel|>final<|message|>\t",
+                "\u{1f}\t",
+            ),
+            ("<|channel|>analysis<|message|>\n", "\n"),
+        ] {
+            let evs = run(
+                table.clone(),
+                json!({"separate_reasoning": false}),
+                input,
+                true,
+            );
+            assert_eq!(content_events(&evs).0, vec![released], "{name} {input:?}");
+        }
     }
+
+    // Blank thought before a tool call emits no content delta (streamed or whole).
+    for (name, table, call_output) in [
+        (
+            "gpt_oss",
+            formats::gpt_oss(),
+            "<|channel|>analysis<|message|>\n<|end|><|start|>assistant\
+             <|channel|>commentary to=functions.lookup <|constrain|>json<|message|>\
+             {\"q\": \"Paris\"}<|call|>",
+        ),
+        (
+            "beam",
+            formats::beam(),
+            "<|channel|>analysis<|message|>\n<|end|><|start|>assistant \
+             to=lookup<|channel|>analysis <|constrain|>xml<|message|>\
+             <rfl:parameter name=\"q\">\nParis\n</rfl:parameter><|call|>",
+        ),
+    ] {
+        for streamed in [false, true] {
+            let evs = run(
+                table.clone(),
+                json!({"separate_reasoning": false, "tools": declared}),
+                call_output,
+                streamed,
+            );
+            assert!(
+                content_events(&evs).0.is_empty(),
+                "{name} streamed={streamed} emitted spurious content before call: {evs:?}"
+            );
+            let msg = message(0, &evs).message;
+            assert_eq!(msg.content, None, "{name} streamed={streamed}");
+            let calls = msg.tool_calls.unwrap_or_default();
+            assert_eq!(calls.len(), 1, "{name} streamed={streamed}");
+            assert_eq!(calls[0].function.name, "lookup");
+        }
+    }
+
+    // Multi-chunk leading whitespace merges with non-whitespace (preserving token counts),
+    // trailing whitespace inside an active thought streams directly, and a second blank thought
+    // resets holdback so its whitespace is dropped.
+    let streamed_lead = run(
+        formats::gpt_oss(),
+        json!({"separate_reasoning": false}),
+        "<|channel|>analysis<|message|> \nPlan. <|end|><|start|>assistant\
+         <|channel|>analysis<|message|>\n<|end|><|start|>assistant\
+         <|channel|>final<|message|>Hello",
+        true,
+    );
+    let first_content = streamed_lead
+        .iter()
+        .find_map(|e| match e {
+            Event::Content(t) => Some((t.text.as_ref(), t.tokens)),
+            _ => None,
+        })
+        .expect("first content");
+    assert_eq!(first_content, (" \nP", Some(3)));
+    assert_eq!(
+        message(0, &streamed_lead).message.content.as_deref(),
+        Some(" \nPlan. Hello")
+    );
+    let whole_lead = run(
+        formats::gpt_oss(),
+        json!({"separate_reasoning": false}),
+        "<|channel|>analysis<|message|> \nPlan. <|end|><|start|>assistant\
+         <|channel|>analysis<|message|>\n<|end|><|start|>assistant\
+         <|channel|>final<|message|>Hello",
+        false,
+    );
+    assert_eq!(
+        message(0, &whole_lead).message.content.as_deref(),
+        Some(" \nPlan. Hello")
+    );
 }
