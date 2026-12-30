@@ -610,17 +610,25 @@ impl RankIndices {
             })
             .collect();
         declared.sort_unstable();
-        let permutation = declared.len() == engines.len()
-            && declared
-                .iter()
-                .enumerate()
-                .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank));
-        if permutation {
+        if declared
+            .iter()
+            .enumerate()
+            .all(|(rank, (declared_rank, _))| u32::try_from(rank) == Ok(*declared_rank))
+        {
+            let mut by_key: std::collections::HashMap<u32, Vec<u32>> = Default::default();
+            for &(rank, key) in &declared {
+                by_key.entry(key).or_default().push(rank);
+            }
+            for (&wire_key, ranks) in by_key.iter().filter(|(_, r)| r.len() > 1) {
+                warn!(
+                    wire_key,
+                    ?ranks,
+                    "TokenSpeed peers share a wire load key; omitting rank loads"
+                );
+            }
             let slots = declared
-                .iter()
-                .map(|&(_, k)| {
-                    (declared.iter().filter(|&&(_, x)| x == k).count() == 1).then_some(k)
-                })
+                .into_iter()
+                .map(|(_, k)| (by_key[&k].len() == 1).then_some(k))
                 .collect();
             return Self::from_slots(slots, decode);
         }
@@ -654,8 +662,8 @@ impl RankIndices {
         self.decode
     }
 
-    pub(crate) fn load_keys(&self) -> impl Iterator<Item = u32> + '_ {
-        self.rank_by_index.keys().copied()
+    pub(crate) fn load_keys(&self) -> std::collections::HashSet<u32> {
+        self.rank_by_index.keys().copied().collect()
     }
 
     pub(crate) fn index_of(&self, rank: u32) -> Option<u32> {
@@ -2342,10 +2350,48 @@ pub(crate) mod tests {
         );
 
         // Colliding wire key: indexed(0) at rank 1 and opaque enc-b at rank 0 both map to 0.
-        let colliding = RankIndices::of(&[
-            peer(EngineId::from_engine_index(0), 1),
-            peer(EngineId::from(b"enc-b"), 0),
-        ]);
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let colliding = {
+            use std::fmt::Write as _;
+
+            use tracing::{
+                field::{Field, Visit},
+                span, Event, Metadata, Subscriber,
+            };
+
+            struct Capture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+            struct Fields(String);
+            impl Visit for Fields {
+                fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                    write!(self.0, " {}={value:?}", field.name()).unwrap();
+                }
+            }
+            impl Subscriber for Capture {
+                fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                    metadata.target() == "engine_zmq_adapter::tokenspeed"
+                }
+                fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+                    span::Id::from_u64(1)
+                }
+                fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+                fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+                fn event(&self, event: &Event<'_>) {
+                    let mut fields = Fields(String::new());
+                    event.record(&mut fields);
+                    self.0.lock().unwrap().push(fields.0);
+                }
+                fn enter(&self, _: &span::Id) {}
+                fn exit(&self, _: &span::Id) {}
+            }
+
+            let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::new());
+            tracing::subscriber::with_default(Capture(std::sync::Arc::clone(&events)), || {
+                RankIndices::of(&[
+                    peer(EngineId::from_engine_index(0), 1),
+                    peer(EngineId::from(b"enc-b"), 0),
+                ])
+            })
+        };
         assert_eq!(
             (
                 colliding.len(),
@@ -2356,6 +2402,17 @@ pub(crate) mod tests {
             (2, None, None, None)
         );
         assert!(running(&colliding).is_empty());
+        let logged = events.lock().unwrap();
+        assert_eq!(
+            logged.len(),
+            1,
+            "expected one collision warning: {logged:?}"
+        );
+        assert!(
+            logged[0].contains("wire_key=0") && logged[0].contains("ranks=[0, 1]"),
+            "warning must name shared wire key and colliding ranks: {:?}",
+            logged[0]
+        );
 
         let invalid = RankIndices::of(&[
             peer(EngineId::from(b"enc-a"), 0),
