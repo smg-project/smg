@@ -1120,12 +1120,12 @@ fn a_replaced_worker_leaves_the_store_of_a_label_gone_before_the_purge() {
     };
     sent_to_both(&trees);
     trees.follow(plain);
-    // The purge asks for the key of the empty id ahead of the model's turn.
+    // The purge asks for the empty id's key after a first removal and ahead of the model's turn.
     let late = Arc::clone(&trees);
     *trees.host.ahead.0.lock() = Some(Box::new(move || sent_to_both(&late)));
-    let (old, new) = ([String::new(), MODEL.to_owned()], ["n".to_owned()]);
+    let old = ["earlier".to_owned(), String::new(), MODEL.to_owned()];
     let left = Left {
-        replaced: vec![(A.into(), Arc::from(old), Arc::from(new))],
+        replaced: vec![(A.into(), Arc::from(old), Arc::from(["n".to_owned()]))],
         ..Left::default()
     };
     trees.forget_the_removed(&left);
