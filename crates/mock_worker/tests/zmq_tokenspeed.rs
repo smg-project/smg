@@ -30,7 +30,7 @@ use mock_worker::{
 use smg_grpc_client::tokenspeed_proto::{self as ts, generate_response::Response as TsResp};
 use tempfile::TempDir;
 use tokio::{sync::oneshot, task::JoinHandle, time::timeout};
-use zeromq::{RouterSocket, Socket, SocketRecv, SocketSend, ZmqMessage};
+use zeromq::{SocketRecv, SocketSend, ZmqMessage};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1510,6 +1510,9 @@ async fn tokenspeed_malformed_inputs_are_dropped_and_rank_keeps_serving() {
 
 #[tokio::test]
 async fn tokenspeed_rank_refuses_unserved_configs_before_dialing() {
+    // Each dial round waits 30 s (`MOCK_DEADLINE`, 3 rounds = 90 s), so an unbound IPC endpoint
+    // with a 5 s bound proves refusal runs before `wait_for_endpoint` while staying freeze-safe.
+    const REFUSAL_BOUND: Duration = Duration::from_secs(5);
     let dir = TempDir::new().expect("tempdir");
 
     let check_refused =
@@ -1517,30 +1520,21 @@ async fn tokenspeed_rank_refuses_unserved_configs_before_dialing() {
          cfg: Config,
          index: u32,
          kv: Option<(kv_zmq::KvZmqConfig, kv_zmq::BoundPublisher)>| {
-            let hs = format!(
+            let unbound = format!(
                 "ipc://{}",
                 dir.path().join(format!("{label}.sock")).display()
             );
             async move {
-                let mut hs_sock = RouterSocket::new();
-                hs_sock.bind(&hs).await.expect("bind handshake router");
                 let rank = zmq::serve_until_with_kv(
                     Arc::new(cfg),
-                    hs,
+                    unbound,
                     index,
                     kv,
                     std::future::pending::<()>(),
                 );
-                timeout(TIMEOUT, async {
-                    tokio::select! {
-                        () = rank => {}
-                        msg = hs_sock.recv() => {
-                            panic!("case {label}: rank dialed handshake socket: {msg:?}");
-                        }
-                    }
-                })
-                .await
-                .unwrap_or_else(|_| panic!("case {label}: rank did not return before dialing"));
+                timeout(REFUSAL_BOUND, rank)
+                    .await
+                    .unwrap_or_else(|_| panic!("case {label}: rank did not refuse before dialing"));
             }
         };
 
