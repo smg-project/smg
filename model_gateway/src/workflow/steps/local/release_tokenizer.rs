@@ -1,4 +1,4 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{any::Any, collections::HashSet, sync::Arc};
 
 use async_trait::async_trait;
 use llm_tokenizer::{registry::TokenizerEntry, LoadOutcome};
@@ -108,13 +108,13 @@ impl ReleaseTokenizerStep {
     /// and run [`Self::put_back_with_guard`] separately. A load can hold the per-name lock past
     /// the step's deadline, so waiting here risks losing the removed entry.
     fn release(app_context: &Arc<AppContext>, model_id: &str, entry_id: &str) -> bool {
-        let Some((entry, restore)) = PendingRestoreGuard::take_for_release(
+        let Some(((entry, meta), restore)) = PendingRestoreGuard::take_for_release(
             Arc::clone(app_context),
             model_id,
             || {
                 app_context
                     .tokenizer_registry
-                    .remove_if_id(model_id, entry_id)
+                    .remove_if_id_with_meta(model_id, entry_id)
             },
             || {
                 app_context
@@ -132,6 +132,7 @@ impl ReleaseTokenizerStep {
             tokio::spawn(Self::put_back_with_guard(
                 Arc::clone(app_context),
                 entry,
+                meta,
                 restore,
             ));
             return false;
@@ -150,7 +151,7 @@ impl ReleaseTokenizerStep {
     #[cfg(test)]
     async fn put_back(app_context: Arc<AppContext>, entry: TokenizerEntry) {
         let restore = PendingRestoreGuard::begin(Arc::clone(&app_context), &entry.name);
-        Self::put_back_with_guard(app_context, entry, restore).await;
+        Self::put_back_with_guard(app_context, entry, None, restore).await;
     }
 
     /// Try to restore the original ID. A fresh load may have claimed the name after removal,
@@ -158,13 +159,14 @@ impl ReleaseTokenizerStep {
     async fn put_back_with_guard(
         app_context: Arc<AppContext>,
         entry: TokenizerEntry,
+        meta: Option<Arc<dyn Any + Send + Sync>>,
         restore: PendingRestoreGuard,
     ) {
         let tokenizer = Arc::clone(&entry.tokenizer);
         match app_context
             .tokenizer_registry
-            .load(&entry.id, &entry.name, &entry.source, || async {
-                Ok(tokenizer)
+            .load_with_meta(&entry.id, &entry.name, &entry.source, || async {
+                Ok((tokenizer, meta))
             })
             .await
         {

@@ -1036,6 +1036,7 @@ impl WorkerMediaPipeline {
             &self.components,
             CONFIG_KEY,
             &self.model_dir,
+            None,
             &HashMap::new(),
             |format| runtime_reads_format(runtime, format),
         )

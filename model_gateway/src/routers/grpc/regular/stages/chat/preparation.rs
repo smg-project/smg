@@ -126,9 +126,9 @@ pub(crate) async fn prepare_chat_like(
     utils::validate_chat_template_content_parts(&body_ref, provider, media_listing)
         .map_err(|message| content_refusal(request, provider, media_listing, message, |_| true))?;
     {
-        // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)
-        let tokenizer =
-            utils::resolve_tokenizer(ctx, "ChatPreparationStage::prepare_chat").map_err(|e| *e)?;
+        let stage = "ChatPreparationStage::prepare_chat";
+        let published = utils::resolve_published_tokenizer(ctx, stage).map_err(|e| *e)?;
+        let tokenizer = Arc::clone(&published.tokenizer);
         token_ids::validate_logit_bias_token_ids(
             request.logit_bias.as_ref(),
             tokenizer.as_ref(),
@@ -177,7 +177,7 @@ pub(crate) async fn prepare_chat_like(
         let media = multimodal::resolve_media(
             &ctx.components,
             model_id,
-            &*tokenizer,
+            &published,
             "ChatPreparationStage::execute",
             || plan,
             true,

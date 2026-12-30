@@ -52,8 +52,9 @@ impl MessagePreparationStage {
         ctx: &mut RequestContext,
         request: &CreateMessageRequest,
     ) -> Result<(), Response> {
-        let tokenizer = utils::resolve_tokenizer(ctx, "MessagePreparationStage::prepare_messages")
-            .map_err(|e| *e)?;
+        let stage = "MessagePreparationStage::prepare_messages";
+        let published = utils::resolve_published_tokenizer(ctx, stage).map_err(|e| *e)?;
+        let tokenizer = std::sync::Arc::clone(&published.tokenizer);
 
         // Derived once, before the tool listing and the render (its thinking) read it.
         let provider = ProviderProfile::for_model(&request.model);
@@ -76,7 +77,7 @@ impl MessagePreparationStage {
         let media = message_utils::resolve_messages_media(
             &ctx.components,
             model_id,
-            &*tokenizer,
+            &published,
             &request.messages,
             true,
             tools_for_template.is_some(),

@@ -4241,3 +4241,105 @@ async fn nested_hub_config_subdir_rejects_non_hex_revision_while_flat_layout_suc
         assert_eq!(loaded.config_source, factory::ModelConfigSource::ConfigJson);
     }
 }
+
+#[tokio::test]
+async fn workflow_publishes_preloaded_tekken_bundle_and_direct_registry_removal_evicts_it() {
+    use crate::{routers::grpc::multimodal::RegisteredConfigSource, workflow::PublishedTokenizer};
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("tekken.json"),
+        minimal_tekken_json(Some(serde_json::json!({
+            "image_patch_size": 14,
+            "max_image_size": 1540,
+            "spatial_merge_size": 2,
+        }))),
+    )
+    .unwrap();
+    let workers = WorkerRegistry::new();
+    workers
+        .register(Arc::new(
+            BasicWorkerBuilder::new("grpc://tekken-pub:1")
+                .connection_mode(ConnectionMode::Grpc)
+                .model(ModelCard::new("tekken-m"))
+                .build(),
+        ))
+        .unwrap();
+    let app = app_context(workers);
+    let mut req = request("tekken-m", dir.path());
+    req.for_worker = true;
+    let id = req.id.clone();
+    registered(&app, req).await;
+
+    let bundle = PublishedTokenizer::resolve(&app.tokenizer_registry, "tekken-m").unwrap();
+    assert_eq!(bundle.name, "tekken-m");
+    assert!(bundle.worker_owned);
+    assert_eq!(bundle.source, dir.path().to_str().unwrap());
+    assert_eq!(bundle.config_source, dir.path().to_str().unwrap());
+    let cached = app.multimodal_config_registry.get(&id).unwrap();
+    assert!(matches!(
+        bundle.multimodal,
+        Some(RegisteredConfigSource::Preloaded(ref cfg)) if Arc::ptr_eq(cfg, &cached)
+    ));
+
+    assert!(app.tokenizer_registry.remove("tekken-m").is_some());
+    assert!(PublishedTokenizer::resolve(&app.tokenizer_registry, "tekken-m").is_none());
+    assert!(PublishedTokenizer::resolve(&app.tokenizer_registry, &id).is_none());
+}
+
+#[tokio::test]
+async fn pinned_nested_hub_bundle_survives_delete_without_switching_revisions() {
+    use std::path::Path;
+
+    use crate::workflow::PublishedTokenizer;
+
+    const COMMIT: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const REPO: &str = "mistralai/pinned-after-delete";
+
+    let tekken = minimal_tekken_json(Some(serde_json::json!({
+        "image_patch_size": 14,
+        "max_image_size": 1540,
+        "spatial_merge_size": 2,
+    })));
+    let nested_config =
+        br#"{"model_type":"mistral3","spatial_merge_size":2,"vision_config":{"patch_size":16,"image_size":1024}}"#;
+    let nested_pp = br#"{"size":{"longest_edge":1024},"patch_size":16}"#;
+    let endpoint = start_stub_hub_files(
+        COMMIT,
+        vec![
+            ("tokenizer/tekken.json", tekken.into_bytes()),
+            ("tokenizer/config.json", nested_config.to_vec()),
+            ("tokenizer/preprocessor_config.json", nested_pp.to_vec()),
+        ],
+    );
+
+    let home = tempfile::tempdir().unwrap();
+    let _env = HubEnv::set(home.path(), &endpoint).await;
+
+    let app = app_context(WorkerRegistry::new());
+    let entry = registered(&app, request("pinned-del", Path::new(REPO))).await;
+    let published = PublishedTokenizer::resolve(&app.tokenizer_registry, "pinned-del").unwrap();
+
+    assert!(app.tokenizer_registry.remove_by_id(&entry.id).is_some());
+    app.multimodal_config_registry.remove(&entry.id);
+    assert!(PublishedTokenizer::resolve(&app.tokenizer_registry, "pinned-del").is_none());
+
+    let loaded = app
+        .multimodal_config_registry
+        .get_or_load_for_policy(
+            &published.id,
+            &published.config_source,
+            published.multimodal.as_ref(),
+        )
+        .await
+        .expect("in-flight bundle must still resolve its pinned nested subdir after DELETE");
+    assert_eq!(loaded.config["model_type"], "mistral3");
+    assert_eq!(loaded.config["vision_config"]["patch_size"], 16);
+    assert!(
+        !home
+            .path()
+            .join("hub/models--mistralai--pinned-after-delete/refs/main")
+            .exists(),
+        "pinned resolution after DELETE must not fall back to default branch refs/main"
+    );
+}

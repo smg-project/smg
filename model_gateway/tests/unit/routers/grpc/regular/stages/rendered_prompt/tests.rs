@@ -725,10 +725,13 @@ async fn in_flight_multimodal_request_survives_config_eviction() {
         ..base
     });
 
+    let published =
+        crate::workflow::PublishedTokenizer::resolve(&components.tokenizer_registry, MODEL)
+            .unwrap();
     let resolved = resolve_media(
         &components,
         MODEL,
-        &*tokenizer,
+        &published,
         "test",
         || {
             MediaPlan::new([MediaContentPart::ImageUrl {

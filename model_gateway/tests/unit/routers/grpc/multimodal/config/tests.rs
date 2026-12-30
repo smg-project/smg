@@ -1174,7 +1174,7 @@ async fn paused_load<'a>(
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     let mut load: Pin<Box<dyn Future<Output = Result<Arc<MultimodalModelConfig>>> + 'a>> = Box::pin(
-        reg.get_or_load_with(tokenizer_id, source, move || async move {
+        reg.get_or_load_with(tokenizer_id, source, true, move || async move {
             let _ = entered_tx.send(());
             release_rx.await.unwrap()
         }),
@@ -1320,7 +1320,7 @@ async fn registry_get_or_load_cleans_up_inflight_entry_on_error() {
     let reg = MultimodalConfigRegistry::new();
 
     let err = reg
-        .get_or_load_with("tok-err", &source, || async {
+        .get_or_load_with("tok-err", &source, true, || async {
             Err(anyhow::anyhow!("resolve failed"))
         })
         .await;
@@ -1606,6 +1606,7 @@ async fn get_or_load_derives_mistral3_config_from_tekken_json_when_config_json_i
         &router_components,
         "tok-text-only",
         text_only.path().to_str().unwrap(),
+        None,
         &HashMap::new(),
         |_| true,
     )

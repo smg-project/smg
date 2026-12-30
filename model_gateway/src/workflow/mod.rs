@@ -30,6 +30,7 @@ pub use steps::{
     RemoveFromPolicyRegistryStep, UpdatePoliciesForWorkerStep, UpdatePoliciesStep,
     UpdateRemainingPoliciesStep, UpdateWorkerPropertiesStep, WorkerList,
 };
+pub(crate) use tokenizer_registration::PublishedTokenizer;
 pub use tokenizer_registration::{
     create_tokenizer_registration_workflow, create_tokenizer_workflow_data,
     note_tokenizer_load_outcome, note_tokenizer_removed, LoadTokenizerStep, TokenizerConfigRequest,

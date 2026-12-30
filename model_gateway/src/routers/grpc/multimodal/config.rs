@@ -445,7 +445,9 @@ impl Drop for InFlightLoad<'_> {
 
 /// Config-resolution policy recorded at registration, separate from unregistered entries.
 #[derive(Debug, Clone)]
-enum RegisteredConfigSource {
+pub(crate) enum RegisteredConfigSource {
+    /// Config preloaded at registration (`tekken.json` snapshot or worker `GetTokenizer` bundle).
+    Preloaded(Arc<MultimodalModelConfig>),
     /// Resolve `config.json` and processor configs from this Hub commit and `subdir` (`""` = root).
     PinnedHub { revision: String, subdir: String },
     /// Resolve `config.json` only and never derive from `tekken.json` (`ConfigJson`, `None`, or a
@@ -562,24 +564,40 @@ impl MultimodalConfigRegistry {
         })
     }
 
+    pub(crate) fn policy_for(&self, id: &str) -> Option<RegisteredConfigSource> {
+        self.get(id)
+            .map(RegisteredConfigSource::Preloaded)
+            .or_else(|| self.config_sources.get(id).map(|e| e.clone()))
+    }
+
     pub(crate) async fn get_or_load(
+        &self,
+        id: &str,
+        src: &str,
+    ) -> Result<Arc<MultimodalModelConfig>> {
+        self.get_or_load_for_policy(id, src, self.policy_for(id).as_ref())
+            .await
+    }
+
+    pub(crate) async fn get_or_load_for_policy(
         &self,
         tokenizer_id: &str,
         tokenizer_source: &str,
+        policy: Option<&RegisteredConfigSource>,
     ) -> Result<Arc<MultimodalModelConfig>> {
+        if let Some(RegisteredConfigSource::Preloaded(cfg)) = policy {
+            return Ok(Arc::clone(cfg));
+        }
         if let Some(cached) = self.get(tokenizer_id) {
             debug!(%tokenizer_id, "multimodal config cache hit");
             return Ok(cached);
         }
-
-        let registered_source = self
-            .config_sources
-            .get(tokenizer_id)
-            .map(|entry| entry.clone());
+        let allow_tekken = policy.is_none();
+        let registered_source = policy.cloned();
         // Box the cold miss path off per-request futures so a growing loader
         // does not bump their jemalloc size class.
         Box::pin(
-            self.get_or_load_with(tokenizer_id, tokenizer_source, || async {
+            self.get_or_load_with(tokenizer_id, tokenizer_source, allow_tekken, || async {
                 match registered_source {
                     Some(RegisteredConfigSource::PinnedHub { revision, subdir }) => {
                         llm_multimodal::hub::resolve_pinned_model_config_dir(
@@ -592,7 +610,9 @@ impl MultimodalConfigRegistry {
                     Some(RegisteredConfigSource::ConfigJsonOnly) => {
                         llm_multimodal::hub::resolve_model_config_json_dir(tokenizer_source).await
                     }
-                    None => llm_multimodal::hub::resolve_model_config_dir(tokenizer_source).await,
+                    None | Some(RegisteredConfigSource::Preloaded(_)) => {
+                        llm_multimodal::hub::resolve_model_config_dir(tokenizer_source).await
+                    }
                 }
             }),
         )
@@ -603,6 +623,7 @@ impl MultimodalConfigRegistry {
         &self,
         tokenizer_id: &str,
         tokenizer_source: &str,
+        allow_tekken: bool,
         resolve_dir: F,
     ) -> Result<Arc<MultimodalModelConfig>>
     where
@@ -639,11 +660,7 @@ impl MultimodalConfigRegistry {
         // its hub cache: a failure to read or parse it is the deployment's own whatever the
         // request holds, and carries the mark the preparation's stage answers by. Failures to
         // resolve the directory, above, are unmarked.
-        let model_config = Arc::new(load_multimodal_config_from_dir(
-            &base_dir,
-            // Derive from `tekken.json` only when registration recorded no config source.
-            !self.config_sources.contains_key(tokenizer_id),
-        )?);
+        let model_config = Arc::new(load_multimodal_config_from_dir(&base_dir, allow_tekken)?);
 
         let (model_config, outcome) = load.commit(model_config);
         match outcome {
