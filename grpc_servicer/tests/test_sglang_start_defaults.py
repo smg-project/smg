@@ -434,7 +434,6 @@ def test_standalone_headless_applies_defaults_and_respects_cli_auto(monkeypatch)
             ),
         ):
             monkeypatch.setitem(sys.modules, name, _mod(name, **attrs))
-        monkeypatch.setattr(args, "check_server_args", lambda: None, raising=False)
         monkeypatch.setattr(
             "smg_grpc_servicer.rust_lifecycle.ensure_spawn_start_method", lambda _w: None
         )
@@ -595,3 +594,68 @@ def test_yaml_config_explicit_auto_vs_omitted_with_sglang_installed(tmp_path):
     assert view_mod.resolved_view(omitted_args).mamba_radix_cache_strategy == "extra_buffer_lazy"
     assert view_mod.resolved_view(explicit_args).prefill_decode_interval == 2
     assert view_mod.resolved_view(omitted_args).prefill_decode_interval == 2
+
+
+def test_native_server_args_pickle_preserves_refused_decision_with_sglang_installed(monkeypatch):
+    ServerArgs = pytest.importorskip("sglang.srt.server_args").ServerArgs
+    overrides_mod = pytest.importorskip("sglang.srt.arg_groups.overrides")
+    runtime_ctx = pytest.importorskip("sglang.srt.runtime_context")
+    pytest.importorskip("msgspec")
+    pytest.importorskip("zmq")
+    from smg_grpc_servicer.sglang import headless
+
+    args = ServerArgs(model_path="dummy")
+    args.resolve_once()
+    overrides_mod.declare_resolution(
+        args,
+        "test",
+        prefill_decode_interval=0,
+        uses_mamba_radix_cache=True,
+        mamba_radix_cache_strategy="extra_buffer",
+    )
+
+    def parent_ctx():
+        return SimpleNamespace(server_args=args)
+
+    monkeypatch.setattr(runtime_ctx, "get_context", parent_ctx)
+    monkeypatch.setattr(overrides_mod, "get_context", parent_ctx)
+    assert start_defaults.apply_start_defaults(args) == {}
+    advertised = json.loads(rust.server_facts(args)["server_args_json"])
+    assert (advertised["prefill_decode_interval"], advertised["mamba_radix_cache_strategy"]) == (
+        0,
+        "extra_buffer",
+    )
+
+    child_args = pickle.loads(pickle.dumps(args))
+    assert child_args is not args
+
+    def child_ctx():
+        raise ValueError("config not published")
+
+    published = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_publish(a, *, role):
+        published.append(a.resolved_dict())
+        raise _Stop
+
+    monkeypatch.setattr(runtime_ctx, "get_context", child_ctx)
+    monkeypatch.setattr(overrides_mod, "get_context", child_ctx)
+    monkeypatch.setattr(runtime_ctx, "publish", fake_publish)
+    monkeypatch.setattr("sglang.srt.entrypoints.engine._set_envs_and_config", lambda _a: None)
+    monkeypatch.setattr("sglang.srt.plugins.load_plugins", lambda: None)
+    monkeypatch.setattr("sglang.srt.utils.configure_logger", lambda _a: None)
+    monkeypatch.setattr("sglang.srt.arg_groups.validation_hook.check_server_args", lambda _a: None)
+    monkeypatch.setattr(
+        "smg_grpc_servicer.rust_lifecycle.ensure_spawn_start_method", lambda _w: None
+    )
+    monkeypatch.setattr("smg_grpc_servicer.sglang.compat.resolve_auto_parsers", lambda _a: None)
+
+    with pytest.raises(_Stop):
+        headless.run(child_args, "tcp://127.0.0.1:9999")
+    assert (
+        published[0]["prefill_decode_interval"],
+        published[0]["mamba_radix_cache_strategy"],
+    ) == (0, "extra_buffer")
