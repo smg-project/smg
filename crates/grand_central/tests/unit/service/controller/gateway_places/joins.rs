@@ -1294,3 +1294,120 @@ fn held_debug_assert_catches_mismatched_join_places() {
         list.listed(),
     );
 }
+
+#[test]
+fn cold_partial_join_defers_subset_totals_until_first_retry() {
+    use super::super::{JoinRef, StalledDigest, StalledTrack};
+    use crate::engine::{
+        framework::HARD_CANDIDATE_READS,
+        view::{Candidate, HardExclusions, MaskDigest},
+    };
+
+    let (store, ids) = fleet(4_096);
+    let t0 = Instant::now();
+    let short = t0 + Duration::from_secs(10);
+    let long = t0 + Duration::from_secs(60);
+    for (i, &id) in ids.iter().enumerate() {
+        let until = if i.is_multiple_of(2) { short } else { long };
+        assert_eq!(
+            store.gateway_veto_noted(ASKER, id, Some(until), Some(until), false, t0),
+            VetoWrite::Written
+        );
+    }
+    let world = store.snapshot();
+    let vetoes = world.gateway_vetoes(ASKER);
+    let list = List::of(&ids[..65]);
+    let fixed: Vec<Candidate> = (0..65_u32)
+        .map(|pos| Candidate {
+            id: ids[pos as usize],
+            dp_rank: 0,
+            position: pos,
+            engine: pos,
+            ..Candidate::default()
+        })
+        .collect();
+    let mut table = Joins::default();
+    let mut buffers = GatewayPlaces::default();
+
+    // Ordinary request populates a cold partial join (65 of 4,096 vetoes) with no subset digest build.
+    let (Taken::Held(ord), none) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        vetoes,
+        list.listed(),
+        t0,
+        None,
+    ) else {
+        panic!("expected Held");
+    };
+    assert_eq!(none, None);
+    assert_eq!(ord.stalled.len(), 65);
+    assert_eq!(table.index_builds, 0);
+    let join_key = JoinRef {
+        named: (ASKER, list.ids.as_ptr().addr()),
+        run: vetoes.address(),
+        of: Arc::as_ptr(&list.of).addr(),
+    };
+    assert!(
+        !table.has_built_partial_totals(join_key),
+        "ordinary request must not build partial expiry totals on cold partial join"
+    );
+
+    // First exact-rank retry lazily builds subset totals over only the 65 matched entries.
+    HARD_CANDIDATE_READS.with(|r| r.set(0));
+    let (Taken::Held(held), Some(StalledDigest::Cached(key))) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        vetoes,
+        list.listed(),
+        t0,
+        Some(StalledTrack::TotalOnly { fixed: &fixed }),
+    ) else {
+        panic!("expected cached total");
+    };
+    let digest = table
+        .stalled_digest_excluding(key, &fixed, &[], held.stalled, &[0], &[], t0)
+        .expect("lazy partial totals");
+    assert_eq!(table.index_builds, 0);
+    assert!(table.has_built_partial_totals(key));
+    assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 1);
+    let hard = HardExclusions {
+        places: &[0],
+        ..HardExclusions::default()
+    };
+    assert_eq!(
+        digest,
+        MaskDigest::from_admitted(&fixed, held.stalled, hard)
+    );
+
+    // After short vetoes expire, the lazy suffix table serves the reduced standing total in O(log K).
+    let t1 = t0 + Duration::from_secs(20);
+    HARD_CANDIDATE_READS.with(|r| r.set(0));
+    let (Taken::Held(held1), Some(StalledDigest::Cached(key1))) = buffers.taken_under_digest(
+        &mut table,
+        &list.reach,
+        plain(ASKER),
+        vetoes,
+        list.listed(),
+        t1,
+        Some(StalledTrack::TotalOnly { fixed: &fixed }),
+    ) else {
+        panic!("expected cached total after expiry");
+    };
+    assert_eq!(held1.stalled.len(), 32);
+    let digest1 = table
+        .stalled_digest_excluding(key1, &fixed, &[], held1.stalled, &[1], &[], t1)
+        .expect("expired partial totals");
+    assert_eq!(table.index_builds, 0);
+    assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 1);
+    let hard1 = HardExclusions {
+        places: &[1],
+        ..HardExclusions::default()
+    };
+    assert_eq!(
+        digest1,
+        MaskDigest::from_admitted(&fixed, held1.stalled, hard1)
+    );
+}

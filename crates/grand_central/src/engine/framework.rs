@@ -5420,13 +5420,6 @@ impl Drawn {
     pub(crate) const fn claims(self) -> bool {
         self.claims
     }
-
-    pub(crate) const fn without_claims(self) -> Self {
-        Self {
-            claims: false,
-            ..self
-        }
-    }
 }
 
 #[cfg(feature = "in-process")]
@@ -10845,6 +10838,219 @@ impl Engine {
                         });
                     }
                     Self::drop_alternates_at_cap(rule, rows, &mut pick.targets);
+                }
+            }
+        }
+        Some(decision)
+    }
+
+    /// O(1) session-aware hard-exclusion draw preserving implicit `Healthy`, gateway stall masks,
+    /// live pin reuse, cap bailout, and replacement claiming without scanning the whole pool.
+    #[cfg(feature = "in-process")]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors decide_claimed_with plus the unique worker-id index for O(1) pin lookup"
+    )]
+    pub(crate) fn decide_claimed_hard_with<const AGAIN: bool>(
+        &self,
+        drawn: Drawn,
+        facts: &RequestFacts<'_>,
+        pool: &PoolFacts<'_>,
+        fixed: &[Candidate],
+        places: &FxHashMap<WorkerId, u32>,
+        rows: &mut [Candidate],
+        write: &mut dyn FnMut(&Candidate, &mut Candidate),
+        on_fallback: &mut dyn FnMut(),
+        cx: &Constraints<'_>,
+        scratch: &mut Scratch,
+    ) -> Option<Decision> {
+        use super::view::contains_sorted_u32;
+
+        let hard = cx.hard_excluded?;
+        let at = usize::from(drawn.index);
+        let tests = self.row_tests[at]?.with_healthy();
+        if self.marks[at].session_affinity() {
+            return None;
+        }
+        if cx.places.is_some() && !self.can_draw_hard_places(drawn, fixed.len(), cx) {
+            return None;
+        }
+        let (entry, ..) = self.resolve_lent(facts)?;
+        let rule = entry.binding.sessions.as_ref()?;
+        let key = facts.session();
+        let allowed_places = cx.places.map(|p| valid_places(fixed.len(), p));
+        let row_admitted = |head: &Candidate| {
+            allowed_places.is_none_or(|p| contains_sorted_u32(p, head.position))
+                && hard.admits(head.position, head.engine)
+        };
+        let row_kept = |row: &Candidate| {
+            row_admitted(row) && tests.keeps(facts, row, cx) && !cx.masks(row.position)
+        };
+        let lifted_cx = Constraints {
+            overload_lifted: true,
+            ..*cx
+        };
+        let row_kept_lifted = |row: &Candidate| {
+            row_admitted(row) && tests.keeps(facts, row, &lifted_cx) && !cx.masks(row.position)
+        };
+        let doubt_cx = Constraints {
+            overload_lifted: cx.overload_lifted || drawn.vetoed == AllVetoed::Steer,
+            stalled: cx.held,
+            ..*cx
+        };
+        let whole_facts = RequestFacts {
+            tried: &[],
+            ..*facts
+        };
+        let row_kept_doubt = |row: &Candidate| {
+            let mut undoubted = *row;
+            if !undoubted.health.breaker_open {
+                undoubted.health.stalled = false;
+            }
+            row_admitted(&undoubted)
+                && tests.keeps(&whole_facts, &undoubted, &doubt_cx)
+                && !doubt_cx.masks(undoubted.position)
+        };
+
+        let peek_pins = self.sessions.pins_at(key, facts.now_micros);
+        let mut cached_pins: [Option<(u32, Candidate)>; 2] = [None; 2];
+        let mut cached_len = 0usize;
+        let mut eligible_pin: Option<Candidate> = None;
+        let mut pin_maybe_lifted = false;
+        for pin in peek_pins {
+            if pin == WorkerId(0) {
+                continue;
+            }
+            let Some(&pos) = places.get(&pin) else {
+                continue;
+            };
+            let Some(head) = fixed.get(pos as usize) else {
+                continue;
+            };
+            if !row_admitted(head) {
+                continue;
+            }
+            let row = rows.get_mut(pos as usize)?;
+            write(head, row);
+            let saved = *row;
+            if cached_len < cached_pins.len() {
+                cached_pins[cached_len] = Some((pos, saved));
+                cached_len += 1;
+            }
+            if row_kept(&saved) {
+                if Self::at_cap(rule, &saved) {
+                    return None;
+                }
+                eligible_pin = Some(saved);
+                break;
+            }
+            if row_kept_doubt(&saved) {
+                pin_maybe_lifted = true;
+            }
+        }
+        if eligible_pin.is_none() && pin_maybe_lifted {
+            return None;
+        }
+
+        let pins = self.sessions.lookup(key, facts.now_micros, rule);
+        if pins != peek_pins {
+            return None;
+        }
+        if let Some(c) = eligible_pin {
+            let mut targets = Targets::new();
+            targets.push(Target {
+                position: c.position,
+                id: c.id,
+                dp_rank: c.dp_rank,
+                pair: None,
+            });
+            targets.by_rule(rule.rule_placed);
+            let mut trace = Trace {
+                profile: drawn.index,
+                survivors: Survivors::NOT_COUNTED,
+                seed: facts.seed,
+                generation: pool.generation,
+                ..Trace::default()
+            };
+            trace.top[0] = (c.id, 1.0);
+            trace.top_len = 1;
+            return Some(Decision::Pick(Pick {
+                targets,
+                trace,
+                session_verdict: SessionVerdict::Pinned,
+            }));
+        }
+
+        let mut once = |head: &Candidate, row: &mut Candidate| {
+            if let Some((_, saved)) = cached_pins[..cached_len]
+                .iter()
+                .flatten()
+                .find(|(p, _)| *p == head.position)
+            {
+                *row = *saved;
+            } else {
+                write(head, row);
+            }
+        };
+        let mut decision = self.decide_drawn_with::<AGAIN>(
+            drawn,
+            facts,
+            pool,
+            fixed,
+            rows,
+            &mut once,
+            on_fallback,
+            cx,
+            scratch,
+        );
+        let Decision::Pick(pick) = &mut decision else {
+            if matches!(decision, Decision::Shed(_)) && rule.ttl_micros.is_none() {
+                self.sessions.unplaced(key, pins, facts.now_micros);
+            }
+            return Some(decision);
+        };
+        let Some(&first_target) = pick.targets.first() else {
+            return Some(decision);
+        };
+        let first = first_target.id;
+        pick.session_verdict = SessionVerdict::Pinned;
+        match self
+            .sessions
+            .claim(key, pins, first, facts.now_micros, rule)
+        {
+            Claim::Made(id) => pick.session_verdict = SessionVerdict::Claimed(id),
+            Claim::NoRoom => pick.session_verdict = SessionVerdict::None,
+            Claim::Standing(owner, _) => {
+                if let Some(&pos) = places.get(&owner) {
+                    if let Some(head) = fixed.get(pos as usize) {
+                        if row_admitted(head) {
+                            let row = rows.get_mut(pos as usize)?;
+                            if !scratch.single.keeps(pos) {
+                                once(head, row);
+                            }
+                            let saved = *row;
+                            let kept = match pick.trace.lifted {
+                                LiftedVeto::None => row_kept(&saved),
+                                LiftedVeto::Overload => row_kept_lifted(&saved),
+                                LiftedVeto::Liveness => row_kept_doubt(&saved),
+                            };
+                            if kept {
+                                if Self::at_cap(rule, &saved) {
+                                    return None;
+                                }
+                                if owner != first {
+                                    pick.targets.lead(Target {
+                                        position: saved.position,
+                                        id: saved.id,
+                                        dp_rank: saved.dp_rank,
+                                        pair: None,
+                                    });
+                                }
+                                Self::drop_alternates_at_cap(rule, rows, &mut pick.targets);
+                            }
+                        }
+                    }
                 }
             }
         }

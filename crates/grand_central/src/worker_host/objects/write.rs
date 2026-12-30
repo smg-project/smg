@@ -2,6 +2,8 @@
 //! member, and a lease is filed on a member alone, the moment a decision picks the worker off the
 //! registry.
 
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering::Relaxed;
 use std::{sync::atomic::Ordering::Release, time::Instant};
 
 use smg_worker::registry::{Generation, WorkerId as ObjectId};
@@ -209,12 +211,26 @@ impl<G: Generation> Objects<G> {
         } else {
             OldLife::Ends
         };
+        #[cfg(feature = "controller")]
+        let rank_changed = in_place
+            && before
+                .as_deref()
+                .is_none_or(|old| old.facts.dp_rank != row.facts.dp_rank);
         if next_life {
             self.leaving.fetch_add(1, Release);
+        }
+        #[cfg(feature = "controller")]
+        if rank_changed {
+            let prev = self.rank_epoch.load(Relaxed);
+            self.rank_epoch.store(prev | 1, Release);
         }
         let told = store.follow_objects(change, Some(row.clone()), seen, before, term, &|| true);
         if told {
             self.put(row, built, old);
+        }
+        #[cfg(feature = "controller")]
+        if rank_changed {
+            self.rank_epoch.store(store.rank_epoch() << 1, Release);
         }
         if next_life {
             self.leaving.fetch_sub(1, Release);

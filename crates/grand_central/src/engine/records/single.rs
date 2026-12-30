@@ -269,6 +269,68 @@ impl PoolRecords {
         )
     }
 
+    #[cold]
+    #[inline(never)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one decision's inputs and the calling thread's two buffers"
+    )]
+    fn claim_hard<const AGAIN: bool>(
+        &self,
+        engine: &Engine,
+        drawn: Drawn,
+        workers: &[Arc<dyn Worker>],
+        live: &Live<'_>,
+        facts: &RequestFacts<'_>,
+        unsaid: &PoolFacts<'_>,
+        cx: &Constraints<'_>,
+        rows: &mut Vec<Candidate>,
+        scratch: &mut Scratch,
+    ) -> Option<Decision> {
+        let places = self.places.by_id()?;
+        if rows.len() < self.len() {
+            rows.resize(self.len(), Candidate::default());
+        }
+        let rows = &mut rows[..self.len()];
+        let singly = Singly::new(self, workers, live);
+        let singly_ref = &singly;
+        let mut widen = move || {
+            if !singly_ref.has_reported.get() {
+                singly_ref.convert_whole();
+            }
+        };
+        let mut write_fast;
+        let mut write_slow;
+        let write: &mut dyn FnMut(&Candidate, &mut Candidate) = match singly
+            .fast_regular_parts()
+            .filter(|_| !live.stamps() && singly.simple)
+        {
+            Some((table, origin)) => {
+                write_fast = move |fixed: &Candidate, row: &mut Candidate| {
+                    singly_ref.write_fast_regular::<true, false, false>(table, origin, fixed, row);
+                };
+                &mut write_fast
+            }
+            None => {
+                write_slow =
+                    move |fixed: &Candidate, row: &mut Candidate| singly_ref.write(fixed, row);
+                &mut write_slow
+            }
+        };
+        engine.decide_claimed_hard_with::<AGAIN>(
+            drawn,
+            facts,
+            unsaid,
+            &self.fixed,
+            places,
+            rows,
+            write,
+            &mut widen,
+            cx,
+            scratch,
+        )
+    }
+
     #[inline(never)]
     fn held<const ASKED: bool>(
         &self,
@@ -563,13 +625,12 @@ fn decide_as<const ASKED: bool, const RETRY: bool, const AGAIN: bool>(
                     return pool.held::<ASKED>(engine, workers, live, facts, cx, buffers);
                 }
             } else if cx.has_hard_exclusions() {
-                // Session-keyed profiles cannot claim under hard exclusions; draw in O(1) instead
-                // of falling back to a full-pool pass.
-                let unclaiming = drawn.without_claims();
-                if cx.places.is_none() || engine.can_draw_hard_places(unclaiming, pool.len(), cx) {
-                    return pool.draw::<AGAIN>(
-                        engine, unclaiming, workers, live, facts, &unsaid, cx, rows, scratch,
-                    );
+                if cx.places.is_none() || engine.can_draw_hard_places(drawn, pool.len(), cx) {
+                    if let Some(decision) = pool.claim_hard::<AGAIN>(
+                        engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                    ) {
+                        return decision;
+                    }
                 }
             } else if !cx.is_restricted() {
                 if let Some(decision) = pool.claim(
@@ -664,13 +725,7 @@ fn by_canary_as<const VETOED: bool>(
                 } else {
                     facts
                 };
-                let draw_hard = !drawn.claims() || cx.has_hard_exclusions();
-                if draw_hard {
-                    let drawn = if cx.has_hard_exclusions() {
-                        drawn.without_claims()
-                    } else {
-                        drawn
-                    };
+                if !drawn.claims() {
                     if cx.places.is_none()
                         || (cx.has_hard_exclusions()
                             && engine.can_draw_hard_places(drawn, pool.len(), cx))
@@ -715,6 +770,14 @@ fn by_canary_as<const VETOED: bool>(
                             cx,
                             scratch,
                         );
+                    }
+                } else if cx.has_hard_exclusions() {
+                    if cx.places.is_none() || engine.can_draw_hard_places(drawn, pool.len(), cx) {
+                        if let Some(decision) = pool.claim_hard::<false>(
+                            engine, drawn, workers, live, facts, &unsaid, cx, rows, scratch,
+                        ) {
+                            return decision;
+                        }
                     }
                 } else if !cx.is_restricted() {
                     if let Some(decision) = pool.claim(

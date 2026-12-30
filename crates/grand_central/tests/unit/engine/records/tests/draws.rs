@@ -3719,3 +3719,355 @@ fn session_keyed_hard_excluded_retries_stay_o1_as_fleet_grows() {
         assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
     }
 }
+
+#[test]
+fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
+    use std::cell::Cell;
+
+    use crate::{
+        document::spec::PolicySpec,
+        engine::{
+            framework::{DRAWN_FALLBACK_SCANS, HARD_CANDIDATE_READS},
+            sticky_sessions::SessionVerdict,
+            view::{HardExclusions, Identity},
+        },
+        policies::round_robin::SET_KEY_READS,
+    };
+
+    // Part A: sessions binding with empty filter list still enforces implicit Healthy and stalls.
+    let implicit_json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "routing_key": { "sources": [{ "header": "x-session-id" }] } },
+        "profiles": { "rr": { "filter": [], "pick": "round-robin" } },
+        "sessions": { "sticky": { "ttl_s": 10, "sweep_s": 10 } },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "rr",
+            "sessions": "sticky"
+        }]
+    });
+    let implicit_doc: PolicySpec = serde_json::from_value(implicit_json).expect("policy");
+    let implicit_spec = AppliedSpec::validate(&implicit_doc).expect("valid");
+    let clock = DecisionClock::new();
+    let workers = fleet(16);
+    for worker in &workers[1..] {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let pool = PoolRecords::new(&workers, &implicit_spec, &clock);
+    let live = Live::at(implicit_spec.engine(), &clock, Instant::now(), None, None);
+    let hard0 = HardExclusions {
+        places: &[0],
+        ..HardExclusions::default()
+    };
+    let mut f = single();
+    f.session_key = Identity::plain("sess-implicit");
+    f.now_micros = live.now_micros();
+    let cx = Constraints {
+        hard_excluded: Some(&hard0),
+        ..Constraints::default()
+    };
+    assert!(
+        matches!(
+            decide(implicit_spec.engine(), &pool, &workers, &live, &mut f, &cx),
+            Decision::Shed(_)
+        ),
+        "sessions binding with filter: [] must still reject NotReady rows on hard retry"
+    );
+    workers[14].set_status(WorkerStatus::Ready);
+    workers[15].set_status(WorkerStatus::Ready);
+    let cx_stalled = Constraints {
+        stalled: &[14],
+        hard_excluded: Some(&hard0),
+        ..Constraints::default()
+    };
+    let unstalled = decide(
+        implicit_spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut f,
+        &cx_stalled,
+    );
+    let unstalled_pick = unstalled.pick().expect("unstalled ready row 15");
+    assert_eq!(
+        unstalled_pick.targets.first().expect("t").position,
+        15,
+        "sessions binding with filter: [] must skip stalled row 14 on hard retry"
+    );
+    assert!(matches!(
+        unstalled_pick.session_verdict,
+        SessionVerdict::Claimed(_)
+    ));
+    let cx_held = Constraints {
+        stalled: &[14, 15],
+        held: &[14, 15],
+        hard_excluded: Some(&hard0),
+        ..Constraints::default()
+    };
+    assert!(
+        matches!(
+            decide(
+                implicit_spec.engine(),
+                &pool,
+                &workers,
+                &live,
+                &mut f,
+                &cx_held
+            ),
+            Decision::Shed(_)
+        ),
+        "sessions binding with filter: [] must shed when all remaining ready rows are held"
+    );
+
+    // Part B: sticky pin preservation, re-pinning on excluded pin, overload steering, and O(1) cost.
+    let sticky_json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "routing_key": { "sources": [{ "header": "x-session-id" }] } },
+        "profiles": {
+            "rr": { "filter": ["healthy", "not-overloaded"], "pick": "round-robin" }
+        },
+        "sessions": { "sticky": { "ttl_s": 10, "sweep_s": 10, "inflight_cap": 4 } },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "rr",
+            "sessions": "sticky"
+        }]
+    });
+    let sticky_doc: PolicySpec = serde_json::from_value(sticky_json).expect("policy");
+    for size in [16usize, 64, 256] {
+        let spec = AppliedSpec::validate(&sticky_doc).expect("valid");
+        let workers = fleet(size);
+        let pool = PoolRecords::new(&workers, &spec, &clock);
+        let live = Live::at(spec.engine(), &clock, Instant::now(), None, None);
+
+        let mut f = single();
+        f.session_key = Identity::plain("sess-pin");
+        f.now_micros = live.now_micros();
+        let first = decide(
+            spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut f,
+            &Constraints::default(),
+        );
+        let first_pick = first.pick().expect("initial claim");
+        assert!(matches!(
+            first_pick.session_verdict,
+            SessionVerdict::Claimed(_)
+        ));
+        let first_pos = first_pick.targets.first().expect("t").position;
+
+        // Excluding a different worker preserves the existing sticky pin in O(1).
+        let other_pos = (first_pos + 1) % size as u32;
+        let hard_other = HardExclusions {
+            places: &[other_pos],
+            ..HardExclusions::default()
+        };
+        let cx_other = Constraints {
+            hard_excluded: Some(&hard_other),
+            ..Constraints::default()
+        };
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        SET_KEY_READS.with(|r| r.set(0));
+        HARD_CANDIDATE_READS.with(|r| r.set(0));
+        let kept = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx_other);
+        let kept_pick = kept.pick().expect("pinned retry");
+        assert_eq!(kept_pick.targets.first().expect("t").position, first_pos);
+        assert_eq!(kept_pick.session_verdict, SessionVerdict::Pinned);
+        assert!(RECORDS_WRITTEN.with(Cell::get) <= 4);
+        assert_eq!(SET_KEY_READS.with(Cell::get), 0);
+        assert!(HARD_CANDIDATE_READS.with(Cell::get) <= 10);
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
+
+        // Excluding the pinned worker draws a survivor in O(1) and updates the session pin.
+        let hard_pin = HardExclusions {
+            places: &[first_pos],
+            ..HardExclusions::default()
+        };
+        let cx_pin = Constraints {
+            hard_excluded: Some(&hard_pin),
+            ..Constraints::default()
+        };
+        RECORDS_WRITTEN.with(|w| w.set(0));
+        DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
+        let repinned = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx_pin);
+        let repinned_pick = repinned.pick().expect("repinned retry");
+        let second_pos = repinned_pick.targets.first().expect("t").position;
+        assert_ne!(second_pos, first_pos);
+        assert!(matches!(
+            repinned_pick.session_verdict,
+            SessionVerdict::Claimed(_)
+        ));
+        assert!(RECORDS_WRITTEN.with(Cell::get) <= 4);
+        assert_eq!(DRAWN_FALLBACK_SCANS.with(Cell::get), 0);
+
+        // A repeat retry excluding first_pos (and an unexcluded call while first_pos is NotReady)
+        // follows the newly claimed secondary pin second_pos.
+        let repeat_pin = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx_pin);
+        let repeat_pick = repeat_pin.pick().expect("repeat retry pinned to second");
+        assert_eq!(repeat_pick.targets.first().expect("t").position, second_pos);
+        assert_eq!(repeat_pick.session_verdict, SessionVerdict::Pinned);
+        workers[first_pos as usize].set_status(WorkerStatus::NotReady);
+        let follow = decide(
+            spec.engine(),
+            &pool,
+            &workers,
+            &live,
+            &mut f,
+            &Constraints::default(),
+        );
+        let follow_pick = follow.pick().expect("follow-up");
+        assert_eq!(follow_pick.targets.first().expect("t").position, second_pos);
+        assert_eq!(follow_pick.session_verdict, SessionVerdict::Pinned);
+        workers[first_pos as usize].set_status(WorkerStatus::Ready);
+
+        // Overloaded pin steers to a healthy non-excluded row; all-overloaded steers past veto.
+        workers[second_pos as usize].set_overloaded(true);
+        let steered = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx_pin);
+        let steered_pick = steered.pick().expect("steered off overloaded pin");
+        let third_pos = steered_pick.targets.first().expect("t").position;
+        assert_ne!(third_pos, first_pos);
+        assert_ne!(third_pos, second_pos);
+        assert!(matches!(
+            steered_pick.session_verdict,
+            SessionVerdict::Claimed(_)
+        ));
+        for worker in &workers {
+            worker.set_overloaded(true);
+        }
+        let all_overloaded = decide(spec.engine(), &pool, &workers, &live, &mut f, &cx_pin);
+        let ov_pos = all_overloaded
+            .pick()
+            .expect("AllVetoed::Steer picks non-excluded row when all overloaded")
+            .targets
+            .first()
+            .expect("t")
+            .position;
+        assert_ne!(ov_pos, first_pos);
+    }
+
+    // Part C: canary session-keyed hard retries honor implicit Healthy and session pins.
+    let canary_json = serde_json::json!({
+        "apiVersion": "smg.policy/v1",
+        "generation": 1,
+        "view": { "routing_key": { "sources": [{ "header": "x-session-id" }] } },
+        "profiles": {
+            "base": { "filter": ["healthy"], "pick": "round-robin" },
+            "next": { "filter": [], "pick": "round-robin" }
+        },
+        "sessions": { "sticky": { "ttl_s": 10, "sweep_s": 10 } },
+        "bindings": [{
+            "match": { "model": "*" },
+            "profile": "base",
+            "sessions": "sticky",
+            "canary": { "profile": "next", "percent": 100 }
+        }]
+    });
+    let canary_doc: PolicySpec = serde_json::from_value(canary_json).expect("policy");
+    let canary_spec = AppliedSpec::validate(&canary_doc).expect("valid");
+    let workers = fleet(16);
+    for worker in &workers[1..] {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let pool = PoolRecords::new(&workers, &canary_spec, &clock);
+    let live = Live::at(canary_spec.engine(), &clock, Instant::now(), None, None);
+    let mut f = single();
+    f.session_key = Identity::plain("sess-canary");
+    f.now_micros = live.now_micros();
+    assert!(
+        matches!(
+            decide_by_canary(canary_spec.engine(), &pool, &workers, &live, &mut f, &cx),
+            Decision::Shed(_)
+        ),
+        "canary sessions binding with filter: [] must reject NotReady rows on hard retry"
+    );
+    for worker in &workers {
+        worker.set_status(WorkerStatus::Ready);
+    }
+    let c0_pick = decide_by_canary(
+        canary_spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut f,
+        &Constraints::default(),
+    );
+    let c0 = c0_pick
+        .pick()
+        .expect("canary initial")
+        .targets
+        .first()
+        .expect("t")
+        .position;
+    let other_c = (c0 + 1) % 16;
+    let hard_other_c = HardExclusions {
+        places: &[other_c],
+        ..HardExclusions::default()
+    };
+    let kept_c = decide_by_canary(
+        canary_spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut f,
+        &Constraints {
+            hard_excluded: Some(&hard_other_c),
+            ..Constraints::default()
+        },
+    );
+    let kept_c_pick = kept_c.pick().expect("canary pinned");
+    assert_eq!(kept_c_pick.targets.first().expect("t").position, c0);
+    assert_eq!(kept_c_pick.session_verdict, SessionVerdict::Pinned);
+    let hard_c0 = HardExclusions {
+        places: &[c0],
+        ..HardExclusions::default()
+    };
+    let repinned_c = decide_by_canary(
+        canary_spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut f,
+        &Constraints {
+            hard_excluded: Some(&hard_c0),
+            ..Constraints::default()
+        },
+    );
+    let repinned_c_pick = repinned_c.pick().expect("canary repinned");
+    let c1 = repinned_c_pick.targets.first().expect("t").position;
+    assert_ne!(c1, c0);
+    assert!(matches!(
+        repinned_c_pick.session_verdict,
+        SessionVerdict::Claimed(_)
+    ));
+    let repeat_c = decide_by_canary(
+        canary_spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut f,
+        &Constraints {
+            hard_excluded: Some(&hard_c0),
+            ..Constraints::default()
+        },
+    );
+    let repeat_c_pick = repeat_c.pick().expect("canary repeat pinned");
+    assert_eq!(repeat_c_pick.targets.first().expect("t").position, c1);
+    assert_eq!(repeat_c_pick.session_verdict, SessionVerdict::Pinned);
+    workers[c0 as usize].set_status(WorkerStatus::NotReady);
+    let follow_c = decide_by_canary(
+        canary_spec.engine(),
+        &pool,
+        &workers,
+        &live,
+        &mut f,
+        &Constraints::default(),
+    );
+    let follow_c_pick = follow_c.pick().expect("canary follow-up");
+    assert_eq!(follow_c_pick.targets.first().expect("t").position, c1);
+    assert_eq!(follow_c_pick.session_verdict, SessionVerdict::Pinned);
+}

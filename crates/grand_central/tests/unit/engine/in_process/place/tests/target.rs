@@ -652,3 +652,31 @@ fn the_target_header_is_read_once_a_call_and_only_where_the_document_names_it() 
         assert_eq!((read, placed.is_ok()), (0, true), "{name}");
     }
 }
+
+#[test]
+fn named_target_admits_panic_propagates_with_and_without_hard_exclusions() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let engine = hosted(preset("consistent_hashing"));
+    let list = pool(4);
+    let members = PublishedList::new(Arc::clone(&list));
+    let headers = [(TARGET, "0")];
+    let admits = |_: &dyn Worker| panic!("route admits boom");
+    let tried = [worker_id(list[1].as_ref())];
+
+    for (attempt, tried) in [(0u8, &[][..]), (1u8, &tried[..])] {
+        let request = PlaceRequest {
+            headers: &headers,
+            admits: Some(&admits),
+            attempt,
+            tried,
+            ..PlaceRequest::of(MODEL, WorkerLists::Single(members.lent()))
+        };
+        let res = catch_unwind(AssertUnwindSafe(|| engine.place(&request)));
+        assert!(
+            res.is_err(),
+            "attempt={attempt}: route admits panic must propagate, not become Faulted"
+        );
+    }
+    assert_eq!(engine.faults(), 0);
+}

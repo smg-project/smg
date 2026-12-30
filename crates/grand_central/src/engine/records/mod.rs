@@ -48,7 +48,7 @@ use super::{
     view::{
         contains_sorted_u32, BoundEngines, Candidate, Constraints, DecodeKv, EngineIndex, Engines,
         FixedFacts, HardExclusions, Health, KeyedDigest, LoadRow, MaskDigest, OverloadRegime,
-        Phase, PoolFacts, ProjectedEngines, Role, WireModes, WorkerId,
+        Phase, PoolFacts, ProjectedEngines, RequestFacts, Role, WireModes, WorkerId,
         LOAD_REPORT_CLOCK_HISTORY_MS,
     },
 };

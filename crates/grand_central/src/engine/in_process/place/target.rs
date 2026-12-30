@@ -713,8 +713,10 @@ pub(super) fn single<'a>(
         && (!request.tried.is_empty() || !request.tried_engines.is_empty());
     let mut excluded_places = Vec::new();
     let mut excluded_engines = Vec::new();
+    // Set only while the host admission callback runs so its panics propagate to the caller.
+    let asking = Cell::new(false);
     let place = engine
-        .caught(|| {
+        .caught_asking(&asking, || {
             let records = engine.members_of(list).records(spec, &engine.clock);
             if has_native_hard {
                 records.resolve_hard_exclusions(
@@ -767,11 +769,16 @@ pub(super) fn single<'a>(
                         .as_mut()
                         .is_none_or(|meets| meets.next_if_eq(&place).is_some());
                     met && worker.is_available()
-                        && admitted(request, worker)
                         && (!has_hard || {
                             let eng = place_engines.get(place as usize).copied().unwrap_or(place);
                             hard.admits(place, eng)
                         })
+                        && {
+                            asking.set(true);
+                            let ok = admitted(request, worker);
+                            asking.set(false);
+                            ok
+                        }
                 })
             };
             Ok(outcome)

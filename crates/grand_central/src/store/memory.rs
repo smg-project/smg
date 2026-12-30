@@ -1,3 +1,5 @@
+#[cfg(feature = "controller")]
+use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::{
     collections::{HashMap, VecDeque},
     mem,
@@ -97,6 +99,8 @@ pub struct MemoryStore {
     #[cfg(feature = "controller")]
     list_word: AtomicU64,
     #[cfg(feature = "controller")]
+    rank_epoch: AtomicU64,
+    #[cfg(feature = "controller")]
     generations: Arc<watch::Sender<u64>>,
 }
 
@@ -166,6 +170,8 @@ impl MemoryStore {
             journal: None,
             #[cfg(feature = "controller")]
             list_word: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            rank_epoch: AtomicU64::new(0),
             #[cfg(feature = "controller")]
             generations: Arc::new(watch::Sender::new(0)),
         }
@@ -317,7 +323,11 @@ impl MemoryStore {
             if !keep_local {
                 health.vetoes.clear();
                 // An empty world, never published, drops the restore's old vetoes and member ids.
-                drop(loads.writer.lay(std::iter::empty()));
+                drop(loads.writer.lay(
+                    std::iter::empty(),
+                    #[cfg(feature = "controller")]
+                    self.rank_epoch.load(Relaxed),
+                ));
             }
             workers.by_key.clear();
             workers.epoch = cut.epoch;
@@ -387,11 +397,16 @@ impl MemoryStore {
             self.pins_follow(old, new);
         }
         #[cfg(feature = "controller")]
+        let rank_epoch = self.rank_epoch.fetch_add(1, AcqRel) + 1;
+        #[cfg(feature = "controller")]
         let (before, journaled) = match spec {
             RestoredSpec::Apply(next) => {
                 let generation = next.generation();
                 let mut loads = self.loads.lock();
-                drop(loads.writer.lay(workers.rows.keys().copied()));
+                drop(loads.writer.lay(
+                    workers.rows.iter().map(|(&id, row)| (id, row.dp_rank())),
+                    rank_epoch,
+                ));
                 let (world, before) = loads.writer.apply(*next)?;
                 #[cfg(test)]
                 seam::turned();
@@ -399,7 +414,7 @@ impl MemoryStore {
                 (before, Some(generation))
             }
             RestoredSpec::None | RestoredSpec::Unchanged(_) => {
-                self.swap_world(&workers);
+                self.swap_world(&workers, rank_epoch);
                 (None, None)
             }
         };
@@ -640,6 +655,8 @@ impl MemoryStore {
             }
             _ => {}
         }
+        #[cfg(feature = "controller")]
+        let mut rekeyed_rank: Option<(WorkerId, u16)> = None;
         if let Some(row) = laid {
             match workers.rows.entry(row.id) {
                 Entry::Occupied(mut stood) => {
@@ -650,6 +667,10 @@ impl MemoryStore {
                         ),
                         "a row laid over the one that stands under its id is a change in place"
                     );
+                    #[cfg(feature = "controller")]
+                    if stood.get().dp_rank() != row.facts.dp_rank {
+                        rekeyed_rank = Some((row.id, row.facts.dp_rank));
+                    }
                     stood.get_mut().lay(row, door);
                 }
                 Entry::Vacant(free) => {
@@ -689,6 +710,12 @@ impl MemoryStore {
             MembershipChange::Relabelled { id } | MembershipChange::Resized { id } => {
                 #[cfg(feature = "controller")]
                 {
+                    if let Some((rekey_id, new_dp_rank)) = rekeyed_rank {
+                        let epoch = self.rank_epoch.fetch_add(1, AcqRel) + 1;
+                        self.show_members(|writer| {
+                            Some(writer.rekey_veto(rekey_id, new_dp_rank, epoch))
+                        });
+                    }
                     let rev = workers.rows.get(&id).map_or(0, Row::revision);
                     self.tell_left_revised(id, &off, RevisionChange::Set(id, rev));
                     self.tell_membership_revised(change, RevisionChange::Set(id, rev));
@@ -917,11 +944,20 @@ impl MemoryStore {
         micros(self.origin, at)
     }
 
+    #[cfg(feature = "controller")]
+    pub(crate) fn rank_epoch(&self) -> u64 {
+        self.rank_epoch.load(Acquire)
+    }
+
     /// The caller holds the workers lock.
-    fn swap_world(&self, workers: &Workers) {
+    fn swap_world(&self, workers: &Workers, #[cfg(feature = "controller")] rank_epoch: u64) {
         let mut loads = self.loads.lock();
         let writer = &mut loads.writer;
-        let world = writer.lay(workers.rows.keys().copied());
+        let world = writer.lay(
+            workers.rows.iter().map(|(&id, row)| (id, row.dp_rank())),
+            #[cfg(feature = "controller")]
+            rank_epoch,
+        );
         writer.replaced(self.world.swap(world));
     }
 

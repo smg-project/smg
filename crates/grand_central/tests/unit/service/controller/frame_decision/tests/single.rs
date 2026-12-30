@@ -2196,3 +2196,119 @@ fn controller_narrowed_gateway_projection_reuses_cached_places_key_across_retrie
         }
     }
 }
+
+#[test]
+fn a_resized_vetoed_worker_rekeys_expiry_totals_and_handles_stale_worlds() {
+    use crate::{
+        service::controller::decision_slots::tests::written_ready,
+        store::{MembershipChange, Registrant, WorkerFacts},
+    };
+
+    let store = Arc::new(MemoryStore::new());
+    let objects = holder(&store);
+    store
+        .apply(preset("round_robin", 1))
+        .expect("apply round_robin");
+    let facts0 = WorkerFacts {
+        key: "http://resize-veto-0:8000".to_owned(),
+        engine: "http://resize-veto-0:8000".to_owned(),
+        incarnation: 1,
+        role: Role::Single,
+        wire_modes: WireModes::HTTP,
+        models: vec![BOOKED.to_owned()],
+        dp_size: 2,
+        dp_rank: 1,
+        ..WorkerFacts::default()
+    };
+    let worker0 = written_ready(&store, &objects, facts0.clone());
+    let worker1 = member(&store, &objects, 1);
+    let worker2 = member(&store, &objects, 2);
+    let worker3 = member(&store, &objects, 3);
+    MemoryStore::set_term(&store, 1);
+
+    let now = Instant::now();
+    store.gateway_veto(GATEWAY, worker0, Some(now + Duration::from_secs(60)));
+    let _hand = open(&store, GATEWAY);
+    let (mut frames, own) = (FrameBuffers::default(), Part::default());
+    let loads = Arc::new(LoadSnapshot::default());
+    let mut frame = frame_for(BOOKED, 1, 1);
+    let facts = frame.facts.as_mut().expect("facts");
+    facts.attempt = 1;
+    facts.tried = vec![worker1.0];
+    let request = Checked::new(frame).expect("valid retry frame");
+    let taken = taken_at(&request, GATEWAY, (now, now), None);
+
+    // Warm the join cache before resizing worker0.
+    let stale_world = store.snapshot();
+    let warm_pick = decide(
+        &store,
+        &stale_world,
+        &objects,
+        &taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("warm decides")
+    .0
+    .pick()
+    .expect("warm pick")
+    .targets
+    .first()
+    .expect("target")
+    .id;
+    assert!(warm_pick == worker2 || warm_pick == worker3);
+
+    // Resize worker0 in place from rank 1 to rank 0.
+    let resized = WorkerFacts {
+        dp_size: 1,
+        dp_rank: 0,
+        ..facts0
+    };
+    let change = objects.upsert(&store, resized, Registrant::Control);
+    assert_eq!(change, Some(MembershipChange::Resized { id: worker0 }));
+
+    // A decider still holding the pre-resize world falls back via rank_epoch alignment.
+    let stale_pick = decide(
+        &store,
+        &stale_world,
+        &objects,
+        &taken,
+        &mut frames,
+        &loads,
+        &own,
+    )
+    .expect("stale world decides")
+    .0
+    .pick()
+    .expect("stale pick")
+    .targets
+    .first()
+    .expect("target")
+    .id;
+    assert!(stale_pick == worker2 || stale_pick == worker3);
+
+    // Fresh worlds carry the rekeyed ExpiryTotals and match a renewed veto without splitting rotation.
+    let pick_fresh = |frames: &mut FrameBuffers| {
+        store.deciding(|world| {
+            decide(&store, world, &objects, &taken, frames, &loads, &own)
+                .expect("fresh decides")
+                .0
+                .pick()
+                .expect("fresh pick")
+                .targets
+                .first()
+                .expect("target")
+                .id
+        })
+    };
+    let first = pick_fresh(&mut frames);
+    assert!(first == worker2 || first == worker3);
+    store.gateway_veto(GATEWAY, worker0, Some(now + Duration::from_secs(120)));
+    let second = pick_fresh(&mut frames);
+    assert_ne!(
+        second, first,
+        "renewing the resized worker's veto must continue the same survivor rotation"
+    );
+    assert!(second == worker2 || second == worker3);
+}

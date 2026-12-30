@@ -482,6 +482,9 @@ pub struct Objects<G> {
     /// Even when quiescent, odd during a registry membership write (`reconcile`, `put_beside`, `end`).
     #[cfg(feature = "controller")]
     list_revision: AtomicU64,
+    /// `epoch << 1` when settled with `store.rank_epoch()`, odd across a rank-changing resize.
+    #[cfg(feature = "controller")]
+    rank_epoch: AtomicU64,
     #[cfg(feature = "in-process")]
     unstated: AtomicU64,
     /// Held across the registry's write (`StagedGuard`): take it under `turn`, with no `held` lock
@@ -564,6 +567,8 @@ impl<G: Generation> Objects<G> {
             leaving: AtomicU32::new(0),
             #[cfg(feature = "controller")]
             list_revision: AtomicU64::new(0),
+            #[cfg(feature = "controller")]
+            rank_epoch: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
             unstated: AtomicU64::new(0),
             #[cfg(feature = "in-process")]
@@ -1036,6 +1041,12 @@ impl<G: Generation> Objects<G> {
     #[inline]
     pub(crate) fn list_revision(&self) -> u64 {
         self.list_revision.load(Acquire)
+    }
+
+    #[cfg(feature = "controller")]
+    #[inline]
+    pub(crate) fn rank_epoch(&self) -> u64 {
+        self.rank_epoch.load(Acquire)
     }
 
     #[cfg(feature = "in-process")]

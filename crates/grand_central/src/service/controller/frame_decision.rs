@@ -764,24 +764,21 @@ fn leaving_then_generation<'a>(
     model: &str,
     keeps_loads: bool,
 ) -> (Option<Leaving<'a>>, Option<Arc<Members>>, Option<u64>) {
-    if !keeps_loads {
-        let mut leaving = objects.leaving().then_some((store, world));
-        let Some(generation) = generation_of(objects, model) else {
-            return (leaving, None, None);
-        };
-        let generation = objects.ready_generation(generation, || {
-            leaving = objects.leaving().then_some((store, world));
-            generation_of(objects, model)
-        });
-        return (leaving, generation, None);
-    }
     let load = || {
-        let leaving = objects.leaving().then_some((store, world));
-        let rev1 = objects.list_revision();
+        let leaving_flag = objects.leaving();
+        let r1 = objects.rank_epoch();
+        let rev1 = keeps_loads.then(|| objects.list_revision());
         let generation = generation_of(objects, model);
-        fence(Ordering::SeqCst);
-        let rev2 = objects.list_revision();
-        let list_rev = (rev1 == rev2 && rev1 & 1 == 0).then_some(rev1);
+        if keeps_loads {
+            fence(Ordering::SeqCst);
+        }
+        let r2 = objects.rank_epoch();
+        let rank_aligned = r1 == r2 && r1 & 1 == 0 && (r1 >> 1) == world.rank_epoch();
+        let leaving = (leaving_flag || !rank_aligned).then_some((store, world));
+        let list_rev = rev1.and_then(|rev1| {
+            let rev2 = objects.list_revision();
+            (rev1 == rev2 && rev1 & 1 == 0).then_some(rev1)
+        });
         (leaving, generation, list_rev)
     };
     let (mut leaving, generation, mut list_rev) = load();

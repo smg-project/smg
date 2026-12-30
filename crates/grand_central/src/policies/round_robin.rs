@@ -12,7 +12,7 @@ use crate::{
     engine::{
         decision::{Targets, MAX_TARGETS},
         framework::{Picker, PoolWord, TieBand, DRAW_BOUND},
-        view::{Candidate, ModelFingerprint, PoolFacts, RequestFacts},
+        view::{Candidate, MaskDigest, ModelFingerprint, PoolFacts, RequestFacts},
     },
     policies::standard_filters,
     stages::{
@@ -106,7 +106,7 @@ impl RoundRobin {
 
     #[inline(always)]
     pub(crate) fn name_of(row: &Candidate) -> u64 {
-        row.id.0 ^ (u64::from(row.dp_rank) << 48)
+        MaskDigest::member_key(row.id, row.dp_rank)
     }
 
     /// For lists the engine tracks, whole decisions and in-process passes must fold each

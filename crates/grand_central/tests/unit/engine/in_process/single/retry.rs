@@ -1599,5 +1599,57 @@ fn decide_under_stalled_mask_stays_o1_as_vetoed_fleet_grows() {
             mask_b.contains(&3) && mask_b.contains(&4),
             "alternating plugin mask [3, 4] must not starve either worker: {mask_b:?}"
         );
+
+        // Rank-zero IDs differing only by bit 63 (`[1, 2]` vs `[H+1, H+2]`) must not collide.
+        const H: u64 = 1u64 << 63;
+        let msb_rows = [
+            Candidate::ready(0, WorkerId(0), Role::Single),
+            Candidate::ready(1, WorkerId(1), Role::Single),
+            Candidate::ready(2, WorkerId(2), Role::Single),
+            Candidate::ready(3, WorkerId(H + 1), Role::Single),
+            Candidate::ready(4, WorkerId(H + 2), Role::Single),
+        ];
+        assert_ne!(
+            RoundRobin::set_key(&msb_rows, &[1, 2]),
+            RoundRobin::set_key(&msb_rows, &[3, 4]),
+            "MSB-flipped rank-zero survivor pairs must hash to distinct rotation keys"
+        );
+        let msb_pool_facts = PoolFacts {
+            pool_size: 5,
+            order_key: Some(MaskDigest::snapshot_ordered_all(&msb_rows)),
+            ..PoolFacts::default()
+        };
+        let mut msb_a = Vec::new();
+        let mut msb_b = Vec::new();
+        for _ in 0..4 {
+            toggle.store(true, Ordering::Relaxed);
+            msb_a.push(
+                eng.decide_hard(&facts, &msb_pool_facts, &msb_rows, &cx, &mut scratch)
+                    .pick()
+                    .expect("msb a")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position,
+            );
+            toggle.store(false, Ordering::Relaxed);
+            msb_b.push(
+                eng.decide_hard(&facts, &msb_pool_facts, &msb_rows, &cx, &mut scratch)
+                    .pick()
+                    .expect("msb b")
+                    .targets
+                    .first()
+                    .expect("t")
+                    .position,
+            );
+        }
+        assert!(
+            msb_a.contains(&1) && msb_a.contains(&2),
+            "MSB pair [1, 2] must rotate without starving either worker: {msb_a:?}"
+        );
+        assert!(
+            msb_b.contains(&3) && msb_b.contains(&4),
+            "MSB pair [H+1, H+2] must rotate without starving either worker: {msb_b:?}"
+        );
     }
 }

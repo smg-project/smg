@@ -1041,6 +1041,13 @@ impl Joins {
             .is_some_and(|(_, _, idx)| idx.places_by_engine.is_some())
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_built_partial_totals(&self, key: JoinRef) -> bool {
+        self.joins
+            .get(&key.named)
+            .is_some_and(|join| join.kept.has_built_partial_totals())
+    }
+
     fn evict(&mut self) {
         if self.names.is_empty() {
             return;
