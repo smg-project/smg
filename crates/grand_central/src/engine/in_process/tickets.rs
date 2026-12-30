@@ -3798,7 +3798,11 @@ impl Tickets {
             let own = theirs && ticket.gateway == gateway;
             ticket.place(id).filter(|_| own)
         };
-        if turned.also(file.tickets.iter().filter_map(stands)) {
+        #[cfg(feature = "controller")]
+        let named = |turned: &Turned| turned.named_now() != 0;
+        #[cfg(not(feature = "controller"))]
+        let named = |_: &Turned| false;
+        if turned.also(file.tickets.iter().filter_map(stands)) || named(&turned) {
             file.turned.wakes.push(WakeOne::Turned(Arc::clone(&turned)));
         }
         turned

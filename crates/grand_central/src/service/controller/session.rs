@@ -663,10 +663,13 @@ async fn session(
                     }
                     let last = answers.seq;
                     let turns = turns.as_deref();
-                    if !tell_turns(turns, || seat.replaced(), term, answers).await
-                        || !tell_named(shared, turns, || seat.replaced(), term, answers).await
-                    {
+                    if !tell_turns(turns, || seat.replaced(), term, answers).await {
                         break Some(replaced());
+                    }
+                    if let Some(status) =
+                        tell_named(shared, turns, || seat.replaced(), term, last, answers).await
+                    {
+                        break Some(status);
                     }
                     // The count goes alone only where no other frame is due. One that went states
                     // it, and may have waited past the lead: what else is due has its own wake.
@@ -708,11 +711,15 @@ async fn session(
                 }
                 // The seat is asked again under the list's lock: a newer session may have taken the
                 // seat since the question above.
+                let last = answers.seq;
                 let turns = turns.as_deref();
-                if !tell_turns(turns, || seat.replaced(), term, answers).await
-                    || !tell_named(shared, turns, || seat.replaced(), term, answers).await
-                {
+                if !tell_turns(turns, || seat.replaced(), term, answers).await {
                     break Some(replaced());
+                }
+                if let Some(status) =
+                    tell_named(shared, turns, || seat.replaced(), term, last, answers).await
+                {
+                    break Some(status);
                 }
             }
             () = seat.superseded() => break Some(replaced()),
@@ -803,17 +810,23 @@ async fn tell_turns(
     true
 }
 
-/// One by one, and as many as stand named now: one named meanwhile has its own wake. A session
-/// replaced while a frame waits for room leaves the rest, wakes the list and returns `false`.
+/// One by one, up to `named_now()`, rechecking the fence behind any send since `last`. Leaves
+/// untold leases on replacement; a dropped stream leaves them too (`Tickets::turned_of` wakes).
 async fn tell_named(
     shared: &Shared,
     turns: Option<&Turned>,
-    replaced: impl Fn() -> bool,
+    gone: impl Fn() -> bool,
     term: u64,
+    last: u64,
     answers: &mut Answers,
-) -> bool {
+) -> Option<Status> {
     for _ in 0..turns.map_or(0, Turned::named_now) {
-        let Some(lease_id) = turns.and_then(|turns| turns.next_named_unless(&replaced)) else {
+        if answers.seq != last {
+            if let Some(status) = fenced(shared, term, Instant::now(), answers).await {
+                return Some(status);
+            }
+        }
+        let Some(lease_id) = turns.and_then(|turns| turns.next_named_unless(&gone)) else {
             break;
         };
         let reason = String::new();
@@ -821,7 +834,7 @@ async fn tell_named(
         answers.frame(term, frame).await;
         shared.named_sent(1);
     }
-    !handed_on(turns, replaced())
+    handed_on(turns, gone()).then(replaced)
 }
 
 /// `None` while the fence shows `term`.
