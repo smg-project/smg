@@ -899,7 +899,13 @@ async fn only_the_rank_whose_request_failed_leaves() {
 
 #[tokio::test(start_paused = true)]
 async fn a_late_failure_on_a_retired_http_transport_does_not_cool_the_replacement() {
-    use crate::connection::client_factory::http_client_builder;
+    use crate::{
+        connection::{
+            client_factory::http_client_builder,
+            http_client::{build_client, WorkerHttpClientCache, WorkerHttpClientSettings},
+        },
+        worker::HttpPoolConfig,
+    };
 
     const URL: &str = "http://http-worker:8000";
     let http_worker = |http2: bool, key: Option<&str>, origin: Option<&str>, custom: bool| {
@@ -914,7 +920,9 @@ async fn a_late_failure_on_a_retired_http_transport_does_not_cool_the_replacemen
             b = b.http_request_base_url(origin);
         }
         if custom {
-            b = b.http_client(Arc::new(http_client_builder().build().expect("client")));
+            let client =
+                build_client(http_client_builder, false, "HTTP test client").expect("client");
+            b = b.http_client(Arc::new(client));
         }
         let w = b.build();
         w.set_status(WorkerStatus::Ready);
@@ -1007,9 +1015,14 @@ async fn a_late_failure_on_a_retired_http_transport_does_not_cool_the_replacemen
     });
     let digest_a = policy_a.digest();
     let digest_b = [2u8; 32];
-    reg_a.replace_snapshot(HashMap::from([(pool_a.clone(), policy_a)]), HashSet::new());
+    reg_a.replace_snapshot(
+        HashMap::from([(pool_a.clone(), policy_a)]),
+        HashSet::from([pool_b.clone()]),
+    );
 
-    let ready_client = Arc::new(http_client_builder().build().expect("ready client"));
+    let ready_client = Arc::new(
+        build_client(http_client_builder, false, "HTTP test client").expect("ready client"),
+    );
     let guarded = |guard: Option<PoolTlsPolicyGuard>, client: Option<Arc<reqwest::Client>>| {
         let mut b = BasicWorkerBuilder::new(URL)
             .connection_mode(ConnectionMode::Http)
@@ -1067,6 +1080,69 @@ async fn a_late_failure_on_a_retired_http_transport_does_not_cool_the_replacemen
     );
     pass(COOLDOWN).await;
     assert_eq!(reads(&ip_patched), [true; 3]);
+
+    // Plaintext InferencePool HTTP worker: registration gives a cache-backed slot and plaintext
+    // guard, so `carrying` re-wraps the slot in a new `Arc` and adoption exercises the `Cached`
+    // arm of `LazyHttpClient::same_transport`.
+    let clients = WorkerHttpClientCache::new(WorkerHttpClientSettings {
+        client_identity: None,
+        ca_certificates: Vec::new(),
+        upstream_http2: false,
+        request_timeout_secs: 5,
+        pool_idle_timeout_secs: 30,
+    });
+    let cached_slot = Arc::new(
+        clients
+            .slot(&HttpPoolConfig::default(), false)
+            .expect("cached slot"),
+    );
+    let plain_old_basic = BasicWorkerBuilder::new(URL)
+        .connection_mode(ConnectionMode::Http)
+        .health_config(no_health_check())
+        .http_client_slot(cached_slot)
+        .http_client_policy_guard(PoolTlsPolicyGuard::plaintext(
+            Arc::clone(&reg_a),
+            pool_b.clone(),
+        ))
+        .build();
+    plain_old_basic.set_status(WorkerStatus::Ready);
+    assert!(plain_old_basic
+        .http_client_policy_guard()
+        .expect("plaintext guard")
+        .is_current());
+    let plain_old: Arc<dyn Worker> = Arc::new(plain_old_basic);
+    let plain_patched_basic = BasicWorkerBuilder::carrying(&plain_old)
+        .label("refresh", "1")
+        .build();
+    plain_patched_basic.set_status(WorkerStatus::Ready);
+    assert!(plain_patched_basic
+        .http_client_policy_guard()
+        .expect("carried plaintext guard")
+        .is_current());
+    let plain_old_slot = Arc::clone(
+        &plain_old
+            .as_any()
+            .downcast_ref::<BasicWorker>()
+            .expect("basic")
+            .http_client,
+    );
+    assert!(
+        !Arc::ptr_eq(&plain_old_slot, &plain_patched_basic.http_client),
+        "build re-wraps the carried cached slot so same_transport's Cached arm decides"
+    );
+    let plain_patched = replaced(&plain_old, Arc::new(plain_patched_basic) as Arc<dyn Worker>);
+    assert!(Arc::ptr_eq(
+        &plain_old.http_client(),
+        &plain_patched.http_client()
+    ));
+    assert!(
+        shares_slot(&plain_patched, &plain_old),
+        "plaintext pool PATCH adopts the slot"
+    );
+    fail(&plain_old);
+    assert_eq!(reads(&plain_patched), [false; 3]);
+    pass(COOLDOWN).await;
+    assert_eq!(reads(&plain_patched), [true; 3]);
 
     for (name, next_guard) in [
         (

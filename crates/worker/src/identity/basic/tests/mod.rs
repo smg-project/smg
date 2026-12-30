@@ -1687,6 +1687,7 @@ fn a_grpc_replacement_adopts_only_under_the_same_policy_guard() {
         connection::{
             backend_tls::{PoolBackendTlsRegistry, PoolTlsPolicyGuard},
             client_factory::http_client_builder,
+            http_client::build_client,
         },
         inference_pool::InferencePoolKey,
     };
@@ -1699,7 +1700,9 @@ fn a_grpc_replacement_adopts_only_under_the_same_policy_guard() {
         HashMap::new(),
         HashSet::from([pool_a.clone(), pool_b.clone()]),
     );
-    let client = Arc::new(http_client_builder().build().expect("ready client"));
+    let client = Arc::new(
+        build_client(http_client_builder, false, "gRPC test client").expect("ready client"),
+    );
 
     // Metadata-only PATCH via `carrying` on a plaintext InferencePool gRPC worker keeps both the
     // initialized client and the backend-client channel cell.
