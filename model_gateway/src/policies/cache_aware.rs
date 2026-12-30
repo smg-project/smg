@@ -1039,8 +1039,8 @@ impl std::ops::Deref for ScoreBuf {
     }
 }
 
-impl Drop for ScoreBuf {
-    fn drop(&mut self) {
+impl ScoreBuf {
+    fn hand_back(&mut self) {
         let mut scratch = std::mem::take(&mut self.scratch);
         if scratch.scores.capacity() == 0 {
             return;
@@ -1054,6 +1054,12 @@ impl Drop for ScoreBuf {
         scratch.candidates.clear();
         scratch.candidates.shrink_to(SCORE_SCRATCH_MAX_HOLDERS);
         let _ = OVERLAP_SCRATCH.try_with(|cell| cell.set(scratch));
+    }
+}
+
+impl Drop for ScoreBuf {
+    fn drop(&mut self) {
+        self.hand_back();
     }
 }
 
@@ -2654,6 +2660,7 @@ impl CacheAwarePolicy {
         });
         Metrics::record_kv_index_lookup(indexer.name(), started.elapsed().as_secs_f64());
         if scratch.scores.is_empty() {
+            buf.hand_back();
             return buf;
         }
         indexer.cap_scores_by_groups(
@@ -2666,17 +2673,30 @@ impl CacheAwarePolicy {
         // The reuse count is read after both reads of the index by id: an id handed on since the
         // rows were read holds its new worker's blocks.
         if scratch.scores.is_empty() || !table.rows().numbered(indexer) {
+            buf.hand_back();
             return buf;
         }
 
         let candidates = &mut scratch.candidates;
         match gather {
             Gather::TopGroup { cap } => {
-                Self::top_group(workers, table, &mut scratch.scores, cap, info, candidates);
+                Self::top_group(
+                    workers,
+                    table,
+                    &mut scratch.scores,
+                    cap,
+                    info,
+                    candidates,
+                    rand::rng,
+                );
             }
             Gather::All { cap } => {
                 Self::all_holders(workers, table, &scratch.scores, cap, info, candidates);
             }
+        }
+        if candidates.is_empty() {
+            buf.hand_back();
+            return buf;
         }
         for cap in &scratch.caps {
             let Some(idx) = table.candidate(cap.worker, workers) else {
@@ -2693,33 +2713,39 @@ impl CacheAwarePolicy {
     }
 
     /// When no deepest holder is in this pool and routable (a PD role's pool sharing the model's
-    /// index, a holder down), the full gather decides.
-    fn top_group(
+    /// index, a holder down), the shallower holders decide.
+    fn top_group<R: RngExt>(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
         overlap: &mut [(u32, u32)],
         cap: Option<usize>,
         info: &SelectWorkerInfo,
         all: &mut Vec<OverlapCandidate>,
+        make_rng: impl Fn() -> R,
     ) {
         let deepest = overlap.iter().map(|&(_, score)| score).max().unwrap_or(0);
         if deepest == 0 {
             return;
         }
-        Self::holders_at(workers, table, overlap, deepest, cap, info, all);
+        let tied = Self::holders_at(workers, table, overlap, deepest, cap, info, all, &make_rng);
         if !all.is_empty() {
             return;
         }
-        Self::all_holders(workers, table, overlap, None, info, all);
+        Self::all_holders(workers, table, &overlap[tied..], None, info, all);
         let best = all
             .iter()
             .map(|candidate| candidate.raw_score)
             .fold(0.0_f64, f64::max);
         all.retain(|candidate| candidate.raw_score == best);
-        Self::draw(all, cap);
+        Self::draw(all, cap, make_rng);
     }
 
-    fn holders_at(
+    /// Moves the ties at `depth` to the front of `overlap`; returns their number, gathered or not.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "hot-path tie gather threads selection inputs and a lazy RNG hook"
+    )]
+    fn holders_at<R: RngExt>(
         workers: &[Arc<dyn Worker>],
         table: &PoolTable<'_>,
         overlap: &mut [(u32, u32)],
@@ -2727,7 +2753,9 @@ impl CacheAwarePolicy {
         cap: Option<usize>,
         info: &SelectWorkerInfo,
         group: &mut Vec<OverlapCandidate>,
-    ) {
+        make_rng: impl FnOnce() -> R,
+    ) -> usize {
+        debug_assert!(group.is_empty(), "the draw counts `group` against `take`");
         let mut tied = 0;
         for index in 0..overlap.len() {
             if overlap[index].1 == depth {
@@ -2736,38 +2764,55 @@ impl CacheAwarePolicy {
             }
         }
         let take = cap.map_or(tied, |limit| limit.min(tied));
-        if take < tied {
-            let mut rng = rand::rng();
-            for index in 0..take {
+        group.reserve(take);
+        if take == tied {
+            for &(id, _) in &overlap[..tied] {
+                Self::push_holder(workers, table, id, depth, info, group);
+            }
+        } else if take > 0 {
+            let mut rng = make_rng();
+            let mut index = 0;
+            while group.len() < take && index < tied {
                 let chosen = rng.random_range(index..tied);
                 overlap.swap(index, chosen);
+                Self::push_holder(workers, table, overlap[index].0, depth, info, group);
+                index += 1;
             }
         }
-        group.reserve(take);
-        for &(id, _) in &overlap[..take] {
-            let Some(idx) = table.candidate(id, workers) else {
-                continue;
-            };
-            if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
-                continue;
-            }
-            group.push(OverlapCandidate {
-                idx,
-                raw_score: f64::from(depth),
-                effective_score: f64::from(depth),
-                group_cap: None,
-            });
-        }
+        tied
     }
 
-    fn draw<T>(items: &mut Vec<T>, cap: Option<usize>) {
+    #[inline(always)]
+    fn push_holder(
+        workers: &[Arc<dyn Worker>],
+        table: &PoolTable<'_>,
+        id: u32,
+        score: u32,
+        info: &SelectWorkerInfo,
+        group: &mut Vec<OverlapCandidate>,
+    ) {
+        let Some(idx) = table.candidate(id, workers) else {
+            return;
+        };
+        if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
+            return;
+        }
+        group.push(OverlapCandidate {
+            idx,
+            raw_score: f64::from(score),
+            effective_score: f64::from(score),
+            group_cap: None,
+        });
+    }
+
+    fn draw<T, R: RngExt>(items: &mut Vec<T>, cap: Option<usize>, make_rng: impl FnOnce() -> R) {
         let Some(cap) = cap else {
             return;
         };
         if items.len() <= cap {
             return;
         }
-        let mut rng = rand::rng();
+        let mut rng = make_rng();
         for i in 0..cap {
             let j = rng.random_range(i..items.len());
             items.swap(i, j);
@@ -2788,18 +2833,7 @@ impl CacheAwarePolicy {
             if score == 0 {
                 continue;
             }
-            let Some(idx) = table.candidate(id, workers) else {
-                continue;
-            };
-            if !super::is_pre_admitted() && !info.admits(workers[idx].routing_state()) {
-                continue;
-            }
-            candidates.push(OverlapCandidate {
-                idx,
-                raw_score: f64::from(score),
-                effective_score: f64::from(score),
-                group_cap: None,
-            });
+            Self::push_holder(workers, table, id, score, info, candidates);
         }
         if let Some(cap) = cap {
             if candidates.len() > cap {

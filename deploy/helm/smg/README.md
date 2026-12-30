@@ -103,7 +103,7 @@ Under a mode the gateway reads only its role workers. `router.workerUrls` and th
 
 ### Admission Bound
 
-`router.maxConcurrentRequests` is the gateway's `--max-concurrent-requests`: the in-flight requests it admits before shedding with 429 or 503, each permit held for the whole response, streaming bodies included. `-1` (the default) derives the bound from the host, 1024 per available core and at least 4096; `0` lifts the bound; a positive value is the bound.
+`router.maxConcurrentRequests` is the gateway's `--max-concurrent-requests`: the in-flight requests it admits before shedding with 429 or 503, each permit held for the whole response, streaming bodies included. `-1` (the default) derives the bound from the host, 1024 per available core and at least 4096; `0` lifts the bound; a positive value is the bound. For sizing this bound beside SGLang engine flags, see [Start settings for SGLang](../../../grpc_servicer/README.md#start-settings-for-sglang).
 
 ### Native JPEG Decoder
 

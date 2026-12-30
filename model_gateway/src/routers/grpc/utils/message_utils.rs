@@ -8,7 +8,7 @@ use llm_tokenizer::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateParams, PreparedTools, ThinkingKeyName,
     },
-    traits::{PromptEncoding, Tokenizer, ToolCallArgumentsPolicy},
+    traits::{ControlSpan, PromptEncoding, Tokenizer, ToolCallArgumentsPolicy},
 };
 use openai_protocol::{
     common::{Tool as ChatTool, ToolChoice as ChatToolChoice},
@@ -162,6 +162,7 @@ fn process_messages_prompt(
         .normalization(has_tools, capabilities.raw_tool_call_arguments)
         .is_some();
 
+    let mut anchors = Vec::new();
     let mut transformed_messages = process_message_content_format_keyed(
         request.messages,
         content_format,
@@ -169,7 +170,14 @@ fn process_messages_prompt(
         media_order,
         call_turns,
         needs_object,
+        &mut anchors,
     )?;
+    if tokenizer.one_call_a_message(chat_tools.map(<[_]>::len))
+        && chat_utils::can_split_by_template(&transformed_messages, &anchors, false)
+    {
+        transformed_messages =
+            chat_utils::one_call_a_message(transformed_messages, content_format, &mut anchors);
+    }
 
     if let Some(system) = request.system {
         let system_text = match system {
@@ -184,6 +192,9 @@ fn process_messages_prompt(
                 .join("\n"),
         };
         transformed_messages.insert(0, json!({"role": "system", "content": system_text}));
+        for anchor in &mut anchors {
+            anchor.message += 1;
+        }
     }
 
     // A renderer whose reference writes no turn for a system message past the leading run gets
@@ -209,7 +220,12 @@ fn process_messages_prompt(
         .transpose()?
         .unzip();
 
-    let thinking = request.thinking;
+    // Render-side twin of `native_effort_thinking`: native off words own the effort switch.
+    let thinking = if tokenizer.native_reasoning_effort_off_values().is_empty() {
+        request.thinking
+    } else {
+        request.explicit_thinking
+    };
 
     let mut kwargs = messages_thinking_kwargs(request.explicit_thinking, tokenizer)
         .unwrap_or_else(|| HashMap::with_capacity(2));
@@ -256,10 +272,11 @@ fn process_messages_prompt(
     };
 
     let rendered = tokenizer
-        .apply_chat_template_with_encoding_owned(
+        .apply_chat_template_with_encoding_and_controls(
             transformed_messages,
             params,
             assistant_prefix.as_deref(),
+            &anchors,
         )
         .map_err(|e| PromptError::of_render(&e))?;
 
@@ -380,6 +397,7 @@ fn process_message_content_format_keyed(
     media_order: MediaPartOrder,
     call_turns: &dyn Fn() -> CallTurns,
     arguments_as_objects: bool,
+    anchors: &mut Vec<ControlSpan>,
 ) -> Result<Vec<Value>, PromptError> {
     let table = std::cell::OnceCell::new();
     let mut several_calls = false;
@@ -397,6 +415,7 @@ fn process_message_content_format_keyed(
                             placeholder_tokens,
                             media_order,
                             &mut result,
+                            anchors,
                         )?;
                     }
                     messages::Role::Assistant => {
@@ -434,7 +453,11 @@ fn process_message_content_format_keyed(
                 Ok::<_, PromptError>(result)
             })?;
     if several_calls && table.get_or_init(call_turns).one_call_a_message {
-        return Ok(chat_utils::one_call_a_message(values, content_format));
+        return Ok(chat_utils::one_call_a_message(
+            values,
+            content_format,
+            anchors,
+        ));
     }
     Ok(values)
 }
@@ -453,6 +476,7 @@ fn process_message_content_format(
         media_order,
         &CallTurns::default,
         false,
+        &mut Vec::new(),
     )
 }
 
@@ -507,6 +531,7 @@ fn convert_user_message(
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
     result: &mut Vec<Value>,
+    anchors: &mut Vec<ControlSpan>,
 ) -> Result<(), PromptError> {
     match content {
         InputContent::String(text) => {
@@ -585,6 +610,8 @@ fn convert_user_message(
                         content_format,
                         placeholder_tokens,
                         media_order,
+                        result.len(),
+                        anchors,
                     )?;
                     result.push(json!({"role": "user", "content": content}));
                 }
@@ -822,23 +849,25 @@ fn format_content_parts(
     content_format: ChatTemplateContentFormat,
     placeholder_tokens: Option<&PlaceholderTokens>,
     media_order: MediaPartOrder,
+    message: usize,
+    anchors: &mut Vec<ControlSpan>,
 ) -> Result<Value, PromptError> {
     match content_format {
         ChatTemplateContentFormat::String => {
             let ordered = order_media_parts(parts, media_order);
             // An image with no placeholder token is refused, else the prompt would carry no anchor
             // for media that still travels; with no placeholders at all, media parts are left out.
-            let text: String = ordered
+            let parts = ordered
                 .iter()
                 .filter_map(|p| {
                     let obj = p.as_object()?;
                     let type_str = obj.get("type")?.as_str()?;
                     match type_str {
-                        "text" => obj.get("text")?.as_str().map(|text| Ok(String::from(text))),
+                        "text" => obj.get("text")?.as_str().map(|text| Ok((text, false))),
                         "image" => placeholder_tokens.map(|tokens| {
                             tokens
                                 .get(Modality::Image)
-                                .map(String::from)
+                                .map(|token| (token, true))
                                 .ok_or_else(|| {
                                     PromptError::Refused(
                                         "missing image placeholder for string-format chat template"
@@ -849,9 +878,10 @@ fn format_content_parts(
                         _ => None,
                     }
                 })
-                .collect::<Result<Vec<_>, PromptError>>()?
-                .join("\n");
-            Ok(Value::String(text))
+                .collect::<Result<Vec<_>, PromptError>>()?;
+            Ok(Value::String(chat_utils::join_parts(
+                &parts, message, anchors,
+            )))
         }
         ChatTemplateContentFormat::OpenAI => Ok(Value::Array(parts)),
     }

@@ -422,10 +422,8 @@ Called from the router Deployment template.
 {{- else }}
 {{/* Use K8s service discovery to find other router pods by label.
      Each router pod is annotated with the mesh port so peers can connect.
-     This avoids the SocketAddr limitation that prevents DNS hostnames
-     in --mesh-peer-urls. The router selector names the release, as the
-     worker selector does, so another release's routers in the namespace
-     are not taken for peers. */}}
+     The router selector names the release, as the worker selector does, so
+     another release's routers in the namespace are not taken for peers. */}}
 - "--service-discovery"
 - "--selector"
 - "app.kubernetes.io/instance={{ .Release.Name }}"
