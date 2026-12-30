@@ -936,9 +936,9 @@ impl Format {
             return Some(self.bounded(tag));
         }
         let after = self.around(|layout| layout.thought.as_ref()).1;
-        // Under `auto` a bare triggered tag already takes free text before its trigger; an empty
-        // separator lets a call's opener split across an `AnyText` prefix and escape its schema.
-        // Keep the prefix when a separator guards the seam or a close into the block triggers it.
+        // Under `auto` a bare triggered tag already takes free text before its trigger; an empty or
+        // optional (joined-close) separator lets a call's opener split across an `AnyText` prefix
+        // and escape its schema. A required separator or a close into the block keeps the prefix.
         let prefixed = if prefixed
             && !options.at_least_one
             && options.reasoning_open
@@ -2552,7 +2552,7 @@ mod tests {
                     }
                     _ => false,
                 };
-                // A close into the block or a nonempty post-thought separator keeps the prefix.
+                // A close into the block or a required post-thought separator keeps the prefix.
                 let mut kept = names(&starts_free);
                 kept.sort_unstable();
                 assert_eq!(
