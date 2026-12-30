@@ -261,16 +261,23 @@ pub fn cleanup_mm_shm_handles(handles: &[common::ShmHandle]) {
 }
 
 pub(crate) fn cleanup_generate_request_shm(request: &ProtoGenerateRequest) {
-    let handles = match request {
+    cleanup_mm_shm_handles(&generate_request_shm_handles(request));
+}
+
+pub(crate) fn stages_shm(request: &ProtoGenerateRequest) -> bool {
+    !generate_request_shm_handles(request).is_empty()
+}
+
+fn generate_request_shm_handles(request: &ProtoGenerateRequest) -> Vec<common::ShmHandle> {
+    match request {
         ProtoGenerateRequest::Vllm(request) => collect_vllm_generate_request_shm_handles(request),
         ProtoGenerateRequest::TokenSpeed(request) => {
             collect_tokenspeed_generate_request_shm_handles(request)
         }
         ProtoGenerateRequest::Sglang(_)
         | ProtoGenerateRequest::Trtllm(_)
-        | ProtoGenerateRequest::Mlx(_) => return,
-    };
-    cleanup_mm_shm_handles(&handles);
+        | ProtoGenerateRequest::Mlx(_) => Vec::new(),
+    }
 }
 
 pub(crate) fn finish_tokenspeed_request(

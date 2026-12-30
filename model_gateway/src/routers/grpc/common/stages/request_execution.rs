@@ -377,6 +377,7 @@ pub(crate) fn execute_plan<'a>(
         // The deadline runs from here: the admission wait above is gateway queueing with its own
         // bound, not time the worker had.
         let dispatched_at = tokio::time::Instant::now();
+        ctx.dispatched = true;
         let deadline =
             request_timeout.map(|timeout| RequestDeadline::after_from(dispatched_at, timeout));
         let language_model_reads_grids = ctx.routing.language_model_reads_grids;

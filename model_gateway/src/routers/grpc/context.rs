@@ -39,8 +39,8 @@ use super::{
         MultimodalIntermediate,
     },
     proto_wrapper::{
-        EncodeItemBootstrapInfo, ProtoEmbedComplete, ProtoEmbedRequest, ProtoGenerateRequest,
-        ProtoInputLogProbs, ProtoRequest, ProtoStream,
+        cleanup_generate_request_shm, stages_shm, EncodeItemBootstrapInfo, ProtoEmbedComplete,
+        ProtoEmbedRequest, ProtoGenerateRequest, ProtoInputLogProbs, ProtoRequest, ProtoStream,
     },
     regular::{
         stages::decisions::scoring::{DecisionPrompt, DecisionScoring},
@@ -362,6 +362,8 @@ pub(crate) struct DispatchContext {
     pub encode_watch: Option<EncodeWatch>,
     pub multimodal_inflight: Option<InflightPermit>,
     pub dispatch: Option<DispatchMetadata>,
+    /// An attempt got past admission and may have sent its request.
+    pub dispatched: bool,
     pub load_guards: Option<LoadGuards>,
     pub pd_prefill_guard: Option<PrefillAhead>,
     pub response: ResponseState,
@@ -651,6 +653,28 @@ impl ExecutionPlan {
             Self::Batch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
             Self::EmbedBatch { requests, .. } => requests.iter().map(|r| r.token_ids().len()).sum(),
         }
+    }
+
+    fn generate_requests(&self) -> impl Iterator<Item = &ProtoGenerateRequest> {
+        match self {
+            Self::Single(ProtoRequest::Generate(request))
+            | Self::PrefillDecode(request)
+            | Self::EncodePrefillDecode { request } => std::slice::from_ref(request).iter(),
+            Self::Single(ProtoRequest::Embed(_)) | Self::EmbedBatch { .. } => [].iter(),
+            Self::Batch { requests, .. } => requests.iter(),
+        }
+    }
+
+    /// Whether the plan names media staged in `/dev/shm`, which the worker's read or a failed
+    /// call's cleanup unlinks: once an attempt was dispatched, a copy cannot be sent after it.
+    pub(crate) fn stages_shm_media(&self) -> bool {
+        self.generate_requests().any(stages_shm)
+    }
+
+    /// Unlinks the staged media of a plan that will not be sent again.
+    pub(crate) fn unlink_shm_media(&self) {
+        self.generate_requests()
+            .for_each(cleanup_generate_request_shm);
     }
 
     pub(crate) fn generate_requests_mut(
@@ -1172,6 +1196,7 @@ impl RequestContext {
             encode_watch: None,
             multimodal_inflight: self.state.multimodal_inflight,
             dispatch: None,
+            dispatched: false,
             load_guards: None,
             pd_prefill_guard: self.state.pd_prefill_guard,
             response: self.state.response,

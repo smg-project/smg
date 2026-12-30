@@ -11,6 +11,7 @@ mod partition;
 mod pretokenized;
 mod rate_limit_reserve;
 mod refusal_lines;
+mod staged_media_replay;
 
 use std::{
     path::{Path, PathBuf},

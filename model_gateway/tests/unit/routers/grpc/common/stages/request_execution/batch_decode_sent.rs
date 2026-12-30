@@ -300,6 +300,7 @@ fn dispatch_context(
             weight_version: None,
             selection: None,
         }),
+        dispatched: false,
         load_guards: None,
         multimodal_inflight: None,
         pd_prefill_guard: Some(ahead),

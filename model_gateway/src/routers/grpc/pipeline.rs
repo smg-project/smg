@@ -797,7 +797,14 @@ impl RequestPipeline {
                 // follows: counted once, here, under its class and reason, as
                 // the HTTP routers count the answer of a route; the attempts
                 // are the retry families' count.
-                let retryable = retry_config.filter(|_| is_retryable_response(&failure));
+                let spent = plan
+                    .as_ref()
+                    .filter(|plan| dctx.dispatched && plan.stages_shm_media());
+                if let Some(plan) = spent {
+                    plan.unlink_shm_media();
+                }
+                let retryable =
+                    retry_config.filter(|_| spent.is_none() && is_retryable_response(&failure));
                 let Some(config) = retryable.filter(|_| !last_attempt) else {
                     self.record_error(metrics_endpoint, &dctx.model_id, &failure);
                     if retryable.is_some() {
