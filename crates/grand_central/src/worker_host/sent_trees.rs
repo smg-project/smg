@@ -8,7 +8,7 @@ use std::{
     mem,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     time::{Duration, Instant},
 };
@@ -35,6 +35,7 @@ pub(crate) struct SentTrees {
     standing: Mutex<Standing>,
     passing: Arc<AtomicBool>,
     generation: AtomicU64,
+    copies: OnceLock<Arc<SentTrees>>,
 }
 
 impl SentTrees {
@@ -55,10 +56,22 @@ impl SentTrees {
         tree
     }
 
+    pub(crate) fn for_copies(&self) -> Arc<Self> {
+        Arc::clone(self.copies.get_or_init(Arc::default))
+    }
+
     /// Queue only the address in the holder's turn. The next pass removes it from every tree,
     /// including entries sent to a new worker at that address before the pass.
     pub(crate) fn left(&self, address: &str) {
-        self.standing.lock().left.push(TenantId::from(address));
+        {
+            let mut standing = self.standing.lock();
+            if !standing.models.is_empty() {
+                standing.left.push(TenantId::from(address));
+            }
+        }
+        if let Some(copies) = self.copies.get() {
+            copies.left(address);
+        }
     }
 
     fn trees_for(&self, model: Option<&str>) -> Vec<Arc<TokenTree>> {
@@ -77,12 +90,18 @@ impl SentTrees {
                     tree.remove_tenant_all(&TenantId::from(a.as_ref()));
                 }
             }
+            if let Some(copies) = self.copies.get() {
+                copies.forget_workers(addresses, model);
+            }
         }
     }
 
     pub(crate) fn forget_all(&self, model: Option<&str>) {
         for tree in self.trees_for(model) {
             tree.evict_tenant_by_size(0);
+        }
+        if let Some(copies) = self.copies.get() {
+            copies.forget_all(model);
         }
     }
 
@@ -96,6 +115,34 @@ impl SentTrees {
         let old = mem::take(&mut s.models);
         s.retired.extend(old.into_values().map(|kept| kept.tree));
         self.generation.fetch_add(1, Ordering::Release);
+        if let Some(copies) = self.copies.get() {
+            copies.reset();
+        }
+    }
+
+    pub(crate) fn due_all(
+        &self,
+        spec: &AppliedSpec,
+        copies: Option<&AppliedSpec>,
+        now: Instant,
+    ) -> Option<Pass> {
+        let live = self.due(spec, now);
+        let copy = self.copies.get().and_then(|trees| match copies {
+            Some(spec) => trees.due(spec, now),
+            None => {
+                if !trees.standing.lock().models.is_empty() {
+                    trees.reset();
+                }
+                trees.due(spec, now)
+            }
+        });
+        match (live, copy) {
+            (Some(mut live), copy) => {
+                live.next = copy.map(Box::new);
+                Some(live)
+            }
+            (None, copy) => copy,
+        }
     }
 
     /// `None` if nothing is due or a pass is outstanding; `u32::MAX` for `sweep_s` disables sizing.
@@ -131,6 +178,7 @@ impl SentTrees {
             sized,
             retired,
             passing: Arc::clone(&self.passing),
+            next: None,
         })
     }
 }
@@ -142,6 +190,7 @@ pub(crate) struct Pass {
     sized: Vec<(Arc<TokenTree>, usize)>,
     retired: Vec<Arc<TokenTree>>,
     passing: Arc<AtomicBool>,
+    next: Option<Box<Pass>>,
 }
 
 impl Pass {
@@ -158,6 +207,9 @@ impl Pass {
             if let Err(tree) = Arc::try_unwrap(tree) {
                 tree.evict_tenant_by_size(0);
             }
+        }
+        if let Some(next) = self.next.take() {
+            next.run();
         }
     }
 }

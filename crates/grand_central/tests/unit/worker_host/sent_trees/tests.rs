@@ -182,6 +182,62 @@ fn forget_workers_and_forget_all_purge_synchronously_with_optional_model_scope()
 }
 
 #[test]
+fn copies_trees_stay_isolated_propagate_lifecycle_and_drain_when_shadow_leaves() {
+    let trees = SentTrees::default();
+    let copies = trees.for_copies();
+    let spec = sized(1 << 20, 3_600);
+    let now = Instant::now();
+
+    // Departures before any copy tree exists must not accumulate in copies.standing.left.
+    trees.left(A);
+    assert!(copies.standing.lock().left.is_empty());
+
+    let live_m = trees.token_tree("m");
+    let copy_m = copies.token_tree("m");
+    assert!(!Arc::ptr_eq(&live_m, &copy_m));
+
+    copy_m.insert_tokens(&[1, 2, 3, 4], B);
+    assert_eq!(live_m.total_token_size(), 0, "copy write stays off live");
+    live_m.insert_tokens(&[5, 6, 7, 8], A);
+    assert_eq!(held(&copy_m, A), 0, "live write stays off copy");
+
+    // left() + due_all(..., Some) sweeps both trees.
+    trees.left(A);
+    trees.left(B);
+    trees
+        .due_all(&spec, Some(&spec), now)
+        .expect("both trees due")
+        .run();
+    assert_eq!(
+        (live_m.total_token_size(), copy_m.total_token_size()),
+        (0, 0)
+    );
+
+    // forget_workers and forget_all propagate to copies.
+    filled(&live_m);
+    filled(&copy_m);
+    trees.forget_workers(&[A], Some("m"));
+    assert_eq!((held(&live_m, A), held(&copy_m, A)), (0, 0));
+    trees.forget_all(Some("m"));
+    assert_eq!(
+        (live_m.total_token_size(), copy_m.total_token_size()),
+        (0, 0)
+    );
+
+    // Removing shadow (copies = None) resets and drains copy trees cleanly.
+    filled(&copy_m);
+    let weak = Arc::downgrade(&copy_m);
+    drop(copy_m);
+    trees
+        .due_all(&spec, None, now)
+        .expect("retiring copy trees schedules a pass")
+        .run();
+    assert_eq!(copies.models(), 0);
+    assert_eq!(weak.strong_count(), 0);
+    assert!(trees.due_all(&spec, None, now).is_none());
+}
+
+#[test]
 fn reset_swaps_generation_and_reclaims_old_trees_off_thread() {
     let trees = SentTrees::default();
     let spec = sized(1 << 20, u32::MAX);

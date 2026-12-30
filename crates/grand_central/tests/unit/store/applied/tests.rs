@@ -178,6 +178,79 @@ fn a_stores_engine_reads_the_stores_clock() {
 }
 
 #[cfg(feature = "controller")]
+#[test]
+fn copies_world_follows_shadow_generations_and_keeps_isolated_indexes() {
+    use crate::engine::{CacheIndex, CacheIndexes};
+
+    struct TaggedIndexes(u32);
+
+    impl CacheIndexes for TaggedIndexes {
+        fn index(&self, _: &str) -> Option<Arc<dyn CacheIndex>> {
+            None
+        }
+
+        fn block_size(&self, _: &str) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+
+    let catalog = StageRegistry::builtin()
+        .holding_labels()
+        .sending_copies()
+        .stating_places_by_frames();
+    let shadow_doc = |generation: u64| {
+        let mut doc: PolicySpec = serde_yaml::from_str(
+            "\
+apiVersion: smg.policy/v1
+view:
+  labels: [lane=live, lane=trial]
+profiles:
+  current: { pick: round-robin }
+bindings:
+  - match: { model: \"*\" }
+    labels: [lane=live]
+    profile: current
+    shadow: { labels: [lane=trial], percent: 100 }
+",
+        )
+        .expect("shadow spec");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid shadow spec")
+    };
+    let plain_doc = |generation: u64| {
+        let mut doc = PolicySpec::preset("round_robin").expect("preset");
+        doc.generation = generation;
+        AppliedSpec::validate_in(&doc, &catalog, &[]).expect("valid plain spec")
+    };
+
+    let store = MemoryStore::new();
+    store.lend_cache_indexes(Arc::new(TaggedIndexes(16)));
+    store.lend_copy_cache_indexes(Arc::new(TaggedIndexes(32)));
+
+    // Gen 1 with shadow: copies_world exists at gen 1 with its own engine and copy indexes.
+    store.apply(shadow_doc(1)).expect("apply gen 1");
+    store.deciding(|world| {
+        let copies = world.copies_world().expect("copies world stands");
+        assert_eq!(copies.spec().generation(), 1);
+        assert_eq!(world.front().affinity().block_size("m"), Some(16));
+        assert_eq!(copies.front().affinity().block_size("m"), Some(32));
+    });
+
+    // Gen 2 without shadow: copies_world retires to None.
+    store.apply(plain_doc(2)).expect("apply gen 2");
+    assert!(store.deciding(|world| world.copies_world().is_none()));
+
+    // Gen 3 re-adding shadow: fresh copies_world gets copy_indexes re-attached.
+    store.apply(shadow_doc(3)).expect("apply gen 3");
+    store.deciding(|world| {
+        let copies = world.copies_world().expect("copies world returns");
+        assert_eq!(copies.spec().generation(), 3);
+        assert_eq!(world.front().affinity().block_size("m"), Some(16));
+        assert_eq!(copies.front().affinity().block_size("m"), Some(32));
+    });
+}
+
+#[cfg(feature = "controller")]
 impl super::Applied {
     pub(crate) fn keeper_revisions(&self) -> (usize, usize) {
         self.engine.keeper_revisions()

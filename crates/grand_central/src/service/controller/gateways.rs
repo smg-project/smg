@@ -685,7 +685,8 @@ impl Gateways {
                     let due = self.store.deciding(|world| {
                         world.applied().sweep(now);
                         let trees = self.trees.as_ref()?;
-                        trees.due(world.spec(), now)
+                        let copies = world.copies_world().map(crate::store::StoreSnapshot::spec);
+                        trees.due_all(world.spec(), copies, now)
                     });
                     if let Some(pass) = due {
                         drop(tokio::task::spawn_blocking(move || pass.run()));

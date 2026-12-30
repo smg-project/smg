@@ -13,6 +13,8 @@ const UNKNOWN_MODEL_ID: &str = "unknown";
 
 #[cfg(feature = "in-process")]
 use crate::engine::in_process::Loaded;
+#[cfg(feature = "controller")]
+use crate::engine::CacheIndexes;
 use crate::{
     document::spec::AppliedSpec,
     engine::view::WorkerId,
@@ -422,6 +424,8 @@ pub struct StoreSnapshot {
     /// generation.
     #[cfg(feature = "controller")]
     samples_decisions: bool,
+    #[cfg(feature = "controller")]
+    copies: Option<Arc<StoreSnapshot>>,
 }
 
 impl std::fmt::Debug for StoreSnapshot {
@@ -453,6 +457,11 @@ impl StoreSnapshot {
     #[cfg(feature = "controller")]
     pub(crate) fn samples_decisions(&self) -> bool {
         self.samples_decisions
+    }
+
+    #[cfg(feature = "controller")]
+    pub(crate) fn copies_world(&self) -> Option<&StoreSnapshot> {
+        self.copies.as_deref()
     }
 
     /// `at` in the store's clock: microseconds since the store's origin.
@@ -519,6 +528,8 @@ pub(super) struct Writer {
     /// The generation before the standing one, kept one apply longer: the publication letting
     /// go of its last world frees no stage; the next apply does ([`Self::apply`]).
     retired: Option<Arc<Applied>>,
+    #[cfg(feature = "controller")]
+    copy_indexes: Option<Arc<dyn CacheIndexes>>,
 }
 
 impl Writer {
@@ -533,10 +544,23 @@ impl Writer {
             runs: Arc::default(),
             spec: Arc::new(Applied::unbound(origin)),
             retired: None,
+            #[cfg(feature = "controller")]
+            copy_indexes: None,
         }
     }
 
     pub(super) fn world(&self) -> Arc<StoreSnapshot> {
+        #[cfg(feature = "controller")]
+        let copies = self.spec.copies().map(|spec| {
+            Arc::new(StoreSnapshot {
+                origin: self.origin,
+                members: Arc::clone(&self.members),
+                vetoes: Arc::clone(&self.runs),
+                spec: Arc::clone(spec),
+                samples_decisions: false,
+                copies: None,
+            })
+        });
         Arc::new(StoreSnapshot {
             origin: self.origin,
             #[cfg(feature = "controller")]
@@ -545,6 +569,8 @@ impl Writer {
             spec: Arc::clone(&self.spec),
             #[cfg(feature = "controller")]
             samples_decisions: self.spec.engine().explain_sample() != 0,
+            #[cfg(feature = "controller")]
+            copies,
         })
     }
 
@@ -563,9 +589,20 @@ impl Writer {
         &mut self,
         spec: AppliedSpec,
     ) -> Result<(Arc<StoreSnapshot>, Option<Arc<Applied>>), StaleGeneration> {
+        #[cfg(feature = "controller")]
+        let next = Arc::new(self.spec.next(spec, self.copy_indexes.as_ref())?);
+        #[cfg(not(feature = "controller"))]
         let next = Arc::new(self.spec.next(spec)?);
         let before = self.retired.replace(mem::replace(&mut self.spec, next));
         Ok((self.publish(), before))
+    }
+
+    #[cfg(feature = "controller")]
+    pub(super) fn set_copy_indexes(&mut self, indexes: Arc<dyn CacheIndexes>) {
+        if let Some(copies) = self.spec.copies() {
+            copies.front().affinity().set_indexes(Arc::clone(&indexes));
+        }
+        self.copy_indexes = Some(indexes);
     }
 
     #[cfg(feature = "controller")]

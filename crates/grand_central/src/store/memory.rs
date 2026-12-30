@@ -805,6 +805,11 @@ impl MemoryStore {
     }
 
     #[cfg(feature = "controller")]
+    pub(crate) fn lend_copy_cache_indexes(&self, indexes: Arc<dyn CacheIndexes>) {
+        self.loads.lock().writer.set_copy_indexes(indexes);
+    }
+
+    #[cfg(feature = "controller")]
     pub(crate) fn generations(&self) -> watch::Receiver<u64> {
         self.generations.subscribe()
     }
@@ -1040,11 +1045,21 @@ impl MemoryStore {
         if ids.is_empty() {
             return;
         }
-        self.world.load().spec().engine().pins_forget(ids);
+        let world = self.world.load();
+        world.spec().engine().pins_forget(ids);
+        #[cfg(feature = "controller")]
+        if let Some(copies) = world.copies_world() {
+            copies.spec().engine().pins_forget(ids);
+        }
     }
 
     fn pins_follow(&self, old: WorkerId, new: WorkerId) {
-        self.world.load().spec().engine().pins_follow(old, new);
+        let world = self.world.load();
+        world.spec().engine().pins_follow(old, new);
+        #[cfg(feature = "controller")]
+        if let Some(copies) = world.copies_world() {
+            copies.spec().engine().pins_follow(old, new);
+        }
     }
 
     fn pins_absence(&self) -> Duration {
