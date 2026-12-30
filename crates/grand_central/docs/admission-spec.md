@@ -238,10 +238,29 @@ Higher bands skip the queue and still use both worker verdicts.
 
 - **A push can still start a load limit with no send.**
   The spec before stated no load limit: a first load limit, or a load limit stated again behind a spec with none.
+  Or it was a spec of draws of two under report-only load limits, as below.
   Or the push lifts the tally's `sent_ttl_ms`.
+
+- **A spec of draws of two under report-only load limits ends no send.**
+  A request placed in the gateway's own process then takes no lease.
+  Every profile picks by `power-of-two` or `power-of-two-count-first`, and every binding places single requests.
+  No binding names a compare profile, no rate limit counts tokens, and no decision is sampled.
+  No sessions rule or stage takes a lease's events.
+
+- **Such a spec draws two workers while none is over a limit**, in the gateway's own process.
+  Its admission states no rate limit and no `request.` metric.
+  No binding names a label or a canary, and each profile is like the `power_of_two` preset's ([policy-spec.md](policy-spec.md) says which are).
+  While the verdicts refuse one worker of the model, for a limit or for want of a first judgment, each request takes the decision that any other spec's takes, which reads them.
+
+- **A controller ends no send under such a spec either**, though it files a lease for each pick.
+  What it saves is the telling of the end.
+
+- **A first `sent.` load limit starts from zero behind such a spec**, on both hosts.
+  It counts no request in flight at the push, so a worker can go over it until those requests end.
 
 - **A load limit that a push states anew beside load limits that stood** reads a tally that stood, with its sends.
   It is new under another admission's name, under another role, or with its first `sent.` metric.
+  Behind the draws of two above it starts with no send.
 
 - **Such a load limit can start with no send too.**
   It does where no tally of the spec before stands under its `sent_ttl_ms` and `sent_report_delay_ms`, and the push leaves none with no time limit behind.
@@ -269,6 +288,7 @@ Higher bands skip the queue and still use both worker verdicts.
 - **Under `sent_ttl_ms` a push leaves a load limit's sends as they stand.**
   Such a tally takes no end, and reads none of its sends as ended at a push.
   A send told across the end of a push that changes its settings misses it.
+  A send is told across a push's end where its request is still decided under the spec before, from the push's last step on.
 
 - **Under `sent_ttl_ms` the metric reads a copy at a push that leaves no count under its settings.**
   Each send stands there at the size that the fullest tally gave it, to the time limit.
@@ -276,10 +296,10 @@ Higher bands skip the queue and still use both worker verdicts.
 
 - **Two rarer sends count on too.**
   One is decided ahead of a membership change that names its worker and sent behind it: a leave and return, or a resize.
-  The other is told across the end of a push that states the first load limit and keeps the tally's settings.
+  The other is told through a spec with a `sent.` load limit while two pushes replace that spec.
+  The first of them states a spec that ends no send, and the second states a `sent.` load limit again.
 
 - **Each of those two stands** until its worker's next report, or its next membership change.
-  A send is told across a push's end where its request is still decided under the spec before, from the push's last step on.
 
 ## Two labelled pools
 

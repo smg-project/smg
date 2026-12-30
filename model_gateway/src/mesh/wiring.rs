@@ -16,7 +16,7 @@ use tracing::debug;
 
 use super::adapters::{
     tree_sync::{
-        PeerList, RepairEntry, TreeRepairPage, TreeSyncAdapter, REPAIR_PAGE_PREFIX,
+        AgedRepairEntry, PeerList, TreeRepairPage, TreeSyncAdapter, REPAIR_PAGE_PREFIX,
         REPAIR_REQUEST_PREFIX, TENANT_DELTA_PREFIX,
     },
     WorkerSyncAdapter,
@@ -211,12 +211,12 @@ impl TreeHandle for PolicyRegistryTreeHandle {
         &self,
         model_id: &str,
         tree_kind: TreeKind,
-    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> {
         // Return the first non-empty stream in the chain: the
         // returned iterator is self-contained (underlying tree is
         // Arc-shared) so the policy borrow can end when the closure
         // returns.
-        let mut stream: Option<Box<dyn Iterator<Item = RepairEntry> + Send>> = None;
+        let mut stream: Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> = None;
         self.for_each_cache_aware(model_id, |policy| {
             if stream.is_some() {
                 return;

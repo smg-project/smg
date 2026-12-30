@@ -16,7 +16,7 @@ use crate::{
     header_utils::ApiProvider,
     mcp_utils::{prepare_hosted_dispatch_args, DEFAULT_MAX_ITERATIONS},
     metrics::{metrics_labels, Metrics},
-    openai::responses::utils,
+    openai::responses::{state_usage, utils},
     openai_bridge,
     openai_bridge::{
         extract_embedded_openai_responses, mcp_response_item_id, FormatRegistry, ResponseFormat,
@@ -24,6 +24,7 @@ use crate::{
     },
     sse::{SseEncoder, SseSender},
     upstream_body::error_body_text,
+    usage::UsageSink,
     worker::ExternalWorker,
 };
 
@@ -1014,6 +1015,7 @@ pub(crate) struct ToolLoopExecutionContext<'a> {
     pub existing_mcp_list_tools_labels: &'a [String],
     pub session: &'a McpToolSession<'a>,
     pub format_registry: &'a FormatRegistry,
+    pub usage: Option<&'a UsageSink>,
 }
 
 pub(crate) async fn execute_tool_loop(
@@ -1028,6 +1030,7 @@ pub(crate) async fn execute_tool_loop(
         existing_mcp_list_tools_labels,
         session,
         format_registry,
+        usage,
     } = tool_loop_ctx;
 
     let mut state = ToolLoopState::new(existing_mcp_list_tools_labels.to_vec());
@@ -1052,6 +1055,7 @@ pub(crate) async fn execute_tool_loop(
             &provider,
             auth_header.as_ref(),
             &current_payload,
+            usage,
         )
         .await?
         {
@@ -1197,6 +1201,7 @@ async fn upstream_round(
     provider: &ApiProvider,
     auth_header: Option<&HeaderValue>,
     payload: &Value,
+    usage: Option<&UsageSink>,
 ) -> Result<Round, String> {
     let request_builder = client.post(url).json(payload);
     let request_builder = provider.apply_headers(request_builder, auth_header);
@@ -1217,6 +1222,7 @@ async fn upstream_round(
         .await
         .map_err(|e| format!("parse response: {}", e.without_url()))?;
 
+    state_usage(usage, &response_json);
     let function_calls = extract_function_calls(&response_json);
     if function_calls.is_empty() {
         return Ok(Round::Done(response_json));

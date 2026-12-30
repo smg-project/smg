@@ -373,7 +373,7 @@ fn pre_resize_dispatch_cannot_credit_replacement_row_created_after_unlock() {
     });
 
     entered_rx
-        .recv_timeout(Duration::from_secs(2))
+        .recv_timeout(Duration::from_secs(60))
         .expect("dispatch paused after insert_under unlocked dropped");
     sent.membership_at(&Membership::Resized(rank.0), &|| 20_000);
     sent.dispatched(

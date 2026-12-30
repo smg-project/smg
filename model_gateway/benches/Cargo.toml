@@ -203,6 +203,12 @@ harness = false
 path = "symphony_messages_stream.rs"
 required-features = ["test-util"]
 
+[[bench]]
+name = "stop_string_stream"
+harness = false
+path = "stop_string_stream.rs"
+required-features = ["test-util"]
+
 # One request's routing under the classic policies: a fixed count of
 # decisions a cell, so the same binary counts instructions.
 [[bench]]

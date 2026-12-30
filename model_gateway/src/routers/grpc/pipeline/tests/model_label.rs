@@ -3,7 +3,7 @@ use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 
 use super::*;
 use crate::{
-    config::types::PolicyConfig, observability::metrics::test_support::render_with_recorder,
+    observability::metrics::test_support::render_with_recorder,
     routers::grpc::backend_client::BasicWorkerBuilder,
 };
 
@@ -23,7 +23,7 @@ fn the_pipeline_counts_an_unserved_model_under_other() {
     worker_registry.register(Arc::new(worker)).unwrap();
     let deps = PipelineDeps::new(
         worker_registry,
-        Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin)),
+        placing_by("round_robin"),
         None,
         None,
         Duration::from_secs(60),

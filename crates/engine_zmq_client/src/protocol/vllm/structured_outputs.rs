@@ -212,6 +212,16 @@ pub enum XgrammarRefusal {
 /// What xgrammar refuses in `text`, a JSON schema or with `structural_tag` a structural tag: a
 /// feature it drops, else bounds that leave no value; `None` for neither or for text not JSON.
 pub fn xgrammar_refusal_in_text(text: &str, structural_tag: bool) -> Option<XgrammarRefusal> {
+    xgrammar_refusal_in_text_for(text, structural_tag, true)
+}
+
+/// [`xgrammar_refusal_in_text`], which assumes an xgrammar before 0.2.7, for a known one: 0.2.7
+/// enforces an `additionalProperties` schema beside `propertyNames` (mlc-ai/xgrammar#836).
+pub fn xgrammar_refusal_in_text_for(
+    text: &str,
+    structural_tag: bool,
+    before_0_2_7: bool,
+) -> Option<XgrammarRefusal> {
     let names_a_keyword = text_names_an_xgrammar_unsupported_keyword(text);
     let names_a_pair = text_names_a_bounds_pair(text);
     if !names_a_keyword && !names_a_pair {
@@ -233,7 +243,12 @@ pub fn xgrammar_refusal_in_text(text: &str, structural_tag: bool) -> Option<Xgra
         })
     };
     if names_a_keyword {
-        if let Some(feature) = first_hit(unsupported_keyword_of, Places::Every) {
+        let unsupported = if before_0_2_7 {
+            unsupported_keyword_of
+        } else {
+            unsupported_keyword_since_0_2_7_of
+        };
+        if let Some(feature) = first_hit(unsupported, Places::Every) {
             return Some(XgrammarRefusal::Unsupported(feature));
         }
     }
@@ -378,7 +393,9 @@ fn unsupported_in(
 
 /// The rule one schema object breaks, as its keyword (a `format` with the value xgrammar does not
 /// know): vLLM's checks in their order, or `None`.
-fn unsupported_keyword_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'static, str>> {
+fn unsupported_keyword_since_0_2_7_of(
+    obj: &serde_json::Map<String, Value>,
+) -> Option<Cow<'static, str>> {
     let has = |wanted: &str| names_type(obj, wanted);
     if (has("integer") || has("number")) && obj.contains_key("multipleOf") {
         return Some("multipleOf".into());
@@ -415,9 +432,6 @@ fn unsupported_keyword_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'s
             && (obj.contains_key("properties")
                 || obj.contains_key("patternProperties")
                 || obj
-                    .get("additionalProperties")
-                    .is_some_and(Value::is_object)
-                || obj
                     .get("unevaluatedProperties")
                     .is_some_and(|value| *value != Value::Bool(true)))
         {
@@ -432,6 +446,19 @@ fn unsupported_keyword_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'s
         }
     }
     None
+}
+
+fn unsupported_keyword_of(obj: &serde_json::Map<String, Value>) -> Option<Cow<'static, str>> {
+    unsupported_keyword_since_0_2_7_of(obj).or_else(|| {
+        let drops_the_values = names_type(obj, "object")
+            && obj.contains_key("propertyNames")
+            && obj
+                .get("additionalProperties")
+                .is_some_and(Value::is_object);
+        drops_the_values.then(|| {
+            "additionalProperties beside propertyNames (enforced from xgrammar 0.2.7)".into()
+        })
+    })
 }
 
 fn has_pattern_and_length_bounds(obj: &serde_json::Map<String, Value>) -> bool {
@@ -1309,6 +1336,52 @@ mod tests {
             r#"{"type":"number","multipleOf":0.5}"#.into()
         )));
         assert!(!lacks(Value::String("not json".into())));
+    }
+
+    #[test]
+    fn a_value_schema_beside_property_names_is_refused_before_0_2_7_alone() {
+        let others = Some("propertyNames beside other property keywords");
+        let values =
+            Some("additionalProperties beside propertyNames (enforced from xgrammar 0.2.7)");
+        for (beside, before, since) in [
+            (r#""additionalProperties":{"type":"integer"}"#, values, None),
+            (r#""properties":{"A":{}}"#, others, others),
+            (r#""patternProperties":{"^A":{}}"#, others, others),
+            (
+                r#""unevaluatedProperties":{"type":"integer"}"#,
+                others,
+                others,
+            ),
+            (r#""unevaluatedProperties":false"#, others, others),
+        ] {
+            let schema =
+                format!(r#"{{"type":"object","propertyNames":{{"pattern":"^[a-z]+$"}},{beside}}}"#);
+            let refused = |keyword: &str| {
+                XgrammarRefusal::Unsupported(XgrammarUnsupportedFeature {
+                    keyword: keyword.to_string().into(),
+                    pointer: String::new(),
+                    openers: Vec::new(),
+                })
+            };
+            for (before_0_2_7, keyword) in [(true, before), (false, since)] {
+                assert_eq!(
+                    xgrammar_refusal_in_text_for(&schema, false, before_0_2_7),
+                    keyword.map(refused),
+                    "{schema}"
+                );
+            }
+            assert_eq!(
+                xgrammar_refusal_in_text(&schema, false),
+                before.map(refused),
+                "{schema}"
+            );
+            assert_eq!(
+                xgrammar_unsupported_feature_in_schema_text(&schema)
+                    .map(XgrammarRefusal::Unsupported),
+                before.map(refused),
+                "{schema}"
+            );
+        }
     }
 
     #[test]

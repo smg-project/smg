@@ -1,5 +1,5 @@
-//! Engine upkeep, deferred order wakes, registry events and load publications share one task, so a
-//! slow wake or a stage that blocks on a report delays all four.
+//! Engine upkeep, its early check, deferred order wakes, registry events and load publications share
+//! one task, so a slow wake or a stage that blocks on a report delays all five.
 
 use std::{
     fmt,
@@ -34,6 +34,7 @@ use crate::{
 };
 
 const UPKEEP: Duration = Duration::from_secs(1);
+const RECHECK: Duration = Duration::from_millis(100);
 const UNSEEN: u64 = u64::MAX;
 
 /// `Some((gen, list_rev))` when kept for one controller generation and worker-list revision;
@@ -249,6 +250,29 @@ impl InProcess {
         let _swept = self.held(|| self.sweep(now));
     }
 
+    /// Each loop that drives an engine calls [`Self::recheck`] at this tick.
+    pub(crate) fn recheck_tick() -> time::Interval {
+        let mut tick = time::interval_at(time::Instant::now() + RECHECK, RECHECK);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tick
+    }
+
+    /// While a request waits, the admission's sweep and the tickets' sweep behind it run ahead of
+    /// the upkeep, which keeps the rate limits' counters and the host count.
+    pub(crate) fn recheck(&self) {
+        if self.tickets.any_waits() {
+            let now = time::Instant::now().into_std();
+            let _checked = self.held(|| {
+                let document = self.in_force();
+                let _lists = self.join_lists(&document, now);
+                let admitted = document.spec.engine().admitted();
+                let swept = admitted.map(|admitted| admitted.swept_as(true, &self.clock, now));
+                self.note_upkeep(swept.as_ref().map_or(0, |(_, faults)| *faults));
+                self.tickets.sweep(&*document, now);
+            });
+        }
+    }
+
     pub(crate) fn reported(&self, loads: &Arc<LoadSnapshot>, now: Instant) {
         let _restated = self.held(|| self.admitted_loads(loads, now));
     }
@@ -266,6 +290,7 @@ impl InProcess {
         // and let a host decide first after yielding once.
         let mut tick = time::interval_at(time::Instant::now() + UPKEEP, UPKEEP);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut recheck = Self::recheck_tick();
         let (mut taken, mut feed_gen, mut feed) = (0, 0, None);
         let mut members = None;
         let mut told = SignalCells::default();
@@ -282,6 +307,7 @@ impl InProcess {
                 _ = tick.tick() => {
                     self.step(&upkeep, &mut members, &mut told, (&mut taken, &mut feed_gen), &mut feed);
                 }
+                _ = recheck.tick() => self.recheck(),
                 () = wake_orders.notified() => {
                     let now = time::Instant::now().into_std();
                     self.wake_tickets(now);

@@ -261,6 +261,21 @@ fn all_hidden_states(rows: &[Vec<f32>], first_position: i32) -> Vec<sglang_proto
         .collect()
 }
 
+const SHED_REASONS: [&str; 2] = [
+    "The request queue is full.",
+    "The request is aborted by a higher priority request.",
+];
+
+/// SGLang sheds load with the 503 of an outage, so its words decide whether the worker is busy.
+pub(crate) fn scheduler_abort_status(output: &SglangOutput, message: String) -> tonic::Status {
+    let reason = output.finish_message.as_deref().unwrap_or_default();
+    let status = match output.finish_status {
+        Some(503) if SHED_REASONS.contains(&reason) => Some(429),
+        status => status,
+    };
+    engine_abort_status(status, message)
+}
+
 impl MappedGenerateStream for SglangGenerateStream {
     type Output = SglangOutput;
     type Inner = SglangStream;
@@ -312,7 +327,7 @@ impl MappedGenerateStream for SglangGenerateStream {
             if output.finish_err_type.as_deref() == Some(GRAMMAR_REJECTED_ERR_TYPE) {
                 return Err(constraint_failed_status(message));
             }
-            return Err(engine_abort_status(output.finish_status, message));
+            return Err(scheduler_abort_status(&output, message));
         }
         let finish = output.finish_reason.clone().map(|reason| {
             (
@@ -2410,6 +2425,74 @@ mod tests {
                 constraint,
                 "{rid}: {error}"
             );
+        }
+        engine_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_request_the_scheduler_sheds_is_capacity_pushback_and_not_an_outage() {
+        let (client, engine, _dir) = connected_pair(RuntimeType::Sglang).await;
+        let cases = [
+            ("The request queue is full.", tonic::Code::ResourceExhausted),
+            (
+                "The request is aborted by a higher priority request.",
+                tonic::Code::ResourceExhausted,
+            ),
+            ("Request waiting timeout reached.", tonic::Code::Unavailable),
+        ];
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "engine task ends after responding"
+        )]
+        let engine_task = tokio::spawn(async move {
+            let (mut input, mut output) = engine.split();
+            for (message, _) in cases {
+                for rid in ["generate", "embed"] {
+                    let _ = input.recv_frames().await.unwrap();
+                    let aborted = BatchTokenIDSlimOutput {
+                        rids: vec![rid.into()],
+                        output_ids: vec![vec![]],
+                        finished_reasons: vec!["abort".into()],
+                        finished_messages: vec![Some(message.into())],
+                        finished_matched: vec![None],
+                        prompt_tokens: vec![3],
+                        completion_tokens: vec![0],
+                        cached_tokens: vec![0],
+                        output_token_logprobs_val: vec![vec![]],
+                        output_token_logprobs_idx: vec![vec![]],
+                        finished_status: vec![Some(503)],
+                        ..Default::default()
+                    };
+                    output
+                        .send_frames(vec![bytes::Bytes::from(encode_msgpack(&aborted).unwrap())])
+                        .await
+                        .unwrap();
+                }
+            }
+            (input, output)
+        });
+        let tokenized = Some(sglang_proto::TokenizedInput {
+            input_ids: vec![1, 2, 3],
+            original_text: String::new(),
+        });
+        for (message, code) in cases {
+            let generate = sglang_proto::GenerateRequest {
+                request_id: "generate".to_string(),
+                tokenized: tokenized.clone(),
+                ..Default::default()
+            };
+            let mut stream = client.generate_sglang(generate).await.expect("generate");
+            let generated = stream.next().await.expect("an item").expect_err("an error");
+            let embed = sglang_proto::EmbedRequest {
+                request_id: "embed".to_string(),
+                tokenized: tokenized.clone(),
+                ..Default::default()
+            };
+            let embedded = client.embed_sglang(embed).await.expect_err("an error");
+            for error in [generated, embedded] {
+                assert_eq!(error.code(), code, "{error}");
+                assert!(error.message().ends_with(message), "{error}");
+            }
         }
         engine_task.await.unwrap();
     }

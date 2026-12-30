@@ -157,6 +157,9 @@ pub struct ScoredSummary {
     pub queue_complete: bool,
     pub resident_counted: bool,
     pub source: LoadReportSource,
+    /// How long after the sample instant a placeholder of a worker's only rank was observed, in
+    /// milliseconds, if it holds waiting tokens and no count of requests; 0 for any other report.
+    pub lone_estimate_lead_ms: u8,
 }
 
 impl ScoredSummary {
@@ -259,6 +262,7 @@ impl ScoredSummary {
             // Counted when the report is complete and every rank it lists sends it.
             resident_counted: resident.is_some(),
             source: report.source,
+            lone_estimate_lead_ms: 0,
         };
         (summary, oldest.unwrap_or(sampled_at))
     }
@@ -373,11 +377,13 @@ fn clear_cell<T: Clone>(column: &mut SparseColumn<T>, page_idx: usize, offset: u
 pub(super) struct ScoredRows {
     pages: SparseColumn<ScoredRowCell>,
     overlaps: SparseColumn<Arc<[OverlapRank]>>,
+    /// Kept running windows that no scored row states. Address 0, a test's, is any worker's.
+    windows: SparseColumn<(usize, NonZeroU32)>,
 }
 
 impl ScoredRows {
     pub(super) fn is_empty(&self) -> bool {
-        self.pages.is_empty() && self.overlaps.is_empty()
+        self.pages.is_empty() && self.overlaps.is_empty() && self.windows.is_empty()
     }
 
     #[inline(always)]
@@ -410,6 +416,7 @@ impl ScoredRows {
         };
         let (page_idx, offset) = row_pos(slot);
         set_cell(&mut self.pages, page_idx, offset, cell);
+        clear_cell(&mut self.windows, page_idx, offset);
         match overlap {
             Some(ranks) => set_cell(&mut self.overlaps, page_idx, offset, ranks),
             None => clear_cell(&mut self.overlaps, page_idx, offset),
@@ -423,6 +430,19 @@ impl ScoredRows {
         let (page_idx, offset) = row_pos(slot);
         clear_cell(&mut self.overlaps, page_idx, offset);
         clear_cell(&mut self.pages, page_idx, offset);
+        clear_cell(&mut self.windows, page_idx, offset);
+    }
+
+    pub(super) fn keep_window(&mut self, slot: NonZeroU32, kept: (usize, NonZeroU32)) {
+        let (page_idx, offset) = row_pos(slot);
+        set_cell(&mut self.windows, page_idx, offset, kept);
+    }
+
+    pub(super) fn window(&self, slot: NonZeroU32, worker: &dyn Worker) -> Option<NonZeroU32> {
+        let (page_idx, offset) = row_pos(slot);
+        let (source, window) = self.windows.get(page_idx)?.as_deref()?[offset]?;
+        let own = worker as *const dyn Worker as *const () as usize;
+        (source == own || source == 0).then_some(window)
     }
 }
 
@@ -478,6 +498,15 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    impl LoadKey {
+        /// What [`Self::for_url`] gives once every slot is taken.
+        pub(crate) fn without_slot(url: &str) -> Self {
+            let (url, slot) = (Arc::from(url), None);
+            let lease = Arc::new(LoadKeyLease { url, slot });
+            Self { slot, lease }
+        }
+    }
 
     #[test]
     fn load_key_shares_slot_reuses_freed_and_survives_concurrent_drop_race() {

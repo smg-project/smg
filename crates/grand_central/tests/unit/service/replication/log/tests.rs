@@ -5,6 +5,8 @@ use std::{
 };
 
 use super::*;
+#[cfg(feature = "controller")]
+use crate::service::elector::{ElectionSettings, Elector, TickOutcome};
 use crate::{
     service::replication::tests::ascends,
     store::{pairing::PairingDescriptor, Registrant, WorkerFacts},
@@ -1592,6 +1594,93 @@ fn a_reply_keeps_its_own_write_across_a_concurrent_probe_and_eviction() {
             assert_eq!(marks(&[written]), [MEMBER + 2]);
             assert_eq!(log.head(), at(start.seq + 3, 3));
         }
+    }
+}
+
+/// The log leads its term from the take until a later leader's entry, past both ends of the lease.
+#[cfg(feature = "controller")]
+#[test]
+fn a_row_write_and_a_drain_that_name_a_term_land_only_while_the_lease_is_held() {
+    let hour = Duration::from_secs(3_600);
+    let settings = ElectionSettings {
+        duration: 2 * hour,
+        renew_period: Duration::from_secs(1),
+        renew_deadline: hour,
+    };
+    let mut elector = Elector::alone("controller-0", settings).expect("the settings are in order");
+    let log = Log::new(64);
+    log.fenced_by(elector.fence());
+    let told = |term, from, to, veto| {
+        log.status(None, term, 1, WorkerId(1), from, to, veto, Arc::default())
+    };
+    let heard = |term| {
+        let member = log.member(None, term, 1, relabel(1), None, None);
+        (member, drains(&log, None, term, 1))
+    };
+    let unheard = |term| {
+        let (ready, draining) = (WorkerStatus::Ready, WorkerStatus::Draining);
+        [
+            told(term, WorkerStatus::Pending, ready, false),
+            told(term, ready, ready, false),
+            told(term, draining, draining, false),
+        ]
+    };
+    let asks = |held: bool| {
+        log.start_turn();
+        assert_eq!(log.admits(1), held, "asked ahead of any write");
+        assert_eq!((heard(Some(1)), log.admits(1)), ((held, held), held));
+        assert_eq!(heard(None), (true, true), "names no term, held: {held}");
+        for term in [None, Some(1)] {
+            assert_eq!(unheard(term), [true; 3], "{term:?}, held: {held}");
+        }
+    };
+    log.term_rose(1);
+    asks(false);
+    let taken = elector.tick(Instant::now()).expect("the lease is free");
+    assert_eq!(taken, TickOutcome::Acquired { term: 1 });
+    asks(true);
+    assert!(elector.release().expect("the lease is held"));
+    assert_eq!(log.leads(1), Ok(()));
+    asks(false);
+}
+
+/// The probe writes an engine's id beside the door's turn, and the lease can refuse both.
+#[cfg(feature = "controller")]
+#[test]
+fn a_refusal_outlasts_a_late_renewal_for_the_turn_of_its_writer_alone() {
+    let settings = ElectionSettings {
+        duration: Duration::from_secs(60),
+        renew_period: Duration::from_secs(1),
+        renew_deadline: Duration::from_secs(30),
+    };
+    let mut elector = Elector::alone("controller-0", settings).expect("the settings are in order");
+    elector.lead_at(Instant::now());
+    let log = Log::new(64);
+    log.fenced_by(elector.fence());
+    log.term_rose(1);
+    let mut refused_and_renewed = |write: &dyn Fn() -> bool| {
+        for late in [
+            settings.renew_deadline + settings.renew_period,
+            Duration::ZERO,
+        ] {
+            let renewed = elector.tick(Instant::now() - late).expect("a renewal");
+            assert_eq!(renewed, TickOutcome::Renewed { term: 1 });
+            assert_eq!(write(), late.is_zero());
+        }
+    };
+    let relabels = || log.member(None, Some(1), 1, relabel(1), None, None);
+    let elsewhere = || thread::scope(|on| on.spawn(relabels).join().expect("no panic"));
+
+    log.start_turn();
+    refused_and_renewed(&elsewhere);
+    assert!(log.admits(1), "another writer's refusal");
+    for write in [&relabels as &dyn Fn() -> bool, &|| {
+        drains(&log, None, Some(1), 1)
+    }] {
+        log.start_turn();
+        assert!(log.admits(1), "a turn starts with no refusal");
+        refused_and_renewed(write);
+        assert!(!log.admits(1), "the writer's own refusal");
     }
 }
 

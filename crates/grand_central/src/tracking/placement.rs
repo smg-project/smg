@@ -149,8 +149,7 @@ pub(super) struct SendOwed {
     decided: Instant,
     owes: Owes,
     share: Share,
-    /// Zero before the send, after its end, and where the counting document states no load limit:
-    /// no end is told.
+    /// Zero before the send, after its end, and where the counting document ends no send.
     ends: u32,
 }
 

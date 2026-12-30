@@ -57,13 +57,17 @@ impl InProcess {
         if tokens.len() < least as usize {
             return None;
         }
-        let group = group_of(reads, reader)?;
+        let mut group = group_of(reads, reader, None)?;
         let index = self.affinity.index(registered)?;
         // Read ahead of the numbers, so one that is taken back meanwhile is found stale.
         let reused = index.numbers_reused();
         let rows = index.peers()?.read();
-        let mut peers = rows.numbers(&group)?.to_vec();
         let own = index.worker_number(reader.url());
+        // One that joined under other `shadow`s or labels may be on either side by now.
+        if let Some(sets) = spec.copied_sets() {
+            group.side = Some(rows.side(own?, reader).filter(|side| side.0 == sets)?);
+        }
+        let mut peers = rows.numbers(&group)?.to_vec();
         if let Some(number) = own {
             unset(&mut peers, number as usize);
         }
@@ -101,7 +105,8 @@ impl InProcess {
         let readable = |number: u32| {
             let address = rows.address(number).filter(|&at| at != reader.url())?;
             let holder = worker_at(address)?;
-            let stays = is_up(&*holder) && group_of(reads, &*holder).as_ref() == Some(&group);
+            let side = rows.side(number, &*holder);
+            let stays = is_up(&*holder) && group_of(reads, &*holder, side).as_ref() == Some(&group);
             let peer = holder.metadata().peer_prefix.as_ref()?;
             stays.then(|| Arc::clone(&peer.endpoint))
         };

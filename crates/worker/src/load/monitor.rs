@@ -125,7 +125,7 @@ use crate::{
     load::{
         counts::{FetchFailure, PollCounts, PollTotals},
         port::{GroupTick, LoadSink, PollMode, PolledMember, PolledRanks, PolledReport},
-        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState},
+        state::{LoadOutcome, LoadReceiver, LoadSnapshot, LoadState, PlaceholderObserve},
     },
     metrics::writers::Metrics,
     registry::{
@@ -627,7 +627,7 @@ struct MergedPoll {
     dropped_from_verdict: bool,
     replayed_push: bool,
     pushed_ranks: Vec<i32>,
-    placeholder_observe: Vec<(i32, Instant)>,
+    placeholder_observe: Vec<PlaceholderObserve>,
 }
 
 #[derive(Clone, Default)]
@@ -639,7 +639,7 @@ struct PollMerge {
     report_fresh: Option<Instant>,
     transient_window: bool,
     has_pushed: bool,
-    placeholder_observe: Vec<(i32, Instant)>,
+    placeholder_observe: Vec<PlaceholderObserve>,
 }
 
 struct PolledWidth {
@@ -981,7 +981,11 @@ impl PushedFile {
         let mut observe = Vec::new();
         for (row, sample) in load.loads.iter().zip(&self.samples) {
             if !row.verdict_excluded && row.is_placeholder {
-                observe.extend(sample.observe_at.map(|obs| (row.dp_rank, obs)));
+                observe.extend(
+                    sample
+                        .observe_at
+                        .map(|obs| (row.dp_rank, obs, sample.alone)),
+                );
             }
         }
         let outcome = LoadOutcome::report_with_observe(Arc::new(load), &observe).with_push_report(
@@ -1211,6 +1215,8 @@ struct RankSample {
     used: Option<Instant>,
     total: Option<Instant>,
     observe_at: Option<Instant>,
+    /// Its record states a servicer of this rank alone.
+    alone: bool,
     excluded: Option<PollStamp>,
     pushed_width: usize,
     verification: RankVerification,
@@ -1264,6 +1270,7 @@ impl RankSample {
             used: Some(at),
             total: Some(at),
             observe_at: None,
+            alone: false,
             excluded: None,
             pushed_width,
             verification,
@@ -1472,11 +1479,11 @@ impl<G: Generation> WorkerMonitor<G> {
     /// receipt less the record's age and, for remote servicers, the one-way margin.
     ///
     /// Negative ranks and other virtual workers' ranks reach no reader and update
-    /// no state. Other records mark the stream live, even if the rank exceeds
-    /// the report's bounds or the handle cannot start a report. Only the current
-    /// handle at the URL can start or replace one. The sink and liveness still
-    /// hear a worker outside `Ready`. Its rows and gauges follow when a join
-    /// or flush finds it `Ready`.
+    /// no state. Other records mark the stream live, even if the rank exceeds the
+    /// report's bounds or the handle is not registered yet, but not if the registry
+    /// let go of it. Only the current handle at the URL can start or replace a report.
+    /// The sink and liveness still hear a worker outside `Ready`. Its rows and gauges
+    /// follow when a join or flush finds it `Ready`.
     pub fn apply_pushed_load<R: LoadRecord>(
         self: &Arc<Self>,
         worker: &Arc<dyn Worker>,
@@ -1521,7 +1528,7 @@ impl<G: Generation> WorkerMonitor<G> {
         let url = worker.url();
         let runtime = worker.runtime_state();
         if let Some(state) = &runtime {
-            state.note_load_record();
+            liveness::on_load_record(worker, state);
             state.enable_load_timeline();
         } else {
             worker.enable_load_timeline();
@@ -1557,8 +1564,9 @@ impl<G: Generation> WorkerMonitor<G> {
             return;
         };
         let advertised = record.dp_rank_count();
-        let pushed_set = stated_rank_set(dp_rank, advertised, record.managed_rank_mask())
-            .filter(|_| file.pusher.dp_rank().is_none());
+        let stated_set = stated_rank_set(dp_rank, advertised, record.managed_rank_mask());
+        let alone = stated_set.flatten() == Some(rank_bit(dp_rank));
+        let pushed_set = stated_set.filter(|_| file.pusher.dp_rank().is_none());
         let reset_width =
             pushed_set.is_some_and(|ranks| ranks.is_some() || advertised.is_some_and(|w| w > 0));
         let stamp = (version, received_at);
@@ -1622,6 +1630,7 @@ impl<G: Generation> WorkerMonitor<G> {
                 .is_placeholder
                 .then_some(observe_at)
                 .filter(|&obs| obs != sampled_at);
+            stated.alone = alone;
             stated.verification = RankVerification::from_push(advertised);
             if file.pusher.dp_rank().is_none() {
                 file.coverage.observed |= rank_bit(dp_rank);
@@ -2028,7 +2037,8 @@ impl<G: Generation> WorkerMonitor<G> {
                 cutoff.note(row);
                 pushed_ranks.push(row.dp_rank);
                 if row.is_placeholder {
-                    placeholder_observe.extend(sample.observe_at.map(|obs| (row.dp_rank, obs)));
+                    let observed = |obs| (row.dp_rank, obs, sample.alone);
+                    placeholder_observe.extend(sample.observe_at.map(observed));
                 }
             }
             if let Some(i) = slot {
@@ -3633,7 +3643,7 @@ fn polled_engines(polled: &[Arc<dyn Worker>]) -> Vec<Vec<Arc<dyn Worker>>> {
     let mut engines: Vec<Vec<Arc<dyn Worker>>> = Vec::with_capacity(polled.len());
     let mut by_address: HashMap<&str, usize> = HashMap::new();
     for worker in polled {
-        if worker.dp_rank().is_some() {
+        if engine_of(worker.as_ref()).0 {
             if let Some(&engine) = by_address.get(worker.base_url()) {
                 engines[engine].push(Arc::clone(worker));
                 continue;
@@ -3950,11 +3960,11 @@ impl Drop for FetchClaims {
 
 /// The engine a worker's fetch asks, as [`polled_engines`] groups them: the
 /// address of a data-parallel engine for each of its rank workers, and a
-/// worker's own URL otherwise.
+/// worker's own URL otherwise. A gRPC rank is asked alone, over the connection it holds.
 fn engine_of(worker: &dyn Worker) -> (bool, &str) {
     match worker.dp_rank() {
-        Some(_) => (true, worker.base_url()),
-        None => (false, worker.url()),
+        Some(_) if *worker.connection_mode() != ConnectionMode::Grpc => (true, worker.base_url()),
+        _ => (false, worker.url()),
     }
 }
 
@@ -13721,6 +13731,86 @@ mod native_loads_tests {
             successor_rt.engine_stalled(),
             "stale handle retirement must not clear successor engine_stalled"
         );
+    }
+
+    #[tokio::test]
+    async fn a_late_record_of_a_replaced_worker_marks_no_pushed_loads_on_its_replacement() {
+        use crate::common_proto::EngineLoad;
+
+        let registry = Arc::new(WorkerRegistry::new());
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Blind),
+            60,
+            false,
+            true,
+        ));
+        let grpc = |b: BasicWorkerBuilder| b.connection_mode(ConnectionMode::Grpc);
+        let record = EngineLoad {
+            running_requests: 1,
+            load_only: true,
+            ..Default::default()
+        };
+        let push = |worker: &Arc<dyn Worker>| {
+            monitor.apply_pushed_load(worker, 0, &record, Instant::now());
+        };
+        let marked =
+            |worker: &Arc<dyn Worker>| worker.runtime_state().unwrap().pushes_load_records();
+        let replaced_by = |url: &str, runtime: RuntimeType| {
+            let old = reg_worker(&registry, url, |b| {
+                grpc(b).runtime_type(RuntimeType::Sglang)
+            });
+            push(&old);
+            assert!(marked(&old), "{url}: a registered worker's record marks it");
+            let new: Arc<dyn Worker> = Arc::new(
+                grpc(BasicWorkerBuilder::new(url))
+                    .runtime_type(runtime)
+                    .model(ModelCard::new("m"))
+                    .build(),
+            );
+            (old, new)
+        };
+
+        // Another engine, whose stream pushes no records, with the registry swapped.
+        let (old, new) = replaced_by("grpc://late-swapped.invalid:1", RuntimeType::Mlx);
+        registry.register_or_replace(Arc::clone(&new));
+        push(&old);
+        assert!(
+            !marked(&new),
+            "a replaced worker's record is not its replacement's"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+        liveness::sweep_with(
+            &new,
+            Duration::ZERO,
+            Duration::ZERO,
+            Duration::from_millis(1),
+        );
+        assert_eq!(
+            new.stall_reason(),
+            None,
+            "no record of its own ever stopped"
+        );
+
+        // The same with the runtime taken over and the registry not swapped yet.
+        let (old, new) = replaced_by("grpc://late-taken-over.invalid:1", RuntimeType::Mlx);
+        assert!(new.inherit_shared_state_from(&*old));
+        assert!(registry.is_current_handle(&old));
+        push(&old);
+        assert!(!marked(&new), "another engine's record before the swap");
+
+        // The same engine, whose replacement was added without a stream.
+        let (old, new) = replaced_by("grpc://late-streamless.invalid:1", RuntimeType::Sglang);
+        registry.register_or_replace(Arc::clone(&new));
+        assert!(marked(&new), "the same engine's mark stays across the swap");
+        monitor.retire_pushed_loads(&new);
+        push(&old);
+        assert!(
+            !marked(&new),
+            "a record behind the retirement of its stream"
+        );
+        push(&new);
+        assert!(marked(&new), "the replacement's own record marks it");
     }
 
     #[tokio::test(start_paused = true)]

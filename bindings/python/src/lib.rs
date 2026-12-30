@@ -543,7 +543,7 @@ struct Router {
     cache_boundaries: Vec<usize>,
     cache_index: String,
     cache_threshold: f32,
-    cache_ttl_secs: u64,
+    cache_ttl_secs: Option<u64>,
     cb_failure_threshold: u32,
     cb_success_threshold: u32,
     cb_timeout_duration_secs: u64,
@@ -614,6 +614,7 @@ struct Router {
     history_memory_max_items: usize,
     history_memory_max_responses: usize,
     history_memory_retention_secs: u64,
+    http2_connection_window_bytes: Option<u32>,
     idle_connection_timeout_secs: u64,
     jemalloc_prof_dir: Option<String>,
     job_queue_capacity: usize,
@@ -1003,7 +1004,7 @@ impl Router {
             .collect()
     }
 
-    /// The join peers of `mesh_peer_urls`, each an `ip:port`. The binary's
+    /// The join peers of `mesh_peer_urls` given as an `ip:port`. The binary's
     /// flag takes the entries space- or comma-separated (clap splits the
     /// list); the Python launcher hands each argument through as typed, so
     /// the comma list is split here for both. An empty entry (an empty
@@ -1016,17 +1017,27 @@ impl Router {
         entries
             .iter()
             .flat_map(|entry| entry.split(','))
+            .filter(|url| !config::is_mesh_peer_name(url))
             .map(|url| {
                 if url.trim().is_empty() {
                     return Err(String::from(
                         "Invalid mesh peer URL '': an entry of mesh_peer_urls is empty; \
-                         every entry is an ip:port",
+                         every entry is an ip:port or a host:port",
                     ));
                 }
-                url.parse::<std::net::SocketAddr>()
-                    .map_err(|e| format!("Invalid mesh peer URL '{url}': {e}"))
+                let peer = url.parse::<std::net::SocketAddr>().ok();
+                peer.filter(|peer| peer.port() != 0).ok_or_else(|| {
+                    format!("Invalid mesh peer URL '{url}': expected ip:port or host:port")
+                })
             })
             .collect()
+    }
+
+    /// The other join peers, each a `host:port`.
+    fn mesh_peer_names(entries: &[String]) -> Vec<String> {
+        let urls = entries.iter().flat_map(|entry| entry.split(','));
+        let names = urls.filter(|url| config::is_mesh_peer_name(url));
+        names.map(str::to_owned).collect()
     }
 
     fn parse_mesh_socket_addr(
@@ -1617,6 +1628,7 @@ impl Router {
             .max_buffered_request_bytes(self.max_buffered_request_bytes)
             .stream_body_stall_timeout_secs(self.stream_body_stall_timeout_secs)
             .header_read_timeout_secs(self.header_read_timeout_secs)
+            .http2_connection_window_bytes(self.http2_connection_window_bytes)
             .idle_connection_timeout_secs(self.idle_connection_timeout_secs)
             .max_connections(self.max_connections)
             .admin_max_connections(self.admin_max_connections)
@@ -1696,7 +1708,7 @@ impl Router {
         cache_boundaries = vec![],
         cache_index = String::from("tree"),
         cache_threshold = 0.3,
-        cache_ttl_secs = 180,
+        cache_ttl_secs = None,
         cb_failure_threshold = 10,
         cb_success_threshold = 3,
         cb_timeout_duration_secs = 60,
@@ -1763,6 +1775,7 @@ impl Router {
         history_memory_max_items = 100000,
         history_memory_max_responses = 10000,
         history_memory_retention_secs = 86400,
+        http2_connection_window_bytes = None,
         idle_connection_timeout_secs = 90,
         jemalloc_prof_dir = None,
         job_queue_capacity = 1000,
@@ -1951,7 +1964,7 @@ impl Router {
         cache_boundaries: Vec<usize>,
         cache_index: String,
         cache_threshold: f32,
-        cache_ttl_secs: u64,
+        cache_ttl_secs: Option<u64>,
         cb_failure_threshold: u32,
         cb_success_threshold: u32,
         cb_timeout_duration_secs: u64,
@@ -2018,6 +2031,7 @@ impl Router {
         history_memory_max_items: usize,
         history_memory_max_responses: usize,
         history_memory_retention_secs: u64,
+        http2_connection_window_bytes: Option<u32>,
         idle_connection_timeout_secs: u64,
         jemalloc_prof_dir: Option<String>,
         job_queue_capacity: usize,
@@ -2308,6 +2322,7 @@ impl Router {
             history_memory_max_items,
             history_memory_max_responses,
             history_memory_retention_secs,
+            http2_connection_window_bytes,
             idle_connection_timeout_secs,
             jemalloc_prof_dir,
             job_queue_capacity,
@@ -2681,6 +2696,7 @@ impl Router {
             } else {
                 None
             },
+            mesh_peer_names: Self::mesh_peer_names(&self.mesh_peer_urls),
             webrtc_bind_addr,
             webrtc_stun_server: self.webrtc_stun_server.clone(),
             secret_sources: Self::secret_sources(
@@ -2708,14 +2724,8 @@ impl Router {
                 .map_err(pyo3::exceptions::PyRuntimeError::new_err);
         }
 
-        let runtime = match server_config.router_config.runtime_worker_threads {
-            Some(threads) => tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(threads)
-                .enable_all()
-                .build(),
-            None => tokio::runtime::Runtime::new(),
-        }
-        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
+        let runtime = server::build_runtime(server_config.router_config.runtime_worker_threads)
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
         py.detach(|| {
             runtime.block_on(async move {
@@ -3143,6 +3153,12 @@ mod tests {
             .expect("a comma list");
         assert_eq!(separate, comma);
         assert_eq!(separate.len(), 2);
+        let named = ["smg-1.smg:1,10.0.0.2:2".to_string()];
+        assert_eq!(
+            Router::parse_mesh_peer_urls(&named),
+            Ok(vec!["10.0.0.2:2".parse().unwrap()])
+        );
+        assert_eq!(Router::mesh_peer_names(&named), ["smg-1.smg:1"]);
         for bad in [
             vec![String::new()],
             vec!["10.0.0.1:1,".to_string()],

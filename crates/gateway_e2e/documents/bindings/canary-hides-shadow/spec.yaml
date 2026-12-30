@@ -5,5 +5,5 @@ profiles:
   mirror: { pick: passthrough }
 bindings:
   - profile: main
-    shadow: mirror
+    compare: mirror
     canary: { profile: trial, percent: 100 }

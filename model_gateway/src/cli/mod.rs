@@ -463,17 +463,17 @@ struct RoutingArgs {
     #[arg(long, default_value_t = 5, help_heading = "Routing Policy")]
     bucket_adjust_interval_secs: usize,
 
-    /// Abandon cache affinity for expected-wait routing when the KV-usage spread
-    /// (hottest minus coldest backend, 0.0-1.0) exceeds this — catches
-    /// long-context KV imbalance that request counts miss. Backend must
-    /// report token_usage. Finite and > 0.0; >= 1.0 disables it.
+    /// KV-usage spread limit of cache_aware (0.0-1.0): how far the hottest backend may stand above the
+    /// coldest. Past it, classic routing places every request by expected wait. Under --grand-central on
+    /// load places only a request whose preferred prefix holder is past it, and warm-up skips such a
+    /// backend. Backend must report token_usage. Finite and > 0.0; >= 1.0 disables it.
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     balance_token_usage_threshold: f32,
 
-    /// Safety valve for critically-saturated engines: when the hottest
-    /// backend's KV utilization (0.0-1.0) exceeds this, shed load off it
-    /// regardless of spread. Best set high (e.g. 0.9). Finite and > 0.0;
-    /// >= 1.0 disables it.
+    /// KV-utilization ceiling of cache_aware (0.0-1.0). When the hottest backend exceeds it, classic
+    /// routing places every request by expected wait. Under --grand-central on load places only a request
+    /// whose preferred prefix holder exceeds it, and warm-up skips such a backend. Best set high (e.g.
+    /// 0.9). Backend must report token_usage. Finite and > 0.0; >= 1.0 disables it.
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     overload_token_usage_threshold: f32,
 
@@ -583,10 +583,12 @@ struct RoutingArgs {
     #[arg(long, default_value = "tree", value_parser = ["tree", "hash"], help_heading = "Routing Policy")]
     cache_index: String,
 
-    /// Seconds a cache-affinity placement stays routable; should
-    /// approximate serving-engine cache retention
-    #[arg(long, default_value_t = 180, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
-    cache_ttl_secs: u64,
+    /// Seconds an unused cache-affinity placement, or prompt prefix in the
+    /// routing trees, stays in memory. Default: 180 for --cache-index hash,
+    /// near serving-engine cache retention, and 86400 for the trees. Applied
+    /// every --eviction-interval; a prefix a mesh peer sends keeps its idle time
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..), help_heading = "Routing Policy")]
+    cache_ttl_secs: Option<u64>,
 
     /// How long an unused sticky routing key stays pinned: keys idle beyond
     /// this many seconds are evicted from the manual-policy / sticky-session
@@ -1452,7 +1454,7 @@ struct ServingArgs {
     /// (text-routing policy without a routing hint, body-mutating worker,
     /// WASM request hooks, missing Content-Length, PD/batch backends) always
     /// buffers, bounded by max-payload-size; an eligible request buffers up
-    /// to this many bytes when router retries are enabled, and otherwise
+    /// to this many bytes under router retries or a `shadow`, and otherwise
     /// streams to the worker verbatim — forfeiting router-level retries. A
     /// streamed request reaches the worker as the client sent it: JSON
     /// validation defers to the worker, and the provider profile's request
@@ -1491,6 +1493,12 @@ struct ServingArgs {
     /// connections open until the client closes them
     #[arg(long, default_value_t = 90, help_heading = "Request Handling")]
     idle_connection_timeout_secs: u64,
+
+    /// Initial HTTP/2 receive window in bytes shared by all streams on each
+    /// data connection (65535..=2147483647). Hyper currently defaults to 1 MiB
+    /// per connection and per stream. Larger windows can buffer more request data
+    #[arg(long, help_heading = "Request Handling")]
+    http2_connection_window_bytes: Option<u32>,
 
     /// Most client connections the data listener (--port) holds open at
     /// once, counted from accept to close (idle keep-alive connections,
@@ -1774,14 +1782,14 @@ struct ModelArgs {
     #[arg(long, value_enum, alias = "runtime", help_heading = "Backend")]
     backend: Option<Backend>,
 
-    /// History storage backend
+    /// History storage backend. With `none`, the Messages route keeps no message threads either
     #[arg(long, default_value = "memory", value_parser = ["memory", "none", "oracle", "postgres", "redis"], help_heading = "Backend")]
     history_backend: String,
 
     /// Most stored responses the memory history backend keeps; the oldest go
     /// first, on every write (a stored response takes about 12 KB). The
     /// Messages thread store keeps that many turns under every history
-    /// backend, the oldest evicted first.
+    /// backend but `none`, the oldest evicted first.
     #[arg(long, default_value_t = 10_000, help_heading = "Backend")]
     history_memory_max_responses: usize,
 
@@ -1796,7 +1804,7 @@ struct ModelArgs {
     /// conversation is kept that long after its last use (created, read or
     /// updated); a background response still running is not dropped by a
     /// count bound. The Messages thread store keeps a turn that long after it
-    /// was written, under every history backend.
+    /// was written, under every history backend but `none`.
     #[arg(long, default_value_t = 86_400, help_heading = "Backend")]
     history_memory_retention_secs: u64,
 
@@ -2114,11 +2122,11 @@ struct IntegrationArgs {
     #[arg(long, default_value_t = 39527)]
     mesh_port: u16,
 
-    /// Where to join, as `ip:port` of other members' mesh listeners, space- or
+    /// Where to join, as `ip:port` or `host:port` of other members' mesh listeners, space- or
     /// comma-separated. Each entry is dialed under its retry backoff until it
     /// answers live or a live member is held there, even while other members
     /// are live; with no live member, all entries are dialed in turn. On
-    /// Kubernetes `--router-selector` finds the members instead.
+    /// Kubernetes `--router-selector` finds the members instead. A host is looked up again and again.
     #[arg(long, num_args = 0.., value_delimiter = ',')]
     mesh_peer_urls: Vec<String>,
 
@@ -2195,13 +2203,7 @@ fn serve(
     server_config: ServerConfig,
     extensions: Extensions,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = match server_config.router_config.runtime_worker_threads {
-        Some(n) => tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(n)
-            .enable_all()
-            .build()?,
-        None => tokio::runtime::Runtime::new()?,
-    };
+    let runtime = server::build_runtime(server_config.router_config.runtime_worker_threads)?;
     server::run_with(&runtime, server_config, extensions)
 }
 
@@ -3196,7 +3198,7 @@ mod tests {
     }
 
     /// Every `--mesh-peer-urls` entry is a join peer, in the order given; an
-    /// entry that is no socket address is refused by name, whatever its
+    /// entry that is no `ip:port` or `host:port` is refused by name, whatever its
     /// position.
     #[test]
     fn every_mesh_peer_url_is_a_join_peer_and_a_bad_one_is_refused_by_name() {
@@ -3227,12 +3229,74 @@ mod tests {
         ])
         .build_mesh_server_config()
         .err()
-        .expect("a second entry that is no socket address must be refused");
+        .expect("a second entry that has no port must be refused");
         let text = err.to_string();
         assert!(
             text.contains("mesh_peer_urls") && text.contains("not-an-address"),
             "the refusal names the field and the value: {text}"
         );
+    }
+
+    #[test]
+    fn a_mesh_peer_url_may_name_its_host() {
+        let named = "smg-1.smg-headless.default.svc.cluster.local:39527";
+        let args = |peer: &str| {
+            cli_args_from(&[
+                "--enable-mesh",
+                "--mesh-host",
+                "127.0.0.1",
+                "--mesh-peer-urls",
+                peer,
+                "10.0.0.2:39527",
+            ])
+        };
+        let mesh = args(named)
+            .build_mesh_server_config()
+            .expect("a host name is a join peer")
+            .expect("the mesh is on");
+        assert_eq!(mesh.init_peers, ["10.0.0.2:39527".parse().unwrap()]);
+
+        let label = "a".repeat(63);
+        let long = [label.as_str(); 4].join(".");
+        for good in [
+            "smg_1.smg.:39527",
+            "0xcafe.example:39527",
+            "0xzz:39527",
+            &format!("{label}:39527"),
+            &format!("{}:39527", &long[..253]),
+        ] {
+            let built = args(good).build_mesh_server_config();
+            assert!(built.is_ok(), "{good}: {:?}", built.err());
+        }
+        let bad = [
+            "smg-1",
+            "smg-1:0",
+            "smg-1:99999",
+            ":39527",
+            "http://smg-1:39527",
+            "10.0.0.256:39527",
+            "0x7f000001:39527",
+            "0X7F000001:39527",
+            "127.0.0.0x1:39527",
+            "0x:39527",
+            "fd00::1:39527",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "smg%2D1:39527",
+            "\u{ff53}mg-1:39527",
+            "smg..svc:39527",
+            &format!("a{label}:39527"),
+            &format!("{}:39527", &long[..254]),
+        ];
+        let accepted: Vec<&str> = bad
+            .into_iter()
+            .filter(|bad| {
+                let refused = args(bad).build_mesh_server_config().err();
+                let text = refused.map(|e| e.to_string()).unwrap_or_default();
+                !(text.contains("mesh_peer_urls") && text.contains(bad))
+            })
+            .collect();
+        assert_eq!(accepted, Vec::<&str>::new(), "accepted, or not named");
     }
 
     /// The peer URLs may stand as separate values or as one comma-separated
@@ -3878,6 +3942,17 @@ mod tests {
         let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
         assert_eq!(defaults.header_read_timeout_secs, 30);
         assert_eq!(defaults.idle_connection_timeout_secs, 90);
+    }
+
+    /// Both the default and explicit HTTP/2 window reach the data listeners.
+    #[test]
+    fn http2_connection_window_flows_into_router_config() {
+        let defaults = cli_args_from(&[]).to_router_config(vec![], vec![]).unwrap();
+        assert_eq!(defaults.http2_connection_window_bytes, None);
+        let config = cli_args_from(&["--http2-connection-window-bytes", "8388608"])
+            .to_router_config(vec![], vec![])
+            .unwrap();
+        assert_eq!(config.http2_connection_window_bytes, Some(8 * 1024 * 1024));
     }
 
     /// The connection limit is a router setting and must flow into
@@ -5043,7 +5118,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*cache_index, CacheIndexKind::Hash);
-                assert_eq!(*cache_ttl_secs, 60);
+                assert_eq!(*cache_ttl_secs, Some(60));
                 assert_eq!(*cache_boundaries, vec![2048, 8192]);
             }
             other => panic!("expected cache_aware policy, got {other:?}"),
@@ -5066,7 +5141,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*cache_index, CacheIndexKind::Tree);
-                assert_eq!(*cache_ttl_secs, 180);
+                assert_eq!(*cache_ttl_secs, None);
                 assert!(cache_boundaries.is_empty());
             }
             other => panic!("expected cache_aware policy, got {other:?}"),
@@ -5401,6 +5476,162 @@ mod tests {
 
         let server_config = cli.to_server_config(router_config).unwrap();
         assert_eq!(server_config.router_config.runtime_worker_threads, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skip says so; the harness shows it under --nocapture"
+    )]
+    fn serve_returns_a_plain_error_when_host_refuses_runtime_worker_threads() {
+        use std::{
+            process::{Command, Output, Stdio},
+            time::{Duration, Instant},
+        };
+
+        use rustix::process::{geteuid, getrlimit, setrlimit, Resource, Rlimit};
+
+        const CHILD: &str = "SMG_RUNTIME_LIMIT_TEST_CHILD";
+        const REQUIRE_THREAD_LIMITS: &str = "SMG_REQUIRE_THREAD_LIMITS";
+        let skip_or_fail = |why: &str| {
+            let required =
+                std::env::var_os(REQUIRE_THREAD_LIMITS).is_some_and(|value| !value.is_empty());
+            assert!(!required, "{why}, and {REQUIRE_THREAD_LIMITS} is set");
+            eprintln!("{why}: skipping");
+        };
+
+        if let Ok(mode) = std::env::var(CHILD) {
+            if mode == "nproc" {
+                let cur = getrlimit(Resource::Nproc);
+                let zero = Rlimit {
+                    current: Some(0),
+                    maximum: cur.maximum,
+                };
+                if let Err(err) = setrlimit(Resource::Nproc, zero) {
+                    skip_or_fail(&format!("cannot set RLIMIT_NPROC=0 ({err})"));
+                    return;
+                }
+            }
+            let cli = cli_args_from(&["--runtime-worker-threads", "32"]);
+            let router = cli.to_router_config(vec![], vec![]).unwrap();
+            let server_config = cli.to_server_config(router).unwrap();
+            let err = serve(server_config, Extensions::default())
+                .expect_err("host thread limit must refuse 32 runtime worker threads")
+                .to_string();
+            for expected in [
+                "32 worker threads",
+                "--runtime-worker-threads",
+                "--router-runtime-worker-threads",
+            ] {
+                assert!(err.contains(expected), "missing {expected:?} in: {err}");
+            }
+            if mode == "nproc" {
+                let default_err = server::build_runtime(None)
+                    .expect_err("RLIMIT_NPROC=0 must also refuse default runtime sizing");
+                for expected in [
+                    "--runtime-worker-threads",
+                    "--router-runtime-worker-threads",
+                ] {
+                    assert!(
+                        default_err.contains(expected),
+                        "missing {expected:?} in: {default_err}"
+                    );
+                }
+            }
+            return;
+        }
+
+        assert!(server::build_runtime(Some(0)).is_err());
+
+        let exe = std::env::current_exe().unwrap();
+        let test_args = [
+            "--exact",
+            "cli::tests::serve_returns_a_plain_error_when_host_refuses_runtime_worker_threads",
+            "--test-threads=1",
+            "--nocapture",
+        ];
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let wait_child =
+            |mut cmd: Command, read_on_timeout: bool| -> io::Result<(bool, Option<Output>)> {
+                let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+                let deadline = Instant::now() + TIMEOUT;
+                let exited = loop {
+                    if child.try_wait()?.is_some() {
+                        break true;
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        break false;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                };
+                if !exited && !read_on_timeout {
+                    let _ = child.wait();
+                    return Ok((false, None));
+                }
+                Ok((exited, Some(child.wait_with_output()?)))
+            };
+        let run_case = |label: &str, cmd: Command| {
+            let (exited, output) = wait_child(cmd, true).unwrap();
+            let output = output.unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                exited,
+                "{label}: child hung past 10s\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            let status = output.status;
+            assert!(
+                status.success(),
+                "{label}: child failed ({status})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                !stderr.contains("panicked"),
+                "{label}: child panicked\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("test result: ok. 1 passed;"),
+                "{label}: child ran no test\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            if stderr.contains(": skipping") {
+                eprint!("{stderr}");
+            }
+        };
+
+        let mut ran = 0usize;
+        let mut probe = Command::new("systemd-run");
+        probe
+            .args(["--user", "--scope", "--quiet", "-p", "TasksMax=8", "--"])
+            .args([
+                "sh",
+                "-c",
+                r#"cat "/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)/pids.max""#,
+            ]);
+        let has_scope = wait_child(probe, false)
+            .ok()
+            .and_then(|(exited, output)| output.filter(|_| exited))
+            .is_some_and(|o| o.status.success() && o.stdout.trim_ascii() == b"8");
+        if has_scope {
+            let mut cmd = Command::new("systemd-run");
+            cmd.args(["--user", "--scope", "--quiet", "-p", "TasksMax=8", "--"])
+                .arg(&exe)
+                .args(test_args)
+                .env(CHILD, "tasksmax");
+            run_case("TasksMax=8", cmd);
+            ran += 1;
+        }
+        if geteuid().as_raw() != 0 {
+            let mut cmd = Command::new(&exe);
+            cmd.args(test_args).env(CHILD, "nproc");
+            run_case("RLIMIT_NPROC=0", cmd);
+            ran += 1;
+        }
+        if ran == 0 {
+            skip_or_fail(
+                "neither a systemd-run TasksMax scope nor a non-root RLIMIT_NPROC is available",
+            );
+        }
     }
 
     /// Both values the validator bounds are checked on the command line's own

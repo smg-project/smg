@@ -24,7 +24,7 @@ use crate::{
     },
     stages::registry::StageRegistry,
     store::{MemoryStore, Registrant, WorkerFacts, WorkerRow},
-    tests::shutdown,
+    tests::{logs::subscribe, shutdown},
     worker_host::DISCOVERY,
 };
 
@@ -836,7 +836,6 @@ async fn stopping_waits_for_the_provider_to_release_the_host() -> Result<(), Box
 async fn a_failed_start_retries_at_the_check_interval_only_while_leading(
 ) -> Result<(), Box<dyn Error>> {
     use tokio::sync::mpsc;
-    use tracing::instrument::WithSubscriber as _;
 
     let mut bed = Bed::new()?;
     bed.take()?;
@@ -852,14 +851,13 @@ async fn a_failed_start_retries_at_the_check_interval_only_while_leading(
         .with_ansi(false)
         .with_writer(fs::File::create(&log)?)
         .finish();
+    let _kept = subscribe(subscriber);
     let (attempted, mut attempts) = mpsc::unbounded_channel();
     let refused = || async {
         let _ = attempted.send(time::Instant::now());
         Err(io::Error::other("start refused").into())
     };
-    let retry = discovery
-        .start(term, refused, false)
-        .with_subscriber(subscriber);
+    let retry = discovery.start(term, refused, false);
     let lead = async {
         let first = attempts.recv().await.expect("first attempt");
         assert!(
@@ -887,7 +885,6 @@ async fn a_provider_that_ends_by_itself_is_said_and_starts_again_after_the_check
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::sync::mpsc;
-    use tracing::instrument::WithSubscriber as _;
 
     let mut bed = Bed::new()?;
     bed.take()?;
@@ -898,6 +895,7 @@ async fn a_provider_that_ends_by_itself_is_said_and_starts_again_after_the_check
         .with_ansi(false)
         .with_writer(fs::File::create(&log)?)
         .finish();
+    let _kept = subscribe(subscriber);
     let count = AtomicUsize::new(0);
     let (started, mut starts) = mpsc::unbounded_channel();
     let start = || {
@@ -914,9 +912,7 @@ async fn a_provider_that_ends_by_itself_is_said_and_starts_again_after_the_check
             Started::Ok(task)
         }
     };
-    let serve = discovery
-        .run_with(bed.standing.subscribe(), bed.stop.subscribe(), start)
-        .with_subscriber(subscriber);
+    let serve = discovery.run_with(bed.standing.subscribe(), bed.stop.subscribe(), start);
     let said = async {
         let said = until(WAIT, || {
             let text = fs::read_to_string(&log).ok()?;

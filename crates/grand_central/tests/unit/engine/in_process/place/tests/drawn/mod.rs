@@ -18,6 +18,7 @@ use crate::{
 };
 
 mod by_request;
+mod report_limits;
 mod ruled;
 
 fn stock() -> PolicySpec {
@@ -234,13 +235,19 @@ fn held_over(
     engine: &'static InProcess,
     list: &Arc<[Arc<dyn Worker>]>,
 ) -> (BTreeSet<usize>, BTreeSet<&'static str>) {
+    held_among(engine, &PublishedList::new(Arc::clone(list)))
+}
+
+fn held_among(
+    engine: &'static InProcess,
+    members: &PublishedList,
+) -> (BTreeSet<usize>, BTreeSet<&'static str>) {
     assert_eq!(first_under(engine), SingleFirst::Drawn);
-    let members = PublishedList::new(Arc::clone(list));
     let loaded = engine.loaded();
     let own = loaded.members_of(members.lent());
     let word = own.alone(&loaded.document.spec, MODEL);
     let (profile, _) = word.expect("the list's word");
-    let request = stated(&members, Prompt::NONE);
+    let request = stated(members, Prompt::NONE);
     let call = Call::default();
     let made = Made::asked(loaded, &request, &call);
     let plain = made.plain().expect("a plain request");

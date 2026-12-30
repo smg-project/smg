@@ -83,8 +83,8 @@ use smg_worker::{
 };
 
 use crate::{
+    kv_events::index_backend::WorkerBlocks,
     observability::metrics::CACHE_AWARE_MATCH_RATIO_BUCKETS,
-    policies::kv_index::index_backend::WorkerBlocks,
     routers::{
         common::snapshot::test_support::worker_of, grpc::backend_client::BasicWorkerBuilder,
     },
@@ -123,6 +123,27 @@ fn test_cache_aware_with_balanced_load() {
 
     let idx3 = route_text(&policy, &workers, "hello").unwrap();
     assert_eq!(idx1, idx3);
+}
+
+#[test]
+fn a_prompt_no_request_repeats_leaves_the_trees_after_the_ttl() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 1,
+        cache_ttl_secs: Some(1),
+        ..Default::default()
+    });
+    let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
+    policy.init_workers(&workers);
+    route_text(&policy, &workers, "a private prompt sent once").unwrap();
+    // Its size, as a lookup would count as a use.
+    let kept = || policy.string_tree("").unwrap().total_char_size();
+    assert!(kept() > 0);
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while kept() > 0 {
+        assert!(Instant::now() < deadline, "the prompt is still in the tree");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -1915,6 +1936,7 @@ fn test_apply_known_remote_insert_round_trip() {
         }],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(policy.apply_repair_page(&string_page), 1);
 
@@ -1929,6 +1951,7 @@ fn test_apply_known_remote_insert_round_trip() {
         }],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(policy.apply_repair_page(&token_page), 1);
 
@@ -1975,6 +1998,7 @@ fn a_repaired_path_resolves_until_the_tree_evicts_it() {
         }],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(policy.apply_repair_page(&string_page), 1);
     assert!(policy.apply_known_remote_insert(
@@ -1995,6 +2019,7 @@ fn a_repaired_path_resolves_until_the_tree_evicts_it() {
         }],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(policy.apply_repair_page(&token_page), 1);
     assert!(policy.apply_known_remote_insert(
@@ -2238,6 +2263,7 @@ fn a_routed_tailed_prompt_and_a_repair_page_name_the_node_by_its_aligned_hash() 
         ],
         next_cursor: None,
         is_last: true,
+        idle_secs: Vec::new(),
     };
     assert_eq!(policy.apply_repair_page(&page), 2);
 
@@ -2262,6 +2288,131 @@ fn a_routed_tailed_prompt_and_a_repair_page_name_the_node_by_its_aligned_hash() 
         "a repaired path the gateway never routed answers to its hash"
     );
     assert_eq!(policy.trees.token_tree(model).unwrap().hashed_paths(), 2);
+}
+
+#[test]
+fn a_repaired_prompt_counts_as_last_used_when_the_peer_last_used_it() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        block_size: 16,
+        ..Default::default()
+    });
+    let tenants = || vec![(Arc::from("http://w1"), 1), (Arc::from("http://w2"), 1)];
+    let prompt = |base: u32| (base..base + 16).collect::<Vec<u32>>();
+    let page = |tree_kind, entries| TreeRepairPage {
+        session_id: uuid::Uuid::now_v7(),
+        model_id: "m".to_string(),
+        tree_kind,
+        page_index: 0,
+        entries,
+        next_cursor: None,
+        is_last: true,
+        idle_secs: vec![vec![3_600, 60]],
+    };
+    let text = |path: &str| RepairEntry::String {
+        path: path.to_string(),
+        tenants: tenants(),
+    };
+    let token = |base| RepairEntry::Token {
+        tokens: prompt(base),
+        tenants: tenants(),
+    };
+    // The page of an older gateway tells no age, and so does a second entry it does not cover.
+    policy.apply_repair_page(&page(TreeKind::String, vec![text("aged"), text("no age")]));
+    policy.apply_repair_page(&page(TreeKind::Token, vec![token(0), token(100)]));
+
+    let held = |kind| -> Vec<usize> {
+        let entries = policy.open_repair_stream("m", kind).unwrap();
+        entries
+            .filter_map(|(entry, idle)| {
+                let (path, aged, tenants) = match entry {
+                    RepairEntry::String { path, tenants } => (path.len(), path == "aged", tenants),
+                    RepairEntry::Token { tokens, tenants } => {
+                        (tokens.len(), tokens.first() == Some(&0), tenants)
+                    }
+                };
+                assert_eq!(idle.len(), tenants.len());
+                if path == 0 {
+                    return None;
+                }
+                for ((worker, _), idle) in tenants.iter().zip(idle) {
+                    let peer = match (aged, worker.ends_with("w1")) {
+                        (false, _) => 0,
+                        (true, true) => 3_600,
+                        (true, false) => 60,
+                    };
+                    assert!((peer..peer + 30).contains(&idle), "{worker}: {idle} s");
+                }
+                Some(tenants.len())
+            })
+            .collect()
+    };
+    assert_eq!(
+        (held(TreeKind::String), held(TreeKind::Token)),
+        (vec![2, 2], vec![2, 2])
+    );
+
+    let now = Instant::now() + Duration::from_secs(3_605);
+    policy.trees.evict_idle(Duration::from_secs(7_200), now);
+    assert_eq!(
+        (held(TreeKind::String), held(TreeKind::Token)),
+        (vec![1, 2], vec![1, 2])
+    );
+}
+
+#[test]
+fn without_a_ttl_a_repaired_prompt_is_evicted_by_its_last_use_and_relayed_no_younger() {
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        cache_ttl_secs: Some(u64::from(u32::MAX)),
+        ..Default::default()
+    });
+    let tree = policy.trees.string_tree_or_new("m");
+    tree.insert_text("local", "http://w1");
+    let one_prompt = tree.total_char_size();
+    let repair = |tree_kind, entry, idle| {
+        policy.apply_repair_page(&TreeRepairPage {
+            session_id: uuid::Uuid::now_v7(),
+            model_id: "m".to_string(),
+            tree_kind,
+            page_index: 0,
+            entries: vec![entry],
+            next_cursor: None,
+            is_last: true,
+            idle_secs: vec![vec![idle]],
+        })
+    };
+    let tenants = || vec![(Arc::from("http://w1"), 1)];
+    let text = |path: &str| RepairEntry::String {
+        path: path.to_string(),
+        tenants: tenants(),
+    };
+
+    // A peer reports 1 s or more, so this gateway has to be up for that long.
+    std::thread::sleep(Duration::from_millis(1_100));
+    repair(TreeKind::String, text("fresh"), 1);
+    policy.trees.evict_string_trees(one_prompt, |_, _| {});
+    let left: Vec<String> = tree.iter_entries().map(|(path, _)| path).collect();
+    assert!(left.contains(&"fresh".to_string()), "{left:?}");
+    assert!(!left.contains(&"local".to_string()), "{left:?}");
+
+    let tokens = RepairEntry::Token {
+        tokens: (0..16).collect(),
+        tenants: tenants(),
+    };
+    repair(TreeKind::String, text("older"), 540);
+    repair(TreeKind::Token, tokens, 540);
+    for kind in [TreeKind::String, TreeKind::Token] {
+        let relayed = policy.open_repair_stream("m", kind).unwrap();
+        let ages: Vec<u32> = relayed
+            .filter(|(entry, _)| match entry {
+                RepairEntry::String { path, .. } => path == "older",
+                RepairEntry::Token { tokens, .. } => !tokens.is_empty(),
+            })
+            .flat_map(|(_, idle)| idle)
+            .collect();
+        assert!(matches!(ages[..], [540..=570]), "{kind:?}: {ages:?}");
+    }
 }
 
 #[test]
@@ -2307,10 +2458,10 @@ fn peers_resolve_every_tail_of_a_shared_prefix() {
         "every tail's delta resolves on the peer"
     );
 
-    let entries: Vec<RepairEntry> = a
+    let (entries, idle_secs) = a
         .open_repair_stream(model, TreeKind::Token)
         .expect("a has a token tree")
-        .collect();
+        .unzip();
     let page = TreeRepairPage {
         session_id: uuid::Uuid::now_v7(),
         model_id: model.to_string(),
@@ -2319,6 +2470,7 @@ fn peers_resolve_every_tail_of_a_shared_prefix() {
         entries,
         next_cursor: None,
         is_last: true,
+        idle_secs,
     };
     assert_eq!(page.entries.len(), 2);
     assert_eq!(b.apply_repair_page(&page), 2);
@@ -4380,7 +4532,7 @@ fn hash_mode_ttl_expires_holders_on_read() {
 #[test]
 fn hash_mode_expired_holder_falls_back_to_expected_wait() {
     let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
-        cache_ttl_secs: 1,
+        cache_ttl_secs: Some(1),
         ..hash_config(&[16])
     });
     let workers = make_workers(&["http://w1:8000", "http://w2:8000"]);
@@ -5774,9 +5926,10 @@ fn positions_that_do_not_match_their_workers_lose_the_holder_and_are_counted() {
         "the queued worker at candidate 0 is not the holder"
     );
     assert_eq!(policy.named_tables.load().len(), 1);
-    assert!(
-        policy.misplaced.load(Ordering::Relaxed) >= 1,
-        "the lost holder is counted"
+    assert_eq!(
+        policy.misplaced.load(Ordering::Relaxed),
+        1,
+        "the lost holder is read and counted once"
     );
     policy.named_table(&list, &indexer, liveness::now_ms() + POOL_TABLE_REFRESH_MS);
     assert_eq!(policy.misplaced.load(Ordering::Relaxed), 0);
@@ -8035,7 +8188,16 @@ fn overlap_holders_matches_allocating_reference_across_seeded_inputs() {
     for _ in 0..20 {
         let mut pairs = ids.clone();
         let mut out = Vec::new();
-        CacheAwarePolicy::holders_at(&workers, &table, &mut pairs, 8, Some(12), &info, &mut out);
+        CacheAwarePolicy::holders_at(
+            &workers,
+            &table,
+            &mut pairs,
+            8,
+            Some(12),
+            &info,
+            &mut out,
+            rand::rng,
+        );
         let got_order: Vec<usize> = out.iter().map(|c| c.idx).collect();
         assert_eq!(got_order, (0..12).collect::<Vec<_>>());
     }
@@ -8356,4 +8518,414 @@ fn empty_outer_score_buf_does_not_clobber_warmed_tls() {
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn holders_at_draws_full_cap_from_eligible_ties_in_partial_pool() {
+    use std::collections::BTreeSet;
+
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let info = SelectWorkerInfo::default();
+
+    // 1. 40 tied holders, 20 in pool, cap = 16 -> every draw fills all 16 slots.
+    let urls40: Vec<String> = (0..40)
+        .map(|i| format!("http://part40-w{i:03}:8000"))
+        .collect();
+    let refs40: Vec<&str> = urls40.iter().map(String::as_str).collect();
+    let all40 = make_workers(&refs40);
+    let idx40 = Arc::new(KvIndex::chain());
+    let ids40: Vec<(u32, u32)> = all40
+        .iter()
+        .map(|w| (idx40.intern_worker(w.url()).unwrap(), 8))
+        .collect();
+    let pool20: Vec<Arc<dyn Worker>> = all40[..20].to_vec();
+    let tbl20 = PoolTable::Workers(Arc::new(WorkersTable::build(&pool20, &idx40, 1_000)));
+    let mut rng = StdRng::seed_from_u64(0x1111_2222);
+    for _ in 0..200 {
+        let mut pairs = ids40.clone();
+        let mut out = Vec::new();
+        CacheAwarePolicy::holders_at(
+            &pool20,
+            &tbl20,
+            &mut pairs,
+            8,
+            Some(16),
+            &info,
+            &mut out,
+            || &mut rng,
+        );
+        let uniq: BTreeSet<usize> = out.iter().map(|c| c.idx).collect();
+        assert_eq!(out.len(), 16);
+        assert_eq!(uniq.len(), 16);
+        assert!(uniq.iter().all(|&i| i < 20));
+    }
+
+    // 2. Pool holds fewer ties than `take` (6 eligible out of 16 tied, cap = 8) -> returns all 6.
+    let pool6: Vec<Arc<dyn Worker>> = all40[..6].to_vec();
+    let tbl6 = PoolTable::Workers(Arc::new(WorkersTable::build(&pool6, &idx40, 1_000)));
+    for _ in 0..200 {
+        let mut pairs = ids40[..16].to_vec();
+        let mut out = Vec::new();
+        CacheAwarePolicy::holders_at(
+            &pool6,
+            &tbl6,
+            &mut pairs,
+            8,
+            Some(8),
+            &info,
+            &mut out,
+            || &mut rng,
+        );
+        let mut got: Vec<usize> = out.iter().map(|c| c.idx).collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    // 3. Half of 32 in-pool ties are NotReady, cap = 8 -> always returns 8 Ready holders.
+    let pool32: Vec<Arc<dyn Worker>> = all40[..32].to_vec();
+    for (i, w) in pool32.iter().enumerate() {
+        if i % 2 == 0 {
+            w.set_status(WorkerStatus::NotReady);
+        }
+    }
+    let tbl32 = PoolTable::Workers(Arc::new(WorkersTable::build(&pool32, &idx40, 1_000)));
+    for _ in 0..100 {
+        let mut pairs = ids40[..32].to_vec();
+        let mut out = Vec::new();
+        CacheAwarePolicy::holders_at(
+            &pool32,
+            &tbl32,
+            &mut pairs,
+            8,
+            Some(8),
+            &info,
+            &mut out,
+            || &mut rng,
+        );
+        assert_eq!(out.len(), 8);
+        assert!(out.iter().all(|c| c.idx % 2 == 1));
+    }
+
+    // 4. Synthetic fleet: 128 workers, pool of 32, 16 tied holders, take = 8 over 10,000 draws.
+    let urls128: Vec<String> = (0..128)
+        .map(|i| format!("http://fleet128-w{i:03}:8000"))
+        .collect();
+    let refs128: Vec<&str> = urls128.iter().map(String::as_str).collect();
+    let all128 = make_workers(&refs128);
+    let idx128 = Arc::new(KvIndex::chain());
+    let ids128: Vec<u32> = all128
+        .iter()
+        .map(|w| idx128.intern_worker(w.url()).unwrap())
+        .collect();
+    let sub32: Vec<Arc<dyn Worker>> = all128[..32].to_vec();
+    let sub_tbl = PoolTable::Workers(Arc::new(WorkersTable::build(&sub32, &idx128, 1_000)));
+    for eligible in [4usize, 8usize] {
+        let tied16: Vec<(u32, u32)> = (0..eligible)
+            .chain(32..(32 + 16 - eligible))
+            .map(|i| (ids128[i], 8))
+            .collect();
+        let mut seed_rng = StdRng::seed_from_u64(0x900d_f00d + eligible as u64);
+        let mut short = 0usize;
+        for _ in 0..10_000 {
+            let mut pairs = tied16.clone();
+            let mut out = Vec::new();
+            CacheAwarePolicy::holders_at(
+                &sub32,
+                &sub_tbl,
+                &mut pairs,
+                8,
+                Some(8),
+                &info,
+                &mut out,
+                || &mut seed_rng,
+            );
+            if out.len() < eligible.min(8) {
+                short += 1;
+            }
+        }
+        assert_eq!(
+            short, 0,
+            "0 short draws out of 10,000 (eligible={eligible})"
+        );
+    }
+}
+
+#[test]
+fn top_group_draw_leaves_out_shallower_holders_when_too_few_ties_are_in_the_pool() {
+    let info = SelectWorkerInfo::default();
+    // 32 of 128 holders tie at depth 8 (i % 4 == 0); the pool has 5 of them and 15 at depth 4.
+    let fix = setup_lookup_fixture(128, 128, false);
+    let pool: Vec<Arc<dyn Worker>> = fix.workers[..20].to_vec();
+    let table = PoolTable::Workers(Arc::new(WorkersTable::build(&pool, &fix.indexer, 1_000)));
+    for _ in 0..50 {
+        let out = CacheAwarePolicy::overlap_holders(
+            &pool,
+            &fix.hashes,
+            &table,
+            &fix.indexer,
+            4,
+            Gather::TopGroup { cap: Some(8) },
+            &info,
+        );
+        let got: Vec<(usize, f64)> = out.iter().map(|c| (c.idx, c.raw_score)).collect();
+        assert_eq!(got, [(0, 8.0), (4, 8.0), (8, 8.0), (12, 8.0), (16, 8.0)]);
+    }
+}
+
+#[test]
+fn top_group_reads_each_tie_once_and_falls_back_to_the_deepest_holders_left() {
+    let info = SelectWorkerInfo::default();
+    let urls: Vec<String> = (0..15)
+        .map(|i| format!("http://left-w{i:02}:8000"))
+        .collect();
+    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let list: Arc<[Arc<dyn Worker>]> = make_workers(&refs).into();
+    let indexer = Arc::new(KvIndex::chain());
+    // Six ties at depth 8, five holders at depth 5 and four at depth 3.
+    let pairs: Vec<(u32, u32)> = list
+        .iter()
+        .zip([8; 6].into_iter().chain([5; 5]).chain([3; 4]))
+        .map(|(w, depth)| (indexer.intern_worker(w.url()).unwrap(), depth))
+        .collect();
+    let named_table = Arc::new(NamedTable::build(&list, &indexer, 1_000));
+    let stranger = make_worker("http://left-other:8000");
+    // A read of a holder whose place another worker has is counted, and gives no candidate.
+    let top = |gone: std::ops::Range<usize>, cap: Option<usize>| -> (Vec<usize>, f64, u64) {
+        let mut workers = list.to_vec();
+        workers[gone].fill(Arc::clone(&stranger));
+        let misplaced = AtomicU64::new(0);
+        let table = PoolTable::Named {
+            table: Arc::clone(&named_table),
+            named: NamedList {
+                list: &list,
+                positions: None,
+            },
+            misplaced: &misplaced,
+        };
+        let mut out = Vec::new();
+        CacheAwarePolicy::top_group(&workers, &table, &mut pairs.clone(), cap, &info, &mut out);
+        let depth = out[0].raw_score;
+        assert!(out.iter().all(|c| c.raw_score == depth), "one depth");
+        let got = out.iter().map(|c| c.idx).collect();
+        (got, depth, misplaced.load(Ordering::Relaxed))
+    };
+
+    for cap in [None, Some(6), Some(2), Some(1)] {
+        let (draws, take) = (5_000, cap.unwrap_or(5).min(5));
+        let mut counts = [0usize; 15];
+        for _ in 0..draws {
+            let (got, depth, reads) = top(0..6, cap);
+            assert_eq!(reads, 6, "cap={cap:?}: each refused tie is read once");
+            assert_eq!((got.len(), depth), (take, 5.0));
+            for idx in got {
+                counts[idx] += 1;
+            }
+        }
+        let expected = (draws * take) as f64 / 5.0;
+        assert!(
+            counts[6..11]
+                .iter()
+                .all(|&c| (c as f64 - expected).abs() <= 0.15 * expected),
+            "cap={cap:?}: uniform over the holders left: {counts:?}"
+        );
+    }
+    for cap in [None, Some(2)] {
+        let (got, depth, reads) = top(6..15, cap);
+        assert_eq!((got.len(), depth), (cap.unwrap_or(6), 8.0));
+        assert_eq!(
+            reads, 0,
+            "cap={cap:?}: the ties are enough, no other is read"
+        );
+    }
+
+    // The six ties are refused by their state, unless the request is admitted already.
+    for worker in &list[..6] {
+        worker.set_status(WorkerStatus::NotReady);
+    }
+    let (got, depth, _) = top(0..0, None);
+    assert_eq!((got.len(), depth), (5, 5.0));
+    let (got, depth, _) = crate::policies::with_pre_admitted(|| top(0..0, None));
+    assert_eq!((got.len(), depth), (6, 8.0));
+}
+
+#[test]
+fn holders_at_draw_is_uniform_deterministic_and_zero_alloc_on_partial_pool() {
+    use rand::{rngs::StdRng, SeedableRng};
+    use smg_external_router::metrics::handles::force_on_this_thread;
+
+    let info = SelectWorkerInfo::default();
+    let urls40: Vec<String> = (0..40)
+        .map(|i| format!("http://uni-w{i:03}:8000"))
+        .collect();
+    let refs40: Vec<&str> = urls40.iter().map(String::as_str).collect();
+    let all40 = make_workers(&refs40);
+    let idx40 = Arc::new(KvIndex::chain());
+    let ids40: Vec<(u32, u32)> = all40
+        .iter()
+        .map(|w| (idx40.intern_worker(w.url()).unwrap(), 8))
+        .collect();
+    let pool20: Vec<Arc<dyn Worker>> = all40[..20].to_vec();
+    let tbl20 = PoolTable::Workers(Arc::new(WorkersTable::build(&pool20, &idx40, 1_000)));
+
+    // 1. Deterministic for a fixed seed.
+    let run_once = |seed: u64| -> Vec<usize> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut pairs = ids40.clone();
+        let mut out = Vec::new();
+        CacheAwarePolicy::holders_at(
+            &pool20,
+            &tbl20,
+            &mut pairs,
+            8,
+            Some(8),
+            &info,
+            &mut out,
+            || &mut rng,
+        );
+        out.iter().map(|c| c.idx).collect()
+    };
+    assert_eq!(run_once(0x5eed_cafe), run_once(0x5eed_cafe));
+
+    // 2. Uniformity over 20,000 seeded draws (20 eligible out of 40 tied, cap = 8).
+    let draws = 20_000usize;
+    let mut counts = [0usize; 20];
+    let mut rng = StdRng::seed_from_u64(0x1234_5678);
+    for _ in 0..draws {
+        let mut pairs = ids40.clone();
+        let mut out = Vec::new();
+        CacheAwarePolicy::holders_at(
+            &pool20,
+            &tbl20,
+            &mut pairs,
+            8,
+            Some(8),
+            &info,
+            &mut out,
+            || &mut rng,
+        );
+        assert_eq!(out.len(), 8);
+        for c in &out {
+            counts[c.idx] += 1;
+        }
+    }
+    let expected = (draws * 8) as f64 / 20.0;
+    let p = 8.0 / 20.0;
+    // Every draw picks 8, so the 20 counts have a fixed sum. The 19/20 factor corrects for it and
+    // leaves a chi-square with 19 degrees of freedom.
+    let chi2: f64 = (19.0 / 20.0)
+        * counts
+            .iter()
+            .map(|&c| {
+                let d = c as f64 - expected;
+                d * d / (expected * (1.0 - p))
+            })
+            .sum::<f64>();
+    assert!(
+        chi2 < 50.0,
+        "non-uniform partial-pool draw: chi2={chi2:.2}, counts={counts:?}"
+    );
+    assert!(
+        counts
+            .iter()
+            .all(|&c| (c as f64 - expected).abs() <= 0.05 * expected),
+        "count out of +/-5% band: {counts:?}"
+    );
+
+    // 3. 0 B allocated on a partial pool after warm-up (128 indexed, 64-worker pool, cap = 8).
+    let fix128 = setup_lookup_fixture(128, 128, false);
+    // setup_lookup_fixture puts depth 8 on i % 4 == 0 (32 holders); take first 64 workers as pool
+    // so 16 of 32 deepest holders are eligible in pool, cap = 8.
+    let sub64: Vec<Arc<dyn Worker>> = fix128.workers[..64].to_vec();
+    let sub_tbl = PoolTable::Workers(Arc::new(WorkersTable::build(
+        &sub64,
+        &fix128.indexer,
+        1_000,
+    )));
+    std::thread::spawn(move || {
+        force_on_this_thread(Some(true));
+        let info = SelectWorkerInfo::default();
+        let warm = CacheAwarePolicy::overlap_holders(
+            &sub64,
+            &fix128.hashes,
+            &sub_tbl,
+            &fix128.indexer,
+            4,
+            Gather::TopGroup { cap: Some(8) },
+            &info,
+        );
+        assert_eq!(warm.len(), 8);
+        drop(warm);
+        let bytes = alloc_bytes_of(|| {
+            let out = CacheAwarePolicy::overlap_holders(
+                &sub64,
+                &fix128.hashes,
+                &sub_tbl,
+                &fix128.indexer,
+                4,
+                Gather::TopGroup { cap: Some(8) },
+                &info,
+            );
+            assert_eq!(out.len(), 8);
+        });
+        assert_eq!(bytes, 0, "partial-pool lazy draw stays 0 B");
+        force_on_this_thread(None);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn holders_at_skips_rng_when_cap_is_zero_or_covers_ties() {
+    use rand::{rngs::StdRng, SeedableRng};
+
+    let info = SelectWorkerInfo::default();
+    let urls: Vec<String> = (0..13)
+        .map(|i| format!("http://rng-w{i:02}:8000"))
+        .collect();
+    let refs: Vec<&str> = urls.iter().map(String::as_str).collect();
+    let workers = make_workers(&refs);
+    let indexer = Arc::new(KvIndex::chain());
+    let holders: Vec<(u32, u32)> = workers
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let depth = if i < 10 { 8 } else { 4 };
+            (indexer.intern_worker(w.url()).unwrap(), depth)
+        })
+        .collect();
+    let (ids, shallower) = holders.split_at(10);
+    let table = PoolTable::Workers(Arc::new(WorkersTable::build(&workers, &indexer, 1_000)));
+
+    // The holders gathered, the RNGs made and the ties returned.
+    let run = |ties: &[(u32, u32)], cap: Option<usize>| -> (usize, usize, usize) {
+        let calls = Cell::new(0usize);
+        let mut pairs = [&shallower[..2], ties, &shallower[2..]].concat();
+        let mut out = Vec::new();
+        let tied = CacheAwarePolicy::holders_at(
+            &workers,
+            &table,
+            &mut pairs,
+            8,
+            cap,
+            &info,
+            &mut out,
+            || {
+                calls.set(calls.get() + 1);
+                StdRng::seed_from_u64(0x42)
+            },
+        );
+        let mut rest = pairs.split_off(tied);
+        rest.sort_unstable();
+        assert_eq!(rest, shallower, "cap={cap:?}: the ties stand in front");
+        (out.len(), calls.get(), tied)
+    };
+
+    assert_eq!(run(ids, Some(0)), (0, 0, 10), "cap=Some(0) makes no RNG");
+    assert_eq!(run(&[], Some(0)), (0, 0, 0), "tied=0, cap=Some(0): no RNG");
+    assert_eq!(run(ids, Some(10)), (10, 0, 10), "take==tied makes no RNG");
+    assert_eq!(run(ids, Some(12)), (10, 0, 10), "nor does a cap above tied");
+    assert_eq!(run(ids, None), (10, 0, 10), "cap=None makes no RNG");
+    assert_eq!(run(ids, Some(4)), (4, 1, 10), "take<tied counts every tie");
+    assert_eq!(run(ids, Some(1)), (1, 1, 10), "a cap of 1 still draws");
 }

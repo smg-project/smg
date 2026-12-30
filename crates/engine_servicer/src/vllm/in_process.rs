@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     future::Future,
     io,
     pin::Pin,
@@ -7,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use futures::{FutureExt, Stream, StreamExt};
+use futures::{stream, FutureExt, Stream, StreamExt};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     runtime::Handle,
@@ -26,6 +27,9 @@ use crate::{
     kv_events::{KvEventRelay, LoadFromState, LoadSource},
     record_error, servicer, ServicerError, SharedError,
 };
+
+/// Far above what a clean stop takes, as a starved host can hold one up for a second.
+const RELEASE_BOUND: Duration = Duration::from_secs(5);
 
 type CancelFut = Pin<Box<dyn Future<Output = ()> + Send>>;
 type IoRes<T> = Poll<io::Result<T>>;
@@ -81,25 +85,6 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for CancelIo<IO> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> IoRes<()> {
         self.poll_or_cancel(cx, |inner, cx| inner.poll_shutdown(cx))
-    }
-}
-
-struct EofNotifyIncoming<I> {
-    inner: Pin<Box<I>>,
-    eof: Option<oneshot::Sender<()>>,
-}
-
-impl<I: Stream> Stream for EofNotifyIncoming<I> {
-    type Item = I::Item;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let poll = self.inner.as_mut().poll_next(cx);
-        if matches!(poll, Poll::Ready(None)) {
-            if let Some(tx) = self.eof.take() {
-                let _ = tx.send(());
-            }
-        }
-        poll
     }
 }
 
@@ -165,7 +150,7 @@ impl Drop for TeardownGuard {
         if let Some(flush) = flush {
             // Detached so Drop keeps the client alive past state release to flush late stream aborts.
             drop(self.serve_rt.spawn(async move {
-                let deadline = Instant::now() + servicer::HANDSHAKE_RELEASE_BOUND;
+                let deadline = Instant::now() + RELEASE_BOUND;
                 let rem = || deadline.saturating_duration_since(Instant::now());
                 if !wait_state_drop(&flush.weak, &flush.signal, rem()).await {
                     tracing::warn!("in-process servicer state outlived cancelled shutdown");
@@ -346,8 +331,9 @@ pub struct VllmInProcessServicer {
 impl VllmInProcessServicer {
     /// Build a servicer from `config`, whose `metrics_bind_address` is ignored and whose
     /// `media_processor` is refused. `kv_relay` replaces the relay that `config` describes, and the
-    /// handshake keeps it where it covers every connected rank. Over `tcp://` it is refused, since
-    /// the handshake alone builds the relay there.
+    /// handshake keeps it where it covers every connected rank. It is refused over `tcp://`, where
+    /// the handshake alone builds the relay, and with two sources for one rank, whose batches a
+    /// subscriber could not tell apart.
     pub fn new(
         mut config: VllmServicerConfig,
         kv_relay: Option<Arc<KvEventRelay>>,
@@ -356,12 +342,22 @@ impl VllmInProcessServicer {
         if config.media_processor.is_some() {
             return refuse("in-process servicer does not support media_processor");
         }
-        if kv_relay.is_some() && config.servicer.ipc_base_url.starts_with("tcp://") {
-            return refuse("a supplied KV event relay needs an ipc:// ipc_base_url");
+        if let Some(relay) = &kv_relay {
+            if config.servicer.ipc_base_url.starts_with("tcp://") {
+                return refuse("a supplied KV event relay needs an ipc:// ipc_base_url");
+            }
+            let mut ranks = HashSet::new();
+            if !relay
+                .sources()
+                .iter()
+                .all(|source| ranks.insert(source.rank))
+            {
+                return refuse("a supplied KV event relay has two sources for one rank");
+            }
         }
         config.servicer.metrics_bind_address = None;
         let parallel_config = std::mem::take(&mut config.parallel_config);
-        let (state, routes, cfg) = VllmServicerServer::build_parts(config, None)?;
+        let (state, routes, cfg) = VllmServicerServer::build_parts(config, None, None)?;
         if let Some(relay) = kv_relay {
             let _configured = state.shared.store_kv_relay(relay)?;
         }
@@ -408,8 +404,10 @@ impl VllmInProcessServicer {
         servicer::nodelay_incoming(listener)
     }
 
-    /// Serve gRPC routes, engine connect, and stats logging on `incoming` until `shutdown`
-    /// resolves to the drain grace, force-closing open streams and awaiting state and IPC release.
+    /// Serve gRPC routes, engine connect, and stats logging on `incoming` until `shutdown` resolves
+    /// to the drain grace, or until `incoming` ends, which stops at once with no grace. A stop drops
+    /// `incoming` first and cuts what is still open after the grace. It then awaits state and IPC
+    /// release, for 5 s at most before `StopTimeout`, and raises a panic of the connect task again.
     /// A supplied relay that already has a load source, such as one served before, is refused.
     pub async fn serve_with_incoming_shutdown<I, IO, IE, F>(
         self,
@@ -498,19 +496,31 @@ impl VllmInProcessServicer {
         })
         .boxed()
         .shared();
-        let incoming = EofNotifyIncoming {
-            inner: Box::pin(incoming.map(move |conn| {
-                let (mut rx, live) = (cancel_rx.clone(), conn_tx.clone());
-                let cancel = Some(Box::pin(async move { _ = rx.changed().await }) as CancelFut);
-                conn.map(move |io| CancelIo(io, cancel, live))
-            })),
-            eof: Some(eof_tx),
-        };
+        let connections = incoming.map(move |conn| {
+            let (mut rx, live) = (cancel_rx.clone(), conn_tx.clone());
+            let cancel = Some(Box::pin(async move { _ = rx.changed().await }) as CancelFut);
+            conn.map(move |io| CancelIo(io, cancel, live))
+        });
+        // tonic keeps its incoming stream until the last connection closes. This one ends on the
+        // stop and drops the caller's with it, so that a listener does not take connections to hang.
+        let incoming = stream::unfold(
+            (Box::pin(connections.take_until(shutdown.clone())), eof_tx),
+            |(mut connections, eof_tx)| async move {
+                let Some(connection) = connections.next().await else {
+                    // Nobody receives it where `shutdown` came first.
+                    if eof_tx.send(()).is_ok() {
+                        tracing::info!("in-process servicer stops: its incoming stream ended");
+                    }
+                    return None;
+                };
+                Some((connection, (connections, eof_tx)))
+            },
+        );
         let graceful = servicer::grpc_server_builder()
             .add_routes(self.routes)
-            .serve_with_incoming_shutdown(incoming, shutdown.clone().map(|_| ()));
+            .serve_with_incoming_shutdown(incoming, std::future::pending());
         let result = servicer::serve_with_grace(graceful, shutdown).await;
-        let deadline = Instant::now() + servicer::HANDSHAKE_RELEASE_BOUND;
+        let deadline = Instant::now() + RELEASE_BOUND;
         let rem = || deadline.saturating_duration_since(Instant::now());
         let tasks = [
             ("connect", guard.connect_task.take()),

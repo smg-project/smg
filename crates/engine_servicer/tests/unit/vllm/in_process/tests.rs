@@ -45,6 +45,7 @@ use tonic::{
 };
 use tonic_health::pb::{
     health_check_response::ServingStatus, health_client::HealthClient, HealthCheckRequest,
+    HealthCheckResponse,
 };
 use zeromq::{prelude::*, PubSocket};
 
@@ -52,7 +53,7 @@ use super::*;
 use crate::{
     kv_events::{golden, RankSource, RelayConfig, DEFAULT_LOAD_TICK},
     requests::CancelReason,
-    servicer::{KvRelayState, HANDSHAKE_RELEASE_BOUND},
+    servicer::KvRelayState,
     testing::{handshake_address, servicer_config, thread_logs, Bounded},
     vllm::{
         generate::generate, BoxFuture, MediaError, MediaProcessor, MediaRequest, ProcessedMedia,
@@ -180,8 +181,8 @@ where
     }
 }
 
-fn no_connections() -> futures::stream::Pending<io::Result<DuplexStream>> {
-    futures::stream::pending()
+fn no_connections() -> stream::Pending<io::Result<DuplexStream>> {
+    stream::pending()
 }
 
 fn serve(servicer: VllmInProcessServicer) -> Served {
@@ -214,7 +215,7 @@ impl Served {
             matches!(stopped, Err(ServicerError::StopTimeout)),
             "{stopped:?}"
         );
-        assert!(started.elapsed() >= HANDSHAKE_RELEASE_BOUND);
+        assert!(started.elapsed() >= RELEASE_BOUND);
         tokio::time::resume();
     }
 
@@ -261,6 +262,25 @@ async fn await_gone(path: &Path) {
 async fn channel(address: SocketAddr) -> Channel {
     let endpoint = Channel::from_shared(format!("http://{address}")).expect("uri");
     endpoint.connect().bounded().await.expect("a connection")
+}
+
+/// A health watch, which has no end of its own, past its first status.
+async fn open_watch(client: &mut HealthClient<Channel>) -> Streaming<HealthCheckResponse> {
+    let watch = client.watch(HealthCheckRequest::default()).bounded().await;
+    let mut watch = watch.expect("watch").into_inner();
+    assert_eq!(watched(&mut watch).await, ServingStatus::Serving);
+    watch
+}
+
+async fn watched(watch: &mut Streaming<HealthCheckResponse>) -> ServingStatus {
+    let status = watch.message().bounded().await.expect("a status");
+    status.expect("an open watch").status()
+}
+
+async fn until_ended<T>(stream: &mut Streaming<T>) {
+    async { while let Ok(Some(_)) = stream.message().await {} }
+        .bounded()
+        .await;
 }
 
 async fn health(channel: &Channel, service: &str) -> ServingStatus {
@@ -507,14 +527,17 @@ impl MediaProcessor for NoopMediaProcessor {
     }
 }
 
+fn refusal(config: VllmServicerConfig, relay: Option<Arc<KvEventRelay>>) -> String {
+    match VllmInProcessServicer::new(config, relay) {
+        Err(ServicerError::InvalidConfig(message)) => message,
+        other => panic!("expected InvalidConfig, got ok={}", other.is_ok()),
+    }
+}
+
 /// Outside a runtime, where starting a relay would panic.
 #[test]
 fn new_checks_its_config_and_starts_nothing() {
     let sockets = Sockets::new();
-    let refusal = |config, relay| match VllmInProcessServicer::new(config, relay) {
-        Err(ServicerError::InvalidConfig(message)) => message,
-        other => panic!("expected InvalidConfig, got ok={}", other.is_ok()),
-    };
     let mut media = sockets.config();
     media.media_processor = Some(Arc::new(NoopMediaProcessor));
     assert!(refusal(media, None).contains("media_processor"));
@@ -536,6 +559,36 @@ fn new_checks_its_config_and_starts_nothing() {
     assert!(!servicer.state.shared.metrics.enabled());
     let installed = servicer.state.shared.kv_relay();
     assert!(Arc::ptr_eq(&installed.expect("a relay"), &relay));
+}
+
+/// A subscriber takes the second publisher's batches for ones of the first that it has had.
+#[test]
+fn new_refuses_a_relay_with_two_publishers_for_one_rank() {
+    let sockets = Sockets::new();
+    let relay = |ranks: &[i32]| {
+        let sources = ranks
+            .iter()
+            .enumerate()
+            .map(|(publisher, &rank)| RankSource {
+                rank,
+                endpoint: format!(
+                    "ipc://{}",
+                    sockets.path(&format!("kv-{publisher}")).display()
+                ),
+                replay_endpoint: None,
+                topic: None,
+            });
+        Some(KvEventRelay::new(RelayConfig::from_sources(
+            sources.collect(),
+            "kv",
+        )))
+    };
+    for ranks in [&[0, 0][..], &[0, 1, 0]] {
+        let refused = refusal(sockets.config(), relay(ranks));
+        assert!(refused.contains("two sources for one rank"), "{refused}");
+    }
+    let servicer = VllmInProcessServicer::new(sockets.config(), relay(&[0, 1]));
+    servicer.expect("one publisher for each rank");
 }
 
 #[tokio::test]
@@ -757,6 +810,32 @@ async fn a_drain_refuses_new_requests_and_ends_open_ones_before_its_grace() {
     stopped.expect("a clean stop");
 }
 
+#[tokio::test]
+async fn a_drain_refuses_new_connections_while_an_open_watch_holds_it() {
+    let sockets = Sockets::new();
+    let (served, address) = serve_tcp(sockets.servicer()).await;
+    let _engine = sockets.engine(&served).await;
+    let mut client = HealthClient::new(channel(address).await);
+    let mut watch = open_watch(&mut client).await;
+    let state = served.held_state();
+    let (logs, _subscriber) = thread_logs(tracing::Level::INFO);
+
+    // Past every wait here, so that the grace cannot be what closes the listener.
+    let _ = served.stop.send(MOCK_DEADLINE * 4);
+    until("the drain starts", || !state.shared.registry.is_accepting()).await;
+    drop(state);
+    let dialed = TcpStream::connect(address).bounded().await;
+    let refused = dialed.expect_err("a closed listener");
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+    assert_eq!(watched(&mut watch).await, ServingStatus::NotServing);
+    assert!(!served.server.is_finished());
+
+    drop((watch, client));
+    let stopped = served.server.bounded().await.expect("the server's task");
+    stopped.expect("a clean stop");
+    assert!(logs.lines_containing("incoming stream ended").is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_without_grace_closes_open_streams_and_flushes_their_aborts() {
     let sockets = Sockets::new();
@@ -775,7 +854,7 @@ async fn a_stop_without_grace_closes_open_streams_and_flushes_their_aborts() {
     let state = served.state.clone();
     served.stop_clean().await;
     assert_eq!(aborted(&mut engine_in).await, [id]);
-    while let Ok(Some(_)) = events.message().bounded().await {}
+    until_ended(&mut events).await;
     assert_eq!(state.strong_count(), 0);
     sockets.assert_released();
     drop((client, generated));
@@ -846,9 +925,9 @@ async fn a_state_that_outlives_an_aborted_server_is_logged_at_the_bound_and_not_
     served.server.abort();
     assert!(served.server.await.is_err());
     let outlived = || !logs.lines_containing("outlived cancelled").is_empty();
-    tokio::time::sleep(HANDSHAKE_RELEASE_BOUND / 2).await;
+    tokio::time::sleep(RELEASE_BOUND / 2).await;
     assert!(!outlived());
-    tokio::time::sleep(HANDSHAKE_RELEASE_BOUND).await;
+    tokio::time::sleep(RELEASE_BOUND).await;
     assert!(outlived());
 }
 
@@ -903,7 +982,9 @@ async fn open_connection(
 
 async fn until_closed(connection: &mut DuplexStream) {
     let mut rest = [0u8; 64];
-    while !matches!(connection.read(&mut rest).bounded().await, Ok(0) | Err(_)) {}
+    async { while !matches!(connection.read(&mut rest).await, Ok(0) | Err(_)) {} }
+        .bounded()
+        .await;
 }
 
 #[tokio::test]
@@ -1000,7 +1081,7 @@ async fn the_stop_ends_with_the_last_state_or_at_its_bound() {
         matches!(stopped, Err(ServicerError::StopTimeout)),
         "{stopped:?}"
     );
-    assert!(started.elapsed() >= HANDSHAKE_RELEASE_BOUND);
+    assert!(started.elapsed() >= RELEASE_BOUND);
 }
 
 #[tokio::test]
@@ -1037,19 +1118,25 @@ async fn an_ended_incoming_stream_stops_the_servicer() {
     let ((), channel) = tokio::join!(accept, channel(address));
     // A graceful shutdown alone would wait for this watch without end.
     let mut client = HealthClient::new(channel);
-    let watch = client.watch(HealthCheckRequest::default()).bounded().await;
-    let mut watch = watch.expect("watch").into_inner();
-    let first = watch.message().bounded().await.expect("a status");
-    let first = first.expect("an open watch");
-    assert_eq!(first.status, ServingStatus::Serving as i32);
+    let mut watch = open_watch(&mut client).await;
 
+    let (logs, _subscriber) = thread_logs(tracing::Level::INFO);
     drop(incoming);
     let stopped = served.server.bounded().await.expect("the server's task");
     stopped.expect("a clean stop without a shutdown signal");
+    assert_eq!(logs.lines_containing("incoming stream ended").len(), 1);
     assert_eq!(served.state.strong_count(), 0);
     assert_eq!(cancelled.try_recv(), Ok(CancelReason::Shutdown));
     assert!(relay.load_for_test(None).is_none());
-    while let Ok(Some(_)) = watch.message().bounded().await {}
+    until_ended(&mut watch).await;
+
+    // With no connection to close, the server ends before it asks for the grace.
+    let sockets = Sockets::new();
+    let ended = stream::empty::<io::Result<DuplexStream>>();
+    let served = serve_on(sockets.servicer(), ended);
+    let stopped = served.server.bounded().await.expect("the server's task");
+    stopped.expect("a clean stop without a shutdown signal");
+    assert_eq!(logs.lines_containing("incoming stream ended").len(), 2);
 }
 
 /// The hook ends either once the connection is closed, which a stop that closed it only after the

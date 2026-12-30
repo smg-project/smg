@@ -422,10 +422,8 @@ Called from the router Deployment template.
 {{- else }}
 {{/* Use K8s service discovery to find other router pods by label.
      Each router pod is annotated with the mesh port so peers can connect.
-     This avoids the SocketAddr limitation that prevents DNS hostnames
-     in --mesh-peer-urls. The router selector names the release, as the
-     worker selector does, so another release's routers in the namespace
-     are not taken for peers. */}}
+     The router selector names the release, as the worker selector does, so
+     another release's routers in the namespace are not taken for peers. */}}
 - "--service-discovery"
 - "--selector"
 - "app.kubernetes.io/instance={{ .Release.Name }}"
@@ -1168,7 +1166,7 @@ succeeds. Renders nothing.
 {{- define "smg.validateGrandCentral" -}}
 {{- $claim := (.Values.grandCentral).specStoreClaim -}}
 {{- if not (or (kindIs "invalid" $claim) (and (kindIs "string" $claim) (eq $claim ""))) -}}
-{{- fail "grandCentral.specStoreClaim was removed: migrate the enforced base policy from the claim into grandCentral.spec (if the last stored write was an audit, rename reserved audit/ profiles and their shadow references first, since --spec-file rejects audit/ profiles) and leave grandCentral.specStoreClaim empty" -}}
+{{- fail "grandCentral.specStoreClaim was removed: migrate the enforced base policy from the claim into grandCentral.spec (where the controller and gateway images are 1.19 or later, write the binding key shadow as compare: an image tag kept by --reuse-values refuses it; if the last stored write was an audit, also rename reserved audit/ profiles and the references to them first, since --spec-file rejects audit/ profiles) and leave grandCentral.specStoreClaim empty" -}}
 {{- end -}}
 {{- end -}}
 

@@ -1,5 +1,5 @@
 # As spec.yaml, but the live profile lists no filter: it takes the
-# overloaded worker in its turn, as its shadow does.
+# overloaded worker in its turn, as its compare profile does.
 apiVersion: smg.policy/v1
 profiles:
   live:
@@ -9,4 +9,4 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: live
-    shadow: twin
+    compare: twin

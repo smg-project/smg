@@ -1,6 +1,9 @@
 //! Labels of a worker's spec, and the flat map an engine's answer becomes.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 pub use crate::inference_pool::{INFERENCE_POOL_DISCOVERY_PROVIDER, INFERENCE_POOL_LABEL};
 #[cfg(feature = "runtime")]
@@ -15,6 +18,11 @@ use crate::{
 /// health checker reads it to tell a worker that discovery registers again
 /// from one that nothing re-adds.
 pub const DISCOVERY_PROVIDER_LABEL: &str = "smg.ai/discovery-provider";
+
+/// Written by the gateway alone when discovered models replace declared ones (their shared
+/// provider, empty for none), and kept across rebuilds, mesh peers, and echoed `PUT`s. A client's
+/// value is never taken; a `PUT` omitting or changing the mark or models declares anew.
+pub const DECLARED_PROVIDER_LABEL: &str = "smg.ai/declared-provider";
 
 /// The label that carries an engine's vision-input capability, as its model
 /// info reports it. `"false"` on a multimodal architecture means the engine
@@ -105,6 +113,39 @@ pub const MM_PROCESSOR_LABEL: &str = "mm_processor";
 pub const MM_ITEM_HINTS_LABEL: &str = "mm_item_hints";
 /// `true` where the worker applies a reference's image detail (`MediaRef.detail`).
 pub const MM_ITEM_DETAIL_LABEL: &str = "mm_item_detail";
+
+/// Comma-separated: the URL schemes a worker fetches a media reference by.
+pub const MM_MEDIA_REF_SCHEMES_LABEL: &str = "mm_media_ref_schemes";
+
+/// The schemes a worker states under [`MM_MEDIA_REF_SCHEMES_LABEL`], in lower case.
+#[derive(Clone, Debug, Default)]
+pub struct MediaRefSchemes(BTreeSet<Box<str>>);
+
+impl MediaRefSchemes {
+    #[cfg(feature = "runtime")]
+    pub(crate) fn of(spec: &WorkerSpec) -> Self {
+        let listed = spec.labels.get(MM_MEDIA_REF_SCHEMES_LABEL);
+        let listed = listed.map_or("", String::as_str).to_ascii_lowercase();
+        let stated = listed.split(',').map(str::trim);
+        let stated = stated.filter(|scheme| !scheme.is_empty());
+        Self(stated.map(Box::from).collect())
+    }
+
+    /// Whether the worker states no scheme, and so takes every one.
+    pub fn refuses_none(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Asked in lower case.
+    pub fn takes(&self, scheme: &str) -> bool {
+        self.refuses_none() || self.0.contains(scheme)
+    }
+
+    /// In alphabetical order.
+    pub fn stated(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(AsRef::as_ref)
+    }
+}
 
 /// The [`MM_PROCESSOR_LABEL`] value of a worker that runs the gateway's own media pipeline in place
 /// of the engine's processor.
@@ -261,6 +302,9 @@ pub fn flat_labels<T: serde::Serialize>(value: &T) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "runtime")]
+    use std::{collections::BTreeSet, sync::Arc};
+
     use serde::Serialize;
 
     use super::flat_labels;
@@ -314,6 +358,39 @@ mod tests {
                 (processes, pipeline),
                 "{runtime:?} on {wire:?} under {says:?}"
             );
+        }
+    }
+
+    #[cfg(feature = "runtime")]
+    #[test]
+    fn a_worker_s_url_schemes_are_read_when_it_is_built() {
+        let rows = [
+            (None, &[][..]),
+            (Some(""), &[]),
+            (Some(" , ,"), &[]),
+            (Some("https"), &["https"]),
+            (Some(" HTTPS, ,File ,data"), &["https", "file", "data"]),
+        ];
+        for (says, stated) in rows {
+            let built = <BasicWorkerBuilder>::new("grpc://worker:9000");
+            let built = match says {
+                Some(says) => built.label("mm_media_ref_schemes", says),
+                None => built,
+            };
+            let worker = built.build();
+            let schemes = &worker.metadata().media_ref_schemes;
+            let read: BTreeSet<_> = schemes.stated().collect();
+            assert_eq!(read, stated.iter().copied().collect(), "{says:?}");
+            assert_eq!(schemes.refuses_none(), stated.is_empty(), "{says:?}");
+            for scheme in ["https", "file", "ftp", ""] {
+                let taken = stated.is_empty() || stated.contains(&scheme);
+                assert_eq!(schemes.takes(scheme), taken, "'{scheme}' under {says:?}");
+            }
+            let worker: Arc<dyn Worker> = Arc::new(worker);
+            let again = <BasicWorkerBuilder>::carrying(&worker).label("mm_media_ref_schemes", "s3");
+            let again = again.build();
+            let schemes = &again.metadata().media_ref_schemes;
+            assert!(schemes.takes("s3") && !schemes.takes("https"), "{says:?}");
         }
     }
 

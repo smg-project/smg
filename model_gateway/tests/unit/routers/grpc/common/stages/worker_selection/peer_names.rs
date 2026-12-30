@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     config::{PolicyConfig, RouterConfig},
-    policies::kv_index::event_monitor::KvEventMonitor,
+    kv_events::event_monitor::KvEventMonitor,
     routers::grpc::{
         backend_client::BasicWorkerBuilder,
         context::ExecutionPlanKind,

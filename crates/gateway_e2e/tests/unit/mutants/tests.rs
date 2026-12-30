@@ -66,7 +66,7 @@ profiles:
 bindings:
   - match: { model: '*' }
     profile: default
-    shadow: default
+    compare: default
 ";
     let remove_and_update = mutant(
         "
@@ -87,7 +87,7 @@ spec:
     assert_eq!(value["profiles"]["default"]["filter"], json!(["healthy"]));
     assert!(value["profiles"]["default"].get("score").is_none());
     assert_eq!(value["profiles"]["default"]["pick"], "round-robin");
-    assert!(value["bindings"][0].get("shadow").is_none());
+    assert!(value["bindings"][0].get("compare").is_none());
 
     let scalar_to_map = mutant(
         "
@@ -334,7 +334,7 @@ fn every_cell_mutant_changes_only_its_pinned_spec_paths() {
         (
             "canaries/canary-with-shadow",
             "drop-shadow",
-            &["bindings.0.shadow"],
+            &["bindings.0.compare"],
         ),
         (
             "canaries/header-values",

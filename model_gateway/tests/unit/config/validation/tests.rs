@@ -2104,7 +2104,7 @@ fn test_validate_cache_aware_pressure_knobs() {
                 overlap_decay,
                 selection_temperature,
                 cache_index: Default::default(),
-                cache_ttl_secs: 180,
+                cache_ttl_secs: None,
                 cache_boundaries: Vec::new(),
                 selection_policy: None,
                 selection_accounting_ttl_ms: 0,
@@ -2153,7 +2153,7 @@ fn non_finite_policy_thresholds_are_rejected() {
                 overlap_decay: 0.0,
                 selection_temperature: 0.0,
                 cache_index: Default::default(),
-                cache_ttl_secs: 180,
+                cache_ttl_secs: None,
                 cache_boundaries: Vec::new(),
                 selection_policy: None,
                 selection_accounting_ttl_ms: 0,
@@ -2283,7 +2283,7 @@ fn test_validate_cache_index_fields() {
                 overlap_decay: 0.0,
                 selection_temperature: 0.0,
                 cache_index,
-                cache_ttl_secs,
+                cache_ttl_secs: Some(cache_ttl_secs),
                 cache_boundaries: boundaries,
                 selection_policy: None,
                 selection_accounting_ttl_ms: 0,
@@ -2911,6 +2911,33 @@ fn a_missing_source_is_left_to_the_worker_fallback_in_grpc_mode() {
     let (value, reason) = refused_source(&http, "model_path");
     assert_eq!(value, missing);
     assert!(reason.contains("does not exist"), "{reason}");
+}
+
+/// Startup skips the source that this names, so it names none that could be loaded here.
+#[test]
+fn a_startup_source_is_left_to_the_workers_only_as_a_missing_local_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let present = tokenizer_dir(&dir);
+    let present = present.as_str();
+    for (tokenizer_path, model_path, left) in [
+        (None, Some(".models/llama"), Some(".models/llama")),
+        (Some("/no/such/tok"), Some(present), Some("/no/such/tok")),
+        (Some(present), Some("/no/such/model"), None),
+        (None, Some("some-org/some-model"), None),
+        (None, None, None),
+    ] {
+        let mut config = RouterConfig {
+            tokenizer_path: tokenizer_path.map(str::to_owned),
+            model_path: model_path.map(str::to_owned),
+            enable_igw: true,
+            ..Default::default()
+        };
+        assert!(ConfigValidator::validate(&config).is_ok());
+        assert_eq!(tokenizer_source_on_workers_alone(&config), left);
+        config.enable_igw = false;
+        assert_eq!(tokenizer_source_on_workers_alone(&config), None);
+        assert_eq!(ConfigValidator::validate(&config).is_ok(), left.is_none());
+    }
 }
 
 #[test]

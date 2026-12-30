@@ -238,7 +238,7 @@ async fn a_controllers_answer_takes_the_place_of_the_hosts_own_ticket() {
 async fn the_hosts_own_ticket_asks_again_and_takes_a_late_answer() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holding(true), 2, &peer);
+    let host = Host::of(kept_asks::holding_for(30_000), 2, &peer);
     let request = host.request();
     let busy = Answer::Busy(proto::Busy {
         retry_after_micros: 500_000,
@@ -246,14 +246,15 @@ async fn the_hosts_own_ticket_asks_again_and_takes_a_late_answer() {
     });
     let (sent, asked) = host.asked_beside(&mut peer, &request, busy, None).await;
     assert_eq!(sent.ticket, None);
+    let told = Instant::now();
     let own = kept_by(asked.place(&request));
+    let filed = Instant::now();
     assert_ne!(own.id & LeaseId::OWN, 0, "a number of the host's own");
-    let began = tokio::time::Instant::now();
-    assert_eq!(host.engine.turn(own).await, Turn::Now, "it asks again");
-    let (waited, longest) = (began.elapsed(), Duration::from_secs(1));
+    let (turned, retry) = (turned_at(&host, own).await, Duration::from_millis(500));
     assert!(
-        (WAIT..longest).contains(&waited),
-        "the retry time: {waited:?}"
+        (told + retry..=filed + retry + TICK).contains(&turned),
+        "the retry time: {:?}",
+        turned.saturating_duration_since(told)
     );
 
     let again = PlaceRequest {
@@ -269,10 +270,7 @@ async fn the_hosts_own_ticket_asks_again_and_takes_a_late_answer() {
     let sent = peer.requests.next().await.expect("the ask went out");
     assert_eq!(sent.ticket, None, "the host's own ticket crosses no wire");
     let stated = budget(&sent);
-    assert!(
-        stated > WAIT && stated <= longest,
-        "the ticket's: {stated:?}"
-    );
+    assert!(stated > WAIT && stated <= LEFT, "the ticket's: {stated:?}");
     tokio::time::advance(2 * WAIT).await;
     assert!(poll(ask.as_mut()).is_pending(), "behind its host's wait");
     let told = pick_of(&[host.rows[1]]);

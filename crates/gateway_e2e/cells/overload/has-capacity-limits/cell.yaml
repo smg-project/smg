@@ -1,0 +1,69 @@
+shows: Per-profile has-capacity.limits enforces load.running, request.prompt_tokens, request.max_output_tokens, and headroom_percent without an admission, diverting oversized requests to a worker with room, refusing when every worker reaches the ceiling with has-capacity.refusal, and accepting small requests again immediately with no hysteresis.
+
+not_under:
+  - file: not-under-no-limits.yaml
+    why: Without has-capacity.limits, worker a has zero waiting requests and serves every request instead of diverting or refusing with 529.
+
+workers:
+  - name: a
+  - name: b
+
+script:
+  # a carries 500 of ceiling 900 (1000 with 10% headroom) and queue 0;
+  # b carries 100 of ceiling 900 and queue 3.
+  - state_load: { worker: a, load: { num_running_reqs: 5, num_waiting_reqs: 0 } }
+  - state_load: { worker: b, load: { num_running_reqs: 1, num_waiting_reqs: 3 } }
+  - until:
+      report_read: { worker: a, running: 5, waiting: 0 }
+  - until:
+      report_read: { worker: b, running: 1, waiting: 3 }
+  - send:
+      as: short
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+  # 500 + 450 + 4 >= 900 on a, while 100 + 450 + 4 < 900 on b.
+  - send: { as: long-prompt, prompt_tokens: 450 }
+  # 500 + ~1 + 450 >= 900 on a, while 100 + ~1 + 450 < 900 on b.
+  - send:
+      as: long-answer
+      body: { model: mock-model, max_tokens: 450, messages: [{ role: user, content: hello }] }
+  # 100 + 900 + 4 >= 900 on b too: every worker at/over ceiling -> 529 refusal.
+  - send: { as: too-big, prompt_tokens: 900 }
+  # Stateless: next small request goes right back to a.
+  - send:
+      as: short-after
+      body: { model: mock-model, max_tokens: 10, messages: [{ role: user, content: hello }] }
+
+expect:
+  - answers:
+      of: short
+      status: 200
+      worker: { a: 1 }
+  - answers:
+      of: long-prompt
+      status: 200
+      worker: { b: 1 }
+  - answers:
+      of: long-answer
+      status: 200
+      worker: { b: 1 }
+  - answers:
+      of: too-big
+      status: 529
+      code: worker_overload_protection_shed
+      headers:
+        x-busy: profile-limits
+        x-smg-error-code: worker_overload_protection_shed
+        retry-after: "1"
+  - answers:
+      of: short-after
+      status: 200
+      worker: { a: 1 }
+  - received: { a: 2, b: 2 }
+  - metric:
+      name: smg_worker_overload_shed_total
+      labels: { stage: selection }
+      is: 1
+  - metric:
+      name: smg_router_request_body_path_total
+      labels: { path: buffered }
+      is: 5

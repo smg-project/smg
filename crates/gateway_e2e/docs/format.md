@@ -16,7 +16,7 @@ The [README](../README.md) shows a whole cell, and how to write and run one.
 | `workers[].tokenizer` | `local` or `remote`, on `grpc` workers: unwritten (`local`), the harness passes the fixture directory to both worker and gateway; `remote` omits `--tokenizer-path` on the gateway, keeps the fixture on the worker for local tokenization while advertising an absent path in `GetModelInfo`, and serves the fixture archive on `GetTokenizer`. Refused on `--grpc-wire trtllm`. |
 | `workers[].role` | `single`, `prefill`, `decode` or `encode`: the part of a request the worker serves. Unwritten, `single`. A cell with `prefill` and `decode` workers starts each mock worker with `--worker-type` (and a bootstrap port on `prefill`) and starts the gateway with `--pd-disaggregation`, `--prefill` and `--decode`; adding `encode` workers (over `wire: grpc`, with bootstrap ports) starts the gateway with `--epd-disaggregation`, `--encode`, `--prefill` and `--decode`, and `received` reads their `encodes` count. Under `controller`, the harness instead writes `worker_type` and `bootstrap_port` into `workers.json` and starts `smg-grand-central` with `--pd-disaggregation` or `--epd-disaggregation`. Mixing `single` with disaggregated roles, HTTP `encode` workers, and missing starting roles are refused. |
 | `workers[].ranks` | The worker's data-parallel ranks, 2 and up. Not supported yet. |
-| `workers[].provider` | `openai`: the worker is registered as an external provider. Not supported yet. |
+| `workers[].provider` | `openai`: the harness registers the worker as an external provider's, under the model that its `--model` argument names (`mock-model` with none). It needs `joins: later` and, for the gateway to pick a router by the request's model, `--enable-igw` in `gateway.args`. With `wire: grpc`, a `role` or `controller` it is not supported yet. |
 | `workers[].joins` | `at-start` or `later`: `later` starts and registers the worker at a `join` step. Unwritten, `at-start`. |
 | `controller.replicas` | The names of the controller's replicas, the first one leading at the start. One replica runs: the leader, a process of its own. A second is not supported yet. No worker bears a replica's name: a step that names a process reaches the replica of that name. See [the controller bed](deployment.md). |
 | `controller.copies` | `false`: the standbys copy nothing of the leader. Unwritten, they do. Not supported yet. |
@@ -216,6 +216,7 @@ Nor are `under`, the cases that read the entry, and `why`, written beside the ke
 | `status` | One status for every answer, or a map of a status to a count: `{ 200: 5, 429: 3 }`. A status the map leaves out is carried by no answer. Required. |
 | `code` | The code in the body of every answer: `error.code`. |
 | `param` | The parameter in the body of every answer: `error.param`. Refused as `null`. |
+| `message` | The message in the body of every answer: `error.message`. Refused as `null`. |
 | `headers` | A header of every answer: its value in quotes, or a map of `present`, `min` and `max`. |
 | `worker` | How many of the answers each worker served, by the worker's name. |
 | `one_worker` | `true`: one worker served every answer. |

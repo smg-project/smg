@@ -145,7 +145,7 @@ impl fmt::Display for InTheWay {
             Self::Scorer(name) => write!(f, "the scorer `{name}`"),
             Self::Picker(name) => write!(f, "the picker `{name}`"),
             Self::Sessions => f.write_str("the binding's sessions rule"),
-            Self::Shadow => f.write_str("the binding's shadow"),
+            Self::Shadow => f.write_str("the binding's compare profile"),
             Self::RequestMatch => f.write_str("the binding's match on a fact of the request"),
             Self::Canary => f.write_str("the binding's canary"),
             Self::Labels => f.write_str("the binding's match on labels"),
@@ -754,9 +754,22 @@ impl Engine {
 
     fn asks_the_profile_and_its_match(&self, place: Named<'_>) -> bool {
         let binding = place.binding;
+        #[cfg(feature = "in-process")]
+        let admitted = self.admitted_at(place.at) && !self.drawn_by_reports_at(place.at);
+        #[cfg(not(feature = "in-process"))]
+        let admitted = false;
         binding.plan == Plan::Single
             && binding.sessions.is_none()
-            && !self.asks_more_of_a_keyless_request(place)
+            && !self.asks_more_beside_an_admission(place)
+            && !admitted
+    }
+
+    /// The draw itself asks whether a report puts a worker over a limit. An engine that ends no
+    /// send under its load limits draws at each of its places.
+    #[cfg(feature = "in-process")]
+    fn drawn_by_reports_at(&self, at: u32) -> bool {
+        let admitted = self.admitted.as_ref();
+        !self.ends_sends() && admitted.is_some_and(|admitted| admitted.reads_reports_alone_at(at))
     }
 
     fn asks_the_profile_and_its_charge(&self, place: Named<'_>) -> bool {

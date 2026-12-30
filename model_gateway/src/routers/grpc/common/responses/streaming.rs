@@ -317,7 +317,7 @@ struct ReasoningStreamItem {
 
 /// Serde's invalid-type and unknown-variant texts quote the offending value, which may be model
 /// output, so the text itself is never logged.
-fn serde_error_kind(error: &serde_json::Error) -> &'static str {
+pub(super) fn serde_error_kind(error: &serde_json::Error) -> &'static str {
     let text = error.to_string();
     if text.starts_with("missing field") {
         "missing field"

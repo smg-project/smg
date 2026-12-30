@@ -444,7 +444,7 @@ fn a_kept_canary_decisions_record_names_the_canary_profile_and_its_stages() {
 
 #[test]
 fn a_shadow_beside_a_canary_is_asked_for_the_requests_the_canary_leaves() {
-    let mut document = document(50, r#", "shadow": "twin""#);
+    let mut document = document(50, r#", "compare": "twin""#);
     let twin = document.profiles["next"].clone();
     document.profiles.insert("twin".into(), twin);
     document.explain.sample = 1;
@@ -498,10 +498,10 @@ fn a_bindings_needs_hold_its_own_its_shadows_and_its_canarys() {
         document.profiles.extend(preset(name).profiles);
     }
     let binding = &mut document.bindings[0];
-    binding.shadow = serde_json::from_value(serde_json::json!("least_load")).ok();
+    binding.compare = serde_json::from_value(serde_json::json!("least_load")).ok();
     let share = serde_json::json!({ "profile": "bucket", "percent": 5 });
     binding.canary = serde_json::from_value(share).ok();
-    assert!(binding.shadow.is_some() && binding.canary.is_some());
+    assert!(binding.compare.is_some() && binding.canary.is_some());
     document.generation = 1;
     let spec = AppliedSpec::validate(&document).expect("the document validates");
     let engine = spec.engine();
@@ -727,7 +727,7 @@ fn a_canary_by_a_header_reads_the_requests_headers() {
 
 #[test]
 fn a_shadow_beside_a_canary_by_tenants_sees_the_other_tenants() {
-    let mut document = document_by(r#""tenants": ["gold"]"#, r#", "shadow": "twin""#);
+    let mut document = document_by(r#""tenants": ["gold"]"#, r#", "compare": "twin""#);
     let twin = document.profiles["next"].clone();
     document.profiles.insert("twin".into(), twin);
     let engine = InProcess::new(stating_tenants(&document));

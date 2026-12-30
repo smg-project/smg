@@ -200,7 +200,7 @@ Its `share` counts for a limit too: it is the part of each budget that one gatew
 - A request takes one request from the budget, and the tokens of its body as the gateway counts them: an estimate on HTTP, the exact count on gRPC.
 - An `x-smg-routing-tokens` header sets no charge: a limit of tokens reads the body's own size, never that header's ids.
 - A request with no token count is charged one request, and no token the first time a worker is sought for it.
-- These charge nothing more: the gateway's own retry, the turn of a request that waited, the decode side of a [prefill-decode pair](policy-spec.md#prefill-and-decode), and a [shadow profile](policy-spec.md#a-shadow-profile)'s decision.
+- These charge nothing more: the gateway's own retry, the turn of a request that waited, the decode side of a [prefill-decode pair](policy-spec.md#prefill-and-decode), and a [compare profile](policy-spec.md#a-compare-profile)'s decision.
 - A request that an enforced limit refuses charges no limit.
 - A request that is refused later, by the hold or a profile, keeps its charge.
 - Requests with no tenant share one fallback budget of the limit's default amounts; named tenant overrides never apply to it.
@@ -216,7 +216,9 @@ A prefill-decode pair is corrected at its decode's end, and so is an encode requ
 [The rate limit's design](rate-limit.md#build-order) lists what is built and what is not.
 
 Some requests are never given tokens back by that correction, and still pay what they used beyond their stated size.
-A request that the gateway retried is one, and a request that waited in the hold across a change of the spec is another.
+A request that the gateway retried is one.
+A request that waited in the hold across a change of the spec is another, on a limit that the change added or replaced.
+So is such a request where a part of its prompt was charged as cached, or where it was put out and queued again.
 [The design's counter](rate-limit.md#the-counter) names each.
 
 ## A budget for one kind of token
@@ -360,6 +362,9 @@ A gateway still decides some requests itself, for example when the controller an
 It counts those requests itself, by `share`: under `auto` it divides by the controller's count of gateways.
 A request of a band that an admission holds waits at its gateway instead: the gateway waits for the controller's answer still due, or asks it again.
 The last table of this page says what a change of the controller's leader does.
+
+The controller is not asked about a request for [a model that an external provider serves](rate-limit.md#a-model-that-an-external-provider-serves).
+Each gateway counts those itself, by `share`, beside what the controller counts.
 
 At the worst a tenant spends, in one minute, the controller's full bucket and its refill, and as much again at the gateways together.
 Without `burst_s` that is four budgets, or five if a new leader missed a burst.

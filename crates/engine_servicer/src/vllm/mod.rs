@@ -14,8 +14,12 @@ mod service;
 #[cfg(test)]
 #[path = "../../tests/unit/vllm/tests.rs"]
 mod tests;
+mod trace;
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
 use engine::connect_engine;
 use engine_zmq_adapter::{
@@ -33,11 +37,13 @@ pub use media::{
 use service::VllmEngineService;
 use smg_grpc_client::vllm_proto::vllm_engine_server::VllmEngineServer;
 use tonic::service::Routes;
+use trace::Trace;
 
 use crate::{
     engine_link::{EngineLink, TokenizerSlot},
     kv_events::{record_with_queue, EndpointLocality, RankLoads, Sample},
     metrics::{Identity, ServicerMetrics},
+    realtime::{RealtimeAccountingSnapshot, RealtimeDriver, RealtimeMount},
     servicer::{self, Shared, WireState},
     ServicerConfig, ServicerError,
 };
@@ -108,6 +114,7 @@ pub struct VllmModelInfo {
     pub constrained_decoding_start: String,
     pub structural_tag_vocabulary: String,
     pub log_stats: Option<bool>,
+    pub otlp_traces_endpoint: Option<String>,
 }
 
 pub(super) fn structured_outputs_support(model: &VllmModelInfo) -> StructuredOutputsSupport {
@@ -203,9 +210,14 @@ impl RankLoads for State {
     fn rank_count(&self) -> usize {
         self.shared.rank_count(self.model.data_parallel_size)
     }
+
+    fn realtime_load(&self) -> Option<RealtimeAccountingSnapshot> {
+        self.shared.realtime_load()
+    }
 }
 
 pub(super) struct State {
+    trace: OnceLock<Trace>,
     pub(super) model: VllmModelInfo,
     pub(super) shared: Shared,
     pub(super) tokenizer: TokenizerSlot,
@@ -237,7 +249,7 @@ pub struct VllmServicerServer {
 impl VllmServicerServer {
     /// Validate, bind, and serve on a dedicated runtime thread.
     pub fn start(config: VllmServicerConfig) -> Result<Self, ServicerError> {
-        Self::start_inner(config, None)
+        Self::start_inner(config, None, None)
     }
 
     /// [`Self::start`] with a tokenizer the caller already loaded, used instead of loading one from
@@ -246,12 +258,22 @@ impl VllmServicerServer {
         config: VllmServicerConfig,
         tokenizer: Arc<dyn Tokenizer>,
     ) -> Result<Self, ServicerError> {
-        Self::start_inner(config, Some(tokenizer))
+        Self::start_inner(config, Some(tokenizer), None)
+    }
+
+    /// [`Self::start`] with a native [`RealtimeMount`] attached to `RealtimeService`.
+    pub fn start_with_realtime(
+        config: VllmServicerConfig,
+        tokenizer: Option<Arc<dyn Tokenizer>>,
+        realtime: RealtimeMount,
+    ) -> Result<Self, ServicerError> {
+        Self::start_inner(config, tokenizer, Some(realtime))
     }
 
     fn build_parts(
         config: VllmServicerConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
+        realtime: Option<RealtimeMount>,
     ) -> Result<(Arc<State>, Routes, ServicerConfig), ServicerError> {
         config.servicer.validate()?;
         if config.model.model_path.trim().is_empty() {
@@ -278,10 +300,12 @@ impl VllmServicerServer {
                 processes_media: true,
                 // `--disable-log-stats` sends no scheduler stats: no family that would read zero.
                 reports_cache_hits: config.model.log_stats != Some(false),
+                serves_realtime: realtime.is_some(),
             },
             config.servicer.metrics_bind_address.is_some(),
         )?;
         let state = Arc::new(State {
+            trace: OnceLock::new(),
             model: config.model,
             shared: Shared::new(
                 kv_relay,
@@ -295,23 +319,29 @@ impl VllmServicerServer {
         if let Some(tokenizer) = tokenizer {
             let _ = state.tokenizer.set(Some(tokenizer));
         }
-        let routes = Routes::new(
-            VllmEngineServer::new(VllmEngineService {
-                state: Arc::clone(&state),
-            })
-            .max_decoding_message_size(usize::MAX)
-            .max_encoding_message_size(usize::MAX),
-        )
-        .add_service(crate::realtime::unsupported_server("vllm", "vLLM"));
+        let realtime_driver = RealtimeDriver::for_state(&state, realtime)?;
+        let routes = crate::realtime::add_to_routes(
+            Routes::new(
+                VllmEngineServer::new(VllmEngineService {
+                    state: Arc::clone(&state),
+                })
+                .max_decoding_message_size(usize::MAX)
+                .max_encoding_message_size(usize::MAX),
+            ),
+            "vllm",
+            "vLLM",
+            realtime_driver,
+        );
         Ok((state, routes, config.servicer))
     }
 
     fn start_inner(
         mut config: VllmServicerConfig,
         tokenizer: Option<Arc<dyn Tokenizer>>,
+        realtime: Option<RealtimeMount>,
     ) -> Result<Self, ServicerError> {
         let parallel_config = std::mem::take(&mut config.parallel_config);
-        let (state, routes, servicer) = Self::build_parts(config, tokenizer)?;
+        let (state, routes, servicer) = Self::build_parts(config, tokenizer, realtime)?;
         let connect_state = Arc::clone(&state);
         let stats_state = Arc::clone(&state);
         let server = servicer::Server::start(
@@ -321,14 +351,19 @@ impl VllmServicerServer {
             "vLLM",
             &state,
             routes,
-            move |mut inputs| {
+            move |mut inputs| async move {
+                if let Some(endpoint) = &connect_state.model.otlp_traces_endpoint {
+                    if let Err(error) = Trace::init(endpoint, &connect_state.trace) {
+                        tracing::warn!(%error, "vLLM trace initialization failed, continuing without request tracing");
+                    }
+                }
                 inputs.parallel_config = parallel_config;
                 #[expect(
                     clippy::disallowed_methods,
                     reason = "the stats log is fire-and-forget; the runtime drop ends it"
                 )]
                 let _stats = tokio::spawn(info::log_engine_stats(stats_state));
-                connect_engine(connect_state, inputs)
+                connect_engine(connect_state, inputs).await;
             },
         )?;
         Ok(Self { server, state })
@@ -387,9 +422,22 @@ impl VllmServicerServer {
         self.state.shared.registry.active()
     }
 
+    /// Lock-free realtime session accounting when started via [`Self::start_with_realtime`].
+    pub fn realtime_accounting(&self) -> Option<RealtimeAccountingSnapshot> {
+        self.state.shared.realtime_load()
+    }
+
     /// Signal shutdown and wait up to `timeout` for the server thread; in-flight streams are
     /// cancelled with it (which aborts their engine requests).
-    pub fn stop(&self, timeout: Duration) -> Result<(), ServicerError> {
+    pub fn stop(&self, mut timeout: Duration) -> Result<(), ServicerError> {
+        if let Some(trace) = self.state.trace.get() {
+            // The launcher drains before stop. Keep the runtime alive for the final batch.
+            let started = Instant::now();
+            self.set_serving(false);
+            self.state.shared.registry.cancel_all()?;
+            trace.shutdown(timeout / 2);
+            timeout = timeout.saturating_sub(started.elapsed());
+        }
         self.server.stop(&self.state.shared, timeout)
     }
 }

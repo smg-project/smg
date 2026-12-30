@@ -346,7 +346,7 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ) -> std::result::Result<tonic::Response<tokenspeed_encoder::EncodeResponse>, tonic::Status>
         {
             if self.fails {
-                return Err(tonic::Status::internal("the encoder failed"));
+                return Err(tonic::Status::internal("bad value: my private prompt"));
             }
             Ok(tonic::Response::new(tokenspeed_encoder::EncodeResponse {
                 accepted: false,
@@ -409,8 +409,13 @@ async fn a_failed_encode_send_names_its_worker_masked() {
     }
     let unmasked: Vec<_> = failures
         .iter()
-        .filter(|(_, port, text)| {
-            text.contains("s3cret") || !text.contains(&format!("http://***@127.0.0.1:{port}"))
+        .filter(|(_, port, failure)| {
+            let logged = failure.logged();
+            logged.contains("my private prompt")
+                || [failure.to_string(), logged].iter().any(|text| {
+                    text.contains("s3cret")
+                        || !text.contains(&format!("http://***@127.0.0.1:{port}"))
+                })
         })
         .collect();
     assert!(
@@ -457,7 +462,8 @@ async fn an_encode_call_sends_the_workers_api_key() {
     let refusal = grpc_encode_item()
         .dispatch(&ambiguous, EncodeTarget::Grpc, 42, CountAtSend::default())
         .await
-        .expect_err("the key needs an explicit grpc:// URL");
+        .expect_err("the key needs an explicit grpc:// URL")
+        .to_string();
     assert!(refusal.contains("explicit grpc:// URL"), "{refusal}");
     assert_eq!(encoder.key_refusals(), 0);
     let message = credential_refusal(tonic::Code::Unauthenticated).expect("redacted refusal");
@@ -496,7 +502,7 @@ async fn an_encode_call_sends_the_workers_api_key() {
             assert_eq!(encoder.key_refusals(), before);
         } else {
             assert_eq!(encoder.key_refusals(), before + 1);
-            let error = sent.expect_err("the encoder refused the call");
+            let error = sent.expect_err("the encoder refused the call").to_string();
             assert_eq!(error, format!("encode RPC to {url} failed: {message}"));
         }
     }
@@ -545,7 +551,10 @@ async fn a_queued_encode_rechecks_its_own_pool_before_sending() {
         if revoke {
             assert!(futures::poll!(&mut send).is_pending());
             registry.replace(HashMap::new());
-            let error = send.await.expect_err("the queued encode was sent");
+            let error = send
+                .await
+                .expect_err("the queued encode was sent")
+                .to_string();
             assert!(error.contains(STALE_POOL_TLS_POLICY), "{error}");
         } else {
             send.await.expect("this pool allows plaintext");
@@ -579,7 +588,8 @@ async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
     let sent = grpc_encode_item()
         .dispatch(&worker, EncodeTarget::Grpc, 42, CountAtSend::default())
         .await;
-    assert_eq!(sent, Err(STALE_POOL_TLS_POLICY.to_string()));
+    let refused = sent.map_err(|failure| failure.to_string());
+    assert_eq!(refused, Err(STALE_POOL_TLS_POLICY.to_string()));
     engine.abort();
 }
 
@@ -1902,18 +1912,23 @@ async fn tokenspeed_grpc_encode_dispatch_counts_sent_rpcs_and_skips_pre_send_ref
         .dispatch(&ranked, EncodeTarget::Grpc, 45, CountAtSend::default())
         .await
         .expect_err("post-send encoder rejection");
-    assert!(declined.contains("did not accept"), "{declined}");
+    assert!(
+        declined.to_string().contains("did not accept"),
+        "{declined}"
+    );
     assert_eq!(
         grpc_encode_item()
             .dispatch(&stale_tls, EncodeTarget::Grpc, 43, CountAtSend::default())
             .await
-            .expect_err("stale TLS refused"),
+            .expect_err("stale TLS refused")
+            .to_string(),
         STALE_POOL_TLS_POLICY
     );
     assert!(grpc_encode_item()
         .dispatch(&bad_dial, EncodeTarget::Grpc, 44, CountAtSend::default())
         .await
         .expect_err("ambiguous http:// key refused")
+        .to_string()
         .contains("explicit grpc:// URL"));
 
     let rendered = handle.render();

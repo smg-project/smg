@@ -1,0 +1,24 @@
+shows: A live edit of a shadow is refused, and the gateway goes on copying under the spec it started with. An edit of what no copy is placed by, as a tenant or another binding with its profile, is taken.
+
+workers:
+  - name: live
+    args: [--context-length, "65536"]
+  - name: trial
+    args: [--context-length, "32768"]
+
+script:
+  - send: { as: before, count: 2 }
+  - spec: { file: swapped.yaml, refused: true }
+  - spec: { file: without.yaml, refused: true }
+  - send: { as: after, count: 2 }
+  - spec: { file: beside.yaml }
+  - send: { as: edited, count: 2 }
+  - until:
+      metric: { name: smg_worker_requests_total, labels: { worker: "${trial}" }, is: 6 }
+
+expect:
+  - answers: { of: before, status: 200, worker: { live: 2 } }
+  - answers: { of: after, status: 200, worker: { live: 2 } }
+  - answers: { of: edited, status: 200, worker: { live: 2 } }
+  - received: { live: 6, trial: 6 }
+  - metric: { name: smg_policy_spec_apply_total, labels: { result: rejected }, is: 2 }

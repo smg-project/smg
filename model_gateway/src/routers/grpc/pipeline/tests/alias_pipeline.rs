@@ -6,9 +6,8 @@ use serde_json::json;
 use smg_worker::identity::basic::{ConnectionMode, RuntimeType, WorkerType};
 
 use super::*;
-use crate::{
-    config::types::PolicyConfig,
-    routers::grpc::{backend_client::BasicWorkerBuilder, regular::symphony::template::Templates},
+use crate::routers::grpc::{
+    backend_client::BasicWorkerBuilder, regular::symphony::template::Templates,
 };
 
 const CANONICAL_MODEL: &str = "canonical-model";
@@ -47,7 +46,7 @@ async fn pd_generate_alias_is_canonical_before_preparation() {
         .await
         .unwrap();
 
-    let policy_registry = Arc::new(PolicyRegistry::new(PolicyConfig::RoundRobin));
+    let policy_registry = placing_by("round_robin");
     let deps = PipelineDeps::new(
         worker_registry.clone(),
         policy_registry,

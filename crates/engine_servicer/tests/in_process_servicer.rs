@@ -4,7 +4,7 @@
 )]
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -21,6 +21,7 @@ use engine_servicer::{
     VllmModelInfo, VllmServicerConfig, ZmqFrameTransport,
 };
 use engine_zmq_client::{
+    codec::OpaqueValue,
     mock_engine::{connect_to_frontend, default_ready_response},
     protocol::handshake::EngineCoreReadyResponse,
     EngineId,
@@ -526,6 +527,10 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
     let mut relay_cfg = RelayConfig::for_publisher(&kv_endpoint, None, "kv", 1);
     relay_cfg.history_batches = 64;
     relay_cfg.history_bytes = 1024 * 1024;
+    relay_cfg.heartbeat_interval = Duration::from_secs(5);
+    relay_cfg.heartbeat_backoff = Duration::from_secs(10);
+    let refresh_deadline = Duration::from_millis(500);
+    assert!(refresh_deadline < relay_cfg.heartbeat_interval);
     let relay = KvEventRelay::with_live_channel_capacity(relay_cfg, 2);
     assert!(relay.set_load_source(Arc::clone(&loads) as Arc<dyn LoadSource>));
     relay.start();
@@ -598,24 +603,60 @@ async fn kv_event_relay_with_low_live_channel_refills_slow_subscriber_over_zmq()
     assert_eq!(relay.counts().relayed, 9);
     assert!(loads.progress.load(Ordering::Relaxed) >= 9);
 
-    let seqs = timed("read refilled burst", async {
-        let mut seqs = Vec::new();
+    let (seqs, seq8_stamped) = timed("read refilled burst", async {
+        const MAX_LOAD_ONLY_SKIPPED: usize = 64;
+        let mut seqs = Vec::with_capacity(8);
+        let mut load_only_skipped = 0usize;
+        let mut seq8_stamped = false;
         while seqs.len() < 8 {
             let batch = stream.message().await.expect("ok").expect("burst batch");
-            if batch.load.as_ref().is_some_and(|load| load.load_only) {
-                continue;
+            if let Some(load) = &batch.load {
+                assert_eq!(load.running_requests, 5);
+                if load.load_only {
+                    assert!(!batch.replayed);
+                    load_only_skipped += 1;
+                    assert!(
+                        load_only_skipped <= MAX_LOAD_ONLY_SKIPPED,
+                        "too many load_only frames while draining refilled burst"
+                    );
+                    continue;
+                }
+                if batch.sequence_number == 8 {
+                    seq8_stamped = true;
+                }
             }
             assert!(
                 !batch.replayed,
                 "a lag refill carries no mark: its age is the subscriber's own delay"
             );
-            assert_eq!(batch.load.expect("burst load").running_requests, 5);
+            assert_eq!(batch.events.len(), 1, "expected 1 event in {batch:?}");
+            let Some(common::kv_cache_event::Data::Stored(stored)) = &batch.events[0].data else {
+                panic!("expected Stored event, got {:?}", batch.events[0].data);
+            };
+            let hashes: Vec<i64> = stored.blocks.iter().map(|b| b.block_hash).collect();
+            assert_eq!(
+                hashes,
+                vec![i64::try_from(batch.sequence_number + 1).expect("hash fits i64")]
+            );
             seqs.push(batch.sequence_number);
         }
-        seqs
+        (seqs, seq8_stamped)
     })
     .await;
     assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
+    if !seq8_stamped {
+        let refresh = tokio::time::timeout(refresh_deadline, stream.message())
+            .await
+            .expect("trailing refresh arrived before heartbeat interval")
+            .expect("ok")
+            .expect("trailing refresh batch");
+        assert_eq!(refresh.sequence_number, 8);
+        assert!(refresh.events.is_empty());
+        assert!(!refresh.replayed);
+        let load = refresh.load.expect("trailing refresh load");
+        assert!(load.load_only);
+        assert_eq!(load.running_requests, 5);
+    }
     assert!(
         relay.counts().subscribers_lagged >= 1,
         "expected lag refill with live_channel_capacity=2, counts={:?}",
@@ -803,6 +844,15 @@ async fn kv_event_relay_with_in_process_transport_streams_over_duplex_on_paused_
 async fn in_process_servicer_serves_a_supplied_relay_of_two_ranks_over_duplex() {
     let dir = tempfile::tempdir().expect("tempdir");
     let ipc = |name: &str| format!("ipc://{}", dir.path().join(name).display());
+    let parallel_config: BTreeMap<String, OpaqueValue> = BTreeMap::from([
+        ("data_parallel_size".into(), 2.into()),
+        ("tensor_parallel_size".into(), 4.into()),
+        ("data_parallel_master_ip".into(), "127.0.0.1".into()),
+        (
+            "_data_parallel_master_port_list".into(),
+            [31001, 31002].into_iter().collect(),
+        ),
+    ]);
     let config = VllmServicerConfig {
         servicer: ServicerConfig {
             engine_count: 2,
@@ -814,7 +864,7 @@ async fn in_process_servicer_serves_a_supplied_relay_of_two_ranks_over_duplex() 
             data_parallel_size: 2,
             ..Default::default()
         },
-        parallel_config: Default::default(),
+        parallel_config: parallel_config.clone(),
         media_processor: None,
     };
     let sources = (0..2).map(|rank| RankSource {
@@ -848,7 +898,10 @@ async fn in_process_servicer_serves_a_supplied_relay_of_two_ranks_over_duplex() 
         connect_to_frontend(&handshake, EngineId::from_engine_index(rank), ready)
     });
     let engines = timed("handshakes", try_join_all(engines)).await;
-    let _engines = engines.expect("handshakes");
+    let engines = engines.expect("handshakes");
+    for engine in &engines {
+        assert_eq!(engine.init.parallel_config, parallel_config);
+    }
     timed("engine ready", async {
         while !handle.engine_ready() {
             tokio::task::yield_now().await;
@@ -863,13 +916,17 @@ async fn in_process_servicer_serves_a_supplied_relay_of_two_ranks_over_duplex() 
     let mut stream = timed("subscribe", client.subscribe_kv_events_with_load_records(0))
         .await
         .expect("subscribe");
-    let mut ranks = BTreeSet::new();
-    while ranks.len() < 2 {
-        let batch = timed("heartbeat", stream.message()).await;
-        let batch = batch.expect("ok batch").expect("heartbeat");
-        assert!(batch.load.expect("load record").load_only);
-        ranks.insert(batch.dp_rank);
-    }
+    let ranks = timed("a heartbeat of each rank", async {
+        let mut ranks = BTreeSet::new();
+        while ranks.len() < 2 {
+            let batch = stream.message().await.expect("ok batch");
+            let batch = batch.expect("heartbeat");
+            assert!(batch.load.expect("load record").load_only);
+            ranks.insert(batch.dp_rank);
+        }
+        ranks
+    })
+    .await;
     assert_eq!(ranks, BTreeSet::from([Some(0), Some(1)]));
 
     drop((stream, client));

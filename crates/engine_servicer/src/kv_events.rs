@@ -11,7 +11,7 @@ use std::{
     collections::{hash_map::RandomState, BTreeMap, BTreeSet, VecDeque},
     future::{poll_fn, Future},
     ops::{Deref, DerefMut, RangeInclusive},
-    pin::pin,
+    pin::{pin, Pin},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock, PoisonError, Weak,
@@ -21,7 +21,7 @@ use std::{
 };
 
 use engine_zmq_adapter::ZmqEngineClient;
-use engine_zmq_client::codec::TrailingTolerant;
+use engine_zmq_client::{codec::TrailingTolerant, LoadSignal};
 use futures::stream;
 use parking_lot::MutexGuard;
 use smg_grpc_client::common_proto::{self as common};
@@ -127,6 +127,8 @@ const SUMMARY_EVERY_BATCHES: u64 = 500;
 pub(crate) const DEFAULT_LOAD_TICK: Duration = Duration::from_millis(100);
 pub(crate) const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const DEFAULT_HEARTBEAT_BACKOFF: Duration = Duration::from_secs(5);
+const STAMP_CHANGE_FLOOR: Duration = Duration::from_millis(10);
+const STAMP_MAX_GAP: Duration = Duration::from_millis(20);
 /// The replay socket's end marker, eight 0xff bytes on both wires.
 const END_SEQUENCE: [u8; 8] = [0xff; 8];
 
@@ -617,6 +619,11 @@ mod load_source {
             None
         }
 
+        /// Bumped at every write that may move a record.
+        fn load_signal(&self) -> Option<LoadSignal> {
+            None
+        }
+
         /// Called only for a batch read live off a publisher socket, never for a replayed batch, a
         /// snapshot chunk or a `load_only` batch.
         fn note_engine_progress(&self) {}
@@ -738,6 +745,12 @@ pub(crate) trait RankLoads: Send + Sync {
             }
         }
     }
+
+    /// Worker-wide realtime session accounting, when a realtime backend is mounted; `None` on
+    /// unary-only servicers so `EngineLoad.values` remains empty.
+    fn realtime_load(&self) -> Option<crate::realtime::RealtimeAccountingSnapshot> {
+        None
+    }
 }
 
 /// Sets `waiting_uncached_tokens` from `queued`, the queued token-work each wire puts on its
@@ -761,9 +774,9 @@ pub(crate) fn add_queue_age(batch: &mut common::KvEventBatch, at: Option<tokio::
     }
 }
 
-/// Returns `Poll::Pending` once so tonic flushes the previous load-bearing frame before polling
-/// and stamping the next queued batch under HTTP/2 backpressure. Production servicers always
-/// install `LoadFromState`, so replay and snapshot bursts flush per batch rather than coalescing
+/// Returns `Poll::Pending` once so tonic flushes buffered bytes before polling or sampling the
+/// next load under HTTP/2 backpressure. Load-bearing batches flush after themselves and flush
+/// any buffered unstamped bytes before sampling, while consecutive unstamped batches coalesce
 /// up to tonic's 32 KiB threshold.
 pub(crate) async fn yield_for_flush() {
     let mut yielded = false;
@@ -810,6 +823,9 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
             Some(0)
         };
         record.dp_rank_mask = state.rank_mask();
+        if let Some(realtime) = state.realtime_load() {
+            crate::realtime::append_load_values(&mut record.values, &realtime);
+        }
         Some(LoadSample {
             record,
             sampled_at: reported.map(|sample| sample.received_at),
@@ -821,6 +837,10 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
         self.0.upgrade()?.engine_link().closed()
     }
 
+    fn load_signal(&self) -> Option<LoadSignal> {
+        Some(self.0.upgrade()?.engine_link().load_signal.clone())
+    }
+
     fn note_engine_progress(&self) {
         if let Some(state) = self.0.upgrade() {
             state.engine_link().note_engine_progress();
@@ -828,11 +848,21 @@ impl<S: RankLoads> LoadSource for LoadFromState<S> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StampGate {
+    Skip,
+    IfChanged,
+    Always,
+}
+
 pub(crate) struct RankClock {
     last_record: Option<common::EngineLoad>,
     last_sampled_at: Option<Instant>,
     last_sent_at: Option<tokio::time::Instant>,
     idle_heartbeats: u32,
+    trailing_refresh_at: Option<tokio::time::Instant>,
+    /// When the rank was last sampled, and the [`LoadSignal`] version before that sample.
+    read: Option<(tokio::time::Instant, u64)>,
 }
 
 impl RankClock {
@@ -842,7 +872,18 @@ impl RankClock {
             last_sampled_at: None,
             last_sent_at: None,
             idle_heartbeats: 0,
+            trailing_refresh_at: None,
+            read: None,
         }
+    }
+
+    /// Whether a rank with a record has a write that no sample was taken behind, and its last
+    /// sample is [`STAMP_MAX_GAP`] old.
+    fn unread(&self, version: Option<u64>, now: tokio::time::Instant) -> bool {
+        self.last_record.is_some()
+            && self.read.is_some_and(|(at, seen)| {
+                version.is_some_and(|version| version != seen) && now >= at + STAMP_MAX_GAP
+            })
     }
 
     pub(crate) fn due(
@@ -853,17 +894,7 @@ impl RankClock {
         heartbeat_interval: Duration,
         heartbeat_backoff: Duration,
     ) -> bool {
-        let prefill = record
-            .estimated_running_prefill_tokens
-            .zip(record.estimated_prefill_token_rate);
-        let changed = self
-            .last_record
-            .as_ref()
-            .is_none_or(|last| load_changed(last, record))
-            || (sampled_at.is_some()
-                && sampled_at != self.last_sampled_at
-                && prefill
-                    .is_some_and(|(w, r)| w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0));
+        let changed = self.changed_since_sent(record, sampled_at);
         let due_after = self.heartbeat_after(heartbeat_interval, heartbeat_backoff);
         let silent_for = self
             .last_sent_at
@@ -909,11 +940,69 @@ impl RankClock {
         self.last_record = Some(record.clone());
         self.last_sampled_at = sampled_at;
         self.last_sent_at = Some(now);
+        self.trailing_refresh_at = None;
     }
 
-    pub(crate) fn published(&mut self, now: tokio::time::Instant) {
-        self.last_sent_at = Some(now);
+    pub(crate) fn published(&mut self) {
         self.idle_heartbeats = 0;
+    }
+
+    pub(crate) fn schedule_trailing_refresh(&mut self, now: tokio::time::Instant) {
+        self.trailing_refresh_at.get_or_insert(now + STAMP_MAX_GAP);
+    }
+
+    pub(crate) fn trailing_refresh_at(&self) -> Option<tokio::time::Instant> {
+        self.trailing_refresh_at
+    }
+
+    pub(crate) fn take_trailing_refresh_if_due(&mut self, now: tokio::time::Instant) -> bool {
+        if self.trailing_refresh_at.is_some_and(|at| now >= at) {
+            self.trailing_refresh_at = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether fewer requests run than the last record says, which restarts the heartbeats.
+    fn freed(&mut self, current: &common::EngineLoad) -> bool {
+        let last = self.last_record.as_ref();
+        let freed = last.is_some_and(|last| last.running_requests > current.running_requests);
+        if freed {
+            self.published();
+        }
+        freed
+    }
+
+    pub(crate) fn stamp_gate(&self, now: tokio::time::Instant) -> StampGate {
+        let Some(at) = self.last_sent_at else {
+            return StampGate::Always;
+        };
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed >= STAMP_MAX_GAP {
+            StampGate::Always
+        } else if elapsed >= STAMP_CHANGE_FLOOR {
+            StampGate::IfChanged
+        } else {
+            StampGate::Skip
+        }
+    }
+
+    pub(crate) fn changed_since_sent(
+        &self,
+        current: &common::EngineLoad,
+        sampled_at: Option<Instant>,
+    ) -> bool {
+        let prefill = current
+            .estimated_running_prefill_tokens
+            .zip(current.estimated_prefill_token_rate);
+        self.last_record
+            .as_ref()
+            .is_none_or(|last| load_changed(last, current))
+            || (sampled_at.is_some()
+                && sampled_at != self.last_sampled_at
+                && prefill
+                    .is_some_and(|(w, r)| w.is_finite() && w > 0.0 && r.is_finite() && r > 0.0))
     }
 }
 
@@ -944,6 +1033,35 @@ pub(crate) fn load_changed(last: &common::EngineLoad, current: &common::EngineLo
         || last.prefill_pending_tokens != current.prefill_pending_tokens
         || last.dp_rank_count != current.dp_rank_count
         || last.dp_rank_mask != current.dp_rank_mask
+        || values_changed(&last.values, &current.values)
+}
+
+/// Compare named values by `(name, unit, value)` ignoring `age_ms`; applies a dead-band to
+/// `realtime_buffered_bytes` and `realtime_backlog_ms` while comparing count gauges exactly.
+pub(crate) fn values_changed(last: &[common::NamedValue], current: &[common::NamedValue]) -> bool {
+    last.len() != current.len()
+        || last.iter().zip(current).any(|(prev, next)| {
+            if prev.name != next.name || prev.unit != next.unit {
+                return true;
+            }
+            match prev.name.as_str() {
+                crate::realtime::LOAD_VALUE_BUFFERED_BYTES => {
+                    crate::realtime::metric_crossed_deadband(
+                        prev.value,
+                        next.value,
+                        crate::realtime::LOAD_BUFFERED_BYTES_ABS_STEP as f64,
+                        crate::realtime::LOAD_BUFFERED_BYTES_FLOOR as f64,
+                    )
+                }
+                crate::realtime::LOAD_VALUE_BACKLOG_MS => crate::realtime::metric_crossed_deadband(
+                    prev.value,
+                    next.value,
+                    crate::realtime::LOAD_BACKLOG_MS_ABS_STEP as f64,
+                    crate::realtime::LOAD_BACKLOG_MS_FLOOR as f64,
+                ),
+                _ => prev.value.to_bits() != next.value.to_bits(),
+            }
+        })
 }
 
 /// Ignore rate noise while publishing meaningful absolute or relative movement.
@@ -1491,6 +1609,15 @@ pub(crate) async fn engine_dead(closed: &mut Option<watch::Receiver<bool>>) {
     std::future::pending::<()>().await;
 }
 
+/// Waits until [`RankClock::unread`] holds for the rank with the `oldest` read.
+async fn loads_moved(signal: Option<&LoadSignal>, oldest: Option<(tokio::time::Instant, u64)>) {
+    let Some((signal, (at, seen))) = signal.zip(oldest) else {
+        return std::future::pending().await;
+    };
+    signal.changed(seen).await;
+    tokio::time::sleep_until(at + STAMP_MAX_GAP).await;
+}
+
 /// The receiver count is exact because the send reads it under the lock in which subscribe adds a
 /// receiver; a receiver that lags or drops leaves its claim unmade.
 struct LiveBatch {
@@ -1590,6 +1717,10 @@ impl LoadSource for RevocableLoadSource {
 
     fn engine_closed(&self) -> Option<watch::Receiver<bool>> {
         (!self.1.load(Ordering::Acquire)).then(|| self.0.engine_closed())?
+    }
+
+    fn load_signal(&self) -> Option<LoadSignal> {
+        (!self.1.load(Ordering::Acquire)).then(|| self.0.load_signal())?
     }
 
     fn note_engine_progress(&self) {
@@ -2079,6 +2210,7 @@ impl KvEventRelay {
             snapshot,
             replay: replay.into(),
             refilled: false,
+            pending_live: None,
             rx,
             generation,
             incarnation,
@@ -2108,11 +2240,13 @@ impl KvEventRelay {
                 .collect(),
             subscribed_at: tokio::time::Instant::now(),
             next_tick: None,
+            tick_sleep: None,
             due: VecDeque::new(),
             prefer_live: false,
             sample: 0,
             last_telemetry_at: BTreeMap::new(),
             yield_before_next: false,
+            has_unstamped_buffered: false,
         };
         Ok(Box::pin(stream::unfold(
             subscriber,
@@ -2310,7 +2444,7 @@ enum SnapshotPhase {
     None,
     Building(Arc<SnapshotBuild>),
     Serving {
-        _build: Arc<SnapshotBuild>,
+        build: Arc<SnapshotBuild>,
         chunks: Arc<SnapshotChunks>,
         next: u32,
     },
@@ -2331,6 +2465,7 @@ struct Subscriber {
     /// `replay` holds a lag refill: its batches are old by this subscriber's own delay, so the
     /// refill adds no mark of its own (a batch taken from the engine's replay keeps its mark).
     refilled: bool,
+    pending_live: Option<common::KvEventBatch>,
     rx: broadcast::Receiver<Live>,
     /// A lag refill refuses to bridge across a restart even if a new incarnation filled `history`
     /// past `sent`.
@@ -2352,9 +2487,10 @@ struct Subscriber {
     /// A rank's `load_only` batch repeats the rank's last sequence in `sent`.
     clocks: Vec<RankClock>,
     subscribed_at: tokio::time::Instant,
-    /// A deadline that stands across batches, so a rank that publishes faster than the tick cannot
-    /// keep the other ranks' records waiting.
+    /// Standing `load_tick` deadline across batches so a busy rank cannot starve other ranks.
     next_tick: Option<tokio::time::Instant>,
+    /// Reused timer set to the earlier of `next_tick` and any rank's trailing refresh.
+    tick_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     due: VecDeque<(common::KvEventBatch, Option<tokio::time::Instant>)>,
     /// Alternates biased `select!` order after each due-heartbeat round so slow subscribers still
     /// observe queued live KV events/failures while overdue heartbeats cannot be starved.
@@ -2362,11 +2498,12 @@ struct Subscriber {
     sample: u64,
     last_telemetry_at: BTreeMap<Option<i32>, tokio::time::Instant>,
     yield_before_next: bool,
+    has_unstamped_buffered: bool,
 }
 
 enum Waited {
     Live(Result<Live, broadcast::error::RecvError>),
-    Tick,
+    Tick(tokio::time::Instant),
     EngineDead,
 }
 
@@ -2374,6 +2511,11 @@ enum RefillRefused {
     Failed(String),
     Restarted(u64),
     Behind,
+}
+
+enum Stamped {
+    Ready(common::KvEventBatch),
+    Deferred(common::KvEventBatch),
 }
 
 impl Subscriber {
@@ -2386,28 +2528,72 @@ impl Subscriber {
         )))
     }
 
-    fn stamped(&mut self, mut batch: common::KvEventBatch) -> common::KvEventBatch {
+    async fn stamped(&mut self, mut batch: common::KvEventBatch) -> Stamped {
+        batch.publisher_incarnation = self.incarnation;
+        if self.source.get().is_none() {
+            return Stamped::Ready(batch);
+        }
         let now = tokio::time::Instant::now();
         let rank = batch.dp_rank;
-        let current = self.current(rank);
-        let (sampled_at, measured_at) = current.as_ref().map_or((None, None), |sample| {
-            (sample.sampled_at, sample.measured_at)
-        });
-        batch.publisher_incarnation = self.incarnation;
-        batch.load = current.map(|sample| self.record(rank, sample.record, false, now));
         let index = self.ranks.iter().position(|&known| Some(known) == rank);
-        if let Some(clock) = index.and_then(|index| self.clocks.get_mut(index)) {
-            clock.published(now);
-            if let Some(record) = &batch.load {
-                clock.sent(record, sampled_at, now);
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            if clock.stamp_gate(now) == StampGate::Skip {
+                clock.published();
+                clock.schedule_trailing_refresh(now);
+                return Stamped::Ready(batch);
             }
         }
-        add_queue_age(&mut batch, measured_at);
-        self.yield_before_next = batch.load.is_some();
-        batch
+        if self.has_unstamped_buffered {
+            self.has_unstamped_buffered = false;
+            yield_for_flush().await;
+            return Stamped::Deferred(batch);
+        }
+        let sample = self.current(index, rank);
+        let stamped_at = tokio::time::Instant::now();
+        if self.queue_overdue_refreshes(rank).await {
+            return Stamped::Deferred(batch);
+        }
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            clock.published();
+        }
+        let Some(sample) = sample else {
+            return Stamped::Ready(batch);
+        };
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            if clock.stamp_gate(stamped_at) == StampGate::IfChanged
+                && !clock.changed_since_sent(&sample.record, sample.sampled_at)
+            {
+                clock.schedule_trailing_refresh(now);
+                return Stamped::Ready(batch);
+            }
+        }
+        let record = self.record(rank, sample.record, false, false, stamped_at);
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            clock.sent(&record, sample.sampled_at, stamped_at);
+        }
+        batch.load = Some(record);
+        add_queue_age(&mut batch, sample.measured_at);
+        self.yield_before_next = true;
+        Stamped::Ready(batch)
     }
 
-    fn current(&self, rank: Option<i32>) -> Option<LoadSample> {
+    fn next_wake(&self, next_tick: tokio::time::Instant) -> tokio::time::Instant {
+        self.clocks
+            .iter()
+            .filter_map(RankClock::trailing_refresh_at)
+            .fold(next_tick, tokio::time::Instant::min)
+    }
+
+    fn signal_version(&self) -> Option<u64> {
+        Some(self.source.get()?.load_signal()?.version())
+    }
+
+    fn current(&mut self, index: Option<usize>, rank: Option<i32>) -> Option<LoadSample> {
+        // Ahead of the sample: a write that the sample may miss stays unread.
+        let version = self.signal_version();
+        if let Some(clock) = index.and_then(|i| self.clocks.get_mut(i)) {
+            clock.read = version.map(|version| (tokio::time::Instant::now(), version));
+        }
         self.source.get()?.load_sample(rank)
     }
 
@@ -2416,6 +2602,7 @@ impl Subscriber {
         rank: Option<i32>,
         mut record: common::EngineLoad,
         load_only: bool,
+        force_telemetry: bool,
         now: tokio::time::Instant,
     ) -> common::EngineLoad {
         self.sample += 1;
@@ -2423,7 +2610,7 @@ impl Subscriber {
         record.load_only = load_only;
         // Full telemetry also goes once per heartbeat interval during continuous event streams so
         // capacity and fixed counts never starve under sustained load.
-        let send_telemetry = load_only
+        let send_telemetry = force_telemetry
             || self
                 .last_telemetry_at
                 .get(&rank)
@@ -2436,12 +2623,58 @@ impl Subscriber {
         record
     }
 
-    fn queue_due_records(&mut self) {
+    async fn queue_overdue_refreshes(&mut self, exclude_rank: Option<i32>) -> bool {
         let now = tokio::time::Instant::now();
+        // Behind a round of records the batch goes next, however often the counts fall.
+        let version = self.signal_version().filter(|_| !self.prefer_live);
+        if self.source.get().is_none()
+            || !self.clocks.iter().zip(&self.ranks).any(|(clock, &rank)| {
+                Some(rank) != exclude_rank
+                    && (clock.unread(version, now)
+                        || clock.trailing_refresh_at().is_some_and(|at| now >= at))
+            })
+        {
+            return false;
+        }
+        if self.has_unstamped_buffered {
+            self.has_unstamped_buffered = false;
+            yield_for_flush().await;
+        }
+        self.queue_due_records(
+            tokio::time::Instant::now(),
+            false,
+            version,
+            exclude_rank.as_slice(),
+            None,
+        );
+        self.prefer_live |= !self.due.is_empty();
+        !self.due.is_empty()
+    }
+
+    fn queue_due_records(
+        &mut self,
+        now: tokio::time::Instant,
+        on_tick: bool,
+        version: Option<u64>,
+        exclude: &[i32],
+        mut refreshed: Option<&mut Vec<i32>>,
+    ) {
         for index in 0..self.clocks.len() {
             let Some(&rank) = self.ranks.get(index) else {
                 continue;
             };
+            if exclude.contains(&rank) {
+                continue;
+            }
+            let trailing_due = self
+                .clocks
+                .get_mut(index)
+                .is_some_and(|clock| clock.take_trailing_refresh_if_due(now));
+            let clock = self.clocks.get(index);
+            let unread = clock.is_some_and(|clock| clock.unread(version, now));
+            if !on_tick && !trailing_due && !unread {
+                continue;
+            }
             // A gateway that predates `load_records_before_first_batch` would take the rank's first
             // batch for a duplicate of a heartbeat numbered 0, so without it the rank waits.
             let sequence_number = match self.sent.get(&Some(rank)).copied() {
@@ -2449,22 +2682,36 @@ impl Subscriber {
                 None if self.records_before_first_batch => 0,
                 None => continue,
             };
-            let Some(sample) = self.current(Some(rank)) else {
+            if let Some(refreshed) = refreshed.as_deref_mut() {
+                refreshed.push(rank);
+            }
+            let Some(sample) = self.current(Some(index), Some(rank)) else {
+                if trailing_due {
+                    if let Some(clock) = self.clocks.get_mut(index) {
+                        clock.schedule_trailing_refresh(tokio::time::Instant::now());
+                    }
+                }
                 continue;
             };
             let (current, sampled_at) = (sample.record, sample.sampled_at);
             let (interval, backoff) = (self.heartbeat_interval, self.heartbeat_backoff);
-            let due = self
-                .clocks
-                .get_mut(index)
-                .is_some_and(|clock| clock.due(&current, sampled_at, now, interval, backoff));
-            if !due {
+            let tick_due = on_tick
+                && !trailing_due
+                && self
+                    .clocks
+                    .get_mut(index)
+                    .is_some_and(|clock| clock.due(&current, sampled_at, now, interval, backoff));
+            // A request's end stores no block, so no KV event carries it.
+            let clock = self.clocks.get_mut(index);
+            let freed = clock.is_some_and(|clock| unread && clock.freed(&current));
+            if !tick_due && !trailing_due && !freed {
                 continue;
             }
             // The record read for the change check is the one sent: one build per rank and tick.
-            let record = self.record(Some(rank), current, true, now);
+            let rank_now = tokio::time::Instant::now();
+            let record = self.record(Some(rank), current, true, tick_due, rank_now);
             if let Some(clock) = self.clocks.get_mut(index) {
-                clock.sent(&record, sampled_at, now);
+                clock.sent(&record, sampled_at, rank_now);
             }
             let batch = common::KvEventBatch {
                 sequence_number,
@@ -2496,10 +2743,12 @@ impl Subscriber {
     }
 
     fn emit(&mut self, batch: common::KvEventBatch) -> Item {
-        let batch = self.stamped(batch);
         self.refresh_engine_closed();
         if is_engine_dead(self.engine_closed.as_ref()) {
             return self.fail_engine_dead();
+        }
+        if batch.load.is_none() {
+            self.has_unstamped_buffered = true;
         }
         Ok(batch)
     }
@@ -2519,10 +2768,10 @@ impl Subscriber {
             }
             if let Some((mut batch, measured_at)) = self.due.pop_front() {
                 add_queue_age(&mut batch, measured_at);
-                self.yield_before_next = batch.load.is_some();
+                self.yield_before_next = true;
                 return Some(Ok(batch));
             }
-            match &mut self.snapshot {
+            match &self.snapshot {
                 SnapshotPhase::Building(build) => {
                     let build = Arc::clone(build);
                     let mut built = build.built.clone();
@@ -2559,10 +2808,8 @@ impl Subscriber {
                         blocks = chunks.blocks(),
                         "SubscribeKvEvents: snapshot ordered"
                     );
-                    self.sent
-                        .extend(build.cuts.iter().map(|(rank, cut)| (*rank, cut.through)));
                     self.snapshot = SnapshotPhase::Serving {
-                        _build: build,
+                        build,
                         chunks,
                         next: 0,
                     };
@@ -2570,10 +2817,25 @@ impl Subscriber {
                 }
                 SnapshotPhase::Serving { chunks, next, .. } => {
                     if let Some(chunk) = chunks.chunk(*next) {
-                        *next += 1;
+                        if self.queue_overdue_refreshes(chunk.dp_rank).await {
+                            continue;
+                        }
+                        let Stamped::Ready(chunk) = self.stamped(chunk).await else {
+                            continue;
+                        };
+                        if let SnapshotPhase::Serving { next, .. } = &mut self.snapshot {
+                            *next += 1;
+                        }
+                        self.prefer_live = false;
+                        self.sent.insert(chunk.dp_rank, chunk.sequence_number);
                         return Some(self.emit(chunk));
                     }
-                    self.snapshot = SnapshotPhase::None;
+                    if let SnapshotPhase::Serving { build, .. } =
+                        std::mem::replace(&mut self.snapshot, SnapshotPhase::None)
+                    {
+                        self.sent
+                            .extend(build.cuts.iter().map(|(rank, cut)| (*rank, cut.through)));
+                    }
                 }
                 SnapshotPhase::None => {}
             }
@@ -2584,9 +2846,34 @@ impl Subscriber {
                 if !self.refilled {
                     batch.replayed = true;
                 }
+                if self.queue_overdue_refreshes(batch.dp_rank).await {
+                    self.replay.push_front(encoded);
+                    continue;
+                }
+                let Stamped::Ready(batch) = self.stamped(batch).await else {
+                    self.replay.push_front(encoded);
+                    continue;
+                };
                 self.sent.insert(batch.dp_rank, batch.sequence_number);
                 self.prefer_live = false;
                 return Some(self.emit(batch));
+            }
+            if let Some(batch) = self.pending_live.take() {
+                if self.queue_overdue_refreshes(batch.dp_rank).await {
+                    self.pending_live = Some(batch);
+                    continue;
+                }
+                match self.stamped(batch).await {
+                    Stamped::Ready(batch) => {
+                        self.sent.insert(batch.dp_rank, batch.sequence_number);
+                        self.prefer_live = false;
+                        return Some(self.emit(batch));
+                    }
+                    Stamped::Deferred(batch) => {
+                        self.pending_live = Some(batch);
+                        continue;
+                    }
+                }
             }
             let waited = if let Some(installed_at) = self.source.installed_at() {
                 self.refresh_engine_closed();
@@ -2595,18 +2882,30 @@ impl Subscriber {
                 }
                 let first = self.subscribed_at.max(installed_at) + self.load_tick;
                 let next_tick = *self.next_tick.get_or_insert(first);
+                let wake = self.next_wake(next_tick);
+                let sleep = self
+                    .tick_sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(wake)));
+                if sleep.deadline() != wake {
+                    sleep.as_mut().reset(wake);
+                }
+                let signal = self.source.get().and_then(|source| source.load_signal());
+                let recorded = self.clocks.iter().filter(|c| c.last_record.is_some());
+                let moved = loads_moved(signal.as_ref(), recorded.filter_map(|c| c.read).min());
                 if self.prefer_live {
                     tokio::select! {
                         biased;
                         () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
                         received = self.rx.recv() => Waited::Live(received),
-                        () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                        () = sleep.as_mut() => Waited::Tick(next_tick),
+                        () = moved => Waited::Tick(next_tick),
                     }
                 } else {
                     tokio::select! {
                         biased;
                         () = engine_dead(&mut self.engine_closed) => Waited::EngineDead,
-                        () = tokio::time::sleep_until(next_tick) => Waited::Tick,
+                        () = sleep.as_mut() => Waited::Tick(next_tick),
+                        () = moved => Waited::Tick(next_tick),
                         received = self.rx.recv() => Waited::Live(received),
                     }
                 }
@@ -2618,11 +2917,25 @@ impl Subscriber {
             };
             let received = match waited {
                 Waited::EngineDead => return Some(self.fail_engine_dead()),
-                Waited::Tick => {
-                    // The next tick a whole period from this one, whatever
-                    // batches arrive meanwhile.
-                    self.next_tick = Some(tokio::time::Instant::now() + self.load_tick);
-                    self.queue_due_records();
+                Waited::Tick(mut next_tick) => {
+                    if self.has_unstamped_buffered {
+                        self.has_unstamped_buffered = false;
+                        yield_for_flush().await;
+                    }
+                    let now = tokio::time::Instant::now();
+                    let mut refreshed = Vec::new();
+                    // A tick reads each rank by itself.
+                    let version = self.signal_version().filter(|_| now < next_tick);
+                    self.queue_due_records(now, false, version, &[], Some(&mut refreshed));
+                    if now >= next_tick {
+                        next_tick = now + self.load_tick;
+                        self.next_tick = Some(next_tick);
+                        self.queue_due_records(now, true, None, &refreshed, None);
+                    }
+                    let next_wake = self.next_wake(next_tick);
+                    if let Some(sleep) = self.tick_sleep.as_mut() {
+                        sleep.as_mut().reset(next_wake);
+                    }
                     self.prefer_live = !self.due.is_empty() || self.load_tick.is_zero();
                     continue;
                 }
@@ -2646,9 +2959,8 @@ impl Subscriber {
                         );
                         continue;
                     };
-                    self.sent.insert(live.rank, live.sequence);
-                    self.prefer_live = false;
-                    return Some(self.emit(batch));
+                    self.pending_live = Some(batch);
+                    continue;
                 }
                 Ok(Live::Restart { generation }) if generation <= self.generation => continue,
                 Ok(Live::Restart { generation }) => return Some(self.restarted(generation)),
