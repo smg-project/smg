@@ -96,7 +96,7 @@ impl Admitted {
             load_limits,
             &[Some((pool, list))],
             loads.as_ref(),
-            (clock, now),
+            (clock, now, false),
             deferred,
             (|_| true, |_| {}),
         )
@@ -138,7 +138,7 @@ impl Admitted {
             load_limits,
             &[Some((pool, list))],
             loads.as_ref(),
-            (clock, now),
+            (clock, now, false),
             &mut deferred,
             (|_| true, |_| {}),
         )
@@ -6334,7 +6334,7 @@ fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_
             &lim1,
             &pools,
             Some(&loads_open),
-            (&clock, at1),
+            (&clock, at1, false),
             &mut guard.deferred,
             (|_| true, |_| {}),
         );
@@ -6425,7 +6425,7 @@ fn panicking_subscriber_during_retirement_logging_keeps_join_panic_unlocked_and_
             &lim1,
             &pools,
             Some(&loads_open3),
-            (&clock, at3),
+            (&clock, at3, false),
             &mut guard.deferred,
             (|_| true, |_| {}),
         );
@@ -6611,7 +6611,7 @@ fn panicking_subscriber_on_edge_warn_still_publishes_latches_and_wakes_other_poo
             &lim0,
             &pools,
             Some(&loads_open1),
-            (&clock, at1),
+            (&clock, at1, false),
             &mut guard.deferred,
             (
                 |_| true,

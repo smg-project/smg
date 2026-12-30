@@ -608,6 +608,90 @@ fn each_model_of_a_worker_keeps_its_load_limits_over_a_change_with_no_line_of_th
     }
 }
 
+/// Model A is quiet and its list generation changes while a worker survives. Another model B
+/// joins before the upkeep sweep: A's room stays until the sweep relists it, while a model whose
+/// last worker genuinely left still retires at the sweep.
+#[test]
+fn a_quiet_model_survives_another_models_join_and_keeps_its_gauges_at_the_sweep() {
+    let mut bed = Bed::of(&singles(1));
+    bed.joins(0, WorkerType::Regular, &[MODEL]);
+    bed.joins(1, WorkerType::Regular, &[MODEL]);
+    bed.joins(2, WorkerType::Regular, &[OTHER]);
+    bed.joins(3, WorkerType::Regular, &["third"]);
+    bed.reports(&[(0, 0), (1, 0), (2, 0), (3, 0)]);
+
+    drop(bed.place_on(MODEL, None).expect("warm model A"));
+    assert_eq!(bed.workers(MODEL), [2]);
+
+    // Model A's generation changes while worker 0 stays; model B joins ahead of the sweep.
+    bed.leaves(1);
+    let said = logged(|| {
+        drop(bed.place_on(OTHER, None).expect("model B joins"));
+        bed.upkeep();
+    });
+    assert_eq!(said, "", "no false warning across B's join and sweep");
+    assert_eq!(
+        bed.workers(MODEL),
+        [1],
+        "quiet model A is relisted by sweep"
+    );
+    assert_eq!(bed.workers(OTHER), [1]);
+
+    // When model A's last worker truly leaves, B's join keeps A only until the next sweep.
+    bed.leaves(0);
+    drop(bed.place_on("third", None).expect("third model joins"));
+    bed.upkeep();
+    assert!(
+        bed.workers(MODEL).is_empty(),
+        "departed model A retires at the sweep"
+    );
+    let admitted = Arc::clone(
+        bed.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    assert_eq!(
+        admitted.retained_rooms(),
+        (2, 2, 2),
+        "OTHER and third remain"
+    );
+}
+
+/// With a host that supplies lists attached, a flood of requests for unknown models that never
+/// had a worker still retires empty rooms immediately on each join, keeping the <= 1 bound.
+#[test]
+fn an_unknown_model_flood_stays_bounded_with_lists_attached() {
+    let bed = Bed::of(&singles(1));
+    for at in 0..200_u64 {
+        let model = format!("unknown-model-{at}");
+        let empty = PublishedList::new(Arc::from([]));
+        let request = PlaceRequest::of(&model, WorkerLists::Single(empty.lent()));
+        let answer = bed.engine.place(&request);
+        assert!(
+            matches!(answer, Err(Unplaced::Shed { .. })),
+            "{model}: {answer:?}"
+        );
+    }
+    let admitted = Arc::clone(
+        bed.engine
+            .in_force()
+            .spec
+            .engine()
+            .admitted()
+            .expect("admission active"),
+    );
+    assert!(
+        admitted.retained_rooms().0 <= 1,
+        "unknown-model flood must bound retained rooms: {:?}",
+        admitted.retained_rooms()
+    );
+    bed.upkeep();
+    assert_eq!(admitted.retained_rooms(), (0, 0, 0));
+}
+
 #[test]
 fn a_hosts_panic_for_one_model_costs_that_models_lists_alone() {
     let mut bed = Bed::of(&singles(1));

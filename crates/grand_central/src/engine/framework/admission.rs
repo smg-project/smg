@@ -1096,6 +1096,12 @@ impl LoadLimits {
         counts.all(|count| count.load(Relaxed) & !UNLISTED == 0)
     }
 
+    fn was_staffed(&self) -> bool {
+        self.members
+            .iter()
+            .any(|count| count.load(Relaxed) & !UNLISTED > 1)
+    }
+
     #[cfg(feature = "controller")]
     pub(super) fn remember_offer(&self) {
         self.remembered_offers.fetch_add((1_u64 << 32) | 1, SeqCst);
@@ -2967,6 +2973,7 @@ enum Update<'a> {
     Join(
         Option<&'a Arc<LoadSnapshot>>,
         &'a mut Option<Box<dyn Any + Send>>,
+        bool,
     ),
     Publication,
     /// A named value aged out: restate those workers alone.
@@ -3656,7 +3663,7 @@ impl Admitted {
         load_limits: &Arc<LoadLimits>,
         pools: &[Option<PoolJoin<'_>>],
         loads: Option<&Arc<LoadSnapshot>>,
-        (clock, now): (&DecisionClock, Instant),
+        (clock, now, defer_staffed): (&DecisionClock, Instant, bool),
         deferred: &mut DeferredDrops,
         (mut should_join, mut commit): (impl FnMut(usize) -> bool, impl FnMut(usize)),
     ) -> (bool, u64) {
@@ -3705,7 +3712,7 @@ impl Admitted {
             }
         }
         let woke = if joined != 0 {
-            let update = Update::Join(loads, &mut restate_panic);
+            let update = Update::Join(loads, &mut restate_panic, defer_staffed);
             let woke = self.restated(
                 &mut kept,
                 update,
@@ -4065,11 +4072,11 @@ impl Admitted {
         let whole = deferred.is_some();
         debug_assert_eq!(whole, matches!(update, Update::Join(..) | Update::Sweep(_)));
         let upkeep = matches!(update, Update::Sweep(false));
-        let (given, published, is_sweep, mut first_panic) = match update {
-            Update::Join(loads, panic) => (loads, latest, false, Some(panic)),
-            Update::Publication => (None, latest, false, None),
-            Update::Refresh => (None, None, false, None),
-            Update::Sweep(_) => (None, None, true, None),
+        let (given, published, is_sweep, defer_staffed, mut first_panic) = match update {
+            Update::Join(loads, panic, defer) => (loads, latest, false, defer, Some(panic)),
+            Update::Publication => (None, latest, false, false, None),
+            Update::Refresh => (None, None, false, false, None),
+            Update::Sweep(_) => (None, None, true, false, None),
         };
         if let Some((deferred_workers, deferred_reopened, _, deferred_lists)) = deferred.as_mut() {
             let mut standing = FxHashSet::default();
@@ -4384,7 +4391,7 @@ impl Admitted {
         }
         *latch_all = false;
         if let Some((_, _, deferred_rooms, _)) = deferred.as_mut() {
-            self.retire_quiescent(known, known_by_number, deferred_rooms);
+            self.retire_quiescent(known, known_by_number, deferred_rooms, defer_staffed);
         }
         self.valid_through.store(through, Release);
         for key in cleared {
@@ -4406,10 +4413,12 @@ impl Admitted {
         known: &mut Vec<Known>,
         known_by_number: &mut FxHashMap<u64, usize>,
         deferred_rooms: &mut Vec<RetiredRoom>,
+        defer_staffed: bool,
     ) {
         let mut candidates = Vec::new();
         for (idx, entry) in known.iter().enumerate() {
             if entry.lists.iter().all(Vec::is_empty)
+                && !(defer_staffed && entry.load_limits.was_staffed())
                 && Arc::strong_count(&entry.load_limits) == 2
                 && entry.load_limits.is_quiescent()
             {

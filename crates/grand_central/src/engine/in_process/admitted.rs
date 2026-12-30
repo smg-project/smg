@@ -385,7 +385,7 @@ impl<'d> Loaded<'_, 'd> {
                 &load_limits,
                 &joins,
                 loads,
-                (&self.clock, now),
+                (&self.clock, now, self.lists.get().is_some()),
                 &mut wake.2,
                 (check, commit),
             );
