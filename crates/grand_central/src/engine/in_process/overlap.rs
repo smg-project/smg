@@ -2150,7 +2150,14 @@ impl Table {
                                 continue;
                             }
                             if filter.admits(row)
-                                || waiting.can_stamp_depth(i, w, mask, (d, prefix), &predictor)
+                                || waiting.can_stamp_depth(
+                                    i,
+                                    w,
+                                    mask,
+                                    (d, prefix),
+                                    &predictor,
+                                    &mut replay,
+                                )
                             {
                                 live = true;
                                 break;
@@ -3174,7 +3181,8 @@ impl Waiting {
         }
     }
 
-    /// Whether flushing standing writes through `i` lets `w` hold or place `prefix[d - 1]`.
+    /// Whether standing writes through `i` let `w` hold or place `prefix[d - 1]`, sharing `replay`
+    /// and its work budget with [`Self::held_before`].
     fn can_stamp_depth(
         &self,
         i: usize,
@@ -3182,6 +3190,7 @@ impl Waiting {
         mask: u8,
         (d, prefix): (usize, &[u64]),
         pred: &PrefixPredictor,
+        replay: &mut Replay,
     ) -> bool {
         let key_d = prefix[d - 1];
         let (mut needed, mut any_before) = (0usize, false);
@@ -3198,33 +3207,131 @@ impl Waiting {
         if !any_before && pred.holds_key(key_d, w.target) {
             return true;
         }
-        let sweeping = w.record.sweeping.load(Ordering::Relaxed);
-        let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
-        let mut budget = 0usize;
-        for (j, p) in self.writes[..=i].iter().enumerate() {
-            if (mask & (1u8 << j)) != 0 {
-                budget = budget.saturating_add(Self::replay_cost(p, sweeping));
+        if matches!(replay, Replay::Pending) {
+            *replay = self.build_replay_through(i, w, mask, prefix, pred);
+        }
+        if let Replay::Active(cur) = replay {
+            if i < cur.until {
+                while cur.cursor < i {
+                    let idx = cur.cursor;
+                    cur.cursor += 1;
+                    if (mask & (1u8 << idx)) != 0 {
+                        Self::replay_one(&mut cur.sim, &self.writes[idx], &mut cur.sweeping);
+                    }
+                }
+                if cur.sim.holds_key(key_d, w.target) {
+                    return true;
+                }
+                cur.cursor = i + 1;
+                Self::replay_one(&mut cur.sim, w, &mut cur.sweeping);
+                return cur.sim.holds_key(key_d, w.target);
+            }
+            let sweeping = w.record.sweeping.load(Ordering::Relaxed);
+            *replay = Replay::Capped(Box::new(CappedCursor::new(pred, sweeping)));
+        }
+        match replay {
+            Replay::Fallback(fb) => {
+                fb.held_before(i, w, (d - 1, key_d), mask, &self.writes, pred)
+                    || fb.unstarted_places(i, 0, (d - 1, key_d, w.target), mask, &self.writes, pred)
+            }
+            Replay::Capped(cur) => {
+                let mut failed = false;
+                while cur.cursor < i {
+                    let idx = cur.cursor;
+                    cur.cursor += 1;
+                    if (mask & (1u8 << idx)) != 0 && !cur.advance_one(idx, mask, &self.writes, pred)
+                    {
+                        failed = true;
+                        break;
+                    }
+                    cur.completed = idx + 1;
+                }
+                if !failed {
+                    if let Some(true) =
+                        cur.holds_before(i, w, (d - 1, key_d), (mask, &self.writes), pred)
+                    {
+                        return true;
+                    }
+                    cur.cursor = i + 1;
+                    if cur.advance_one(i, mask, &self.writes, pred) {
+                        cur.completed = i + 1;
+                        return cur.placed_depth[i] >= d;
+                    }
+                }
+                let fb = cur.take_fallback();
+                let res = fb.held_before(i, w, (d - 1, key_d), mask, &self.writes, pred)
+                    || fb.unstarted_places(
+                        i,
+                        0,
+                        (d - 1, key_d, w.target),
+                        mask,
+                        &self.writes,
+                        pred,
+                    );
+                *replay = Replay::Fallback(Box::new(fb));
+                res
+            }
+            _ => {
+                let fb = FallbackVictims::default();
+                fb.held_before(i, w, (d - 1, key_d), mask, &self.writes, pred)
+                    || fb.unstarted_places(i, 0, (d - 1, key_d, w.target), mask, &self.writes, pred)
             }
         }
-        let keys = self.writes[..=i]
+    }
+
+    fn build_replay_through(
+        &self,
+        i: usize,
+        w: &WaitingWrite,
+        mask: u8,
+        prefix: &[u64],
+        pred: &PrefixPredictor,
+    ) -> Replay {
+        let sweeping = w.record.sweeping.load(Ordering::Relaxed);
+        let (mut order, mut count) = ([0usize; Self::MOST], 0usize);
+        for idx in 0..self.writes.len() {
+            if (mask & (1u8 << idx)) != 0 {
+                order[count] = idx;
+                count += 1;
+            }
+        }
+        let cap = PrefixPredictor::REPLAY_WINDOW_CAP;
+        let (mut budget, mut pending, mut until, mut tail_next) = (0usize, 0usize, 0usize, None);
+        for &idx in &order[..count] {
+            let next_pending =
+                pending.saturating_add(Self::replay_cost(&self.writes[idx], sweeping));
+            if next_pending > cap {
+                if idx == until {
+                    let nw = &self.writes[idx];
+                    let got = shared(&nw.keys, prefix);
+                    if got > 0 && nw.keys.len() > got {
+                        tail_next = Some(nw.keys[got]);
+                    }
+                }
+                break;
+            }
+            pending = next_pending;
+            budget = pending;
+            until = idx + 1;
+        }
+        if until <= i {
+            return Replay::Capped(Box::new(CappedCursor::new(pred, sweeping)));
+        }
+        let keys = self.writes[..until]
             .iter()
             .enumerate()
-            .filter(|&(j, _)| (mask & (1u8 << j)) != 0)
+            .filter(|&(idx, _)| (mask & (1u8 << idx)) != 0)
             .map(|(_, p)| p.keys.as_slice());
-        let Some(mut sim) = pred.replay_window(keys, &[], budget, cap) else {
-            return pred.holds_key(key_d, w.target);
-        };
-        let mut sim_sweeping = sweeping;
-        for (j, p) in self.writes[..=i].iter().enumerate() {
-            if (mask & (1u8 << j)) == 0 {
-                continue;
-            }
-            if j == i && sim.holds_key(key_d, w.target) {
-                return true;
-            }
-            Self::replay_one(&mut sim, p, &mut sim_sweeping);
+        let probes = tail_next.as_slice();
+        match pred.replay_window(keys, probes, budget, cap) {
+            Some(sim) => Replay::Active(Box::new(ReplayCursor {
+                sim,
+                cursor: 0,
+                sweeping,
+                until,
+            })),
+            None => Replay::Capped(Box::new(CappedCursor::new(pred, sweeping))),
         }
-        sim.holds_key(key_d, w.target)
     }
 
     fn build_replay(

@@ -3347,6 +3347,7 @@ fn under_an_accounting_time_filtered_direct_reads_match_flush_at_capacity() {
                         Arc::clone(records.get(MODEL).expect("model record"))
                     };
                     record.bound_to(20);
+                    bed.affinity.sweep();
                     let queued = bed.affinity.while_held(|| {
                         bed.decide(&request(&extra, 7, NOW + 150 * MS), Some(2));
                         bed.decide(&request(&pxq, 7, NOW + 150 * MS), Some(1));
@@ -3358,6 +3359,137 @@ fn under_an_accounting_time_filtered_direct_reads_match_flush_at_capacity() {
                         queued.0, 0,
                         "repeat B:PXQ must not revive A:P under PX read"
                     );
+                    assert_eq!(queued, flushed);
+                }
+
+                // Case 4: capped replay for a 64-block extension at bound 2 still credits block 1.
+                {
+                    let bed = accounting_bed(Some(200));
+                    let p = prompt(1_000, 1);
+                    let ext64 = prompt(1_000, 64);
+                    bed.decide(&request(&p, 7, NOW), Some(0));
+                    let record = {
+                        let records = bed.affinity.records.lock();
+                        Arc::clone(records.get(MODEL).expect("model record"))
+                    };
+                    record.bound_to(2);
+                    bed.affinity.sweep();
+                    let queued = bed.affinity.while_held(|| {
+                        bed.decide(&request(&ext64, 7, NOW + 150 * MS), Some(1));
+                        direct_with(&bed, &p, 1, NOW + 250 * MS)
+                    });
+                    with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                    let flushed = direct_with(&bed, &p, 1, NOW + 250 * MS);
+                    assert_eq!(
+                        queued.0, 1,
+                        "capped 64-block excluded write must refresh A:P"
+                    );
+                    assert_eq!(queued.1[0], (0, 1));
+                    assert_eq!(queued, flushed);
+                }
+
+                // Case 5: full 96-placement record with 48 older leaves + 48-block excluded write.
+                {
+                    let bed = accounting_bed(Some(200));
+                    for i in 0..48u32 {
+                        let leaf = prompt(30_000 + i * 100, 1);
+                        bed.decide(&request(&leaf, 7, NOW), Some(2));
+                    }
+                    let shared48 = prompt(1_000, 48);
+                    bed.decide(&request(&shared48, 7, NOW), Some(0));
+                    let record = {
+                        let records = bed.affinity.records.lock();
+                        Arc::clone(records.get(MODEL).expect("model record"))
+                    };
+                    record.bound_to(96);
+                    bed.affinity.sweep();
+                    let queued = bed.affinity.while_held(|| {
+                        bed.decide(&request(&shared48, 7, NOW + 150 * MS), Some(1));
+                        direct_with(&bed, &shared48, 1, NOW + 250 * MS)
+                    });
+                    with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                    let flushed = direct_with(&bed, &shared48, 1, NOW + 250 * MS);
+                    assert_eq!(
+                        queued.0, 48,
+                        "capped 48-block excluded write must refresh A when older leaves evict"
+                    );
+                    assert_eq!(queued.1[0], (0, 48));
+                    assert_eq!(queued, flushed);
+                }
+
+                // Case 6: 200 holders at capacity + two excluded writers share one replay window.
+                {
+                    use crate::tracking::prefix_predictor::{
+                        tests::{replay_window_stats, reset_replay_window_stats},
+                        PrefixPredictor,
+                    };
+
+                    let (affinity, _, index) = hosted(true);
+                    store(&index.expect("index"), 0, &hashes_of(&prompt(900_000, 4)));
+                    let bed = Bed::new(affinity, accounted(Some(200)), 202);
+                    let p = prompt(1_000, 1);
+                    for w in 0..200u32 {
+                        bed.decide(&request(&p, 7, NOW), Some(w));
+                    }
+                    let record = {
+                        let records = bed.affinity.records.lock();
+                        Arc::clone(records.get(MODEL).expect("model record"))
+                    };
+                    record.bound_to(200);
+                    bed.affinity.sweep();
+                    let list = Asked {
+                        affinity: &bed.affinity,
+                        spec: &bed.spec,
+                        workers: &bed.workers,
+                        ids: &bed.ids,
+                        model: MODEL,
+                        phase: Phase::Single,
+                        now: NOW,
+                    };
+                    let candidates = records(&bed.ids);
+                    let hard_two = HardExclusions {
+                        places: &[200, 201],
+                        ..HardExclusions::default()
+                    };
+                    let filter = ColumnFilter {
+                        eligible: Eligible::All,
+                        excluded: Some((&hard_two, &candidates)),
+                    };
+                    let read_200 = |at: u64| {
+                        let facts = request(&p, 7, at);
+                        bed.pool.with_table(&list, |table| {
+                            let mut col = Column::default();
+                            with_buffers(|buffers| {
+                                table.fill_direct(
+                                    &facts,
+                                    &filter,
+                                    buffers,
+                                    &mut col,
+                                    bed.ids.len(),
+                                );
+                            });
+                            col.deepest()
+                        })
+                    };
+                    let (queued, stats) = bed.affinity.while_held(|| {
+                        bed.decide(&request(&p, 7, NOW + 150 * MS), Some(200));
+                        bed.decide(&request(&p, 7, NOW + 150 * MS), Some(201));
+                        reset_replay_window_stats();
+                        (read_200(NOW + 250 * MS), replay_window_stats())
+                    });
+                    let (calls, _, work) = stats;
+                    assert!(
+                        calls <= 1,
+                        "excluded queued writers must share one replay window, got {calls}"
+                    );
+                    assert!(
+                        work <= PrefixPredictor::REPLAY_WINDOW_CAP,
+                        "replay work {work} exceeded cap {}",
+                        PrefixPredictor::REPLAY_WINDOW_CAP
+                    );
+                    with_buffers(|buffers| buffers.waiting.write_on(tick_of(NOW + 160 * MS)));
+                    let flushed = read_200(NOW + 250 * MS);
+                    assert_eq!(queued, 0);
                     assert_eq!(queued, flushed);
                 }
             })

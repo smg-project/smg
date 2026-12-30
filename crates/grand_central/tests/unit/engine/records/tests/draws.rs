@@ -4325,8 +4325,10 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
         );
 
         // Nine forced cursor commit losses on a healthy pool must reserve turns atomically
-        // without falling back to a full live-row pool scan.
-        use crate::policies::round_robin::FORCE_COMMIT_LOSSES;
+        // without falling back to a full live-row pool scan or exceeding bounded candidate reads.
+        use crate::{
+            engine::framework::HARD_CANDIDATE_READS, policies::round_robin::FORCE_COMMIT_LOSSES,
+        };
 
         FORCE_COMMIT_LOSSES.with(|n| n.set(9));
         let mut contended_picks = Vec::new();
@@ -4337,6 +4339,7 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
             f_contend.now_micros = live.now_micros();
             DRAWN_FALLBACK_SCANS.with(|s| s.set(0));
             RECORDS_WRITTEN.with(|w| w.set(0));
+            HARD_CANDIDATE_READS.with(|r| r.set(0));
             let pos = decide(
                 latest_spec.engine(),
                 &pool,
@@ -4360,6 +4363,11 @@ fn session_keyed_hard_retries_honor_implicit_healthy_pins_and_canary() {
                 RECORDS_WRITTEN.with(Cell::get) <= 11,
                 "contended healthy draw {i} must stay bounded, wrote {}",
                 RECORDS_WRITTEN.with(Cell::get)
+            );
+            assert!(
+                HARD_CANDIDATE_READS.with(Cell::get) <= 20,
+                "contended healthy draw {i} must bound candidate reads, read {}",
+                HARD_CANDIDATE_READS.with(Cell::get)
             );
             contended_picks.push(pos);
         }

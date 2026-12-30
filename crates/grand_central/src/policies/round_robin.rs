@@ -158,7 +158,7 @@ impl RoundRobin {
         key.finish()
     }
 
-    fn advance(&self, key: u64) -> u64 {
+    pub(crate) fn advance(&self, key: u64) -> u64 {
         let (index, tag) = Self::bucket_of(key);
         let ways = &self.buckets[index].ways;
         loop {
@@ -189,6 +189,18 @@ impl RoundRobin {
                 .is_ok()
             {
                 return start;
+            }
+        }
+    }
+
+    /// Wait-free advances `key`'s rotation cursor by `step` when its slot is present.
+    pub(crate) fn advance_by(&self, key: u64, step: u64) {
+        let (index, tag) = Self::bucket_of(key);
+        for way in &self.buckets[index].ways {
+            let word = way.load(Ordering::Relaxed);
+            if word & !POSITION_MASK == tag {
+                let _ = way.fetch_add(step & POSITION_MASK, Ordering::Relaxed);
+                return;
             }
         }
     }
