@@ -991,6 +991,7 @@ pub trait MatchResult {
 /// discriminate, small enough to bound the per-match allocation.
 pub const MATCHED_TENANTS_CAP: usize = 8;
 
+/// Retries before a hit makes one final walk that keeps the deepest held prefix it sees.
 pub(super) const MAX_HIT_RETRIES: usize = 64;
 
 #[cfg(test)]

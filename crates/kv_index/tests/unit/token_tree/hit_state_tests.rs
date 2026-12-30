@@ -75,6 +75,32 @@ fn is_answer(hit: &PrefixMatchResult, states: &[PagesHeld]) -> bool {
     states.iter().any(is_longest) && is_held == (len > 0)
 }
 
+fn split_target(tree: &TokenTree, changes: &str) -> Option<NodeRef> {
+    let (_, path) = changes
+        .split(' ')
+        .find(|change| change.starts_with('+') && change.contains("xy"))?
+        .split_once(':')?;
+    let tokens = pages(path);
+    let mut rem = tokens.as_slice();
+    let mut curr = Arc::clone(&tree.root);
+    while rem.len() >= PAGE_SIZE {
+        let key = page_key_of(rem, PAGE_SIZE);
+        let child = Arc::clone(curr.children.get(&key)?.value());
+        let len = {
+            let guard = child.tokens.read();
+            let shared = common_page_prefix(rem, &guard, PAGE_SIZE);
+            if shared < guard.len() {
+                drop(guard);
+                return Some(child);
+            }
+            shared
+        };
+        rem = &rem[len..];
+        curr = child;
+    }
+    None
+}
+
 #[test]
 fn a_hit_answers_from_states_the_tree_was_in_while_it_ran() {
     let (mut wrong, mut met, mut kept_out) = (Vec::new(), 0, 0);
@@ -86,6 +112,7 @@ fn a_hit_answers_from_states_the_tree_was_in_while_it_ran() {
             for gap in 0.. {
                 let tree = Arc::new(TokenTree::new());
                 made.split(' ').for_each(|change| apply(&tree, change));
+                let target = split_target(&tree, changes);
                 let states = Rc::new(RefCell::new(vec![state(&tree, &prompt)]));
                 let ran = Rc::new(Cell::new(None));
                 let (inside, seen, did) = (Arc::clone(&tree), Rc::clone(&states), Rc::clone(&ran));
@@ -93,10 +120,11 @@ fn a_hit_answers_from_states_the_tree_was_in_while_it_ran() {
                 HIT_GAPS.with(|cell| {
                     *cell.borrow_mut() = (
                         gap,
-                        Some(Box::new(move |node: &Node| {
-                            // Where the hit holds the edge, its split has to wait for the hit.
-                            let is_out =
-                                changes.contains("xy") && node.tokens.try_write().is_none();
+                        Some(Box::new(move |_: &Node| {
+                            // Where the hit holds the edge to be split, that split has to wait.
+                            let is_out = target
+                                .as_ref()
+                                .is_some_and(|node| node.tokens.try_write().is_none());
                             did.set(Some(!is_out));
                             for change in changes.split(' ').filter(|_| !is_out) {
                                 apply(&inside, change);
@@ -127,7 +155,7 @@ fn a_hit_answers_from_states_the_tree_was_in_while_it_ran() {
     assert_eq!(wrong, [], "(changes, fused, gap, length, named, listed)");
     assert_eq!(
         (met, kept_out),
-        (24, 6),
+        (26, 4),
         "gaps the changes ran in, and were kept out of"
     );
 }
@@ -249,6 +277,31 @@ fn a_retry_keeps_lfu_counts_and_stops_under_churn() {
         assert_eq!(recorded.get(), fused);
     }
 
+    for fused in [false, true] {
+        let tree = Arc::new(TokenTree::with_policy(EvictionPolicy::Lfu));
+        tree.insert_tokens(&pages("a"), "t0");
+        let inside = Arc::clone(&tree);
+        HIT_GAPS.with(|cell| {
+            *cell.borrow_mut() = (
+                1,
+                Some(Box::new(move |_| {
+                    inside.remove_tenant_all(&tenant("t0"));
+                    inside.insert_tokens(&pages("ab"), "t1");
+                })),
+            );
+        });
+        let hit = if fused {
+            tree.match_and_insert_with(&pages("ab"), |_| None)
+        } else {
+            tree.match_prefix_with_counts(&pages("ab"))
+        };
+        assert!(HIT_GAPS.with(|cell| cell.take().1).is_none());
+        assert_eq!(hit.matched_token_count, 2 * PAGE_SIZE);
+        assert_eq!(hit.tenant, tenant("t1"));
+        let fresh = below(&tree.root);
+        assert_eq!(fresh.hit_count.load(Ordering::Relaxed), 2, "fused={fused}");
+    }
+
     let handle = thread::Builder::new()
         .stack_size(256 * 1024)
         .spawn(move || {
@@ -260,7 +313,7 @@ fn a_retry_keeps_lfu_counts_and_stops_under_churn() {
                 let n2 = below(&n1);
                 let retries = Rc::new(Cell::new(0));
                 arm_churn(
-                    n1,
+                    Arc::clone(&n1),
                     n2,
                     intern_tenant("t0"),
                     Rc::new(Cell::new(false)),
@@ -273,14 +326,57 @@ fn a_retry_keeps_lfu_counts_and_stops_under_churn() {
                     tree.match_prefix_with_counts(&prompt)
                 };
                 HIT_GAPS.with(|cell| *cell.borrow_mut() = (0, None));
-                assert_eq!(retries.get(), 1 + MAX_HIT_RETRIES, "fused={fused}");
-                assert_eq!(hit.matched_token_count, 0);
+                assert_eq!(retries.get(), 2 + MAX_HIT_RETRIES, "fused={fused}");
+                assert_eq!(hit.matched_token_count, 2 * PAGE_SIZE);
                 assert_eq!(hit.input_token_count, prompt.len());
-                assert!(hit.matched_tenants.is_empty());
+                assert_eq!(
+                    (hit.tenant, hit.matched_tenants),
+                    (tenant("t0"), vec![tenant("t0")])
+                );
+                assert_eq!(n1.hit_count.load(Ordering::Relaxed), 0);
                 if fused {
                     assert_eq!(tree.tenant_token_size(&tenant("t2")), prompt.len());
                 }
             }
+
+            let tree = TokenTree::new();
+            tree.insert_tokens(&pages("ab"), "t0");
+            let n1 = below(&tree.root);
+            let retries = Rc::new(Cell::new(0));
+            fn arm_single(
+                n1: NodeRef,
+                key: TenantKey,
+                saw_touch: Rc<Cell<bool>>,
+                retries: Rc<Cell<usize>>,
+            ) {
+                HIT_GAPS.with(|cell| {
+                    *cell.borrow_mut() = (
+                        0,
+                        Some(Box::new(move |_: &Node| {
+                            if saw_touch.replace(true) {
+                                saw_touch.set(false);
+                                retries.set(retries.get() + 1);
+                                n1.tenant_last_access_time.clear();
+                            } else {
+                                n1.tenant_last_access_time.insert(key.clone(), 1);
+                            }
+                            arm_single(n1, key, saw_touch, retries);
+                        })),
+                    );
+                });
+            }
+            arm_single(
+                n1,
+                intern_tenant("t0"),
+                Rc::new(Cell::new(false)),
+                Rc::clone(&retries),
+            );
+            let hit = tree.match_prefix_with_counts(&pages("ab"));
+            HIT_GAPS.with(|cell| *cell.borrow_mut() = (0, None));
+            assert_eq!(retries.get(), 2 + MAX_HIT_RETRIES);
+            assert_eq!(hit.matched_token_count, 0);
+            assert_eq!(hit.tenant, tenant("empty"));
+            assert!(hit.matched_tenants.is_empty());
         })
         .expect("spawn");
     handle.join().expect("churn thread");
