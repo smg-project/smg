@@ -1,13 +1,21 @@
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Barrier,
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use kv_index::{hash_node_path, hash_token_head, record_in};
+use openai_protocol::model_card::ModelCard;
 use smg_worker::{
-    registry::RemoteWorkerState, test_support::ready_worker, worker::WorkerStatus, UNKNOWN_MODEL_ID,
+    identity::basic::{Worker, WorkerType},
+    registry::RemoteWorkerState,
+    test_support::{ready_worker, BasicWorkerBuilder},
+    worker::WorkerStatus,
+    UNKNOWN_MODEL_ID,
 };
 
 use super::*;
@@ -1050,175 +1058,542 @@ fn credited(trees: &LentTrees, text: &str, worker: &str) -> bool {
     trees.credit((MODEL, hash_node_path(text)), worker, || true)
 }
 
-fn came(trees: &LentTrees, text: &str) -> usize {
-    trees.texts_came([text].into_iter(), |_, _| true)
+fn repair(trees: &LentTrees, asked: Instant, text: &str, holders: &[(&str, u32)]) -> usize {
+    trees.apply_repair(MODEL, asked, [(text, holders.iter().copied())], |_| true)
+}
+
+fn holders_by_hash(trees: &LentTrees, text: &str) -> Vec<String> {
+    let Some((_, tenants)) = trees.string_tree(MODEL).entry_by_hash(hash_node_path(text)) else {
+        return Vec::new();
+    };
+    let mut named: Vec<_> = tenants.into_iter().map(|(t, _)| t.to_string()).collect();
+    named.sort();
+    named
+}
+
+fn stamp_of(trees: &LentTrees, text: &str, worker: &str) -> Option<u64> {
+    let (_, tenants) = trees
+        .string_tree(MODEL)
+        .entry_by_hash(hash_node_path(text))?;
+    tenants
+        .into_iter()
+        .find_map(|(t, s)| (&*t == worker).then_some(s))
+}
+
+fn doc_with_ttl(ttl_s: u32, sweep_s: u64) -> PolicySpec {
+    let mut doc = document(1_000_000, sweep_s);
+    doc.index.get_mut("*").expect("default").ttl_s = Some(ttl_s);
+    doc
+}
+
+fn serving(url: &str, worker_type: WorkerType, models: &[&str]) -> Arc<dyn Worker> {
+    let cards: Vec<_> = models.iter().map(|&m| ModelCard::new(m)).collect();
+    Arc::new(
+        BasicWorkerBuilder::new(url)
+            .models(cards)
+            .worker_type(worker_type)
+            .build(),
+    )
 }
 
 #[test]
-fn a_peers_send_names_its_worker_at_once_or_when_its_text_comes() {
-    let trees = owner(document(1_000_000, 3_600));
+fn a_repair_names_holders_with_their_peer_age() {
+    let trees = owner(doc_with_ttl(60, 30));
     let text = "a prompt a peer sent";
-    for worker in [B, A, B] {
-        assert!(!credited(&trees, text, worker), "its text is not here");
-    }
-    assert_eq!(came(&trees, text), 2, "each that waited");
-    assert_eq!(named_at(&trees, text), [A, B]);
-    assert_eq!(came(&trees, text), 0, "once");
+    assert!(!credited(&trees, text, A), "text absent until repair");
+    let now = Instant::now();
+    assert_eq!(repair(&trees, now, text, &[(A, 30)]), 1);
+    assert_eq!(holders_by_hash(&trees, text), [A]);
+    let (clock, _) = trees.dated_text_tree(MODEL).expect("dated tree");
+    let stamp = stamp_of(&trees, text, A).expect("stamped");
+    assert!(
+        clock.idle_secs(StampKind::String, stamp, now) >= 30,
+        "peer age preserved, never fresh"
+    );
+    assert!(credited(&trees, text, B), "later delta hits directly");
+    assert_eq!(holders_by_hash(&trees, text), [A, B]);
 
-    assert!(credited(&trees, text, "http://c:1"), "at once");
-    assert_eq!(named_at(&trees, text), [A, B, "http://c:1"]);
+    let store = Arc::clone(&trees.stores.lock()[0].trees);
+    store.evict_idle(Duration::from_secs(60), now + Duration::from_secs(35));
+    assert_eq!(named_at(&trees, text), [B], "peer-aged A expired first");
 }
 
-/// The texts are kept for no worker, so no prompt is routed by one, and a purge leaves them.
 #[test]
-fn one_answer_serves_every_prompt_it_brought() {
-    let trees = owner(document(1_000_000, 3_600));
-    let text = |prompt| format!("a system prompt, then prompt {prompt}");
-    let texts: Vec<String> = (0..200).map(text).collect();
-    let mut answers = 0;
-    for text in &texts {
-        if !credited(&trees, text, A) {
-            answers += 1;
-            assert_eq!(
-                trees.texts_came(texts.iter().map(String::as_str), |_, _| true),
-                1
-            );
-        }
-        assert_eq!(named_at(&trees, text), [A]);
-    }
-    assert_eq!(answers, 1);
-
+fn a_flush_fences_stale_repairs_and_allows_newer_ones() {
+    let trees = owner(doc_with_ttl(3_600, 30));
+    let (old, fresh) = ("a prompt before flush", "a prompt after flush");
+    let before_flush = Instant::now();
+    assert_eq!(repair(&trees, before_flush, old, &[(A, 1), (B, 1)]), 2);
     trees.forget_workers(&[A]);
-    assert!(named_at(&trees, &texts[7]).is_empty());
-    assert!(credited(&trees, &texts[7], B), "its text is still here");
-    assert_eq!(named_at(&trees, &texts[7]), [B]);
-    let mut sizes = trees.string_tree(MODEL).get_tenant_char_count();
-    sizes.retain(|_, size| *size > 0);
-    assert!(sizes.into_keys().eq([B]), "no name of the texts' own");
+    assert_eq!(named_at(&trees, old), [B]);
+
+    // In-flight repair started before the flush is rejected for A even at idle_secs = 1.
+    assert_eq!(repair(&trees, before_flush, old, &[(A, 1), (B, 1)]), 1);
+    assert_eq!(named_at(&trees, old), [B]);
+
+    // Backdate A's purge by 30 s: age >= 30 stays fenced, age < 30 applies.
+    let now = Instant::now();
+    *trees.forgotten.lock().workers.get_mut(A).expect("recorded") = now - Duration::from_secs(30);
+    assert_eq!(repair(&trees, now, old, &[(A, 30)]), 0);
+    assert_eq!(named_at(&trees, old), [B]);
+    assert_eq!(repair(&trees, now, fresh, &[(A, 10)]), 1);
+    assert_eq!(named_at(&trees, fresh), [A]);
 }
 
 #[test]
-fn the_texts_of_peers_are_held_to_their_size() {
-    let trees = owner(document(1_000_000, 3_600));
-    let text = |prompt: usize| format!("{prompt:04}{}", "p".repeat(1 << 20));
-    let texts: Vec<String> = (0..40).map(text).collect();
-    for page in texts.chunks(2) {
-        trees.texts_came(page.iter().map(String::as_str), |_, _| true);
-        assert!(trees.heard.total_char_size() <= HEARD_KEPT);
+fn a_removed_worker_is_not_named_by_a_repair() {
+    let trees = owner(doc_with_ttl(3_600, 30));
+    let registry = WorkerRegistry::new();
+    let mut events = registry.subscribe_events();
+    let id = registry
+        .register(serving(A, WorkerType::Regular, &[MODEL]))
+        .expect("register");
+    let before_remove = Instant::now();
+    registry.remove(&id);
+    let mut left = Left::default();
+    while let Ok(event) = events.try_recv() {
+        left.note(&event);
     }
-    assert!(!credited(&trees, &texts[0], A), "the oldest went");
-    assert!(credited(&trees, &texts[39], A));
+    trees.forget_the_removed(&left);
+
+    let text = "a prompt of a removed worker";
+    let takes = |w: &str| registry.get_by_url(w).is_some();
+    assert_eq!(
+        trees.apply_repair(MODEL, Instant::now(), [(text, [(A, 1)])], takes),
+        0
+    );
+    assert!(trees.stores.lock().is_empty(), "no store for rejected hold");
+    assert_eq!(
+        repair(&trees, before_remove, text, &[(A, 1)]),
+        0,
+        "forgotten fence blocks even if takes were stale"
+    );
 }
 
 #[test]
-fn a_send_that_the_host_does_not_take_makes_no_tree_and_names_nobody() {
-    let trees = owner(document(1_000_000, 3_600));
-    let (text, other) = ("a prompt of no use here", "one whose worker turned");
-    assert!(trees.credit((MODEL, hash_node_path(text)), A, || false));
-    assert!(trees.stores.lock().is_empty(), "no tree is made");
-    assert_eq!(came(&trees, text), 0);
-
-    assert!(!credited(&trees, other, A));
-    let named = trees.texts_came([other].into_iter(), |_, worker| worker != A);
-    assert_eq!(named, 0);
-    assert!(named_at(&trees, other).is_empty());
-}
-
-#[test]
-fn a_purge_drops_what_waits_for_the_worker_that_left_alone() {
-    let trees = owner(document(1_000_000, 3_600));
-    let text = "a prompt sent to two workers ahead of a flush";
-    for worker in [A, B] {
-        assert!(!credited(&trees, text, worker));
-    }
-    trees.forget_workers(&[A]);
-    assert_eq!(came(&trees, text), 1);
-    assert_eq!(named_at(&trees, text), [B]);
-}
-
-/// The worker leaves, and another registers at its address, between the check and the write.
-#[test]
-fn a_purge_beside_a_credit_waits_for_it_and_takes_it_out() {
-    let trees = owner(document(1_000_000, 3_600));
-    let (known, waits) = ("a prompt that is known", "one that waits for its text");
+fn a_purge_beside_a_credit_or_repair_waits_and_takes_it_out() {
+    let trees = owner(doc_with_ttl(3_600, 30));
+    let (known, repaired) = ("a prompt that is known", "a prompt brought by repair");
     trees
         .string_tree(MODEL)
         .insert_text_with_hash(known, B, hash_node_path(known));
+    let (gate, done) = (Barrier::new(2), AtomicBool::new(false));
     thread::scope(|scope| {
-        let purge_beside = || {
-            let purge = scope.spawn(|| trees.forget_workers(&[A]));
-            // Long enough for a purge that waits for nothing.
-            let bound = Instant::now() + Duration::from_millis(200);
-            while !purge.is_finished() && Instant::now() < bound {
+        let purge = scope.spawn(|| {
+            gate.wait();
+            trees.forget_workers(&[A]);
+            done.store(true, Ordering::Release);
+        });
+        let takes = || {
+            let held = trees.forgotten.try_lock().is_none();
+            gate.wait();
+            assert!(held, "holds forgotten lock");
+            for _ in 0..64 {
                 thread::yield_now();
             }
-            assert!(!purge.is_finished(), "it waits for the credit");
+            assert!(!done.load(Ordering::Acquire), "purge waits for credit");
             true
         };
-        assert!(trees.credit((MODEL, hash_node_path(known)), A, purge_beside));
+        assert!(trees.credit((MODEL, hash_node_path(known)), A, takes));
+        purge.join().expect("purge");
     });
     assert_eq!(named_at(&trees, known), [B]);
 
-    assert!(!credited(&trees, waits, A));
+    // Backdate A's purge so the repair is allowed when it enters, then race a fresh purge.
+    let now = Instant::now();
+    *trees.forgotten.lock().workers.get_mut(A).expect("recorded") = now - Duration::from_secs(30);
+    let (gate, done) = (Barrier::new(2), AtomicBool::new(false));
     thread::scope(|scope| {
-        let purge_beside = |_: &str, _: &str| {
-            let purge = scope.spawn(|| trees.forget_workers(&[A]));
-            thread::sleep(Duration::from_millis(50));
-            !purge.is_finished()
+        let purge = scope.spawn(|| {
+            gate.wait();
+            trees.forget_workers(&[A]);
+            done.store(true, Ordering::Release);
+        });
+        let takes = |_: &str| {
+            let held = trees.forgotten.try_lock().is_none();
+            gate.wait();
+            assert!(held, "holds forgotten lock");
+            for _ in 0..64 {
+                thread::yield_now();
+            }
+            assert!(!done.load(Ordering::Acquire), "purge waits for repair");
+            true
         };
-        let named = trees.texts_came([waits].into_iter(), purge_beside);
-        assert_eq!(named, 1);
+        assert_eq!(
+            trees.apply_repair(MODEL, now, [(repaired, [(A, 5)])], takes),
+            1
+        );
+        purge.join().expect("purge");
     });
-    assert!(named_at(&trees, waits).is_empty());
+    assert!(named_at(&trees, repaired).is_empty());
 }
 
-/// Each prompt past the bound drops the oldest that waits, and the drop is counted once.
 #[test]
-fn a_full_list_of_sends_that_wait_drops_the_oldest_alone() {
-    let trees = owner(document(1_000_000, 3_600));
-    let text = |at: usize| format!("prompt {at}");
-    for at in 0..SENT_KEPT {
-        assert!(!credited(&trees, &text(at), A));
+fn a_restarted_worker_gets_no_old_prompts_from_a_repair() {
+    let trees = owner(doc_with_ttl(3_600, 30));
+    let registry = WorkerRegistry::new();
+    let mut events = registry.subscribe_events();
+    let id = registry
+        .register(serving(A, WorkerType::Regular, &[MODEL]))
+        .expect("register");
+    registry.remove(&id);
+    registry
+        .register(serving(A, WorkerType::Regular, &[MODEL]))
+        .expect("re-register");
+    let mut left = Left::default();
+    while let Ok(event) = events.try_recv() {
+        left.note(&event);
     }
-    assert!(
-        !credited(&trees, &text(SENT_KEPT - 1), B),
-        "it waits already"
+    trees.forget_the_removed(&left);
+    assert!(registry.get_by_url(A).is_some());
+
+    let (old, fresh) = ("old process prompt", "new process prompt");
+    let now = Instant::now();
+    assert_eq!(repair(&trees, now, old, &[(A, 10)]), 0);
+    assert!(named_at(&trees, old).is_empty());
+
+    *trees.forgotten.lock().workers.get_mut(A).expect("recorded") = now - Duration::from_secs(30);
+    assert_eq!(repair(&trees, now, fresh, &[(A, 5)]), 1);
+    assert_eq!(named_at(&trees, fresh), [A]);
+}
+
+#[test]
+fn a_replaced_worker_is_gated_by_takes_on_repair() {
+    let trees = owner(doc_with_ttl(3_600, 30));
+    let registry = WorkerRegistry::new();
+    let mut events = registry.subscribe_events();
+    let id = registry
+        .register(serving(A, WorkerType::Regular, &[MODEL]))
+        .expect("register");
+    assert!(registry.replace(&id, serving(A, WorkerType::Regular, &["other"])));
+    let mut left = Left::default();
+    while let Ok(event) = events.try_recv() {
+        left.note(&event);
+    }
+    assert!(!left.asks_for_a_purge());
+
+    let text = "a prompt for model";
+    let serves = |w: &str| {
+        registry
+            .get_by_url(w)
+            .is_some_and(|w| w.supports_model(MODEL))
+    };
+    assert_eq!(
+        trees.apply_repair(MODEL, Instant::now(), [(text, [(A, 5)])], serves),
+        0
     );
-    assert_eq!(trees.take_sent(|_, _, _| ()), 0, "none is dropped for it");
-    for at in SENT_KEPT..SENT_KEPT + 3 {
-        assert!(!credited(&trees, &text(at), A));
-    }
-    assert_eq!(trees.awaited.lock().sends.len(), SENT_KEPT);
-    assert_eq!(trees.take_sent(|_, _, _| ()), 3);
-    assert_eq!(trees.take_sent(|_, _, _| ()), 0, "once");
-    let named = [2, 3, SENT_KEPT - 1, SENT_KEPT + 2].map(|at| came(&trees, &text(at)));
-    assert_eq!(named, [0, 1, 2, 1]);
+    assert!(trees.stores.lock().is_empty());
 
-    // A purged hash that enters again is not dropped behind its stale entry in the queue.
-    trees.forget_workers(&[A, B]);
-    let again = text(5);
-    assert!(!credited(&trees, &again, A));
-    for at in 0..SENT_KEPT - 1 {
-        assert!(!credited(&trees, &format!("fresh {at}"), B));
-    }
-    assert_eq!(trees.take_sent(|_, _, _| ()), 0);
-    assert_eq!(came(&trees, &again), 1);
-    assert!(trees.awaited.lock().order.len() <= SENT_KEPT * 2);
+    assert!(registry.replace(&id, serving(A, WorkerType::Regular, &[MODEL])));
+    assert_eq!(
+        trees.apply_repair(MODEL, Instant::now(), [(text, [(A, 5)])], serves),
+        1
+    );
+    assert_eq!(named_at(&trees, text), [A]);
 }
 
 #[test]
-fn a_model_whose_index_is_no_tree_has_no_text_tree() {
-    let mut stated = document(1_000, 0);
-    stated.index.insert("hashed".to_owned(), hashed(180, 60));
-    let trees = owner(stated);
-    assert!(trees.text_tree("hashed").is_none());
+fn an_expired_repair_holder_is_not_applied() {
+    let trees = owner(doc_with_ttl(60, 30));
+    let text = "a prompt with finite ttl";
+    let now = Instant::now();
+    assert_eq!(repair(&trees, now, text, &[(A, 60), (B, 61)]), 0);
+    assert!(trees.stores.lock().is_empty(), "expired makes no store");
+    assert_eq!(repair(&trees, now, text, &[(A, 60), (B, 59)]), 1);
+    assert_eq!(named_at(&trees, text), [B]);
+
+    let unswept = owner(document(1_000_000, 0));
+    assert_eq!(repair(&unswept, now, text, &[(A, 100_000)]), 1);
+    let (clock, _) = unswept.dated_text_tree(MODEL).expect("dated tree");
+    let stamp = stamp_of(&unswept, text, A).expect("stamped");
+    assert!(clock.idle_secs(StampKind::String, stamp, now) >= 100_000);
+}
+
+#[test]
+fn a_duplicate_repair_is_idempotent_and_keeps_fresher_local_stamps() {
+    let trees = owner(doc_with_ttl(3_600, 30));
+    let text = "a prompt repaired twice";
+    let now = Instant::now();
+    assert_eq!(repair(&trees, now, text, &[(A, 60)]), 1);
+    let first = stamp_of(&trees, text, A).expect("first stamp");
+    assert_eq!(repair(&trees, now, text, &[(A, 60)]), 1);
+    assert_eq!(holders_by_hash(&trees, text), [A]);
+    assert!(stamp_of(&trees, text, A).expect("second stamp") <= first + 1);
+
+    // Local insert stamps fresher than any peer repair; a later older repair keeps it.
+    sent_text(&trees, MODEL, text);
+    let local = stamp_of(&trees, text, A).expect("local stamp");
+    assert!(local > first);
+    assert_eq!(repair(&trees, Instant::now(), text, &[(A, 60)]), 1);
+    assert_eq!(stamp_of(&trees, text, A), Some(local));
+}
+
+#[test]
+fn two_peers_repairs_keep_both_holders_with_their_own_ages() {
+    let trees = owner(doc_with_ttl(60, 30));
+    let text = "a prompt held on two workers";
+    let now = Instant::now();
+    assert_eq!(repair(&trees, now, text, &[(A, 10)]), 1);
+    assert_eq!(repair(&trees, now, text, &[(B, 50)]), 1);
+    assert_eq!(holders_by_hash(&trees, text), [A, B]);
+    let sa = stamp_of(&trees, text, A).expect("A");
+    let sb = stamp_of(&trees, text, B).expect("B");
+    assert!(sa > sb);
+
+    let store = Arc::clone(&trees.stores.lock()[0].trees);
+    store.evict_idle(Duration::from_secs(60), now + Duration::from_secs(20));
+    assert_eq!(
+        named_at(&trees, text),
+        [A],
+        "older B expired, younger A kept"
+    );
+}
+
+#[test]
+fn a_repair_follows_policy_reloads_of_index_kind_and_ttl() {
+    let mut hash_doc = document(1_000, 0);
+    hash_doc.index.insert("hashed".to_owned(), hashed(180, 60));
+    let trees = owner(hash_doc.clone());
     assert!(trees.dated_text_tree("hashed").is_none());
-    let lent = trees.text_tree(MODEL).expect("a tree");
-    assert!(Arc::ptr_eq(&lent, &trees.string_tree(MODEL)));
-    let (clock, dated) = trees.dated_text_tree(MODEL).expect("a dated tree");
-    assert!(Arc::ptr_eq(&dated, &lent));
-    let old = clock.stamp(kv_index::StampKind::String, 60, Instant::now());
-    assert!(clock.idle_secs(kv_index::StampKind::String, old, Instant::now()) >= 60);
+    assert!(trees.credit(("hashed", hash_node_path("p")), A, || true));
+    assert_eq!(
+        trees.apply_repair("hashed", Instant::now(), [("p", [(A, 5)])], |_| true),
+        0
+    );
+    assert!(trees.stores.lock().is_empty());
+
+    // Reload Tree -> Hash mid-repair stops applying further entries.
+    let tree_doc = doc_with_ttl(3_600, 30);
+    trees.follow(tree_doc.clone());
+    let mut to_hash = tree_doc.clone();
+    to_hash.index.insert(MODEL.to_owned(), hashed(180, 60));
+    let entries = [("first prompt", [(A, 5)]), ("second prompt", [(A, 5)])];
+    let calls = AtomicUsize::new(0);
+    let applied = trees.apply_repair(MODEL, Instant::now(), entries, |_| {
+        if calls.fetch_add(1, Ordering::Relaxed) == 1 {
+            trees.follow(to_hash.clone());
+        }
+        true
+    });
+    assert_eq!(applied, 1);
+    trees.follow(tree_doc);
+    assert_eq!(named_at(&trees, "first prompt"), [A]);
+    assert!(named_at(&trees, "second prompt").is_empty());
+
+    // Reload Hash -> Tree with tighter TTL (60 s) rejects 120 s and applies 30 s into new store.
+    trees.follow(doc_with_ttl(60, 30));
+    assert_eq!(
+        repair(&trees, Instant::now(), "tight", &[(A, 120), (B, 30)]),
+        1
+    );
+    assert_eq!(named_at(&trees, "tight"), [B]);
+}
+
+#[test]
+fn an_unknown_worker_in_a_repair_is_not_named_and_makes_no_store() {
+    let trees = owner(doc_with_ttl(3_600, 30));
+    assert!(trees.credit((MODEL, hash_node_path("unknown")), A, || false));
+    assert_eq!(
+        trees.apply_repair(MODEL, Instant::now(), [("unknown", [(A, 5)])], |_| false),
+        0
+    );
+    assert!(trees.stores.lock().is_empty());
+}
+
+#[test]
+fn forgotten_is_bounded_and_cleared_without_weakening_fences() {
+    let trees = owner(doc_with_ttl(3_600, 30));
+    let now = Instant::now();
+    let old_base = now - Duration::from_secs(20);
+    let new_base = now - Duration::from_secs(5);
+    {
+        let mut forgotten = trees.forgotten.lock();
+        let half = SENT_KEPT / 2;
+        for i in 0..SENT_KEPT {
+            let at = if i <= half {
+                old_base + Duration::from_micros(i as u64)
+            } else {
+                new_base + Duration::from_micros(i as u64)
+            };
+            forgotten
+                .workers
+                .insert(TenantId::from(format!("http://w{i}:1")), at);
+        }
+    }
+    trees.forget_workers(&["http://newest:1"]);
+    {
+        let forgotten = trees.forgotten.lock();
+        assert!(forgotten.workers.len() < SENT_KEPT);
+        assert!(forgotten.floor.is_some());
+    }
+    let evicted = "http://w0:1";
+    let retained = format!("http://w{}:1", SENT_KEPT - 1);
+    assert_eq!(repair(&trees, now, "evicted old", &[(evicted, 25)]), 0);
+    assert_eq!(repair(&trees, now, "evicted fresh", &[(evicted, 10)]), 1);
+    assert_eq!(repair(&trees, now, "retained old", &[(&retained, 10)]), 0);
+    assert_eq!(repair(&trees, now, "retained fresh", &[(&retained, 2)]), 1);
+
+    trees.forget_the_removed(&Left {
+        addresses: Vec::new(),
+        unheard: 1,
+    });
+    assert!(trees.forgotten.lock().workers.is_empty());
+    assert_eq!(repair(&trees, now, "after lag", &[(B, 1)]), 0);
+}
+
+#[test]
+fn direct_repairs_share_single_multiturn_shared_prefix_and_repeated_prompts() {
+    const WORKERS: [&str; 4] = ["http://w0:1", "http://w1:1", "http://w2:1", "http://w3:1"];
+    let route = |trees: &LentTrees, text: &str, fallback: usize| -> (&'static str, bool) {
+        let tree = trees.string_tree(MODEL);
+        let found = tree.match_prefix_with_counts(text);
+        let hit = found.matched_char_count > 0 && !found.matched_tenants.is_empty();
+        let chosen = if hit {
+            let t = found.matched_tenants[0].as_ref();
+            WORKERS
+                .iter()
+                .copied()
+                .find(|w| *w == t)
+                .unwrap_or(WORKERS[fallback % 4])
+        } else {
+            WORKERS[fallback % 4]
+        };
+        tree.match_and_insert_with(text, |_| Some(chosen));
+        (chosen, hit)
+    };
+    let sync = |src: &LentTrees, dst: &LentTrees| -> (usize, usize) {
+        let mut batch = Vec::new();
+        src.take_sent(|m, h, w| batch.push((m.to_owned(), h, w.to_string())));
+        let mut missed = 0;
+        let asked = Instant::now();
+        for (m, h, w) in &batch {
+            if !dst.credit((m, *h), w, || true) {
+                missed += 1;
+            }
+        }
+        if missed > 0 {
+            let (clock, st) = src.dated_text_tree(MODEL).expect("src tree");
+            let now = Instant::now();
+            let raw: Vec<(String, Vec<(TenantId, u32)>)> = st
+                .iter_entries()
+                .map(|(p, ts)| {
+                    let aged = ts
+                        .into_iter()
+                        .map(|(w, s)| (w, clock.idle_secs(StampKind::String, s, now)))
+                        .collect();
+                    (p, aged)
+                })
+                .collect();
+            let entries = raw
+                .iter()
+                .map(|(p, ts)| (p.as_str(), ts.iter().map(|(w, a)| (&**w, *a))));
+            dst.apply_repair(MODEL, asked, entries, |_| true);
+        }
+        (batch.len(), missed)
+    };
+
+    // W1: single-pass 8 prompts A -> B
+    let (a, b) = (
+        owner(doc_with_ttl(3_600, 30)),
+        owner(doc_with_ttl(3_600, 30)),
+    );
+    a.keep_sent();
+    b.keep_sent();
+    let prompts: Vec<String> = (0..8)
+        .map(|i| format!("{i} {}", "shared suffix words. ".repeat(15)))
+        .collect();
+    let chosen: Vec<_> = prompts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| route(&a, p, i).0)
+        .collect();
+    assert_eq!(sync(&a, &b), (8, 8));
+    let w1_hits = prompts
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let (w, hit) = route(&b, p, (i + 1) % 4);
+            hit && w == chosen[*i]
+        })
+        .count();
+    assert_eq!(w1_hits, 8);
+
+    // W2: 8 conversations x 4 turns alternating A <-> B
+    let (a, b) = (
+        owner(doc_with_ttl(3_600, 30)),
+        owner(doc_with_ttl(3_600, 30)),
+    );
+    a.keep_sent();
+    b.keep_sent();
+    let mut convs: Vec<String> = (0..8)
+        .map(|i| format!("conv-{i:02} {}", "system context ".repeat(20)))
+        .collect();
+    let mut last = [""; 8];
+    let mut w2_hits = 0;
+    for turn in 0..4 {
+        let (cur, other) = if turn % 2 == 0 { (&a, &b) } else { (&b, &a) };
+        for i in 0..8 {
+            convs[i].push_str(&format!(" | turn-{turn}-{i} {}", "body ".repeat(12)));
+            let (w, hit) = route(cur, &convs[i], (i + turn) % 4);
+            if turn > 0 && hit && w == last[i] {
+                w2_hits += 1;
+            }
+            last[i] = w;
+        }
+        sync(cur, other);
+    }
+    assert_eq!(w2_hits, 24);
+
+    // W3: shared system prompt + 20 distinct user turns A -> 20 new on B
+    let (a, b) = (
+        owner(doc_with_ttl(3_600, 30)),
+        owner(doc_with_ttl(3_600, 30)),
+    );
+    a.keep_sent();
+    b.keep_sent();
+    let sys = "You are a helpful assistant. ".repeat(40);
+    let mut holder = "";
+    for i in 0..20 {
+        let (w, _) = route(&a, &format!("{sys} user-a-{i} {}", "q ".repeat(10)), 2);
+        if i == 0 {
+            holder = w;
+        }
+    }
+    assert_eq!(sync(&a, &b), (20, 20));
+    let w3_hits = (0..20)
+        .filter(|j| {
+            let (w, hit) = route(&b, &format!("{sys} user-b-{j} {}", "d ".repeat(10)), 0);
+            hit && w == holder
+        })
+        .count();
+    assert_eq!(w3_hits, 20);
+
+    // W4: verbatim repeat (8 prompts sent twice on A across 2 syncs -> B)
+    let (a, b) = (
+        owner(doc_with_ttl(3_600, 30)),
+        owner(doc_with_ttl(3_600, 30)),
+    );
+    a.keep_sent();
+    b.keep_sent();
+    let chosen: Vec<_> = prompts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| route(&a, p, i).0)
+        .collect();
+    assert_eq!(sync(&a, &b), (8, 8));
+    for (i, p) in prompts.iter().enumerate() {
+        route(&a, p, i);
+    }
+    assert_eq!(sync(&a, &b), (8, 0), "second pass hits directly");
+    let w4_hits = prompts
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let (w, hit) = route(&b, p, (i + 1) % 4);
+            hit && w == chosen[*i]
+        })
+        .count();
+    assert_eq!(w4_hits, 8);
 }
 
 #[test]

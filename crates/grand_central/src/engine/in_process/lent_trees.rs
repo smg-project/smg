@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::BTreeSet,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
@@ -8,8 +8,8 @@ use std::{
 };
 
 use kv_index::{
-    hash_node_path, ModelPlacements, ModelTrees, PlacementMap, StampClock, TenantId, TokenTree,
-    Tree as StringTree,
+    hash_node_path, ModelPlacements, ModelTrees, PlacementMap, StampClock, StampKind, TenantId,
+    TokenTree, Tree as StringTree,
 };
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use rustc_hash::FxHashMap;
@@ -90,20 +90,45 @@ pub enum TreeWord<'a> {
     },
 }
 
-/// Prompts kept per tree between takes ([`LentTrees::take_sent`]) and waiting peer sends.
+/// Prompts kept per tree between takes ([`LentTrees::take_sent`]) and purge timestamps kept
+/// before the oldest half folds into `Forgotten::floor`.
 const SENT_KEPT: usize = 1 << 14;
 
-/// The size, in a string tree's own unit, of the texts kept of peers' answers.
-const HEARD_KEPT: usize = 1 << 25;
-
-/// The sends of peers that wait for their text: by its path hash, its turn and each send.
+/// Purge timestamps that fence stale repair entries from before a flush or worker removal.
 #[derive(Debug, Default)]
-struct Awaited {
-    sends: FxHashMap<u64, (u64, Vec<(String, TenantId)>)>,
-    /// Each waiting hash with its turn, oldest first, to make room for a new one.
-    order: VecDeque<(u64, u64)>,
-    next: u64,
-    dropped: u64,
+struct Forgotten {
+    workers: FxHashMap<TenantId, Instant>,
+    floor: Option<Instant>,
+}
+
+impl Forgotten {
+    fn note(&mut self, left: &Left, now: Instant) {
+        if left.unheard > 0 {
+            self.floor = self.floor.max(Some(now));
+            self.workers.clear();
+            return;
+        }
+        for address in &left.addresses {
+            if let Some(at) = self.workers.get_mut(address.as_str()) {
+                *at = (*at).max(now);
+                continue;
+            }
+            if self.workers.len() >= SENT_KEPT {
+                let mut times: Vec<_> = self.workers.values().copied().collect();
+                let mid = times.len() / 2;
+                let cut = *times.select_nth_unstable(mid).1;
+                self.floor = self.floor.max(Some(cut));
+                self.workers.retain(|_, at| *at > cut);
+            }
+            self.workers.insert(TenantId::from(address.as_str()), now);
+        }
+    }
+
+    fn blocks(&self, worker: &str, asked: Instant, idle_secs: u32) -> bool {
+        let age = Duration::from_secs(u64::from(idle_secs));
+        let fence = self.workers.get(worker).copied().max(self.floor);
+        fence.is_some_and(|at| age >= asked.saturating_duration_since(at))
+    }
 }
 
 /// The owner of the trees the engine is lent: for each model a token tree, a string tree, a token
@@ -114,9 +139,7 @@ pub struct LentTrees<H> {
     stores: Mutex<Vec<SizedTrees>>,
     placements: Mutex<Vec<TimedPlacements>>,
     keeps_sent: AtomicBool,
-    awaited: Mutex<Awaited>,
-    /// The texts of peers' answers, for no worker: no decision reads it.
-    heard: StringTree,
+    forgotten: Mutex<Forgotten>,
     host: Arc<H>,
 }
 
@@ -244,8 +267,7 @@ impl<H: TreeHost> LentTrees<H> {
             stores: Mutex::new(Vec::new()),
             placements: Mutex::new(Vec::new()),
             keeps_sent: AtomicBool::new(false),
-            awaited: Mutex::default(),
-            heard: StringTree::new(),
+            forgotten: Mutex::default(),
             host: Arc::new(host),
         }
     }
@@ -462,124 +484,103 @@ impl<H: TreeHost> LentTrees<H> {
     }
 
     /// Hands `each` each sent prompt since the last call, hashed on this thread, and returns
-    /// how many full logs or waiting lists left out.
+    /// how many full end logs left out.
     pub fn take_sent(&self, mut each: impl FnMut(&str, u64, &TenantId)) -> u64 {
-        let trees = self.string_trees().into_iter();
-        let take = |(model, tree): (String, Arc<StringTree>)| {
-            tree.take_ends(|path_hash, worker| each(&model, path_hash, worker))
-        };
-        trees.map(take).sum::<u64>() + std::mem::take(&mut self.awaited.lock().dropped)
+        self.string_trees()
+            .into_iter()
+            .map(|(m, t)| t.take_ends(|h, w| each(&m, h, w)))
+            .sum()
     }
 
     fn string_trees(&self) -> Vec<(String, Arc<StringTree>)> {
         let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
-        let trees = stores
+        stores
             .iter()
-            .map(|(trees, _)| trees.string_trees_by_model());
-        trees.flatten().collect()
+            .flat_map(|(trees, _)| trees.string_trees_by_model())
+            .collect()
     }
 
     /// Names `worker` as the one a peer just sent `model`'s prompt of `path_hash`, if it `takes`
-    /// it. `false` where the text is not here: the worker then waits for [`Self::texts_came`].
+    /// it. `false` where the tree lacks the text: the caller then asks a peer for a repair.
     pub fn credit(
         &self,
         (model, path_hash): (&str, u64),
         worker: &str,
         takes: impl FnOnce() -> bool,
     ) -> bool {
-        // Held over the write: the purge of a worker that leaves meanwhile comes behind it.
-        let mut awaited = self.awaited.lock();
-        let Some(tree) = takes().then(|| self.text_tree(model)).flatten() else {
+        // Held over the check and write so a concurrent purge waits and removes the worker behind it.
+        let _guard = self.forgotten.lock();
+        let Some((_, _, tree)) = takes().then(|| self.text_store(model, None)).flatten() else {
             return true;
         };
-        if tree.insert_tenant_by_hash(path_hash, worker) {
-            return true;
-        }
-        if let Some((text, _)) = self.heard.entry_by_hash(path_hash) {
-            tree.insert_text_with_hash_unless_named(&text, worker, path_hash, None);
-            return true;
-        }
-        let Awaited {
-            sends,
-            order,
-            next,
-            dropped,
-        } = &mut *awaited;
-        let list = if sends.contains_key(&path_hash) {
-            &mut sends.entry(path_hash).or_default().1
-        } else {
-            while sends.len() >= SENT_KEPT {
-                let Some((oldest, at)) = order.pop_front() else {
-                    break;
-                };
-                if sends.get(&oldest).is_some_and(|(t, _)| *t == at) {
-                    sends.remove(&oldest);
-                    *dropped += 1;
-                }
-            }
-            if order.len() >= SENT_KEPT * 2 {
-                order.retain(|(hash, at)| sends.get(hash).is_some_and(|(t, _)| *t == *at));
-            }
-            let at = *next;
-            *next = at.wrapping_add(1);
-            order.push_back((path_hash, at));
-            &mut sends.entry(path_hash).or_insert((at, Vec::new())).1
-        };
-        let send = (model.to_owned(), TenantId::from(worker));
-        list.retain(|earlier| *earlier != send);
-        list.push(send);
-        false
+        tree.insert_tenant_by_hash(path_hash, worker)
     }
 
-    /// Keeps the `texts` of a peer's answer for sends to come, and names the workers that wait for
-    /// one and still take it, no other: the rest of the answer is older. Returns how many it named.
-    pub fn texts_came<'t>(
+    /// Applies a peer's repair entries for `model`, requested at `requested_at`. Each holder is
+    /// stamped with its peer `idle_secs` (never fresh) and skipped when expired, forgotten since
+    /// its time, or rejected by `takes`. Returns the count of holders applied.
+    pub fn apply_repair<'t>(
         &self,
-        texts: impl Iterator<Item = &'t str>,
-        takes: impl Fn(&str, &str) -> bool,
+        model: &str,
+        requested_at: Instant,
+        entries: impl IntoIterator<Item = (&'t str, impl IntoIterator<Item = (&'t str, u32)>)>,
+        takes: impl Fn(&str) -> bool,
     ) -> usize {
-        let mut named = 0;
-        for text in texts {
+        let mut applied = 0;
+        for (text, holders) in entries {
             if text.is_empty() {
                 continue;
             }
             let path_hash = hash_node_path(text);
-            self.heard
-                .insert_text_with_hash_unless_named(text, "a peer", path_hash, None);
-            let mut awaited = self.awaited.lock();
-            let sends = awaited.sends.remove(&path_hash).map(|(_, sends)| sends);
-            for (model, worker) in sends.iter().flatten() {
-                let tree = takes(model, worker).then(|| self.text_tree(model));
-                if let Some(tree) = tree.flatten() {
-                    tree.insert_text_with_hash_unless_named(text, worker, path_hash, None);
-                    named += 1;
+            let forgotten = self.forgotten.lock();
+            let now = Instant::now();
+            let asked = requested_at.min(now);
+            let mut target = None;
+            for (worker, idle_secs) in holders {
+                if forgotten.blocks(worker, asked, idle_secs) || !takes(worker) {
+                    continue;
                 }
+                if target.is_none() {
+                    target = self.text_store(model, Some(idle_secs));
+                }
+                let Some((ttl, clock, tree)) = &target else {
+                    continue;
+                };
+                if ttl.is_some_and(|limit| idle_secs >= limit) {
+                    continue;
+                }
+                let stamp = clock.stamp(StampKind::String, idle_secs, now);
+                tree.insert_text_with_hash_unless_named(text, worker, path_hash, Some(stamp));
+                applied += 1;
             }
         }
-        self.heard.evict_tenant_by_size(HEARD_KEPT);
-        named
+        applied
     }
 
-    /// The lent string tree of `model`, or `None` when its index is not a tree.
-    pub fn text_tree(&self, model: &str) -> Option<Arc<StringTree>> {
-        let trees = self.text_trees(model)?;
-        Some(self.lent_string_tree(&trees, model))
-    }
-
-    /// [`Self::text_tree`], and the clock that dates its accesses.
+    /// The lent string tree of `model` and its clock, or `None` when its index is not a tree.
     pub fn dated_text_tree(&self, model: &str) -> Option<(StampClock, Arc<StringTree>)> {
-        let trees = self.text_trees(model)?;
-        Some((trees.stamp_clock(), self.lent_string_tree(&trees, model)))
+        self.text_store(model, None).map(|(_, c, t)| (c, t))
     }
 
-    fn text_trees(&self, model: &str) -> Option<Arc<ModelTrees>> {
+    fn text_store(
+        &self,
+        model: &str,
+        idle_secs: Option<u32>,
+    ) -> Option<(Option<u32>, StampClock, Arc<StringTree>)> {
         let mut stores = self.stores.lock();
         let (page, entry) = self.sized_by(model);
-        if entry.kind != IndexKind::Tree {
+        let ttl = (entry.sweep_s != u32::MAX).then(|| entry.ttl_seconds());
+        if entry.kind != IndexKind::Tree || ttl.zip(idle_secs).is_some_and(|(l, s)| s >= l) {
             return None;
         }
         let at = self.store_at(&mut stores, page, &entry);
-        Some(Arc::clone(&stores[at].trees))
+        let trees = Arc::clone(&stores[at].trees);
+        drop(stores);
+        Some((
+            ttl,
+            trees.stamp_clock(),
+            self.lent_string_tree(&trees, model),
+        ))
     }
 
     fn takes(&self, key: &str, stays: impl Fn(&IndexSpec) -> bool) -> bool {
@@ -827,14 +828,8 @@ impl<H: TreeHost> LentTrees<H> {
         if let Some(events) = left.unheard() {
             self.host.says(TreeWord::Unheard { events });
         }
-        let stays = |send: &(String, TenantId)| {
-            left.unheard == 0 && !left.addresses.iter().any(|address| **address == *send.1)
-        };
-        // A credit under way ends first, and the purge below finds it.
-        self.awaited.lock().sends.retain(|_, (_, sends)| {
-            sends.retain(stays);
-            !sends.is_empty()
-        });
+        // Record purge times before walking stores so concurrent credits/repairs serialize behind it.
+        self.forgotten.lock().note(left, Instant::now());
         // The stores are copied out and the lock let go first: a purge walks a
         // tree up to three times a worker, and a table's build asks under this lock.
         let stores: Vec<_> = self.stores.lock().iter().map(SizedTrees::maps).collect();
