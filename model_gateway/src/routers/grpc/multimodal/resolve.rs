@@ -6,8 +6,7 @@ use std::sync::Arc;
 use axum::response::Response;
 use llm_multimodal::{MediaPartOrder, Modality};
 use llm_tokenizer::{
-    chat_template::ChatTemplateContentFormat,
-    traits::{MediaHandling, Tokenizer},
+    chat_template::ChatTemplateContentFormat, registry::TokenizerEntry, traits::MediaHandling,
 };
 use openai_protocol::worker::MmProcessingMode;
 use smg_worker::identity::basic::WorkerType;
@@ -55,12 +54,13 @@ pub(crate) struct MediaContext {
 pub(crate) async fn resolve_media(
     components: &SharedComponents,
     model_id: &str,
-    tokenizer: &dyn Tokenizer,
+    tokenizer_entry: &TokenizerEntry,
     stage: &'static str,
     plan: impl FnOnce() -> MediaPlan,
     record_media: bool,
     has_tools: bool,
 ) -> Result<ResolvedMedia, Response> {
+    let tokenizer = tokenizer_entry.tokenizer.as_ref();
     let record = |plan: &MediaPlan| {
         for &modality in plan.modalities() {
             Metrics::record_mm_request_media(
@@ -129,24 +129,6 @@ pub(crate) async fn resolve_media(
             "Multimodal content detected but multimodal processing is not available",
         ));
     };
-    // Bound straight from the lookup: a named `Option` moved from here would
-    // keep its slot in this future beside `entry` across the await below.
-    let Some(entry) = components
-        .tokenizer_registry
-        .get_by_name(model_id)
-        .or_else(|| components.tokenizer_registry.get_by_id(model_id))
-    else {
-        error!(
-            function = stage,
-            model = %model_id,
-            "Tokenizer entry not found for multimodal processing"
-        );
-        return Err(error::bad_request(
-            "multimodal_config_missing",
-            format!("Tokenizer not found for model: {model_id}"),
-        ));
-    };
-
     // Drop the limits before the order lookup. This future is inlined into the boxed route and
     // stage futures per request, and its largest state already holds the prepared placeholders.
     let (placeholders, model_config) = {
@@ -156,8 +138,8 @@ pub(crate) async fn resolve_media(
             model_id,
             tokenizer,
             mm_components,
-            &entry.id,
-            &entry.source,
+            &tokenizer_entry.id,
+            &tokenizer_entry.source,
             &engine_limits,
             |format| multimodal::fleet_reads_format(&components.worker_registry, model_id, format),
         )
@@ -218,8 +200,8 @@ pub(crate) async fn resolve_media(
             plan,
             placeholders,
             components: Arc::clone(mm_components),
-            tokenizer_id: entry.id,
-            tokenizer_source: entry.source,
+            tokenizer_id: tokenizer_entry.id.clone(),
+            tokenizer_source: tokenizer_entry.source.clone(),
             model_config: Some(model_config),
         }),
     })

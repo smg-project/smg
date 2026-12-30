@@ -725,10 +725,11 @@ async fn in_flight_multimodal_request_survives_config_eviction() {
         ..base
     });
 
+    let entry = app_context.tokenizer_registry.get_by_name(MODEL).unwrap();
     let resolved = resolve_media(
         &components,
         MODEL,
-        &*tokenizer,
+        &entry,
         "test",
         || {
             MediaPlan::new([MediaContentPart::ImageUrl {

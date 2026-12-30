@@ -127,8 +127,10 @@ pub(crate) async fn prepare_chat_like(
         .map_err(|message| content_refusal(request, provider, media_listing, message, |_| true))?;
     {
         // Step 0: Resolve tokenizer from registry (cached for reuse in response processing)
-        let tokenizer =
-            utils::resolve_tokenizer(ctx, "ChatPreparationStage::prepare_chat").map_err(|e| *e)?;
+        let tokenizer_entry =
+            utils::resolve_tokenizer_entry(ctx, "ChatPreparationStage::prepare_chat")
+                .map_err(|e| *e)?;
+        let tokenizer = &tokenizer_entry.tokenizer;
         token_ids::validate_logit_bias_token_ids(
             request.logit_bias.as_ref(),
             tokenizer.as_ref(),
@@ -158,7 +160,7 @@ pub(crate) async fn prepare_chat_like(
                     multimodal::media_plan_chat_as_rendered(
                         &request.messages,
                         &request.other,
-                        &*tokenizer,
+                        &**tokenizer,
                         rendered.tools.as_deref().map(<[_]>::len),
                     )
                 };
@@ -177,13 +179,14 @@ pub(crate) async fn prepare_chat_like(
         let media = multimodal::resolve_media(
             &ctx.components,
             model_id,
-            &*tokenizer,
+            &tokenizer_entry,
             "ChatPreparationStage::execute",
             || plan,
             true,
             body_ref.tools.is_some(),
         )
         .await?;
+        let tokenizer = tokenizer_entry.tokenizer;
         let media_order = media.media_order;
 
         // Step 1: Process messages and apply chat template (a render long

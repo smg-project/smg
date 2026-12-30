@@ -19,11 +19,12 @@ use llm_tokenizer::{
         ChatTemplateContentFormat, ChatTemplateParams, IndexedMessageError, PreparedTools,
         TemplateFailure, TemplateRefusal, ThinkingKeyName,
     },
+    registry::TokenizerEntry,
     traits::{
         ChatTemplateOutput, ControlSpan, Encoding, PromptEncoding, Tokenizer,
         ToolCallArgumentsPolicy,
     },
-    StopRules, StopSequenceConfig, StopSequenceDecoder,
+    StopRules, StopSequenceConfig, StopSequenceDecoder, TokenizerRegistry,
 };
 use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
@@ -140,16 +141,11 @@ pub(crate) async fn send_error_sse_with_code(
     let _ = tx.send(Ok(Bytes::from(frame))).await;
 }
 
-/// Resolve tokenizer from registry and cache it in request context.
-///
-/// This is a helper to avoid duplicating tokenizer resolution logic across
-/// preparation stages (chat, generate, embedding).
-///
-/// Returns the tokenizer Arc, which is also cached in `ctx.state.tokenizer`.
-pub(crate) fn resolve_tokenizer(
-    ctx: &mut RequestContext,
+fn lookup_tokenizer<T>(
+    ctx: &RequestContext,
     stage_name: &str,
-) -> Result<Arc<dyn Tokenizer>, Box<Response>> {
+    lookup: impl FnOnce(&TokenizerRegistry, &str) -> Option<T>,
+) -> Result<T, Box<Response>> {
     let model_id = ctx.input.model_id.as_str();
     if ctx.input.model_resolved
         && model_id != UNKNOWN_MODEL_ID
@@ -162,29 +158,47 @@ pub(crate) fn resolve_tokenizer(
         return Err(Box::new(error::model_not_found(model_id)));
     }
 
-    let tokenizer = ctx
-        .components
-        .tokenizer_registry
-        .get(model_id)
-        .ok_or_else(|| {
-            let served = ctx
-                .components
-                .worker_registry
-                .contains_canonical_model(model_id);
-            let failure = ctx.components.tokenizer_load_failures.get(model_id);
-            Box::new(missing_tokenizer_response(
-                stage_name,
-                model_id,
-                served,
-                ctx.components.tokenizer_autoload,
-                failure.as_ref(),
-            ))
-        })?;
+    lookup(&ctx.components.tokenizer_registry, model_id).ok_or_else(|| {
+        let served = ctx
+            .components
+            .worker_registry
+            .contains_canonical_model(model_id);
+        let failure = ctx.components.tokenizer_load_failures.get(model_id);
+        Box::new(missing_tokenizer_response(
+            stage_name,
+            model_id,
+            served,
+            ctx.components.tokenizer_autoload,
+            failure.as_ref(),
+        ))
+    })
+}
 
-    // Cache tokenizer in context for reuse in response processing stage
+/// Resolve tokenizer from registry and cache it in `ctx.state.tokenizer`.
+pub(crate) fn resolve_tokenizer(
+    ctx: &mut RequestContext,
+    stage_name: &str,
+) -> Result<Arc<dyn Tokenizer>, Box<Response>> {
+    let tokenizer = lookup_tokenizer(ctx, stage_name, TokenizerRegistry::get)?;
     ctx.state.tokenizer = Some(tokenizer.clone());
-
     Ok(tokenizer)
+}
+
+pub(crate) fn lookup_tokenizer_entry(
+    registry: &TokenizerRegistry,
+    id: &str,
+) -> Option<TokenizerEntry> {
+    registry.get_by_name(id).or_else(|| registry.get_by_id(id))
+}
+
+/// Resolve a single [`TokenizerEntry`] snapshot and cache its tokenizer in `ctx.state.tokenizer`.
+pub(crate) fn resolve_tokenizer_entry(
+    ctx: &mut RequestContext,
+    stage_name: &str,
+) -> Result<TokenizerEntry, Box<Response>> {
+    let entry = lookup_tokenizer(ctx, stage_name, lookup_tokenizer_entry)?;
+    ctx.state.tokenizer = Some(Arc::clone(&entry.tokenizer));
+    Ok(entry)
 }
 
 /// Lines per second the tokenizer-window WARN admits per model, and the

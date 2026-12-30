@@ -8,6 +8,7 @@ use llm_tokenizer::{
     chat_template::{
         ChatTemplateContentFormat, ChatTemplateParams, PreparedTools, ThinkingKeyName,
     },
+    registry::TokenizerEntry,
     traits::{ControlSpan, PromptEncoding, Tokenizer, ToolCallArgumentsPolicy},
 };
 use openai_protocol::{
@@ -326,7 +327,7 @@ pub fn listed_tools<'t>(
 pub(crate) async fn resolve_messages_media(
     components: &SharedComponents,
     model_id: &str,
-    tokenizer: &dyn Tokenizer,
+    tokenizer_entry: &TokenizerEntry,
     messages: &[InputMessage],
     record_media: bool,
     has_tools: bool,
@@ -334,7 +335,7 @@ pub(crate) async fn resolve_messages_media(
     resolve_media(
         components,
         model_id,
-        tokenizer,
+        tokenizer_entry,
         "resolve_messages_media",
         || multimodal::media_plan_messages(messages),
         record_media,

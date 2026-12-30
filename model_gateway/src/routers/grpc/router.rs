@@ -50,7 +50,7 @@ use super::{
         streaming::StreamingProcessor,
     },
     spec::MessagesTools,
-    utils::{message_utils, missing_tokenizer_response, ParserResolver},
+    utils::{lookup_tokenizer_entry, message_utils, missing_tokenizer_response, ParserResolver},
 };
 use crate::{
     app_context::AppContext,
@@ -724,7 +724,9 @@ impl GrpcRouter {
         if !self.worker_registry.contains_model(model_id) {
             return Err(error::model_not_found(model_id));
         }
-        let Some(tokenizer) = self.shared_components.tokenizer_registry.get(model_id) else {
+        let Some(tokenizer_entry) =
+            lookup_tokenizer_entry(&self.shared_components.tokenizer_registry, model_id)
+        else {
             return Err(missing_tokenizer_response(
                 "GrpcRouter::count_prompt_tokens",
                 model_id,
@@ -746,7 +748,7 @@ impl GrpcRouter {
         let media = message_utils::resolve_messages_media(
             &self.shared_components,
             model_id,
-            &*tokenizer,
+            &tokenizer_entry,
             prompt.messages,
             record_media,
             !tools.is_empty(),
@@ -754,7 +756,7 @@ impl GrpcRouter {
         .await?;
         message_utils::count_input_tokens(
             prompt,
-            tokenizer,
+            tokenizer_entry.tokenizer,
             &tools,
             media.placeholders(),
             media.media_order,
