@@ -2789,8 +2789,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
 
 - **Text:** chat, `/v1/messages`, completions and `/generate` (naming a model) over HTTP, with text or token ids, sampling, and a response format.
 
-- **Images that the body holds, in chat and `/v1/messages`:** as base64 with an `image/` type, or as a `data:image/` URL.
-  Where the gateway can pass a body on unread, one over `--max-buffered-request-bytes` (1 MiB by default) gets no copy: raise it for larger images.
+- **Images that the body holds, in chat and `/v1/messages`:** as base64 of a PNG, JPEG, GIF or WebP, or as a `data:image` URL.
 
 - **Tools that the client runs:** a chat tool of the type `function`, and a tool of `/v1/messages` that is `custom` or has no type.
   Their calls go along, and their results as text or as such images.
@@ -2817,7 +2816,7 @@ To keep it from such a worker, register the worker by `POST /workers` with a key
   Each is counted.
 
 - gRPC requests, realtime sessions and audio uploads get none, and are not counted yet.
-  Nor is a body over `--max-buffered-request-bytes`, which the gateway passes on unread.
+  Nor is a body that the gateway passes on unread because it is over `--max-buffered-request-bytes` (1 MiB by default): raise it for larger images.
 
 - Under a `shadow` the gateway reads every smaller body whole before it sends it, also where no retries are configured.
   `smg_router_request_body_path_total` counts both kinds of body as it does under retries: `retryable` and `retry_forfeited`.

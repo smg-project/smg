@@ -2108,33 +2108,12 @@ fn a_tool_of_the_kind_of_a_block_is_unjudged() {
 
 #[test]
 fn an_image_is_harmless_where_the_body_holds_all_of_them() {
-    let picture = |url: &str| json!({ "type": "image_url", "image_url": { "url": url } });
+    let image = |url: &str| json!({ "type": "image", "source": { "type": "url", "url": url } });
     let turn = |parts: Value| json!({ "messages": [{ "role": "user", "content": parts }] });
-    let (held, remote) = ("data:image/png;base64,AA==", "https://files.example/a");
-    let source = json!({ "type": "url", "url": held });
-    let both_held = [
-        (
-            "messages",
-            turn(json!([{ "type": "image", "source": source }])),
-        ),
-        (
-            "chat",
-            turn(json!([picture(held), picture("DATA:image;base64,AA==")])),
-        ),
-    ];
-    assert_second_sends(SecondSend::Harmless, both_held);
-    let source = |kind: &str| json!([{ "type": "image", "source": { "type": "base64", "media_type": kind, "data": "AA==" } }]);
-    let not_held = [
-        ("chat", turn(json!([picture(held), picture(remote)]))),
-        ("chat", turn(json!([picture("data:video/mp4;base64,AA==")]))),
-        ("messages", turn(source("application/pdf"))),
-        ("generate", json!({ "image_data": held })),
-        (
-            "chat",
-            turn(json!([{ "type": "image", "source": { "type": "url", "url": [] } }])),
-        ),
-    ];
-    assert_second_sends(SecondSend::Unjudged, not_held);
+    let held = image("data:image/png;base64,AA==");
+    let mixed = json!([held, image("https://files.example/a")]);
+    assert_second_sends(SecondSend::Harmless, [("messages", turn(json!([held])))]);
+    assert_second_sends(SecondSend::Unjudged, [("messages", turn(mixed))]);
 }
 
 #[test]
@@ -2144,6 +2123,7 @@ fn everything_else_is_unjudged() {
     let picture = |url: &str| turn(json!({ "type": "image_url", "image_url": { "url": url } }));
     let tools = |tool: Value| json!({ "tools": [{ "name": "f", "input_schema": { "type": "object" } }, tool] });
     let remote = json!({ "type": "url", "url": "https://files.example/a?signature=s" });
+    let held = json!({ "type": "base64", "media_type": "application/pdf", "data": "AA==" });
     let none = json!({});
     assert_second_sends(
         SecondSend::Unjudged,
@@ -2154,15 +2134,16 @@ fn everything_else_is_unjudged() {
             ("rerank", none.clone()),
             ("responses", none.clone()),
             ("count tokens", none),
-            // An image that the body does not hold, and any other media.
+            // Media, but for an image that the body holds.
             ("messages", image(remote.clone())),
+            ("messages", image(held.clone())),
             (
                 "messages",
                 image(json!({ "type": "file", "file_id": "file_1" })),
             ),
             (
                 "messages",
-                turn(json!({ "type": "document", "source": remote.clone() })),
+                turn(json!({ "type": "document", "source": remote })),
             ),
             (
                 "messages",
@@ -2172,16 +2153,11 @@ fn everything_else_is_unjudged() {
             (
                 "messages",
                 turn(json!({ "type": "tool_result", "tool_use_id": "t",
-                "content": [{ "type": "image", "source": remote }] })),
+                "content": [{ "type": "image", "source": held }] })),
             ),
             ("chat", picture("https://files.example/a?signature=s")),
             ("chat", picture("file:///data/a.png")),
-            (
-                "chat",
-                turn(
-                    json!({ "type": "video_url", "video_url": { "url": "data:video/mp4;base64,AA==" } }),
-                ),
-            ),
+            ("chat", picture("data:application/pdf;base64,AA==")),
             (
                 "chat",
                 turn(

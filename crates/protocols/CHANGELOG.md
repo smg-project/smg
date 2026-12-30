@@ -65,7 +65,8 @@ All notable changes to `openai-protocol` are recorded here, newest first.
   `SecondSend`. A chat, Messages, completions or `/generate` request is `Harmless` where it holds
   nothing but text or token ids, sampling, tools that the client runs, and the fields that a
   coding agent sends with each request, and in chat and Messages also images that the body
-  holds, as base64 or a `data:` URL. Anything else is `Unjudged`, other media included.
+  holds, as base64 of a PNG, JPEG, GIF or WebP or as a `data:` URL. Anything else is
+  `Unjudged`, other media included.
 - Z.AI profile support for GLM-5.4 (`glm-5.4` / `glm_loop`), matching GLM-5.3-Flash sampling
   defaults, `temperature` in `[0, 1]`, `do_sample` boolean validation, `tool_reference` content
   parts, forced thinking (refusing `thinking.type: disabled`), and three-tier effort mapping
