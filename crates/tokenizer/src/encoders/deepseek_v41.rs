@@ -1091,13 +1091,45 @@ struct PreparedMessages<'a> {
 }
 
 /// Non-generic V4.1 preprocessing shared by marked-string and direct-span sinks.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarksState {
+    Unknown,
+    Clean,
+    Dirty,
+}
+
+enum DirectOutcome {
+    Done(V41Render),
+    Fallback(MarksState),
+}
+
 fn prepare_messages<'a>(
+    messages: Cow<'a, [Value]>,
+    request_tools: Option<&'a [Value]>,
+    request_response_format: Option<Value>,
+    thinking_mode: ThinkingMode,
+    params: EncodeParams,
+    continue_final_message: bool,
+) -> Result<PreparedMessages<'a>, DsEncodingError> {
+    prepare_messages_inner(
+        messages,
+        request_tools,
+        request_response_format,
+        thinking_mode,
+        params,
+        continue_final_message,
+        MarksState::Unknown,
+    )
+}
+
+fn prepare_messages_inner<'a>(
     mut messages: Cow<'a, [Value]>,
     request_tools: Option<&'a [Value]>,
     request_response_format: Option<Value>,
     thinking_mode: ThinkingMode,
     params: EncodeParams,
     continue_final_message: bool,
+    marks_state: MarksState,
 ) -> Result<PreparedMessages<'a>, DsEncodingError> {
     // The request's tools ride on the first system message, or on an empty
     // system message put ahead of the conversation when none stands (the
@@ -1153,9 +1185,11 @@ fn prepare_messages<'a>(
     // encoding's own rules apply: dropped before the last user-like turn with
     // the thinking (unless it holds an image, see `holds_image`), a user turn
     // otherwise.
-    let mut full_messages: Cow<'_, [Value]> = match messages {
-        Cow::Owned(owned) => Cow::Owned(marks::into_without_marks(owned)),
-        Cow::Borrowed(slice) => marks::without_marks(slice),
+    let mut full_messages: Cow<'_, [Value]> = match (marks_state, messages) {
+        (MarksState::Clean, m) => m,
+        (MarksState::Dirty, m) => Cow::Owned(marks::strip_slice(&m)),
+        (MarksState::Unknown, Cow::Owned(owned)) => Cow::Owned(marks::into_without_marks(owned)),
+        (MarksState::Unknown, Cow::Borrowed(slice)) => marks::without_marks(slice),
     };
     let continued_final_message = continue_final_message
         && full_messages
@@ -1336,17 +1370,74 @@ pub(crate) enum V41Render {
     },
 }
 
-/// Borrows unmodified text (`Some("")` for absent/null/non-string/`[]`; `None` needs flattening).
+/// Borrows single-string/part text length or all-text multi-part joined length;
+/// `None` means a non-text part needs flattening.
 #[inline]
-fn borrow_text(content: Option<&Value>) -> Option<&str> {
+fn borrow_text_len(content: Option<&Value>) -> Option<usize> {
     match content {
-        Some(Value::String(s)) => Some(s),
-        Some(Value::Array(p)) if p.len() == 1 => {
-            is_text_part_type(text(&p[0], "type")).then(|| text(&p[0], "text"))
+        Some(Value::String(s)) => Some(s.len()),
+        Some(Value::Array(p)) if !p.is_empty() => {
+            let mut total = (p.len() - 1).saturating_mul(2);
+            for part in p {
+                if !is_text_part_type(text(part, "type")) {
+                    return None;
+                }
+                total = total.saturating_add(text(part, "text").len());
+            }
+            Some(total)
         }
-        Some(Value::Array(p)) if !p.is_empty() => None,
-        _ => Some(""),
+        _ => Some(0),
     }
+}
+
+#[inline]
+fn push_direct_content(
+    spans: &mut SpanPrompt,
+    content: Option<&Value>,
+    grounding: bool,
+) -> Result<(), DsEncodingError> {
+    let push = |spans: &mut SpanPrompt, s: &str| {
+        if grounding {
+            push_grounding_text(spans, s);
+        } else {
+            spans.push_str(s);
+        }
+    };
+    match content {
+        Some(Value::String(s)) => push(spans, s),
+        Some(Value::Array(p)) => {
+            for (i, part) in p.iter().enumerate() {
+                let s = text(part, "text");
+                if contains_image_placeholder(s) {
+                    return Err(DsEncodingError::PlaceholderInText);
+                }
+                if i > 0 {
+                    spans.push_str("\n\n");
+                }
+                push(spans, s);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[inline]
+fn tool_call_id_str(tc: &Value) -> Option<&str> {
+    field(tc, "id").and_then(Value::as_str).or_else(|| {
+        field(tc, "function")
+            .and_then(|f| field(f, "id"))
+            .and_then(Value::as_str)
+    })
+}
+
+#[inline]
+fn tool_call_ord(tcs: &[Value], id: &str) -> usize {
+    tcs.iter()
+        .enumerate()
+        .rev()
+        .find_map(|(i, tc)| (tool_call_id_str(tc) == Some(id)).then_some(i))
+        .unwrap_or(0)
 }
 
 #[inline]
@@ -1354,11 +1445,10 @@ fn renders_reasoning(thinking: bool, drop_t: bool, idx: usize, last_user: Option
     thinking && (!drop_t || after_last_user(idx, last_user))
 }
 
-/// Two-pass V4.1 direct-span path (eligibility/sizing, then emission) for unmodified text and
-/// standalone-tool turns. Must match `prepare_messages` + `render_prepared` on every accepted
-/// conversation (update alongside `push_prefix`, `render_user`, `render_assistant`,
-/// `push_transition`, and tool merges; `direct_4000_conversations_cover_all_shapes_and_wo_eos`
-/// checks parity).
+/// Two-pass V4.1 direct-span path (eligibility/sizing, then emission) for text, multi-part
+/// all-text, and in-order `user`/`tool` turns. Must match `prepare_messages` + `render_prepared`
+/// on every accepted conversation (`direct_4000_conversations_cover_all_shapes_and_wo_eos` checks
+/// parity). Hands its mark-scan outcome to fallback so `prepare_messages` never re-scans marks.
 #[expect(clippy::too_many_arguments)]
 fn render_v41_direct(
     messages: &[Value],
@@ -1369,24 +1459,23 @@ fn render_v41_direct(
     params: EncodeParams,
     continue_final: bool,
     prefix_reserve: usize,
-) -> Result<Option<V41Render>, DsEncodingError> {
+) -> Result<DirectOutcome, DsEncodingError> {
     if has_rf
         || (req_tools.is_some() && messages.first().is_none_or(|m| text(m, "role") != "system"))
-        || marks::slice_carries_marks(messages)
     {
-        return Ok(None);
+        return Ok(DirectOutcome::Fallback(MarksState::Unknown));
+    }
+    if marks::slice_carries_marks(messages) {
+        return Ok(DirectOutcome::Fallback(MarksState::Dirty));
     }
     let thinking = mode == ThinkingMode::Thinking;
     let drop_t = params.drop_thinking && req_tools.is_none();
     let (mut last_user, mut prev, mut bytes, mut reasoning_bytes, mut ctrls) =
         (None, "", 0usize, 0usize, 0usize);
+    let (mut run_has_user, mut run_tools, mut prev_tool_ord) = (false, 0usize, 0usize);
+    let mut prev_asst_tcs: Option<(&[Value], bool)> = None;
     for (idx, msg) in messages.iter().enumerate() {
-        let (role, content, reasoning) = (
-            text(msg, "role"),
-            field(msg, "content"),
-            field(msg, "reasoning_content"),
-        );
-        validate_no_image_sp_tokens(content, reasoning)?;
+        let role = text(msg, "role");
         let sys0 = role == "system" && idx == 0;
         let bad = !msg.is_object()
             || !(sys0 || matches!(role, "user" | "assistant" | "tool"))
@@ -1394,45 +1483,73 @@ fn render_v41_direct(
             || field(msg, "tools").is_some_and(truthy)
             || field(msg, "response_format").is_some_and(truthy)
             || field(msg, "task").is_some_and(|v| !v.is_null());
-        let Some(txt) = (!bad).then(|| borrow_text(content)).flatten() else {
-            return Ok(None);
+        let content = field(msg, "content");
+        let Some(txt_len) = (!bad).then(|| borrow_text_len(content)).flatten() else {
+            return Ok(DirectOutcome::Fallback(MarksState::Clean));
         };
-        if matches!(content, Some(Value::Array(_))) && contains_image_placeholder(txt) {
-            return Err(DsEncodingError::PlaceholderInText);
+        if role == "tool"
+            && content.is_some_and(|v| !matches!(v, Value::String(_) | Value::Array(_)))
+        {
+            return Ok(DirectOutcome::Fallback(MarksState::Clean));
         }
-        let non_text = role == "tool"
-            && content.is_some_and(|v| !matches!(v, Value::String(_) | Value::Array(_)));
-        if non_text || (matches!(role, "user" | "tool") && matches!(prev, "user" | "tool")) {
-            return Ok(None);
-        }
-        if role == "user" {
-            last_user = Some(idx);
-            if drop_t {
-                reasoning_bytes = 0;
+        bytes = bytes.saturating_add(txt_len);
+        if matches!(role, "user" | "tool") {
+            if matches!(prev, "user" | "tool") {
+                bytes = bytes.saturating_add(2);
             }
-        }
-        bytes = bytes.saturating_add(txt.len());
-        if role == "tool" {
-            bytes = bytes.saturating_add(TOOL_RESULT_TAG_BYTES);
-        } else if role == "assistant" {
-            if thinking {
-                reasoning_bytes = reasoning_bytes
-                    .saturating_add(reasoning.and_then(Value::as_str).map_or(0, str::len));
+            if role == "user" {
+                run_has_user = true;
+                last_user = Some(idx);
+                if drop_t {
+                    reasoning_bytes = 0;
+                }
+            } else {
+                bytes = bytes.saturating_add(TOOL_RESULT_TAG_BYTES);
+                run_tools += 1;
+                if let Some((tcs, true)) = prev_asst_tcs {
+                    let ord = match field(msg, "tool_call_id") {
+                        None => tool_call_ord(tcs, ""),
+                        Some(Value::String(s)) => tool_call_ord(tcs, s),
+                        Some(_) => 0,
+                    };
+                    if run_tools >= 2 && ord < prev_tool_ord {
+                        return Ok(DirectOutcome::Fallback(MarksState::Clean));
+                    }
+                    prev_tool_ord = ord;
+                }
+                if run_has_user {
+                    last_user = Some(idx);
+                }
             }
-            for f in field(msg, "tool_calls")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|c| field(c, "function"))
-            {
-                let a = field(f, "arguments")
-                    .and_then(Value::as_str)
-                    .map_or(0, str::len);
-                bytes = bytes
-                    .saturating_add(text(f, "name").len())
-                    .saturating_add(a.saturating_mul(2))
-                    .saturating_add(TOOL_CALL_BYTES);
-                ctrls = ctrls.saturating_add(TOOL_CALL_CONTROLS);
+        } else {
+            run_has_user = false;
+            run_tools = 0;
+            prev_tool_ord = 0;
+            if role == "assistant" {
+                if thinking {
+                    reasoning_bytes = reasoning_bytes.saturating_add(
+                        field(msg, "reasoning_content")
+                            .and_then(Value::as_str)
+                            .map_or(0, str::len),
+                    );
+                }
+                if let Some(tcs) = field(msg, "tool_calls").and_then(Value::as_array) {
+                    let mut any_id = false;
+                    for c in tcs {
+                        any_id |= tool_call_id_str(c).is_some();
+                        if let Some(f) = field(c, "function") {
+                            let a = field(f, "arguments")
+                                .and_then(Value::as_str)
+                                .map_or(0, str::len);
+                            bytes = bytes
+                                .saturating_add(text(f, "name").len())
+                                .saturating_add(a.saturating_mul(2))
+                                .saturating_add(TOOL_CALL_BYTES);
+                            ctrls = ctrls.saturating_add(TOOL_CALL_CONTROLS);
+                        }
+                    }
+                    prev_asst_tcs = Some((tcs.as_slice(), any_id));
+                }
             }
         }
         prev = role;
@@ -1468,11 +1585,14 @@ fn render_v41_direct(
     let budget = params
         .effort_table
         .budget(params.reasoning_effort.unwrap_or(DEFAULT_REASONING_EFFORT));
+    let mut prev_role = "";
     for (idx, msg) in messages.iter().enumerate() {
-        let (role, txt) = (
+        let (role, content, reasoning) = (
             text(msg, "role"),
-            borrow_text(field(msg, "content")).unwrap_or(""),
+            field(msg, "content"),
+            field(msg, "reasoning_content"),
         );
+        validate_no_image_sp_tokens(content, reasoning)?;
         if idx == 0 && (thinking || role == "system") {
             spans.push_control(SYSTEM);
             if thinking {
@@ -1481,17 +1601,21 @@ fn render_v41_direct(
         }
         match role {
             "system" => {
-                spans.push_str(txt);
+                push_direct_content(&mut spans, content, false)?;
                 if let Some(s) = schemas {
                     push_tools_schemas(&mut spans, s);
                 }
             }
             "user" | "tool" => {
-                spans.push_control(USER);
+                if matches!(prev_role, "user" | "tool") {
+                    spans.push_str("\n\n");
+                } else {
+                    spans.push_control(USER);
+                }
                 if role == "tool" {
                     spans.push_str(TOOL_RESULT_OPEN);
                 }
-                spans.push_str(txt);
+                push_direct_content(&mut spans, content, false)?;
                 if role == "tool" {
                     spans.push_str(TOOL_RESULT_CLOSE);
                 }
@@ -1501,7 +1625,7 @@ fn render_v41_direct(
                     push_grounding_text(&mut spans, text(msg, "reasoning_content"));
                     spans.push_control(THINKING_END);
                 }
-                push_grounding_text(&mut spans, txt);
+                push_direct_content(&mut spans, content, true)?;
                 if let Some(tcs) = field(msg, "tool_calls").and_then(Value::as_array) {
                     if tcs.iter().any(|c| field(c, "function").is_some()) {
                         let mut hold = PromptScratchHold::take();
@@ -1516,20 +1640,22 @@ fn render_v41_direct(
                 }
             }
         }
-        if matches!(role, "user" | "tool")
-            && messages
-                .get(idx + 1)
-                .is_none_or(|n| text(n, "role") == "assistant")
-        {
-            spans.push_control(ASSISTANT);
-            spans.push_control(
-                if thinking && (!drop_t || at_or_after_last_user(idx, last_user)) {
-                    THINKING_START
-                } else {
-                    THINKING_END
-                },
-            );
+        if matches!(role, "user" | "tool") {
+            let next_role = messages.get(idx + 1).map(|n| text(n, "role"));
+            if !matches!(next_role, Some("user" | "tool"))
+                && next_role.is_none_or(|r| r == "assistant")
+            {
+                spans.push_control(ASSISTANT);
+                spans.push_control(
+                    if thinking && (!drop_t || at_or_after_last_user(idx, last_user)) {
+                        THINKING_START
+                    } else {
+                        THINKING_END
+                    },
+                );
+            }
         }
+        prev_role = role;
     }
     #[cfg(test)]
     {
@@ -1537,7 +1663,7 @@ fn render_v41_direct(
         tests::V41_FAST_DIRECT_CALLS.with(|c| c.set(c.get() + 1));
     }
     debug_assert!(!marks::has_marks(spans.text()));
-    Ok(Some(V41Render::Direct {
+    Ok(DirectOutcome::Done(V41Render::Direct {
         spans,
         continued_final_message: continued,
     }))
@@ -1545,7 +1671,7 @@ fn render_v41_direct(
 
 /// Single-pass V4.1 renderer: runs preprocessing once and emits [`SpanPrompt`]
 /// directly unless an image token or `content_blocks` requires the marked path,
-/// consulting `prepared_tools`'s shared DeepSeek tool-schema cache on both roads.
+/// consulting `prepared_tools`'s shared DeepSeek tool-schema cache on both paths.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn render_v41_with_prepared(
     messages: Cow<'_, [Value]>,
@@ -1557,7 +1683,7 @@ pub(crate) fn render_v41_with_prepared(
     continue_final_message: bool,
     prefix_reserve: usize,
 ) -> Result<V41Render, DsEncodingError> {
-    if let Some(direct) = render_v41_direct(
+    let marks_state = match render_v41_direct(
         &messages,
         request_tools.filter(|t| !t.is_empty()),
         prepared_tools,
@@ -1567,15 +1693,17 @@ pub(crate) fn render_v41_with_prepared(
         continue_final_message,
         prefix_reserve,
     )? {
-        return Ok(direct);
-    }
-    let prepared = prepare_messages(
+        DirectOutcome::Done(direct) => return Ok(direct),
+        DirectOutcome::Fallback(ms) => ms,
+    };
+    let prepared = prepare_messages_inner(
         messages,
         request_tools,
         request_response_format,
         thinking_mode,
         params,
         continue_final_message,
+        marks_state,
     )?;
     let continued_final_message = prepared.continued_final_message;
     if prepared.needs_marked {
@@ -1856,7 +1984,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn direct_falls_back_on_multi_part_merges_and_preserves_errors() {
+    fn direct_handles_multi_part_and_tool_merges_and_preserves_errors() {
         let solo_multi = vec![json!({
             "role": "user",
             "content": [
@@ -1875,7 +2003,7 @@ pub(crate) mod tests {
             false,
             0,
         );
-        assert_eq!(v41_fast_direct_calls(), fast_solo);
+        assert_eq!(v41_fast_direct_calls(), fast_solo + 1);
         assert!(s_solo.text().contains("part1\n\npart2"));
 
         let multi = vec![
@@ -1901,9 +2029,131 @@ pub(crate) mod tests {
         );
         assert_eq!(
             v41_fast_direct_calls(),
-            fast_before,
-            "multi-part and merged user turns must use fallback path"
+            fast_before + 1,
+            "all-text multi-part and merged user turns must use direct path"
         );
+        // Out-of-order parallel tool results with ids must fall back for sorting.
+        let ooo_tools = vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "second"}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "first"}),
+        ];
+        let fast_ooo = v41_fast_direct_calls();
+        let s_ooo = assert_v41_spans_match_flatten(
+            "ooo_parallel_tools",
+            &ooo_tools,
+            None,
+            None,
+            ThinkingMode::Chat,
+            params(None),
+            false,
+            0,
+        );
+        assert_eq!(v41_fast_direct_calls(), fast_ooo);
+        assert!(s_ooo.text().find("first").unwrap() < s_ooo.text().find("second").unwrap());
+        // Pin direct path (+1) on in-order parallel tools and [user, tool].
+        let in_order = vec![
+            json!({"role": "user", "content": "go"}),
+            json!({"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "first"}),
+            json!({"role": "tool", "tool_call_id": "c2", "content": "second"}),
+        ];
+        let fast_in = v41_fast_direct_calls();
+        let _ = assert_v41_spans_match_flatten(
+            "in_order_parallel_tools",
+            &in_order,
+            None,
+            None,
+            ThinkingMode::Chat,
+            params(None),
+            false,
+            0,
+        );
+        assert_eq!(v41_fast_direct_calls(), fast_in + 1);
+        let user_tool = vec![
+            json!({"role": "user", "content": "check"}),
+            json!({"role": "tool", "content": "ok"}),
+        ];
+        let fast_ut = v41_fast_direct_calls();
+        let _ = assert_v41_spans_match_flatten(
+            "user_then_tool",
+            &user_tool,
+            None,
+            None,
+            ThinkingMode::Chat,
+            params(None),
+            false,
+            0,
+        );
+        assert_eq!(v41_fast_direct_calls(), fast_ut + 1);
+
+        // Tool-call-id ordering matrix (absent/null/""/matching/other/number vs call ids).
+        let mk_call = |id: Option<&str>, name: &str| {
+            let mut m = serde_json::Map::new();
+            if let Some(s) = id {
+                m.insert("id".into(), json!(s));
+            }
+            m.insert("type".into(), json!("function"));
+            m.insert("function".into(), json!({"name": name, "arguments": "{}"}));
+            Value::Object(m)
+        };
+        let call_layouts: [Vec<Value>; 4] = [
+            vec![mk_call(Some("c1"), "a"), mk_call(Some("c2"), "b")],
+            vec![mk_call(Some("c1"), "a"), mk_call(Some(""), "b")],
+            vec![mk_call(Some("c1"), "a"), mk_call(Some("c1"), "b")],
+            vec![mk_call(None, "a"), mk_call(Some("c1"), "b")],
+        ];
+        let id_kinds: [Option<Value>; 6] = [
+            None,
+            Some(Value::Null),
+            Some(json!("")),
+            Some(json!("c1")),
+            Some(json!("other")),
+            Some(json!(7)),
+        ];
+        let mut pair_cases = 0usize;
+        for tcs in &call_layouts {
+            for k1 in &id_kinds {
+                for k2 in &id_kinds {
+                    let mut t1 = serde_json::Map::new();
+                    t1.insert("role".into(), json!("tool"));
+                    t1.insert("content".into(), json!("R1"));
+                    if let Some(v) = k1 {
+                        t1.insert("tool_call_id".into(), v.clone());
+                    }
+                    let mut t2 = serde_json::Map::new();
+                    t2.insert("role".into(), json!("tool"));
+                    t2.insert("content".into(), json!("R2"));
+                    if let Some(v) = k2 {
+                        t2.insert("tool_call_id".into(), v.clone());
+                    }
+                    let msgs = vec![
+                        json!({"role": "assistant", "content": "", "tool_calls": tcs}),
+                        Value::Object(t1),
+                        Value::Object(t2),
+                    ];
+                    let _ = assert_v41_spans_match_flatten(
+                        "tool_id_pair_matrix",
+                        &msgs,
+                        None,
+                        None,
+                        ThinkingMode::Chat,
+                        params(None),
+                        false,
+                        0,
+                    );
+                    pair_cases += 1;
+                }
+            }
+        }
+        assert_eq!(pair_cases, 144);
         let ph = format!("x{IMAGE_PLACEHOLDER}y");
         let err_cases = [
             vec![json!({"role": "user", "content": [{"type": "text", "text": ph}]})],
@@ -2070,6 +2320,342 @@ pub(crate) mod tests {
             fast_before + 5,
             "hostile 1MB, 5000-msg, discarded-reasoning, and lone-tool cases must hit direct path"
         );
+    }
+
+    #[test]
+    fn direct_reordered_marks_with_errors_and_fallbacks_match_prepared() {
+        let mark = format!("pre{}post", marks::START);
+        let ph = format!("x{IMAGE_PLACEHOLDER}y");
+        let split_ph = format!("<｜deep{}seek_image｜>", marks::START);
+        let (mut cases, mut ok_cases, mut err_cases) = (0usize, 0usize, 0usize);
+        let fast_before = v41_fast_direct_calls();
+        for mark_pos in 0..5usize {
+            for event_pos in 0..5usize {
+                for kind in 0..10usize {
+                    let mut msgs = vec![
+                        json!({"role": "system", "content": "sys"}),
+                        json!({"role": "user", "content": "u1"}),
+                        json!({"role": "assistant", "content": "a1"}),
+                        json!({"role": "tool", "content": "t1"}),
+                        json!({"role": "user", "content": "u2"}),
+                    ];
+                    if mark_pos != event_pos {
+                        msgs[mark_pos]["content"] = json!(mark);
+                    } else if kind != 5 {
+                        msgs[mark_pos]["_mark"] = json!(mark);
+                    } else {
+                        msgs[(mark_pos + 1) % 5]["content"] = json!(mark);
+                    }
+                    match kind {
+                        0 => msgs[event_pos]["content"] = json!(ph),
+                        1 => msgs[event_pos]["reasoning_content"] = json!(ph),
+                        2 => msgs[event_pos]["content"] = json!([{"type": "text", "text": ph}]),
+                        3 => msgs[event_pos]["content"] = json!(split_ph),
+                        4 => {
+                            msgs[event_pos]["content"] = json!([
+                                {"type": "text", "text": "p1"},
+                                {"type": "text", "text": "p2"}
+                            ]);
+                        }
+                        5 => msgs[event_pos] = json!(42),
+                        6 => msgs[event_pos]["role"] = json!("developer"),
+                        7 => msgs[event_pos]["content_blocks"] = json!([]),
+                        8 => msgs[event_pos]["task"] = json!("action"),
+                        _ => {
+                            msgs[event_pos]["role"] = json!("tool");
+                            let adj = if event_pos + 1 < 5 {
+                                event_pos + 1
+                            } else {
+                                event_pos - 1
+                            };
+                            msgs[adj]["role"] = json!("tool");
+                        }
+                    }
+                    assert!(marks::slice_carries_marks(&msgs));
+                    let got = render_v41(
+                        Cow::Borrowed(&msgs),
+                        None,
+                        None,
+                        ThinkingMode::Thinking,
+                        params(None),
+                        false,
+                        0,
+                    );
+                    let want = render_messages(
+                        Cow::Borrowed(&msgs),
+                        None,
+                        None,
+                        ThinkingMode::Thinking,
+                        params(None),
+                        false,
+                    );
+                    match (got, want) {
+                        (
+                            Ok(V41Render::Direct {
+                                spans,
+                                continued_final_message,
+                            }),
+                            Ok((w, wc)),
+                        ) => {
+                            let (wt, wr) = marks::flatten(&w).expect("flatten");
+                            assert_eq!(spans.text(), wt, "m={mark_pos} e={event_pos} k={kind}");
+                            assert_eq!(spans.controls(), wr.as_slice());
+                            assert_eq!(continued_final_message, wc);
+                            ok_cases += 1;
+                        }
+                        (
+                            Ok(V41Render::Marked {
+                                marked,
+                                continued_final_message,
+                            }),
+                            Ok((w, wc)),
+                        ) => {
+                            assert_eq!(&*marked, &*w);
+                            assert_eq!(continued_final_message, wc);
+                            ok_cases += 1;
+                        }
+                        (Err(ge), Err(we)) => {
+                            assert_eq!(
+                                ge.to_string(),
+                                we.to_string(),
+                                "m={mark_pos} e={event_pos} k={kind}"
+                            );
+                            err_cases += 1;
+                        }
+                        (g, w) => panic!(
+                            "mismatch m={mark_pos} e={event_pos} k={kind}: got={:?} want={:?}",
+                            g.err(),
+                            w.err()
+                        ),
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 250);
+        assert_eq!(ok_cases, 145);
+        assert_eq!(err_cases, 105);
+        assert_eq!(v41_fast_direct_calls(), fast_before);
+    }
+
+    #[test]
+    fn non_text_part_types_closed_against_is_text_part_type_and_render_v41() {
+        const NON_TEXT: [&str; 9] = [
+            "image",
+            "image_url",
+            "audio",
+            "video",
+            "refusal",
+            "reasoning",
+            "tool_use",
+            "",
+            "extra_text",
+        ];
+        assert_eq!(NON_TEXT.len(), 9);
+        let fast_before = v41_fast_direct_calls();
+        for ty in NON_TEXT {
+            assert!(!is_text_part_type(ty), "non-text type {ty:?} accepted");
+            let msgs = vec![json!({
+                "role": "user",
+                "content": [{"type": ty, "text": "x"}]
+            })];
+            let got = render_v41(
+                Cow::Borrowed(&msgs),
+                None,
+                None,
+                ThinkingMode::Chat,
+                params(None),
+                false,
+                0,
+            );
+            let want = render_messages(
+                Cow::Borrowed(&msgs),
+                None,
+                None,
+                ThinkingMode::Chat,
+                params(None),
+                false,
+            );
+            match (got, want) {
+                (Ok(V41Render::Marked { marked, .. }), Ok((w, _))) => {
+                    assert_eq!(&*marked, &*w, "image part {ty:?} mismatch");
+                }
+                (Err(ge), Err(we)) => {
+                    assert_eq!(ge.to_string(), we.to_string(), "err {ty:?}");
+                    assert!(matches!(ge, DsEncodingError::UnsupportedContentPart(_)));
+                }
+                (g, w) => panic!(
+                    "unexpected outcome for {ty:?}: got={:?} want={:?}",
+                    g.err(),
+                    w.err()
+                ),
+            }
+        }
+        assert_eq!(v41_fast_direct_calls(), fast_before);
+    }
+
+    #[test]
+    fn direct_capacity_constants_match_minimal_renders() {
+        let no_bos = EncodeParams {
+            add_default_bos_token: false,
+            ..params(None)
+        };
+        let V41Render::Direct { spans: u_sp, .. } = render_v41(
+            Cow::Owned(vec![json!({"role": "user", "content": ""})]),
+            None,
+            None,
+            ThinkingMode::Chat,
+            no_bos,
+            false,
+            0,
+        )
+        .unwrap() else {
+            panic!("minimal user must hit direct path");
+        };
+        assert_eq!(TURN_BYTES, u_sp.text().len());
+        assert_eq!(TURN_CONTROLS, u_sp.controls().len());
+
+        let V41Render::Direct { spans: s_sp, .. } = render_v41(
+            Cow::Owned(vec![json!({"role": "system", "content": ""})]),
+            None,
+            None,
+            ThinkingMode::Chat,
+            no_bos,
+            false,
+            0,
+        )
+        .unwrap() else {
+            panic!("minimal system must hit direct path");
+        };
+        assert_eq!(SYSTEM_BYTES, s_sp.text().len());
+
+        let V41Render::Direct { spans: t_sp, .. } = render_v41(
+            Cow::Owned(vec![json!({"role": "tool", "content": ""})]),
+            None,
+            None,
+            ThinkingMode::Chat,
+            no_bos,
+            false,
+            0,
+        )
+        .unwrap() else {
+            panic!("minimal tool must hit direct path");
+        };
+        assert_eq!(TOOL_RESULT_TAG_BYTES, t_sp.text().len() - u_sp.text().len());
+
+        let tools = vec![json!({
+            "type": "function",
+            "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}
+        })];
+        let schema = resolve_request_tools_schemas(&tools, None);
+        let V41Render::Direct { spans: th_sp, .. } = render_v41(
+            Cow::Owned(vec![json!({"role": "system", "content": ""})]),
+            Some(&tools),
+            None,
+            ThinkingMode::Chat,
+            no_bos,
+            false,
+            0,
+        )
+        .unwrap() else {
+            panic!("minimal system+tools must hit direct path");
+        };
+        assert_eq!(
+            TOOLS_HEAD_BYTES,
+            th_sp.text().len() - SYSTEM_BYTES - schema.len() - V4_TOOLS_TAIL.len()
+        );
+    }
+
+    #[test]
+    fn direct_pass2_rejects_image_placeholder_across_roles_positions_and_parts() {
+        // Walk the exact token list validated by `validate_no_image_sp_tokens`.
+        const SP_TOKENS: [&str; 1] = [IMAGE_PLACEHOLDER];
+        assert_eq!(SP_TOKENS.len(), 1);
+        let check_err = |msgs: &[Value], tag: &str| {
+            assert!(
+                !marks::slice_carries_marks(msgs),
+                "must be mark-free: {tag}"
+            );
+            let got = render_v41(
+                Cow::Borrowed(msgs),
+                None,
+                None,
+                ThinkingMode::Thinking,
+                params(None),
+                false,
+                0,
+            );
+            let want = render_messages(
+                Cow::Borrowed(msgs),
+                None,
+                None,
+                ThinkingMode::Thinking,
+                params(None),
+                false,
+            );
+            let (Err(ge), Err(we)) = (got, want) else {
+                panic!("expected matching error on {tag}");
+            };
+            assert_eq!(ge.to_string(), we.to_string(), "error mismatch on {tag}");
+        };
+        let make_conv = |role: &str, pos: usize| -> Vec<Value> {
+            let mut msgs = vec![
+                json!({"role": "user", "content": "u0"}),
+                json!({"role": "assistant", "content": "a1"}),
+                json!({"role": "user", "content": "u2"}),
+            ];
+            msgs[pos] = json!({"role": role, "content": "ok"});
+            msgs
+        };
+
+        let fast_before = v41_fast_direct_calls();
+        let (mut str_cases, mut rsn_cases, mut arr_cases) = (0usize, 0usize, 0usize);
+        for tok in SP_TOKENS {
+            let bad = format!("pre{tok}post");
+            // 1. String content across all four accepted roles at first / middle / last position.
+            let role_positions: [(&str, &[usize]); 4] = [
+                ("system", &[0]),
+                ("user", &[0, 1, 2]),
+                ("assistant", &[0, 1, 2]),
+                ("tool", &[0, 1, 2]),
+            ];
+            for (role, positions) in role_positions {
+                for &pos in positions {
+                    let mut msgs = make_conv(role, pos);
+                    msgs[pos]["content"] = json!(bad);
+                    check_err(&msgs, &format!("str/{role}/{pos}"));
+                    str_cases += 1;
+
+                    // 3. Array content with placeholder in each of three text parts.
+                    for part_idx in 0..3usize {
+                        let mut parts = [
+                            json!({"type": "text", "text": "p0"}),
+                            json!({"type": "input_text", "text": "p1"}),
+                            json!({"type": "output_text", "text": "p2"}),
+                        ];
+                        parts[part_idx]["text"] = json!(bad);
+                        let mut amsgs = make_conv(role, pos);
+                        amsgs[pos]["content"] = Value::Array(parts.to_vec());
+                        check_err(&amsgs, &format!("arr/{role}/{pos}/p{part_idx}"));
+                        arr_cases += 1;
+                    }
+                }
+            }
+            // 2. String reasoning_content on accepted messages at first / middle / last position.
+            for role in ["assistant", "user"] {
+                for pos in 0..3usize {
+                    let mut msgs = make_conv(role, pos);
+                    msgs[pos]["reasoning_content"] = json!(bad);
+                    check_err(&msgs, &format!("rsn/{role}/{pos}"));
+                    rsn_cases += 1;
+                }
+            }
+        }
+        assert_eq!(str_cases, 10);
+        assert_eq!(rsn_cases, 6);
+        assert_eq!(arr_cases, 30);
+        assert_eq!(str_cases + rsn_cases + arr_cases, 46);
+        assert_eq!(v41_fast_direct_calls(), fast_before);
     }
 
     fn run_v41_direct_sweep(count: usize, seed: u64) -> (usize, usize, usize) {
@@ -2243,10 +2829,17 @@ pub(crate) mod tests {
                             "function": {"name": "fn_a", "arguments": {"x": 1}}
                         }]),
                         2 => json!([
-                            {"type": "function", "function": {"name": "fn_a", "arguments": "{}"}},
-                            {"type": "function", "function": {"name": "fn_b"}}
+                            {
+                                "id": "id_1",
+                                "type": "function",
+                                "function": {"name": "fn_a", "arguments": "{}"}
+                            },
+                            {"id": "id_2", "type": "function", "function": {"name": "fn_b"}}
                         ]),
-                        3 => json!([{"type": "function", "function": {"name": "fn_a"}}]),
+                        3 => json!([
+                            {"id": "id_1", "type": "function", "function": {"name": "fn_a"}},
+                            {"id": "", "type": "function", "function": {"name": "fn_b"}}
+                        ]),
                         4 => json!([
                             {"id": "x"},
                             {"type": "function", "function": {"name": "fn_a", "arguments": "{}"}}
@@ -2255,8 +2848,22 @@ pub(crate) mod tests {
                     };
                     obj.insert("tool_calls".into(), tc);
                 }
-                if role == "tool" && next().is_multiple_of(2) {
-                    obj.insert("tool_call_id".into(), json!("id_1"));
+                if role == "tool" {
+                    match next() % 5 {
+                        0 => {}
+                        1 => {
+                            obj.insert("tool_call_id".into(), json!("id_1"));
+                        }
+                        2 => {
+                            obj.insert("tool_call_id".into(), json!("id_2"));
+                        }
+                        3 => {
+                            obj.insert("tool_call_id".into(), json!(""));
+                        }
+                        _ => {
+                            obj.insert("tool_call_id".into(), Value::Null);
+                        }
+                    }
                 }
                 msgs.push(Value::Object(obj));
             }

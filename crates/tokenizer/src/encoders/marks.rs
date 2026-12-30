@@ -200,7 +200,7 @@ pub(crate) fn into_without_marks(messages: Vec<Value>) -> Vec<Value> {
     }
 }
 
-fn strip_slice(values: &[Value]) -> Vec<Value> {
+pub(crate) fn strip_slice(values: &[Value]) -> Vec<Value> {
     values.iter().map(stripped).collect()
 }
 
