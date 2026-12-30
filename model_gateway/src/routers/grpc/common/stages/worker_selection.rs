@@ -18781,9 +18781,6 @@ mod tests {
         let request: GenerateRequest = serde_json::from_value(body).unwrap();
         let components = Arc::new(SharedComponents {
             templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
-            published_tokenizers: Arc::new(crate::workflow::PublishedTokenizers::new(Arc::new(
-                TokenizerRegistry::new(),
-            ))),
             tokenizer_registry: Arc::new(TokenizerRegistry::new()),
             worker_registry: registry,
             parser_resolver: utils::ParserResolver::disabled(),

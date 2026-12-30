@@ -73,7 +73,7 @@ pub(crate) use capability::{
 pub(crate) use config::tests::{hub_answering, HubEnv};
 pub(crate) use config::{
     load_image_preprocessor_config, load_video_preprocessor_config, multimodal_config_from_tekken,
-    MultimodalComponents, MultimodalConfigRegistry, MultimodalModelConfig,
+    MultimodalComponents, MultimodalConfigRegistry, MultimodalModelConfig, RegisteredConfigSource,
 };
 pub(crate) use detect::{media_plan_chat, media_plan_chat_as_rendered, media_plan_messages};
 pub(crate) use encoder_budget::engine_encoder_budget;

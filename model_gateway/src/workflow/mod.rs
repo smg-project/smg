@@ -2,7 +2,6 @@ pub mod data;
 pub mod engines;
 pub mod job_queue;
 pub mod mcp_registration;
-pub(crate) mod published_tokenizers;
 pub mod steps;
 pub mod tokenizer_registration;
 mod tokenizer_shares;
@@ -21,7 +20,6 @@ pub use mcp_registration::{
     create_mcp_registration_workflow, create_mcp_workflow_data, ConnectMcpServerStep,
     McpServerConfigRequest, ValidateRegistrationStep,
 };
-pub(crate) use published_tokenizers::{PublishedTokenizer, PublishedTokenizers};
 pub use steps::{
     create_worker_registration_workflow, create_worker_removal_workflow,
     create_worker_removal_workflow_data, create_worker_update_workflow,
@@ -32,6 +30,7 @@ pub use steps::{
     RemoveFromPolicyRegistryStep, UpdatePoliciesForWorkerStep, UpdatePoliciesStep,
     UpdateRemainingPoliciesStep, UpdateWorkerPropertiesStep, WorkerList,
 };
+pub(crate) use tokenizer_registration::PublishedTokenizer;
 pub use tokenizer_registration::{
     create_tokenizer_registration_workflow, create_tokenizer_workflow_data,
     note_tokenizer_load_outcome, note_tokenizer_removed, LoadTokenizerStep, TokenizerConfigRequest,

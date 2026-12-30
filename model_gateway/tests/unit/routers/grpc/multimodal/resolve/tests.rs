@@ -12,7 +12,7 @@ async fn resolve_image_without_a_spec(
 
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new().with_content_format(format));
     let (_dir, components) = components_forwarding_media_of("m", Arc::clone(&tokenizer)).await;
-    let published = components.published_tokenizers.get("m").unwrap();
+    let published = PublishedTokenizer::resolve(&components.tokenizer_registry, "m").unwrap();
     resolve_media(
         &components,
         "m",
@@ -82,7 +82,8 @@ fn a_request_without_media_is_observed_with_no_images_and_a_token_count_is_not()
                     let tokenizer: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::new());
                     let (_dir, components) =
                         components_forwarding_media_of("m", Arc::clone(&tokenizer)).await;
-                    let published = components.published_tokenizers.get("m").unwrap();
+                    let published =
+                        PublishedTokenizer::resolve(&components.tokenizer_registry, "m").unwrap();
                     let resolved = resolve_media(
                         &components,
                         "m",
@@ -120,13 +121,10 @@ async fn resolve_media_uses_the_resolved_registration_after_concurrent_delete_an
         Arc::new(MockTokenizer::new().with_content_format(ChatTemplateContentFormat::OpenAI));
     let (dir_a, components) = components_forwarding_media_of("m", Arc::clone(&tok_a)).await;
     let source_a = dir_a.path().to_str().unwrap().to_owned();
-    let published_a = components.published_tokenizers.get("m").unwrap();
+    let published_a = PublishedTokenizer::resolve(&components.tokenizer_registry, "m").unwrap();
     let id_a = published_a.id.clone();
 
-    assert!(components
-        .published_tokenizers
-        .remove_with(|r| r.remove_by_id(&id_a))
-        .is_some());
+    assert!(components.tokenizer_registry.remove_by_id(&id_a).is_some());
     let dir_b = tempfile::tempdir().unwrap();
     std::fs::write(dir_b.path().join("config.json"), "not valid json").unwrap();
     let tok_b: Arc<dyn Tokenizer> =
@@ -160,4 +158,121 @@ async fn resolve_media_uses_the_resolved_registration_after_concurrent_delete_an
     let media = resolved.media.expect("media context");
     assert_eq!(media.tokenizer_id, id_a);
     assert_eq!(media.tokenizer_source, source_a);
+}
+
+#[tokio::test]
+async fn resolve_media_uses_preloaded_bundle_config_without_disk_or_registry() {
+    use llm_multimodal::PreProcessorConfig;
+    use llm_tokenizer::mock::MockTokenizer;
+
+    use crate::routers::grpc::{
+        multimodal::RegisteredConfigSource,
+        regular::stages::testing::components_forwarding_media_of,
+    };
+
+    let tok: Arc<dyn Tokenizer> =
+        Arc::new(MockTokenizer::new().with_content_format(ChatTemplateContentFormat::OpenAI));
+    let (_dir, components) = components_forwarding_media_of("m", Arc::clone(&tok)).await;
+    let preloaded = Arc::new(MultimodalModelConfig::new(
+        serde_json::json!({"model_type": "llama", "architectures": ["LlamaForCausalLM"]}),
+        PreProcessorConfig::default(),
+        None,
+    ));
+    let published = PublishedTokenizer {
+        id: "bundle-only-id".to_owned(),
+        name: "m".to_owned(),
+        config_source: "/bundle-only/not-on-disk".to_owned(),
+        source: "/bundle-only/not-on-disk".to_owned(),
+        tokenizer: tok,
+        chat_template_path: None,
+        worker_owned: true,
+        multimodal: Some(RegisteredConfigSource::Preloaded(Arc::clone(&preloaded))),
+    };
+
+    let resolved = resolve_media(
+        &components,
+        "m",
+        &published,
+        "test",
+        || {
+            MediaPlan::new([llm_multimodal::MediaContentPart::ImageUrl {
+                url: "https://a/1.png".to_string().into(),
+                detail: None,
+                uuid: None,
+                max_long_side_pixel: None,
+            }])
+        },
+        false,
+        false,
+    )
+    .await
+    .expect("preloaded bundle config must resolve without touching disk or config registry");
+    let media = resolved.media.expect("media context");
+    assert!(Arc::ptr_eq(
+        media.model_config.as_ref().unwrap(),
+        &preloaded
+    ));
+}
+
+#[tokio::test]
+async fn resolve_media_keeps_config_json_only_policy_after_delete() {
+    use llm_tokenizer::mock::MockTokenizer;
+
+    use crate::routers::grpc::{
+        multimodal::RegisteredConfigSource,
+        regular::stages::testing::components_forwarding_media_of,
+    };
+
+    let tok: Arc<dyn Tokenizer> =
+        Arc::new(MockTokenizer::new().with_content_format(ChatTemplateContentFormat::OpenAI));
+    let (_dir, components) = components_forwarding_media_of("m", Arc::clone(&tok)).await;
+    let tekken_only = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tekken_only.path().join("tekken.json"),
+        serde_json::json!({
+            "config": {"pattern": "", "num_vocab_tokens": 1, "default_vocab_size": 1, "default_num_special_tokens": 0, "version": "v7"},
+            "vocab": [{"rank": 0, "token_bytes": "YQ==", "token_str": "a"}],
+            "special_tokens": [],
+            "image": {"image_patch_size": 14, "max_image_size": 1540, "spatial_merge_size": 2}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let published = PublishedTokenizer {
+        id: "deleted-id".to_owned(),
+        name: "m".to_owned(),
+        config_source: tekken_only.path().to_str().unwrap().to_owned(),
+        source: tekken_only.path().to_str().unwrap().to_owned(),
+        tokenizer: tok,
+        chat_template_path: None,
+        worker_owned: true,
+        multimodal: Some(RegisteredConfigSource::ConfigJsonOnly),
+    };
+    components
+        .multimodal
+        .as_ref()
+        .unwrap()
+        .config_registry
+        .remove("deleted-id");
+
+    let refused = resolve_media(
+        &components,
+        "m",
+        &published,
+        "test",
+        || {
+            MediaPlan::new([llm_multimodal::MediaContentPart::ImageUrl {
+                url: "https://a/1.png".to_string().into(),
+                detail: None,
+                uuid: None,
+                max_long_side_pixel: None,
+            }])
+        },
+        false,
+        false,
+    )
+    .await
+    .err()
+    .expect("ConfigJsonOnly policy must refuse a tekken-only dir even after DELETE");
+    assert_eq!(refused.status(), http::StatusCode::BAD_REQUEST);
 }

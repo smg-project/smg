@@ -179,7 +179,6 @@ pub struct AppContext {
     pub rate_limiter: Option<Arc<TokenBucket>>,
     pub rate_limit_manager: Option<Arc<RateLimitManager>>,
     pub tokenizer_registry: Arc<TokenizerRegistry>,
-    pub(crate) published_tokenizers: Arc<crate::workflow::PublishedTokenizers>,
     pub tokenizer_load_failures: Arc<TokenizerLoadFailures>,
     /// Written under the registry's per-name lock before the entry is published, so a reader that
     /// sees the entry sees the record.
@@ -754,9 +753,6 @@ impl AppContextBuilder {
         let multimodal_config_registry = Arc::new(
             MultimodalConfigRegistry::with_tokenizer_registry(Arc::clone(&tokenizer_registry)),
         );
-        let published_tokenizers = Arc::new(crate::workflow::PublishedTokenizers::new(
-            tokenizer_registry.clone(),
-        ));
         Ok(AppContext {
             gateway_auth,
             client,
@@ -764,7 +760,6 @@ impl AppContextBuilder {
             rate_limiter: self.rate_limiter,
             rate_limit_manager: self.rate_limit_manager,
             tokenizer_registry,
-            published_tokenizers,
             multimodal_config_registry,
             media_connector: OnceLock::new(),
             tokenizer_load_failures: Arc::new(TokenizerLoadFailures::new()),
@@ -2936,9 +2931,6 @@ pub(crate) mod testing {
         let multimodal_config_registry = Arc::new(
             MultimodalConfigRegistry::with_tokenizer_registry(Arc::clone(&tokenizer_registry)),
         );
-        let published_tokenizers = Arc::new(crate::workflow::PublishedTokenizers::new(
-            tokenizer_registry.clone(),
-        ));
 
         Arc::new(AppContext {
             gateway_auth: AuthConfig::new(None),
@@ -2974,7 +2966,6 @@ pub(crate) mod testing {
             mcp_orchestrator: Arc::new(std::sync::OnceLock::new()),
             mcp_format_registry: openai_bridge::FormatRegistry::new(),
             tokenizer_registry,
-            published_tokenizers,
             multimodal_config_registry,
             media_connector: std::sync::OnceLock::new(),
             tokenizer_load_failures: Arc::default(),

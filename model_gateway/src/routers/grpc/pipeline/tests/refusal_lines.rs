@@ -851,9 +851,6 @@ async fn a_failure_in_the_server_class_keeps_the_pipelines_error_line() {
     let pipeline = completion_pipeline(&worker_registry, Mode::Regular);
     let components = Arc::new(SharedComponents {
         templates: Arc::new(Templates::new(Arc::new(TokenizerRegistry::new()))),
-        published_tokenizers: Arc::new(crate::workflow::PublishedTokenizers::new(Arc::new(
-            TokenizerRegistry::new(),
-        ))),
         tokenizer_registry: Arc::new(TokenizerRegistry::new()),
         worker_registry,
         parser_resolver: utils::ParserResolver::disabled(),

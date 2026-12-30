@@ -1463,10 +1463,13 @@ async fn release_reserves_restore_only_on_successful_take_under_model_lock() {
 }
 
 #[tokio::test]
-async fn release_put_back_restores_the_published_bundle_metadata() {
+async fn release_put_back_restores_the_published_bundle_atomically() {
     use llm_multimodal::PreProcessorConfig;
 
-    use crate::{routers::grpc::multimodal::MultimodalModelConfig, workflow::PublishedTokenizer};
+    use crate::{
+        routers::grpc::multimodal::{MultimodalModelConfig, RegisteredConfigSource},
+        workflow::{tokenizer_registration::PendingRestoreGuard, PublishedTokenizer},
+    };
 
     let app = app_context_for_tests(RouterConfig::default(), Arc::new(WorkerRegistry::new()));
     app.worker_registry
@@ -1483,39 +1486,52 @@ async fn release_put_back_restores_the_published_bundle_metadata() {
         None,
     ));
     let tok: Arc<dyn Tokenizer> = Arc::new(MockTokenizer::default());
-    let entry = Arc::new(PublishedTokenizer {
+    let bundle = Arc::new(PublishedTokenizer {
         id: "tok-pb".to_owned(),
         name: "m".to_owned(),
         config_source: "/models/m".to_owned(),
         source: "/models/m".to_owned(),
         tokenizer: Arc::clone(&tok),
-        chat_template: Some("/models/tpl.jinja".to_owned()),
+        chat_template_path: Some("/models/tpl.jinja".to_owned()),
         worker_owned: true,
-        multimodal: Some(mm),
+        multimodal: Some(RegisteredConfigSource::Preloaded(Arc::clone(&mm))),
     });
+    let meta: Arc<dyn std::any::Any + Send + Sync> = Arc::clone(&bundle) as _;
     app.tokenizer_registry
-        .load("tok-pb", "m", "/models/m", || async move { Ok(tok) })
+        .load_with_meta("tok-pb", "m", "/models/m", || async move {
+            Ok((tok, Some(meta)))
+        })
         .await
         .unwrap();
     app.worker_loaded_tokenizers.insert("tok-pb".to_owned());
-    assert!(app.published_tokenizers.publish(Arc::clone(&entry)));
 
-    assert!(!ReleaseTokenizerStep::release(&app, "m", "tok-pb"));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while app
-            .published_tokenizers
-            .get("m")
-            .is_none_or(|p| p.chat_template.is_none())
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
+    let (removed_entry, removed_meta) = app
+        .tokenizer_registry
+        .remove_if_id_with_meta("m", "tok-pb")
+        .expect("entry removed with bundle");
+    assert!(PublishedTokenizer::resolve(&app.tokenizer_registry, "m").is_none());
+    let restore = PendingRestoreGuard::begin(Arc::clone(&app), "m");
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        ReleaseTokenizerStep::put_back_with_guard(
+            Arc::clone(&app),
+            removed_entry,
+            removed_meta,
+            restore,
+        ),
+    )
     .await
-    .expect("put-back restored the published bundle");
+    .expect("put-back completed");
 
-    let restored = app.published_tokenizers.get("m").unwrap();
-    assert!(Arc::ptr_eq(&restored, &entry));
-    assert_eq!(restored.chat_template.as_deref(), Some("/models/tpl.jinja"));
+    let restored = PublishedTokenizer::resolve(&app.tokenizer_registry, "m").unwrap();
+    assert!(Arc::ptr_eq(&restored, &bundle));
+    assert_eq!(
+        restored.chat_template_path.as_deref(),
+        Some("/models/tpl.jinja")
+    );
     assert!(restored.worker_owned);
-    assert!(restored.multimodal.is_some());
+    assert!(matches!(
+        restored.multimodal,
+        Some(RegisteredConfigSource::Preloaded(ref cfg)) if Arc::ptr_eq(cfg, &mm)
+    ));
 }

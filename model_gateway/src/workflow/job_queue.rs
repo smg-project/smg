@@ -1013,10 +1013,7 @@ impl JobHost for AppContext {
                 result
             }
             Job::RemoveTokenizer { request } => {
-                if let Some((entry, _)) = context
-                    .published_tokenizers
-                    .remove_with(|r| r.remove_by_id(&request.id))
-                {
+                if let Some(entry) = context.tokenizer_registry.remove_by_id(&request.id) {
                     context.multimodal_config_registry.remove(&entry.id);
                     context.worker_loaded_tokenizers.remove(&entry.id);
                     note_tokenizer_removed(

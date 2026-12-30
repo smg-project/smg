@@ -139,7 +139,7 @@ pub(crate) async fn resolve_media(
             mm_components,
             &published.id,
             &published.config_source,
-            published.multimodal.as_ref(),
+            Some(published.multimodal.as_ref()),
             &engine_limits,
             |format| multimodal::fleet_reads_format(&components.worker_registry, model_id, format),
         )

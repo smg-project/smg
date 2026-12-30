@@ -293,12 +293,12 @@ pub async fn list_tokenizers(registry: &Arc<TokenizerRegistry>) -> Response {
 
 /// Handle DELETE /v1/tokenizers/{tokenizer_id}.
 pub async fn remove_tokenizer(context: &Arc<AppContext>, tokenizer_id: &str) -> Response {
-    let id = tokenizer_id;
     let removed = context
-        .published_tokenizers
-        .remove_with(|r| r.remove_by_id(id).or_else(|| r.remove(id)));
+        .tokenizer_registry
+        .remove_by_id(tokenizer_id)
+        .or_else(|| context.tokenizer_registry.remove(tokenizer_id));
 
-    if let Some((entry, _)) = removed {
+    if let Some(entry) = removed {
         context.multimodal_config_registry.remove(&entry.id);
         context.worker_loaded_tokenizers.remove(&entry.id);
         note_tokenizer_removed(

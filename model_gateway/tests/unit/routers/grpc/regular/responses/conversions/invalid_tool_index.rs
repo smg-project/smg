@@ -93,9 +93,6 @@ async fn deepseek_v32_responses_context_with_parser(
     };
     let components = Arc::new(SharedComponents {
         templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
-        published_tokenizers: Arc::new(crate::workflow::PublishedTokenizers::new(Arc::clone(
-            &tokenizer_registry,
-        ))),
         tokenizer_registry,
         worker_registry: Arc::clone(&worker_registry),
         parser_resolver,

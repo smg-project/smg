@@ -45,7 +45,7 @@ use crate::{
             backend_client::get_backend_client,
             multimodal::{
                 load_image_preprocessor_config, load_video_preprocessor_config,
-                multimodal_config_from_tekken, MultimodalModelConfig,
+                multimodal_config_from_tekken, MultimodalModelConfig, RegisteredConfigSource,
             },
         },
     },
@@ -73,6 +73,39 @@ pub struct TokenizerConfigRequest {
     /// requests leave it false.
     #[serde(skip)]
     pub for_worker: bool,
+}
+
+/// Immutable snapshot of one tokenizer registration stored inside [`TokenizerRegistry`].
+#[cfg_attr(not(test), expect(dead_code, reason = "for lifecycle reconciliation"))]
+pub(crate) struct PublishedTokenizer {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) source: String,
+    pub(crate) config_source: String,
+    pub(crate) tokenizer: Arc<dyn Tokenizer>,
+    pub(crate) chat_template_path: Option<String>,
+    pub(crate) worker_owned: bool,
+    pub(crate) multimodal: Option<RegisteredConfigSource>,
+}
+
+impl PublishedTokenizer {
+    /// Resolve the bundle in one `TokenizerRegistry` shard read; synthesizes a default bundle
+    /// only when a caller registered directly without metadata.
+    pub(crate) fn resolve(registry: &TokenizerRegistry, key: &str) -> Option<Arc<Self>> {
+        match registry.get_meta_or_entry::<Self>(key)? {
+            Ok(bundle) => Some(bundle),
+            Err(e) => Some(Arc::new(Self {
+                id: e.id,
+                name: e.name,
+                config_source: e.source.clone(),
+                source: e.source,
+                tokenizer: e.tokenizer,
+                chat_template_path: None,
+                worker_owned: false,
+                multimodal: None,
+            })),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1082,17 +1115,15 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
         let for_worker = config.for_worker;
         let attempt = for_worker.then(|| context.attempt());
 
-        let loaded = Arc::new(Mutex::new(None));
         let result = app_context
             .tokenizer_registry
-            .load(&id, &name, &source, || {
+            .load_with_meta(&id, &name, &source, || {
                 let source = source.clone();
                 let chat_template = chat_template.clone();
                 let cache_cfg = cache_config.clone();
                 let app_context = app_context.clone();
                 let name = name.clone();
                 let id = id.clone();
-                let loaded = Arc::clone(&loaded);
                 async move {
                     let tokenizer = load_tokenizer(
                         &app_context,
@@ -1104,33 +1135,27 @@ impl StepExecutor<TokenizerWorkflowData> for LoadTokenizerStep {
                         attempt,
                     )
                     .await?;
-                    let multimodal = app_context.multimodal_config_registry.get(&id);
-                    // Record ownership under the per-name lock before publication so readers
-                    // can identify worker-loaded entries as soon as they appear.
+                    let multimodal = app_context.multimodal_config_registry.policy_for(&id);
                     if for_worker {
-                        app_context.worker_loaded_tokenizers.insert(id);
+                        app_context.worker_loaded_tokenizers.insert(id.clone());
                     }
-                    *loaded.lock() = Some((Arc::clone(&tokenizer), multimodal));
-                    Ok(tokenizer)
+                    let bundle = Arc::new(PublishedTokenizer {
+                        id,
+                        name,
+                        config_source: source.clone(),
+                        source,
+                        tokenizer: Arc::clone(&tokenizer),
+                        chat_template_path: chat_template,
+                        worker_owned: for_worker,
+                        multimodal,
+                    });
+                    Ok((tokenizer, Some(bundle as _)))
                 }
             })
             .await;
 
         match result {
             Ok(outcome) => {
-                if let (true, Some((tok, mm))) = (outcome.is_newly_loaded(), loaded.lock().take()) {
-                    let e = super::PublishedTokenizer {
-                        id,
-                        name: name.clone(),
-                        config_source: source.clone(),
-                        source,
-                        tokenizer: tok,
-                        chat_template,
-                        worker_owned: for_worker,
-                        multimodal: mm,
-                    };
-                    app_context.published_tokenizers.publish(Arc::new(e));
-                }
                 let vocab_size = note_load_outcome(&app_context, config, &outcome)?;
                 // Recheck after publication. If the last worker left mid-load, its removal
                 // could not release the unpublished entry.

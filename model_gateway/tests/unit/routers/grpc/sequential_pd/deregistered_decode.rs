@@ -256,9 +256,6 @@ async fn build_components(worker_registry: Arc<WorkerRegistry>) -> Arc<SharedCom
         .expect("load mock tokenizer");
     Arc::new(SharedComponents {
         templates: Arc::new(Templates::new(Arc::clone(&tokenizer_registry))),
-        published_tokenizers: Arc::new(crate::workflow::PublishedTokenizers::new(Arc::clone(
-            &tokenizer_registry,
-        ))),
         tokenizer_registry,
         worker_registry,
         parser_resolver: utils::ParserResolver::disabled(),

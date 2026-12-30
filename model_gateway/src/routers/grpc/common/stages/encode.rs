@@ -912,9 +912,6 @@ pub(crate) fn test_components() -> Arc<context::SharedComponents> {
     let tokenizers = Arc::new(TokenizerRegistry::new());
     Arc::new(SharedComponents {
         templates: Arc::new(Templates::new(Arc::clone(&tokenizers))),
-        published_tokenizers: Arc::new(crate::workflow::PublishedTokenizers::new(
-            tokenizers.clone(),
-        )),
         tokenizer_registry: tokenizers,
         worker_registry: Arc::new(WorkerRegistry::new()),
         parser_resolver: ParserResolver::disabled(),

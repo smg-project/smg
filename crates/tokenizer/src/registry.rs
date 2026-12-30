@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{any::Any, sync::Arc};
 
 use dashmap::DashMap;
 use rustc_hash::FxBuildHasher;
@@ -8,6 +8,8 @@ use tracing::{debug, info};
 use uuid::Uuid;
 
 use crate::traits::Tokenizer;
+
+type Meta = Arc<dyn Any + Send + Sync>;
 
 /// Outcome of a tokenizer load operation
 #[derive(Debug, Clone)]
@@ -59,8 +61,9 @@ pub struct TokenizerEntry {
 pub struct TokenizerRegistry {
     /// Loaded tokenizers by UUID
     tokenizers: DashMap<String, TokenizerEntry, FxBuildHasher>,
-    /// Secondary index: name -> UUID
-    name_to_id: DashMap<String, String, FxBuildHasher>,
+    /// Secondary index: every published name maps to `(id, meta)` matching `tokenizers[id]`,
+    /// with its complete bundle attached before publication and evicted on every removal or clear.
+    name_to_id: DashMap<String, (String, Option<Meta>), FxBuildHasher>,
     loading_locks: DashMap<String, Arc<Mutex<()>>>,
 }
 
@@ -103,6 +106,21 @@ impl TokenizerRegistry {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<Arc<dyn Tokenizer>, String>>,
     {
+        let load = || async move { loader().await.map(|t| (t, None)) };
+        self.load_with_meta(id, name, source, load).await
+    }
+
+    /// Like [`Self::load`], attaching opaque caller metadata atomically with `name`'s publication.
+    pub async fn load_with_meta<Fut>(
+        &self,
+        id: &str,
+        name: &str,
+        source: &str,
+        loader: impl FnOnce() -> Fut,
+    ) -> Result<LoadOutcome, LoadError>
+    where
+        Fut: std::future::Future<Output = Result<(Arc<dyn Tokenizer>, Option<Meta>), String>>,
+    {
         if name.is_empty() {
             return Err(LoadError::EmptyName);
         }
@@ -114,7 +132,7 @@ impl TokenizerRegistry {
         if let Some(existing_id) = self.name_to_id.get(name) {
             debug!("Tokenizer already registered for name: {}", name);
             return Ok(LoadOutcome::AlreadyExists {
-                id: existing_id.clone(),
+                id: existing_id.0.clone(),
             });
         }
 
@@ -137,14 +155,12 @@ impl TokenizerRegistry {
         if let Some(existing_id) = self.name_to_id.get(name) {
             debug!("Tokenizer loaded by another thread for name: {}", name);
             return Ok(LoadOutcome::AlreadyExists {
-                id: existing_id.clone(),
+                id: existing_id.0.clone(),
             });
         }
 
         info!("Loading tokenizer '{}' from source: {}", name, source);
-        let result = loader().await;
-
-        let tokenizer = result.map_err(LoadError::LoadFailed)?;
+        let (tokenizer, meta) = loader().await.map_err(LoadError::LoadFailed)?;
 
         let entry = TokenizerEntry {
             id: id.to_string(),
@@ -153,9 +169,10 @@ impl TokenizerRegistry {
             tokenizer,
         };
 
-        // Store the entry first, then publish its name.
+        // Store the entry first, then publish its name and complete bundle together.
         self.tokenizers.insert(id.to_string(), entry);
-        self.name_to_id.insert(name.to_string(), id.to_string());
+        self.name_to_id
+            .insert(name.to_string(), (id.to_string(), meta));
 
         info!(
             "Successfully registered tokenizer '{}' with id: {}",
@@ -193,7 +210,7 @@ impl TokenizerRegistry {
 
                 info!("Registering tokenizer '{}' with id: {}", name, id);
                 self.tokenizers.insert(id.to_string(), entry);
-                name_entry.insert(id.to_string());
+                name_entry.insert((id.to_string(), None));
                 Some(id.to_string())
             }
         }
@@ -206,14 +223,34 @@ impl TokenizerRegistry {
     pub fn get_by_name(&self, name: &str) -> Option<TokenizerEntry> {
         self.name_to_id
             .get(name)
-            .and_then(|id| self.tokenizers.get(id.as_str()).map(|e| e.clone()))
+            .and_then(|s| self.tokenizers.get(s.0.as_str()).map(|e| e.clone()))
+    }
+
+    /// Resolve attached metadata `T` in one shard read by name, or fall back to the entry.
+    pub fn get_meta_or_entry<T: Send + Sync + 'static>(
+        &self,
+        key: &str,
+    ) -> Option<Result<Arc<T>, TokenizerEntry>> {
+        let cast = |m: &Option<Meta>| m.as_ref().and_then(|a| Arc::clone(a).downcast::<T>().ok());
+        if let Some(s) = self.name_to_id.get(key) {
+            return cast(&s.1)
+                .map(Ok)
+                .or_else(|| self.tokenizers.get(&s.0).map(|e| Err(e.clone())));
+        }
+        let e = self.tokenizers.get(key)?.clone();
+        let m = self
+            .name_to_id
+            .get(&e.name)
+            .filter(|s| s.0 == e.id)
+            .and_then(|s| cast(&s.1));
+        Some(m.ok_or(e))
     }
 
     /// Get a tokenizer, trying the name first, then the ID
     pub fn get(&self, name_or_id: &str) -> Option<Arc<dyn Tokenizer>> {
-        let by_name = self.name_to_id.get(name_or_id).and_then(|id| {
+        let by_name = self.name_to_id.get(name_or_id).and_then(|s| {
             self.tokenizers
-                .get(id.as_str())
+                .get(s.0.as_str())
                 .map(|e| Arc::clone(&e.tokenizer))
         });
         by_name.or_else(|| {
@@ -265,7 +302,7 @@ impl TokenizerRegistry {
         // `published` holds the name's shard read-locked until the removal below is done:
         // name first, then entry, the order `get` and `register` nest in too.
         let published = self.name_to_id.get(&name)?;
-        if published.as_str() == id {
+        if published.0.as_str() == id {
             return None;
         }
         self.tokenizers.remove(id).map(|(_, entry)| entry)
@@ -279,14 +316,22 @@ impl TokenizerRegistry {
     /// inspected entry under the name (another ID). A name never outlives the entry it maps to.
     /// Returns the entry if it was taken.
     pub fn remove_if_id(&self, name: &str, id: &str) -> Option<TokenizerEntry> {
-        self.name_to_id
-            .remove_if(name, |_, published| published == id)?;
-        self.tokenizers.remove(id).map(|(_, entry)| entry)
+        self.remove_if_id_with_meta(name, id).map(|(e, _)| e)
+    }
+
+    /// Like [`Self::remove_if_id`], also returning any attached caller metadata.
+    pub fn remove_if_id_with_meta(
+        &self,
+        name: &str,
+        id: &str,
+    ) -> Option<(TokenizerEntry, Option<Meta>)> {
+        let (_, (_, meta)) = self.name_to_id.remove_if(name, |_, (p, _)| p == id)?;
+        self.tokenizers.remove(id).map(|(_, e)| (e, meta))
     }
 
     /// Remove a tokenizer by name; returns the entry if it was present.
     pub fn remove(&self, name: &str) -> Option<TokenizerEntry> {
-        if let Some((_, id)) = self.name_to_id.remove(name) {
+        if let Some((_, (id, _))) = self.name_to_id.remove(name) {
             self.tokenizers.remove(&id).map(|(_, e)| e)
         } else {
             None
@@ -895,5 +940,95 @@ mod tests {
             "the cancelled waiter removes the entry"
         );
         assert_eq!(registry.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn load_with_meta_publishes_atomically_and_every_removal_evicts_meta() {
+        use tokio::sync::Notify;
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct Bundle(&'static str);
+
+        let registry = Arc::new(TokenizerRegistry::new());
+        let entered = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let entered_in = Arc::clone(&entered);
+        let proceed_in = Arc::clone(&proceed);
+        let reg_in = Arc::clone(&registry);
+
+        let bundle = Arc::new(Bundle("v1"));
+        let weak_bundle = Arc::downgrade(&bundle);
+        let load = tokio::spawn(async move {
+            let meta: super::Meta = bundle;
+            reg_in
+                .load_with_meta("id-1", "m", "/src", || async move {
+                    entered_in.notify_one();
+                    proceed_in.notified().await;
+                    Ok((
+                        Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>,
+                        Some(meta),
+                    ))
+                })
+                .await
+                .unwrap()
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("loader entered");
+        assert!(registry.get_meta_or_entry::<Bundle>("m").is_none());
+        proceed.notify_one();
+        tokio::time::timeout(Duration::from_secs(5), load)
+            .await
+            .expect("load joined")
+            .unwrap();
+
+        assert_eq!(
+            registry
+                .get_meta_or_entry::<Bundle>("m")
+                .unwrap()
+                .ok()
+                .unwrap()
+                .0,
+            "v1"
+        );
+        assert_eq!(
+            registry
+                .get_meta_or_entry::<Bundle>("id-1")
+                .unwrap()
+                .ok()
+                .unwrap()
+                .0,
+            "v1"
+        );
+
+        assert!(registry.remove("m").is_some());
+        assert!(registry.get_meta_or_entry::<Bundle>("m").is_none());
+        assert!(weak_bundle.upgrade().is_none());
+
+        for (id, mode) in [("id-2", 0), ("id-3", 1), ("id-4", 2)] {
+            let b = Arc::new(Bundle("v"));
+            let w = Arc::downgrade(&b);
+            let m: super::Meta = b;
+            registry
+                .load_with_meta(id, "m", "/src", || async move {
+                    Ok((
+                        Arc::new(MockTokenizer::default()) as Arc<dyn Tokenizer>,
+                        Some(m),
+                    ))
+                })
+                .await
+                .unwrap();
+            match mode {
+                0 => assert!(registry.remove_by_id(id).is_some()),
+                1 => {
+                    let (_, meta) = registry.remove_if_id_with_meta("m", id).unwrap();
+                    assert!(meta.unwrap().downcast::<Bundle>().is_ok());
+                }
+                _ => registry.clear(),
+            }
+            assert!(registry.get_meta_or_entry::<Bundle>("m").is_none());
+            assert!(registry.get_meta_or_entry::<Bundle>(id).is_none());
+            assert!(w.upgrade().is_none());
+        }
     }
 }

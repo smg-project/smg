@@ -169,11 +169,9 @@ pub(crate) fn resolve_published_tokenizer(
         return Err(Box::new(error::model_not_found(model_id)));
     }
 
-    let published = ctx
-        .components
-        .published_tokenizers
-        .get(model_id)
-        .ok_or_else(|| {
+    let reg = &ctx.components.tokenizer_registry;
+    let published =
+        crate::workflow::PublishedTokenizer::resolve(reg, model_id).ok_or_else(|| {
             let served = ctx
                 .components
                 .worker_registry

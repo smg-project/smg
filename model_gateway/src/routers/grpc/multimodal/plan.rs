@@ -11,7 +11,7 @@ use llm_tokenizer::{traits::PromptEncoding, TokenizerTrait};
 use openai_protocol::worker::MmProcessingMode;
 
 use super::{
-    config::{MultimodalComponents, MultimodalModelConfig},
+    config::{MultimodalComponents, MultimodalModelConfig, RegisteredConfigSource},
     item_limits::{check_item_counts, effective_item_limits, limit_numbers, EngineItemLimit},
     RegistryTokenizer,
 };
@@ -356,7 +356,7 @@ pub(crate) async fn prepare_placeholder_tokens(
     components: &MultimodalComponents,
     tokenizer_id: &str,
     tokenizer_source: &str,
-    preloaded_config: Option<&Arc<MultimodalModelConfig>>,
+    config_policy: Option<Option<&RegisteredConfigSource>>,
     engine_limits: &HashMap<Modality, EngineItemLimit>,
     reads_format: impl Fn(EncoderInputFormat) -> bool,
 ) -> Result<(PlaceholderTokens, Arc<MultimodalModelConfig>)> {
@@ -367,7 +367,7 @@ pub(crate) async fn prepare_placeholder_tokens(
         components,
         tokenizer_id,
         tokenizer_source,
-        preloaded_config,
+        config_policy,
         engine_limits,
         reads_format,
         modality_limit_override,
@@ -436,17 +436,17 @@ async fn prepare_placeholder_tokens_with_env(
     components: &MultimodalComponents,
     tokenizer_id: &str,
     tokenizer_source: &str,
-    preloaded_config: Option<&Arc<MultimodalModelConfig>>,
+    config_policy: Option<Option<&RegisteredConfigSource>>,
     engine_limits: &HashMap<Modality, EngineItemLimit>,
     reads_format: impl Fn(EncoderInputFormat) -> bool,
     env_override: impl Fn(Modality) -> Option<usize>,
 ) -> Result<(PlaceholderTokens, Arc<MultimodalModelConfig>)> {
     anyhow::ensure!(!plan.is_empty(), "multimodal media plan is empty");
     let reg = &components.config_registry;
-    let model_config = match preloaded_config {
-        Some(cfg) => Arc::clone(cfg),
-        None => reg.get_or_load(tokenizer_id, tokenizer_source).await?,
-    };
+    let p = config_policy.map_or_else(|| reg.policy_for(tokenizer_id), |o| o.cloned());
+    let model_config = reg
+        .get_or_load_for_policy(tokenizer_id, tokenizer_source, p.as_ref())
+        .await?;
     let registry_tokenizer = RegistryTokenizer(tokenizer);
     let metadata = ModelMetadata {
         model_id,

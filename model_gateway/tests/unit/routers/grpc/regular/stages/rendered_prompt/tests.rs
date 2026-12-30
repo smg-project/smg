@@ -721,12 +721,13 @@ async fn in_flight_multimodal_request_survives_config_eviction() {
     ))
     .unwrap();
     let components = Arc::new(SharedComponents {
-        published_tokenizers: Arc::clone(&app_context.published_tokenizers),
         multimodal: Some(Arc::new(multimodal)),
         ..base
     });
-    let published = components.published_tokenizers.get(MODEL).unwrap();
 
+    let published =
+        crate::workflow::PublishedTokenizer::resolve(&components.tokenizer_registry, MODEL)
+            .unwrap();
     let resolved = resolve_media(
         &components,
         MODEL,

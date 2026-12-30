@@ -187,7 +187,9 @@ async fn glm53_sglang_pd_builds_text_only_for_chat_and_messages() {
                     {"type": "text", "text": "after"}
                 ]}]
             })).unwrap();
-            let published = components.published_tokenizers.get(MODEL).unwrap();
+            let published =
+                crate::workflow::PublishedTokenizer::resolve(&components.tokenizer_registry, MODEL)
+                    .unwrap();
             let tokenizer = Arc::clone(&published.tokenizer);
             let media = utils::message_utils::resolve_messages_media(
                 &components,
@@ -338,7 +340,9 @@ fn glm53_media_is_recorded_before_the_template_renders_it_as_text() {
                 ]}]
             }))
             .unwrap();
-            let published = components.published_tokenizers.get(MODEL).unwrap();
+            let published =
+                crate::workflow::PublishedTokenizer::resolve(&components.tokenizer_registry, MODEL)
+                    .unwrap();
             let media = utils::message_utils::resolve_messages_media(
                 &components,
                 MODEL,
