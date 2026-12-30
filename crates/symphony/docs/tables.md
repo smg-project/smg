@@ -11,7 +11,11 @@ The `Engine` runs the table, and decides everything the [notes on the engine](en
 things are Qwen3's own:
 
 - `calls + call_open = calls`: a new `<tool_call>` before the previous block closed ends the
-  call that was open and starts the next.
+  call that was open and starts the next. Under the JSON syntax, on a call opened with a line break
+  (`<tool_call>\n`), a call marker in a string's plain text is that string's text while everything
+  the call holds so far is strictly valid JSON with no raw control character; inline calls
+  (`<tool_call>{...}</tool_call>`, as EXAONE 4.5, K-EXAONE, Granite 4.1 llmon preview and A.X
+  write them) end at the marker as before.
 - No row leaves reasoning on a call marker: Qwen3 closes its thought with `</think>` before a
   call, so a `<tool_call>` inside the thought is reasoning text.
 - The turn opener is ChatML's `<|im_start|>assistant`.

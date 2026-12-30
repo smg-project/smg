@@ -890,6 +890,15 @@ impl Format {
         self.layout.as_deref()
     }
 
+    /// Whether a JSON call's tag writes a line break before the closing marker: the family's
+    /// spelling does, and so does a layout whose call trailer ends with one.
+    pub(crate) fn json_call_closes_after_newline(&self) -> bool {
+        self.layout
+            .as_deref()
+            .and_then(|layout| layout.json_call(""))
+            .is_none_or(|(_, trailer)| trailer.ends_with('\n'))
+    }
+
     /// The table for a request with `separate_reasoning: false`: the thought and every marker that
     /// is not a call's stay in the content as the model wrote them.
     #[must_use]
