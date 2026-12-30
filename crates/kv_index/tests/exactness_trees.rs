@@ -798,6 +798,7 @@ fn reference_indexer_worker_block_count_tracks_stores_removals_and_clears() {
 #[expect(clippy::expect_used, reason = "tests that stop on a broken setup")]
 mod use_order {
     use std::{
+        cell::Cell,
         ptr,
         sync::{
             atomic::{AtomicU64, Ordering},
@@ -812,8 +813,7 @@ mod use_order {
 
     /// Not today: a match that inserts nothing for its leaf's owner refreshes the leaf only if it
     /// draws a multiple of 8 from the clock that all requests share. With one other draw before
-    /// each match, all of a leaf's matches can draw odd epochs, and the leaf goes first however
-    /// often it is matched.
+    /// each, all of a leaf's matches can draw odd epochs, and it goes first however often it matches.
     const STRING_MATCHES_KEEP_THE_ORDER: bool = false;
     const TOKEN_MATCHES_KEEP_THE_ORDER: bool = true;
 
@@ -848,6 +848,37 @@ mod use_order {
         EvictNothing,
     ];
 
+    /// How many sequences of up to four `STEPS` the order decides, without matches and with them.
+    /// The trees keep more than it asks, so nothing else shows a case `ordered` loses or gains.
+    const DECIDED: [usize; 2] = [10_805, 11_929];
+
+    type Nested = (Step, Option<Step>);
+
+    /// Requests for the third leaf, and a step inside another; and whether the order decides.
+    const REQUESTS: [(&[Nested], bool); 5] = [
+        (
+            &[
+                (Hit(1), None),
+                (MissElsewhere, None),
+                (Hit(0), None),
+                (HitElsewhere, None),
+            ],
+            true,
+        ),
+        (
+            &[
+                (MissElsewhere, None),
+                (Hit(1), None),
+                (HitElsewhere, None),
+                (Hit(0), None),
+            ],
+            false,
+        ),
+        (&[(Hit(1), None), (MissElsewhere, Some(Hit(0)))], false),
+        (&[(MissElsewhere, Some(Hit(1))), (Hit(0), None)], false),
+        (&[(Hit(0), Some(Insert(1)))], false),
+    ];
+
     impl Step {
         fn uses(self, leaf: usize) -> bool {
             matches!(self, Insert(used) | Hit(used) | Lookup(used) | Match(used) if used == leaf)
@@ -876,7 +907,7 @@ mod use_order {
             uses.all(|used| ptr::eq(used, step) || used.returned < step.began)
         };
         log.iter()
-            .filter(|last| last.step.uses(newer) && after(last))
+            .filter(|last| last.step.uses(newer))
             .filter(|last| matches_count || !matches!(last.step, Match(_)))
             .any(|last| {
                 log.iter()
@@ -887,8 +918,7 @@ mod use_order {
 
     /// What the trait of both trees leaves out.
     trait Uses: RadixTree<Key: Sync> {
-        /// A fused request that calls `inside` after its match and before its insert. It matches the
-        /// whole key if it is a `hit`, and else nothing.
+        /// A fused request, a hit on the whole key or a miss, that calls `inside` before its insert.
         fn fused(&self, key: &Self::Key, tenant: &str, hit: bool, inside: &dyn Fn());
         fn lookup(&self, key: &Self::Key, tenant: &str);
         fn evict_to(&self, size: usize);
@@ -1009,23 +1039,40 @@ mod use_order {
         }
     }
 
-    /// Every sequence of up to four steps on one thread.
+    /// `REQUESTS`, and every sequence of up to four `STEPS`, on one thread.
     fn check_every_short_sequence<T: Uses>(
         tree: impl Fn() -> T,
         spare: &[&T::Key],
         keys: [&T::Key; 3],
         matches_count: bool,
+        expected: usize,
     ) {
-        let mut found = [0; 2];
+        for (steps, decided) in REQUESTS {
+            let (world, mut log) = World::new(tree(), spare, keys);
+            for &(step, inner) in steps {
+                let within = Cell::new(None);
+                let done = world.run_with(step, &|| within.set(inner.map(|step| world.run(step))));
+                log.extend(within.take());
+                log.push(done);
+            }
+            assert_eq!(world.check(&log, matches_count), decided, "{log:?}");
+        }
+        let mut decided = 0;
         for length in 0..=4 {
             for code in 0..STEPS.len().pow(length) {
                 let (world, mut log) = World::new(tree(), spare, keys);
                 let digits = (0..length).map(|place| code / STEPS.len().pow(place) % STEPS.len());
-                log.extend(digits.map(|digit| world.run(STEPS[digit])));
-                found[usize::from(world.check(&log, matches_count))] += 1;
+                log.extend(digits.map(|digit| {
+                    let size = world.tree.size();
+                    let done = world.run(STEPS[digit]);
+                    let shrank = world.tree.size() < size;
+                    assert_eq!(shrank, done.step == EvictElsewhere, "{done:?}");
+                    done
+                }));
+                decided += usize::from(world.check(&log, matches_count));
             }
         }
-        assert!(found[1] > found[0], "open and decided: {found:?}");
+        assert_eq!(decided, expected);
     }
 
     /// One thread stops inside a fused request, a hit or a miss, while another takes three steps, and
@@ -1068,11 +1115,10 @@ mod use_order {
                     log.push(world.run(STEPS[pick]));
                 }
                 let held = held.join().expect("the held request panicked");
-                let within =
-                    |done: &&Done| held.began < done.began && done.returned < held.returned;
+                let third = &log[log.len() - 3];
                 assert!(
-                    log.iter().filter(within).count() >= 3,
-                    "round {round}: {log:?}"
+                    third.returned < held.returned,
+                    "round {round}, hold too short: {log:?}"
                 );
                 log.push(held);
             });
@@ -1102,13 +1148,20 @@ mod use_order {
             &SPARE,
             TEXTS,
             STRING_MATCHES_KEEP_THE_ORDER,
+            DECIDED[usize::from(STRING_MATCHES_KEEP_THE_ORDER)],
         );
     }
 
     #[test]
     fn token_tree_eviction_keeps_the_order_of_every_short_sequence() {
         with_pages(|spare, keys| {
-            check_every_short_sequence(TokenTree::new, spare, keys, TOKEN_MATCHES_KEEP_THE_ORDER);
+            check_every_short_sequence(
+                TokenTree::new,
+                spare,
+                keys,
+                TOKEN_MATCHES_KEEP_THE_ORDER,
+                DECIDED[1],
+            );
         });
     }
 

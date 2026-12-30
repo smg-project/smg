@@ -113,7 +113,7 @@ impl Bed {
         register_worker_with_labels(&worker_registry, port, WorkerType::Regular, labels);
         let deps = PipelineDeps::new(
             worker_registry.clone(),
-            Arc::new(PolicyRegistry::new(PolicyConfig::Random)),
+            placing_by("random"),
             None,
             None,
             Duration::from_secs(60),

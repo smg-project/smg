@@ -563,20 +563,17 @@ fn charge_telling(
     let at = engine.binding_position_of(facts, facts.phase)?;
     let (list, enforces, named) = admitted.limited_of(at)?;
     let request = unmade.or_else(|| requested(late));
-    if already_paid(request, admitted, at) {
-        return None;
-    }
-    let (tickets, model) = (&own.tickets, facts.model);
     let charged = match asker {
-        Some(asker) => asker
-            .ticket
-            .is_some_and(|id| tickets.own_for(id, asker.gateway, named, model, pools)),
-        None => {
-            let carried = late.and_then(Made::ticket);
-            carried.is_some_and(|ticket| tickets.turned_for(ticket.id, model, pools))
-        }
+        Some(asker) => asker.ticket.is_some_and(|id| {
+            let tickets = &own.tickets;
+            tickets.own_for(id, asker.gateway, named, facts.model, pools)
+        }),
+        None => late
+            .and_then(|made| turned_ticket(own, made, (admitted, at), facts, pools))
+            .is_some(),
     };
-    if charged {
+    // Asked second: a paid request's ticket must be read too, for what it was charged.
+    if charged || already_paid(request, admitted, at) {
         return None;
     }
     let (tenant, now_micros) = (facts.tenant.hash, own.clock.micros(now));
@@ -720,6 +717,7 @@ fn charge_at(
     Err(limited_at(own, facts, no_room, late, asker, at))
 }
 
+#[inline(always)]
 fn turned_ticket(
     own: Loaded<'_, '_>,
     made: &Made<'_, '_>,
