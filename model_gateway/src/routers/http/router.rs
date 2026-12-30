@@ -2326,7 +2326,11 @@ impl Router {
         } = mode;
         let status = res.status();
 
-        if let Some(load_guard) = is_stream.then(|| load_guard.take()).flatten() {
+        debug_assert!(!is_stream || load_guard.is_some(), "streaming needs guard");
+        if is_stream {
+            let Some(load_guard) = load_guard.take() else {
+                return error::internal_error("missing_load_guard", "Missing load guard");
+            };
             let mut response_headers = header_utils::preserve_response_headers(res.headers());
             header_utils::insert_routed_worker_id(
                 &mut response_headers,
@@ -3189,6 +3193,7 @@ fn relay_transcription_stream(
                     Some(Err(e)) => {
                         cool_down_if_disconnected(&worker_for_stream, &e);
                         stream_failed = true;
+                        charges.record_outcome(worker_for_stream.as_ref(), 502);
                         let _ = tx.send(Err(format!("Stream error: {}", cause(&e)))).await;
                         break;
                     }
@@ -3205,9 +3210,9 @@ fn relay_transcription_stream(
         let effective_status = if stream_failed {
             StatusCode::BAD_GATEWAY
         } else {
+            charges.record_outcome(worker_for_stream.as_ref(), stream_header_status.as_u16());
             stream_header_status
         };
-        charges.record_outcome(worker_for_stream.as_ref(), effective_status.as_u16());
         worker_error(effective_status);
         if !(client_disconnected && stream_header_status.is_success()) {
             end.report(effective_status.as_u16(), || !stream_failed);

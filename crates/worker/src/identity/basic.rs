@@ -1641,10 +1641,19 @@ impl BasicWorker {
             (Some(c), None) | (None, Some(c)) => c.supports_tls(),
             _ => false,
         };
+        let different_http = self.metadata.spec.connection_mode == ConnectionMode::Http
+            && (self.metadata.http2 != other.metadata.http2
+                || self.http_request_base_url != other.http_request_base_url
+                || self.api_key() != other.api_key()
+                || self.http_client_policy_guard().is_some()
+                || other.http_client_policy_guard().is_some()
+                || (!Arc::ptr_eq(&self.http_client, &other.http_client)
+                    && !self.http_client.same_transport(&other.http_client)));
         if self.key_check.result().is_err()
             || self.metadata.spec.connection_mode != other.metadata.spec.connection_mode
             || self.metadata.spec.runtime_type != other.metadata.spec.runtime_type
             || self.metadata.base_url() != other.metadata.base_url()
+            || different_http
             || (self.metadata.spec.connection_mode == ConnectionMode::Grpc
                 && (self.api_key() != other.api_key()
                     || self.http_client_policy_guard().is_some()

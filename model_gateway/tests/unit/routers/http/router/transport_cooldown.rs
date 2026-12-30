@@ -1,14 +1,17 @@
 use std::{
-    panic::{catch_unwind, AssertUnwindSafe},
+    io::{Error as IoError, ErrorKind},
+    panic::AssertUnwindSafe,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
+    task::Poll,
     time::Duration,
 };
 
 use axum::body::to_bytes;
 use bytes::Bytes;
+use futures_util::FutureExt;
 use openai_protocol::{
     chat::ChatCompletionRequest,
     transcription::{AudioFile, TranscriptionRequest},
@@ -17,14 +20,10 @@ use parking_lot::Mutex;
 use serde_json::json;
 use smg_worker::{
     connection::client_factory::http_client_builder,
-    health::{
-        circuit_breaker::{CircuitBreakerConfig, CircuitState},
-        liveness::on_request_transport_failure,
-    },
-    identity::basic::{ConnectionMode, RequestCompletionSink, Worker, WorkerType},
+    health::circuit_breaker::{CircuitBreakerConfig, CircuitState},
+    identity::basic::{ConnectionMode, RequestCompletionSink, Worker, WorkerLoadGuard, WorkerType},
     runtime::{StallReason, WorkerReadinessObserver},
     test_support::{no_health_check, RefusedAddress},
-    worker::WorkerStatus,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -41,7 +40,10 @@ use super::{
 };
 use crate::{
     config::types::{PolicyConfig, RetryConfig},
-    routers::{grpc::backend_client::BasicWorkerBuilder, http::stream_failure::connection_failure},
+    routers::{
+        grpc::backend_client::BasicWorkerBuilder,
+        http::stream_failure::{connection_failure, cool_down_if_disconnected, RelaySource},
+    },
     tenant::TenantKey,
 };
 
@@ -300,46 +302,177 @@ impl WorkerReadinessObserver for PanicOnce {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn an_http_workers_cooldown_ends_on_time_across_replacement_removal_and_panic() {
-    let cooldown = Duration::from_millis(2_500);
-    let build = |url: &str| -> Arc<dyn Worker> {
-        let w = default_http_worker(url, None);
-        w.set_status(WorkerStatus::Ready);
-        Arc::new(w)
-    };
+#[tokio::test]
+async fn an_http_router_cooldown_recovers_after_observer_panic_and_isolates_transport_changes() {
+    let refused = RefusedAddress::reserve();
+    let url = format!("http://{}", refused.addr());
 
-    // Start under a panicking observer, replace with a new HTTP handle, and confirm expiry.
-    let old = build("http://http-worker:8000");
+    // Start cooldown through the gateway HTTP router while a readiness observer panics, then
+    // replace with a same-transport handle and confirm the timer still clears the cooldown.
+    let old = default_http_worker(&url, None);
     let rt = old.runtime_state().expect("runtime");
     let _obs = rt.register_readiness_observer(Arc::new(PanicOnce(AtomicBool::new(true))));
-    assert!(catch_unwind(AssertUnwindSafe(|| {
-        on_request_transport_failure(&old, "connect failed");
-    }))
-    .is_err());
-    assert!(!old.is_available());
-    let new = build("http://http-worker:8000");
-    assert!(new.inherit_shared_state_from(old.as_ref()));
-    old.abort_background_tasks();
-    assert!(!new.is_available());
-    tokio::time::advance(cooldown).await;
-    tokio::task::yield_now().await;
-    assert!(new.is_available());
-    assert_eq!(new.stall_reason(), None);
+    let mut router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![old]);
+    router.retry_config = RetryConfig {
+        max_retries: 1,
+        ..Default::default()
+    };
+    let old_id = router
+        .worker_registry
+        .get_id_by_url(&url)
+        .expect("registered");
+    let old_handle = router
+        .worker_registry
+        .get(&old_id)
+        .expect("registered worker");
 
-    // Removal: timer clears the runtime fact silently and drops the handle.
-    let gone = build("http://http-removed:8000");
-    let gone_rt = gone.runtime_state().expect("runtime");
-    on_request_transport_failure(&gone, "connection lost");
-    let published = gone_rt.published_state();
-    gone.abort_background_tasks();
-    let weak = Arc::downgrade(&gone);
-    drop(gone);
-    tokio::time::advance(cooldown).await;
+    tokio::time::pause();
+    let sent = AssertUnwindSafe(send(&router, Path::Typed, "audio/wav"))
+        .catch_unwind()
+        .await;
+    assert!(sent.is_err(), "readiness observer panicked during dispatch");
+    assert!(!old_handle.is_available());
+
+    let same_new: Arc<dyn Worker> = Arc::new(default_http_worker(&url, None));
+    assert!(router
+        .worker_registry
+        .replace(&old_id, Arc::clone(&same_new)));
+    assert!(!same_new.is_available());
+    tokio::time::advance(Duration::from_millis(2_500)).await;
     tokio::task::yield_now().await;
-    assert_eq!(gone_rt.stall_reason(), None);
-    assert_eq!(gone_rt.published_state(), published);
-    assert!(weak.upgrade().is_none());
+    assert!(same_new.is_available());
+    assert_eq!(same_new.stall_reason(), None);
+
+    // Switching HTTP/2 -> HTTP/1.1 isolates the replacement from a late failure on the old handle.
+    let h2_old: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new(&url)
+            .worker_type(WorkerType::Regular)
+            .connection_mode(ConnectionMode::Http)
+            .http2(true)
+            .health_config(no_health_check())
+            .build(),
+    );
+    let h1_new: Arc<dyn Worker> = Arc::new(default_http_worker(&url, None));
+    assert!(router.worker_registry.replace(&old_id, Arc::clone(&h2_old)));
+    assert!(router.worker_registry.replace(&old_id, Arc::clone(&h1_new)));
+    let err = http_client_builder()
+        .build()
+        .expect("client")
+        .get(&url)
+        .send()
+        .await
+        .expect_err("refused");
+    cool_down_if_disconnected(&h2_old, &err);
+    assert!(
+        h1_new.is_available(),
+        "late failure on retired HTTP/2 handle must not cool HTTP/1.1 replacement"
+    );
+    assert_eq!(h1_new.stall_reason(), None);
+}
+
+#[tokio::test]
+async fn a_backpressured_transcription_stream_charges_breaker_before_disconnect_releases_place() {
+    use futures_util::stream;
+    use tokio::sync::mpsc;
+
+    let worker = fragile_worker("http://transcription-backpressure:8000");
+    let seen = Arc::new(AtRelease::default());
+    worker.set_completion_sink(Some(Arc::clone(&seen) as Arc<dyn RequestCompletionSink>));
+    let worker: Arc<dyn Worker> = Arc::new(worker);
+    let load_guard = WorkerLoadGuard::with_key(Arc::clone(&worker), None);
+
+    // Fill the 32-slot relay channel, then yield an upstream body error behind a oneshot signal.
+    let (up_tx, mut up_rx) = mpsc::channel::<Result<Bytes, IoError>>(40);
+    let (err_seen_tx, err_seen_rx) = oneshot::channel();
+    for _ in 0..32 {
+        up_tx.try_send(Ok(Bytes::from_static(b"x"))).expect("chunk");
+    }
+    up_tx
+        .try_send(Err(IoError::new(ErrorKind::InvalidInput, "bad chunk")))
+        .expect("error item");
+    drop(up_tx);
+
+    let mut signal = Some(err_seen_tx);
+    let upstream_stream = stream::poll_fn(move |cx| {
+        let polled = up_rx.poll_recv(cx);
+        if let Poll::Ready(Some(Err(_))) = &polled {
+            if let Some(tx) = signal.take() {
+                let _ = tx.send(());
+            }
+        }
+        polled
+    });
+    let upstream = http::Response::builder()
+        .status(StatusCode::OK)
+        .body(reqwest::Body::wrap_stream(upstream_stream))
+        .expect("response");
+    let ledger = AttemptLedger::default();
+    let outcome = RouteOutcome {
+        model_label: Cow::Borrowed("m"),
+        endpoint: "transcriptions",
+    };
+    let response = relay_transcription_stream(
+        reqwest::Response::from(upstream),
+        StatusCode::OK,
+        &worker,
+        placement::RequestEnd::default(),
+        load_guard,
+        outcome,
+        ledger.charges().clone(),
+        Instant::now(),
+    );
+
+    // Wait until the relay task has read the error item and parked on the full channel send.
+    tokio::time::timeout(Duration::from_secs(5), err_seen_rx)
+        .await
+        .expect("relay polled error item")
+        .expect("signal sent");
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+
+    // Client disconnects while the relay is still parked on `tx.send(Err(..)).await`.
+    drop(response);
+
+    let views = std::mem::take(&mut *seen.0.lock());
+    assert_eq!(views.len(), 1, "load guard released on disconnect");
+    assert_eq!(
+        views[0].breaker,
+        CircuitState::Open,
+        "breaker must already be open before disconnect releases the worker's place"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "streaming needs guard")]
+async fn streaming_response_without_load_guard_refuses_in_debug() {
+    let worker = default_http_worker("http://stream-no-guard:8000", None);
+    let router = streaming_router(PolicyConfig::RoundRobin, 1024 * 1024, vec![worker]);
+    let worker = router
+        .worker_registry
+        .get_by_url("http://stream-no-guard:8000")
+        .expect("registered");
+    let upstream = http::Response::builder()
+        .status(StatusCode::OK)
+        .body(reqwest::Body::from(""))
+        .expect("response");
+    let mut missing = None;
+    let _ = router
+        .forward_worker_response(
+            reqwest::Response::from(upstream),
+            StreamRelayMode {
+                is_stream: true,
+                chat_wire: None,
+                usage: None,
+                samples: None,
+                keeps_frame: false,
+                hides_first_token: false,
+            },
+            RelaySource::new("m", "/v1/chat/completions", worker),
+            &mut missing,
+        )
+        .await;
 }
 
 #[expect(

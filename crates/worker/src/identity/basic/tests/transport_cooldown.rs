@@ -896,3 +896,90 @@ async fn only_the_rank_whose_request_failed_leaves() {
     assert_eq!(reads(&ranks[0]), [false; 3]);
     assert_eq!(reads(&ranks[1]), [true; 3]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_late_failure_on_a_retired_http_transport_does_not_cool_the_replacement() {
+    use crate::connection::client_factory::http_client_builder;
+
+    const URL: &str = "http://http-worker:8000";
+    let http_worker = |http2: bool, key: Option<&str>, origin: Option<&str>, custom: bool| {
+        let mut b = BasicWorkerBuilder::new(URL)
+            .connection_mode(ConnectionMode::Http)
+            .http2(http2)
+            .health_config(no_health_check());
+        if let Some(key) = key {
+            b = b.api_key(key);
+        }
+        if let Some(origin) = origin {
+            b = b.http_request_base_url(origin);
+        }
+        if custom {
+            b = b.http_client(Arc::new(http_client_builder().build().expect("client")));
+        }
+        let w = b.build();
+        w.set_status(WorkerStatus::Ready);
+        Arc::new(w) as Arc<dyn Worker>
+    };
+
+    // Every transport-changing HTTP replacement gets a fresh slot and ignores late failures.
+    for (name, old, new) in [
+        (
+            "http2 switched",
+            http_worker(true, None, None, false),
+            http_worker(false, None, None, false),
+        ),
+        (
+            "origin changed",
+            http_worker(false, None, Some("http://origin-a:8000"), false),
+            http_worker(false, None, Some("http://origin-b:8000"), false),
+        ),
+        (
+            "api key changed",
+            http_worker(false, Some("old-key"), None, false),
+            http_worker(false, Some("new-key"), None, false),
+        ),
+        (
+            "custom client / TLS changed",
+            http_worker(false, None, None, true),
+            http_worker(false, None, None, true),
+        ),
+    ] {
+        let new = replaced(&old, new);
+        assert!(!shares_slot(&new, &old), "{name}: fresh slot");
+        fail(&old);
+        assert_eq!(reads(&new), [true; 3], "{name}: late failure ignored");
+
+        // During a running cooldown on `new`, a late failure on `old` must not extend it.
+        fail(&new);
+        let step = Duration::from_secs(1);
+        pass(step).await;
+        fail(&old);
+        pass(COOLDOWN - step - MOMENT).await;
+        assert_eq!(reads(&new), [false; 3], "{name}: before original end");
+        pass(MOMENT).await;
+        assert_eq!(reads(&new), [true; 3], "{name}: not extended by old slot");
+    }
+
+    // Same-transport HTTP replacement and metadata-only PATCH adopt the slot.
+    let old = http_worker(false, Some("k"), Some("http://origin:8000"), true);
+    let patched = BasicWorkerBuilder::carrying(&old)
+        .label("role", "updated")
+        .build();
+    patched.set_status(WorkerStatus::Ready);
+    let patched = replaced(&old, Arc::new(patched) as Arc<dyn Worker>);
+    assert!(shares_slot(&patched, &old), "metadata PATCH adopts slot");
+    fail(&old);
+    assert_eq!(reads(&patched), [false; 3]);
+    pass(COOLDOWN).await;
+    assert_eq!(reads(&patched), [true; 3]);
+
+    // Same-spec deferred HTTP replacement also adopts the slot, even after `old` materialized.
+    let old = http_worker(false, None, None, false);
+    let _ = old.http_client();
+    let same = replaced(&old, http_worker(false, None, None, false));
+    assert!(shares_slot(&same, &old), "same spec adopts slot");
+    fail(&old);
+    assert_eq!(reads(&same), [false; 3]);
+    pass(COOLDOWN).await;
+    assert_eq!(reads(&same), [true; 3]);
+}
