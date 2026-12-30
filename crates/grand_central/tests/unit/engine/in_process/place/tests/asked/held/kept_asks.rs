@@ -11,7 +11,7 @@ pub(super) fn budget_of(sent: &proto::DecideRequest) -> Duration {
     Duration::from_micros(facts.budget_micros.into())
 }
 
-fn holding_for(wait_ms: u32) -> InProcess {
+pub(super) fn holding_for(wait_ms: u32) -> InProcess {
     let mut document = admitting();
     let batch = document.admissions.get_mut("batch").expect("the admission");
     let scheduler = batch.scheduler.as_mut().expect("a scheduler");
@@ -70,22 +70,28 @@ async fn the_hosts_own_ticket_keeps_its_first_ask_and_sends_no_second_frame() {
 async fn the_hosts_own_ticket_counts_its_wait_from_its_first_frame() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holding(true), 2, &peer);
+    let host = Host::of(holding_for(3_000), 2, &peer);
     let request = host.request();
-    let longest = Duration::from_secs(1);
+    let longest = Duration::from_secs(3);
+    catch_up().await;
+    let began = tokio::time::Instant::now();
     let mut ask = pin!(host.ask(&request));
     assert!(poll(ask.as_mut()).is_pending(), "the ask waits");
+    let asked_by = Instant::now();
     let sent = peer.requests.next().await.expect("the ask went out");
     assert_eq!(budget_of(&sent), longest, "the admission's longest wait");
     let spent = Duration::from_millis(25);
     thread::sleep(spent);
     let asked = timeout(PATIENCE, ask).await.expect("its host's wait ends");
+    let filed = began.elapsed();
+    let first = WAIT..=WAIT + TICK;
+    assert!(first.contains(&filed), "the host's own wait: {filed:?}");
     let own = kept_by(asked.place(&request));
     let left = Duration::from_micros(own.max_wait_micros.into());
     assert!(left <= longest - spent, "one wait: {left:?}");
-    let began = tokio::time::Instant::now();
-    assert_eq!(host.engine.turn(own).await, Turn::Now);
-    assert!(began.elapsed() < WAIT, "at once: {:?}", began.elapsed());
+    let stood = tokio::time::Instant::now().into_std().max(Instant::now());
+    let turned = turned_at(&host, own).await;
+    assert!(turned <= stood + TICK, "at once: {:?}", turned - stood);
 
     let again = PlaceRequest {
         ticket: Some(own),
@@ -94,10 +100,15 @@ async fn the_hosts_own_ticket_counts_its_wait_from_its_first_frame() {
     let asked = timeout(PATIENCE, host.ask(&again)).await;
     let asked = asked.expect("the ticket's wait ends the ask");
     assert!(matches!(asked.unavailable(), Some(Unavailable::Late)));
-    let waited = began.elapsed();
-    assert!(waited > WAIT && waited <= longest, "one wait: {waited:?}");
+    let (waited, least) = (began.elapsed(), longest.min(filed + left));
+    assert!(
+        (least..=longest + TICK).contains(&waited),
+        "one wait: {waited:?}"
+    );
     let second = poll(pin!(peer.requests.next()));
     assert!(second.is_pending(), "no second frame");
+    // With real time left the ticket would ask again.
+    thread::sleep((asked_by + longest).saturating_duration_since(Instant::now()));
     let kept = kept_by(asked.place(&again));
     let ended = Turn::Waited {
         retry_after_secs: HINT,
@@ -199,7 +210,7 @@ async fn a_client_that_leaves_lets_its_tickets_first_ask_go() {
 async fn a_kept_ask_that_is_refused_asks_again_by_a_new_frame() {
     let mut peer = Peer::speaking(8, 3);
     peer.read_hello().await;
-    let host = Host::of(holding_for(3_000), 2, &peer);
+    let host = Host::of(holding_for(30_000), 2, &peer);
     let request = host.request();
     let (_, own) = own_keeping(&host, &mut peer, &request).await;
     assert_eq!(host.engine.turn(own).await, Turn::Now);
@@ -216,25 +227,21 @@ async fn a_kept_ask_that_is_refused_asks_again_by_a_new_frame() {
     peer.answer(1, host.link.term_floor(), busy);
     let asked = timeout(PATIENCE, ask).await.expect("the refusal is read");
     assert!(matches!(asked.unavailable(), Some(Unavailable::Busy(_))));
+    let told = Instant::now();
     let kept = kept_by(asked.place(&again));
+    let filed = Instant::now();
     assert_eq!(kept.id, own.id, "the request keeps its ticket");
-    let began = tokio::time::Instant::now();
-    assert_eq!(host.engine.turn(kept).await, Turn::Now, "it asks again");
-    // Tokio is ahead of the engine clock by the host's wait, shortening the observed retry delay.
-    let (waited, longest) = (began.elapsed(), Duration::from_secs(3));
-    let (second, retry) = (Duration::from_secs(1), Duration::from_secs(2));
+    let (turned, retry) = (turned_at(&host, kept).await, Duration::from_secs(2));
     assert!(
-        waited > second && waited <= retry,
-        "the retry time: {waited:?}"
+        (told + retry..=filed + retry + TICK).contains(&turned),
+        "the retry time: {:?}",
+        turned.saturating_duration_since(told)
     );
     let told = pick_of(&[host.rows[1]]);
     let (sent, asked) = host.asked_beside(&mut peer, &again, told, None).await;
     assert_eq!(sent.ticket, None, "the host's own ticket crosses no wire");
     let stated = budget_of(&sent);
-    assert!(
-        stated > WAIT && stated <= longest,
-        "the ticket's: {stated:?}"
-    );
+    assert!(stated > WAIT && stated <= LEFT, "the ticket's: {stated:?}");
     asked.place(&again).expect("the pick is placed");
 }
 

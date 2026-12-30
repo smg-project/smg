@@ -45,6 +45,7 @@ use crate::{
 
 mod admission;
 mod canary;
+mod copies;
 #[cfg(feature = "in-process")]
 mod load_limits;
 mod overload;
@@ -291,7 +292,7 @@ fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(
             });
         }
         let counts = [
-            ("ttl_s", u64::from(spec.ttl_s)),
+            ("ttl_s", u64::from(spec.ttl_seconds())),
             ("max_size", spec.max_size),
             ("sweep_s", u64::from(spec.sweep_s)),
         ];
@@ -302,6 +303,14 @@ fn check_index(index: &BTreeMap<String, IndexSpec>, view: &ViewSpec) -> Result<(
             return Err(SpecError::HashIndexNeedsBoundaries {
                 model: model.clone(),
             });
+        }
+        if let Some(reads) = &spec.peer_reads {
+            if reads.min_tokens == 0 {
+                return Err(at().bad("peer_reads.min_tokens", 0, "above zero"));
+            }
+            if reads.domain_label.as_deref() == Some("") {
+                return Err(at().bad("peer_reads.domain_label", "", "a label's key"));
+            }
         }
     }
     match overlap(index.keys()) {
@@ -815,9 +824,9 @@ fn matches_estimate(binding: &BindingSpec, stated: Stated) -> bool {
 }
 
 const SHADOW_BESIDE_A_REQUEST_MATCH: &str =
-    "a shadow in a document that matches by a fact of the request";
+    "a compare profile in a document that matches by a fact of the request";
 const SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH: &str =
-    "a shadow that reads who holds a prompt in a document that matches by a fact of the request";
+    "a compare profile that reads who holds a prompt in a document that matches by a fact of the request";
 const SECOND_RING_BESIDE_A_REQUEST_MATCH: &str =
     "a second profile that reads a hash ring in a document that matches by a fact of the request";
 const SECOND_RING_RULE_BESIDE_A_REQUEST_MATCH: &str =
@@ -839,16 +848,16 @@ impl UnderAPlan {
         holders: None,
         ring: "a pair's side whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
         ring_rule: "a pair's side whose profile reads a hash ring by another rule than its other side's in a document that matches by a fact of the request",
-        shadow_holders: "a pair's side whose shadow reads who holds a prompt in a document that matches by a fact of the request",
-        shadow_ring: "a pair's side whose shadow reads a hash ring in a document that matches by a fact of the request",
+        shadow_holders: "a pair's side whose compare profile reads who holds a prompt in a document that matches by a fact of the request",
+        shadow_ring: "a pair's side whose compare profile reads a hash ring in a document that matches by a fact of the request",
         overload: "an overload block chosen by a fact of the request under the pd-pair plan",
     };
     const EPD: Self = Self {
         holders: Some("a side of the epd plan whose profile reads who holds a prompt in a document that matches by a fact of the request"),
         ring: "a side of the epd plan whose profile reads a hash ring on a binding that names a canary in a document that matches by a fact of the request",
         ring_rule: "a side of the epd plan whose profile reads a hash ring by another rule than another side's in a document that matches by a fact of the request",
-        shadow_holders: "a side of the epd plan whose shadow reads who holds a prompt in a document that matches by a fact of the request",
-        shadow_ring: "a side of the epd plan whose shadow reads a hash ring in a document that matches by a fact of the request",
+        shadow_holders: "a side of the epd plan whose compare profile reads who holds a prompt in a document that matches by a fact of the request",
+        shadow_ring: "a side of the epd plan whose compare profile reads a hash ring in a document that matches by a fact of the request",
         overload: "an overload block chosen by a fact of the request under the epd plan",
     };
 
@@ -878,7 +887,7 @@ fn note_beside_request_match(
         let named = place.and_then(|place| cx.holders.get(usize::from(place)));
         named.is_some_and(Option::is_some)
     };
-    let shadow = b.shadow.as_ref().and_then(|shadow| match (under, shadow) {
+    let shadow = b.compare.as_ref().and_then(|shadow| match (under, shadow) {
         (Some(_), _) => None,
         (None, ShadowSpec::Profile(name)) => {
             holds(name).then_some(SHADOW_HOLDERS_BESIDE_A_REQUEST_MATCH)
@@ -886,7 +895,7 @@ fn note_beside_request_match(
         (None, ShadowSpec::Sides(_)) => Some(SHADOW_BESIDE_A_REQUEST_MATCH),
     });
     if let Some(what) = shadow {
-        deferred.note(at.field("shadow"), what);
+        deferred.note(at.field("compare"), what);
     }
     let Some(under) = under else {
         return;
@@ -915,7 +924,7 @@ fn note_beside_request_match(
             deferred.note(at.sub("profile").field(side), what);
         }
     }
-    let shadows = match &b.shadow {
+    let shadows = match &b.compare {
         Some(ShadowSpec::Sides(sides)) => Some(sides),
         _ => None,
     };
@@ -926,7 +935,7 @@ fn note_beside_request_match(
             rings(profile).then_some(under.shadow_ring)
         };
         if let Some(what) = lacks {
-            deferred.note(at.sub("shadow").field(side), what);
+            deferred.note(at.sub("compare").field(side), what);
         }
     }
     for (side, profile) in b.canary.iter().flat_map(|canary| canary.profile.sides()) {
@@ -964,7 +973,7 @@ impl<'a> Reached<'a> {
 fn own_names(binding: &BindingSpec) -> Vec<&str> {
     let own = binding.profile.iter().flat_map(ProfileNames::names);
     let mut names: Vec<&str> = own.collect();
-    match &binding.shadow {
+    match &binding.compare {
         Some(ShadowSpec::Profile(name)) => names.push(name),
         Some(ShadowSpec::Sides(sides)) => names.extend(sides.values().map(String::as_str)),
         None => {}
@@ -1481,7 +1490,7 @@ fn check_routing_key(block: &RoutingKeySpec, denied: &[&str], at: &At) -> Result
 }
 
 const EVERY_REQUEST_BESIDE_A_SHADOW: &str =
-    "under 100 beside a shadow: the canary would decide every request and the shadow none";
+    "under 100 beside `compare`: the canary would decide every request and the compare profile none";
 
 fn check_binding_rules(
     b: &BindingSpec,
@@ -1507,14 +1516,14 @@ fn check_binding_rules(
         }
     }
     let plan = b.plan.unwrap_or_default();
-    let shadow = match &b.shadow {
+    let shadow = match &b.compare {
         Some(shadow) => check_shadow(shadow, plan, cx.profiles, cx.live_profiles, at)?,
         None => [None; 2],
     };
     if let Some(canary) = &b.canary {
         let at = at.sub("canary");
         check_canary(canary, plan, cx.index, cx.profiles, cx.view, cx.denied, &at)?;
-        if b.shadow.is_some() && canary.percent == Some(100) {
+        if b.compare.is_some() && canary.percent == Some(100) {
             return Err(at.bad("percent", 100, EVERY_REQUEST_BESIDE_A_SHADOW));
         }
         let lacks = canary_lacks(
@@ -1745,10 +1754,18 @@ impl PolicySpec {
         let plugins = check_plugins(&self.plugins, &self.profiles, catalog)?;
         let signal_columns = resolve_signals(&self.signals);
         let mut deferred = Deferred::default();
+        let reads = self.index.iter().find(|(_, at)| at.peer_reads.is_some());
+        if let Some((model, _)) = reads.filter(|_| !catalog.names_peers()) {
+            deferred.note(format!("index.{model}.peer_reads"), "naming a peer");
+        }
+        copies::check_shadows(self, catalog.sends_copies(), &mut deferred)?;
         let mut depth = HashDepths::default();
         let mut needs = Needs::default();
         let mut build = Engine::builder(catalog.own);
-        let has_shadows = self.bindings.iter().any(|binding| binding.shadow.is_some());
+        let has_shadows = self
+            .bindings
+            .iter()
+            .any(|binding| binding.compare.is_some());
         let stated = Stated::by(catalog);
         let matches_requests = matches_requests(&self.bindings, stated);
         // Noted by name: the built vector lines up with the document's
@@ -1766,13 +1783,14 @@ impl PolicySpec {
         let mut plain = Vec::new();
         let mut reached = matches_requests.then(|| Reached::by(&self.bindings));
         let (mut ring_ahead, mut lone_ahead) = (false, false);
-        // Override variants displace a binding's profile after the base document checked its
-        // sent timing.
+        // Override variants displace a binding's profile, and the copies' document leaves the
+        // admissions out, after the base document checked the sent timing.
         let override_at = match &purpose {
             BuildFor::Override(at) => Some(*at),
             _ => None,
         };
         let overriding = override_at.is_some();
+        let sent_checked = overriding || self.for_copies;
         for (name, profile) in &self.profiles {
             let (built, by_key, asked, sizes_sends) = check_profile(
                 name,
@@ -1780,7 +1798,7 @@ impl PolicySpec {
                 &self.view,
                 from,
                 &mut depth,
-                overriding || load_limit_reads_sent(self, name),
+                sent_checked || load_limit_reads_sent(self, name),
                 |settings| build.sent_under(settings),
             )?;
             let within = accounting_of(profile);

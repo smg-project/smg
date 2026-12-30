@@ -102,7 +102,7 @@ router:
   mesh:
     enabled: false
     port: 39527               # mesh gossip port
-    # peerUrls: []            # ip:port entries, one flag each; a hostname is refused
+    # peerUrls: []            # ip:port or host:port entries, one flag each
     # Without peerUrls the routers find each other among the release's router
     # pods through the Kubernetes API, which the gateway runs only inside
     # Kubernetes discovery; with the file, slurm or consul discovery
@@ -737,7 +737,8 @@ auth:
 # History / Storage Backend
 # =============================================================================
 history:
-  # -- Backend type: none, memory, postgres, redis, oracle
+  # -- Backend type: none, memory, postgres, redis, oracle. With none, the
+  #    Messages route keeps no message threads either
   backend: memory
 
   postgres:
@@ -834,9 +835,12 @@ grafana:
 #   ttftP99Seconds 5 for 10m: time to first token is the wait a user sees; a
 #     p99 above five seconds for ten minutes means queues are building in
 #     front of the engines (set it to the SLO once there is one). The family
-#     holds the gRPC router's streamed answers alone: the HTTP router records
-#     none and a collected answer records no first token, so a deployment on the HTTP
-#     router or whose clients do not stream has an empty alert.
+#     holds the streamed answers of the gRPC router and of single HTTP workers:
+#     an HTTP prefill-decode pair and a collected answer record no first token
+#     there. Nor does an HTTP answer on /v1/messages or /v1/responses, or to a
+#     request passed on unread: one model and a policy that reads no text
+#     (round_robin), with retries off or a body over 1 MiB. A deployment of
+#     these alone, or whose clients do not stream, has an empty alert.
 #   noHealthyWorkerFor 1m: nothing can be served; one minute rides out the
 #     overlap of a rolling restart. The alert also fires when the gateway has
 #     no worker series at all while its scrape is up (none registered yet, or

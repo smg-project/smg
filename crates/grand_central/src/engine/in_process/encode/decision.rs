@@ -513,6 +513,7 @@ pub(super) fn decided_keeping<'p>(
     let booking = match step {
         Step::Go => None,
         Step::Answer(answer) => {
+            super::super::hold::ticket_keeps(own, &answer, word);
             placed.clear();
             return answer;
         }
@@ -638,6 +639,7 @@ fn decided_settling<'p>(
     let booking = match asked_sizing(own, lists, request, asked, loads, late, now, &mut sized) {
         Step::Go => None,
         Step::Answer(refused) => {
+            super::super::hold::ticket_keeps(own, &refused, word);
             placed.clear();
             answer.decision = refused;
             issued(own, request, answer, None, now, false);
@@ -766,6 +768,7 @@ fn decided_sizing<'p>(
     });
     let booking = match step {
         Step::Answer(decision) => {
+            super::super::hold::ticket_keeps(own, &decision, word);
             placed.clear();
             answer.decision = decision;
             issued(own, request, answer, None, now, false);

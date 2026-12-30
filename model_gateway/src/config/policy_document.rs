@@ -228,6 +228,7 @@ impl RouterConfig {
             .asking_by_placing_calls()
             .holding_labels()
             .issuing_session_ids()
+            .sending_no_copies()
     }
 
     /// Check a document over this table, the one the start plans over: [`Self::hosted_stages`]
@@ -246,9 +247,15 @@ impl RouterConfig {
         // Own process: every route holds a worker load guard for the life of each request, so the
         // table counts worker load and asks no controller.
         let stages = if self.grand_central_address.is_none() {
-            stages.counting_worker_load().asking_no_controller()
+            stages
+                .counting_worker_load()
+                .asking_no_controller()
+                .naming_peers()
         } else {
-            stages.counting_no_worker_load().asking_controller()
+            stages
+                .counting_no_worker_load()
+                .asking_controller()
+                .naming_no_peers()
         };
         let stages = if scheduler.is_none() {
             stages.holding_requests()

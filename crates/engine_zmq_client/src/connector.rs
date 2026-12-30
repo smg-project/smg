@@ -1834,7 +1834,9 @@ fn connection_layout<P: EngineProtocol>(layouts: &[P::Layout]) -> P::Layout {
     } else {
         warn!(
             "the engines of this connection declare different layouts: each is sent its \
-             requests in the form it declared, and the optional output columns are not read"
+             requests in the form it declared, and every output is read in the default form, \
+             without the optional columns; an engine whose outputs are laid out otherwise is \
+             not read"
         );
         P::Layout::default()
     }
@@ -2841,7 +2843,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
         self.consecutive_decode_errors += 1;
         if self.consecutive_decode_errors >= MAX_CONSECUTIVE_DECODE_ERRORS {
             warn!(
-                %error,
+                error = %error.logged(),
                 consecutive_decode_errors = self.consecutive_decode_errors,
                 "engine output undecodable repeatedly; failing all in-flight requests"
             );
@@ -2854,7 +2856,7 @@ impl<P: EngineProtocol> Dispatcher<P> {
             });
             return ControlFlow::Break(());
         }
-        warn!(%error, "ignoring undecodable engine output");
+        warn!(error = %error.logged(), "ignoring undecodable engine output");
         ControlFlow::Continue(())
     }
 

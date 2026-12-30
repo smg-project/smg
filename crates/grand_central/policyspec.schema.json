@@ -329,11 +329,13 @@
           "default": "tree"
         },
         "ttl_s": {
-          "description": "How long a placement of the classic hash index stays routable, in\nseconds. The in-process engine reads a placement map its host lends\nby it: a holder touched longer ago is not named. Its own record\ndoes not read it: no placement of the record expires.",
-          "type": "integer",
+          "description": "The seconds a placement in a lent hash map, or an unused prefix in a\nlent tree, stays routable: 180 under `hash` and 86400 under `tree` if\nleft out. A tree drops it at a sweep, never at `4294967295`, and a\nchanged value starts new trees. The engine's own record holds hashes,\nnot prompts, and no placement of it expires.",
+          "type": [
+            "integer",
+            "null"
+          ],
           "format": "uint32",
-          "minimum": 1,
-          "default": 180
+          "minimum": 1
         },
         "max_size": {
           "description": "The size bound of a tree index, summed over the workers: on a text\nhost the characters of the nodes each worker stands on plus 1024 for\neach such node, otherwise the tokens each worker holds, so a prefix\nthat several workers hold counts once for each of them.\nThe crate's engine reads it for a pool whose profile reads sent\nprefixes: the model's record is bound to `max_size` over the block\nsize placements, never under one. A placement is a block a worker\nwas sent, and under a hash index a boundary a worker was sent. A\nlowered bound is met by sweeps, at the record's next writes and at\nthe engine's upkeep.",
@@ -343,11 +345,22 @@
           "default": 67108864
         },
         "sweep_s": {
-          "description": "The index's sweep cadence, in seconds. At each sweep the gateway trims\neach tree of a model, by itself, toward `max_size`, and writes take a\ntree past it until the next. At `4294967295` it starts no sweep: a\ntree under such an entry is held to no size. The engine's record\nkeeps its bound at any cadence. Under a hash index each sweep takes\nthe placements past `ttl_s` out of the gateway's map, and with no\nsweep the map is held to no size.",
+          "description": "The index's sweep cadence, in seconds. At each sweep the gateway trims\neach tree of a model, by itself, toward `max_size`, and writes take a\ntree past it until the next. At `4294967295` it starts no sweep: a tree\nunder such an entry is held to no size and no lifetime. The engine's\nrecord keeps its bound at any cadence. Under a hash index each sweep\ntakes the placements past `ttl_s` out of the gateway's map, and with no\nsweep the map is held to no size.",
           "type": "integer",
           "format": "uint32",
           "minimum": 1,
           "default": 120
+        },
+        "peer_reads": {
+          "description": "How a request names the worker that its own worker reads the rest of a\ncached prefix from. A host that names none refuses the block.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PeerReadSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -366,6 +379,33 @@
           "const": "hash"
         }
       ]
+    },
+    "PeerReadSpec": {
+      "description": "A request names the worker that holds the most of its prompt, of those its\nown worker can read from. A worker takes part where it states an endpoint.",
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "description": "`false` names no peer, so no worker streams cache events for one.",
+          "type": "boolean",
+          "default": true
+        },
+        "min_tokens": {
+          "description": "The fewest tokens a peer must hold past the worker's own share.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 1,
+          "default": 2048
+        },
+        "domain_label": {
+          "description": "A worker label: only workers of one value of it read from each other.\nAbsent, all workers of one cache identity and one `InferencePool` do.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1
+        }
+      },
+      "additionalProperties": false
     },
     "SignalSpec": {
       "description": "One declared signal: a named value of a worker's report that the\ndocument's stages read beside the rows.",
@@ -638,9 +678,17 @@
       ]
     },
     "HasCapacityParams": {
-      "description": "`has-capacity` with what its profile does where the filter refuses\nevery worker it may take on overload. Written bare, it leaves that to\nthe binding's other profiles and its overload block.",
+      "description": "`has-capacity` with its own stateless limits and what its profile does\nwhere the filter refuses every worker it may take on overload. Written bare,\nit leaves that to the binding's other profiles and its overload block.",
       "type": "object",
       "properties": {
+        "limits": {
+          "description": "Stateless per-worker limits for this filter alone. Empty falls back to\nthe admission's load limits or the built-in thresholds.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CapacityLimit"
+          },
+          "maxItems": 6
+        },
         "refuse_when_all_overloaded": {
           "description": "Refuse with `refusal.status` (default 503) when role load limits close every\nworker the profile may take. Left out, the binding's other profiles\nand its overload block decide. False, the profile's own scorers and\npicker choose among them, and no other profile of the binding may\nsay true.",
           "type": "boolean"
@@ -651,6 +699,71 @@
         }
       },
       "additionalProperties": false
+    },
+    "CapacityLimit": {
+      "description": "One stateless per-worker limit inside `has-capacity.limits`.",
+      "type": "object",
+      "properties": {
+        "limit": {
+          "description": "Each worker's limit: a number from 1e-12 to 1e12, `signal.<name>`, or `load.max_running`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Capacity",
+              "minimum": 1e-12,
+              "maximum": 1000000000000.0
+            },
+            {
+              "const": "load.max_running"
+            }
+          ]
+        },
+        "metrics": {
+          "description": "What is measured against the limit: at least one metric, summed by multiplier.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/LoadLimitMetric"
+          },
+          "minItems": 1
+        },
+        "headroom_percent": {
+          "description": "Percentage kept free on each worker, a whole number from 0 to 99.",
+          "type": "number",
+          "format": "double",
+          "minimum": 0,
+          "maximum": 99,
+          "multipleOf": 1
+        },
+        "reopen_at_percent": {
+          "description": "Stateless filter limits keep no per-worker hysteresis; refused by path.",
+          "type": "null"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "limit",
+        "metrics"
+      ]
+    },
+    "LoadLimitMetric": {
+      "description": "One metric of a load limit: one value of a worker, and what one unit of\nit counts.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), a signal the document\ndeclares (`signal.<name>`), or `request.prompt_tokens` / `request.max_output_tokens`.\nA load limit of the `single` or `prefill` role takes `candidate.in_flight`\n(every worker load guard the host holds on that worker, under a host\nthat says `counting_worker_load`). `single` also takes\n`sent.uncached_tokens` (a send counts at the prompt left to prefill,\nand a request at its estimate of that). `prefill` and `decode` take\n`sent.uncached_tokens` where `pd-pair` and `epd` bindings alone name\nits admission. A decode worker prefills nothing, so\n`sent.uncached_tokens` reads whole tokens in that role.",
+          "type": "string"
+        },
+        "multiplier": {
+          "description": "What one unit of the value counts: a number above zero, at most\n1e15 (default 1).",
+          "type": "number",
+          "format": "double",
+          "exclusiveMinimum": 0,
+          "maximum": 1000000000000000.0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
     },
     "RefusalSpec": {
       "description": "The `refusal` block of a rate limit, scheduler, or `has-capacity`: the status of\nthe answer to a request that the place refuses, and the headers added\nto that answer. The validator holds its shape.",
@@ -1058,7 +1171,7 @@
       "additionalProperties": false
     },
     "KvPressureParams": {
-      "description": "The KV-pressure gate: the fleet's KV-usage spread, or the usage the\nhottest candidate crosses, past which the profile's affinity stages\nyield to load. The stage orders nothing itself. A profile has one gate:\nits `kv-pressure` entries write the same limits. Limits that are off (1\nand above) count as the same.",
+      "description": "The KV limits of the affinity stages. Where a candidate that `prefix-affinity`\nwould prefer for a request is past one, load decides that request;\n`warmup-slice` passes over such a candidate. The stage orders nothing\nitself. All `kv-pressure` entries of a profile write the same limits;\nlimits that are off (1 and above) count as the same.",
       "type": "object",
       "properties": {
         "weight": {
@@ -1069,7 +1182,7 @@
           "exclusiveMinimum": 0
         },
         "spread": {
-          "description": "The usage spread above which load wins; above zero, 1 and above\nswitches the rule off (default 1).",
+          "description": "A candidate's KV usage above the coldest candidate's; above zero, 1\nand above switches the limit off (default 1).",
           "type": [
             "number",
             "null"
@@ -1078,7 +1191,7 @@
           "exclusiveMinimum": 0
         },
         "ceiling": {
-          "description": "The usage the hottest candidate crosses for affinity to yield to\nload; above zero, 1 and above switches the rule off (default 1).",
+          "description": "A candidate's own KV usage; above zero, 1 and above switches the\nlimit off (default 1).",
           "type": [
             "number",
             "null"
@@ -1940,27 +2053,6 @@
         "metrics"
       ]
     },
-    "LoadLimitMetric": {
-      "description": "One metric of a load limit: one value of a worker, and what one unit of\nit counts.",
-      "type": "object",
-      "properties": {
-        "name": {
-          "description": "The value's name: a field of a worker's load report (`load.`), a\ncount of the engine's own sends (`sent.`), a signal the document\ndeclares (`signal.<name>`), or `request.prompt_tokens` / `request.max_output_tokens`.\nA load limit of the `single` or `prefill` role takes `candidate.in_flight`\n(every worker load guard the host holds on that worker, under a host\nthat says `counting_worker_load`). `single` also takes\n`sent.uncached_tokens` (a send counts at the prompt left to prefill,\nand a request at its estimate of that). `prefill` and `decode` take\n`sent.uncached_tokens` where `pd-pair` and `epd` bindings alone name\nits admission. A decode worker prefills nothing, so\n`sent.uncached_tokens` reads whole tokens in that role.",
-          "type": "string"
-        },
-        "multiplier": {
-          "description": "What one unit of the value counts: a number above zero, at most\n1e15 (default 1).",
-          "type": "number",
-          "format": "double",
-          "exclusiveMinimum": 0,
-          "maximum": 1000000000000000.0
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "name"
-      ]
-    },
     "AdmissionScheduler": {
       "description": "A scheduler sets the queues, their combined size and the retry hint.\nOnly a limit that counts sends can hold a request. A request outside\nthe queues' priority bands never waits.",
       "type": "object",
@@ -2286,11 +2378,22 @@
             "null"
           ]
         },
-        "shadow": {
+        "compare": {
           "description": "A second profile for comparison on the same view. Only the live\nprofile's decision serves the request.",
           "anyOf": [
             {
-              "$ref": "#/$defs/ShadowSpec"
+              "$ref": "#/$defs/CompareSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "shadow": {
+          "description": "A set of workers of its own that gets copies of the binding's requests,\nto try a second set-up on live traffic. The client gets the live answer\nalone. A host that sends no copies refuses the field.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CopySpec"
             },
             {
               "type": "null"
@@ -2298,7 +2401,7 @@
           ]
         },
         "canary": {
-          "description": "A second profile deciding a share of the requests. Its decisions\nserve their requests, where a shadow's are only counted.",
+          "description": "A second profile deciding a share of the requests. Its decisions\nserve their requests, where a compare profile's are only counted.",
           "anyOf": [
             {
               "$ref": "#/$defs/CanarySpec"
@@ -2526,20 +2629,47 @@
       },
       "additionalProperties": false
     },
-    "ShadowSpec": {
+    "CompareSpec": {
       "description": "A second profile for a binding of one profile, or a profile per side.",
       "anyOf": [
         {
-          "description": "The shadow of a binding that names one live profile.",
+          "description": "The compare profile of a binding that names one live profile.",
           "type": "string"
         },
         {
-          "description": "A pair's shadow profiles by side: `prefill`, `decode` or both.",
+          "description": "A pair's compare profiles by side: `prefill`, `decode` or both.",
           "type": "object",
           "additionalProperties": {
             "type": "string"
           }
         }
+      ]
+    },
+    "CopySpec": {
+      "description": "The workers that get a copy of a binding's requests, and of how many.",
+      "type": "object",
+      "properties": {
+        "labels": {
+          "description": "The labels a worker must carry to get the copies, each one a selector\nof the view's `labels`. They and the `labels` of every binding give one\nkey two different values, so that no worker serves both.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "percent": {
+          "description": "A share in a hundred, 1 to 100 (the default), drawn as a canary's is:\nthe requests of one routing key are all copied or none is.",
+          "type": "integer",
+          "format": "uint8",
+          "minimum": 1,
+          "maximum": 100,
+          "default": 100
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "labels"
       ]
     },
     "CanarySpec": {

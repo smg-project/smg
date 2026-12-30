@@ -7,6 +7,7 @@ use std::{
     array,
     collections::HashMap,
     hash::BuildHasher,
+    mem,
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
@@ -132,17 +133,34 @@ impl Drop for Lent<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct AdmitFacts {
+    pub(super) batch: BatchFacts,
+    pub(super) clears_cache: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct AdmitNote {
     pub(super) resync: Option<ResyncReason>,
     pub(super) unrecovered: Option<(u64, bool)>,
     pub(super) missed: u64,
+    pub(super) overflowed: bool,
 }
 
+#[cfg(test)]
 fn admitted<B: Blocks>(
     cursor: &mut RankCursor,
     blocks: &mut B,
     facts: BatchFacts,
+) -> Result<AdmitNote, BatchOutcome> {
+    admitted_with(cursor, blocks, facts, facts.clears)
+}
+
+fn admitted_with<B: Blocks>(
+    cursor: &mut RankCursor,
+    blocks: &mut B,
+    facts: BatchFacts,
+    clears_cache: bool,
 ) -> Result<AdmitNote, BatchOutcome> {
     if let Some(chunk) = facts.snapshot {
         cursor.resync_to(
@@ -153,7 +171,12 @@ fn admitted<B: Blocks>(
         return Ok(AdmitNote::default());
     }
     let pending = cursor.pending_gap();
-    match cursor.admit(facts.sequence, facts.clears, facts.publisher_incarnation) {
+    match cursor.admit_clear(
+        facts.sequence,
+        facts.clears,
+        clears_cache,
+        facts.publisher_incarnation,
+    ) {
         BatchAdmission::Stale => Err(BatchOutcome::Skipped),
         BatchAdmission::Replay { expected } => Err(BatchOutcome::Gap {
             expected,
@@ -163,8 +186,8 @@ fn admitted<B: Blocks>(
             blocks.cleared();
             Ok(AdmitNote {
                 resync: Some(ResyncReason::PublisherRestart),
-                unrecovered: None,
                 missed: pending,
+                ..AdmitNote::default()
             })
         }
         BatchAdmission::Unrecovered { missed, cleared } => {
@@ -174,7 +197,7 @@ fn admitted<B: Blocks>(
             Ok(AdmitNote {
                 resync: cleared.then_some(ResyncReason::GapCleared),
                 unrecovered: Some((missed, cleared)),
-                missed: 0,
+                ..AdmitNote::default()
             })
         }
         BatchAdmission::Apply => Ok(AdmitNote::default()),
@@ -324,9 +347,49 @@ fn block_size_shard(model: &str) -> usize {
     usize::from(bytes[0] ^ bytes[4])
 }
 
+/// Kept until the row leaves, then by the row that replaces it at its URL, so the count never
+/// falls; `stands` while the row is refused.
+#[derive(Default)]
+pub(super) struct Overflowed {
+    rank: u16,
+    model: Box<str>,
+    stands: bool,
+    #[cfg(feature = "controller")]
+    count: u64,
+}
+
+/// A row its model's index had no place for; `first` unless the row already stood refused at the
+/// same rank and model.
+pub(super) struct Refusal {
+    first: bool,
+}
+
+impl Refusal {
+    /// Called once the holder's lock is let go: a subscriber may read the tables through it.
+    pub(super) fn report(self, row: &WorkerRow, worker_url: &str) {
+        if self.first {
+            tracing::warn!(
+                worker_url,
+                row_id = row.id.0,
+                dp_rank = row.facts.dp_rank,
+                model = indexed_under(row).map(String::as_str),
+                max_workers = INDEX_WORKERS,
+                "KV index at per-model worker limit; dropping KV events for this worker until a slot frees and the row is restated"
+            );
+        }
+    }
+}
+
+enum LaneLookup {
+    Found(Arc<LaneSlot>),
+    Overflowed,
+    Missing,
+}
+
 #[derive(Default)]
 struct Table {
     lanes: FxHashMap<WorkerId, Entry>,
+    overflowed: FxHashMap<WorkerId, Overflowed>,
     indexes: FxHashMap<Box<str>, ModelIndex>,
     block_sizes: HashMap<String, u32>,
     block_size_rev: u64,
@@ -370,21 +433,21 @@ pub struct KvTables {
 }
 
 impl KvTables {
-    /// Called under the holder's lock; returns the row's index id when this call interned it, which
-    /// a replica must repeat to hold the same ids.
-    pub(super) fn member(&self, row: &WorkerRow) -> Option<u32> {
+    /// Called under the holder's lock; the caller reports the refusal once it has let that go.
+    pub(super) fn member(&self, row: &WorkerRow) -> Option<Refusal> {
         let facts = &row.facts;
         let model = indexed_under(row);
-        let stands = self.table.lock().lanes.get(&row.id).map(|entry| {
-            entry.rank == facts.dp_rank && model.is_some_and(|model| **model == *entry.model)
-        });
+        let stands = self.holds_lane_of(row.id, model.map(String::as_str), facts.dp_rank);
         match stands {
             Some(true) => return None,
-            Some(false) => self.forget(row.id),
+            Some(false) => self.free_lane(row.id),
             None => {}
         }
-        let model = model?;
         let mut table = self.table.lock();
+        let table = &mut *table;
+        let refused = table.overflowed.get_mut(&row.id);
+        let stood = refused.is_some_and(|refused| mem::take(&mut refused.stands));
+        let model = model?;
         let held = table
             .indexes
             .entry(model.as_str().into())
@@ -394,7 +457,18 @@ impl KvTables {
             });
         // An index at its ceiling: the row holds no lane until one of its
         // own later statements finds a place.
-        let worker = held.index.chain.intern_worker(&name_of(row.id)).ok()?;
+        let Ok(worker) = held.index.chain.intern_worker(&name_of(row.id)) else {
+            let refused = table.overflowed.entry(row.id).or_default();
+            let first = !stood || refused.rank != facts.dp_rank || *refused.model != **model;
+            refused.rank = facts.dp_rank;
+            refused.model = model.as_str().into();
+            refused.stands = true;
+            #[cfg(feature = "controller")]
+            {
+                refused.count += 1;
+            }
+            return Some(Refusal { first });
+        };
         held.index.take(worker);
         held.lanes += 1;
         let index = Arc::clone(&held.index);
@@ -428,12 +502,48 @@ impl KvTables {
                 lane: Arc::new(LaneSlot::new(lane)),
             },
         );
-        Some(worker)
+        None
+    }
+
+    /// Whether the lane the row holds is that of `model` and `rank`; `None` where it holds none.
+    pub(super) fn holds_lane_of(
+        &self,
+        id: WorkerId,
+        model: Option<&str>,
+        rank: u16,
+    ) -> Option<bool> {
+        let table = self.table.lock();
+        let entry = table.lanes.get(&id)?;
+        Some(entry.rank == rank && model == Some(&*entry.model))
+    }
+
+    /// Puts the rows that hold a lane ahead of those that hold none, each group in its order.
+    pub(super) fn lanes_first(&self, rows: &mut [(u16, WorkerId)]) {
+        let table = self.table.lock();
+        rows.sort_by_key(|(_, row)| !table.lanes.contains_key(row));
+    }
+
+    /// Called under the holder's lock, as the row leaves: its refusals go with its lane.
+    pub(super) fn forget(&self, id: WorkerId) {
+        self.free_lane(id);
+        self.table.lock().overflowed.remove(&id);
+    }
+
+    /// Takes the refusals of a row about to leave; its replacement does not stand refused by them.
+    pub(super) fn take_refused(&self, id: WorkerId) -> Option<Overflowed> {
+        let mut refused = self.table.lock().overflowed.remove(&id)?;
+        refused.stands = false;
+        Some(refused)
+    }
+
+    /// Called ahead of [`Self::member`], which counts on from them.
+    pub(super) fn keep_refused(&self, id: WorkerId, refused: Overflowed) {
+        self.table.lock().overflowed.insert(id, refused);
     }
 
     /// Called under the holder's lock, which keeps every other statement of a row out between the
     /// steps; the blocks go out under the lane's lock, not the table's.
-    pub(super) fn forget(&self, id: WorkerId) {
+    pub(super) fn free_lane(&self, id: WorkerId) {
         let Some(entry) = ({
             let mut table = self.table.lock();
             let entry = table.lanes.remove(&id);
@@ -469,6 +579,26 @@ impl KvTables {
             .then(|| Arc::clone(&entry.lane))
     }
 
+    fn lane_or_overflowed(&self, id: WorkerId, rank: u16) -> LaneLookup {
+        let table = self.table.lock();
+        if let Some(entry) = table.lanes.get(&id) {
+            return if rank == entry.rank {
+                LaneLookup::Found(Arc::clone(&entry.lane))
+            } else {
+                LaneLookup::Missing
+            };
+        }
+        if table
+            .overflowed
+            .get(&id)
+            .is_some_and(|entry| entry.stands && entry.rank == rank)
+        {
+            LaneLookup::Overflowed
+        } else {
+            LaneLookup::Missing
+        }
+    }
+
     #[cfg(feature = "controller")]
     pub(super) fn lend(self: &Arc<Self>, model: &str) -> Option<LentIndex> {
         let table = self.table.lock();
@@ -487,6 +617,10 @@ impl KvTables {
         facts: BatchFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> BatchOutcome {
+        let facts = AdmitFacts {
+            batch: facts,
+            clears_cache: facts.clears,
+        };
         self.admit_noted_cached(id, rank, &mut None, facts, body).0
     }
 
@@ -499,6 +633,10 @@ impl KvTables {
         facts: BatchFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> BatchOutcome {
+        let facts = AdmitFacts {
+            batch: facts,
+            clears_cache: facts.clears,
+        };
         self.admit_noted_cached(id, rank, cached, facts, body).0
     }
 
@@ -508,7 +646,7 @@ impl KvTables {
         id: WorkerId,
         rank: u16,
         cached: &mut Option<CachedLane>,
-        facts: BatchFacts,
+        facts: AdmitFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> (BatchOutcome, AdmitNote) {
         if let Some(entry) = cached.as_ref().filter(|entry| entry.rank == rank) {
@@ -520,8 +658,18 @@ impl KvTables {
             }
             *cached = None;
         }
-        let Some(lane_arc) = self.lane(id, Some(rank)) else {
-            return (BatchOutcome::Skipped, AdmitNote::default());
+        let lane_arc = match self.lane_or_overflowed(id, rank) {
+            LaneLookup::Found(lane) => lane,
+            LaneLookup::Overflowed => {
+                return (
+                    BatchOutcome::Skipped,
+                    AdmitNote {
+                        overflowed: true,
+                        ..AdmitNote::default()
+                    },
+                );
+            }
+            LaneLookup::Missing => return (BatchOutcome::Skipped, AdmitNote::default()),
         };
         let mut lane = lane_arc.lock();
         if lane_arc.is_retired() || lane.held.is_none() {
@@ -541,7 +689,7 @@ impl KvTables {
     fn admit_locked(
         &self,
         lane: &mut Lane,
-        facts: BatchFacts,
+        facts: AdmitFacts,
         body: &mut dyn FnMut(&mut LaneWriter<'_>),
     ) -> (BatchOutcome, AdmitNote) {
         let Lane {
@@ -554,7 +702,7 @@ impl KvTables {
             return (BatchOutcome::Skipped, AdmitNote::default());
         };
         *heard = true;
-        let note = match admitted(cursor, held, facts) {
+        let note = match admitted_with(cursor, held, facts.batch, facts.clears_cache) {
             Ok(note) => note,
             Err(outcome) => return (outcome, AdmitNote::default()),
         };
@@ -730,6 +878,16 @@ impl KvTables {
                 let degraded = entry.degraded.load(Ordering::Relaxed);
                 (id, (blocks, degraded))
             })
+            .collect()
+    }
+
+    /// Whether each row an index ever refused stands refused now, and how often it was refused.
+    #[cfg(feature = "controller")]
+    pub(crate) fn refused_rows(&self) -> FxHashMap<WorkerId, (bool, u64)> {
+        let table = self.table.lock();
+        let refused = table.overflowed.iter();
+        refused
+            .map(|(&id, entry)| (id, (entry.stands, entry.count)))
             .collect()
     }
 

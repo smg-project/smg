@@ -141,7 +141,19 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
     let mut server_args = struct_from_json(&model.server_args_json);
     if let Some(config) = &state.managed_config {
         let managed_ready = state.prepared.get().is_some_and(|runtime| runtime.ready());
-        let capability = config.capabilities(managed_ready);
+        let mut capability = config.capabilities(managed_ready);
+        capability.supported_layouts = if state
+            .shared
+            .engine()
+            .is_ok_and(|client| client.ranks_support_compact_managed_layout())
+        {
+            vec![
+                smg_grpc_client::sglang_managed::LAYOUT.into(),
+                smg_grpc_client::sglang_managed::LAYOUT_COMPACT.into(),
+            ]
+        } else {
+            Vec::new()
+        };
         for (key, value) in [
             (
                 "sglang_prepared",
@@ -214,7 +226,7 @@ pub(super) fn server_info(state: &State) -> sg::GetServerInfoResponse {
 pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsResponse, Status> {
     let client = state.shared.loads_engine()?;
     let ranks = crate::kv_events::RankLoads::managed_ranks(state);
-    let (loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
+    let (mut loads, aggregate, dp_rank_count_verified) = rank_entries_verified(
         client.get_loads(),
         |rank| state.shared.kv_capacity_tokens_for_rank(rank),
         &ranks,
@@ -222,6 +234,11 @@ pub(super) fn loads(state: &State, dp_rank: Option<i32>) -> Result<sg::GetLoadsR
         |load, figures| reported_entry(state, load, figures),
         |dp_rank, max_total_num_tokens| unreported_entry(state, dp_rank, max_total_num_tokens),
     );
+    if let Some(realtime) = state.shared.realtime_load() {
+        for entry in &mut loads {
+            crate::realtime::append_load_values(&mut entry.values, &realtime);
+        }
+    }
     if !client.is_alive() {
         return Err(Status::unavailable("engine is not alive"));
     }

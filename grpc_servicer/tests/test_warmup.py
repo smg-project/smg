@@ -721,6 +721,42 @@ def test_a_flush_the_servicer_answers_as_refused_raises_its_message(module):
     assert wire.flush_cache() is True
 
 
+@pytest.mark.parametrize(
+    "module, add, base",
+    [
+        (vllm_warmup, vllm_grpc.add_VllmEngineServicer_to_server, vllm_grpc.VllmEngineServicer),
+        (
+            sglang_warmup,
+            sgl_grpc.add_SglangSchedulerServicer_to_server,
+            sgl_grpc.SglangSchedulerServicer,
+        ),
+    ],
+)
+def test_the_flush_gives_a_busy_engine_time_to_become_idle(module, add, base):
+    """An engine still copies the last blocks to its host cache: a flush that
+    states no wait is refused, one that does is accepted once they are done."""
+    waits, budgets = [], []
+
+    class _Busy(base):
+        def FlushCache(self, request, context):
+            waits.append(request.timeout_s)
+            budgets.append(context.time_remaining())
+            idle_after = 0.3
+            time.sleep(min(idle_after, request.timeout_s))
+            return common_pb2.FlushCacheResponse(success=request.timeout_s >= idle_after)
+
+    server, target = _serve(add, _Busy())
+    wire = module.warmup_wire(target)
+    try:
+        flushed, _ = warmup._flush(wire, logging.getLogger("test"))
+    finally:
+        wire.close()
+        server.stop(0)
+    assert (flushed, waits) == (True, [5.0])
+    # The servicers answer within 30 s of such a flush: the caller outlasts them.
+    assert budgets[0] > 30
+
+
 def test_a_status_with_empty_details_is_worded_by_its_code():
     """A status whose details are empty would put its multi-line repr on the
     end line; its code's name is the one-line reason instead."""

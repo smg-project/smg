@@ -46,3 +46,5 @@ pub use transport::{
     check_engine_layouts, connect_handshake, ConnectedEngine, EngineCount, EngineId,
     HandshakeConfig, ENGINE_CORE_DEAD_SENTINEL,
 };
+#[cfg(feature = "test-util")]
+pub use transport::{with_bind_observer, BindObserver};

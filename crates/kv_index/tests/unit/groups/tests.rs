@@ -1,6 +1,8 @@
 use super::*;
 use crate::reference::request_prefix_hashes;
 
+mod reset;
+
 fn contents(blocks: usize) -> Vec<ContentHash> {
     (0..blocks as u64).map(|at| ContentHash(100 + at)).collect()
 }
@@ -332,6 +334,25 @@ fn a_second_copy_needs_a_second_removal_and_a_clear_keeps_the_groups() {
 }
 
 #[test]
+fn the_first_width_after_a_clear_replaces_the_old_one() {
+    let widths = |view: &WorkerGroups| view.groups().iter().map(|g| g.width).collect::<Vec<_>>();
+    let view = state_groups(&[1, 2]);
+    for index in [1, 2] {
+        view.learn(index, None, 32);
+    }
+    view.clear();
+    view.learn(1, Some(GroupKind::State), 0);
+    assert_eq!(widths(&view), [32, 32], "none is named yet");
+    view.learn(1, None, 16);
+    assert_eq!(widths(&view), [16, 32]);
+    view.learn(1, None, 24);
+    view.learn(1, None, 16);
+    view.learn(2, None, 48);
+    view.learn(2, None, 32);
+    assert_eq!(widths(&view), [24, 48], "the widest since the clear");
+}
+
+#[test]
 fn a_later_kind_replaces_an_unknown_one_and_the_mask_is_per_group() {
     let view = view(1, GroupKind::Unknown, 4, &[]);
     view.learn(1, Some(GroupKind::State), 0);
@@ -458,6 +479,193 @@ fn the_restarts_wait_is_bounded() {
     assert_eq!(cap.dropped_blocks(), 1);
     assert_eq!(cap.main_stored(None, &[(signal[0], c)]), 1);
     assert_eq!(cap.cap(&root, 1, 16).depth, 1);
+}
+
+/// How many removals from group `index` it takes until the view holds none of its blocks.
+fn copies(view: &WorkerGroups, index: u32, hash: SequenceHash) -> usize {
+    let holds = || view.retained_blocks() + view.pending_blocks() > 0;
+    let taken = |_: &usize| {
+        let held = holds();
+        view.group_removed(index, &[hash]);
+        held
+    };
+    (0..2 * usize::from(COPIES_CAP)).take_while(taken).count()
+}
+
+#[test]
+fn the_copies_of_a_waiting_block_are_counted_and_stay_so_when_it_is_placed() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    for (stores, placed) in [(1, false), (3, false), (3, true), (12, true)] {
+        let view = state_groups(&[1]);
+        for _ in 0..stores {
+            assert_eq!(view.group_stored(1, &[hash]), (0, 1));
+        }
+        assert_eq!(view.pending_blocks(), 1);
+        if placed {
+            assert_eq!(view.main_stored(None, &[(hash, c)]), 1);
+            assert_eq!(view.retained_blocks(), 1);
+        }
+        let want = stores.min(usize::from(COPIES_CAP));
+        assert_eq!(copies(&view, 1, hash), want, "{stores} {placed}");
+    }
+
+    // Each group's copies are its own, also where one of them gets a second by `waiting`.
+    for (gone, left) in [(1, 2), (2, 1)] {
+        let view = state_groups(&[1, 2]);
+        view.stored(0b110, &[hash]);
+        view.group_removed(gone, &[hash]);
+        assert_eq!(copies(&view, left, hash), 1, "group {left}");
+    }
+    let view = state_groups(&[1, 2]);
+    view.stored(0b110, &[hash]);
+    assert_eq!(view.waiting(0b100, &[hash]), 1);
+    view.removed(0b110, &[hash]);
+    assert_eq!(view.pending_blocks(), 1, "group 2 has one left");
+    view.main_stored(None, &[(hash, c)]);
+    view.group_removed(1, &[hash]);
+    assert_eq!(view.retained_blocks(), 1, "group 1 has none to lose");
+    assert_eq!(copies(&view, 2, hash), 1);
+}
+
+#[test]
+fn a_restart_keeps_the_copies_of_the_blocks() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    for lingers in [false, true] {
+        let view = state_groups(&[1]);
+        view.main_stored(None, &[(hash, c)]);
+        view.group_stored(1, &[hash, hash]);
+        if lingers {
+            view.main_removed(&[hash]);
+        }
+        view.restarted();
+        view.group_stored(1, &[hash]);
+        view.main_stored(None, &[(hash, c)]);
+        assert_eq!(copies(&view, 1, hash), 3, "lingers={lingers}");
+    }
+}
+
+#[test]
+fn a_block_that_loses_its_place_in_the_wait_loses_its_copies() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    let others: Vec<SequenceHash> = (0..PENDING_CAP as u64)
+        .map(|at| SequenceHash(at + 5_000))
+        .collect();
+    let (early, late) = others.split_at(PENDING_CAP - NEWEST_CAP);
+    for restarts in [false, true] {
+        let view = state_groups(&[1]);
+        if restarts {
+            view.main_stored(None, &[(hash, c)]);
+        }
+        view.waiting(0b10, early);
+        view.group_stored(1, &[hash, hash]);
+        if restarts {
+            view.restarted();
+        }
+        assert_eq!(view.waiting(0b10, late), NEWEST_CAP - 1);
+        assert_eq!(view.main_stored(None, &[(hash, c)]), 0);
+        view.group_stored(1, &[hash]);
+        view.group_removed(1, &[hash]);
+        assert_eq!(view.retained_blocks(), 0, "restarts={restarts}");
+    }
+}
+
+#[test]
+fn a_full_wait_takes_the_newest_blocks() {
+    let (hash, c) = (engine(0), ContentHash(100));
+    let others: Vec<SequenceHash> = (0..PENDING_CAP as u64)
+        .map(|at| SequenceHash(at + 5_000))
+        .collect();
+    let view = state_groups(&[1]);
+    assert_eq!(view.waiting(0b10, &others), PENDING_CAP);
+    for round in 1..=3 {
+        assert_eq!(view.group_stored(1, &[hash]), (0, 1));
+        assert_eq!(view.pending_blocks(), PENDING_CAP);
+        assert_eq!(view.main_stored(None, &[(hash, c)]), 1, "round {round}");
+        view.group_removed(1, &[hash]);
+        view.main_removed(&[hash]);
+        assert_eq!(
+            view.dropped_blocks(),
+            1,
+            "round {round} found the slot free"
+        );
+    }
+    assert_eq!(view.main_stored(None, &[(others[0], c)]), 1, "an early one");
+
+    view.clear();
+    assert!(view.inner.read().newest.blocks.is_empty());
+    assert_eq!(view.waiting(0b10, &others), PENDING_CAP);
+    assert_eq!(view.dropped_blocks(), 1);
+}
+
+#[test]
+fn a_full_wait_does_not_wear_out() {
+    let others: Vec<SequenceHash> = (0..PENDING_CAP as u64)
+        .map(|at| SequenceHash(at + 5_000))
+        .collect();
+    let block = |at: usize| (engine(at), ContentHash(100 + at as u64));
+    for named in [false, true] {
+        let view = state_groups(&[1]);
+        view.waiting(0b10, &others);
+        for _ in 0..=NEWEST_CAP {
+            view.group_stored(1, &[engine(0)]);
+            if named {
+                view.main_stored(None, &[block(0)]);
+                view.main_removed(&[engine(0)]);
+            }
+            view.group_removed(1, &[engine(0)]);
+        }
+        assert_eq!(view.dropped_blocks(), 1, "each found the first one's slot");
+        for at in 0..8 {
+            view.group_stored(1, &[engine(at)]);
+        }
+        assert_eq!(view.pending_blocks(), PENDING_CAP);
+        assert_eq!(
+            view.main_stored(None, &[0, 1, 2, 3, 4, 5, 6, 7].map(block)),
+            8
+        );
+    }
+}
+
+#[test]
+fn a_wait_with_free_slots_drops_no_block() {
+    let blocks = |from: u64, n: usize| -> Vec<SequenceHash> {
+        (from..from + n as u64).map(SequenceHash).collect()
+    };
+    let waiting = |view: &WorkerGroups, hashes: &[SequenceHash]| {
+        let inner = view.inner.read();
+        let waits = |hash: &&SequenceHash| inner.pending.contains_key(hash);
+        hashes.iter().filter(waits).count()
+    };
+    let early = blocks(1_000, PENDING_CAP - NEWEST_CAP);
+    let (late, more) = (blocks(5_000_000, NEWEST_CAP), blocks(9_000_000, 1_000));
+    let view = state_groups(&[1]);
+    view.waiting(0b10, &early);
+    assert!(
+        view.inner.read().newest.blocks.is_empty(),
+        "no queue so far"
+    );
+    view.waiting(0b10, &late);
+    view.group_removed(1, &early[..1_000]);
+    assert_eq!(view.waiting(0b10, &more), 1_000);
+    let dropped = (view.dropped_blocks(), waiting(&view, &late));
+    assert_eq!(dropped, (0, NEWEST_CAP));
+    assert_eq!(view.waiting(0b10, &blocks(7_000_000, 1)), 0);
+    // 1,000 newer blocks wait, so the first 1,000 late ones are not among the newest any more.
+    assert_eq!(waiting(&view, &late[..1_001]), 1_000);
+    assert_eq!(waiting(&view, &late[1_000..1_001]), 0);
+
+    let (again, others) = (SequenceHash(77), blocks(5_000_000, 100));
+    let view = state_groups(&[1]);
+    view.waiting(0b10, &early);
+    view.waiting(0b10, &[again]);
+    view.waiting(0b10, &others);
+    view.group_removed(1, &[again]);
+    view.waiting(0b10, &[again]);
+    view.waiting(0b10, &blocks(9_000_000, NEWEST_CAP - 50));
+    let dropped = (view.dropped_blocks(), waiting(&view, &others));
+    assert_eq!(dropped, (51, 49));
+    let left = waiting(&view, &[again]);
+    assert_eq!(left, 1, "it is as new as its last turn");
 }
 
 #[test]
@@ -789,317 +997,4 @@ fn a_pending_block_named_at_a_retained_prefix_keeps_both_hashes() {
     assert_eq!(multi.group_stored(2, &[b]), (0, 1));
     multi.group_removed(3, &[a]);
     assert_eq!(multi.retained_blocks(), 0);
-}
-
-#[test]
-fn pending_duplicate_stores_survive_partial_removal_and_transfer_to_extra_copies() {
-    let view = WorkerGroups::new();
-    view.learn(1, Some(WINDOW), 0);
-
-    view.group_stored(1, &[engine(0)]);
-    view.group_stored(1, &[engine(0)]);
-    view.group_removed(1, &[engine(0)]);
-    assert_eq!(view.pending_blocks(), 1);
-    assert_eq!(view.main_stored(None, &[(engine(0), ContentHash(100))]), 1);
-    assert_eq!(view.pending_blocks(), 0);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(0)]);
-    assert_eq!(view.retained_blocks(), 0);
-
-    view.group_stored(1, &[engine(1)]);
-    view.group_stored(1, &[engine(1)]);
-    assert_eq!(view.main_stored(None, &[(engine(1), ContentHash(101))]), 1);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.retained_blocks(), 0);
-
-    for _ in 0..(usize::from(COPIES_CAP) + 4) {
-        view.group_stored(1, &[engine(2)]);
-    }
-    for _ in 0..(COPIES_CAP - 1) {
-        view.group_removed(1, &[engine(2)]);
-        assert_eq!(view.pending_blocks(), 1);
-    }
-    view.group_removed(1, &[engine(2)]);
-    assert_eq!(view.pending_blocks(), 0);
-
-    for _ in 0..(usize::from(COPIES_CAP) + 4) {
-        view.group_stored(1, &[engine(3)]);
-    }
-    assert_eq!(view.main_stored(None, &[(engine(3), ContentHash(103))]), 1);
-    for _ in 0..(COPIES_CAP - 1) {
-        view.group_removed(1, &[engine(3)]);
-        assert_eq!(view.retained_blocks(), 1);
-    }
-    view.group_removed(1, &[engine(3)]);
-    assert_eq!(view.retained_blocks(), 0);
-
-    view.main_stored(None, &[(engine(4), ContentHash(104))]);
-    for _ in 0..(usize::from(COPIES_CAP) + 4) {
-        view.group_stored(1, &[engine(4)]);
-    }
-    for _ in 0..(COPIES_CAP - 1) {
-        view.group_removed(1, &[engine(4)]);
-        assert_eq!(view.retained_blocks(), 1);
-    }
-    view.group_removed(1, &[engine(4)]);
-    assert_eq!(view.retained_blocks(), 0);
-}
-
-#[test]
-fn clear_and_restarted_handle_pending_extra_copies_consistently() {
-    let view = WorkerGroups::new();
-    view.learn(1, Some(WINDOW), 0);
-
-    view.group_stored(1, &[engine(0)]);
-    view.group_stored(1, &[engine(0)]);
-    view.clear();
-    assert_eq!(view.pending_blocks(), 0);
-    view.group_stored(1, &[engine(0)]);
-    view.group_removed(1, &[engine(0)]);
-    assert_eq!(view.pending_blocks(), 0);
-
-    view.main_stored(None, &[(engine(1), ContentHash(101))]);
-    view.group_stored(1, &[engine(1)]);
-    view.group_stored(1, &[engine(1)]);
-    view.restarted();
-    assert_eq!(view.pending_blocks(), 1);
-    assert_eq!(view.retained_blocks(), 0);
-    view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.pending_blocks(), 1);
-    assert_eq!(view.main_stored(None, &[(engine(1), ContentHash(101))]), 1);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.retained_blocks(), 0);
-
-    view.main_stored(None, &[(engine(2), ContentHash(102))]);
-    view.group_stored(1, &[engine(2)]);
-    view.group_stored(1, &[engine(2)]);
-    view.restarted();
-    assert_eq!(view.main_stored(None, &[(engine(2), ContentHash(102))]), 1);
-    view.group_removed(1, &[engine(2)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(2)]);
-    assert_eq!(view.retained_blocks(), 0);
-
-    view.main_stored(None, &[(engine(5), ContentHash(105))]);
-    view.group_stored(1, &[engine(5), engine(5)]);
-    assert_eq!(view.waiting(mask_of(1), &[engine(5)]), 1);
-    view.restarted();
-    assert_eq!(view.main_stored(None, &[(engine(5), ContentHash(105))]), 1);
-    view.group_removed(1, &[engine(5)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(5)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(5)]);
-    assert_eq!(view.retained_blocks(), 0);
-
-    view.main_stored(None, &[(engine(6), ContentHash(106))]);
-    view.group_stored(1, &[engine(6)]);
-    assert_eq!(view.waiting(mask_of(1), &[engine(6)]), 1);
-    view.restarted();
-    assert_eq!(view.main_stored(None, &[(engine(6), ContentHash(106))]), 1);
-    view.group_removed(1, &[engine(6)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(6)]);
-    assert_eq!(view.retained_blocks(), 0);
-}
-
-#[test]
-fn restarted_preserves_per_engine_copy_ownership_at_shared_prefix() {
-    let view = WorkerGroups::new();
-    view.learn(1, Some(WINDOW), 0);
-
-    view.main_stored(None, &[(engine(3), ContentHash(103))]);
-    view.group_stored(1, &[engine(3)]);
-    view.group_stored(1, &[engine(4)]);
-    view.group_stored(1, &[engine(4)]);
-    assert_eq!(view.main_stored(None, &[(engine(4), ContentHash(103))]), 1);
-    view.restarted();
-    assert_eq!(view.pending_blocks(), 2);
-    assert_eq!(view.retained_blocks(), 0);
-
-    view.group_removed(1, &[engine(3)]);
-    assert_eq!(view.pending_blocks(), 1);
-    view.group_removed(1, &[engine(3)]);
-    assert_eq!(view.pending_blocks(), 1);
-    view.group_removed(1, &[engine(4)]);
-    assert_eq!(view.pending_blocks(), 1);
-    view.group_removed(1, &[engine(4)]);
-    assert_eq!(view.pending_blocks(), 0);
-
-    view.main_stored(None, &[(engine(5), ContentHash(105))]);
-    view.group_stored(1, &[engine(5)]);
-    view.group_stored(1, &[engine(6)]);
-    view.group_stored(1, &[engine(6)]);
-    assert_eq!(view.main_stored(None, &[(engine(6), ContentHash(105))]), 1);
-    view.restarted();
-    assert_eq!(view.main_stored(None, &[(engine(5), ContentHash(105))]), 1);
-    assert_eq!(view.main_stored(None, &[(engine(6), ContentHash(105))]), 1);
-    view.group_removed(1, &[engine(6)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(5)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(6)]);
-    assert_eq!(view.retained_blocks(), 0);
-}
-
-#[test]
-fn restarted_respects_pending_cap_for_new_and_existing_hashes() {
-    let view = WorkerGroups::new();
-    view.learn(1, Some(WINDOW), 0);
-    view.learn(2, Some(WINDOW), 0);
-
-    let existing = SequenceHash(0);
-    let overflow = SequenceHash(PENDING_CAP as u64 + 1);
-    view.main_stored(
-        None,
-        &[(existing, ContentHash(100)), (overflow, ContentHash(101))],
-    );
-    view.group_stored(1, &[existing, overflow]);
-    view.group_stored(1, &[existing, overflow]);
-
-    let pending_hashes: Vec<SequenceHash> = (0..PENDING_CAP as u64).map(SequenceHash).collect();
-    assert_eq!(view.waiting(mask_of(2), &pending_hashes), PENDING_CAP);
-    assert_eq!(view.dropped_blocks(), 0);
-
-    view.restarted();
-    assert_eq!(view.pending_blocks(), PENDING_CAP);
-    assert_eq!(view.dropped_blocks(), 1);
-    assert_eq!(view.retained_blocks(), 0);
-
-    assert_eq!(view.main_stored(None, &[(overflow, ContentHash(101))]), 0);
-    assert_eq!(view.main_stored(None, &[(existing, ContentHash(100))]), 1);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[existing]);
-    assert_eq!(view.retained_blocks(), 1);
-    assert_eq!(view.cap(&prefixes(1), 1, 16), Cap { depth: 1, by: None });
-    view.group_removed(1, &[existing]);
-    assert_eq!(view.retained_blocks(), 1);
-    assert_eq!(
-        view.cap(&prefixes(1), 1, 16),
-        Cap {
-            depth: 0,
-            by: Some(1)
-        }
-    );
-    view.group_removed(2, &[existing]);
-    assert_eq!(view.retained_blocks(), 0);
-
-    // Confirm dropped `overflow` left no stale `pending_extra` count behind.
-    view.main_removed(&[overflow]);
-    view.group_removed(2, &[SequenceHash(1)]);
-    assert_eq!(view.pending_blocks(), PENDING_CAP - 2);
-    view.group_stored(1, &[overflow]);
-    assert_eq!(view.pending_blocks(), PENDING_CAP - 1);
-    view.group_removed(1, &[overflow]);
-    assert_eq!(view.pending_blocks(), PENDING_CAP - 2);
-}
-
-#[test]
-fn removing_pending_hash_from_unrelated_group_preserves_pending_and_copies() {
-    let view = WorkerGroups::new();
-    view.learn(1, Some(WINDOW), 0);
-    view.learn(2, Some(WINDOW), 0);
-
-    view.group_stored(1, &[engine(0)]);
-    view.group_removed(2, &[engine(0)]);
-    assert_eq!(view.pending_blocks(), 1);
-    view.group_removed(1, &[engine(0)]);
-    assert_eq!(view.pending_blocks(), 0);
-
-    view.group_stored(1, &[engine(1)]);
-    view.group_stored(1, &[engine(1)]);
-    view.group_removed(2, &[engine(1)]);
-    assert_eq!(view.pending_blocks(), 1);
-    view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.pending_blocks(), 1);
-    view.group_removed(1, &[engine(1)]);
-    assert_eq!(view.pending_blocks(), 0);
-}
-
-#[test]
-fn restarted_orders_pending_overflow_deterministically_by_hash() {
-    const FREE_SLOTS: usize = 8;
-    const RETAINED: usize = 16;
-    let view = WorkerGroups::new();
-    view.learn(1, Some(WINDOW), 0);
-    let pending: Vec<SequenceHash> = (0..(PENDING_CAP - FREE_SLOTS) as u64)
-        .map(SequenceHash)
-        .collect();
-    assert_eq!(view.waiting(mask_of(1), &pending), PENDING_CAP - FREE_SLOTS);
-
-    let base = PENDING_CAP as u64;
-    let unretained = SequenceHash(base + 5);
-    let hashes: Vec<SequenceHash> = (0..RETAINED as u64)
-        .map(|offset| SequenceHash(base + 10 + offset))
-        .collect();
-    let mut main_blocks: Vec<(SequenceHash, ContentHash)> = hashes
-        .iter()
-        .rev()
-        .enumerate()
-        .map(|(idx, &hash)| (hash, ContentHash(200 + idx as u64)))
-        .collect();
-    main_blocks.push((unretained, ContentHash(102)));
-    view.main_stored(None, &main_blocks);
-    view.group_stored(1, &hashes);
-    view.main_removed(&[hashes[0]]);
-
-    view.restarted();
-    assert_eq!(view.pending_blocks(), PENDING_CAP);
-    assert_eq!(view.dropped_blocks(), (RETAINED - FREE_SLOTS) as u64);
-    for (idx, &hash) in hashes.iter().enumerate() {
-        let want = usize::from(idx < FREE_SLOTS);
-        assert_eq!(
-            view.main_stored(None, &[(hash, ContentHash(300 + idx as u64))]),
-            want,
-            "hash at index {idx} survival mismatch"
-        );
-    }
-    assert_eq!(view.main_stored(None, &[(unretained, ContentHash(102))]), 0);
-}
-
-#[test]
-fn restarted_then_waiting_preserves_retained_and_signal_copies() {
-    let view = WorkerGroups::new();
-    view.learn(1, Some(WINDOW), 0);
-
-    // Production main_group_shown order: restarted() followed by waiting().
-    view.main_stored(None, &[(engine(6), ContentHash(106))]);
-    view.group_stored(1, &[engine(6)]);
-    view.restarted();
-    assert_eq!(view.waiting(mask_of(1), &[engine(6)]), 1);
-    assert_eq!(view.main_stored(None, &[(engine(6), ContentHash(106))]), 1);
-    view.group_removed(1, &[engine(6)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(6)]);
-    assert_eq!(view.retained_blocks(), 0);
-
-    view.main_stored(None, &[(engine(7), ContentHash(107))]);
-    view.group_stored(1, &[engine(7), engine(7)]);
-    view.restarted();
-    assert_eq!(view.waiting(mask_of(1), &[engine(7)]), 1);
-    assert_eq!(view.main_stored(None, &[(engine(7), ContentHash(107))]), 1);
-    view.group_removed(1, &[engine(7)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(7)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(7)]);
-    assert_eq!(view.retained_blocks(), 0);
-}
-
-#[test]
-fn waiting_on_named_hash_preserves_retained_extra_copies() {
-    let view = WorkerGroups::new();
-    view.learn(1, Some(WINDOW), 0);
-
-    view.main_stored(None, &[(engine(8), ContentHash(108))]);
-    view.group_stored(1, &[engine(8), engine(8)]);
-    assert_eq!(view.waiting(mask_of(1), &[engine(8)]), 1);
-    view.group_removed(1, &[engine(8)]);
-    assert_eq!(view.retained_blocks(), 1);
-    view.group_removed(1, &[engine(8)]);
-    assert_eq!(view.retained_blocks(), 0);
 }

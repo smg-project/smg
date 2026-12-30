@@ -1602,7 +1602,13 @@ async fn independent_bf16_images_match_uncached_with_mixed_hits_and_budget_bypas
             ))
         })
         .collect();
-    for model_type in ["glm53_flash", "qwen2_vl", "qwen2_5_vl", "muse_spark"] {
+    for model_type in [
+        "deepseek_v41",
+        "glm53_flash",
+        "qwen2_vl",
+        "qwen2_5_vl",
+        "muse_spark",
+    ] {
         let config = MultimodalModelConfig::new(
             serde_json::json!({"model_type":model_type, "image_token_id":100}),
             PreProcessorConfig::default(),

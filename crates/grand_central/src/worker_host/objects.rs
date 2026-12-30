@@ -39,6 +39,7 @@ use smg_worker::{
 use smg_worker::{labels, worker::WorkerType};
 #[cfg(feature = "controller")]
 use smg_worker::{registry::worker_model_ids, UNKNOWN_MODEL_ID};
+use tokio::sync::watch;
 use tracing::warn;
 
 #[cfg(feature = "in-process")]
@@ -59,7 +60,7 @@ use super::reach::{ListReach, Reach};
 use super::sent_trees::SentTrees;
 use super::{
     found::{as_built, engine_of, untold_engine_id},
-    kv_tables::KvTables,
+    kv_tables::{indexed_under, KvTables, Refusal},
     membership_writer::RowRevision,
     object::{
         answers_http2, builder, dial_address, dials_http, external, takes_default, thresholds,
@@ -68,8 +69,6 @@ use super::{
     remainder::RowRemainder,
     DISCOVERY,
 };
-#[cfg(feature = "controller")]
-use crate::document::spec::ViewLists;
 #[cfg(feature = "in-process")]
 use crate::{
     document::spec::Pairing,
@@ -81,6 +80,12 @@ use crate::{
         encoding::EncodeOffer,
         pairing::{Member, PairClasses, PairingDescriptor},
     },
+};
+#[cfg(feature = "controller")]
+use crate::{
+    document::spec::ViewLists,
+    engine::{view::WireModes, Engine},
+    store::MembershipChange,
 };
 use crate::{
     engine::{framework::contained, view::WorkerId},
@@ -220,11 +225,32 @@ struct Held {
 }
 
 impl Held {
-    fn state(&mut self, row: &WorkerRow) {
-        self.unrank(row.id);
-        self.rank(row.id, &row.facts);
-        if let Some(tables) = &self.tables {
-            tables.member(row);
+    /// The caller reports the refusal after it lets the `held` lock go.
+    #[must_use]
+    fn state(&mut self, row: &WorkerRow) -> Option<Refusal> {
+        let refusal = self.tables.as_ref().and_then(|tables| tables.member(row));
+        let (address, place) = (dial_address(&row.facts), (row.facts.dp_rank, row.id));
+        let ranked = self.ranks.get(address);
+        // A row stated again in place keeps its place, and with it its rank's events.
+        if !ranked.is_some_and(|rows| rows.contains(&place)) {
+            self.unrank(row.id);
+            self.rank(row.id, &row.facts);
+        }
+        if let (Some(tables), Some(rows)) = (&self.tables, self.ranks.get_mut(address)) {
+            tables.lanes_first(rows);
+        }
+        refusal
+    }
+
+    /// Frees the lane of a row that is stated or ends later: until then a batch goes to a row beside
+    /// it that holds a lane, if one does.
+    fn free_lane(&mut self, id: WorkerId) {
+        let Some(tables) = &self.tables else { return };
+        tables.free_lane(id);
+        let engine = self.objects.get(&id);
+        let engine = engine.map(|(_, laid)| engine_of(laid.object.as_ref()));
+        if let Some(rows) = engine.and_then(|engine| self.ranks.get_mut(engine)) {
+            tables.lanes_first(rows);
         }
     }
 
@@ -402,6 +428,24 @@ fn card_labels_changed(standing: &BasicWorker, row: &WorkerRow) -> bool {
 }
 
 #[cfg(feature = "controller")]
+fn discovery_event_signal(laid: &Laid, engine: &Engine) -> Option<bool> {
+    let (rem, worker) = (&laid.remainder, laid.object.as_ref());
+    if !matches!(&rem.maker, Registrant::Provider(by) if by.provider() == DISCOVERY)
+        || !rem.wire_modes.contains(WireModes::GRPC)
+        || worker.status() == ObjectStatus::Draining
+    {
+        return None;
+    }
+    let phase = super::membership_writer::phase_of(super::object::role(*worker.worker_type()));
+    let mut wanted = false;
+    worker.any_model(&mut |card| {
+        wanted = engine.needs_for(&card.id, phase).events;
+        true
+    });
+    Some(wanted)
+}
+
+#[cfg(feature = "controller")]
 fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
     old.alike_but_models(next, |old, next| {
         let held = |(name, id): &(&String, &String)| *name != KV_ENGINE_ID_LABEL || id.is_empty();
@@ -409,7 +453,7 @@ fn moved_models_alone(old: &WorkerFacts, next: &WorkerFacts) -> bool {
     })
 }
 
-/// Lock order: a door's turn or document door's `applying` lock, the holder's turn, the registry's
+/// Lock order: document door's `applying` lock, a door's turn, the holder's turn, the registry's
 /// atomic batch gate (when batching) and `staged`, the document door's `held` lock, a leases' file
 /// turn, an object's mutation lock, the store's membership lock (`workers`, then `loads`).
 /// Publication takes `held` and membership under `Objects::turn`, so no `on_standing` or
@@ -451,6 +495,8 @@ pub struct Objects<G> {
     rings: Mutex<Vec<(Box<str>, Arc<MembersRing>)>>,
     #[cfg(feature = "controller")]
     pub(crate) idle: Arc<host_count::IdleWake>,
+    signals_changed: watch::Sender<u64>,
+    signals_reset: Mutex<HashSet<ObjectId>>,
 }
 
 impl<G> fmt::Debug for Objects<G> {
@@ -526,6 +572,8 @@ impl<G: Generation> Objects<G> {
             rings: Mutex::new(Vec::new()),
             #[cfg(feature = "controller")]
             idle: Arc::default(),
+            signals_changed: watch::Sender::new(0),
+            signals_reset: Mutex::new(HashSet::new()),
         }
     }
 
@@ -758,6 +806,93 @@ impl<G: Generation> Objects<G> {
         }
     }
 
+    pub(crate) fn subscribe_event_signals(&self) -> watch::Receiver<u64> {
+        self.signals_changed.subscribe()
+    }
+
+    pub(crate) fn take_signals_reset(&self) -> HashSet<ObjectId> {
+        std::mem::take(&mut *self.signals_reset.lock())
+    }
+
+    /// Reconciles discovery gRPC workers' cache-event signals and KV-index lanes in place under
+    /// the active spec, journaling each moved row as `Relabelled`. Caller holds `self.turn`.
+    #[cfg(feature = "controller")]
+    pub(crate) fn restate_event_signals_locked(
+        &self,
+        store: &MemoryStore,
+        term: Option<u64>,
+        leads: &dyn Fn() -> bool,
+    ) -> usize {
+        let world = store.snapshot();
+        let engine = world.spec().engine();
+        let mut changes = Vec::new();
+        for (oid, laid) in &self.held.read().rows {
+            let rem = &laid.remainder;
+            if let Some(wanted) =
+                discovery_event_signal(laid, engine).filter(|&wanted| wanted != rem.signals.events)
+            {
+                changes.push((rem.standing.row, oid.clone(), rem.dp_rank, wanted));
+            }
+        }
+        if changes.is_empty() {
+            return 0;
+        }
+        // Disable first to free index slots, then enable upper ranks ahead of rank 0.
+        changes.sort_unstable_by_key(|&(_, _, rank, on)| {
+            (u8::from(on), if on { u16::MAX - rank } else { rank })
+        });
+        let mut moved = 0;
+        let mut reset = Vec::new();
+        for (row_id, oid, rank, wanted) in changes {
+            let Some((mut before, mut next)) = ({
+                let held = self.held.read();
+                held.rows
+                    .get(&oid)
+                    .filter(|laid| laid.object.status() != ObjectStatus::Draining)
+                    .map(|laid| {
+                        (
+                            laid.remainder.row_before(laid.object.as_ref()),
+                            laid.remainder.row(laid.object.as_ref()),
+                        )
+                    })
+            }) else {
+                continue;
+            };
+            if next.facts.signals.events == wanted {
+                continue;
+            }
+            next.facts.signals.events = wanted;
+            next.revision += 1;
+            let change = MembershipChange::Relabelled { id: row_id };
+            if !store.follow_objects(
+                change,
+                Some(next.clone()),
+                Some(before.revision),
+                Some(&mut before),
+                term,
+                leads,
+            ) {
+                // Stop on the first refusal so rank 0 cannot enable ahead of a skipped upper rank.
+                break;
+            }
+            self.restate(&next);
+            if !wanted && rank == 0 {
+                reset.push(oid);
+            }
+            moved += 1;
+        }
+        if !reset.is_empty() {
+            let mut pending = self.signals_reset.lock();
+            if self.signals_changed.receiver_count() > 0 {
+                pending.extend(reset);
+            }
+        }
+        if moved > 0 {
+            self.signals_changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
+        moved
+    }
+
     /// The registry the objects stand in.
     pub fn registry(&self) -> &Arc<WorkerRegistry<G>> {
         &self.registry
@@ -972,7 +1107,8 @@ impl<G: Generation> Objects<G> {
     }
 
     /// The row of rank `rank` of the engine whose rank 0 row is `row` (`row` itself for rank 0);
-    /// `None` if `row` is no held rank 0 row or no held row has that rank.
+    /// `None` if `row` is no held rank 0 row or no held row has that rank. Of several rows of the
+    /// rank it is the first that has a KV lane, or the first where none has.
     pub fn rank_row(&self, row: WorkerId, rank: u16) -> Option<WorkerId> {
         let held = self.held.read();
         let (_, laid) = held.objects.get(&row)?;
@@ -1010,6 +1146,8 @@ impl<G: Generation> Objects<G> {
     }
 
     pub(crate) fn object_of(&self, row: WorkerId) -> Option<Arc<dyn Worker>> {
+        #[cfg(all(test, feature = "follower"))]
+        OBJECT_LOOKUPS.set(OBJECT_LOOKUPS.get() + 1);
         let held = self.held.read();
         held.objects
             .get(&row)
@@ -1068,6 +1206,14 @@ impl<G: Generation> Objects<G> {
             .collect();
         let replaced = |id: &WorkerId| self.object_of(*id).is_some_and(|w| taken.contains(w.url()));
         let (replaced, gone): (Vec<_>, Vec<_>) = gone.into_iter().partition(replaced);
+        let tables = self.held.read().tables.clone();
+        let moved = rows.iter().filter(|row| {
+            let model = indexed_under(row).filter(|_| self.dials_row(row.facts.reachable_from));
+            let (model, rank) = (model.map(String::as_str), row.facts.dp_rank);
+            let holds = |tables: &Arc<KvTables>| tables.holds_lane_of(row.id, model, rank);
+            tables.as_ref().and_then(holds) == Some(false)
+        });
+        let vacated: FxHashSet<_> = moved.map(|row| row.id).chain(replaced.clone()).collect();
         let mutations: usize = rows
             .iter()
             .zip(&built)
@@ -1088,6 +1234,10 @@ impl<G: Generation> Objects<G> {
             for id in gone {
                 self.end(id);
             }
+            // Ahead of every row that takes a lane: one that finds its index full is not tried again.
+            for &id in &vacated {
+                self.held.write().free_lane(id);
+            }
             #[cfg(all(test, feature = "in-process", feature = "follower"))]
             let mut laid_done = 0usize;
             for (row, worker) in rows.iter().zip(built) {
@@ -1102,7 +1252,7 @@ impl<G: Generation> Objects<G> {
                             }
                         });
                     }
-                } else if self.remade(row) {
+                } else if vacated.contains(&row.id) || self.remade(row) {
                     self.restate(row);
                 }
             }
@@ -1173,21 +1323,26 @@ impl<G: Generation> Objects<G> {
         notify_after_end(id);
     }
 
-    fn restate(&self, row: &WorkerRow) {
+    pub(super) fn restate(&self, row: &WorkerRow) {
         let dialed = self.dials_row(row.facts.reachable_from);
-        let held = &mut *self.held.write();
-        let standing = held.objects.get(&row.id);
-        let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
-            return;
+        let (object, refusal) = {
+            let held = &mut *self.held.write();
+            let standing = held.objects.get(&row.id);
+            let Some((id, standing)) = standing.map(|(id, laid)| (id.clone(), laid.clone())) else {
+                return;
+            };
+            let object = Arc::clone(&standing.object);
+            // Only a row that stands is restated: `..standing` keeps the `stated` its facts gave.
+            let laid = Laid {
+                remainder: Arc::new(RowRemainder::of(row)),
+                ..standing
+            };
+            held.replace(row.id, Some((id, laid)));
+            let refusal = if dialed { held.state(row) } else { None };
+            (object, refusal)
         };
-        // Only a row that stands is restated: `..standing` keeps the `stated` its facts gave.
-        let laid = Laid {
-            remainder: Arc::new(RowRemainder::of(row)),
-            ..standing
-        };
-        held.replace(row.id, Some((id, laid)));
-        if dialed {
-            held.state(row);
+        if let Some(refusal) = refusal {
+            refusal.report(row, object.redacted_url());
         }
     }
 
@@ -1295,6 +1450,7 @@ impl<G: Generation> Objects<G> {
         let mut id = self.registry.reserve_id_for_url(&row.facts.key);
         let others = |other: &RowRevision| other.row != row.id;
         let mut handed = false;
+        let mut refused = None;
         if let Some(other) = self.standing(&id).filter(others) {
             if old == OldLife::Ends {
                 self.end(other.row);
@@ -1305,6 +1461,8 @@ impl<G: Generation> Objects<G> {
                     let mut held = self.held.write();
                     #[cfg(feature = "controller")]
                     held.tell_a_list_left(other.row, &object, &row.facts);
+                    let tables = held.tables.as_ref();
+                    refused = tables.and_then(|tables| tables.take_refused(other.row));
                     held.leave(other.row)
                 };
                 self.unstage(stood.as_ref().map(|laid| place_of(&laid.object)));
@@ -1336,10 +1494,14 @@ impl<G: Generation> Objects<G> {
         } else {
             self.registry.get(&id).map(|w| self.host_count(&id, &w))
         };
-        let (standing, laid) = {
+        let (standing, laid, refusal) = {
             let mut entries = self.held.write();
+            // The URL keeps its registry entry, so the count exported under it goes on.
+            if let (Some(tables), Some(refused)) = (&entries.tables, refused) {
+                tables.keep_refused(row.id, refused);
+            }
             // The ranks first: a row laid again leaves the rank its standing object dials.
-            entries.state(row);
+            let refusal = entries.state(row);
             // The object the registry's write replaces is the one that
             // stands under the id: its count answers until that write.
             let old_count = entries.rows.get(&id).map(|standing| &standing.count);
@@ -1375,8 +1537,12 @@ impl<G: Generation> Objects<G> {
                 count: Arc::clone(old_count.or(left.as_ref()).unwrap_or(&laid.count)),
                 ..laid.clone()
             };
-            (entries.replace(row.id, Some((id.clone(), first))), laid)
+            let standing = entries.replace(row.id, Some((id.clone(), first)));
+            (standing, laid, refusal)
         };
+        if let Some(refusal) = refusal {
+            refusal.report(row, object.redacted_url());
+        }
         let told_draining = object.status() == ObjectStatus::Draining;
         let clear_drain = handed && !told_draining;
         let follows = self.follows_published_overload();
@@ -2012,6 +2178,9 @@ fn notify_before_reconcile_staged() {
 pub(crate) fn take_row_lent_reads() -> usize {
     ROW_LENT_READS.with(|reads| reads.replace(0))
 }
+
+#[cfg(all(test, feature = "follower"))]
+thread_local!(pub(crate) static OBJECT_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
 #[cfg(all(test, feature = "controller"))]
 pub(crate) fn take_remainders_calls() -> usize {

@@ -28,6 +28,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
+    convert::Infallible,
     fs,
     io::Write,
     path::PathBuf,
@@ -38,6 +39,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use clap::Parser;
 use futures::StreamExt;
+use mock_worker::sse::{LineSplitter, SplitError, MAX_SSE_EVENT_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::{
@@ -216,6 +218,9 @@ struct ReqResult {
     prompt_tokens: u32,
     completion_tokens: u32,
     completion_tokens_stated: bool,
+    finish_reason_stated: bool,
+    saw_done: bool,
+    cached_above_prompt: bool,
     cached_tokens: u32,
     oracle_tokens: Option<u32>,
     queued_ms: Option<f64>,
@@ -647,9 +652,13 @@ async fn run_one(job: Job) -> ReqResult {
                 break;
             }
         };
-        reader.feed(&chunk, |v| observer.observe(&v, Instant::now()));
+        if let Err(e) = reader.feed(&chunk, |v| observer.observe(&v, Instant::now())) {
+            result.status = format!("stream-error: {e}");
+            break;
+        }
     }
     result.latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+    result.saw_done = reader.saw_done();
     observer.finish(started, &mut result);
     result
 }
@@ -671,6 +680,8 @@ struct StreamObserver {
     stated_completion_tokens: Option<u32>,
     cached_tokens: u32,
     sse_error: Option<String>,
+    failed_finish: Option<&'static str>,
+    finish_reason_stated: bool,
 }
 
 fn sse_error_status(err: &Value) -> String {
@@ -682,6 +693,15 @@ fn sse_error_status(err: &Value) -> String {
     match detail {
         Some(detail) => format!("sse-error: {detail}"),
         None => "sse-error".to_string(),
+    }
+}
+
+fn failed_finish_status(reason: &str) -> Option<&'static str> {
+    match reason {
+        "abort" => Some("finish-abort"),
+        "error" => Some("finish-error"),
+        "failed" => Some("finish-failed"),
+        _ => None,
     }
 }
 
@@ -719,9 +739,16 @@ impl StreamObserver {
         // A thinking model streams its reasoning first: `reasoning_content`
         // on chat deltas (`reasoning` on some engines). It is output too.
         let has_reasoning = non_empty("reasoning_content") || non_empty("reasoning");
-        let finished = choice
+        let finish_reason = choice
             .and_then(|c| c.get("finish_reason"))
-            .is_some_and(|f| !f.is_null());
+            .filter(|f| !f.is_null());
+        if let Some(reason) = finish_reason.and_then(Value::as_str) {
+            self.failed_finish = failed_finish_status(reason);
+        }
+        let finished = finish_reason.is_some();
+        if finished {
+            self.finish_reason_stated = true;
+        }
         if has_content || has_reasoning {
             if has_content {
                 self.tokens_seen += 1;
@@ -759,15 +786,18 @@ impl StreamObserver {
         }
     }
 
-    /// Fold the observations into the result. An SSE error frame marks an `ok`
-    /// stream `sse-error` ahead of `no-tokens` while keeping everything seen
-    /// before it; otherwise a finish-only stream with a counted token is
-    /// served with invisible output and one with no token at all is `no-tokens`.
+    /// Fold observations into `result`. On an `ok` stream, `sse-error` wins
+    /// over a failed finish reason (`abort`, `error`, `failed`), both ahead of
+    /// `no-tokens` while keeping all seen fields; otherwise a finish-only
+    /// stream with a counted token is invisible output and none is `no-tokens`.
     fn finish(self, started: Instant, result: &mut ReqResult) {
         result.request_id = self.request_id;
         result.worker = self.worker;
         result.prompt_tokens = self.prompt_tokens;
         result.cached_tokens = self.cached_tokens;
+        result.finish_reason_stated = self.finish_reason_stated;
+        result.cached_above_prompt =
+            self.prompt_tokens > 0 && self.cached_tokens > self.prompt_tokens;
         result.tokens_seen = self.tokens_seen;
         result.reasoning_tokens = self.reasoning_tokens;
         let shown = self.tokens_seen + self.reasoning_tokens;
@@ -796,6 +826,8 @@ impl StreamObserver {
         if result.status == "ok" {
             if let Some(status) = self.sse_error {
                 result.status = status;
+            } else if let Some(status) = self.failed_finish {
+                result.status = status.to_string();
             } else if result.ttft_ms.is_none() || (result.completion_tokens == 0 && shown == 0) {
                 result.status = "no-tokens".to_string();
             }
@@ -1010,13 +1042,57 @@ fn unstated_completion_token_requests<'a>(rows: impl IntoIterator<Item = &'a Req
         .count()
 }
 
-fn warn_unstated_completion_tokens(count: usize) {
-    if count > 0 {
+fn ok_rows_notice(count: usize, msg: &str) -> Option<String> {
+    (count > 0).then(|| {
         let noun = if count == 1 { "request" } else { "requests" };
-        eprintln!(
-            "requests.csv: {count} ok {noun} stated no final usage.completion_tokens; wrote the count of chunks seen"
-        );
+        format!("requests.csv: {count} ok {noun} {msg}")
+    })
+}
+
+fn warn_unstated_completion_tokens(count: usize) {
+    if let Some(line) = ok_rows_notice(
+        count,
+        "stated no final usage.completion_tokens; wrote the count of chunks seen",
+    ) {
+        eprintln!("{line}");
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct StreamShapeCounts {
+    unstated_finish_reason: usize,
+    missing_done: usize,
+    cached_above_prompt: usize,
+}
+
+fn stream_shape_counts<'a>(rows: impl IntoIterator<Item = &'a ReqResult>) -> StreamShapeCounts {
+    let mut counts = StreamShapeCounts::default();
+    for r in rows {
+        if r.status != "ok" {
+            continue;
+        }
+        counts.unstated_finish_reason += usize::from(!r.finish_reason_stated);
+        counts.missing_done += usize::from(!r.saw_done);
+        counts.cached_above_prompt += usize::from(r.cached_above_prompt);
+    }
+    counts
+}
+
+fn stream_shape_notices(counts: StreamShapeCounts) -> Vec<String> {
+    [
+        (
+            counts.unstated_finish_reason,
+            "stated no non-null choices[0].finish_reason",
+        ),
+        (counts.missing_done, "ended without data: [DONE]"),
+        (
+            counts.cached_above_prompt,
+            "stated cached_tokens above prompt_tokens",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(n, msg)| ok_rows_notice(n, msg))
+    .collect()
 }
 
 /// The per-request decision table (`t4.md`): `implied overlap` is the
@@ -1060,33 +1136,103 @@ agreement: {agree}/{} (gateway credit vs engine truth; {} rows shown)
     (out, altered)
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SseReadError {
+    LineTooLong { limit: usize },
+    EventTooLong { limit: usize },
+}
+
+impl std::fmt::Display for SseReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LineTooLong { limit } => {
+                SplitError::<Infallible>::LineTooLong { limit: *limit }.fmt(f)
+            }
+            Self::EventTooLong { limit } => write!(f, "SSE event exceeded {limit} bytes"),
+        }
+    }
+}
+
 struct SseReader {
-    line_buf: Vec<u8>,
-    skip_lf: bool,
-    data_lines: Vec<String>,
+    lines: LineSplitter,
+    frame: String,
+    frame_lines: usize,
+    failed: Option<SseReadError>,
+    saw_done: bool,
+}
+
+impl Default for SseReader {
+    fn default() -> Self {
+        Self {
+            lines: LineSplitter::new(Some(MAX_SSE_EVENT_BYTES)),
+            frame: String::new(),
+            frame_lines: 0,
+            failed: None,
+            saw_done: false,
+        }
+    }
 }
 
 impl SseReader {
-    fn feed(&mut self, bytes: &[u8], mut on_value: impl FnMut(Value)) {
-        for &b in bytes {
-            if std::mem::take(&mut self.skip_lf) && b == b'\n' {
-                continue;
-            }
-            if b == b'\r' || b == b'\n' {
-                self.skip_lf = b == b'\r';
-                if self.line_buf.is_empty() {
-                    self.flush_frame(&mut on_value);
-                } else {
-                    if let Some(rest) =
-                        String::from_utf8_lossy(&self.line_buf).strip_prefix("data:")
-                    {
-                        self.data_lines.push(rest.trim().to_string());
-                    }
-                    self.line_buf.clear();
+    fn saw_done(&self) -> bool {
+        self.saw_done
+    }
+
+    fn clear_frame(&mut self) {
+        self.frame.clear();
+        self.frame_lines = 0;
+    }
+
+    fn feed(&mut self, bytes: &[u8], mut on_value: impl FnMut(Value)) -> Result<(), SseReadError> {
+        if let Some(err) = self.failed {
+            return Err(err);
+        }
+        let mut lines = std::mem::take(&mut self.lines);
+        let res = lines.try_feed(bytes, |line| {
+            if line.is_empty() {
+                self.flush_frame(&mut on_value);
+            } else if let Some(rest) = String::from_utf8_lossy(line).strip_prefix("data:") {
+                let data = rest.trim();
+                let needed = self
+                    .frame
+                    .len()
+                    .saturating_add(usize::from(self.frame_lines > 0))
+                    .saturating_add(data.len());
+                if needed >= MAX_SSE_EVENT_BYTES {
+                    self.clear_frame();
+                    return Err(SseReadError::EventTooLong {
+                        limit: MAX_SSE_EVENT_BYTES,
+                    });
                 }
-            } else {
-                self.line_buf.push(b);
+                if needed > self.frame.capacity() {
+                    let target = self
+                        .frame
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(needed)
+                        .min(MAX_SSE_EVENT_BYTES);
+                    self.frame.reserve_exact(target - self.frame.len());
+                }
+                if self.frame_lines > 0 {
+                    self.frame.push('\n');
+                }
+                self.frame.push_str(data);
+                self.frame_lines += 1;
+            }
+            Ok(())
+        });
+        self.lines = lines;
+        match res {
+            Ok(()) => Ok(()),
+            Err(SplitError::LineTooLong { limit }) => {
+                let err = SseReadError::LineTooLong { limit };
+                self.failed = Some(err);
+                self.clear_frame();
+                Err(err)
+            }
+            Err(SplitError::Callback(err)) => {
+                self.failed = Some(err);
+                Err(err)
             }
         }
     }
@@ -1094,35 +1240,46 @@ impl SseReader {
     #[cfg(test)]
     fn feed_vec(&mut self, bytes: &[u8]) -> Vec<Value> {
         let mut out = Vec::new();
-        self.feed(bytes, |v| out.push(v));
+        self.feed(bytes, |v| out.push(v))
+            .expect("SSE stream within limits");
         out
     }
 
     fn flush_frame(&mut self, on_value: &mut impl FnMut(Value)) {
-        if self.data_lines.is_empty() {
+        if self.frame_lines == 0 {
             return;
         }
-        if self.data_lines.len() == 1 {
-            if let Some(v) = parse_sse_json(&self.data_lines[0]) {
-                on_value(v);
-            }
-        } else if let Some(v) = parse_sse_json(&self.data_lines.join("\n")) {
-            on_value(v);
-        } else {
-            for line in &self.data_lines {
-                if let Some(v) = parse_sse_json(line) {
-                    on_value(v);
+        match parse_sse_payload(&self.frame) {
+            Some(SsePayload::Done) => self.saw_done = true,
+            Some(SsePayload::Json(v)) => on_value(v),
+            None if self.frame_lines > 1 => {
+                for line in self.frame.split('\n') {
+                    match parse_sse_payload(line) {
+                        Some(SsePayload::Done) => self.saw_done = true,
+                        Some(SsePayload::Json(v)) => on_value(v),
+                        None => {}
+                    }
                 }
             }
+            None => {}
         }
-        self.data_lines.clear();
+        self.clear_frame();
     }
 }
 
-fn parse_sse_json(data: &str) -> Option<Value> {
-    (data != "[DONE]")
-        .then(|| serde_json::from_str::<Value>(data).ok())
-        .flatten()
+enum SsePayload {
+    Done,
+    Json(Value),
+}
+
+fn parse_sse_payload(data: &str) -> Option<SsePayload> {
+    if data.trim() == "[DONE]" {
+        Some(SsePayload::Done)
+    } else {
+        serde_json::from_str::<Value>(data)
+            .ok()
+            .map(SsePayload::Json)
+    }
 }
 
 #[derive(Deserialize, Debug)]
@@ -1287,6 +1444,97 @@ fn requests_csv(results: &[ReqResult]) -> (String, usize) {
         ));
     }
     (csv, altered)
+}
+
+fn build_summary(
+    args: &Args,
+    results: &[ReqResult],
+    row_count: usize,
+    wall_s: f64,
+    decisions: usize,
+    truth_per_worker: &Value,
+) -> Value {
+    let scored: Vec<&ReqResult> = results.iter().filter(|r| r.row >= args.warmup).collect();
+    let ok: Vec<&ReqResult> = scored
+        .iter()
+        .copied()
+        .filter(|r| r.status == "ok")
+        .collect();
+    let mut ttft: Vec<f64> = ok.iter().filter_map(|r| r.ttft_ms).collect();
+    ttft.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut itl_means: Vec<f64> = ok.iter().filter_map(|r| r.itl_mean_ms).collect();
+    itl_means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut itl_p99s: Vec<f64> = ok.iter().filter_map(|r| r.itl_p99_ms).collect();
+    itl_p99s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut e2e: Vec<f64> = ok.iter().map(|r| r.latency_ms).collect();
+    e2e.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let prompt_total: u64 = ok.iter().map(|r| u64::from(r.prompt_tokens)).sum();
+    let cached_total: u64 = ok.iter().map(|r| u64::from(r.cached_tokens)).sum();
+    let oracle_total: u64 = ok
+        .iter()
+        .filter_map(|r| r.oracle_tokens)
+        .map(u64::from)
+        .sum();
+    let oracle_known = ok.iter().filter(|r| r.oracle_tokens.is_some()).count();
+    let within_slo = ok
+        .iter()
+        .filter(|r| {
+            r.ttft_ms.is_some_and(|t| t <= args.slo_ttft_ms)
+                && r.itl_mean_ms.is_none_or(|m| m <= args.slo_itl_ms)
+        })
+        .count();
+    let within_slo_strict = ok
+        .iter()
+        .filter(|r| {
+            r.ttft_ms.is_some_and(|t| t <= args.slo_ttft_ms)
+                && r.itl_p99_ms.is_none_or(|p| p <= args.slo_itl_ms)
+        })
+        .count();
+    let mut per_worker: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for r in &ok {
+        let e = per_worker.entry(r.worker.clone()).or_insert((0, 0));
+        e.0 += 1;
+        e.1 += u64::from(r.prompt_tokens.saturating_sub(r.cached_tokens));
+    }
+    let counts: Vec<f64> = per_worker.values().map(|v| v.0 as f64).collect();
+    let balance_max_over_mean = if counts.is_empty() {
+        f64::NAN
+    } else {
+        counts.iter().copied().fold(0.0, f64::max) / mean(&counts)
+    };
+    let stream_shape = stream_shape_counts(ok.iter().copied());
+    json!({
+        "label": args.label,
+        "rows": row_count,
+        "scored": scored.len(),
+        "ok": ok.len(),
+        "errors": scored.len() - ok.len(),
+        "invisible_token_requests": ok.iter().filter(|r| r.invisible_tokens > 0).count(),
+        "unstated_completion_token_requests": unstated_completion_token_requests(ok.iter().copied()),
+        "unstated_finish_reason_requests": stream_shape.unstated_finish_reason,
+        "missing_done_requests": stream_shape.missing_done,
+        "cached_above_prompt_requests": stream_shape.cached_above_prompt,
+        "reasoning_tokens": ok.iter().map(|r| u64::from(r.reasoning_tokens)).sum::<u64>(),
+        "speedup": args.speedup,
+        "wall_s": wall_s,
+        "req_per_s": ok.len() as f64 / wall_s,
+        "ttft_ms": {"mean": mean(&ttft), "p50": percentile(&ttft, 0.5), "p90": percentile(&ttft, 0.9), "p99": percentile(&ttft, 0.99)},
+        "itl_mean_ms": {"mean": mean(&itl_means), "p90": percentile(&itl_means, 0.9), "p99": percentile(&itl_means, 0.99)},
+        "itl_p99_ms_per_request": {"p50": percentile(&itl_p99s, 0.5), "p90": percentile(&itl_p99s, 0.9)},
+        "e2e_ms": {"p50": percentile(&e2e, 0.5), "p99": percentile(&e2e, 0.99)},
+        "goodput_req_per_s": within_slo as f64 / wall_s,
+        "within_slo_fraction": if ok.is_empty() { f64::NAN } else { within_slo as f64 / ok.len() as f64 },
+        "within_slo_strict_fraction": if ok.is_empty() { f64::NAN } else { within_slo_strict as f64 / ok.len() as f64 },
+        "prefix_reuse": if prompt_total == 0 { f64::NAN } else { cached_total as f64 / prompt_total as f64 },
+        "oracle_prefix_reuse": if prompt_total == 0 || oracle_known == 0 { f64::NAN } else { oracle_total as f64 / prompt_total as f64 },
+        "hit_over_oracle": if oracle_total == 0 { f64::NAN } else { cached_total as f64 / oracle_total as f64 },
+        "oracle_known": oracle_known,
+        "per_worker_requests": per_worker.iter().map(|(w, v)| json!({"worker": w, "requests": v.0, "uncached_prompt_tokens": v.1})).collect::<Vec<_>>(),
+        "t4": decision_summary(&ok, decisions),
+        "engine_truth_per_worker": truth_per_worker.get("workers").cloned().unwrap_or(Value::Array(Vec::new())),
+        "balance_max_over_mean": balance_max_over_mean,
+        "slo": {"ttft_ms": args.slo_ttft_ms, "itl_ms": args.slo_itl_ms, "itl_metric": "per-request mean (strict variant: per-request p99)"},
+    })
 }
 
 #[tokio::main]
@@ -1459,83 +1707,14 @@ async fn main() -> Result<()> {
         }
     }
 
-    let scored: Vec<&ReqResult> = results.iter().filter(|r| r.row >= args.warmup).collect();
-    let ok: Vec<&ReqResult> = scored
-        .iter()
-        .copied()
-        .filter(|r| r.status == "ok")
-        .collect();
-    let mut ttft: Vec<f64> = ok.iter().filter_map(|r| r.ttft_ms).collect();
-    ttft.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut itl_means: Vec<f64> = ok.iter().filter_map(|r| r.itl_mean_ms).collect();
-    itl_means.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut itl_p99s: Vec<f64> = ok.iter().filter_map(|r| r.itl_p99_ms).collect();
-    itl_p99s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut e2e: Vec<f64> = ok.iter().map(|r| r.latency_ms).collect();
-    e2e.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let prompt_total: u64 = ok.iter().map(|r| u64::from(r.prompt_tokens)).sum();
-    let cached_total: u64 = ok.iter().map(|r| u64::from(r.cached_tokens)).sum();
-    let oracle_total: u64 = ok
-        .iter()
-        .filter_map(|r| r.oracle_tokens)
-        .map(u64::from)
-        .sum();
-    let oracle_known = ok.iter().filter(|r| r.oracle_tokens.is_some()).count();
-    let within_slo = ok
-        .iter()
-        .filter(|r| {
-            r.ttft_ms.is_some_and(|t| t <= args.slo_ttft_ms)
-                && r.itl_mean_ms.is_none_or(|m| m <= args.slo_itl_ms)
-        })
-        .count();
-    let within_slo_strict = ok
-        .iter()
-        .filter(|r| {
-            r.ttft_ms.is_some_and(|t| t <= args.slo_ttft_ms)
-                && r.itl_p99_ms.is_none_or(|p| p <= args.slo_itl_ms)
-        })
-        .count();
-    let mut per_worker: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    for r in &ok {
-        let e = per_worker.entry(r.worker.clone()).or_insert((0, 0));
-        e.0 += 1;
-        e.1 += u64::from(r.prompt_tokens.saturating_sub(r.cached_tokens));
-    }
-    let counts: Vec<f64> = per_worker.values().map(|v| v.0 as f64).collect();
-    let balance_max_over_mean = if counts.is_empty() {
-        f64::NAN
-    } else {
-        counts.iter().copied().fold(0.0, f64::max) / mean(&counts)
-    };
-    let summary = json!({
-        "label": args.label,
-        "rows": rows.len(),
-        "scored": scored.len(),
-        "ok": ok.len(),
-        "errors": scored.len() - ok.len(),
-        "invisible_token_requests": ok.iter().filter(|r| r.invisible_tokens > 0).count(),
-        "unstated_completion_token_requests": unstated_completion_token_requests(ok.iter().copied()),
-        "reasoning_tokens": ok.iter().map(|r| u64::from(r.reasoning_tokens)).sum::<u64>(),
-        "speedup": args.speedup,
-        "wall_s": wall_s,
-        "req_per_s": ok.len() as f64 / wall_s,
-        "ttft_ms": {"mean": mean(&ttft), "p50": percentile(&ttft, 0.5), "p90": percentile(&ttft, 0.9), "p99": percentile(&ttft, 0.99)},
-        "itl_mean_ms": {"mean": mean(&itl_means), "p90": percentile(&itl_means, 0.9), "p99": percentile(&itl_means, 0.99)},
-        "itl_p99_ms_per_request": {"p50": percentile(&itl_p99s, 0.5), "p90": percentile(&itl_p99s, 0.9)},
-        "e2e_ms": {"p50": percentile(&e2e, 0.5), "p99": percentile(&e2e, 0.99)},
-        "goodput_req_per_s": within_slo as f64 / wall_s,
-        "within_slo_fraction": if ok.is_empty() { f64::NAN } else { within_slo as f64 / ok.len() as f64 },
-        "within_slo_strict_fraction": if ok.is_empty() { f64::NAN } else { within_slo_strict as f64 / ok.len() as f64 },
-        "prefix_reuse": if prompt_total == 0 { f64::NAN } else { cached_total as f64 / prompt_total as f64 },
-        "oracle_prefix_reuse": if prompt_total == 0 || oracle_known == 0 { f64::NAN } else { oracle_total as f64 / prompt_total as f64 },
-        "hit_over_oracle": if oracle_total == 0 { f64::NAN } else { cached_total as f64 / oracle_total as f64 },
-        "oracle_known": oracle_known,
-        "per_worker_requests": per_worker.iter().map(|(w, v)| json!({"worker": w, "requests": v.0, "uncached_prompt_tokens": v.1})).collect::<Vec<_>>(),
-        "t4": decision_summary(&ok, decisions.len()),
-        "engine_truth_per_worker": truth_per_worker.get("workers").cloned().unwrap_or(Value::Array(Vec::new())),
-        "balance_max_over_mean": balance_max_over_mean,
-        "slo": {"ttft_ms": args.slo_ttft_ms, "itl_ms": args.slo_itl_ms, "itl_metric": "per-request mean (strict variant: per-request p99)"},
-    });
+    let summary = build_summary(
+        &args,
+        &results,
+        rows.len(),
+        wall_s,
+        decisions.len(),
+        &truth_per_worker,
+    );
     fs::create_dir_all(&args.out)?;
     fs::write(
         args.out.join("summary.json"),
@@ -1545,6 +1724,9 @@ async fn main() -> Result<()> {
     fs::write(args.out.join("requests.csv"), csv)?;
     warn_sanitized("requests.csv", altered_csv);
     warn_unstated_completion_tokens(unstated_completion_token_requests(&results));
+    for line in stream_shape_notices(stream_shape_counts(&results)) {
+        eprintln!("{line}");
+    }
     let (table, altered_t4) = decision_table(&results, args.t4_rows);
     fs::write(args.out.join("t4.md"), table)?;
     warn_sanitized("t4.md", altered_t4);
@@ -1762,6 +1944,20 @@ mod tests {
     }
 
     #[test]
+    fn a_finish_only_stream_with_non_string_finish_reason_counts_as_served() {
+        for reason in [json!({"type": "abort"}), json!(1)] {
+            let row = observe_ok(&[finish_reason_chunk(reason.clone()), usage_full(34, 16, 1)]);
+            assert_eq!(
+                token_summary(&row),
+                ("ok", 1, true, 0, 0, 1),
+                "reason: {reason}"
+            );
+            assert_eq!(row.ttft_ms, Some(10.0), "reason: {reason}");
+            assert_eq!((row.prompt_tokens, row.cached_tokens), (34, 16));
+        }
+    }
+
+    #[test]
     fn a_stream_with_no_output_at_all_is_no_tokens() {
         let usage: Value = serde_json::from_str(
             r#"{"id":"chatcmpl-y","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":0,"total_tokens":3}}"#,
@@ -1919,6 +2115,180 @@ mod tests {
         let bare_first = json!({"error": "serialization_failed"});
         let r_bare = observe_ok(&[c, bare_first, second]);
         assert_eq!(r_bare.status, "sse-error");
+    }
+
+    fn finish_reason_chunk(reason: Value) -> Value {
+        json!({"id": "chatcmpl-f", "system_fingerprint": "grpc:19600", "choices": [{"index": 0, "delta": {}, "finish_reason": reason}]})
+    }
+
+    #[test]
+    fn failed_finish_reasons_mark_status_and_keep_counts_and_times() {
+        let stream_for = |reason: &str| {
+            observe_ok(&[
+                delta_chunk("reasoning_content", "think"),
+                delta_chunk("content", "hi"),
+                delta_chunk("content", "!"),
+                finish_reason_chunk(json!(reason)),
+                usage_full(32, 16, 3),
+            ])
+        };
+        let baseline = stream_for("stop");
+        assert_eq!(baseline.status, "ok");
+        let baseline_json = serde_json::to_value(&baseline).expect("serialize");
+
+        for (reason, expected) in [
+            ("abort", "finish-abort"),
+            ("error", "finish-error"),
+            ("failed", "finish-failed"),
+        ] {
+            let mut row = stream_for(reason);
+            assert_eq!(row.status, expected);
+            row.status = "ok".to_string();
+            assert_eq!(
+                serde_json::to_value(&row).expect("serialize"),
+                baseline_json,
+                "only status may differ for {reason}"
+            );
+
+            let empty = observe_ok(&[finish_reason_chunk(json!(reason))]);
+            assert_eq!(token_summary(&empty), (expected, 0, false, 0, 0, 0));
+            assert_eq!(empty.ttft_ms, Some(10.0));
+
+            let empty_zero = observe_ok(&[finish_reason_chunk(json!(reason)), usage_ct(0)]);
+            assert_eq!(token_summary(&empty_zero), (expected, 0, true, 0, 0, 0));
+
+            let finish_only =
+                observe_ok(&[finish_reason_chunk(json!(reason)), usage_full(34, 16, 1)]);
+            assert_eq!(token_summary(&finish_only), (expected, 1, true, 0, 0, 1));
+            assert_eq!(
+                (finish_only.prompt_tokens, finish_only.cached_tokens),
+                (34, 16)
+            );
+        }
+    }
+
+    #[test]
+    fn last_non_null_string_finish_reason_wins_and_sse_error_beats_it() {
+        let c = |s| delta_chunk("content", s);
+        let f = finish_reason_chunk;
+        let err = json!({"error": {"message": "upstream reset", "type": "stream_error"}});
+        let other_choice = json!({"id": "chatcmpl-c", "choices": [
+            {"index": 0, "delta": {}, "finish_reason": "stop"},
+            {"index": 1, "delta": {}, "finish_reason": "abort"}
+        ]});
+        let check = |chunks: &[Value], want: &str| assert_eq!(observe_ok(chunks).status, want);
+        check(&[c("a"), finish_stop(), f(json!("abort"))], "finish-abort");
+        check(&[c("a"), f(json!("abort")), finish_stop()], "ok");
+        check(
+            &[c("a"), content_usage("b", Some("abort"), 2)],
+            "finish-abort",
+        );
+        check(
+            &[
+                c("a"),
+                f(json!("abort")),
+                content_usage("b", Some("stop"), 2),
+            ],
+            "ok",
+        );
+        check(
+            &[c("a"), f(json!("abort")), f(json!("failed"))],
+            "finish-failed",
+        );
+        check(
+            &[
+                c("a"),
+                f(json!("error")),
+                f(Value::Null),
+                usage_full(12, 4, 1),
+            ],
+            "finish-error",
+        );
+        check(
+            &[c("a"), f(json!("abort")), f(json!({"type": "stop"}))],
+            "finish-abort",
+        );
+        check(&[c("a"), f(json!("abort")), f(json!(1))], "finish-abort");
+        check(
+            &[c("a"), f(json!("abort")), err.clone()],
+            "sse-error: stream_error",
+        );
+        check(&[c("a"), err, f(json!("abort"))], "sse-error: stream_error");
+        check(&[c("a"), other_choice], "ok");
+        assert_eq!(
+            observe_stream(&[c("a"), f(json!("abort"))], "stream-error: eof").status,
+            "stream-error: eof"
+        );
+    }
+
+    #[test]
+    fn other_and_non_string_finish_reasons_stay_ok() {
+        let c = |s| delta_chunk("content", s);
+        let strings = [
+            "stop",
+            "length",
+            "tool_calls",
+            "content_filter",
+            "custom_reason",
+            "",
+            "ABORT",
+            "Error",
+            "FAILED",
+        ];
+        for reason in strings.into_iter().map(Value::from).chain([
+            json!({"type": "abort"}),
+            json!(1),
+            json!(true),
+        ]) {
+            assert_eq!(
+                observe_ok(&[c("a"), finish_reason_chunk(reason.clone()), usage_ct(1)]).status,
+                "ok",
+                "{reason}"
+            );
+            assert_eq!(
+                observe_ok(&[finish_reason_chunk(reason.clone()), usage_ct(0)]).status,
+                "no-tokens",
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn stream_shape_observer_tracks_non_null_choice_zero_finish_reason() {
+        let c = |s| delta_chunk("content", s);
+        let check = |chunks: &[Value], stated: bool| {
+            let r = observe_ok(chunks);
+            assert_eq!((r.status.as_str(), r.finish_reason_stated), ("ok", stated));
+        };
+        check(
+            &[
+                c("a"),
+                finish_stop(),
+                finish_reason_chunk(Value::Null),
+                usage_full(10, 4, 1),
+            ],
+            true,
+        );
+        let missing_key =
+            json!({"id": "chatcmpl-m", "choices": [{"index": 0, "delta": {"content": "a"}}]});
+        check(&[missing_key, usage_full(10, 0, 1)], false);
+        for reason in [json!({"type": "stop"}), json!(1), json!(true)] {
+            check(&[c("a"), finish_reason_chunk(reason), usage_ct(1)], true);
+        }
+        check(&[content_usage("a", Some("length"), 1)], true);
+        let reasoning_and_finish = json!({"id": "chatcmpl-r", "choices": [
+            {"index": 0, "delta": {"reasoning_content": "t"}, "finish_reason": "length"}
+        ]});
+        check(&[reasoning_and_finish, usage_ct(1)], true);
+        check(
+            &[c("a"), finish_reason_chunk(Value::Null), usage_ct(1)],
+            false,
+        );
+        let choice_one = json!({"id": "chatcmpl-c", "choices": [
+            {"index": 0, "delta": {"content": "a"}, "finish_reason": null},
+            {"index": 1, "delta": {}, "finish_reason": "stop"}
+        ]});
+        check(&[choice_one, usage_ct(1)], false);
     }
 
     #[test]
@@ -2401,6 +2771,51 @@ mod tests {
     }
 
     #[test]
+    fn stream_shape_observer_flags_cached_tokens_above_stated_prompt() {
+        let check = |usages: &[Value], want: bool| {
+            let mut chunks = vec![delta_chunk("content", "a"), finish_stop()];
+            chunks.extend_from_slice(usages);
+            let r = observe_ok(&chunks);
+            assert_eq!((r.status.as_str(), r.cached_above_prompt), ("ok", want));
+        };
+        check(&[usage_full(16, 16, 1)], false);
+        check(&[usage_full(16, 8, 1)], false);
+        check(&[usage_full(16, 17, 1)], true);
+        check(
+            &[usage_chunk(
+                json!({"prompt_tokens": 16, "cached_tokens": 20, "completion_tokens": 1}),
+            )],
+            true,
+        );
+        check(
+            &[usage_chunk(
+                json!({"cached_tokens": 5, "completion_tokens": 1}),
+            )],
+            false,
+        );
+        check(
+            &[usage_chunk(
+                json!({"prompt_tokens_details": {"cached_tokens": 5}, "completion_tokens": 1}),
+            )],
+            false,
+        );
+        check(
+            &[usage_chunk(
+                json!({"prompt_tokens": 0, "cached_tokens": 5, "completion_tokens": 1}),
+            )],
+            false,
+        );
+        check(&[], false);
+        check(
+            &[
+                usage_full(32, 16, 1),
+                usage_chunk(json!({"prompt_tokens": 8})),
+            ],
+            true,
+        );
+    }
+
+    #[test]
     fn usage_followed_by_output_uses_chunk_count_unless_later_usage_arrives() {
         let r = |s| delta_chunk("reasoning_content", s);
         let c = |s| delta_chunk("content", s);
@@ -2467,6 +2882,174 @@ mod tests {
         assert!(!row.completion_tokens_stated);
         assert_eq!(row.completion_tokens, 2);
         assert_eq!(unstated_completion_token_requests(&[row]), 0);
+    }
+
+    #[test]
+    fn summary_moves_failed_finish_row_from_ok_to_errors() {
+        let c = |s| delta_chunk("content", s);
+        let make = |idx: usize, chunks: &[Value], worker: &str, agree: bool, latency_ms: f64| {
+            let mut r = observe_ok(chunks);
+            (
+                r.row,
+                r.trace_row,
+                r.worker,
+                r.branch,
+                r.agree,
+                r.latency_ms,
+            ) = (
+                idx,
+                idx,
+                worker.to_string(),
+                "event_hit".to_string(),
+                Some(agree),
+                latency_ms,
+            );
+            r
+        };
+        let ok_chunks = [c("a"), c("b"), finish_stop(), usage_full(100, 50, 2)];
+        let abort_chunks = [
+            delta_chunk("reasoning_content", "think"),
+            c("cut"),
+            finish_reason_chunk(json!("abort")),
+        ];
+        let rows = [
+            make(0, &ok_chunks, "http:1", true, 50.0),
+            make(1, &abort_chunks, "http:2", false, 900.0),
+            make(2, &ok_chunks, "http:1", true, 70.0),
+        ];
+        assert_eq!(rows[1].status, "finish-abort");
+        let args = Args::try_parse_from(["replay", "--trace", "t.jsonl"]).expect("args");
+        let s = build_summary(&args, &rows, rows.len(), 2.0, 3, &Value::Null);
+        assert_eq!(
+            (&s["rows"], &s["scored"], &s["ok"], &s["errors"]),
+            (&json!(3), &json!(3), &json!(2), &json!(1))
+        );
+        assert_eq!(
+            (
+                &s["unstated_completion_token_requests"],
+                &s["reasoning_tokens"]
+            ),
+            (&json!(0), &json!(0))
+        );
+        assert_eq!(
+            (&s["e2e_ms"]["p99"], &s["t4"]["joined"]),
+            (&json!(70.0), &json!(2))
+        );
+        assert_eq!(
+            s["per_worker_requests"],
+            json!([{"worker": "http:1", "requests": 2, "uncached_prompt_tokens": 100}])
+        );
+        assert!(decision_table(&rows, 10).0.contains("agreement: 2/2"));
+        let (csv, altered) = requests_csv(&rows);
+        assert_eq!(altered, 0);
+        let parsed = mock_worker::fidelity::parse_requests_csv(&csv, "requests.csv").expect("csv");
+        assert_eq!(
+            (parsed[&0].ok, parsed[&1].ok, parsed[&2].ok),
+            (Some(true), Some(false), Some(true))
+        );
+    }
+
+    #[test]
+    fn stream_shape_summary_counts_only_scored_ok_rows_without_changing_status() {
+        let row = |idx: usize, status: &str, fin: bool, done: bool, cached: bool| ReqResult {
+            row: idx,
+            trace_row: idx,
+            status: status.to_string(),
+            completion_tokens_stated: true,
+            finish_reason_stated: fin,
+            saw_done: done,
+            cached_above_prompt: cached,
+            ..Default::default()
+        };
+        let rows = [
+            row(0, "ok", false, false, true),
+            row(1, "ok", true, true, false),
+            row(2, "ok", false, true, false),
+            row(3, "ok", true, false, false),
+            row(4, "ok", true, true, true),
+            row(5, "ok", false, false, false),
+            row(6, "ok", false, true, false),
+            row(7, "finish-abort", false, false, true),
+            row(8, "stream-error: eof", false, false, true),
+        ];
+        let args = Args::try_parse_from(["replay", "--trace", "t.jsonl", "--warmup", "1"]).unwrap();
+        let s = build_summary(&args, &rows, rows.len(), 2.0, 0, &Value::Null);
+        assert_eq!(
+            (&s["rows"], &s["scored"], &s["ok"], &s["errors"]),
+            (&json!(9), &json!(8), &json!(6), &json!(2))
+        );
+        assert_eq!(
+            (
+                &s["unstated_finish_reason_requests"],
+                &s["missing_done_requests"],
+                &s["cached_above_prompt_requests"],
+            ),
+            (&json!(3), &json!(2), &json!(1))
+        );
+        assert_eq!(
+            stream_shape_counts(&rows),
+            StreamShapeCounts {
+                unstated_finish_reason: 4,
+                missing_done: 3,
+                cached_above_prompt: 2,
+            }
+        );
+        assert_eq!(
+            stream_shape_counts(&rows[7..]),
+            StreamShapeCounts::default()
+        );
+    }
+
+    #[test]
+    fn stream_shape_notices_formats_zero_one_and_several() {
+        let cases: &[(usize, usize, usize, &[&str])] = &[
+            (0, 0, 0, &[]),
+            (
+                1,
+                0,
+                0,
+                &["requests.csv: 1 ok request stated no non-null choices[0].finish_reason"],
+            ),
+            (
+                0,
+                1,
+                0,
+                &["requests.csv: 1 ok request ended without data: [DONE]"],
+            ),
+            (
+                0,
+                0,
+                1,
+                &["requests.csv: 1 ok request stated cached_tokens above prompt_tokens"],
+            ),
+            (
+                3,
+                0,
+                2,
+                &[
+                    "requests.csv: 3 ok requests stated no non-null choices[0].finish_reason",
+                    "requests.csv: 2 ok requests stated cached_tokens above prompt_tokens",
+                ],
+            ),
+            (
+                2,
+                4,
+                5,
+                &[
+                    "requests.csv: 2 ok requests stated no non-null choices[0].finish_reason",
+                    "requests.csv: 4 ok requests ended without data: [DONE]",
+                    "requests.csv: 5 ok requests stated cached_tokens above prompt_tokens",
+                ],
+            ),
+        ];
+        for &(f, d, c, want) in cases {
+            let counts = StreamShapeCounts {
+                unstated_finish_reason: f,
+                missing_done: d,
+                cached_above_prompt: c,
+            };
+            assert_eq!(stream_shape_notices(counts), want);
+        }
     }
 
     #[test]
@@ -2835,6 +3418,80 @@ mod tests {
     }
 
     #[test]
+    fn stream_shape_sse_reader_tracks_done_payload() {
+        for eol in ["\n", "\r\n", "\r"] {
+            let stream = format!("data: {{\"n\":1}}{eol}{eol}data: [DONE]{eol}{eol}");
+            let bytes = stream.as_bytes();
+            let mut whole = SseReader::default();
+            assert_eq!(whole.feed_vec(bytes), vec![json!({"n": 1})]);
+            assert!(whole.saw_done(), "whole ({eol:?})");
+
+            for split in 0..=bytes.len() {
+                let mut reader = SseReader::default();
+                let mut got = reader.feed_vec(&bytes[..split]);
+                got.extend(reader.feed_vec(&bytes[split..]));
+                assert_eq!(got, vec![json!({"n": 1})], "split {split} ({eol:?})");
+                assert!(reader.saw_done(), "split {split} ({eol:?})");
+            }
+        }
+
+        for raw in [
+            &b"data:[DONE]\n\n"[..],
+            b"data: [DONE]\n\n",
+            b"data: [DONE] \n\n",
+            b"data:  [DONE]\n\n",
+            b"data:\t[DONE]\t\n\n",
+            b"data: {\"n\":3}\ndata: [DONE]\n\n",
+            b"data:\ndata: [DONE]\n\n",
+            b"data: [DONE]\n\ndata: {\"after\":1}\n\n",
+        ] {
+            let mut reader = SseReader::default();
+            let vals = reader.feed_vec(raw);
+            assert!(
+                reader.saw_done(),
+                "expected done for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+            if raw.ends_with(b"{\"after\":1}\n\n") {
+                assert_eq!(vals, vec![json!({"after": 1})]);
+            }
+        }
+
+        for padded in ["[DONE] ", "  [DONE]", "\t[DONE]\t"] {
+            assert!(
+                matches!(parse_sse_payload(padded), Some(SsePayload::Done)),
+                "expected done for {padded:?}"
+            );
+        }
+        for bad in ["[done]", " [done] ", "[DONE] extra", "\"[DONE]\""] {
+            assert!(
+                !matches!(parse_sse_payload(bad), Some(SsePayload::Done)),
+                "did not expect done for {bad:?}"
+            );
+        }
+
+        for raw in [
+            &b"data: [DONE]"[..],
+            b"data: [DONE]\n",
+            b"data: {\"delta\":{\"content\":\"[DONE]\"}}\n\n",
+            b"data: \"[DONE]\"\n\n",
+            b"data: [done]\n\n",
+            b"data: [DONE] extra\n\n",
+            b": [DONE]\n\n",
+            b"event: [DONE]\n\n",
+            b"data: {\"n\":1}\n\n",
+        ] {
+            let mut reader = SseReader::default();
+            let _ = reader.feed_vec(raw);
+            assert!(
+                !reader.saw_done(),
+                "did not expect done for {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+    }
+
+    #[test]
     fn sse_reader_ends_line_at_bare_cr_inside_lf_data_value_and_reads_next_frame() {
         let mut reader = SseReader::default();
         let stream = concat!(
@@ -2845,6 +3502,190 @@ mod tests {
             reader.feed_vec(stream.as_bytes()),
             vec![json!({"id": "x", "choices": [{"delta": {"content": "b"}}]})]
         );
+    }
+
+    #[test]
+    fn sse_reader_rejects_line_above_one_mib_and_accepts_exact_limit() {
+        let (head, tail) = ("data: {\"content\":\"", "\"}");
+        let exact_content = "a".repeat(MAX_SSE_EVENT_BYTES - head.len() - tail.len());
+        let exact_line = format!("{head}{exact_content}{tail}");
+        let over_line = format!("{head}{exact_content}a{tail}");
+        assert_eq!(
+            (exact_line.len(), over_line.len()),
+            (MAX_SSE_EVENT_BYTES, MAX_SSE_EVENT_BYTES + 1)
+        );
+        let expected = vec![json!({"content": exact_content})];
+        let want_err = SseReadError::LineTooLong {
+            limit: MAX_SSE_EVENT_BYTES,
+        };
+        assert_eq!(
+            want_err.to_string(),
+            format!("SSE line exceeded {MAX_SSE_EVENT_BYTES} bytes")
+        );
+
+        for eol in ["\n", "\r\n", "\r"] {
+            let exact_stream = format!("{exact_line}{eol}{eol}");
+            assert_eq!(
+                SseReader::default().feed_vec(exact_stream.as_bytes()),
+                expected
+            );
+
+            let over_stream = format!("{over_line}{eol}{eol}");
+            let over_bytes = over_stream.as_bytes();
+            let (mut reader, mut emitted) = (SseReader::default(), Vec::new());
+            assert_eq!(
+                reader.feed(&over_bytes[..MAX_SSE_EVENT_BYTES], |v| emitted.push(v)),
+                Ok(())
+            );
+            assert_eq!(
+                reader.feed(
+                    &over_bytes[MAX_SSE_EVENT_BYTES..=MAX_SSE_EVENT_BYTES],
+                    |v| emitted.push(v)
+                ),
+                Err(want_err)
+            );
+            let follow = format!(
+                "{}data: {{\"ok\":1}}{eol}{eol}",
+                &over_stream[MAX_SSE_EVENT_BYTES + 1..]
+            );
+            assert_eq!(
+                reader.feed(follow.as_bytes(), |v| emitted.push(v)),
+                Err(want_err)
+            );
+            assert!(emitted.is_empty());
+
+            let exact_bytes = exact_stream.as_bytes();
+            let max_cut = (MAX_SSE_EVENT_BYTES + 1 + eol.len() + 1).min(exact_bytes.len());
+            for cut in (MAX_SSE_EVENT_BYTES - 4)..=max_cut {
+                let mut reader = SseReader::default();
+                let mut got = reader.feed_vec(&exact_bytes[..cut]);
+                got.extend(reader.feed_vec(&exact_bytes[cut..]));
+                assert_eq!(got, expected, "exact line cut {cut} ({eol:?})");
+
+                let (mut reader, mut got) = (SseReader::default(), Vec::new());
+                let r1 = reader.feed(&over_bytes[..cut], |v| got.push(v));
+                let r2 = reader.feed(&over_bytes[cut..], |v| got.push(v));
+                let want_r1 = if cut <= MAX_SSE_EVENT_BYTES {
+                    Ok(())
+                } else {
+                    Err(want_err)
+                };
+                assert_eq!(
+                    (r1, r2),
+                    (want_r1, Err(want_err)),
+                    "over cut {cut} ({eol:?})"
+                );
+                assert!(got.is_empty(), "over line leaked value at cut {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn sse_reader_bounds_frame_data_bytes_and_empty_data_lines() {
+        let half = MAX_SSE_EVENT_BYTES / 2;
+        let a_val = "a".repeat(half - 1 - 8);
+        let b_val = "b".repeat(MAX_SSE_EVENT_BYTES - half - 1 - 7);
+        let p1 = format!("{{\"a\":\"{a_val}\",");
+        let p2_exact = format!("\"b\":\"{b_val}\"}}");
+        let p2_over = format!("\"b\":\"{b_val}b\"}}");
+        assert_eq!((p1.len() + 1) + (p2_exact.len() + 1), MAX_SSE_EVENT_BYTES);
+        let want_err = SseReadError::EventTooLong {
+            limit: MAX_SSE_EVENT_BYTES,
+        };
+        assert_eq!(
+            want_err.to_string(),
+            format!("SSE event exceeded {MAX_SSE_EVENT_BYTES} bytes")
+        );
+
+        let three_quarters = MAX_SSE_EVENT_BYTES * 3 / 4;
+        let long_a = "a".repeat(three_quarters - 1 - 8);
+        let short_b = "b".repeat(MAX_SSE_EVENT_BYTES - three_quarters - 1 - 7);
+        let q1 = format!("{{\"a\":\"{long_a}\",");
+        let q2 = format!("\"b\":\"{short_b}\"}}");
+        assert_eq!((q1.len(), q2.len()), (786_431, 262_143));
+        assert_eq!((q1.len() + 1) + (q2.len() + 1), MAX_SSE_EVENT_BYTES);
+
+        for eol in ["\n", "\r\n", "\r"] {
+            let exact =
+                format!("data: {p1}{eol}data: {p2_exact}{eol}{eol}data: {{\"ok\":1}}{eol}{eol}");
+            let mut exact_reader = SseReader::default();
+            assert_eq!(
+                exact_reader.feed_vec(exact.as_bytes()),
+                vec![json!({"a": a_val, "b": b_val}), json!({"ok": 1})]
+            );
+            assert!(exact_reader.frame.capacity() <= MAX_SSE_EVENT_BYTES);
+
+            let asym_exact = format!("data: {q1}{eol}data: {q2}{eol}{eol}");
+            let mut asym_reader = SseReader::default();
+            assert_eq!(
+                asym_reader.feed_vec(asym_exact.as_bytes()),
+                vec![json!({"a": long_a, "b": short_b})]
+            );
+            assert!(asym_reader.frame.capacity() <= MAX_SSE_EVENT_BYTES);
+
+            let asym_short = format!("data: {q1}{eol}data: \"b\":\"x\"}}{eol}{eol}");
+            let mut short_reader = SseReader::default();
+            assert_eq!(
+                short_reader.feed_vec(asym_short.as_bytes()),
+                vec![json!({"a": long_a, "b": "x"})]
+            );
+            assert!(short_reader.frame.capacity() <= MAX_SSE_EVENT_BYTES);
+
+            let over = format!("data: {p1}{eol}data: {p2_over}{eol}{eol}");
+            let (mut reader, mut got) = (SseReader::default(), Vec::new());
+            assert_eq!(reader.feed(over.as_bytes(), |v| got.push(v)), Err(want_err));
+            assert_eq!(
+                reader.feed(format!("data: {{\"ok\":2}}{eol}{eol}").as_bytes(), |v| {
+                    got.push(v);
+                }),
+                Err(want_err)
+            );
+            assert!(got.is_empty());
+
+            let block = format!("data:{eol}").repeat(1024);
+            let blocks = MAX_SSE_EVENT_BYTES / 1024;
+            let (mut exact_empty, mut over_empty) = (SseReader::default(), SseReader::default());
+            for _ in 0..blocks {
+                assert_eq!(exact_empty.feed(block.as_bytes(), |_| panic!()), Ok(()));
+                assert_eq!(over_empty.feed(block.as_bytes(), |_| panic!()), Ok(()));
+            }
+            assert_eq!(exact_empty.frame.len(), MAX_SSE_EVENT_BYTES - 1);
+            assert!(exact_empty.frame.capacity() <= MAX_SSE_EVENT_BYTES);
+            assert_eq!(
+                exact_empty.feed_vec(format!("{eol}data: {{\"ok\":3}}{eol}{eol}").as_bytes()),
+                vec![json!({"ok": 3})]
+            );
+            assert_eq!(
+                over_empty.feed(format!("data:{eol}").as_bytes(), |_| panic!()),
+                Err(want_err)
+            );
+            assert_eq!(
+                over_empty.feed(
+                    format!("{eol}data: {{\"ok\":4}}{eol}{eol}").as_bytes(),
+                    |_| panic!()
+                ),
+                Err(want_err)
+            );
+        }
+    }
+
+    #[test]
+    fn sse_reader_64_mib_without_line_end_stops_at_limit() {
+        let mut reader = SseReader::default();
+        let chunk = vec![b'a'; 64 * 1024];
+        let chunks_per_mib = MAX_SSE_EVENT_BYTES / chunk.len();
+        let mut emitted = 0usize;
+        for _ in 0..chunks_per_mib {
+            assert_eq!(reader.feed(&chunk, |_| emitted += 1), Ok(()));
+        }
+        let want_err = SseReadError::LineTooLong {
+            limit: MAX_SSE_EVENT_BYTES,
+        };
+        assert_eq!(reader.feed(b"a", |_| emitted += 1), Err(want_err));
+        for _ in 0..(63 * chunks_per_mib) {
+            assert_eq!(reader.feed(&chunk, |_| emitted += 1), Err(want_err));
+        }
+        assert_eq!((emitted, reader.frame.len(), reader.frame_lines), (0, 0, 0));
     }
 
     #[test]
@@ -3006,10 +3847,41 @@ mod tests {
         assert_eq!(parsed[&0].u32s, [Some(32), Some(5), Some(16)]);
     }
 
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut req = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        while header_end.is_none() || req.len() < header_end.unwrap() + content_len {
+            let n = sock.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            req.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&req[..pos]);
+                    content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, val) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| val.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    header_end = Some(pos + 4);
+                }
+            }
+        }
+        Ok(req)
+    }
+
     /// A one-shot HTTP/1.1 listener that drains the request (headers + body)
     /// and writes raw response bytes before closing the socket.
     async fn serve_raw_http(response: Vec<u8>) -> (String, JoinSet<()>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -3019,34 +3891,8 @@ mod tests {
             let Ok((mut sock, _)) = listener.accept().await else {
                 return;
             };
-            let mut req = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut header_end = None;
-            let mut content_len = 0usize;
-            while header_end.is_none() || req.len() < header_end.unwrap() + content_len {
-                let Ok(n) = sock.read(&mut chunk).await else {
-                    return;
-                };
-                if n == 0 {
-                    break;
-                }
-                req.extend_from_slice(&chunk[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let end = pos + 4;
-                        let head = String::from_utf8_lossy(&req[..pos]);
-                        content_len = head
-                            .lines()
-                            .find_map(|line| {
-                                let (name, val) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| val.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0);
-                        header_end = Some(end);
-                    }
-                }
+            if read_http_request(&mut sock).await.is_err() {
+                return;
             }
             let _ = sock.write_all(&response).await;
             let _ = sock.shutdown().await;
@@ -3122,6 +3968,217 @@ mod tests {
         assert_eq!(cut_row.tokens_seen, 2);
         assert_eq!(cut_row.completion_tokens, 2);
         assert!(cut_row.ttft_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn run_one_marks_failed_finish_reason_lets_stream_error_win_and_serves_next_row() {
+        use tokio::io::AsyncWriteExt;
+
+        const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+        let tok = |id: &str, t: &str| {
+            format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{t}\"}},\"finish_reason\":null}}]}}\n\n")
+        };
+        let fin = |id: &str, reason: &str| {
+            format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{reason}\"}}]}}\n\n")
+        };
+        let usage = |id: &str, p: u32| {
+            format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{p},\"completion_tokens\":2,\"prompt_tokens_details\":{{\"cached_tokens\":4}}}}}}\n\n")
+        };
+        let http_200 = |body: String| {
+            format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
+        };
+        let abort_resp = http_200(format!(
+            "{}{}{}{}data: [DONE]\n\n",
+            tok("chatcmpl-abort", "hel"),
+            tok("chatcmpl-abort", "lo"),
+            fin("chatcmpl-abort", "abort"),
+            usage("chatcmpl-abort", 16),
+        ));
+        let cut_body = format!(
+            "{}{}{}",
+            tok("chatcmpl-cut", "hel"),
+            tok("chatcmpl-cut", "lo"),
+            fin("chatcmpl-cut", "abort"),
+        );
+        let cut_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n{cut_body}\r\n",
+            cut_body.len(),
+        )
+        .into_bytes();
+        let next_resp = http_200(format!(
+            "{}{}{}{}data: [DONE]\n\n",
+            tok("chatcmpl-next", "ok"),
+            tok("chatcmpl-next", "!"),
+            fin("chatcmpl-next", "stop"),
+            usage("chatcmpl-next", 12),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut server: JoinSet<()> = JoinSet::new();
+        server.spawn(async move {
+            for resp in [abort_resp, cut_resp, next_resp] {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                read_http_request(&mut sock).await.expect("read req");
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let url = format!("http://{addr}/v1/chat/completions");
+        let run_row = |row_index: usize| {
+            run_one(Job {
+                client: client.clone(),
+                url: url.clone(),
+                model: "mock-model".to_string(),
+                row_index,
+                trace_row: row_index,
+                row: TraceRow {
+                    timestamp: 0,
+                    input_length: 16,
+                    output_length: 4,
+                    hash_ids: vec![1],
+                },
+                body_prompt: "hello".to_string(),
+                max_output: 4,
+                sent_at_ms: 0.0,
+                chat_template_kwargs: None,
+            })
+        };
+
+        let [abort_row, cut_row, next_row] = tokio::time::timeout(TEST_TIMEOUT, async {
+            [run_row(0).await, run_row(1).await, run_row(2).await]
+        })
+        .await
+        .expect("requests timed out");
+
+        assert_eq!(abort_row.status, "finish-abort");
+        assert_eq!(
+            (abort_row.request_id.as_str(), abort_row.worker.as_str()),
+            ("chatcmpl-abort", "http:mock")
+        );
+        assert_eq!((abort_row.prompt_tokens, abort_row.cached_tokens), (16, 4));
+        assert_eq!(
+            token_summary(&abort_row),
+            ("finish-abort", 2, true, 2, 0, 0)
+        );
+        assert!(abort_row.ttft_ms.is_some() && abort_row.itl_mean_ms.is_some());
+
+        assert!(
+            cut_row.status.starts_with("stream-error:"),
+            "got: {}",
+            cut_row.status
+        );
+        assert_eq!(
+            (
+                cut_row.request_id.as_str(),
+                cut_row.tokens_seen,
+                cut_row.completion_tokens
+            ),
+            ("chatcmpl-cut", 2, 2)
+        );
+        assert!(cut_row.ttft_ms.is_some());
+
+        assert_eq!(token_summary(&next_row), ("ok", 2, true, 2, 0, 0));
+        assert_eq!(next_row.request_id, "chatcmpl-next");
+
+        tokio::time::timeout(TEST_TIMEOUT, server.join_next())
+            .await
+            .expect("server timed out")
+            .expect("server task")
+            .expect("server join");
+    }
+
+    #[tokio::test]
+    async fn stream_shape_run_one_tracks_done_and_excludes_stream_errors() {
+        const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+        let sse = concat!(
+            "data: {\"id\":\"c\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"id\":\"c\",\"choices\":[],\"usage\":{\"prompt_tokens\":16,\"completion_tokens\":1,\"prompt_tokens_details\":{\"cached_tokens\":4}}}\n\n",
+        );
+        let http_200 = |body: String| {
+            format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).into_bytes()
+        };
+        let cut_body = "data: {\"id\":\"cut\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\n";
+        let cut_resp = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n{cut_body}\r\n",
+            cut_body.len(),
+        )
+        .into_bytes();
+        let (u_done, mut s1) = serve_raw_http(http_200(format!("{sse}data: [DONE]\n\n"))).await;
+        let (u_nodone, mut s2) = serve_raw_http(http_200(sse.to_string())).await;
+        let (u_cut, mut s3) = serve_raw_http(cut_resp).await;
+
+        let client = http_client_builder().no_proxy().build().expect("client");
+        let run_row = |url: String, row_index: usize| {
+            run_one(Job {
+                client: client.clone(),
+                url,
+                model: "mock-model".to_string(),
+                row_index,
+                trace_row: row_index,
+                row: TraceRow {
+                    timestamp: 0,
+                    input_length: 16,
+                    output_length: 4,
+                    hash_ids: vec![1],
+                },
+                body_prompt: "hello".to_string(),
+                max_output: 4,
+                sent_at_ms: 0.0,
+                chat_template_kwargs: None,
+            })
+        };
+
+        let [done_row, no_done_row, cut_row] = tokio::time::timeout(TEST_TIMEOUT, async {
+            [
+                run_row(u_done, 0).await,
+                run_row(u_nodone, 1).await,
+                run_row(u_cut, 2).await,
+            ]
+        })
+        .await
+        .expect("requests timed out");
+
+        fn shape(r: &ReqResult) -> (&str, bool, bool, bool) {
+            (
+                r.status.as_str(),
+                r.saw_done,
+                r.finish_reason_stated,
+                r.cached_above_prompt,
+            )
+        }
+        assert_eq!(shape(&done_row), ("ok", true, true, false));
+        assert_eq!(shape(&no_done_row), ("ok", false, true, false));
+        assert!(
+            cut_row.status.starts_with("stream-error:"),
+            "{}",
+            cut_row.status
+        );
+        assert_eq!(
+            (cut_row.saw_done, cut_row.finish_reason_stated),
+            (false, false)
+        );
+        assert_eq!(
+            stream_shape_counts(&[done_row, no_done_row, cut_row]),
+            StreamShapeCounts {
+                unstated_finish_reason: 0,
+                missing_done: 1,
+                cached_above_prompt: 0
+            }
+        );
+
+        for srv in [&mut s1, &mut s2, &mut s3] {
+            tokio::time::timeout(TEST_TIMEOUT, srv.join_next())
+                .await
+                .expect("server timed out")
+                .expect("server task")
+                .expect("server join");
+        }
     }
 
     #[tokio::test]
@@ -3217,6 +4274,205 @@ mod tests {
         assert_eq!(err.completion_tokens, 2);
         assert!(!err.completion_tokens_stated);
         assert!(err.ttft_ms.is_some() && err.itl_mean_ms.is_some());
+    }
+
+    #[tokio::test]
+    async fn run_one_enforces_sse_limits_stops_reading_and_serves_next_row() {
+        use tokio::io::AsyncWriteExt;
+
+        const TAIL_BYTES: usize = 64 * 1024 * 1024;
+        const TEST_TIMEOUT: Duration = Duration::from_secs(30);
+        let tok = |id: &str, t: &str| {
+            format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{t}\"}},\"finish_reason\":null}}]}}\n\n")
+        };
+        let usage = |id: &str, p: u32, c: u32, comp: Option<u32>| {
+            let ct = comp.map_or(String::new(), |n| format!(",\"completion_tokens\":{n}"));
+            format!("data: {{\"id\":\"{id}\",\"system_fingerprint\":\"http:mock\",\"choices\":[],\"usage\":{{\"prompt_tokens\":{p}{ct},\"prompt_tokens_details\":{{\"cached_tokens\":{c}}}}}}}\n\n")
+        };
+
+        let over_line = format!(
+            "{}{}{}data: {}\n\n",
+            tok("chatcmpl-line", "hel"),
+            tok("chatcmpl-line", "lo"),
+            usage("chatcmpl-line", 20, 4, None),
+            "x".repeat(MAX_SSE_EVENT_BYTES - 5),
+        );
+        let over_frame = format!(
+            "{}{}{}{}\n",
+            tok("chatcmpl-frame", "hel"),
+            tok("chatcmpl-frame", "lo"),
+            usage("chatcmpl-frame", 24, 8, None),
+            format!("data: {}\n", "a".repeat(1023)).repeat(1025),
+        );
+        let (eh, et) = (
+            "data: {\"id\":\"chatcmpl-exact\",\"system_fingerprint\":\"http:mock\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"",
+            "\"},\"finish_reason\":null}]}",
+        );
+        let exact_line = format!(
+            "{eh}{}{et}\n\n",
+            "a".repeat(MAX_SSE_EVENT_BYTES - eh.len() - et.len())
+        );
+        let half = MAX_SSE_EVENT_BYTES / 2;
+        let (f1h, f1t) = (
+            "{\"id\":\"chatcmpl-exact\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"",
+            "\"},",
+        );
+        let (f2h, f2t) = ("\"finish_reason\":\"stop\"}],\"pad\":\"", "\"}");
+        let f1 = format!("{f1h}{}{f1t}", "b".repeat(half - 1 - f1h.len() - f1t.len()));
+        let f2 = format!(
+            "{f2h}{}{f2t}",
+            "c".repeat(MAX_SSE_EVENT_BYTES - half - 1 - f2h.len() - f2t.len())
+        );
+        assert_eq!((f1.len() + 1) + (f2.len() + 1), MAX_SSE_EVENT_BYTES);
+        let exact_body = format!(
+            "{exact_line}data: {f1}\ndata: {f2}\n\n{}data: [DONE]\n\n",
+            usage("chatcmpl-exact", 16, 4, Some(2))
+        );
+        let normal_body = format!(
+            "{}{}{}data: [DONE]\n\n",
+            tok("chatcmpl-next", "ok"),
+            tok("chatcmpl-next", "!"),
+            usage("chatcmpl-next", 12, 4, Some(2)),
+        );
+        let plans = vec![
+            (over_line.into_bytes(), TAIL_BYTES),
+            (over_frame.into_bytes(), TAIL_BYTES),
+            (exact_body.into_bytes(), 0),
+            (normal_body.into_bytes(), 0),
+        ];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut server: JoinSet<Vec<(usize, bool)>> = JoinSet::new();
+        server.spawn(async move {
+            let (mut outcomes, tail_chunk) =
+                (Vec::with_capacity(plans.len()), vec![b'z'; 64 * 1024]);
+            for (prefix, tail_total) in plans {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                read_http_request(&mut sock).await.expect("read req");
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    prefix.len() + tail_total
+                );
+                let (mut tail_written, mut stopped_early) = (0usize, false);
+                if sock.write_all(head.as_bytes()).await.is_err()
+                    || sock.write_all(&prefix).await.is_err()
+                    || sock.flush().await.is_err()
+                {
+                    stopped_early = true;
+                } else {
+                    while tail_written < tail_total {
+                        if sock.write_all(&tail_chunk).await.is_err() {
+                            stopped_early = true;
+                            break;
+                        }
+                        tail_written += tail_chunk.len();
+                    }
+                }
+                let _ = sock.shutdown().await;
+                outcomes.push((tail_written, stopped_early));
+            }
+            outcomes
+        });
+
+        let client = http_client_builder()
+            .no_proxy()
+            .pool_max_idle_per_host(4)
+            .build()
+            .expect("client");
+        let url = format!("http://{addr}/v1/chat/completions");
+        let run_row = |row_index: usize| {
+            run_one(Job {
+                client: client.clone(),
+                url: url.clone(),
+                model: "mock-model".to_string(),
+                row_index,
+                trace_row: row_index,
+                row: TraceRow {
+                    timestamp: 0,
+                    input_length: 16,
+                    output_length: 4,
+                    hash_ids: vec![1],
+                },
+                body_prompt: "hello".to_string(),
+                max_output: 4,
+                sent_at_ms: 0.0,
+                chat_template_kwargs: None,
+            })
+        };
+
+        let rows = tokio::time::timeout(TEST_TIMEOUT, async {
+            [
+                run_row(0).await,
+                run_row(1).await,
+                run_row(2).await,
+                run_row(3).await,
+            ]
+        })
+        .await
+        .expect("replay requests timed out");
+        fn summary(r: &ReqResult) -> (&str, &str, &str, u32, u32, bool, u32, u32, bool) {
+            (
+                r.status.as_str(),
+                r.request_id.as_str(),
+                r.worker.as_str(),
+                r.prompt_tokens,
+                r.completion_tokens,
+                r.completion_tokens_stated,
+                r.cached_tokens,
+                r.tokens_seen,
+                r.ttft_ms.is_some() && r.itl_mean_ms.is_some(),
+            )
+        }
+        let line_err = format!("stream-error: SSE line exceeded {MAX_SSE_EVENT_BYTES} bytes");
+        let frame_err = format!("stream-error: SSE event exceeded {MAX_SSE_EVENT_BYTES} bytes");
+        let want = [
+            (
+                line_err.as_str(),
+                "chatcmpl-line",
+                "http:mock",
+                20,
+                2,
+                false,
+                4,
+                2,
+                true,
+            ),
+            (
+                frame_err.as_str(),
+                "chatcmpl-frame",
+                "http:mock",
+                24,
+                2,
+                false,
+                8,
+                2,
+                true,
+            ),
+            ("ok", "chatcmpl-exact", "http:mock", 16, 2, true, 4, 2, true),
+            ("ok", "chatcmpl-next", "http:mock", 12, 2, true, 4, 2, true),
+        ];
+        for (got, expected) in rows.iter().zip(want) {
+            assert_eq!(summary(got), expected);
+        }
+        let outcomes = tokio::time::timeout(TEST_TIMEOUT, server.join_next())
+            .await
+            .expect("server timed out")
+            .expect("server outcome")
+            .expect("server task");
+        assert!(
+            outcomes[0].1 && outcomes[0].0 < TAIL_BYTES,
+            "line overflow: {:?}",
+            outcomes[0]
+        );
+        assert!(
+            outcomes[1].1 && outcomes[1].0 < TAIL_BYTES,
+            "frame overflow: {:?}",
+            outcomes[1]
+        );
+        assert_eq!((outcomes[2].1, outcomes[3].1), (false, false));
     }
 
     #[tokio::test]

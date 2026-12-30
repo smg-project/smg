@@ -23,7 +23,7 @@ fn shadowed(c: &mut Criterion, preset: &str, group: &str, facts: RequestFacts<'_
     document
         .profiles
         .insert(next.into(), document.profiles[preset].clone());
-    document.bindings[0].shadow = Some(ShadowSpec::Profile(next.into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile(next.into()));
     let engine = document.validate().expect("a binding with a shadow");
     let mut group = c.benchmark_group(format!("policy_shadow/{group}"));
     for n in [8, 64, 512] {

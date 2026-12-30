@@ -9,7 +9,7 @@ Read [How a decision works](how-a-decision-works.md) first, and [the policy spec
 
 | Way | Does it serve requests? | What you learn | Where it runs |
 |---|---|---|---|
-| A shadow | No: it is only counted. | How often the new profile would pick what the live one picked. | The gateway, and the controller. |
+| A compare profile | No: it is only counted. | How often the new profile would pick what the live one picked. | The gateway, and the controller. |
 | A canary | Yes, a share of them. | How the new profile does on real traffic. | The gateway, and the controller. |
 | An audit | No: it is only counted. | How a whole new spec's profiles agree with the running ones. | Only with a controller. |
 | A dry run | No. | Whether the spec would be accepted. | At the controller with [`DRY_RUN`](#check-and-apply-a-spec-at-the-controller), or in the gateway alone with [`--check-policy-spec`](#in-the-gateway-alone). |
@@ -17,9 +17,10 @@ Read [How a decision works](how-a-decision-works.md) first, and [the policy spec
 The *controller* is the standalone Grand Central service that gateways ask in remote mode.
 A request can also name its own profile, under `override: allowed`; [the policy spec's page](policy-spec.md#a-request-that-names-its-profile) shows how.
 
-## A shadow
+## A compare profile
 
-A shadow is a second profile that decides requests alongside the live one, and whose decision is only counted:
+A compare profile is a second profile that decides requests alongside the live one.
+Its decision is only counted, to compare the two:
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -35,41 +36,41 @@ profiles:
 bindings:
   - match: { model: "*" }
     profile: current
-    shadow: next
+    compare: next
 ```
 
 - Only the live profile's decision serves the request.
-- The shadow sees the same workers, the same load figures and the same session pins as the live decision.
+- The compare profile sees the same workers, the same load figures and the same session pins as the live decision.
   A *session pin* records the worker of a session, and a later request of the session follows it where it can.
 - It sends no request, and no [stage](how-a-decision-works.md#terms-on-this-page) learns of its pick.
-- Name as a shadow a profile that no binding uses for live decisions.
-  A spec whose shadow is a live profile is refused at the shadow's own path, such as `bindings[N].shadow`.
+- `compare` takes a profile that no binding uses for live decisions.
+  A spec that names a live profile there is refused at that path, such as `bindings[N].compare`.
 - A binding with a `pd-pair` or `epd` [plan](how-a-decision-works.md#4-the-plan-says-how-many-workers-to-pick) picks a prefill worker and a decode worker.
-  There `shadow` is a map that names a profile for `prefill`, for `decode` or for both.
-- Where the live profile and the shadow name the same [plugin](policy-spec.md#plugins), they share its circuit breaker.
-  So the shadow's failures count on that breaker, and an open breaker bypasses the live profile's stage too.
+  There `compare` is a map that names a profile for `prefill`, for `decode` or for both.
+- Where the live profile and the compare profile name the same [plugin](policy-spec.md#plugins), they share its circuit breaker.
+  So the compare profile's failures count on that breaker, and an open breaker bypasses the live profile's stage too.
   Neither the gateway nor the controller loads a plugin yet.
 
-A shadow has a cost: each request waits for one more decision for every shadow that runs for it.
-A spec with no shadow decides as before.
+A compare profile has a cost: each request waits for one more decision for every one that runs for it.
+A spec with no compare profile decides as before.
 
 Under a standalone service, the asking gateway gives each request a time budget for its decision.
-A request with less than 1 ms of it left when its decision starts skips the shadow, and that is counted as `skipped`.
+A request with less than 1 ms of it left when its decision starts skips the compare profile, and that is counted as `skipped`.
 The 1 ms check does not count the time that the live decision takes.
 A gateway that decides in its own process sets no such budget.
 
-### What a shadow counts
+### What a compare profile counts
 
-A shadow's decisions are counted under four kinds:
+A compare profile's decisions are counted under four kinds:
 
 | Kind | Meaning |
 |---|---|
 | `agreed` | Both picked the same first worker, or both ended in the same outcome without a pick. |
 | `other-target` | Both picked, and the first workers differ. |
 | `other-outcome` | The two ended in different [outcomes](how-a-decision-works.md#the-three-outcomes): a pick, a refusal or a hold. |
-| `skipped` | The shadow was due, and did not run. |
+| `skipped` | The compare profile was due, and did not run. |
 
-The gateway shows the counts on its metrics endpoint, as `smg_policy_shadow_decisions_total{binding,side,kind}`.
+The gateway shows the counts on its metrics endpoint, as `smg_policy_compare_decisions_total{binding,side,kind}`.
 The controller shows them on its own metrics endpoint, under the same name.
 
 `binding` is the binding's number in the spec, counted from 0.
@@ -78,29 +79,29 @@ Every binding from the sixteenth on counts under `binding="15"`.
 A fourth value of `side`, `decode-again`, counts a pair's decode worker that is chosen again after its prefill, under `plans.pd-pair.decode: after-prefill`.
 The example above counts under `binding="0"` and `side="single"`.
 
-### When a shadow is skipped
+### When a compare profile is skipped
 
-A shadow decides on the data that the live decision gathered.
+A compare profile decides on the data that the live decision gathered.
 That data says which workers hold the prompt in their cache only as the live profile reads it.
-A shadow that would need other cache data is skipped, and counted as `skipped`:
+A compare profile that would need other cache data is skipped, and counted as `skipped`:
 
 - The `cache_aware` [preset](presets.md) needs a list of workers that hold the prompt.
-  As a shadow behind `least_load` or `random`, it is skipped because neither live profile gets that list.
+  As a compare profile behind `least_load` or `random`, it is skipped because neither live profile gets that list.
 - The same applies where both read the cache, but the two would be given different cache data.
   For example, one gets every worker that holds the prompt and the other only as many as its `best` picker's `sample`, or both get samples of different sizes.
-- A shadow profile that reads nothing of the cache chooses among all the workers, as it would live.
+- A compare profile that reads nothing of the cache chooses among all the workers, as it would live.
 
 A `sample` does not always limit what a profile gets.
 For example, it does not where the profile's `prefix-affinity` sets a `temperature` or a `decay` above zero, or an `accounting_ttl_ms` above zero under `source: merged`.
 [`prefix-affinity`](stages.md#prefix-affinity) and [`best` with a sample](stages.md#best-with-a-sample) say when it does.
 
 These are three of the cases, for a binding that picks one worker.
-[A shadow profile](policy-spec.md#a-shadow-profile) has every case, and the rules of a pair's side.
+[A compare profile](policy-spec.md#a-compare-profile) has every case, and the rules of a pair's side.
 
 ## A canary
 
 A canary is a second profile that decides a share of the binding's requests for real.
-With the two profiles of the shadow example above:
+With the two profiles of the example above:
 
 ```yaml
 apiVersion: smg.policy/v1
@@ -173,15 +174,15 @@ So does each side of a pair that a canary profile picked.
 In a gateway under a controller, a request that the controller placed counts under `policy="controller"`, and so does each side of a pair, whichever profile decided.
 An encode worker counts in both under the policy that the gateway's settings give the encode side: [The selection's policy label](metrics.md#the-selections-policy-label) has every case.
 
-### A canary and a shadow together
+### A canary and a compare profile together
 
-A binding can name both, and the shadow is due only for the requests that the canary does not decide.
-With `percent: 5`, the shadow sees requests from about 95 in a hundred routing keys and about 95 in a hundred requests without a key.
-An override that selects another profile bypasses the draw, so the shadow is due for that request too.
-A shadow that is due can still be [skipped](#when-a-shadow-is-skipped), and it then counts as `skipped`.
+A binding can name both, and the compare profile is due only for the requests that the canary does not decide.
+With `percent: 5`, the compare profile sees requests from about 95 in a hundred routing keys and about 95 in a hundred requests without a key.
+An override that selects another profile bypasses the draw, so the compare profile is due for that request too.
+A compare profile that is due can still be [skipped](#when-a-compare-profile-is-skipped), and it then counts as `skipped`.
 
-To compare the canary's stages on the requests it does not serve, name a copy of its profile as the shadow.
-With a shadow on the binding, `percent` must stay under 100, or the spec is refused at `bindings[N].canary.percent`.
+To compare the canary's stages on the requests it does not serve, name a copy of its profile as the compare profile.
+With a compare profile on the binding, `percent` must stay under 100, or the spec is refused at `bindings[N].canary.percent`.
 
 ### What a canary may read
 
@@ -189,13 +190,13 @@ If both profiles read which workers hold the prompt, they must read the same cac
 On a `single` binding, the canary can also get its own list of those workers when the live profile reads none.
 Here is what the validator accepts for two [presets](presets.md) on one binding that matches every model.
 
-| Live profile | Canary profile | No shadow | With a `round_robin` shadow |
+| Live profile | Canary profile | No compare profile | With a `round_robin` compare profile |
 |---|---|---|---|
 | `cache_aware` | `least_load` | Yes | Yes |
 | `least_load` | `cache_aware` | Yes | No |
 
 The `cache_aware` canary behind `least_load` needs its own list.
-The validator refuses that combination with any shadow on the binding or in a spec that [matches on a fact of the request](policy-spec.md#what-a-match-on-the-request-changes).
+The validator refuses that combination with any compare profile on the binding or in a spec that [matches on a fact of the request](policy-spec.md#what-a-match-on-the-request-changes).
 
 Under a `pd-pair` or `epd` plan, a canary names a profile for `prefill`, for `decode` or for both, as in `canary: { profile: { prefill: next-p, decode: next-d }, percent: 5 }`.
 Under `epd`, it can also name a profile for `encode`, which picks the encode worker for each item of a request that the canary decides.
@@ -210,7 +211,7 @@ After a restart or a change of leader, the controller chooses no decode again fo
 ## An audit
 
 The controller no longer serves `APPLY_MODE_AUDIT`: calling `ApplyPolicySpec` with `AUDIT` returns `UNIMPLEMENTED`.
-Use an explicit [shadow profile](policy-spec.md#a-shadow-profile) in `--spec-file` instead to compare a candidate profile against live decisions.
+Use an explicit [compare profile](policy-spec.md#a-compare-profile) in `--spec-file` instead to compare a candidate profile against live decisions.
 
 [An audit](guarantees.md#an-audit) keeps the wire compatibility note.
 
@@ -279,7 +280,7 @@ The gateway also checks the file every 30 seconds in case the file system sends 
 If the gateway refuses an edit, it logs a warning and keeps the running spec.
 [Some settings require a restart](run-in-the-gateway.md#edit-the-file-while-the-gateway-runs) even if the file passes the startup checks.
 
-1. Add a shadow or a canary to a copy of the file.
+1. Add a compare profile or a canary to a copy of the file.
 2. Add `--check-policy-spec` to the gateway's [usual start command](run-in-the-gateway.md#check-the-file-before-a-start), point `--policy-spec` at the copy and run the command.
    This checks the copy as a start would and exits without starting the gateway.
 3. If the check passes and the change needs no restart, replace the live file with the checked copy.

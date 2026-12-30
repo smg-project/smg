@@ -17,7 +17,7 @@ use std::{
 
 use smg::{
     mesh::{
-        adapters::tree_sync::{PeerList, RepairEntry, TreeRepairPage},
+        adapters::tree_sync::{AgedRepairEntry, PeerList, TreeRepairPage},
         TreeDelta, TreeSyncAdapter,
     },
     policies::{TreeHandle, TreeKind},
@@ -76,7 +76,7 @@ impl TreeHandle for NoTree {
         &self,
         _model_id: &str,
         _tree_kind: TreeKind,
-    ) -> Option<Box<dyn Iterator<Item = RepairEntry> + Send>> {
+    ) -> Option<Box<dyn Iterator<Item = AgedRepairEntry> + Send>> {
         None
     }
 

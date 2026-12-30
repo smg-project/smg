@@ -119,7 +119,7 @@ A supplied spec's record carries none.
   Any other miss takes nothing back.
 
 - The engine catches a stage's panic in a decision and counts it (`DecisionEngine::faults`).
-  A panic in the live decision answers `DecisionRefused::Faulted`, and a shadow's costs its request nothing.
+  A panic in the live decision answers `DecisionRefused::Faulted`, and one in a compare profile costs its request nothing.
 
 - It also catches a stage's panic at a lease's word or at a change of membership, and counts it apart (`InProcess::unheard`).
   The request, the registration or the removal goes on.
@@ -991,7 +991,7 @@ The lists below take the rows in that order.
 
 [Store API](../src/store/mod.rs) · [Sent-prefix predictor](../src/tracking/prefix_predictor.rs)
 
-## Keys and shadows: a host's calls
+## Keys and compare profiles: a host's calls
 
 These calls belong to a host's own code, not to a spec.
 
@@ -1040,20 +1040,20 @@ These calls belong to a host's own code, not to a spec.
 - A gRPC plugin's frame carries zero in that field under every exposure.
   A WebAssembly guest's request record has no such field.
 
-**Shadows.**
+**Compare profiles.**
 
-- A host reads every shadow count in one call, `InProcess::shadow_counts`.
+- A host reads every compare count in one call, `InProcess::shadow_counts`.
   The fault count is `DecisionEngine::faults`.
 
-- A host that drives the engine itself runs a single binding's shadow through `Engine::shadow`.
+- A host that drives the engine itself runs a single binding's compare profile through `Engine::shadow`.
 
 - It makes the request's live decision through `Engine::decide_keeping`, and calls `Engine::shadow` with that decision's scratch.
 
-- Under a sessions rule the shadow then starts from the session pins that decision read, whether or not the decision is committed first.
+- Under a sessions rule the compare profile then starts from the session pins that decision read, whether or not the decision is committed first.
 
 - With a scratch that holds no reading of that decision, it reads the pins as they stand.
 
-- A host that shadows a request decides it through `Engine::decide_keeping`, each time it decides it.
+- A host that asks a request's compare profile decides the request through `Engine::decide_keeping`, each time it decides it.
   A debug build can stop on a mix of the two entries on one request.
 
 **A request that names its profile.**
@@ -1120,6 +1120,62 @@ These calls belong to a host's own code, not to a spec.
   A placement labels each side by the profile that ran it, in `Placement::profile` and `Placement::decode_profile`.
 
 - [The policy spec](policy-spec.md#a-canary-profile) has the rules.
+
+**Copies of a request.**
+
+- A host says that it sends the copies of a [`shadow`](policy-spec.md#a-shadow) where it validates a spec: its catalog adds `StageRegistry::sending_copies()`.
+  Over any other catalog the validator refuses the field.
+
+- The host runs a second engine under `PolicySpec::for_copies`, over the same worker data.
+  That document holds only the bindings with a `shadow`, so it can pick no live worker.
+  Validate it as the call returns it: read back from text, it no longer says that it is for copies.
+
+- The document holds only the profiles and sessions rules that its bindings name, and the plugins of those profiles.
+  Where a new spec gives an equal one (`PolicySpec::digest`), the second engine needs no change.
+
+- At a request's first send it asks the live engine: `InProcess::copied_under`, with the `PlaceRequest` that placed the request.
+  The answer is the place of the binding whose `shadow` gets a copy, or `None`.
+  A request over a pair's lists and a retry get none.
+
+- The second engine places the copy with `InProcess::place`, and the host sends it.
+  The host keeps the live request from waiting for the copy, bounds the copies in flight, and counts the ones it drops.
+
+- The engine reads no body, so the host judges what must not be sent twice.
+  A body can hold a credential for another service, or have a second server call one again.
+
+- A new spec can move a worker from one side to the other, so the host changes both engines with no copy on its way:
+
+  1. Start no more copies, and let those in flight end.
+  2. Hand each engine its own document of the new spec, and join the workers to their peer groups again.
+  3. Start copies again once the live requests placed under the old spec have ended.
+
+- Where `for_copies` answers `None`, the new spec has no `shadow`.
+  The host then stops after the first step, updates the live engine and asks the second one nothing.
+
+**A peer to read a prefix from.**
+
+- A host says that it names peers where it validates a spec: its catalog is `StageRegistry::builtin().naming_peers()`.
+  Over any other catalog the validator refuses `peer_reads`.
+
+- The host asks `InProcess::peer_source` as it sends a request to its worker, once for each prompt it sends.
+  The call moves no request, and no placing call makes it.
+
+- It takes the worker that computes the prompt, which is a pair's prefill, the model that the request names, the prompt's token ids and `HashSeeds`.
+  It also takes a lookup of a worker by its address, which the host's registry answers by key.
+
+- The answer is a holder's peer endpoint, and how many tokens of the prompt that holder has past the worker's own share.
+
+- The engine finds the holders in the host's index of cache events (`CacheIndex`), among the workers of one group.
+  The host keeps a `PeerGroups` beside that index, and `CacheIndex::peers` hands it out: with the trait's default, no peer is named.
+
+- The host indexes the cache events of each worker that `AppliedSpec::peer_groups` answers a group for.
+
+- It joins the worker to those groups as it numbers it (`PeerGroups::join`).
+  It joins it again when the worker's status or its labels change, and after an edit of the spec.
+  It takes the worker out as it takes its number back (`PeerGroups::leave`).
+
+- Under a spec with a [`shadow`](policy-spec.md#a-shadow), a join also keeps which side the worker is on.
+  After an edit of the `shadow`s, and where another `Worker` takes the address, it reads from nobody and nobody reads from it until it joins again.
 
 **A session id the engine issues.**
 

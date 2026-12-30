@@ -194,7 +194,13 @@ pub(crate) async fn relay_response(
     let answer = match serde_json::from_slice::<HashMap<String, &RawValue>>(&body) {
         Ok(answer) => answer,
         Err(e) => {
-            error!(model = %model_id, error = %e, "Failed to parse response");
+            error!(
+                model = %model_id,
+                body_bytes = body.len(),
+                json_error_class = ?e.classify(),
+                "Failed to parse response"
+            );
+            debug!(model = %model_id, error = %e, "Deserialization error text");
             record_failure_metrics(
                 model_id,
                 start_time,
@@ -247,30 +253,32 @@ pub(crate) async fn handle_error_response(
     start_time: Instant,
 ) -> Response {
     let status = response.status();
+    let headers = response.headers().clone();
 
     let body = match read_response_body_limited(response, MAX_ERROR_RESPONSE_SIZE).await {
-        ReadBodyResult::Ok(b) if b.is_empty() => format!("Backend returned error: {status}"),
-        ReadBodyResult::Ok(b) => b,
+        ReadBodyResult::Ok(b) => {
+            error::warn_upstream_error(model_id, status, &headers, &b);
+            if b.is_empty() {
+                format!("Backend returned error: {status}")
+            } else {
+                b
+            }
+        }
         ReadBodyResult::TooLarge => {
             warn!(
                 model = %model_id,
+                status = %status,
+                upstream_request_id = error::upstream_request_id(&headers),
                 max_size = %MAX_ERROR_RESPONSE_SIZE,
                 "Error response body too large"
             );
             format!("Backend returned error: {status} (response too large)")
         }
         ReadBodyResult::Error(e) => {
-            warn!(model = %model_id, error = %e, "Failed to read error response body");
+            warn!(model = %model_id, status = %status, upstream_request_id = error::upstream_request_id(&headers), error = %e, "Failed to read error response body");
             format!("Backend returned error: {status}")
         }
     };
-    // Log the preview before sanitizing the reply. Provider account IDs belong to the operator.
-    warn!(
-        model = %model_id,
-        status = %status,
-        body_preview = %body.chars().take(200).collect::<String>(),
-        "Backend error"
-    );
     let body = error::sanitize_error_body(&body);
 
     record_failure_metrics(

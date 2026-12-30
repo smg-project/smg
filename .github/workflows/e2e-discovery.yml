@@ -66,8 +66,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # No Rust cache: this workflow builds the dev profile without vendored
+      # OpenSSL, so sharing setup-rust's default rust-cache key would restore
+      # build-wheel's incompatible ci-profile entry on PRs and race it on main.
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
+        with:
+          cache: 'false'
 
       - name: Build smg and mock-worker
         run: |

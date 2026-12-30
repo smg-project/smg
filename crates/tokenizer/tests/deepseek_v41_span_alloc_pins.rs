@@ -4,10 +4,13 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use common::counting_alloc::{calls, Counting};
-use llm_tokenizer::{chat_template::ChatTemplateParams, traits::Tokenizer, HuggingFaceTokenizer};
+use llm_tokenizer::{
+    chat_template::ChatTemplateParams, encoders::deepseek_v41, traits::Tokenizer,
+    HuggingFaceTokenizer,
+};
 use serde_json::json;
 
 #[global_allocator]
@@ -100,6 +103,90 @@ fn deepseek_v41_chat_direct_spans_and_prefix_take_two_allocations() {
             wo_calls, 2,
             "borrowed V4.1 wo_eos continuation allocated {wo_calls} (expected 2 without cloning messages)"
         );
+
+        let thinking_default = || ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(true),
+            ..ChatTemplateParams::default()
+        };
+        let _ = tok
+            .apply_chat_template_with_encoding(&msgs, thinking_default(), None)
+            .expect("warm thinking default");
+        let (th_out, th_calls) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding(&msgs, thinking_default(), None)
+                .expect("thinking default")
+        });
+        assert!(th_out.text.contains("Reasoning Effort: 75 "));
+        assert_eq!(
+            th_calls, 2,
+            "1-turn V4.1 thinking default allocated {th_calls} (expected 2 without effort String)"
+        );
+
+        let mut low_kwargs = HashMap::new();
+        low_kwargs.insert("reasoning_effort".to_string(), json!("low"));
+        let thinking_low = || ChatTemplateParams {
+            add_generation_prompt: true,
+            thinking: Some(true),
+            template_kwargs: Some(&low_kwargs),
+            ..ChatTemplateParams::default()
+        };
+        let (low_out, low_calls) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding(&msgs, thinking_low(), None)
+                .expect("thinking low")
+        });
+        assert!(low_out.text.contains("Reasoning Effort: 50 "));
+        assert_eq!(
+            low_calls, 2,
+            "1-turn V4.1 thinking low allocated {low_calls} (expected 2)"
+        );
+
+        for effort in [
+            deepseek_v41::ReasoningEffort::High,
+            deepseek_v41::ReasoningEffort::Budget(42),
+            deepseek_v41::ReasoningEffort::Budget(255),
+        ] {
+            let ep = deepseek_v41::EncodeParams {
+                reasoning_effort: Some(effort),
+                ..Default::default()
+            };
+            let _ = deepseek_v41::encode_messages(&msgs, deepseek_v41::ThinkingMode::Thinking, &ep)
+                .expect("warm thinking encode_messages");
+            let (out, enc_calls) = allocations_during(|| {
+                deepseek_v41::encode_messages(&msgs, deepseek_v41::ThinkingMode::Thinking, &ep)
+                    .expect("thinking encode_messages")
+            });
+            assert!(out.contains("Reasoning Effort: "));
+            assert_eq!(
+                enc_calls, 6,
+                "thinking encode_messages effort={effort:?} allocated {enc_calls} (expected 6)"
+            );
+        }
+
+        let make_array_conv = |turns: usize| -> Vec<serde_json::Value> {
+            let mut v = Vec::with_capacity(turns);
+            for i in 0..turns {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                v.push(json!({
+                    "role": role,
+                    "content": [{"type": "text", "text": format!("turn-{i}-payload")}]
+                }));
+            }
+            v
+        };
+        let warm_arr = make_array_conv(20);
+        let _ = tok
+            .apply_chat_template_with_encoding_owned(warm_arr, thinking_default(), None)
+            .expect("warm 20-turn text array");
+        let owned_arr = make_array_conv(20);
+        let (arr_out, arr_calls) = allocations_during(|| {
+            tok.apply_chat_template_with_encoding_owned(owned_arr, thinking_default(), None)
+                .expect("owned 20-turn text array")
+        });
+        assert!(arr_out.text.contains("turn-19-payload"));
+        assert_eq!(
+            arr_calls, 2,
+            "owned 20-turn V4.1 thinking text-array render allocated {arr_calls} (expected 2)"
+        );
     })
     .join()
     .expect("v41 pin thread");
@@ -107,8 +194,6 @@ fn deepseek_v41_chat_direct_spans_and_prefix_take_two_allocations() {
 
 #[test]
 fn deepseek_v41_image_fallback_clones_json_schema_once() {
-    use std::collections::HashMap;
-
     use serde_json::{Map, Value};
 
     let (_dir, tok) = load_v41_tokenizer();
@@ -202,8 +287,6 @@ fn deepseek_v41_image_fallback_clones_json_schema_once() {
 
 #[test]
 fn deepseek_v41_marked_road_tool_calls_reuse_scratch() {
-    use llm_tokenizer::encoders::deepseek_v41;
-
     let (_dir, tok) = load_v41_tokenizer();
     std::thread::spawn(move || {
         let plain_msgs = vec![
@@ -285,7 +368,7 @@ fn deepseek_v41_marked_road_tool_calls_reuse_scratch() {
             "warm encode_messages with tool_calls must write into marked_buf()"
         );
         assert_eq!(
-            small_img_calls, 124,
+            small_img_calls, 123,
             "warm image fallback with tool_calls must write into marked_buf()"
         );
         assert_eq!(

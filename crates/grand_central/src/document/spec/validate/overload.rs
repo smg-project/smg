@@ -14,7 +14,7 @@ use crate::{
 };
 #[cfg(feature = "in-process")]
 use crate::{
-    document::{Build, NamedBuilds},
+    document::{spec::FilterStage, Build, NamedBuilds},
     stages::filters::HasCapacity,
 };
 
@@ -50,9 +50,13 @@ fn has_overload_veto(profile: &ProfileSpec) -> bool {
 
 #[cfg(feature = "in-process")]
 fn needs_load_limit(profile: &ProfileSpec, steers: bool, sheds: bool) -> bool {
-    let capacity = |filter: &FilterSpec| filter.name() == HasCapacity.name();
+    let bare_capacity = |filter: &FilterSpec| match filter {
+        FilterSpec::Name(name) => name == HasCapacity.name(),
+        FilterSpec::Params(FilterStage::HasCapacity(p)) => p.limits.is_empty(),
+        _ => false,
+    };
     ((steers || sheds) && has_overload_veto(profile))
-        || (sheds && profile.filter.iter().any(capacity))
+        || (sheds && profile.filter.iter().any(bare_capacity))
 }
 
 impl PolicySpec {
@@ -110,7 +114,7 @@ impl PolicySpec {
                 }
                 let profile = binding.profile.as_ref().and_then(|names| names.of(role));
                 let canary = binding.canary.as_ref().and_then(|c| c.profile.of(role));
-                let replacement = match &binding.shadow {
+                let replacement = match &binding.compare {
                     Some(ShadowSpec::Profile(name)) => Some(name.as_str()),
                     Some(ShadowSpec::Sides(sides)) => sides.get(role).map(String::as_str),
                     None => None,
@@ -205,7 +209,7 @@ impl PolicySpec {
                 }
                 built.is_ok()
             })?;
-            let shadow = match &binding.shadow {
+            let shadow = match &binding.compare {
                 None => live,
                 Some(_) if binding.profile_override == Override::Locked => {
                     let mut promoted = binding.clone();
@@ -264,7 +268,7 @@ impl PolicySpec {
             promote(&mut promoted.bindings[at], false);
         } else {
             for binding in &mut promoted.bindings {
-                if binding.shadow.as_ref().is_some_and(is_audit) {
+                if binding.compare.as_ref().is_some_and(is_audit) {
                     promote(binding, true);
                 }
             }
@@ -392,7 +396,7 @@ fn promote(binding: &mut BindingSpec, restore_names: bool) {
         }
         name
     };
-    match (binding.shadow.take(), &mut binding.profile) {
+    match (binding.compare.take(), &mut binding.profile) {
         (Some(ShadowSpec::Profile(name)), own) => *own = Some(ProfileNames::One(original(name))),
         (Some(ShadowSpec::Sides(shadows)), Some(ProfileNames::Sides(sides))) => {
             for (side, name) in shadows {
@@ -411,7 +415,7 @@ fn is_audit(shadow: &ShadowSpec) -> bool {
 }
 
 fn shadows(binding: &BindingSpec, name: &str) -> bool {
-    match &binding.shadow {
+    match &binding.compare {
         Some(ShadowSpec::Profile(shadow)) => shadow == name,
         Some(ShadowSpec::Sides(sides)) => sides.values().any(|shadow| shadow == name),
         None => false,

@@ -1,5 +1,5 @@
-# The live profiles filter out overloaded workers on each side; per-side shadows read no load and take both workers in turn.
-# The setup binding rotates over both sides with no filter and no shadow, so
+# The live profiles filter out overloaded workers on each side; per-side compare profiles read no load and take both workers in turn.
+# The setup binding rotates over both sides with no filter and no compare profile, so
 # each worker takes one setup request and each load limit counts both of its workers.
 apiVersion: smg.policy/v1
 view: { headers: [x-setup] }
@@ -32,4 +32,4 @@ bindings:
     plan: pd-pair
     profile: { prefill: live_p, decode: live_d }
     admission: worker_load
-    shadow: { prefill: shadow_p, decode: shadow_d }
+    compare: { prefill: shadow_p, decode: shadow_d }

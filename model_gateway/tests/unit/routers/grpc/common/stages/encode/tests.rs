@@ -346,7 +346,7 @@ async fn a_failed_encode_send_names_its_worker_masked() {
         ) -> std::result::Result<tonic::Response<tokenspeed_encoder::EncodeResponse>, tonic::Status>
         {
             if self.fails {
-                return Err(tonic::Status::internal("the encoder failed"));
+                return Err(tonic::Status::internal("bad value: my private prompt"));
             }
             Ok(tonic::Response::new(tokenspeed_encoder::EncodeResponse {
                 accepted: false,
@@ -409,8 +409,13 @@ async fn a_failed_encode_send_names_its_worker_masked() {
     }
     let unmasked: Vec<_> = failures
         .iter()
-        .filter(|(_, port, text)| {
-            text.contains("s3cret") || !text.contains(&format!("http://***@127.0.0.1:{port}"))
+        .filter(|(_, port, failure)| {
+            let logged = failure.logged();
+            logged.contains("my private prompt")
+                || [failure.to_string(), logged].iter().any(|text| {
+                    text.contains("s3cret")
+                        || !text.contains(&format!("http://***@127.0.0.1:{port}"))
+                })
         })
         .collect();
     assert!(
@@ -457,7 +462,8 @@ async fn an_encode_call_sends_the_workers_api_key() {
     let refusal = grpc_encode_item()
         .dispatch(&ambiguous, EncodeTarget::Grpc, 42, CountAtSend::default())
         .await
-        .expect_err("the key needs an explicit grpc:// URL");
+        .expect_err("the key needs an explicit grpc:// URL")
+        .to_string();
     assert!(refusal.contains("explicit grpc:// URL"), "{refusal}");
     assert_eq!(encoder.key_refusals(), 0);
     let message = credential_refusal(tonic::Code::Unauthenticated).expect("redacted refusal");
@@ -496,7 +502,7 @@ async fn an_encode_call_sends_the_workers_api_key() {
             assert_eq!(encoder.key_refusals(), before);
         } else {
             assert_eq!(encoder.key_refusals(), before + 1);
-            let error = sent.expect_err("the encoder refused the call");
+            let error = sent.expect_err("the encoder refused the call").to_string();
             assert_eq!(error, format!("encode RPC to {url} failed: {message}"));
         }
     }
@@ -545,7 +551,10 @@ async fn a_queued_encode_rechecks_its_own_pool_before_sending() {
         if revoke {
             assert!(futures::poll!(&mut send).is_pending());
             registry.replace(HashMap::new());
-            let error = send.await.expect_err("the queued encode was sent");
+            let error = send
+                .await
+                .expect_err("the queued encode was sent")
+                .to_string();
             assert!(error.contains(STALE_POOL_TLS_POLICY), "{error}");
         } else {
             send.await.expect("this pool allows plaintext");
@@ -579,7 +588,8 @@ async fn an_encode_call_is_not_sent_once_the_pool_revokes_plaintext() {
     let sent = grpc_encode_item()
         .dispatch(&worker, EncodeTarget::Grpc, 42, CountAtSend::default())
         .await;
-    assert_eq!(sent, Err(STALE_POOL_TLS_POLICY.to_string()));
+    let refused = sent.map_err(|failure| failure.to_string());
+    assert_eq!(refused, Err(STALE_POOL_TLS_POLICY.to_string()));
     engine.abort();
 }
 
@@ -1159,6 +1169,53 @@ mod prepared_input_plan {
     }
 
     #[test]
+    fn prepared_job_negotiates_compact_layout_only_when_both_prefill_and_decode_support_it() {
+        use prost::Message;
+        use smg_grpc_client::sglang_managed::{proto as epd, LAYOUT, LAYOUT_COMPACT};
+
+        for (p_compact, d_compact, expected_layout) in [
+            (false, false, LAYOUT),
+            (true, false, LAYOUT),
+            (false, true, LAYOUT),
+            (true, true, LAYOUT_COMPACT),
+        ] {
+            let registry = WorkerRegistry::new();
+            let ready = |role: &str, compact: bool| {
+                let worker = worker_with_contract(role, RuntimeType::Sglang, |cap| {
+                    cap.receive_endpoint = "10.0.0.9:5000".into();
+                    if compact {
+                        cap.supported_layouts = vec![LAYOUT.into(), LAYOUT_COMPACT.into()];
+                    }
+                });
+                let id = registry.register(Arc::clone(&worker)).unwrap();
+                registry.transition_status(&id, WorkerStatus::Ready);
+                worker
+            };
+            let enc = ready("encoder", false);
+            let workers = WorkerSelection::Disaggregated {
+                encode_assignments: Some(vec![EncodeWorkerAssignment {
+                    item_index: 0,
+                    worker: enc,
+                }]),
+                prefill: ready("prefill", p_compact),
+                decode: ready("decode", d_compact).into(),
+                runtime_type: RuntimeType::Sglang,
+            };
+
+            let mut request = base_gen_request();
+            prepared_over(&[(IMAGE, "https://example.test/img.png", None)])
+                .job(&mut request, &workers)
+                .expect("mixed and matched compact layouts must both negotiate cleanly");
+            let control = epd::PrefillStart::decode(request.prepared_control.as_slice()).unwrap();
+            assert_eq!(
+                control.binding.unwrap().layout_contract,
+                expected_layout,
+                "p_compact={p_compact}, d_compact={d_compact}"
+            );
+        }
+    }
+
+    #[test]
     fn build_writes_the_control_and_the_encode_parts_to_the_byte() {
         const A: &str = "https://example.test/a.png";
         const C: &str = "https://example.test/c.png";
@@ -1211,7 +1268,7 @@ mod prepared_input_plan {
             deadline: tokio::time::Instant::now() + Duration::from_secs(1),
         };
         assert_eq!(
-            job.dispatch(CountAtSend::default())
+            job.dispatch(CountAtSend::default(), Charges::default())
                 .await
                 .unwrap_err()
                 .to_string(),
@@ -1665,7 +1722,7 @@ mod prepared_input_plan {
         prepared_over(&[(IMAGE, "https://example.test/single.png", None)])
             .job(&mut base_gen_request(), &selection_for(&[&enc_a]))
             .expect("single-encoder job")
-            .dispatch(CountAtSend::default())
+            .dispatch(CountAtSend::default(), Charges::default())
             .await
             .expect("single-encoder dispatch succeeds");
 
@@ -1681,6 +1738,22 @@ mod prepared_input_plan {
             "unselected enc_b must stay zero:\n{after_single}"
         );
 
+        let stale_window = Duration::from_millis(25);
+        let rt_a = enc_a.runtime_state().expect("enc_a runtime state");
+        rt_a.note_load_record();
+        liveness::on_contact_failed(&enc_a, "primary transport");
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        prepared_over(&[(IMAGE, "https://example.test/sibling-fresh.png", None)])
+            .job(&mut base_gen_request(), &selection_for(&[&enc_a]))
+            .expect("sibling-freshness job")
+            .dispatch(CountAtSend::default(), Charges::default())
+            .await
+            .expect("sibling encode succeeds");
+        assert!(rt_a.latest_contact_age() < stale_window);
+        assert!(rt_a.contact_age() >= stale_window);
+        assert!(rt_a.transport_failure_pending());
+        liveness::on_contact(&enc_a);
+
         // enc_a receives 1 image part + 1 video part (2 RPCs); enc_b receives 1 image part.
         prepared_over(&[
             (IMAGE, "https://example.test/1.png", None),
@@ -1694,7 +1767,7 @@ mod prepared_input_plan {
             &selection_for(&[&enc_a, &enc_b, &enc_a, &enc_b, &enc_a]),
         )
         .expect("sharded multi-encoder job")
-        .dispatch(CountAtSend::default())
+        .dispatch(CountAtSend::default(), Charges::default())
         .await
         .expect("sharded multi-encoder dispatch succeeds");
 
@@ -1707,6 +1780,7 @@ mod prepared_input_plan {
                 EncodeRequest::default(),
                 Duration::from_secs(1),
                 CountAtSend::default(),
+                &Charges::default(),
             )
             .await
             .expect_err("refused encoder send");
@@ -1721,6 +1795,7 @@ mod prepared_input_plan {
             },
             Duration::from_secs(1),
             CountAtSend::default(),
+            &Charges::default(),
         )
         .await
         .expect_err("post-send encoder failure");
@@ -1734,8 +1809,8 @@ mod prepared_input_plan {
 
         assert_eq!(
             worker_requests_total(&rendered, enc_a.url(), MODEL),
-            3,
-            "enc_a must count 1 single-E + 2 sharded RPCs:\n{rendered}"
+            4,
+            "enc_a must count 2 single-E + 2 sharded RPCs:\n{rendered}"
         );
         assert_eq!(
             worker_requests_total(&rendered, enc_b.url(), MODEL),
@@ -1837,18 +1912,23 @@ async fn tokenspeed_grpc_encode_dispatch_counts_sent_rpcs_and_skips_pre_send_ref
         .dispatch(&ranked, EncodeTarget::Grpc, 45, CountAtSend::default())
         .await
         .expect_err("post-send encoder rejection");
-    assert!(declined.contains("did not accept"), "{declined}");
+    assert!(
+        declined.to_string().contains("did not accept"),
+        "{declined}"
+    );
     assert_eq!(
         grpc_encode_item()
             .dispatch(&stale_tls, EncodeTarget::Grpc, 43, CountAtSend::default())
             .await
-            .expect_err("stale TLS refused"),
+            .expect_err("stale TLS refused")
+            .to_string(),
         STALE_POOL_TLS_POLICY
     );
     assert!(grpc_encode_item()
         .dispatch(&bad_dial, EncodeTarget::Grpc, 44, CountAtSend::default())
         .await
         .expect_err("ambiguous http:// key refused")
+        .to_string()
         .contains("explicit grpc:// URL"));
 
     let rendered = handle.render();
@@ -1991,4 +2071,43 @@ async fn tokenspeed_zmq_encode_dispatch_counts_sent_frames_and_skips_refused_sen
         0,
         "unconnected ZMQ encode must stay zero:\n{rendered}"
     );
+}
+
+#[test]
+fn item_digest_uses_blake3_and_separates_modality_url_and_detail() {
+    let image = vllm::MediaRef {
+        modality: common_proto::Modality::Image as i32,
+        url: "data:image/png;base64,AAAA".to_string(),
+        ..Default::default()
+    };
+    let video = vllm::MediaRef {
+        modality: common_proto::Modality::Video as i32,
+        ..image.clone()
+    };
+    let other_url = vllm::MediaRef {
+        url: "data:image/png;base64,AAAB".to_string(),
+        ..image.clone()
+    };
+
+    let auto_none = item_digest(&image, None);
+    let auto_some = item_digest(&image, Some(ImageDetail::Auto));
+    let low = item_digest(&image, Some(ImageDetail::Low));
+    let high = item_digest(&image, Some(ImageDetail::High));
+    let video_auto = item_digest(&video, None);
+    let other_auto = item_digest(&other_url, None);
+
+    let mut expected = blake3::Hasher::new();
+    expected.update(&image.modality.to_le_bytes());
+    expected.update(&(image.url.len() as u64).to_le_bytes());
+    expected.update(image.url.as_bytes());
+    expected.update(&[0]);
+
+    assert_eq!(auto_none.len(), 32);
+    assert_eq!(auto_none, expected.finalize().as_bytes());
+    assert_eq!(auto_none, auto_some);
+    assert_ne!(auto_none, low);
+    assert_ne!(auto_none, high);
+    assert_ne!(low, high);
+    assert_ne!(auto_none, video_auto);
+    assert_ne!(auto_none, other_auto);
 }

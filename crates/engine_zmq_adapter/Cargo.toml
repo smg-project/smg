@@ -1,6 +1,6 @@
 [package]
 name = "engine-zmq-adapter"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 description = "Each engine's own gRPC-proto surface over the same-host ZMQ engine wire"
 license = "Apache-2.0"
@@ -18,6 +18,7 @@ smg-grpc-client.workspace = true
 llm-tokenizer.workspace = true
 openai-protocol.workspace = true
 
+base64 = "0.23"
 bytes.workspace = true
 half.workspace = true
 lru.workspace = true

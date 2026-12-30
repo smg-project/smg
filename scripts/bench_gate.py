@@ -365,7 +365,7 @@ def place_sources(contents: dict[str, bytes | None]) -> dict[str, bytes | None]:
         if data is None:
             if file.exists():
                 file.unlink()
-        else:
+        elif before[path] != data:
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(data)
     return before
@@ -403,7 +403,12 @@ def cmd_build(args: argparse.Namespace) -> int:
     if args.sources_from:
         # The base side carries the pull request's bench sources, so the two binaries differ
         # in the measured code alone; the checkout is its own again before anything else runs.
+        # Placing a Cargo.toml among those sources can make cargo rewrite Cargo.lock, so
+        # Cargo.lock is saved and restored alongside them.
+        lock = Path("Cargo.lock")
+        lock_before = lock.read_bytes() if lock.exists() else None
         before = place_sources(sources_at(sources, args.sources_from))
+        before.setdefault("Cargo.lock", lock_before)
         try:
             built = digests(sources)
             code, messages = run_cargo(cargo)
@@ -417,7 +422,10 @@ def cmd_build(args: argparse.Namespace) -> int:
             )
             print(f"build: {record['reason']}, so the checkout's own are built", file=sys.stderr)
             record["files"] = digests(sources)
-            code, messages = run_cargo(cargo)
+            try:
+                code, messages = run_cargo(cargo)
+            finally:
+                place_sources({"Cargo.lock": lock_before})
     else:
         code, messages = run_cargo(cargo)
         if gates is not None:
@@ -1647,6 +1655,19 @@ def sources_note(sources: dict | None) -> str:
     if sources["base"].get("applied") is False:
         reason = sources["base"].get("reason", "the pull request's were not applied")
         why = f" {reason}, so the base's binary carries its own."
+    else:
+        absent_manifests = [
+            path
+            for path in differing
+            if base.get(path) is None and pr.get(path) is not None and path.endswith("Cargo.toml")
+        ]
+        if absent_manifests:
+            missing = ", ".join(f"`{path}`" for path in absent_manifests)
+            return (
+                f"{named} {listed} {verb} between the two binaries. The base checkout lacks "
+                f"{missing}, so the base binary was built from a legacy package manifest with a "
+                "different dependency graph."
+            )
     return (
         f"{named} {listed} {verb} between the two binaries.{why} A gated row that moves "
         "without a change to what it measures is the binary's inlining of a neighbour: a row "

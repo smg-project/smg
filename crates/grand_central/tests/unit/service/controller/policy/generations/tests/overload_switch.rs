@@ -121,6 +121,29 @@ fn a_controllers_door_takes_an_admission_with_a_scheduler() {
     );
 }
 
+#[test]
+fn a_controllers_door_refuses_peer_reads_whatever_its_catalog_says() {
+    let served = Controller::served_catalog(StageRegistry::builtin().naming_peers());
+    let door = Generations::new(Arc::new(MemoryStore::new()), Arc::new(served));
+    let text = "apiVersion: smg.policy/v1\nindex: {'*': {peer_reads: {}}}\nprofiles: {p: {pick: random}}\n";
+    let refused = yaml(&door, text.to_owned()).expect_err("no answer of its carries a peer");
+    let refused = refused.to_string();
+    assert!(refused.contains("index.*.peer_reads"), "{refused}");
+}
+
+#[test]
+fn a_controllers_door_refuses_a_shadow_whatever_its_catalog_says() {
+    let served = Controller::served_catalog(StageRegistry::builtin().sending_copies());
+    let door = Generations::new(Arc::new(MemoryStore::new()), Arc::new(served));
+    let text = "apiVersion: smg.policy/v1\nview: {labels: [lane=live, lane=trial]}\nprofiles: {p: {pick: random}}\nbindings: [{labels: [lane=live], profile: p, shadow: {labels: [lane=trial]}}]\n";
+    let refused = yaml(&door, text.to_owned()).expect_err("it sends no copy");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("bindings[0].shadow: sending a request's copy"),
+        "{refused}"
+    );
+}
+
 const START: OverloadThresholds = OverloadThresholds {
     waiting_requests: Some(8),
     token_usage: Some(0.8),
@@ -137,7 +160,14 @@ fn stating_under(
     let holder = Objects::new(Arc::new(WorkerRegistry::new())).with_overload_thresholds(START);
     let holder = Arc::new(holder);
     let lag = Lag::new(Duration::ZERO).1;
-    let door = Generations::stating(Arc::clone(&store), stock(), Arc::clone(&holder), fence, lag);
+    let door = Generations::stating(
+        Arc::clone(&store),
+        stock(),
+        Arc::clone(&holder),
+        fence,
+        lag,
+        None,
+    );
     (store, holder, door)
 }
 

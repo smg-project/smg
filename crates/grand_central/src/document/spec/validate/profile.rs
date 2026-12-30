@@ -1,6 +1,7 @@
 use std::{cmp::Ordering, sync::Arc};
 
 use super::{
+    super::HasCapacityParams,
     above_zero,
     admission::{CAPACITY_LEFT, NO_CAPACITY, UNSET, WINDOW_ELSEWHERE},
     at_least_one, at_or_above_zero, named_term,
@@ -634,11 +635,98 @@ fn filter_of(
 ) -> Result<Box<dyn Filter>, SpecError> {
     match stage {
         FilterStage::HasRoom(p) => has_room_of(p, from.signals, sent, at),
-        FilterStage::HasCapacity(p) => {
-            check_refusal(&p.refusal, at)?;
-            Ok(Box::new(HasCapacity))
-        }
+        FilterStage::HasCapacity(p) => has_capacity_of(p, from.signals, at),
     }
+}
+
+fn has_capacity_of(
+    p: &HasCapacityParams,
+    signals: &[SignalColumn],
+    at: &At,
+) -> Result<Box<dyn Filter>, SpecError> {
+    use super::admission as adm;
+    use crate::{
+        document::spec::{LOAD_LIMIT_MAX, LOAD_LIMIT_MIN, MAX_ADMISSION_LOAD_LIMITS},
+        stages::{
+            cost_terms::{Coefficients, CostTerm},
+            filters::{percent_of, CapacityRule, CapacityTarget, HasCapacityLimits},
+        },
+    };
+    check_refusal(&p.refusal, at)?;
+    if p.limits.is_empty() {
+        return Ok(Box::new(HasCapacity));
+    }
+    if p.limits.len() > MAX_ADMISSION_LOAD_LIMITS {
+        return Err(at.bad("limits", p.limits.len(), "a list of at most 6 limits"));
+    }
+    let mut rules = Vec::with_capacity(p.limits.len());
+    for (i, lim) in p.limits.iter().enumerate() {
+        let la = At::new(format!("{}.limits[{i}]", at.0));
+        if let Some(Written(w)) = &lim.reopen_at_percent {
+            return Err(la.bad("reopen_at_percent", w, "left out: no hysteresis"));
+        }
+        if lim.metrics.is_empty() {
+            return Err(la.bad("metrics", "[]", "at least one metric with its name"));
+        }
+        let (mut terms, mut sigs) = (Vec::with_capacity(lim.metrics.len()), Vec::new());
+        let (mut request_tokens, mut output_tokens) = (0.0, 0.0);
+        for (j, metric) in lim.metrics.iter().enumerate() {
+            let (name, mult) = (metric.name.as_str(), metric.multiplier);
+            let ma = At::new(format!("{}.metrics[{j}]", la.0));
+            let bad = |msg| Err(ma.bad("name", name, msg));
+            if lim.metrics[..j].iter().any(|prev| prev.name == name) {
+                return bad("a name stated once");
+            }
+            match (name, name.split_once('.').map(|p| p.0)) {
+                (AdmissionLoadLimit::REQUEST_PROMPT_TOKENS, _) => request_tokens = mult,
+                (AdmissionLoadLimit::REQUEST_MAX_OUTPUT_TOKENS, _) => output_tokens = mult,
+                (AdmissionLoadLimit::IN_FLIGHT, _) => terms.push((CostTerm::InFlight, mult)),
+                (_, Some("sent")) => return bad("stateless metric only; no `sent.`"),
+                (_, Some("request")) => return bad("known `request.` or worker metric"),
+                (_, Some("candidate")) => return bad("only `candidate.in_flight` is read"),
+                _ => match named_term(signals, &ma, "name", name)? {
+                    Named::Field(t) => terms.push((t, mult)),
+                    Named::Signal(s) => sigs.push((name, s, mult)),
+                },
+            }
+            if !(mult > 0.0 && mult <= COST_PARAMETER_LIMIT) {
+                return Err(ma.bad("multiplier", mult, adm::ABOVE_ZERO));
+            }
+        }
+        sigs.sort_unstable_by_key(|&(w, ..)| w);
+        let Some(limit) = &lim.limit else {
+            return Err(la.bad("limit", UNSET, adm::LIMIT_FORMS));
+        };
+        let resolved = adm::limit_of(limit, signals, &la)?;
+        if let Some((v, None)) = resolved {
+            if !(LOAD_LIMIT_MIN..=LOAD_LIMIT_MAX).contains(&v) {
+                return Err(la.bad("limit", v, adm::LIMIT_BOUNDS));
+            }
+        }
+        if terms.is_empty() && sigs.is_empty() && !matches!(resolved, Some((_, Some(_)))) {
+            let first = &lim.metrics[0].name;
+            return Err(la.bad("metrics", first, "a worker metric or signal limit"));
+        }
+        let hr = lim.headroom_percent;
+        let Some(headroom) = adm::whole_percent(hr, 0..=99) else {
+            return Err(la.bad("headroom_percent", hr, adm::WHOLE_HEADROOM));
+        };
+        let rest = 100 - headroom;
+        let target = match resolved {
+            Some((cap, None)) => CapacityTarget::Fixed(percent_of(cap, rest)),
+            Some((_, Some(column))) => CapacityTarget::Signal { column, rest },
+            None => CapacityTarget::RunningWindow { rest },
+        };
+        rules.push(CapacityRule {
+            loads: terms.iter().any(|&(t, _)| t.reads_load()),
+            terms: Coefficients::of(&terms),
+            request_tokens,
+            output_tokens,
+            signals: sigs.into_iter().map(|(_, s, m)| (s, m)).collect(),
+            target,
+        });
+    }
+    Ok(Box::new(HasCapacityLimits(rules.into_boxed_slice())))
 }
 
 pub(super) fn capacity_of(

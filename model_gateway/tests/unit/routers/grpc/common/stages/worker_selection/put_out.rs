@@ -6,7 +6,7 @@ use futures::FutureExt;
 use super::*;
 use crate::{
     app_context::worker_follower_tests::{dispatched_whole, leases_the_controller_holds},
-    middleware::scheduler::HEADER_X_SMG_PREEMPTED,
+    middleware::HEADER_X_SMG_PREEMPTED,
     routers::common::placement::{
         committed,
         hold::{banded_spec, read},

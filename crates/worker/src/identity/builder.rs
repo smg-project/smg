@@ -28,6 +28,7 @@ use crate::{
         resilience::{ResolvedResilience, StatusTables},
     },
     identity::basic::Worker,
+    labels::{MediaRefSchemes, PeerPrefix},
     metrics::writers::WorkerHandles,
     model_card::ModelCard,
     pd::{pairing::PdPairing, prepared_input::PreparedInputCapability},
@@ -475,6 +476,8 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
             overload: OverloadThresholds::resolve(&self.spec.overload, self.overload_defaults),
             pd_pairing: PdPairing::derive(&self.spec),
             running_window: running_window(&self.spec.labels, &redacted_url),
+            peer_prefix: PeerPrefix::of(&self.spec),
+            media_ref_schemes: MediaRefSchemes::of(&self.spec),
             bootstrap_port: resolved_bootstrap_port(&self.spec, &redacted_url),
             redacted_url,
             decoding: DecodingLabels::of(&self.spec),
@@ -539,6 +542,28 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
         let runtime = Arc::new(WorkerRuntime::new(&metadata.spec.url, initial_status));
         let engine_activity = ArcSwap::from(runtime.engine_activity());
         let load_key = runtime.load_key().clone();
+        let native_realtime_capabilities = if metadata.spec.connection_mode == ConnectionMode::Grpc
+        {
+            metadata
+                .spec
+                .labels
+                .get(crate::realtime::REALTIME_NATIVE_CAPABILITIES_LABEL)
+                .and_then(|raw| {
+                    match crate::realtime::NativeRealtimeCapabilities::decode_label(raw) {
+                        Ok(caps) => Some(Arc::new(caps)),
+                        Err(error) => {
+                            tracing::warn!(
+                                url = %metadata.redacted_url,
+                                %error,
+                                "Ignoring invalid native realtime capabilities label"
+                            );
+                            None
+                        }
+                    }
+                })
+        } else {
+            None
+        };
 
         BasicWorker {
             grpc_dial: Default::default(),
@@ -555,6 +580,7 @@ impl<D: ConnectorDefault> BasicWorkerBuilder<D> {
                 metadata.spec.url.clone(),
             )),
             prepared_input: PreparedInputCapability::of(&metadata.spec.labels).map(Arc::new),
+            native_realtime_capabilities,
             metadata,
             engine_connection,
             engine_connector,

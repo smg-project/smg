@@ -185,6 +185,9 @@ impl Shared {
         (catalog, place): (Arc<StageRegistry>, &LeasePlace),
         deciders: usize,
     ) -> io::Result<Self> {
+        if place.is_shared() {
+            log.fenced_by(elector.fence());
+        }
         let gateways = Gateways::new(
             session::GRACE_PERIOD,
             session::PRESENT_MAX,
@@ -219,12 +222,18 @@ impl Shared {
                 counts: Arc::default(),
             },
         )?;
+        let door = Arc::new(MembershipCalls::new(
+            Arc::clone(&store),
+            Arc::clone(&log),
+            Arc::clone(&objects),
+        ));
         let generations = Arc::new(Generations::stating(
             Arc::clone(&store),
             catalog,
             Arc::clone(&objects),
             place.is_shared().then(|| elector.fence()),
             Arc::clone(&lag),
+            Some(Arc::clone(&door)),
         ));
         let follows = Arc::new(Follows {
             lead: lead.clone(),
@@ -238,11 +247,7 @@ impl Shared {
             controller_id,
             generations: Arc::clone(&generations),
             objects: Arc::clone(&objects),
-            door: Arc::new(MembershipCalls::new(
-                Arc::clone(&store),
-                Arc::clone(&log),
-                Arc::clone(&objects),
-            )),
+            door,
             replication: Replication::new(
                 Arc::clone(&store),
                 Arc::clone(&log),

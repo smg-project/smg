@@ -290,6 +290,16 @@ mod tests {
     }
 
     #[test]
+    fn a_decode_error_is_logged_without_the_output_it_quotes() {
+        let payload = rmp_serde::to_vec("my private output").unwrap();
+        let error = decode_msgpack::<Vec<u64>>(&payload).unwrap_err();
+        assert!(error.to_string().contains("my private output"));
+        let error = Error::Shared(std::sync::Arc::new(error));
+        assert!(!error.logged().contains("my private output"));
+        assert!(error.logged().contains("not decoded"));
+    }
+
+    #[test]
     fn roundtrip_named_map_struct() {
         #[derive(Debug, PartialEq, Serialize, Deserialize)]
         struct Cfg {

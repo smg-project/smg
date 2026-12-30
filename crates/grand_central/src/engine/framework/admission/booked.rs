@@ -131,8 +131,8 @@ impl LoadLimits {
     /// at all: a ticket that waits across a pushed document stands on
     /// the later document's load limits, which no request was judged over.
     /// Such a pool's load limits count no worker, and a request alone asks a
-    /// list. The word is taken at its read, and the next whole pass of
-    /// the load limits says it again while it holds: the file of tickets gives
+    /// list. The word is taken at its read, and the next upkeep
+    /// says it again while it holds: the file of tickets gives
     /// one ticket its turn by it, whose request has the list asked.
     ///
     /// The word is a pair's two pools': a load limit of the encoders
@@ -363,15 +363,23 @@ pub(crate) trait Booked: Copy {
 impl LoadLimits {
     /// Checks `part` against `load` on a steady restate turn; where `rejudge`, asks an in-flight
     /// restate to recheck on exit and retries if it already finished.
+    #[inline(always)]
     fn takes(
         &self,
         load: &WorkerLoad,
         pool: usize,
         (level, part): (usize, Part),
         rejudge: bool,
+        plain: Option<u64>,
     ) -> bool {
+        #[cfg(test)]
+        if !rejudge {
+            tests::visited_for_preemption();
+        }
         let turn = load.restating.load(SeqCst);
-        if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+        let over = load.over.load(SeqCst);
+        let word = plain.map_or_else(|| self.usable_word(over), |mask| over & mask);
+        if !has_room(word, level) {
             return false;
         }
         if turn & 1 != 0 {
@@ -434,7 +442,7 @@ impl LoadLimits {
         mut turn: u32,
     ) -> bool {
         loop {
-            if !has_room(load.over.load(SeqCst) & self.queue_rules, level) {
+            if !has_room(self.usable_word(load.over.load(SeqCst)), level) {
                 return false;
             }
             if turn & 1 != 0 {
@@ -473,8 +481,11 @@ impl LoadLimits {
                 (a.max(s), b.max(q), most, at)
             }));
         };
+        let plain = (self.request_rules == 0).then_some(self.queue_rules);
         for member in members.iter() {
-            if !has_room(member.over.load(SeqCst) & self.queue_rules, level) {
+            let over = member.over.load(SeqCst);
+            let word = plain.map_or_else(|| self.usable_word(over), |mask| over & mask);
+            if !has_room(word, level) {
                 continue;
             }
             let turn = member.restating.load(SeqCst);
@@ -507,7 +518,9 @@ impl LoadLimits {
             whole = whole.min(cap);
             keep(room, req, mark);
         }
-        let (room, request_room, most, mark) = best?;
+        let Some((room, request_room, most, mark)) = best else {
+            return Some((f64::NEG_INFINITY, Measure::FULL));
+        };
         let measure = Measure {
             room,
             request_room,
@@ -540,20 +553,33 @@ impl LoadLimits {
     #[inline(never)]
     pub(crate) fn fits(&self, part: impl Booked, pools: u8) -> bool {
         let on = pools & self.enforced_queue_pools();
+        // Read before any member is: a pick adds its part to one, then ends its turn.
+        let usable = |pool| self.usable_beyond_turns(pool, part.level());
         self.candidate(part)
             && (0..self.pools.len())
                 .filter(|pool| on & (1 << pool) != 0)
-                .all(|pool| self.taken_on(pool, (part.level(), part.whole()), true))
+                .all(|pool| usable(pool) && self.taken_on(pool, (part.level(), part.whole()), true))
+    }
+
+    /// A turn out may take any usable worker, and none that a request limit refuses.
+    fn usable_beyond_turns(&self, pool: usize, level: usize) -> bool {
+        if self.request_rules == 0 || self.hears_no_report() {
+            return true;
+        }
+        let room = &self.pools[pool];
+        let out = room.turns_out.load(SeqCst);
+        i64::from(room.usable[level].load(SeqCst)) > i64::from(out)
     }
 
     pub(super) fn taken_on(&self, pool: usize, asked: (usize, Part), rejudge: bool) -> bool {
         let Some(sizing) = self.pools.get(pool).and_then(|room| room.sizing.as_deref()) else {
             return true;
         };
+        let plain = (self.request_rules == 0).then_some(self.queue_rules);
         sizing
             .members()
             .iter()
-            .any(|member| self.takes(member, pool, asked, rejudge))
+            .any(|member| self.takes(member, pool, asked, rejudge, plain))
     }
 }
 

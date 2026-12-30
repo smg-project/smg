@@ -17,7 +17,8 @@ use openai_protocol::{
     generate::GenerateRequest,
     messages::{
         CountMessageTokensRequest, CountMessageTokensResponse, CreateMessageRequest, Message,
-        MessageDelta, MessageDeltaUsage, MessageStreamEvent, StopReason, ToolChoice, Usage,
+        MessageDelta, MessageDeltaUsage, MessageStreamEvent, OutputConfig, StopReason, ToolChoice,
+        Usage,
     },
     profile::ProviderProfile,
     responses::ResponsesRequest,
@@ -42,7 +43,7 @@ use super::{
     },
     context::{RequestType, SharedComponents},
     mode::Mode,
-    multimodal::{mm_settings, MultimodalComponents},
+    multimodal::{media_plan_chat, media_plan_messages, mm_settings, MultimodalComponents},
     pipeline::{Endpoint, PipelineDeps, RequestPipeline},
     regular::{
         responses,
@@ -293,7 +294,9 @@ impl GrpcRouter {
             Ok(()) => self.check_scope_at_admission(tenant_meta, served, false),
             Err(err) => self
                 .pipeline
-                .check_chat_validation_scope(tenant_meta, served, &body, &self.shared_components)
+                .check_validation_scope(tenant_meta, served, &self.shared_components, || {
+                    !media_plan_chat(&body.messages, &body.other).is_empty()
+                })
                 .and_then(|()| Err(openai_protocol::validated::validation_error_response(&err))),
         };
         if let Err(refusal) = result {
@@ -351,8 +354,11 @@ impl GrpcRouter {
         debug!("Processing generate request for model: {}", model_id);
 
         // Native RL clients never send `model` on `/generate`; with exactly one served model,
-        // default to it. Untagged workers register under the wildcard, so they are filtered out.
-        let resolved_model_id: Cow<'_, str> = if model_id == UNKNOWN_MODEL_ID {
+        // default to it. Untagged workers register under the wildcard, so they are filtered out:
+        // more than two indexed names are several models, and none of them is copied.
+        let may_default =
+            model_id == UNKNOWN_MODEL_ID && self.worker_registry.indexed_model_count() <= 2;
+        let resolved_model_id: Cow<'_, str> = if may_default {
             let served_models: Vec<String> = self
                 .worker_registry
                 .get_models()
@@ -410,7 +416,7 @@ impl GrpcRouter {
             );
         };
 
-        let (canonical_model_id, profile) =
+        let (canonical_model_id, profile, effort_refusal) =
             canonicalize_responses_request(&self.worker_registry, &mut body, model_id);
         let model_id = canonical_model_id.as_ref();
 
@@ -439,6 +445,17 @@ impl GrpcRouter {
             }
             if let Some(response) = refused {
                 return response;
+            }
+            if let Some(refusal) = effort_refusal {
+                return match self.pipeline.check_validation_scope(
+                    tenant_meta,
+                    model_id,
+                    &self.shared_components,
+                    || false,
+                ) {
+                    Ok(()) => refusal,
+                    Err(scope_refusal) => scope_refusal,
+                };
             }
 
             clear_unapplied_reasoning_keys(&mut body);
@@ -609,21 +626,107 @@ impl GrpcRouter {
         .await
     }
 
+    /// Local Messages replies (`count_tokens` and `max_tokens: 0`) need only pool scope and a served
+    /// model.
+    fn check_local_messages_scope(
+        &self,
+        tenant_meta: &TenantRequestMeta,
+        served: &str,
+    ) -> Result<(), Response> {
+        self.pipeline
+            .check_inference_pool_scope(Some(tenant_meta), served)?;
+        if !self.worker_registry.contains_model(served) {
+            return Err(error::model_not_found(served));
+        }
+        Ok(())
+    }
+
+    /// Puts the level the resolved model takes in the place of a Messages `output_config.effort`.
+    /// On refusal, `check_scope` runs first so a missing worker or model wins.
+    fn settle_messages_effort(
+        config: &mut Option<Box<OutputConfig>>,
+        requested: &str,
+        canonical: Option<&str>,
+        check_scope: impl FnOnce() -> Result<(), Response>,
+    ) -> Result<(), Response> {
+        let Some(effort) = config.as_mut().and_then(|config| config.effort.as_mut()) else {
+            return Ok(());
+        };
+        let provider = ProviderProfile::for_resolved_model(requested, canonical);
+        match provider.validate_messages_effort(requested, canonical, effort) {
+            Ok(level) if level == effort.as_str() => Ok(()),
+            Ok(level) => {
+                *effort = level.to_owned();
+                Ok(())
+            }
+            Err(error) => check_scope().and_then(|()| {
+                Err(openai_protocol::validated::validation_error_response(
+                    &error,
+                ))
+            }),
+        }
+    }
+
     fn messages_request_for_pipeline(
         &self,
+        tenant_meta: &TenantRequestMeta,
         mut body: Arc<CreateMessageRequest>,
         model_id: &str,
-    ) -> (Arc<CreateMessageRequest>, String, MessagesTools) {
+    ) -> Result<(Arc<CreateMessageRequest>, String, MessagesTools), Response> {
         debug!("Processing messages request for model: {}", model_id);
 
-        let model_id_cloned = self.resolve_canonical_model_id(model_id);
+        let canonical = self.worker_registry.resolve_model_alias(model_id);
+        let model_id_cloned = canonical.as_deref().unwrap_or(model_id).to_owned();
         // The handler's `Arc` is the only handle here, so this borrows the request in place.
         let canonical_body = Arc::make_mut(&mut body);
+        let local = canonical_body.max_tokens == 0;
+        let messages = &canonical_body.messages;
+        if let Err(refusal) = Self::settle_messages_effort(
+            &mut canonical_body.output_config,
+            model_id,
+            canonical.as_deref(),
+            || {
+                if local {
+                    self.check_local_messages_scope(tenant_meta, &model_id_cloned)
+                } else {
+                    self.pipeline.check_validation_scope(
+                        tenant_meta,
+                        &model_id_cloned,
+                        &self.shared_components,
+                        || !media_plan_messages(messages).is_empty(),
+                    )
+                }
+            },
+        ) {
+            const ENDPOINT: &str = metrics_labels::ENDPOINT_MESSAGES;
+            let stream = canonical_body.stream.unwrap_or(false);
+            self.messages_pipeline
+                .record_request(ENDPOINT, &model_id_cloned, stream);
+            self.messages_pipeline
+                .record_error(Some(ENDPOINT), &model_id_cloned, &refusal);
+            return Err(refusal);
+        }
         canonical_body.model.clone_from(&model_id_cloned);
         // The request's own `tools` reads `None` from here on; the tools, and whether they were
         // set, travel beside the request in `MessagesTools`.
         let tools = MessagesTools::take_from(canonical_body);
-        (body, model_id_cloned, tools)
+        Ok((body, model_id_cloned, tools))
+    }
+
+    fn settle_count_request(
+        &self,
+        tenant_meta: &TenantRequestMeta,
+        body: &mut CountMessageTokensRequest,
+        model_id: &str,
+    ) -> Result<(), Response> {
+        let canonical = self.worker_registry.resolve_model_alias(model_id);
+        let canonical = canonical.as_deref();
+        canonical.unwrap_or(model_id).clone_into(&mut body.model);
+        Self::settle_messages_effort(&mut body.output_config, model_id, canonical, || {
+            self.check_local_messages_scope(tenant_meta, &body.model)
+        })?;
+        self.pipeline
+            .check_inference_pool_scope(Some(tenant_meta), &body.model)
     }
 
     async fn route_messages_impl(
@@ -753,10 +856,9 @@ impl GrpcRouter {
         .map_err(|e| match e {
             message_utils::CountError::Render(e) => {
                 if e.is_template_failure() {
-                    tracing::error!(model = %model_id, error = %e, "the chat template failed to render");
-                } else {
-                    debug!(model = %model_id, error = %e, "the request does not render");
+                    tracing::error!(model = %model_id, "the chat template failed to render");
                 }
+                debug!(model = %model_id, error = %e, "Prompt error text");
                 e.answer()
             }
             message_utils::CountError::Encode(e) => {
@@ -1147,7 +1249,11 @@ impl RouterTrait for GrpcRouter {
         body: Arc<CreateMessageRequest>,
         model_id: &str,
     ) -> Response {
-        let (body, model_id, tools) = self.messages_request_for_pipeline(body, model_id);
+        let (body, model_id, tools) =
+            match self.messages_request_for_pipeline(tenant_meta, body, model_id) {
+                Ok(ready) => ready,
+                Err(refusal) => return refusal,
+            };
         self.route_messages_impl(headers, tenant_meta, body, model_id, tools)
             .await
     }
@@ -1159,11 +1265,7 @@ impl RouterTrait for GrpcRouter {
         mut body: CountMessageTokensRequest,
         model_id: &str,
     ) -> Response {
-        body.model = self.resolve_canonical_model_id(model_id);
-        if let Err(refusal) = self
-            .pipeline
-            .check_inference_pool_scope(Some(tenant_meta), &body.model)
-        {
+        if let Err(refusal) = self.settle_count_request(tenant_meta, &mut body, model_id) {
             return refusal;
         }
         self.route_messages_count_tokens_impl(&body).await
@@ -1190,30 +1292,37 @@ fn canonicalize_responses_request<'a>(
     worker_registry: &WorkerRegistry,
     body: &mut ResponsesRequest,
     model_id: &'a str,
-) -> (Cow<'a, str>, responses::ResponsesProfile) {
+) -> (Cow<'a, str>, responses::ResponsesProfile, Option<Response>) {
     let canonical_model = worker_registry.resolve_model_alias(model_id);
     let provider = ProviderProfile::for_resolved_model(model_id, canonical_model.as_deref());
-    let prompt_effort = body
-        .reasoning
-        .as_ref()
-        .and_then(|r| r.effort)
-        .map(|effort| {
-            provider.responses_reasoning_effort(
-                model_id,
-                canonical_model.as_deref(),
-                effort.as_str(),
-            )
-        });
+    let (prompt_effort, effort_refusal) = match body.reasoning.as_ref().and_then(|r| r.effort) {
+        Some(effort) => match provider.validate_responses_reasoning_effort(
+            model_id,
+            canonical_model.as_deref(),
+            effort.as_str(),
+        ) {
+            Ok(level) => (Some(level), None),
+            Err(err) => (
+                None,
+                Some(openai_protocol::validated::validation_error_response(&err)),
+            ),
+        },
+        None => (None, None),
+    };
     let profile = responses::ResponsesProfile {
         provider,
         prompt_effort,
     };
     let Some(canonical_model) = canonical_model else {
-        return (Cow::Borrowed(model_id), profile);
+        return (Cow::Borrowed(model_id), profile, effort_refusal);
     };
     body.model.clear();
     body.model.push_str(&canonical_model);
-    (Cow::Owned(canonical_model.to_string()), profile)
+    (
+        Cow::Owned(canonical_model.to_string()),
+        profile,
+        effort_refusal,
+    )
 }
 
 /// Echoed in every Response object the router writes, so a `mode: "pro"` request would read back as

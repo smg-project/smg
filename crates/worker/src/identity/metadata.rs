@@ -7,6 +7,7 @@ use crate::{
         endpoint::Scheme,
         error::{WorkerError, WorkerResult},
     },
+    labels::{MediaRefSchemes, PeerPrefix},
     model_card::ModelCard,
     model_type::{Endpoint, ModelType},
     pd::pairing::PdPairing,
@@ -80,6 +81,10 @@ pub struct WorkerMetadata {
     /// pair placement asks the decode workers of the model for it on every
     /// request, so nothing on a request path looks a label up.
     pub running_window: Option<u16>,
+    /// The peer the labels name, parsed once at construction: a request's path reads it.
+    pub peer_prefix: Option<PeerPrefix>,
+    /// Parsed once at construction: a request with media references reads it.
+    pub media_ref_schemes: MediaRefSchemes,
     /// Effective bootstrap port for PD/EPD mode: the explicitly configured
     /// `spec.bootstrap_port`, else a non-zero `disaggregation_bootstrap_port`
     /// label on `Prefill` / `Encode` workers. Resolved once at construction so
@@ -128,19 +133,22 @@ pub struct DecodingLabels {
     pub policy: ConstrainedDecoding,
     pub start: GrammarStart,
     pub vocabulary: TagVocabulary,
+    /// The engine says that it compiles `vocabulary`'s current form; without the label it is only
+    /// assumed to.
+    pub compiles_tags: bool,
 }
 
 impl DecodingLabels {
     /// The labels of `spec`, read once.
     pub fn of(spec: &WorkerSpec) -> Self {
+        let vocabulary = spec.labels.get(TagVocabulary::LABEL).map(String::as_str);
         Self {
             policy: ConstrainedDecoding::of(spec),
             start: GrammarStart::from_label(
                 spec.labels.get(GrammarStart::LABEL).map(String::as_str),
             ),
-            vocabulary: TagVocabulary::from_label(
-                spec.labels.get(TagVocabulary::LABEL).map(String::as_str),
-            ),
+            vocabulary: TagVocabulary::from_label(vocabulary),
+            compiles_tags: vocabulary == Some(TagVocabulary::XGRAMMAR_0_2_7),
         }
     }
 }

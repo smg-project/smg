@@ -1,4 +1,4 @@
-use llm_tokenizer::traits::RendererCapabilities;
+use llm_tokenizer::traits::{RendererCapabilities, ToolCallArgumentsPolicies};
 use messages::{InputMessage, Role, TextBlock};
 
 use super::*;
@@ -240,6 +240,7 @@ fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
             MediaPartOrder::MediaFirst,
             &CallTurns::default,
             as_objects,
+            &mut Vec::new(),
         )
         .unwrap()
     };
@@ -248,8 +249,8 @@ fn a_tool_use_input_reaches_a_renderer_that_reads_objects_as_its_object() {
     assert!(calls[0]["function"]["arguments"].is_object());
     assert!(calls[1]["function"]["arguments"].is_string());
     let mut by_text = convert(false);
-    chat_utils::process_tool_call_arguments(&mut by_text);
-    chat_utils::process_tool_call_arguments(&mut by_object);
+    chat_utils::process_tool_call_arguments(&mut by_text, ToolCallArgumentsPolicy::StrictJson);
+    chat_utils::process_tool_call_arguments(&mut by_object, ToolCallArgumentsPolicy::StrictJson);
     assert_eq!(
         serde_json::to_string(&by_object).unwrap(),
         serde_json::to_string(&by_text).unwrap()
@@ -383,6 +384,62 @@ fn test_user_media_order_follows_contract() {
     };
     assert_eq!(string(MediaPartOrder::MediaFirst), "<image>\nquestion");
     assert_eq!(string(MediaPartOrder::Authored), "question\n<image>");
+}
+
+#[test]
+fn a_string_template_takes_the_gateways_image_anchor_as_a_control_and_a_typed_one_as_text() {
+    let tokenizer = chat_utils::tekken_with_string_template();
+    let mut tokens = PlaceholderTokens::default();
+    tokens.insert(Modality::Image, "[IMG]".to_string());
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}});
+    for system in [None, Some("Answer in one word.")] {
+        // The turn with the tool result renders as two messages, so the image turn stands one place
+        // further in the prompt than in the request.
+        let request: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "m",
+            "max_tokens": 1,
+            "system": system,
+            "messages": [
+                {"role": "user", "content": "What does [IMG] mean?"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "a", "name": "look_up", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "a", "content": "An image."},
+                    {"type": "text", "text": "Is that so?"}
+                ]},
+                {"role": "assistant", "content": "It is."},
+                {"role": "user", "content": [{"type": "text", "text": "And this [IMG]?"}, image]}
+            ]
+        }))
+        .unwrap();
+        for (order, prompt, control) in [
+            (
+                MediaPartOrder::MediaFirst,
+                "[INST][IMG]\nAnd this [IMG]?[/INST]",
+                [3, 10],
+            ),
+            (
+                MediaPartOrder::Authored,
+                "[INST]And this [IMG]?\n[IMG][/INST]",
+                [10, 4],
+            ),
+        ] {
+            let (processed, encoding) = process_messages(
+                &request,
+                &tokenizer,
+                None,
+                Some(&tokens),
+                order,
+                ProviderProfile::Generic,
+            )
+            .unwrap();
+            assert!(processed.text.ends_with(prompt), "{}", processed.text);
+            let ids = chat_utils::prompt_ids(&tokenizer, &processed.text, encoding);
+            assert_eq!(ids.iter().filter(|&&id| id == 10).count(), 1, "{prompt}");
+            assert!(ids.windows(2).any(|pair| pair == control), "{ids:?}");
+        }
+    }
 }
 
 #[test]
@@ -1900,6 +1957,67 @@ fn a_replayed_mcp_exchange_is_refused_naming_the_block() {
         ),
         "{err}"
     );
+}
+
+#[test]
+fn messages_api_stays_on_strict_json_for_glm_checkpoints() {
+    let fixture_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../crates/tokenizer/tests/fixtures/glm53");
+    let template = std::fs::read_to_string(fixture_dir.join("chat_template.jinja")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tokenizer.json");
+    std::fs::write(&path, r#"{"version":"1.0","truncation":null,"padding":null,"added_tokens":[],"normalizer":null,"pre_tokenizer":null,"post_processor":null,"decoder":null,"model":{"type":"WordLevel","vocab":{"[UNK]":0},"unk_token":"[UNK]"}}"#).unwrap();
+    std::fs::write(
+        dir.path().join("config.json"),
+        json!({"model_type": "glm_moe_dsa", "architectures": ["GlmMoeDsaForCausalLM"]}).to_string(),
+    )
+    .unwrap();
+    let load = |templates: Value| {
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"chat_template": templates}).to_string(),
+        )
+        .unwrap();
+        llm_tokenizer::HuggingFaceTokenizer::from_file(path.to_str().unwrap()).unwrap()
+    };
+    let tok = load(json!(template));
+    assert_eq!(
+        tok.renderer_capabilities().tool_call_arguments_policies,
+        ToolCallArgumentsPolicies::uniform(ToolCallArgumentsPolicy::GlmObjectFallback)
+    );
+    let mixed = load(json!([
+        {"name": "default", "template": template},
+        {"name": "tool_use", "template": "{% for m in messages %}{% for c in m.tool_calls or [] %}{{ 'args=' + c.function.arguments }}{% endfor %}{% endfor %}"},
+    ]));
+    assert!(mixed.renderer_capabilities().raw_tool_call_arguments);
+
+    for input in [json!("not-json"), json!([1, 2])] {
+        let request: CreateMessageRequest = serde_json::from_value(json!({
+            "model": "arbitrary-alias",
+            "max_tokens": 8,
+            "messages": [
+                {"role": "user", "content": "Check weather"},
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_1", "name": "weather_lookup", "input": input}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_1", "content": "sunny"}
+                ]}
+            ]
+        }))
+        .unwrap();
+        for tokenizer in [&tok, &mixed] {
+            let rendered = render(&request, tokenizer);
+            assert!(
+                rendered.contains("<tool_call>weather_lookup</tool_call>"),
+                "messages path should render non-object input as empty object, got:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("<arg_key>arguments</arg_key>"),
+                "unexpected argument wrapper on the Messages path, got {rendered}"
+            );
+        }
+    }
 }
 
 fn v41_messages_stub(

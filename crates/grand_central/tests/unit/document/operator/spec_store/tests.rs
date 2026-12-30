@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, sync::mpsc};
 use super::*;
 #[cfg(unix)]
 use crate::document::operator::test_support::pipe_at;
-use crate::document::operator::test_support::Logged;
+use crate::{document::operator::test_support::Logged, tests::logs::subscribe};
 
 impl SpecStore {
     /// Allow time for another test's child process to release an inherited lock file at exec.
@@ -134,8 +134,6 @@ fn a_held_directory_refuses_a_second_store_until_its_holder_is_dropped() {
 struct Waiter {
     start: thread::JoinHandle<Result<SpecStore, StoreRefused>>,
     lines: Logged,
-    /// With just one subscriber, the first thread to reach a log site can decide if it logs.
-    _beside: tracing::Dispatch,
 }
 
 impl Waiter {
@@ -144,16 +142,14 @@ impl Waiter {
     /// Returns after the first wait message, with the directory open but no entries read.
     fn held_off(path: PathBuf) -> Self {
         let lines = Logged::default();
-        let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let writer = lines.clone();
         let start = thread::spawn(move || {
             let subscriber = tracing_subscriber::fmt()
                 .with_ansi(false)
                 .with_writer(move || writer.clone())
                 .finish();
-            tracing::subscriber::with_default(subscriber, || {
-                SpecStore::open_within(path, Self::ROOM)
-            })
+            let _kept = subscribe(subscriber);
+            SpecStore::open_within(path, Self::ROOM)
         });
         let asked = Instant::now();
         while Self::said(&lines) == 0 {
@@ -163,11 +159,7 @@ impl Waiter {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        Self {
-            start,
-            lines,
-            _beside: beside,
-        }
+        Self { start, lines }
     }
 
     fn said(lines: &Logged) -> usize {
@@ -842,9 +834,7 @@ fn a_second_try_that_fails_is_said_in_a_line() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    // Keep a second subscriber alive as in `Waiter`.
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
     let said = |words: &str| {
         let text = String::from_utf8(lines.0.lock().clone()).expect("the lines are text");
         text.lines().filter(|line| line.contains(words)).count()

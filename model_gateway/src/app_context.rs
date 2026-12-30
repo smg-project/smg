@@ -42,9 +42,11 @@ use tracing::{debug, info};
 use crate::{
     admin::worker_service::WorkerService,
     config::{validation::ConfigValidator, RouterConfig},
+    engine_host::labels::Respec,
+    kv_events::event_monitor::KvEventMonitor,
     middleware::{scheduler::SchedulerSettings, AuthConfig, TokenBucket},
     observability::inflight_tracker::InFlightRequestTracker,
-    policies::{kv_index::event_monitor::KvEventMonitor, EngineCaches, PolicyRegistry},
+    policies::{EngineCaches, PolicyRegistry},
     rate_limit::RateLimitManager,
     rl_adapter,
     routers::{
@@ -65,7 +67,10 @@ use crate::{
     },
     server::worker_client_builder,
     wasm::{config::WasmRuntimeConfig, module_manager::WasmModuleManager},
-    workflow::{data::RegistrationNotes, JobQueue, TokenizerLoadFailures, WorkflowEngines},
+    workflow::{
+        data::RegistrationNotes, steps::shared::follow_spec, JobQueue, TokenizerLoadFailures,
+        WorkflowEngines,
+    },
 };
 
 fn left_out_line(left: &[LeftOut]) -> String {
@@ -1141,7 +1146,7 @@ impl AppContextBuilder {
     fn with_engine(
         self,
         policy: Option<(PolicySpec, AppliedSpec)>,
-        respec: Option<crate::policies::Respec>,
+        respec: Option<Respec>,
         pushed: bool,
     ) -> Result<Self, String> {
         let Some((document, spec)) = policy else {
@@ -1179,7 +1184,7 @@ impl AppContextBuilder {
         config: &RouterConfig,
         stages: Option<StageRegistry>,
         caps: Option<SchedulerSettings>,
-    ) -> crate::policies::Respec {
+    ) -> Respec {
         let config = config.clone();
         let stages = stages.unwrap_or_else(|| config.stage_table(None));
         Box::new(move |labels, generation| {
@@ -1207,7 +1212,7 @@ impl AppContextBuilder {
         data: WorkerData,
         policies: &PolicyRegistry,
         workers: &Arc<WorkerRegistry>,
-        respec: Option<crate::policies::Respec>,
+        respec: Option<Respec>,
     ) -> Result<(), String> {
         let runtime = tokio::runtime::Handle::try_current().map_err(|error| {
             format!("Grand Central: the engine's task needs a Tokio runtime: {error}")
@@ -1334,7 +1339,22 @@ impl AppContextBuilder {
             }
             Ok(checked)
         };
-        let put = move |document, spec| policies.put_pushed(engine, &workers, document, spec);
+        let streams = self
+            .kv_event_monitor
+            .clone()
+            .zip(self.worker_monitor.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let put = move |document, spec| {
+            policies.put_pushed(engine, &workers, document, spec)?;
+            if let Some((events, loads)) = streams.clone() {
+                let (policies, workers) = (Arc::clone(&policies), Arc::clone(&workers));
+                // No shutdown waits for it: a stream it has not moved yet ends with the process.
+                runtime.spawn(async move {
+                    follow_spec(&events, &loads, &policies, &workers).await;
+                });
+            }
+            Ok(())
+        };
         let watch = SpecFileWatch::start(path.into(), engine, check, put);
         self.spec_file_watch = Some(Arc::new(watch));
         self
@@ -1436,6 +1456,7 @@ impl AppContextBuilder {
 
         if let Some(ref registry) = self.policy_registry {
             registry.set_kv_event_monitor(Some(Arc::clone(&monitor)));
+            monitor.follow_peers(registry);
         }
 
         self.kv_event_monitor = Some(monitor);
@@ -1680,7 +1701,7 @@ mod tests {
             overlap_decay: 1.0,
             selection_temperature: 0.0,
             cache_index: Default::default(),
-            cache_ttl_secs: 180,
+            cache_ttl_secs: None,
             cache_boundaries: Vec::new(),
             selection_policy: None,
             selection_accounting_ttl_ms: 0,
@@ -2083,7 +2104,7 @@ mod tests {
         use openai_protocol::worker::RuntimeType;
 
         use crate::{
-            policies::kv_index::index_backend::{KvIndex, WorkerBlocks},
+            kv_events::index_backend::{KvIndex, WorkerBlocks},
             routers::common::{
                 placement::{select_single, PlacementInputs, Stated},
                 snapshot::{test_support::grpc_worker, RoutingPool},

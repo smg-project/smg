@@ -1226,7 +1226,7 @@ fn a_document_with_every_section_round_trips_and_writes_the_stage_forms() {
                          "prompt_tokens": { "min": 1, "max": 4096 } },
               "labels": ["large"], "plan": "pd-pair",
               "profile": { "prefill": "least_load", "decode": "least_load" } },
-            { "match": { "model": "*" }, "profile": "cache_aware", "shadow": "spare",
+            { "match": { "model": "*" }, "profile": "cache_aware", "compare": "spare",
               "canary": { "profile": "least_load", "percent": 5 }, "override": "allowed",
               "overload": { "enabled": true, "shed_when_all_vetoed": false },
               "sessions": "sticky" }

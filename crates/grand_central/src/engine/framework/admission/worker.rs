@@ -133,7 +133,9 @@ impl Held {
         (changed, url_faulted): (bool, bool),
         payloads: &mut DeferredPayloads,
     ) -> Option<(u64, bool)> {
-        if !changed && self.valid_through != 0 && now <= self.valid_through {
+        #[cfg(test)]
+        super::tests::due_refresh::count_visit();
+        if !changed && !self.due(now) {
             return Some((self.valid_through, false));
         }
         let reopened = self.restate(key, now, (true, url_faulted), payloads)?;
@@ -168,10 +170,7 @@ impl Verdicts<'_> {
         if self.shut && self.limits.queue_pools & (1 << pool) != 0 {
             return Some(Err(()));
         }
-        let mut word = member.load.over.load(SeqCst) & !NOT_READY;
-        if word & UNREPORTED != 0 {
-            word &= !self.limits.report_rules;
-        }
+        let word = self.limits.verdict_word(member.load.over.load(SeqCst));
         Some(
             has_room(word, self.level)
                 .then_some((&**member, pool))
@@ -390,9 +389,11 @@ impl LoadLimits {
     }
 
     /// Apply the transition that actually won the exchange, even if another writer followed.
-    /// Returns whether an enforced queue pool gained free room past its turns out.
+    /// Closes the latch where an enforced queue level lost room (which [`Since::crossed_in`]
+    /// relies on), and returns whether an enforced queue pool gained free room past its turns out.
     pub(super) fn moved(&self, pool: usize, was: u64, is: u64) -> bool {
         let mut gained = false;
+        let mut lost = false;
         if self.enforced_queue_pools() & (1 << pool) != 0 && (was ^ is) & self.queue_rules != 0 {
             let room = &self.pools[pool];
             let free = room.free.iter().enumerate();
@@ -401,17 +402,47 @@ impl LoadLimits {
                 let (had, has) = (free_at(was), free_at(is));
                 if had != has {
                     let prev = free.fetch_add(i32::from(has) - i32::from(had), SeqCst);
-                    if has && i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
-                        gained = true;
+                    if has {
+                        if i64::from(prev) <= i64::from(room.turns_out.load(SeqCst)) {
+                            gained = true;
+                        }
+                    } else {
+                        lost = true;
                     }
                 }
             }
+        }
+        if lost {
+            self.close(pool);
         }
         self.moved_counted(pool, was, is);
         gained
     }
 
-    pub(super) fn moved_over(&self, was: u64, is: u64) {
+    /// The marks of `over` that a verdict reads: not readiness, and no report-only rule's on a
+    /// worker with no report.
+    #[inline(always)]
+    const fn verdict_word(&self, over: u64) -> u64 {
+        let reported = over & UNREPORTED == 0;
+        over & !NOT_READY & if reported { !0 } else { !self.report_rules }
+    }
+
+    pub(super) fn moved_over(&self, pool: usize, was: u64, is: u64) {
+        if self.request_rules != 0 {
+            let has = |w: u64, level| w & RETIRED == 0 && has_room(self.usable_word(w), level);
+            for (level, usable) in self.pools[pool].usable.iter().enumerate() {
+                let by = i32::from(has(is, level)) - i32::from(has(was, level));
+                if by != 0 {
+                    usable.fetch_add(by, SeqCst);
+                }
+            }
+        }
+        let vetoes = UNCOUNTED | OVER_MASK;
+        let refused = |w: u64| w & RETIRED == 0 && self.verdict_word(w) & vetoes != 0;
+        let by = i32::from(refused(is)) - i32::from(refused(was));
+        if by != 0 {
+            self.refused.fetch_add(by, SeqCst);
+        }
         if !self.takes_ends {
             return;
         }
@@ -814,6 +845,23 @@ impl Since {
             || self.load.stated.iter().any(|s| s.sends.load(SeqCst) != 0)
     }
 
+    /// Every write of a member's marks after its join is here or in [`Self::remark`], so that the
+    /// counts of [`LoadLimits::moved_over`] move with it. Answers the marks before.
+    #[inline]
+    pub(super) fn mark(&self, marks: u64) -> u64 {
+        let was = self.load.over.fetch_or(marks, SeqCst);
+        self.load_limits.moved_over(self.pool, was, was | marks);
+        was
+    }
+
+    /// Fails with the marks that stand where another write came first.
+    #[inline]
+    fn remark(&self, was: u64, next: u64) -> Result<u64, u64> {
+        let over = &self.load.over;
+        over.compare_exchange(was, next, SeqCst, SeqCst)
+            .inspect(|_| self.load_limits.moved_over(self.pool, was, next))
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn crossed(&self) -> u64 {
@@ -871,24 +919,23 @@ impl Since {
         if self.load.over.load(SeqCst) & marks == marks {
             return 0;
         }
-        let was = self.load.over.fetch_or(marks, SeqCst);
+        let was = self.mark(marks);
         let newly_set = marks & !was;
         if newly_set == 0 {
             return 0;
         }
-        load_limits.moved_over(was, was | marks);
         self.mark_sizing_dirty();
-        let should_close = match pending {
-            Some(pending) => pending.apply_closing(was, was | marks),
+        match pending {
+            Some(pending) => {
+                if pending.apply_closing(was, was | marks) {
+                    load_limits.close(self.pool);
+                }
+            }
             None => {
                 load_limits.moved(self.pool, was, was | marks);
-                true
             }
-        };
-        if should_close {
-            load_limits.close(self.pool);
         }
-        // Full Dekker fence behind `over.fetch_or(SeqCst)` so any subsequent
+        // Full Dekker fence behind `Self::mark` (`SeqCst`) so any subsequent
         // `Acquire` read of `worker.load()` in `Self::stabilize` is totally
         // ordered against a racing `try_decrement_load(SeqCst)` + `over.load(SeqCst)`.
         fence(SeqCst);
@@ -1080,9 +1127,8 @@ impl Since {
             }
             #[cfg(test)]
             super::tests::run_the_rejudge_step();
-            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+            match self.remark(was, next) {
                 Ok(_) => {
-                    load_limits.moved_over(was, next);
                     self.mark_sizing_dirty();
                     let added = next & !was;
                     let cleared = was & !next;
@@ -1117,9 +1163,8 @@ impl Since {
         loop {
             let moved = was ^ read;
             let next = ((is & !moved) | (was & moved)) | (was & RETIRED);
-            match self.load.over.compare_exchange(was, next, SeqCst, SeqCst) {
+            match self.remark(was, next) {
                 Ok(_) => {
-                    self.load_limits.moved_over(was, next);
                     let mut cleared = was & !next & !(UNCOUNTED | UNREPORTED) != 0;
                     let mut gained = false;
                     if was != next {
@@ -1170,8 +1215,9 @@ impl Since {
                 sizing.unregister(slot, &self.load);
             }
         }
-        let was = self.load.over.fetch_or(UNCOUNTED | RETIRED, SeqCst);
-        self.load_limits.moved_over(was, was | RETIRED);
+        // A pick that finds these bits set moves no count, so it must find the count moved too.
+        let _judging = self.load.judging.lock();
+        let was = self.mark(UNCOUNTED | RETIRED);
         self.load_limits.moved(self.pool, was, was | UNCOUNTED);
     }
 }

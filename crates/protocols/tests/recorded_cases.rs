@@ -4,20 +4,29 @@ use openai_protocol::{
     chat::{
         ChatChoice, ChatCompletionMessage, ChatCompletionResponse, ChatCompletionStreamResponse,
     },
-    common::{FunctionCallResponse, ToolCall, Usage},
+    common::{to_value_exact, ConversationRef, FunctionCallResponse, ToolCall, Usage},
     messages::{ContentBlock, Message, StopReason, Usage as MessagesUsage},
+    responses::{
+        IncompleteDetails, IncompleteReason, InputTokensDetails, OutputTokensDetails,
+        ReasoningEffort, ReasoningSummary, ResponseContentPart, ResponseInput, ResponseOutputItem,
+        ResponseReasoningContent, ResponseReasoningParam, ResponseStatus, ResponseUsage,
+        ResponsesRequest, ResponsesResponse, ResponsesUsage, SummaryTextContent,
+    },
 };
 use serde::Deserialize;
 use serde_json::Value;
 
 const CHAT_COMPLETIONS_DATA: &str = include_str!("recorded_cases/chat_completions.json");
 const MESSAGES_DATA: &str = include_str!("recorded_cases/messages.json");
+const RESPONSES_DATA: &str = include_str!("recorded_cases/responses.json");
 const SUITES: &[(&str, &str)] = &[
     ("chat_completions", CHAT_COMPLETIONS_DATA),
     ("messages", MESSAGES_DATA),
+    ("responses", RESPONSES_DATA),
 ];
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct FamilySuite {
     family: String,
     spec: String,
@@ -28,10 +37,13 @@ struct FamilySuite {
     departures: Vec<Departure>,
     request_cases: Vec<RequestCase>,
     response_cases: Vec<ShapeCase>,
+    #[serde(default)]
+    response_parse_cases: Vec<ResponseParseCase>,
     stream_cases: Vec<ShapeCase>,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Departure {
     id: String,
     field: String,
@@ -51,6 +63,7 @@ enum DepartureKind {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RequestCase {
     id: String,
     page: String,
@@ -74,13 +87,15 @@ struct RequestCase {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "outcome", rename_all = "snake_case")]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 enum RequestExpectation {
     Accept {
         #[serde(default)]
         passthrough_keys: Vec<String>,
         #[serde(default)]
         re_serialized: BTreeMap<String, Value>,
+        #[serde(default)]
+        absent_pointers: Vec<String>,
     },
     Refuse {
         status: u16,
@@ -91,6 +106,7 @@ enum RequestExpectation {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ShapeCase {
     id: String,
     page: String,
@@ -103,6 +119,34 @@ struct ShapeCase {
     absent_pointers: Vec<String>,
     #[serde(default)]
     note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResponseParseCase {
+    id: String,
+    page: String,
+    read_on: String,
+    #[serde(default)]
+    departure: Option<String>,
+    body: Value,
+    expect: ResponseParseExpectation,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+enum ResponseParseExpectation {
+    Accept {
+        #[serde(default)]
+        re_serialized: BTreeMap<String, Value>,
+        #[serde(default)]
+        absent_pointers: Vec<String>,
+    },
+    Refuse {
+        error_contains: String,
+    },
 }
 
 fn load_suite(name: &str, data: &str) -> Result<FamilySuite, String> {
@@ -184,6 +228,14 @@ fn verify_suite_metadata(suite: &FamilySuite) {
                 case.endpoint,
                 case.page
             );
+        } else {
+            assert!(
+                case.endpoint.is_none(),
+                "case {}: unexpected endpoint {:?} for family {}",
+                case.id,
+                case.endpoint,
+                suite.family
+            );
         }
         if let Some(content_type) = &case.content_type {
             assert!(
@@ -201,6 +253,7 @@ fn verify_suite_metadata(suite: &FamilySuite) {
             RequestExpectation::Accept {
                 passthrough_keys,
                 re_serialized,
+                absent_pointers,
             } => {
                 if !passthrough_keys.is_empty() {
                     let body_obj = case.body.as_ref().and_then(Value::as_object);
@@ -224,10 +277,10 @@ fn verify_suite_metadata(suite: &FamilySuite) {
                         }
                     }
                 }
-                for pointer in re_serialized.keys() {
+                for pointer in re_serialized.keys().chain(absent_pointers) {
                     assert!(
                         pointer.starts_with('/'),
-                        "case {} re_serialized pointer {pointer:?} must start with '/'",
+                        "case {} accept pointer {pointer:?} must start with '/'",
                         case.id
                     );
                 }
@@ -293,6 +346,51 @@ fn verify_suite_metadata(suite: &FamilySuite) {
                 "case {} shape pointer {pointer:?} must start with '/'",
                 case.id
             );
+        }
+        if let Some(note) = &case.note {
+            assert!(!note.trim().is_empty(), "case {} has a blank note", case.id);
+        }
+    }
+    for case in &suite.response_parse_cases {
+        assert!(!case.id.is_empty(), "response parse case lacks an id");
+        assert!(
+            case_departures
+                .insert(case.id.as_str(), case.departure.as_deref())
+                .is_none(),
+            "duplicate case id: {}",
+            case.id
+        );
+        assert!(
+            reference_pages.contains(case.page.as_str()),
+            "case {} cites unlisted reference page {}",
+            case.id,
+            case.page
+        );
+        assert!(
+            !case.read_on.is_empty(),
+            "case {} lacks a read_on date",
+            case.id
+        );
+        match &case.expect {
+            ResponseParseExpectation::Accept {
+                re_serialized,
+                absent_pointers,
+            } => {
+                for pointer in re_serialized.keys().chain(absent_pointers) {
+                    assert!(
+                        pointer.starts_with('/'),
+                        "case {} parse pointer {pointer:?} must start with '/'",
+                        case.id
+                    );
+                }
+            }
+            ResponseParseExpectation::Refuse { error_contains } => {
+                assert!(
+                    !error_contains.trim().is_empty(),
+                    "case {} refusal lacks error_contains",
+                    case.id
+                );
+            }
         }
         if let Some(note) = &case.note {
             assert!(!note.trim().is_empty(), "case {} has a blank note", case.id);
@@ -518,6 +616,173 @@ fn build_messages_response_fixture(name: &str) -> Result<Value, String> {
     serde_json::to_value(&message).map_err(|err| format!("message failed to serialize: {err}"))
 }
 
+fn build_responses_response_fixture(name: &str) -> Result<Value, String> {
+    let base = |id: &str, status: ResponseStatus| {
+        ResponsesResponse::builder(id, "gpt-5.4")
+            .created_at(1_700_000_000)
+            .status(status)
+    };
+    let response = match name {
+        "unary_text" => base("resp_recorded_1", ResponseStatus::Completed)
+            .completed_at(1_700_000_001)
+            .add_output(ResponseOutputItem::Message {
+                id: "msg_recorded_1".to_string(),
+                role: "assistant".to_string(),
+                content: vec![ResponseContentPart::new_text(
+                    "Hello!".to_string(),
+                    Vec::new(),
+                    None,
+                )],
+                status: "completed".to_string(),
+                phase: None,
+            })
+            .usage(ResponsesUsage::Modern(ResponseUsage {
+                input_tokens: 5,
+                output_tokens: 2,
+                total_tokens: 7,
+                input_tokens_details: InputTokensDetails { cached_tokens: 0 },
+                output_tokens_details: OutputTokensDetails {
+                    reasoning_tokens: 0,
+                },
+            }))
+            .build(),
+        "unary_reasoning_and_tool_calls" => {
+            let request = ResponsesRequest {
+                model: "gpt-5.4".to_string(),
+                input: ResponseInput::Text("Check Boston weather and run query".to_string()),
+                conversation: Some(ConversationRef::Id("conv_recorded_1".to_string())),
+                reasoning: Some(ResponseReasoningParam {
+                    effort: Some(ReasoningEffort::High),
+                    summary: Some(ReasoningSummary::Concise),
+                    mode: None,
+                    context: None,
+                    generate_summary: None,
+                }),
+                ..Default::default()
+            };
+            base("resp_recorded_2", ResponseStatus::Completed)
+                .copy_from_request(&request)
+                .completed_at(1_700_000_002)
+                .add_output(ResponseOutputItem::new_reasoning(
+                    "rs_recorded_1".to_string(),
+                    vec![SummaryTextContent::SummaryText {
+                        text: "Need weather and SQL result.".to_string(),
+                    }],
+                    vec![ResponseReasoningContent::new_reasoning_text(
+                        "Checking both tools.".to_string(),
+                    )],
+                    Some("completed".to_string()),
+                ))
+                .add_output(ResponseOutputItem::new_function_tool_call(
+                    "fc_recorded_1".to_string(),
+                    "call_1".to_string(),
+                    "get_weather".to_string(),
+                    r#"{"city":"Boston"}"#.to_string(),
+                    None,
+                    "completed".to_string(),
+                ))
+                .add_output(ResponseOutputItem::CustomToolCall {
+                    call_id: "call_2".to_string(),
+                    input: "SELECT 1".to_string(),
+                    name: "sql_exec".to_string(),
+                    id: Some("ctc_recorded_1".to_string()),
+                    namespace: None,
+                })
+                .usage(ResponsesUsage::Modern(ResponseUsage {
+                    input_tokens: 12,
+                    output_tokens: 9,
+                    total_tokens: 21,
+                    input_tokens_details: InputTokensDetails { cached_tokens: 4 },
+                    output_tokens_details: OutputTokensDetails {
+                        reasoning_tokens: 3,
+                    },
+                }))
+                .build()
+        }
+        "unary_incomplete" => base("resp_recorded_3", ResponseStatus::Incomplete)
+            .incomplete_details(IncompleteDetails {
+                reason: IncompleteReason::MaxOutputTokens,
+            })
+            .build(),
+        "unary_queued_background" => base("resp_recorded_4", ResponseStatus::Queued)
+            .background(true)
+            .build(),
+        other => return Err(format!("unknown responses response fixture: {other}")),
+    };
+    to_value_exact(&response)
+        .map_err(|err| format!("responses response failed to serialize: {err}"))
+}
+
+fn check_wire_pointers(
+    case_id: &str,
+    wire: &Value,
+    re_serialized: &BTreeMap<String, Value>,
+    absent_pointers: &[String],
+) -> Result<(), String> {
+    for (pointer, expected) in re_serialized {
+        let actual = wire.pointer(pointer).ok_or_else(|| {
+            format!("case {case_id}: missing pointer {pointer} in re-serialized {wire}")
+        })?;
+        assert_eq!(
+            actual, expected,
+            "case {case_id}: pointer {pointer} mismatch in {wire}"
+        );
+    }
+    for pointer in absent_pointers {
+        assert!(
+            wire.pointer(pointer).is_none(),
+            "case {case_id}: expected pointer {pointer} to be absent in {wire}"
+        );
+    }
+    Ok(())
+}
+
+fn drive_response_parse_case<T: serde::de::DeserializeOwned + serde::Serialize>(
+    case: &ResponseParseCase,
+) -> Result<(), String> {
+    let outcome = serde_json::from_value::<T>(case.body.clone());
+    match (&case.expect, outcome) {
+        (
+            ResponseParseExpectation::Accept {
+                re_serialized,
+                absent_pointers,
+            },
+            Ok(parsed),
+        ) => {
+            if !re_serialized.is_empty() || !absent_pointers.is_empty() {
+                let wire = to_value_exact(&parsed).map_err(|err| {
+                    format!(
+                        "case {}: parsed response failed to serialize: {err}",
+                        case.id
+                    )
+                })?;
+                check_wire_pointers(&case.id, &wire, re_serialized, absent_pointers)?;
+            }
+        }
+        (ResponseParseExpectation::Accept { .. }, Err(err)) => {
+            return Err(format!(
+                "case {}: expected response to parse, got error: {err}",
+                case.id
+            ));
+        }
+        (ResponseParseExpectation::Refuse { error_contains }, Err(err)) => {
+            let text = err.to_string();
+            assert!(
+                text.contains(error_contains.as_str()),
+                "case {}: parse error {text:?} did not contain {error_contains:?}",
+                case.id
+            );
+        }
+        (ResponseParseExpectation::Refuse { .. }, Ok(_)) => {
+            return Err(format!(
+                "case {}: expected response parse refusal, but payload deserialized",
+                case.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn recorded_cases_metadata_and_shapes_hold() -> Result<(), String> {
     for &(name, data) in SUITES {
@@ -528,6 +793,7 @@ fn recorded_cases_metadata_and_shapes_hold() -> Result<(), String> {
                 for case in &suite.response_cases {
                     check_shape(case, &build_response_fixture(&case.fixture)?)?;
                 }
+                assert!(suite.response_parse_cases.is_empty());
                 for case in &suite.stream_cases {
                     check_shape(case, &build_stream_fixture(&case.fixture)?)?;
                 }
@@ -536,9 +802,22 @@ fn recorded_cases_metadata_and_shapes_hold() -> Result<(), String> {
                 for case in &suite.response_cases {
                     check_shape(case, &build_messages_response_fixture(&case.fixture)?)?;
                 }
+                assert!(suite.response_parse_cases.is_empty());
                 assert!(
                     suite.stream_cases.is_empty(),
                     "messages stream cases have no fixtures yet"
+                );
+            }
+            "responses" => {
+                for case in &suite.response_cases {
+                    check_shape(case, &build_responses_response_fixture(&case.fixture)?)?;
+                }
+                for case in &suite.response_parse_cases {
+                    drive_response_parse_case::<ResponsesResponse>(case)?;
+                }
+                assert!(
+                    suite.stream_cases.is_empty(),
+                    "responses SSE stream events are built and ordered in the gateway"
                 );
             }
             other => return Err(format!("unhandled family in shape test: {other}")),
@@ -547,8 +826,8 @@ fn recorded_cases_metadata_and_shapes_hold() -> Result<(), String> {
     Ok(())
 }
 
-/// A request type driven through `ValidatedJson` by recorded cases, with the
-/// passthrough map holding unknown top-level fields.
+/// A request type driven through `ValidatedJson` by recorded cases, with an
+/// optional passthrough map for families that forward unknown top-level fields.
 #[cfg(feature = "axum")]
 trait RecordedRequest:
     serde::de::DeserializeOwned
@@ -559,29 +838,34 @@ trait RecordedRequest:
     + Send
     + 'static
 {
-    fn passthrough(&self) -> &serde_json::Map<String, Value>;
+    fn passthrough(&self) -> Option<&serde_json::Map<String, Value>> {
+        None
+    }
 }
 
 #[cfg(feature = "axum")]
 impl RecordedRequest for openai_protocol::chat::ChatCompletionRequest {
-    fn passthrough(&self) -> &serde_json::Map<String, Value> {
-        &self.other
+    fn passthrough(&self) -> Option<&serde_json::Map<String, Value>> {
+        Some(&self.other)
     }
 }
 
 #[cfg(feature = "axum")]
 impl RecordedRequest for openai_protocol::messages::CreateMessageRequest {
-    fn passthrough(&self) -> &serde_json::Map<String, Value> {
-        &self.other
+    fn passthrough(&self) -> Option<&serde_json::Map<String, Value>> {
+        Some(&self.other)
     }
 }
 
 #[cfg(feature = "axum")]
 impl RecordedRequest for openai_protocol::messages::CountMessageTokensRequest {
-    fn passthrough(&self) -> &serde_json::Map<String, Value> {
-        &self.other
+    fn passthrough(&self) -> Option<&serde_json::Map<String, Value>> {
+        Some(&self.other)
     }
 }
+
+#[cfg(feature = "axum")]
+impl RecordedRequest for ResponsesRequest {}
 
 /// Drives one request case through `ValidatedJson::<T>` and verifies the
 /// outcome against the case's expectation.
@@ -622,26 +906,38 @@ fn drive_request_case<T: RecordedRequest>(
             RequestExpectation::Accept {
                 passthrough_keys,
                 re_serialized,
+                absent_pointers,
             },
             Ok(ValidatedJson(parsed)),
         ) => {
             let body_obj = case.body.as_ref().and_then(Value::as_object);
-            for key in passthrough_keys {
-                let expected = body_obj.and_then(|obj| obj.get(key)).ok_or_else(|| {
+            if !passthrough_keys.is_empty() {
+                let passthrough = parsed.passthrough().ok_or_else(|| {
                     format!(
-                        "case {}: passthrough key {key:?} missing from input body",
+                        "case {}: expects passthrough keys {passthrough_keys:?}, \
+                         but request type has no passthrough map",
                         case.id
                     )
                 })?;
-                assert_eq!(
-                    parsed.passthrough().get(key),
-                    Some(expected),
-                    "case {}: passthrough key {key:?} mismatch in other={:?}",
-                    case.id,
-                    parsed.passthrough()
-                );
+                for key in passthrough_keys {
+                    let expected = body_obj.and_then(|obj| obj.get(key)).ok_or_else(|| {
+                        format!(
+                            "case {}: passthrough key {key:?} missing from input body",
+                            case.id
+                        )
+                    })?;
+                    assert_eq!(
+                        passthrough.get(key),
+                        Some(expected),
+                        "case {}: passthrough key {key:?} mismatch in other={passthrough:?}",
+                        case.id,
+                    );
+                }
             }
-            if !passthrough_keys.is_empty() || !re_serialized.is_empty() {
+            if !passthrough_keys.is_empty()
+                || !re_serialized.is_empty()
+                || !absent_pointers.is_empty()
+            {
                 let wire = serde_json::to_value(&parsed).map_err(|err| {
                     format!(
                         "case {}: accepted request failed to serialize: {err}",
@@ -662,19 +958,7 @@ fn drive_request_case<T: RecordedRequest>(
                         case.id
                     );
                 }
-                for (pointer, expected) in re_serialized {
-                    let actual = wire.pointer(pointer).ok_or_else(|| {
-                        format!(
-                            "case {}: missing pointer {pointer} in re-serialized {wire}",
-                            case.id
-                        )
-                    })?;
-                    assert_eq!(
-                        actual, expected,
-                        "case {}: pointer {pointer} mismatch in {wire}",
-                        case.id
-                    );
-                }
+                check_wire_pointers(&case.id, &wire, re_serialized, absent_pointers)?;
             }
         }
         (RequestExpectation::Accept { .. }, Err(response)) => {
@@ -799,12 +1083,25 @@ fn recorded_cases_hold_every_published_family() -> Result<(), String> {
                     }
                 }
             }
+            "responses" => {
+                for case in &suite.request_cases {
+                    match case.endpoint.as_deref() {
+                        None => drive_request_case::<ResponsesRequest>(&runtime, case)?,
+                        Some(other) => {
+                            return Err(format!("case {}: unknown endpoint {other}", case.id));
+                        }
+                    }
+                }
+            }
             other => {
                 return Err(format!("unhandled family in request test: {other}"));
             }
         }
 
-        cases += suite.request_cases.len() + suite.response_cases.len() + suite.stream_cases.len();
+        cases += suite.request_cases.len()
+            + suite.response_cases.len()
+            + suite.response_parse_cases.len()
+            + suite.stream_cases.len();
         departures += suite.departures.len();
         undecided_departures += suite
             .departures

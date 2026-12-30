@@ -189,8 +189,9 @@ Each refusal that prints "is not in this build" has an item here.
   The families keep their pools' sizes, for such a model those that a binding of it places.
   The drawn family holds the request to its own labelled workers, or sheds it.
 
-- A binding's labels on two kinds of call at an SMG gateway, which read no binding by design.
-  They are a provider's request, and a call that the gateway sends to every worker or to the first healthy one.
+- A binding's labels on two kinds of call at an SMG gateway, by design.
+  A provider's request reads its binding for the rate limits of its `admission` alone.
+  A call that the gateway sends to every worker, or to the first healthy one, reads no binding.
   Where the gateway serves more than one model, its regular HTTP router states a request that names none under the wildcard `unknown`: a labelled binding that names a model does not take it.
 
 - A match by a request's estimated uncached tokens (`match.uncached_tokens`) under a host that states no estimate, and beside the things below.
@@ -218,14 +219,14 @@ Each refusal that prints "is not in this build" has an item here.
   It reads no record of sent prefixes and no tree a host lends, and under a lent placement map it reads the whole prompt.
   The policy spec's page has [the field](docs/policy-spec.md#the-estimated-uncached-tokens).
 
-- A binding that matches on a fact of the request, beside a shadow whose profile reads who holds a prompt and beside the things below.
+- A binding that matches on a fact of the request, beside a compare profile that reads who holds a prompt and beside the things below.
   The fields are `match.prompt_tokens`, `match.uncached_tokens`, `match.tenant`, `match.priority` and `match.header`.
-  A document that states one is refused where a binding of it states a shadow whose profile reads who holds a prompt.
+  A document that states one is refused where a binding of it states a compare profile that reads who holds a prompt.
   Every host takes `view.routing_key` and its target source beside a request match on any plan, subject to the estimate rule below.
   Such a document's profiles that read a hash ring (`consistent-hash`) may read it by two rules for one model's requests: a prompt's heads at two depths, or its heads beside the routing key.
   That holds under a host whose requests state the places of the profile that decides them: one that lends no ring, and one that asks by the placing calls (`StageRegistry::asking_by_placing_calls`), as an SMG gateway does.
   Each request is then stated the places of its own binding's profile, and a profile a request names is stated its own.
-  A shadow of another rule than its binding's own profile is lent no ring: its stage places by a ring of its own.
+  A compare profile of another rule than its binding's own profile is lent no ring: its stage places by a ring of its own.
   The standalone service takes two such bindings too: a frame's one list of places is the deciding profile's, at the gateway that makes the frame and at the service.
   The deciding profile is the request's own binding's, or the one the request names.
   The service reads the places a frame states by that profile's word: the routing key's own place, or the places of the prompt's heads.
@@ -262,12 +263,12 @@ Each refusal that prints "is not in this build" has an item here.
   A host that links the library and asks the engine by the placing calls alone makes the same call.
   One whose own maker asks `AppliedSpec::key_sources_of` calls `StageRegistry::keying_by_binding` itself.
 
-- A `pd-pair` or `epd` side's shadow that reads who holds a prompt or a hash ring, beside a match on a fact of the request.
-  No host takes such a shadow, wherever in the document the match stands.
-  The validator refuses each at the side's own path, `bindings[N].shadow.prefill` or `bindings[N].shadow.decode`, in words that name the binding's plan, the side's shadow and what it reads.
-  A single's shadow that reads who holds a prompt is refused beside such a match too.
-  A side's own profile may read the ring there on a binding that names no canary: what answers for a model's place on a lent ring names no side's shadow.
-  Any other shadow of a side stands there: each of a pair's decisions, an encode request's too, asks the shadows of its request's own binding.
+- A `pd-pair` or `epd` side's compare profile that reads who holds a prompt or a hash ring, beside a match on a fact of the request.
+  No host takes such a compare profile, wherever in the document the match stands.
+  The validator refuses each at the side's own path, `bindings[N].compare.prefill` or `bindings[N].compare.decode`, in words that name the binding's plan, the side's compare profile and what it reads.
+  A single's compare profile that reads who holds a prompt is refused beside such a match too.
+  A side's own profile may read the ring there on a binding that names no canary: what answers for a model's place on a lent ring names no side's compare profile.
+  Any other compare profile of a side stands there: each of a pair's decisions, an encode request's too, asks the compare profiles of its request's own binding.
 
 - A target source that a request's estimate could choose where its whole prompt would not find it, in a document a binding of which matches by `match.uncached_tokens`.
   The number is read under the binding that the request's whole prompt finds, where that binding's profile reads it.
@@ -343,7 +344,7 @@ Each refusal that prints "is not in this build" has an item here.
   It names its profiles by side of the pair (`canary.profile`), and a pair falls on one side at its first decision and at its decode decided again.
   Under `epd` that pair is an encode request's.
   The canary may name a profile for the encode side too (`canary.profile.encode`): it places each item of a request the canary takes, and the binding's own encode profile places every other request's items.
-  A canary stands beside a `shadow` on its binding.
+  A canary stands beside a `compare` profile on its binding.
   A canary stands in a document that matches on a fact of the request, on a binding of each plan: a request is asked the canary of the binding it takes.
   A `single` binding's canary takes a profile that reads cached blocks behind a profile that reads none, as `cache_aware` behind `least_load`.
   A request the canary takes is then named the workers that hold its prompt, and every other request is named none.
@@ -351,7 +352,7 @@ Each refusal that prints "is not in this build" has an item here.
 - A canary profile that reads cached-block rows another way than its binding's profile.
   A copy of `cache_aware`'s stages with one plugin stage is such a profile behind `cache_aware`.
 
-- A canary that needs its own holder column on a `pd-pair` or `epd` side, beside a request match or beside a `shadow`.
+- A canary that needs its own holder column on a `pd-pair` or `epd` side, beside a request match or beside a `compare` profile.
   On a pair side, a different `accounting_ttl_ms` under `source: merged` also fails at `canary.profile.<side>`.
 
 - A canary profile with a hash ring place of its own, on a side of a `pd-pair` or an `epd` binding.
@@ -455,6 +456,7 @@ Each refusal that prints "is not in this build" has an item here.
   Without `StageRegistry::holding_labels`, a binding's `labels` prints "holding a binding's workers to labels".
   A binding's `override: allowed` prints "the profile override header": it needs `StageRegistry::naming_profiles`.
   A sessions rule's `issue_session_id` prints "issuing a session id": it needs `StageRegistry::issuing_session_ids`.
+  An `index` entry's `peer_reads` prints "naming a peer": it needs `StageRegistry::naming_peers`.
   A written `scheduler` needs `StageRegistry::holding_requests` and prints "a scheduler, under a host that holds no request".
   A per-tenant rate limit needs `StageRegistry::stating_tenants`.
   Otherwise the validator reports "a rate limit by tenant, under a host that states no tenant" at `shared`.

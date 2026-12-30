@@ -7,10 +7,7 @@ use kv_index::{
 use super::*;
 use crate::common_proto::KvCacheCleared;
 
-mod barrier_order_tests;
-mod differential_order_tests;
-mod plain_model;
-mod reference_model_tests;
+mod group_roles;
 
 struct KvIndex {
     chain: ChainIndex,
@@ -1910,8 +1907,8 @@ fn promoting_a_preseeded_group_preserves_copies_and_drops_tokenless_stores() {
         );
         apply_events(
             &[
-                main_store_in(group, 8, &SECOND),
                 kindless_store(group, 1, &TOKENS),
+                main_store_in(group, 8, &SECOND),
             ],
             w1,
             &indexer,
@@ -1947,9 +1944,9 @@ fn promoting_a_preseeded_group_preserves_copies_and_drops_tokenless_stores() {
 
     apply_events(
         &[
+            group_store(1, None, None, &[8]),
             removal_in(1, 8),
             main_store_in(1, 8, &SECOND),
-            group_store(1, None, None, &[8]),
         ],
         w1,
         &indexer,

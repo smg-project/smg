@@ -428,6 +428,44 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
             .is_some_and(|v| v == "true")
     }
 
+    /// Validated native gRPC Realtime capabilities discovered at registration, parsed once when
+    /// the worker was built; `None` for HTTP, direct-ZMQ, older gRPC workers, and workers that
+    /// only carry the legacy `"realtime"` label.
+    fn native_realtime_capabilities(&self) -> Option<&crate::realtime::NativeRealtimeCapabilities> {
+        None
+    }
+
+    /// Whether this worker supports the gateway's native gRPC Realtime protocol version and, when
+    /// pinned to a DP rank, advertises that rank (treating an empty rank list as `[0]`). Live
+    /// readiness is enforced via worker availability and retryable pre-open refusals.
+    fn is_native_realtime_capable(&self) -> bool {
+        let Some(caps) = self.native_realtime_capabilities() else {
+            return false;
+        };
+        if caps.max_sessions == 0
+            || !caps.supports_version(crate::realtime::REALTIME_PROTOCOL_VERSION)
+        {
+            return false;
+        }
+        match self.dp_rank() {
+            Some(rank) => u32::try_from(rank).is_ok_and(|r| caps.supports_dp_rank(r)),
+            None => true,
+        }
+    }
+
+    /// Whether this worker serves Realtime as an HTTP relay or natively over gRPC.
+    fn realtime_transport_kind(&self) -> Option<crate::realtime::RealtimeTransportKind> {
+        match self.connection_mode() {
+            ConnectionMode::Grpc if self.native_realtime_capabilities().is_some() => {
+                Some(crate::realtime::RealtimeTransportKind::NativeGrpc)
+            }
+            ConnectionMode::Http if self.is_realtime_capable() => {
+                Some(crate::realtime::RealtimeTransportKind::HttpRelay)
+            }
+            ConnectionMode::Http | ConnectionMode::Grpc | ConnectionMode::Zmq => None,
+        }
+    }
+
     /// Get the current circuit breaker state for observability/debugging.
     fn circuit_breaker_state(&self) -> CircuitState;
 
@@ -746,6 +784,19 @@ pub trait Worker: Any + Send + Sync + fmt::Debug + 'static {
     /// Check if this worker supports a specific model.
     fn supports_model(&self, model_id: &str) -> bool {
         self.metadata().supports_model(model_id)
+    }
+
+    /// The id of the model card that `model_id` names, by its id or else by an alias.
+    fn canonical_model_id(&self, model_id: &str) -> Option<String> {
+        let mut named = None;
+        self.any_model(&mut |card| {
+            let id = card.id == model_id;
+            if id || (named.is_none() && card.matches(model_id)) {
+                named = Some(card.id.clone());
+            }
+            id
+        });
+        named
     }
 
     /// Get all models this worker can serve.
@@ -1089,6 +1140,8 @@ pub struct BasicWorker {
     pub(crate) zmq_rank_discovery: ZmqRankDiscovery,
     pub metadata: WorkerMetadata,
     pub(crate) prepared_input: Option<Arc<PreparedInputCapability>>,
+    pub(crate) native_realtime_capabilities:
+        Option<Arc<crate::realtime::NativeRealtimeCapabilities>>,
     pub runtime: ArcSwap<WorkerRuntime>,
     pub(crate) engine_activity: ArcSwap<EngineActivity>,
     pub circuit_breaker: ArcSwap<CircuitBreaker>,
@@ -1138,6 +1191,7 @@ impl Clone for BasicWorker {
             metadata: self.metadata.clone(),
             zmq_rank_discovery: self.zmq_rank_discovery.clone(),
             prepared_input: self.prepared_input.clone(),
+            native_realtime_capabilities: self.native_realtime_capabilities.clone(),
             completion_sink: Arc::clone(&self.completion_sink),
             metric_handles: Arc::clone(&self.metric_handles),
             load_key: self.load_key.clone(),
@@ -1345,7 +1399,29 @@ impl BasicWorker {
     // `AVAILABLE_CODE` fast path.
     #[inline(never)]
     fn breaker_allows(&self, rt: &Arc<WorkerRuntime>) -> bool {
+        crate::runtime::summary_hook(19);
         self.breaker_state(rt) != CircuitState::Open
+    }
+
+    /// [`Worker::routing_state`] from the facts as they stand, not as they were last published. A
+    /// worker that is not ready cannot execute: its breaker is not asked, which can start a trial.
+    #[inline(never)]
+    pub fn live_routing_state(&self) -> RoutingState {
+        let rt = self.runtime.load();
+        self.live_state(&rt, || rt.status() == WorkerStatus::Ready)
+    }
+
+    #[inline(always)]
+    fn live_state(&self, rt: &Arc<WorkerRuntime>, asks: impl Fn() -> bool) -> RoutingState {
+        let (facts, can_execute) = rt.facts_with(|| asks() && self.breaker_allows(rt));
+        RoutingState {
+            healthy: facts.status() == WorkerStatus::Ready,
+            can_execute: can_execute == Some(true),
+            load: rt.load(),
+            processed: rt.processed_requests(),
+            overloaded: facts.overloaded(),
+            stalled: facts.stall().is_some(),
+        }
     }
 
     /// Every fact is stored before its publish is called, so the last publish in lock order reads
@@ -1353,38 +1429,43 @@ impl BasicWorker {
     fn publish_state_under(
         &self,
         rt: &Arc<WorkerRuntime>,
-        forget_previous: bool,
+        forced: bool,
         in_flight: Option<crate::runtime::RoutingMutationGuard>,
     ) {
         let notify = {
             let _publish = rt.publish_lock();
-            self.publish_state_locked(rt, forget_previous)
+            self.publish_state_locked(rt, forced)
         };
         drop(in_flight);
         rt.notify_or_defer_readiness(usize::from(notify));
     }
 
-    fn publish_state_locked(&self, rt: &WorkerRuntime, forget_previous: bool) -> bool {
+    fn publish_state_locked(&self, rt: &Arc<WorkerRuntime>, forced: bool) -> bool {
+        let stale = |p: u8| (p & STALE_BIT == 0).then_some(p | STALE_BIT);
         if self.superseded.load(Ordering::Acquire) {
-            return rt
-                .update_published_state_raw(|p| (p & STALE_BIT == 0).then_some(p | STALE_BIT), None)
-                .1;
+            return rt.update_published_state_raw(stale, None).1;
         }
-        if forget_previous {
-            let _ = rt.update_published_state_raw(|p| (p != 0).then_some(0), None);
-        }
-        let (status, stall) = (rt.status(), rt.stall_reason());
-        let circuit_open = self.circuit_breaker.load().peek_state() == CircuitState::Open;
-        let index = routing_state_series(status, rt.is_overloaded(), stall, circuit_open);
+        // The breaker of the runtime's owner counts, also in a view that a replacement has overtaken.
+        let (owner, own) = (rt.liveness_guard.load(), self.circuit_breaker.load());
+        let breaker = owner.as_deref().map_or(&**own, |g| &*g.breaker);
+        // An `available` code answers a read alone, so it too must be of one moment.
+        let closed = || breaker.peek_state() != CircuitState::Open;
+        let (facts, Some(closed)) = rt.facts_with(closed) else {
+            // The writer that moved them publishes next, or the next read does.
+            return rt.update_published_state_raw(stale, None).1;
+        };
+        let (status, stall, circuit_open) = (facts.status(), facts.stall(), !closed);
+        let index = routing_state_series(status, facts.overloaded(), stall, circuit_open);
         let series = index as u8 + 1;
         let code = series | (u8::from(circuit_open) * BREAKER_OPEN_BIT);
         let ready = status == WorkerStatus::Ready && !circuit_open && stall.is_none();
         let (prev, notify) =
             rt.update_published_state_raw(|p| (p != code).then_some(code), Some(ready));
         let previous = prev & SERIES_MASK;
-        if previous == series {
+        if previous == series && !forced && prev & STALE_BIT == 0 {
             return notify;
         }
+        let previous = if previous == series { 0 } else { previous };
         let (state, reason) = ROUTING_STATE_SERIES[index];
         Metrics::set_worker_state(self.url(), state, reason, true);
         if let Some(left) = (previous as usize).checked_sub(1) {
@@ -1512,10 +1593,11 @@ impl BasicWorker {
             other.superseded.store(true, Ordering::Release);
             self.runtime.load().invalidate_routing_summaries();
         }
-        self.publish_state();
 
         self.adopt_backend_client_from(other);
+        // Ahead of the publish, which goes by the breaker of the guard.
         self.attach_liveness_guard(true);
+        self.publish_state();
         if !same_engine {
             let _liveness = shared_runtime.liveness_lock();
             shared_runtime.forget_load_records();
@@ -1790,6 +1872,10 @@ impl Worker for BasicWorker {
 
     fn prepared_input(&self) -> Option<&PreparedInputCapability> {
         self.prepared_input.as_deref()
+    }
+
+    fn native_realtime_capabilities(&self) -> Option<&crate::realtime::NativeRealtimeCapabilities> {
+        self.native_realtime_capabilities.as_deref()
     }
 
     fn url(&self) -> &str {
@@ -2115,15 +2201,12 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false, None);
         }
-        rt.status() == WorkerStatus::Ready
-            && !rt.is_overloaded()
-            && rt.stall_reason().is_none()
-            && self.breaker_allows(&rt)
+        // The breaker of a worker that is out anyway is not asked.
+        rt.facts().eligible() && self.live_routing_state().eligible()
     }
 
     fn is_healthy_and_eligible(&self) -> bool {
-        let rt = self.runtime.load();
-        rt.status() == WorkerStatus::Ready && !rt.is_overloaded() && rt.stall_reason().is_none()
+        self.runtime.load().facts().eligible()
     }
 
     fn completion_sink(&self) -> Option<Arc<dyn RequestCompletionSink>> {
@@ -2158,14 +2241,7 @@ impl Worker for BasicWorker {
         if code & STALE_BIT != 0 {
             self.publish_state_under(&rt, false, None);
         }
-        RoutingState {
-            healthy: rt.status() == WorkerStatus::Ready,
-            can_execute: self.breaker_allows(&rt),
-            load: rt.load(),
-            processed: rt.processed_requests(),
-            overloaded: rt.is_overloaded(),
-            stalled: rt.stall_reason().is_some(),
-        }
+        self.live_state(&rt, || true)
     }
 
     fn published_available(&self) -> bool {
@@ -2243,6 +2319,16 @@ impl Worker for BasicWorker {
             return card_by_name(&active.models, &active.index, model_id).is_some();
         }
         self.metadata.supports_model(model_id)
+    }
+
+    fn canonical_model_id(&self, model_id: &str) -> Option<String> {
+        let active = self.card_index.active.load();
+        let card = if active.models.is_wildcard() {
+            self.metadata.find_model(model_id)
+        } else {
+            card_by_name(&active.models, &active.index, model_id)
+        };
+        card.map(|card| card.id.clone())
     }
 
     fn models(&self) -> Vec<ModelCard> {

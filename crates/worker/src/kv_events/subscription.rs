@@ -4,11 +4,13 @@
 use std::{
     collections::{hash_map::RandomState, VecDeque},
     hash::{BuildHasher, Hasher},
+    num::NonZeroUsize,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Weak,
+        Arc, LazyLock, Weak,
     },
     task::{Context, Poll, Wake, Waker},
+    thread::available_parallelism,
     time::{Duration, Instant},
 };
 
@@ -65,9 +67,10 @@ pub trait PushedLoadSink: Send + Sync {
     );
 
     /// Take a record received at `received_at` with conservative `sent_by` anchor for `sampled_at`
-    /// dispatch accounting only (not an upper bound on sample time, and never for poll ordering or
-    /// freshness). The default forwards `received_at` unchanged for SemVer safety; monitor sinks
-    /// should override this to call [`WorkerMonitor::apply_pushed_load_sent_by`].
+    /// and placeholder `observe_at` dispatch accounting only (not an upper bound on sample time,
+    /// and never for poll ordering or freshness). The default forwards `received_at` unchanged for
+    /// SemVer safety; monitor sinks should override this to call
+    /// [`WorkerMonitor::apply_pushed_load_sent_by`].
     fn push_load_sent_by(
         self: Arc<Self>,
         worker: &Arc<dyn Worker>,
@@ -83,8 +86,8 @@ pub trait PushedLoadSink: Send + Sync {
     /// attestations when the load stream connects; one that drops them does nothing.
     fn stream_connected(&self, worker: &Arc<dyn Worker>);
 
-    /// A reconcile found that the registered worker needs no stream (whether it had one or not),
-    /// or the host refused the carrier's stream with terminal
+    /// A reconcile or an add found that the registered worker needs no stream (whether it had one or
+    /// not), or the host refused the carrier's stream with terminal
     /// [`KvEventOpen::Skip`](super::KvEventOpen::Skip); a sink that forwards records to a monitor
     /// withdraws its pushed loads here. Runs under the collector's slot lock, which every worker's
     /// stream shares, so it must not block or call the collector.
@@ -163,10 +166,24 @@ const RECONNECT_FLOOR: Duration = Duration::from_millis(INITIAL_RECONNECT_DELAY_
 /// sink, since the servicers resume after the cursor and never resend them.
 const MAX_RECONNECT_DELAY_MS: u64 = 5_000;
 
-/// A sink's removal of a worker can be CPU-bound; it runs off Tokio workers, with this many at once
-/// during fleet-wide drains.
-pub const MAX_CONCURRENT_SINK_REMOVALS: usize = 4;
+/// Silence limit for gRPC streams after pushing a load record (4x 5 s idle heartbeat).
+const STREAM_SILENCE_TIMEOUT: Duration = Duration::from_secs(20);
+
+const MIN_CONCURRENT_SINK_REMOVALS: usize = 4;
+
+/// Upper bound on concurrent CPU-bound worker removals off Tokio workers during fleet-wide drains;
+/// runtime concurrency scales with `available_parallelism()` in `[4, MAX_CONCURRENT_SINK_REMOVALS]`.
+pub const MAX_CONCURRENT_SINK_REMOVALS: usize = 32;
 pub static SINK_REMOVAL_PERMITS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+
+fn sink_removal_concurrency(available_parallelism: usize) -> usize {
+    available_parallelism.clamp(MIN_CONCURRENT_SINK_REMOVALS, MAX_CONCURRENT_SINK_REMOVALS)
+}
+
+static HOST_SINK_REMOVAL_PERMITS: LazyLock<Semaphore> = LazyLock::new(|| {
+    let cpus = available_parallelism().map_or(MIN_CONCURRENT_SINK_REMOVALS, NonZeroUsize::get);
+    Semaphore::new(sink_removal_concurrency(cpus))
+});
 
 enum StreamResult {
     Ended,
@@ -353,6 +370,25 @@ impl<S: KvEventSink> WorkerSubscription<'_, S> {
             Role::Loads => (0, 0),
         }
     }
+
+    /// The stream is on the carrier's own connection: it says nothing of another member's.
+    fn note_record(&self, member: &Arc<dyn Worker>) {
+        if Arc::ptr_eq(member, self.worker) {
+            liveness::on_contact(member);
+        } else {
+            liveness::on_sibling_record(member);
+        }
+    }
+
+    /// A failure of that connection, or no answer on it in time, carries a source. A status without
+    /// one is the engine's answer, or that of what stands for it: to every member.
+    fn note_failure(&self, member: &Arc<dyn Worker>, error: &tonic::Status, what: &'static str) {
+        if Arc::ptr_eq(member, self.worker) {
+            liveness::on_contact_failed(member, what);
+        } else if std::error::Error::source(error).is_none() {
+            liveness::on_sibling_refused(member);
+        }
+    }
 }
 
 /// Returns `true` when the worker left; a contact ends the sleep early, but never before
@@ -421,9 +457,12 @@ async fn subscribe_with_resync(
         attempt = tokio::time::timeout(deadline, call) => match attempt {
             Ok(Ok(stream)) => Subscribed::Stream(stream),
             Ok(Err(status)) => Subscribed::Refused(status),
-            Err(_) => Subscribed::Refused(tonic::Status::unavailable(format!(
-                "SubscribeKvEvents did not answer within {deadline:?}"
-            ))),
+            Err(late) => {
+                let words = format!("SubscribeKvEvents did not answer within {deadline:?}");
+                let mut status = tonic::Status::unavailable(words);
+                status.set_source(Arc::new(late));
+                Subscribed::Refused(status)
+            }
         },
         () = async {
             woken(wake).await;
@@ -597,6 +636,49 @@ impl<S: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin> TrackedStrea
     }
 }
 
+/// Read the next batch, failing with `DeadlineExceeded` after `limit` of silence. `silence` is
+/// re-armed only once it fires, so it must be created with `limit` and every call sharing it must
+/// pass that same `limit`: a shorter one would time out late.
+async fn next_within<St>(
+    stream: &mut TrackedStream<St>,
+    mut silence: std::pin::Pin<&mut tokio::time::Sleep>,
+    limit: Option<Duration>,
+) -> Option<(Result<KvEventBatch, tonic::Status>, Instant, Instant)>
+where
+    St: Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin,
+{
+    use std::future::Future as _;
+
+    let mut next = std::pin::pin!(cooperative(stream.next_batch()));
+    let mut waiting_since: Option<tokio::time::Instant> = None;
+    std::future::poll_fn(|cx| {
+        if let Poll::Ready(item) = next.as_mut().poll(cx) {
+            return Poll::Ready(item);
+        }
+        let Some(limit) = limit else {
+            return Poll::Pending;
+        };
+        let started = *waiting_since.get_or_insert_with(tokio::time::Instant::now);
+        let deadline = started + limit;
+        if silence.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        silence.as_mut().reset(deadline);
+        if silence.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        let now = tokio::time::Instant::now().into_std();
+        Poll::Ready(Some((
+            Err(tonic::Status::deadline_exceeded(format!(
+                "KV event stream silent for {limit:?}"
+            ))),
+            now,
+            now,
+        )))
+    })
+    .await
+}
+
 pub(super) struct Rounds;
 
 impl Rounds {
@@ -604,7 +686,29 @@ impl Rounds {
         worker_url: &str,
         f: impl FnOnce() -> usize + Send + 'static,
     ) -> usize {
-        let Ok(permit) = SINK_REMOVAL_PERMITS.acquire().await else {
+        Self::run_sink_removal_with(
+            &HOST_SINK_REMOVAL_PERMITS,
+            &SINK_REMOVAL_PERMITS,
+            worker_url,
+            f,
+        )
+        .await
+    }
+
+    async fn run_sink_removal_with(
+        host_permits: &'static Semaphore,
+        permits: &'static Semaphore,
+        worker_url: &str,
+        f: impl FnOnce() -> usize + Send + 'static,
+    ) -> usize {
+        let Ok(host_permit) = host_permits.acquire().await else {
+            error!(
+                worker_url = %Endpoint::redacted_str(worker_url),
+                "Host index cleanup semaphore closed"
+            );
+            return 1;
+        };
+        let Ok(permit) = permits.acquire().await else {
             error!(
                 worker_url = %Endpoint::redacted_str(worker_url),
                 "Index cleanup semaphore closed"
@@ -612,7 +716,7 @@ impl Rounds {
             return 1;
         };
         let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permits = (permit, host_permit);
             f()
         })
         .await;
@@ -995,7 +1099,9 @@ impl Rounds {
                         "KV event replay cursor expired; clearing worker state and requesting a current snapshot"
                     );
                     if let Role::Index { sink, id } = sub.role {
-                        sink.resync(id, None, ResyncReason::OutOfRange);
+                        in_blocking_section(|| {
+                            sink.resync(id, None, ResyncReason::OutOfRange);
+                        });
                         sub.incarnation.store(0, Ordering::Relaxed);
                         if let Some(state) = sub.worker.runtime_state() {
                             state.record_kv_event_resync(ResyncReason::OutOfRange);
@@ -1006,7 +1112,7 @@ impl Rounds {
                 }
                 if liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
-                        liveness::on_contact_failed(member, "kv subscribe");
+                        sub.note_failure(member, &e, "kv subscribe");
                     }
                 }
                 warn!(
@@ -1038,7 +1144,9 @@ impl Rounds {
         }
         if snapshot.is_some() && !matches!(&result, StreamResult::ResyncRequested) {
             if let Role::Index { sink, id } = sub.role {
-                sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                in_blocking_section(|| {
+                    sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                });
                 if let Some(state) = sub.worker.runtime_state() {
                     state.record_kv_event_resync(ResyncReason::SnapshotAbandoned);
                 }
@@ -1077,7 +1185,7 @@ impl Rounds {
                         "KV event subscriber fell behind; clearing worker state and requesting a current snapshot"
                     );
                     if let Role::Index { sink, id } = sub.role {
-                        sink.resync(id, None, ResyncReason::DataLoss);
+                        in_blocking_section(|| sink.resync(id, None, ResyncReason::DataLoss));
                         sub.incarnation.store(0, Ordering::Relaxed);
                         if let Some(state) = sub.worker.runtime_state() {
                             state.record_kv_event_resync(ResyncReason::DataLoss);
@@ -1088,7 +1196,7 @@ impl Rounds {
                 }
                 if liveness::is_connection_code(e.code()) {
                     for member in sub.roster.load().all() {
-                        liveness::on_contact_failed(member, "kv stream");
+                        sub.note_failure(member, &e, "kv stream");
                     }
                 }
                 warn!(
@@ -1138,7 +1246,9 @@ impl Rounds {
                     }
                 }
                 if let Role::Index { sink, id } = sub.role {
-                    sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                    in_blocking_section(|| {
+                        sink.resync(id, None, ResyncReason::SnapshotAbandoned);
+                    });
                     if let Some(state) = sub.worker.runtime_state() {
                         state.record_kv_event_resync(ResyncReason::SnapshotAbandoned);
                     }
@@ -1167,7 +1277,7 @@ impl Rounds {
         let roster = sub.roster.load();
         let mut resolved: Option<Option<Arc<dyn PushedLoadSink>>> = None;
         roster.for_rank_connected(dp_rank, |worker| {
-            liveness::on_contact(worker);
+            sub.note_record(worker);
             let sink = resolved.get_or_insert_with(|| sub.load_sink.and_then(Weak::upgrade));
             if let Some(sink) = sink {
                 Arc::clone(sink).push_load_sent_by(worker, dp_rank, load, received_at, sent_by);
@@ -1189,6 +1299,9 @@ impl Rounds {
         // streams buffer already-encoded frames ahead of this reader.
         let track = *sub.worker.connection_mode() != ConnectionMode::Zmq;
         let tracked = TrackedStream::new(stream, track, opened_at);
+        // Direct-ZMQ load streams replay cached samples on reopen, defeating liveness vetoes.
+        let silence_timeout = (*sub.worker.connection_mode() == ConnectionMode::Grpc)
+            .then_some(STREAM_SILENCE_TIMEOUT);
         let on_load =
             |b: &KvEventBatch, l: &EngineLoad, r, s| Self::forward_record(sub, b, l, r, s);
         let result = match sub.role {
@@ -1200,7 +1313,7 @@ impl Rounds {
                         sub.incarnation.store(inc, Ordering::Relaxed);
                     }
                     let roster = sub.roster.load();
-                    if !roster.for_rank(i32::from(rank), liveness::on_contact) {
+                    if !roster.for_rank(i32::from(rank), |worker| sub.note_record(worker)) {
                         roster.visit_if_live(sub.worker, liveness::on_contact);
                     }
                 };
@@ -1209,7 +1322,7 @@ impl Rounds {
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
                     () = wait_resync(resync.map(|watch| (watch, sub.avail))) => StreamResult::ResyncRequested,
                     result = Self::process_stream(
-                        tracked, runtime.as_deref(), sub.worker_url, Arc::as_ref(sink), id, snapshot, on_batch, on_load,
+                        tracked, runtime.as_deref(), sub.worker_url, Arc::as_ref(sink), id, snapshot, silence_timeout, on_batch, on_load,
                     ) => result,
                 }
             }
@@ -1219,7 +1332,7 @@ impl Rounds {
                     biased;
                     _ = &mut *shutdown_rx => return Drained::Shutdown,
                     result = Self::process_records(
-                        tracked, runtime.as_deref(), sub.worker_url, on_batch, on_load,
+                        tracked, runtime.as_deref(), sub.worker_url, silence_timeout, on_batch, on_load,
                     ) => result,
                 }
             }
@@ -1231,18 +1344,26 @@ impl Rounds {
         mut stream: TrackedStream<impl Stream<Item = Result<KvEventBatch, tonic::Status>> + Unpin>,
         runtime: Option<&WorkerRuntime>,
         worker_url: &str,
+        silence_timeout: Option<Duration>,
         mut on_batch: impl FnMut(&KvEventBatch),
         mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Instant, Instant),
     ) -> StreamResult {
+        let mut silence = std::pin::pin!(tokio::time::sleep(
+            silence_timeout.unwrap_or(STREAM_SILENCE_TIMEOUT)
+        ));
+        let mut silence_limit = None;
         // Each read takes one unit of the task's coop budget, so a stream whose batches stand ready
         // gives its thread back.
-        while let Some((result, received_at, sent_by)) = cooperative(stream.next_batch()).await {
+        while let Some((result, received_at, sent_by)) =
+            next_within(&mut stream, silence.as_mut(), silence_limit).await
+        {
             let batch = match result {
                 Ok(batch) => batch,
                 Err(e) => return StreamResult::Error(e),
             };
             on_batch(&batch);
             if let Some(load) = &batch.load {
+                silence_limit = silence_timeout;
                 on_load(&batch, load, received_at, sent_by);
             }
             let disposition = if Self::is_load_only(&batch) {
@@ -1270,16 +1391,24 @@ impl Rounds {
         sink: &S,
         id: S::Id,
         snapshot: &mut Option<SnapshotProgress>,
+        silence_timeout: Option<Duration>,
         mut on_batch: impl FnMut(u16, &KvEventBatch),
         mut on_load: impl FnMut(&KvEventBatch, &EngineLoad, Instant, Instant),
     ) -> StreamResult {
         let mut misfit_rank_said = false;
-        while let Some((result, received_at, sent_by)) = cooperative(stream.next_batch()).await {
+        let mut silence = std::pin::pin!(tokio::time::sleep(
+            silence_timeout.unwrap_or(STREAM_SILENCE_TIMEOUT)
+        ));
+        let mut silence_limit = None;
+        while let Some((result, received_at, sent_by)) =
+            next_within(&mut stream, silence.as_mut(), silence_limit).await
+        {
             let batch = match result {
                 Ok(batch) => batch,
                 Err(e) => return StreamResult::Error(e),
             };
             if let Some(load) = &batch.load {
+                silence_limit = silence_timeout;
                 on_load(&batch, load, received_at, sent_by);
                 if Self::is_load_only(&batch) {
                     Metrics::record_kv_event_batch(
@@ -1308,10 +1437,11 @@ impl Rounds {
                 }
                 continue;
             };
+            let mut opens_snapshot = false;
             if let Some(chunk) = &batch.snapshot {
                 match count_snapshot_chunk(snapshot, chunk) {
                     Ok(true) => {
-                        sink.resync(id, None, ResyncReason::Snapshot);
+                        opens_snapshot = true;
                         if let Some(state) = runtime {
                             state.record_kv_event_resync(ResyncReason::Snapshot);
                         }
@@ -1329,7 +1459,7 @@ impl Rounds {
                     sequence: batch.sequence_number,
                 });
             }
-            match admit_batch(sink, id, rank, &batch) {
+            match admit_batch(sink, id, rank, &batch, opens_snapshot) {
                 BatchOutcome::Applied => {
                     on_batch(rank, &batch);
                     if let Some(state) = runtime {
@@ -1385,6 +1515,7 @@ pub fn batch_rank(batch: &KvEventBatch) -> Option<u16> {
 /// The steps of one batch past which the sink admits it in a blocking
 /// section of the runtime: one per event, named block, and stored token id.
 /// Past this count, queued tasks move to another thread while `admit` runs.
+/// A clear is past any count: it does not name the blocks it drops.
 const BLOCKING_ADMIT_STEPS: usize = 32_768;
 
 fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
@@ -1406,29 +1537,45 @@ fn takes_more_steps_than(batch: &KvEventBatch, limit: usize) -> bool {
                 steps = steps.saturating_add(removed.block_hashes.len());
                 steps > limit
             }
-            Some(kv_cache_event::Data::Cleared(_)) | None => steps > limit,
+            Some(kv_cache_event::Data::Cleared(_)) => true,
+            None => steps > limit,
         }
     })
 }
 
 /// `block_in_place` is used only on a multi-thread runtime, where this loop runs as a spawned task;
-/// a single-thread runtime admits in place.
+/// a single-thread runtime runs `call` in place.
+fn in_blocking_section<T>(call: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+
+    let multi_thread = Handle::try_current()
+        .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
+    if multi_thread {
+        tokio::task::block_in_place(call)
+    } else {
+        call()
+    }
+}
+
+/// A batch that opens a snapshot resyncs the sink first: either call may drop the stream's blocks.
 fn admit_batch<S: KvEventSink<Batch = KvEventBatch>>(
     sink: &S,
     id: S::Id,
     rank: u16,
     batch: &KvEventBatch,
+    opens_snapshot: bool,
 ) -> BatchOutcome {
-    use tokio::runtime::{Handle, RuntimeFlavor};
-
     let facts = batch_facts(batch);
-    let hands_on = takes_more_steps_than(batch, BLOCKING_ADMIT_STEPS)
-        && Handle::try_current()
-            .is_ok_and(|runtime| runtime.runtime_flavor() == RuntimeFlavor::MultiThread);
-    if hands_on {
-        tokio::task::block_in_place(|| sink.admit(id, rank, facts, batch))
-    } else {
+    let admit = || {
+        if opens_snapshot {
+            sink.resync(id, None, ResyncReason::Snapshot);
+        }
         sink.admit(id, rank, facts, batch)
+    };
+    if opens_snapshot || takes_more_steps_than(batch, BLOCKING_ADMIT_STEPS) {
+        in_blocking_section(admit)
+    } else {
+        admit()
     }
 }
 
@@ -1466,6 +1613,8 @@ fn count_snapshot_chunk(
 mod tests {
     mod contact_tests;
     mod fallback_tests;
+    mod offload_tests;
+    mod silence_tests;
 
     use std::sync::Mutex;
 
@@ -2200,11 +2349,11 @@ mod tests {
         );
     }
 
-    fn said_subscription<'a>(
+    fn said_subscription<'a, S: KvEventSink<Id = u8>>(
         worker: &'a Arc<dyn Worker>,
-        sink: &'a Arc<Said>,
+        sink: &'a Arc<S>,
         avail: &'a parking_lot::Mutex<()>,
-    ) -> WorkerSubscription<'a, Said> {
+    ) -> WorkerSubscription<'a, S> {
         WorkerSubscription {
             worker,
             worker_url: worker.url(),
@@ -3043,8 +3192,8 @@ mod tests {
                 })),
             }],
             snapshot: snapshot.then_some(KvSnapshotChunk {
-                index: 0,
-                count: 1,
+                index: 1,
+                count: 2,
                 blocks: blocks as u64,
                 unknown_before: 0,
             }),
@@ -3076,58 +3225,13 @@ mod tests {
         stream
     }
 
-    /// Returns whether a task ran while `sink.admit` held the call for `batch`.
-    async fn admit_ran_meanwhile(batch: KvEventBatch, wait: Duration, label: &str) -> bool {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            mpsc,
-        };
-
-        let (_worker, client) = connected(Script::Stream(vec![Ok(batch)]));
-        let stream = event_stream(&client).await;
-        // Inside `admit` the sink spawns a task and waits for its answer.
-        // The one worker thread is the sink's, so the task answers only
-        // from a thread the runtime handed the tasks to.
-        let ran_meanwhile = Arc::new(AtomicBool::new(false));
-        let sink = Said {
-            in_admit: Some(Box::new({
-                let ran_meanwhile = Arc::clone(&ran_meanwhile);
-                move || {
-                    let (answer, answered) = mpsc::channel();
-                    #[expect(
-                        clippy::disallowed_methods,
-                        reason = "the task answers the sink, which waits for it"
-                    )]
-                    tokio::spawn(async move { answer.send(()).ok() });
-                    let ran = answered.recv_timeout(wait).is_ok();
-                    ran_meanwhile.store(ran, Ordering::SeqCst);
-                }
-            })),
-            ..Said::default()
-        };
-        // The drain is a task of the worker thread, as in a host.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the case awaits the task to its end"
-        )]
-        let drain = tokio::spawn(async move {
-            Rounds::process_stream(
-                TrackedStream::new(stream, true, Instant::now()),
-                None,
-                URL,
-                &sink,
-                7,
-                &mut None,
-                |_, _| {},
-                |_, _, _, _| {},
-            )
-            .await
-        });
-        assert!(
-            matches!(drain.await, Ok(StreamResult::Ended)),
-            "{label}: the stream ends"
-        );
-        ran_meanwhile.load(Ordering::SeqCst)
+    /// The snapshot a stream has open when `batch` arrives: one for a chunk past the first.
+    fn open_before(batch: &KvEventBatch) -> Option<SnapshotProgress> {
+        let chunk = batch.snapshot.as_ref().filter(|chunk| chunk.index > 0)?;
+        Some(SnapshotProgress {
+            count: chunk.count,
+            next_index: chunk.index,
+        })
     }
 
     /// Steps of a tokenless batch: its events and stored or removed blocks.
@@ -3237,12 +3341,8 @@ mod tests {
             (BLOCKING_ADMIT_STEPS - 1, Duration::from_millis(100), false),
             (BLOCKING_ADMIT_STEPS, Duration::from_secs(10), true),
         ] {
-            let label = format!("{blocks} blocks");
-            let ran = admit_ran_meanwhile(one_event_batch(blocks), wait, &label).await;
-            assert_eq!(
-                ran, meanwhile,
-                "{label}: whether a task ran while the sink held the call"
-            );
+            let calls = offload_tests::probed_calls(one_event_batch(blocks), wait).await;
+            assert_eq!(calls, [("admit", meanwhile)], "{blocks} blocks");
         }
     }
 
@@ -3282,11 +3382,8 @@ mod tests {
         ];
 
         for (label, batch, wait, expected_off_thread) in cases {
-            let ran = admit_ran_meanwhile(batch, wait, label).await;
-            assert_eq!(
-                ran, expected_off_thread,
-                "{label}: whether a task ran while the sink held the call"
-            );
+            let calls = offload_tests::probed_calls(batch, wait).await;
+            assert_eq!(calls, [("admit", expected_off_thread)], "{label}");
         }
     }
 
@@ -3303,6 +3400,7 @@ mod tests {
             &sink,
             7,
             &mut None,
+            Some(STREAM_SILENCE_TIMEOUT),
             |_, _| {},
             |_, _, _, _| {},
         )
@@ -3470,6 +3568,7 @@ mod tests {
                             &sink,
                             7,
                             &mut snapshot,
+                            Some(STREAM_SILENCE_TIMEOUT),
                             |_, _| taken.set(taken.get() + 1),
                             |_, _, _, _| {},
                         );
@@ -3480,6 +3579,7 @@ mod tests {
                             TrackedStream::new(stream, true, Instant::now()),
                             None,
                             URL,
+                            Some(STREAM_SILENCE_TIMEOUT),
                             |_| taken.set(taken.get() + 1),
                             |_, _, _, _| {},
                         );
@@ -6072,6 +6172,572 @@ mod tests {
                 ResyncReason::SnapshotAbandoned,
                 ResyncReason::OutOfRange,
             ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sink_removals_scale_with_host_parallelism_up_to_cap() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Condvar, PoisonError,
+        };
+
+        assert_eq!(sink_removal_concurrency(0), MIN_CONCURRENT_SINK_REMOVALS);
+        assert_eq!(sink_removal_concurrency(1), MIN_CONCURRENT_SINK_REMOVALS);
+        assert_eq!(sink_removal_concurrency(2), MIN_CONCURRENT_SINK_REMOVALS);
+        assert_eq!(sink_removal_concurrency(4), 4);
+        assert_eq!(sink_removal_concurrency(16), 16);
+        assert_eq!(sink_removal_concurrency(64), MAX_CONCURRENT_SINK_REMOVALS);
+
+        struct CountingSink {
+            target: usize,
+            wait: Duration,
+            hold: Duration,
+            in_flight: AtomicUsize,
+            peak: AtomicUsize,
+            done: Mutex<bool>,
+            ready: Condvar,
+        }
+        impl CountingSink {
+            fn new(target: usize, wait: Duration, hold: Duration) -> Self {
+                Self {
+                    target,
+                    wait,
+                    hold,
+                    in_flight: AtomicUsize::new(0),
+                    peak: AtomicUsize::new(0),
+                    done: Mutex::new(false),
+                    ready: Condvar::new(),
+                }
+            }
+            fn peak(&self) -> usize {
+                self.peak.load(Ordering::Acquire)
+            }
+        }
+        impl KvEventSink for CountingSink {
+            type Id = usize;
+            type Batch = KvEventBatch;
+            fn admit(&self, _: Self::Id, _: u16, _: BatchFacts, _: &Self::Batch) -> BatchOutcome {
+                BatchOutcome::Applied
+            }
+            fn reconnected(&self, _: Self::Id) {}
+            fn resync(&self, _: Self::Id, _: Option<u16>, _: ResyncReason) {}
+            fn cursor(&self, _: Self::Id, _: u16) -> Option<KvCursor> {
+                None
+            }
+            fn removed(&self, _: Self::Id) {
+                let now = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                self.peak.fetch_max(now, Ordering::AcqRel);
+                {
+                    let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+                    if now >= self.target {
+                        *done = true;
+                        self.ready.notify_all();
+                    } else if !*done {
+                        let _ = self
+                            .ready
+                            .wait_timeout_while(done, self.wait, |reached| !*reached);
+                    }
+                }
+                if !self.hold.is_zero() {
+                    let hold = Mutex::new(());
+                    let guard = hold.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = Condvar::new().wait_timeout_while(guard, self.hold, |()| true);
+                }
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        let smoke = Arc::new(CountingSink::new(1, Duration::ZERO, Duration::ZERO));
+        let smoke_bg = Arc::clone(&smoke);
+        assert_eq!(
+            Rounds::run_sink_removal("grpc://127.0.0.1:8000", move || smoke_bg.removed_count(0))
+                .await,
+            1
+        );
+        assert_eq!(smoke.peak(), 1);
+
+        const PARALLEL: usize = 8;
+        static TEST_HOST: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+        static TEST_GLOBAL: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+        let wide = Arc::new(CountingSink::new(
+            PARALLEL,
+            Duration::from_secs(2),
+            Duration::ZERO,
+        ));
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in 0..PARALLEL {
+            let sink = Arc::clone(&wide);
+            tasks.spawn(async move {
+                Rounds::run_sink_removal_with(
+                    &TEST_HOST,
+                    &TEST_GLOBAL,
+                    "grpc://127.0.0.1:8000",
+                    move || sink.removed_count(id),
+                )
+                .await
+            });
+        }
+        let mut total = 0;
+        while let Some(res) = tasks.join_next().await {
+            total += res.expect("removal task joins");
+        }
+        assert_eq!(total, PARALLEL);
+        assert_eq!(wide.peak(), PARALLEL);
+
+        static SMALL_HOST: Semaphore = Semaphore::const_new(3);
+        static WIDE_GLOBAL: Semaphore = Semaphore::const_new(MAX_CONCURRENT_SINK_REMOVALS);
+        let capped = Arc::new(CountingSink::new(
+            3,
+            Duration::from_secs(2),
+            Duration::from_millis(40),
+        ));
+        let mut tasks = tokio::task::JoinSet::new();
+        for id in 0..6 {
+            let sink = Arc::clone(&capped);
+            tasks.spawn(async move {
+                Rounds::run_sink_removal_with(
+                    &SMALL_HOST,
+                    &WIDE_GLOBAL,
+                    "grpc://127.0.0.1:8000",
+                    move || sink.removed_count(id),
+                )
+                .await
+            });
+        }
+        let mut total = 0;
+        while let Some(res) = tasks.join_next().await {
+            total += res.expect("capped removal task joins");
+        }
+        assert_eq!(total, 6);
+        assert_eq!(capped.peak(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sparse_stamps_and_trailing_refreshes_preserve_incarnation_reconciliation_and_poll_suppression(
+    ) {
+        use tokio::sync::Notify;
+
+        use super::super::collector::{KvEventCollector, KvEventHost};
+        use crate::{
+            load::monitor::{poll_group_once_for_test, WorkerMonitor},
+            test_support::WorkerRegistry,
+            worker::{WorkerGroupKey, WorkerStatus, WorkerType},
+        };
+
+        #[derive(Default)]
+        struct TrackingSink {
+            admitted: Mutex<Vec<(u64, u64, bool)>>,
+            resyncs: Mutex<Vec<ResyncReason>>,
+            cursor: Mutex<Option<KvCursor>>,
+            reached_new_life: Notify,
+        }
+        impl KvEventSink for TrackingSink {
+            type Id = usize;
+            type Batch = KvEventBatch;
+            fn admit(&self, _: usize, _: u16, facts: BatchFacts, _: &KvEventBatch) -> BatchOutcome {
+                self.admitted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((
+                        facts.sequence,
+                        facts.publisher_incarnation,
+                        facts.snapshot.is_some(),
+                    ));
+                *self
+                    .cursor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(KvCursor {
+                    applied: facts.sequence,
+                    publisher_incarnation: facts.publisher_incarnation,
+                    replay_pending: false,
+                    degraded: false,
+                });
+                if facts.sequence == 1 && facts.publisher_incarnation == 99 {
+                    self.reached_new_life.notify_one();
+                }
+                BatchOutcome::Applied
+            }
+            fn reconnected(&self, _: usize) {}
+            fn resync(&self, _: usize, _: Option<u16>, reason: ResyncReason) {
+                self.resyncs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(reason);
+                if reason != ResyncReason::SnapshotAbandoned {
+                    *self
+                        .cursor
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                }
+            }
+            fn cursor(&self, _: usize, _: u16) -> Option<KvCursor> {
+                *self
+                    .cursor
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+            fn removed(&self, _: usize) {}
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        struct SinkHost(Arc<TrackingSink>);
+        impl KvEventHost for SinkHost {
+            type Sink = TrackingSink;
+            type Ticket = ();
+            fn enroll(&self, _: &Arc<dyn Worker>, _: &str) {}
+            fn open(
+                &self,
+                (): (),
+                _: &Arc<dyn Worker>,
+                _: &str,
+            ) -> Option<KvEventFeed<TrackingSink>> {
+                Some((Arc::clone(&self.0), 1))
+            }
+        }
+
+        let live = |seq: u64, inc: u64, load: Option<EngineLoad>| KvEventBatch {
+            sequence_number: seq,
+            dp_rank: Some(0),
+            publisher_incarnation: inc,
+            load,
+            ..stored_batch(&[(i64::try_from(seq).expect("seq fits i64"), 16)])
+        };
+        let load_only =
+            |seq: u64, inc: u64, running: u32, max_tokens: Option<i32>, sample: u64| KvEventBatch {
+                sequence_number: seq,
+                dp_rank: Some(0),
+                publisher_incarnation: inc,
+                load: Some(EngineLoad {
+                    running_requests: running,
+                    max_total_num_tokens: max_tokens,
+                    dp_rank_count: Some(1),
+                    sample,
+                    load_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+
+        let chunk0_stamped = KvEventBatch {
+            sequence_number: 9,
+            dp_rank: Some(0),
+            publisher_incarnation: 77,
+            snapshot: Some(KvSnapshotChunk {
+                index: 0,
+                count: 2,
+                blocks: 2,
+                unknown_before: 0,
+            }),
+            load: Some(EngineLoad {
+                running_requests: 4,
+                waiting_requests: 1,
+                max_total_num_tokens: Some(8_192),
+                dp_rank_count: Some(1),
+                sample: 2,
+                load_only: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let chunk1_suppressed = KvEventBatch {
+            sequence_number: 10,
+            dp_rank: Some(0),
+            publisher_incarnation: 77,
+            snapshot: Some(KvSnapshotChunk {
+                index: 1,
+                count: 2,
+                blocks: 2,
+                unknown_before: 0,
+            }),
+            load: None,
+            ..Default::default()
+        };
+
+        let round1 = vec![
+            Ok(load_only(0, 77, 2, Some(8_192), 1)),
+            Ok(chunk0_stamped),
+            Ok(load_only(9, 77, 5, None, 3)),
+            Ok(chunk1_suppressed),
+            Ok(live(11, 77, None)),
+            Ok(live(12, 77, None)),
+            Ok(live(13, 77, None)),
+            Ok(live(
+                14,
+                77,
+                Some(EngineLoad {
+                    running_requests: 8,
+                    dp_rank_count: Some(1),
+                    sample: 4,
+                    load_only: false,
+                    ..Default::default()
+                }),
+            )),
+            Ok(live(15, 77, None)),
+            Ok(load_only(15, 77, 9, None, 5)),
+        ];
+        let engine = Arc::new(ScriptedEngine::new(Script::Sequence(vec![
+            Script::Stream(round1),
+            Script::Refuse(Status::out_of_range("incarnation mismatch")),
+            Script::StreamOpen(vec![Ok(live(1, 99, None))]),
+        ])));
+        let connector: Arc<dyn EngineConnector> = Arc::<ScriptedEngine>::clone(&engine);
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("grpc://sparse-incarnation.invalid:50051")
+                .worker_type(WorkerType::Regular)
+                .connection_mode(ConnectionMode::Grpc)
+                .health_config(no_health_check())
+                .engine_connector(connector)
+                .build(),
+        );
+        worker.set_status(WorkerStatus::Ready);
+
+        let registry = Arc::new(WorkerRegistry::new());
+        registry.register(Arc::clone(&worker)).expect("register");
+        let monitor = Arc::new(WorkerMonitor::new(
+            Arc::clone(&registry),
+            Arc::new(LoadReaders::Aware),
+            60,
+            false,
+            true,
+        ));
+        let sink = Arc::new(TrackingSink::default());
+        let collector = KvEventCollector::new(Arc::new(SinkHost(Arc::clone(&sink))));
+        collector.set_worker_registry(&registry);
+        collector.set_load_sink(&monitor);
+
+        let new_life = sink.reached_new_life.notified();
+        collector
+            .reconcile_worker(&worker, |_| Some(SubscriptionKind::Events))
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), new_life)
+            .await
+            .expect("subscriber resynced to new incarnation after sparse stream");
+
+        let rt = worker.runtime_state().expect("runtime");
+        assert!(
+            rt.contact_age().is_zero(),
+            "unstamped incarnation-99 batch must refresh contact after reconnect backoff"
+        );
+        monitor.flush_pushed_for_test();
+        let admitted = sink
+            .admitted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            admitted,
+            vec![
+                (9, 77, true),
+                (10, 77, true),
+                (11, 77, false),
+                (12, 77, false),
+                (13, 77, false),
+                (14, 77, false),
+                (15, 77, false),
+                (1, 99, false),
+            ]
+        );
+        assert_eq!(
+            *sink
+                .resyncs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![ResyncReason::Snapshot, ResyncReason::OutOfRange]
+        );
+        let calls: Vec<(u64, u64)> = engine
+            .calls()
+            .into_iter()
+            .map(|(req, _)| (req.start_sequence_number, req.publisher_incarnation))
+            .collect();
+        assert_eq!(calls, vec![(0, 0), (15, 77), (0, 0)]);
+
+        assert_eq!(rt.load_record_seq(), 5);
+        assert!(rt.pushes_load_records());
+        let snap = monitor.load_snapshot();
+        let entry = snap.get(worker.url()).expect("pushed load published");
+        assert_eq!(entry.loads[0].num_running_reqs, 9);
+        assert_eq!(entry.loads[0].max_total_num_tokens, 8_192);
+        let group_key = WorkerGroupKey {
+            model_id: worker.model_id().to_string(),
+            worker_type: WorkerType::Regular,
+            connection_mode: ConnectionMode::Grpc,
+        };
+        poll_group_once_for_test(
+            &monitor,
+            &group_key,
+            Duration::from_secs(10),
+            tokio::time::Instant::now().into_std(),
+        )
+        .await;
+        let totals = monitor.poll_totals();
+        assert_eq!(
+            (totals.suppressed, totals.polls, totals.fallbacks),
+            (1, 0, 0)
+        );
+        liveness::sweep_with(
+            &worker,
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_secs(15),
+        );
+        assert_eq!(worker.stall_reason(), None);
+
+        collector.reconcile_worker(&worker, |_| None).await;
+        assert!(monitor.load_snapshot().get(worker.url()).is_none());
+        assert!(!monitor.has_receipt(worker.url(), 0));
+        assert!(!rt.pushes_load_records());
+        collector.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn load_only_and_rate_limited_replayed_batches_do_not_observe_event_lag() {
+        use kv_index::{ApplyError, GroupViews, SequenceHash, StoredBlock, WorkerGroups};
+
+        use super::super::apply::{apply_batch_measured, BlockIndex, HeldBlocks, WorkerIndexState};
+
+        #[derive(Default)]
+        struct NoopHeld;
+        impl HeldBlocks for NoopHeld {
+            fn contains_key(&self, _: SequenceHash) -> bool {
+                false
+            }
+            fn len(&self) -> usize {
+                0
+            }
+            fn hashes(&self) -> Vec<SequenceHash> {
+                Vec::new()
+            }
+        }
+
+        #[derive(Default)]
+        struct NoopIndex {
+            groups: GroupViews,
+        }
+        impl BlockIndex for NoopIndex {
+            type Held = NoopHeld;
+            fn apply_stored(
+                &self,
+                _: u32,
+                _: &[StoredBlock],
+                _: Option<SequenceHash>,
+                _: &mut NoopHeld,
+            ) -> Result<(), ApplyError> {
+                Ok(())
+            }
+            fn apply_removed(&self, _: u32, _: &[SequenceHash], _: &mut NoopHeld) {}
+            fn apply_cleared(&self, _: u32, _: &mut NoopHeld) {}
+            fn groups(&self, worker: u32) -> Arc<WorkerGroups> {
+                self.groups.get_or_create(worker)
+            }
+        }
+
+        struct LagRecordingSink {
+            url: &'static str,
+            indexer: NoopIndex,
+            state: Mutex<WorkerIndexState<NoopHeld>>,
+            observed: Mutex<Vec<(u64, bool, bool)>>,
+        }
+        impl KvEventSink for LagRecordingSink {
+            type Id = u8;
+            type Batch = KvEventBatch;
+            fn admit(
+                &self,
+                _: u8,
+                _: u16,
+                facts: BatchFacts,
+                batch: &KvEventBatch,
+            ) -> BatchOutcome {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let stats = apply_batch_measured(batch, self.url, 1, &self.indexer, &mut state);
+                self.observed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push((facts.sequence, batch.replayed, stats.lag.is_some()));
+                BatchOutcome::Applied
+            }
+            fn reconnected(&self, _: u8) {}
+            fn resync(&self, _: u8, _: Option<u16>, _: ResyncReason) {}
+            fn cursor(&self, _: u8, _: u16) -> Option<KvCursor> {
+                None
+            }
+            fn removed(&self, _: u8) {}
+            fn block_size(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn set_block_size(&self, _: &str, _: u32) {}
+        }
+
+        const OLD_TS: f64 = 1_700_000_000.0;
+        let load_only_batch = |seq: u64, sample: u64| KvEventBatch {
+            sequence_number: seq,
+            timestamp: OLD_TS,
+            dp_rank: Some(0),
+            publisher_incarnation: 77,
+            replayed: false,
+            load: Some(EngineLoad {
+                running_requests: 3,
+                sample,
+                load_only: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let rate_limited = |seq: u64, replayed: bool| KvEventBatch {
+            sequence_number: seq,
+            timestamp: OLD_TS,
+            dp_rank: Some(0),
+            publisher_incarnation: 77,
+            replayed,
+            load: None,
+            ..stored_batch(&[(i64::try_from(seq).expect("seq fits i64"), 16)])
+        };
+        let script = Script::Stream(vec![
+            Ok(load_only_batch(0, 1)),
+            Ok(rate_limited(1, true)),
+            Ok(load_only_batch(1, 2)),
+            Ok(rate_limited(2, false)),
+            Ok(load_only_batch(2, 3)),
+        ]);
+        let (worker, _engine) = connected(script);
+        let sink = Arc::new(LagRecordingSink {
+            url: URL,
+            indexer: NoopIndex::default(),
+            state: Mutex::new(WorkerIndexState::default()),
+            observed: Mutex::new(Vec::new()),
+        });
+        let avail = parking_lot::Mutex::new(());
+        let sub = WorkerSubscription {
+            worker: &worker,
+            worker_url: worker.url(),
+            roster: EngineRoster::single_cell(&worker),
+            role: Role::Index { sink: &sink, id: 1 },
+            model_id: "m",
+            load_sink: None,
+            wake: None,
+            avail: &avail,
+            incarnation: AtomicU64::new(0),
+        };
+        let (_keep, mut shutdown_rx) = oneshot::channel();
+        let round = Rounds::subscription_round(&sub, &mut Backoff::new(), &mut shutdown_rx).await;
+        assert!(matches!(round, Round::Backoff));
+        assert_eq!(
+            *sink
+                .observed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![(1, true, false), (2, false, true)],
+            "load_only batches never enter apply; rate-limited replayed skips lag while live records it"
         );
     }
 }

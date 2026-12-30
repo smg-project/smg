@@ -112,11 +112,13 @@ An SMG gateway asks a gRPC worker for them where the running spec reads cache ev
 A standalone service follows the same rule for a worker that it discovered itself, and asks a registered worker where its [`RegisterWorker`](service.md#the-calls) call sets `WorkerSpec.signals.events`.
 [`prefix-affinity`](stages.md#prefix-affinity) has the stage's full rules.
 
+For SGLang workers that keep prefixes in host memory too, see [Start settings for SGLang](../../../grpc_servicer/README.md#start-settings-for-sglang).
+
 ### `prefix-affinity`'s settings
 
 | Setting | Default | What it does |
 |---|---|---|
-| `threshold` | 0.3 | A match from the record of sent prefixes must cover more than this share of the request; a match from cache events counts at any length. |
+| `threshold` | 0.3 | A match from the record of sent prefixes must cover more than this share of the request, or all its hashed blocks; one from cache events counts at any length. |
 | `decay` | 0: off | The tokens waiting in a holder's queue lower its match, so a busy holder is preferred less. |
 | `temperature` | 0: off | The stage picks at random which match comes first, favoring the longest. |
 | `source` | `merged` | As in the table above. |
@@ -146,10 +148,13 @@ Each request sent starts the `accounting_ttl_ms` time again.
 
 | Setting | Default | What it bounds |
 |---|---|---|
-| `spread` | 1 | The gap in KV usage between the fullest worker and the emptiest. |
-| `ceiling` | 1 | The KV usage of the fullest worker. |
+| `spread` | 1 | A worker's KV usage above the emptiest worker's. |
+| `ceiling` | 1 | A worker's own KV usage. |
 
-Past either limit, `prefix-affinity` and `warmup-slice` stop preferring any worker, and load decides.
+- Where a worker that `prefix-affinity` would prefer for a request is past either limit, it prefers none for that request, and load decides.
+  Every other request keeps the worker that holds its prefix.
+- `warmup-slice` passes over a worker past either limit: it gives that worker no share of the misses, and counts it neither as a holder nor as the least loaded.
+
 A limit at 1 or above is off, so the stage written with no settings leaves both off.
 A profile has one pair of limits: two `kv-pressure` entries in one profile must write the same limits, or the spec is refused.
 
@@ -287,7 +292,7 @@ profiles:
 | `kind` | `tree` or `hash`. | `tree` |
 | `max_size` | The size bound of a tree, summed over its workers: tokens, or for text the characters plus 1024 a node. | 67108864 |
 | `sweep_s` | The seconds between two sweeps, which trim the index. | 120 |
-| `ttl_s` | Under `hash`, the seconds a holder lives after its last send in an SMG gateway's own map of where prompts were sent; Grand Central's own record expires no entry. | 180 |
+| `ttl_s` | Seconds without use after which an SMG gateway drops a holder (`hash`) or a prefix (`tree`). Grand Central's own record, of hashes, expires no entry. | 86400 under `tree`, 180 under `hash` |
 
 A pattern is an exact id, `prefix*`, `*suffix` or `*`, and the most specific one wins.
 A spec with a `prefix*` and a `*suffix` pattern of the same length is refused.
@@ -296,6 +301,76 @@ A `hash` entry needs at least one `view.boundaries` value.
 The gateway trims each of its own trees toward `max_size` at each sweep, and a tree can grow past it between two sweeps.
 Grand Central bounds its own record of sent prefixes at `max_size` divided by the block size: at the defaults, 4,194,304 entries for a model, about 230 MB.
 [Index](policy-spec.md#index) has the full rules.
+
+## Read a prefix from another worker
+
+A request that leaves the worker holding its prefix makes its new worker compute that prefix again.
+A TokenSpeed engine can read it from the holder's memory instead, when the request names the holder.
+A gateway that places its own requests names it by default, under any profile.
+The spec needs no word for it: a worker takes part when its engine runs with `--peer-prefix-port`.
+
+Naming a peer moves no request.
+As the gateway sends a request to its worker, it looks for the worker that holds the most of the prompt.
+It names that worker when it holds at least 2048 tokens more than the request's own worker does.
+A busy holder counts too, but not one whose health check fails.
+Equally deep holders share the reads at random.
+
+A draining worker takes no request and can still be read from.
+So the sessions of a worker that is removed take their cached prefixes with them while it drains.
+A worker drains for 5 seconds by default, which is shorter than many sessions wait between two requests.
+Set an SMG gateway's `--drain-settle-secs` higher to give them time.
+
+Two workers can read from each other when their engines state the same cache identity.
+TokenSpeed engines do when they run the same model, weights and KV layout.
+A pair's prefill can read from a decode worker, the only worker that caches the replies it wrote.
+The workers of an `InferencePool` read from each other alone.
+So do the workers of each side of a [`shadow`](policy-spec.md#a-shadow).
+
+The gateway finds a holder by the workers' cache events.
+So a worker that takes part streams its events even under a profile that reads none.
+Only gRPC workers stream them.
+
+`peer_reads` changes this for a model, in its `index` entry:
+
+| Field | What it does | Default |
+|---|---|---|
+| `enabled` | `false` names no peer. | `true` |
+| `min_tokens` | The fewest tokens a peer must hold past the request's own worker. | `2048` |
+| `domain_label` | A worker label: only workers with the same value of it read from each other. | Unset: no label is asked for |
+
+Set `domain_label` where some workers cannot reach others over RDMA.
+A worker without the label then takes no part.
+
+The default `min_tokens` suits a dense model, where a shorter read saves nothing.
+On an idle pool, a model with a small KV cache computes a short prompt faster than it fetches one.
+A higher value can suit it there, such as `8192`.
+
+The name is advice.
+If the holder has lost the prefix since, the engine computes it, and the answer is the same.
+The load that Grand Central counts for the request does not change either.
+
+Peer reads work beside `prefix-affinity`, not in its place.
+Each read copies a prefix onto one more worker, where it takes the room of another.
+A profile that spreads requests by load alone, or that spills early, copies far more and hits its caches less.
+
+On a sliding-window model, a prefix that was read serves only prompts that continue it to its end.
+A prompt that shares an earlier part of it is computed.
+A model with full attention has no such limit.
+
+No peer is named for these requests:
+
+- A request that a standalone service places.
+  A gateway there hears no cache events, and the service refuses `peer_reads`.
+
+- A request to a ZMQ worker, which streams no cache events.
+
+- A prompt that the gateway sends as text, not as token ids.
+
+- The prompts of a batch that are left once its lookups have taken a millisecond.
+
+`smg_peer_prefix_sources_total` and `smg_peer_prefix_source_tokens_total` count the prompts given a peer and the tokens the peers held for them.
+A prompt that asks for several samples counts once.
+What the engines read is in their own metrics, `tokenspeed:peer_consumed_tokens` and `tokenspeed:peer_estimation_error_tokens`.
 
 ## From the gateway's cache flags
 

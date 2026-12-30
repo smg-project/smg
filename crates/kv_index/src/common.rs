@@ -26,6 +26,11 @@ use rustc_hash::{FxBuildHasher, FxHasher};
 /// Interned tenant identifier: `Arc<str>` gives O(1) cloning and pointer-based equality checks.
 pub type TenantId = Arc<str>;
 
+/// Where the access counters start. A lower stamp is a peer's use before this gateway's start, by
+/// the seconds (any `u32`) before it, or, just below, one after it that no eviction pass dates.
+/// 0 marks a node on the way to a prompt, which no use of its own ends at.
+pub(super) const FIRST_STAMP: u64 = 1 << 33;
+
 /// Pool entry for a tenant name; `align(64)` isolates it on its own cache line.
 #[repr(align(64))]
 struct InternedTenant {
@@ -38,7 +43,7 @@ struct InternedTenant {
 static NEXT_TENANT_SLOT: AtomicU64 = AtomicU64::new(0);
 
 /// Static reference to a pool entry; `Hash` passes through the stored name hash and `Eq` compares
-/// addresses. Valid only with [`TenantHashBuilder`] (`NodeTenants`, `TenantMap`, `SizeMap`).
+/// addresses. Valid only with [`TenantHashBuilder`] (`NodeTenants`, `SizeMap`).
 /// Clone/drop write no refcount; [`From`] clones the handle once when converting to [`TenantId`].
 #[derive(Clone)]
 pub(super) struct TenantKey(&'static InternedTenant);
@@ -142,9 +147,8 @@ impl Hasher for TenantHasher {
 
 pub(super) type TenantHashBuilder = BuildHasherDefault<TenantHasher>;
 
-pub(super) type TenantMap<V> = DashMap<TenantKey, V, TenantHashBuilder>;
-
 const TENANT_MAP_INITIAL_CAPACITY: usize = 4;
+const TENANT_MAP_MIN_SHRINK_CAPACITY: usize = 14;
 
 pub(super) struct InlineEntry {
     key: TenantKey,
@@ -307,6 +311,60 @@ impl NodeTenants {
         false
     }
 
+    /// [`Self::restamp`] whose first draw is an `epoch` drawn before. Inlines the uncontended case.
+    #[inline(always)]
+    pub(super) fn restamp_drawn(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
+        let entries = self.entries.read();
+        let Some(stamp) = entries.get(key) else {
+            return;
+        };
+        let seen = stamp.load(Ordering::Relaxed);
+        #[cfg(test)]
+        tests::touch_order_tests::before_exchange();
+        if seen <= epoch
+            && stamp
+                .compare_exchange(seen, epoch, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            return;
+        }
+        drop(entries);
+        self.restamp_contended(key, epoch, next);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn restamp_contended(&self, key: &TenantKey, epoch: u64, next: impl Fn() -> u64) {
+        let mut drawn = Some(epoch);
+        self.restamp(key, || drawn.take().unwrap_or_else(&next));
+    }
+
+    /// Stamps `key` with `next` under the read lock; drops to the write lock only to lower a
+    /// foreign stamp ahead of the local clock. When `seen > draw`, a second `next()` distinguishes
+    /// a foreign stamp (`seen >= second`) from a concurrent local writer (`seen < second`);
+    /// drawing again under `write()` prevents ABA and stale-epoch regressions.
+    /// Every local stamp is older than that draw, so `fetch_min` lowers only a foreign one.
+    pub(super) fn restamp(&self, key: &TenantKey, mut next: impl FnMut() -> u64) {
+        let is_foreign = self.entries.read().get(key).is_some_and(|stamp| {
+            let draw = next();
+            let seen = stamp.fetch_max(draw, Ordering::Relaxed);
+            seen > draw && seen >= next()
+        });
+        if is_foreign {
+            if let Some(stamp) = self.entries.write().get(key) {
+                stamp.fetch_min(next(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn insert(&self, key: TenantKey, value: u64) -> Option<u64> {
+        let mut previous = None;
+        self.upsert(&key, value, |stamp| {
+            previous = Some(stamp.swap(value, Ordering::Relaxed));
+        });
+        previous
+    }
+
     #[inline]
     pub(super) fn upsert_max(&self, key: &TenantKey, timestamp: u64) -> bool {
         self.upsert(key, timestamp, |stamp| {
@@ -378,6 +436,10 @@ impl NodeTenants {
                         },
                     );
                     *guard = TenantEntries::Inline(surviving);
+                } else {
+                    // Halves a table under 25% load. `shrink_to` compares bucket counts, whereas
+                    // `capacity()` leaves out the slots that removals turned into tombstones.
+                    map.shrink_to((2 * (map.len() + 1)).max(TENANT_MAP_MIN_SHRINK_CAPACITY));
                 }
                 removed
             }
@@ -436,6 +498,38 @@ impl NodeTenants {
         single.into_iter().chain(many)
     }
 
+    /// Every stamp by tenant name, in one buffer sorted in place after the lock is released.
+    pub(super) fn snapshot_sorted(&self) -> Vec<(TenantId, u64)> {
+        let mut entries = match &*self.entries.read() {
+            TenantEntries::Inline(None) => Vec::new(),
+            TenantEntries::Inline(Some(entry)) => vec![(
+                Arc::clone(&entry.key),
+                entry.timestamp.load(Ordering::Relaxed),
+            )],
+            TenantEntries::Many(map) => map
+                .iter()
+                .map(|(key, stamp)| (Arc::clone(key), stamp.load(Ordering::Relaxed)))
+                .collect(),
+        };
+        entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        entries
+    }
+
+    pub(super) fn for_each_key_mut(&mut self, mut visit: impl FnMut(&TenantKey)) {
+        match self.entries.get_mut() {
+            TenantEntries::Inline(slot) => {
+                if let Some(entry) = slot {
+                    visit(&entry.key);
+                }
+            }
+            TenantEntries::Many(map) => {
+                for key in map.keys() {
+                    visit(key);
+                }
+            }
+        }
+    }
+
     /// Ensures `key` has a row and returns a read guard. Downgrading the write lock in place keeps
     /// concurrent `remove_if` calls out while the caller sets `root_tenants`, preventing a stale
     /// bit from outliving a removed row.
@@ -451,15 +545,6 @@ impl NodeTenants {
             TENANT_ROW_WRITES.with(|writes| writes.set(writes.get() + 1));
         }
         RwLockWriteGuard::downgrade(write)
-    }
-
-    #[cfg(test)]
-    pub(super) fn insert(&self, key: TenantKey, value: u64) -> Option<u64> {
-        let mut previous = None;
-        self.upsert(&key, value, |stamp| {
-            previous = Some(stamp.swap(value, Ordering::Relaxed));
-        });
-        previous
     }
 
     #[cfg(test)]
@@ -717,12 +802,12 @@ thread_local! {
 }
 
 /// Ensures `tenant` has rows in `root_map` and `counts`, gated by `root_tenants`.
-/// The cold path holds `counts` then `root_map` guards while setting the bit; removals clear the
-/// bit under each map's shard write lock so a set bit cannot outlive a removed row.
+/// Holds `counts` then `root_map`'s read guard while setting the bit; removals clear the bit
+/// under `counts`'s shard write lock or `root_map`'s node write lock so no bit outlives its row.
 #[inline]
 pub(super) fn ensure_root_rows(
     root_tenants: &TenantBitset,
-    root_map: &TenantMap<u64>,
+    root_map: &NodeTenants,
     counts: &SizeMap,
     tenant: &TenantKey,
 ) {
@@ -758,34 +843,6 @@ where
 #[cold]
 #[inline(never)]
 fn ensure_root_rows_cold(
-    root_tenants: &TenantBitset,
-    root_map: &TenantMap<u64>,
-    counts: &SizeMap,
-    tenant: &TenantKey,
-) {
-    let _count_guard = ensure_row_guard(counts, tenant);
-    let _root_guard = ensure_row_guard(root_map, tenant);
-    root_tenants.insert(tenant.slot());
-}
-
-/// Ensures `tenant` has rows in `root_map` and `counts`, gated by `root_tenants`.
-/// Holds `counts` then `root_map`'s read guard while setting the bit; removals clear the bit
-/// under `counts`'s shard write lock or `root_map`'s node write lock so no bit outlives its row.
-#[inline]
-pub(super) fn ensure_root_node_rows(
-    root_tenants: &TenantBitset,
-    root_map: &NodeTenants,
-    counts: &SizeMap,
-    tenant: &TenantKey,
-) {
-    if !root_tenants.contains(tenant.slot()) {
-        ensure_root_node_rows_cold(root_tenants, root_map, counts, tenant);
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn ensure_root_node_rows_cold(
     root_tenants: &TenantBitset,
     root_map: &NodeTenants,
     counts: &SizeMap,

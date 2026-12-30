@@ -829,7 +829,7 @@ fn shadowed_under(prefill: &str, decode: &str) -> PolicySpec {
     let next = next.expect("the preset's profile");
     document.profiles.insert("next".into(), next);
     let sides = ["prefill", "decode"].map(|side| (side.to_owned(), "next".to_owned()));
-    document.bindings[0].shadow = Some(ShadowSpec::Sides(sides.into_iter().collect()));
+    document.bindings[0].compare = Some(ShadowSpec::Sides(sides.into_iter().collect()));
     document
 }
 

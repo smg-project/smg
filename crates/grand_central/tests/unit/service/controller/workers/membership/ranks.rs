@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::logs::subscribe;
 
 #[test]
 fn a_row_that_names_no_engine_is_asked_for_its_ranks_under_its_key() {
@@ -231,8 +232,7 @@ fn a_term_lost_between_two_ranks_leaves_the_first_rank_and_its_audit_line() {
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _kept = tracing::subscriber::set_default(subscriber);
+    let _kept = subscribe(subscriber);
 
     let (_, log, _) = journaled_from(&LeasePlace::Process, 0);
     let journal = Arc::new(LosesTheLead {

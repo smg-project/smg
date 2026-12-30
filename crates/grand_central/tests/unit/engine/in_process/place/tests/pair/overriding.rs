@@ -157,7 +157,7 @@ fn a_name_both_sides_already_hold_names_nothing() {
 fn a_name_the_pairs_binding_cannot_take_declines_the_request() {
     let ruled = |sides: &str| {
         let mut document = spec(&format!(
-            r#"{FIRST_ALLOWED}, "shadow": {{ "prefill": "shade" }}, "sessions": "sticky""#
+            r#"{FIRST_ALLOWED}, "compare": {{ "prefill": "shade" }}, "sessions": "sticky""#
         ));
         document.view.routing_key = Some(
             serde_json::from_str(r#"{"sources":[{"header":"x-session-id"}]}"#)

@@ -250,7 +250,7 @@ fn hashed_under(boundaries: &[u32], ttl_s: u32, credits: bool) -> AppliedSpec {
     document.view.boundaries = boundaries.to_vec();
     let index = IndexSpec {
         kind: IndexKind::Hash,
-        ttl_s,
+        ttl_s: Some(ttl_s),
         ..IndexSpec::default()
     };
     document.index.insert("*".into(), index);

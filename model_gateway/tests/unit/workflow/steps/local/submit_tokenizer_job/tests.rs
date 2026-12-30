@@ -1,7 +1,71 @@
-use openai_protocol::UNKNOWN_MODEL_ID;
+use std::sync::Arc;
 
-use super::tokenizer_source;
-use crate::workflow::steps::local::test_support::labels_of;
+use openai_protocol::{model_card::ModelCard, UNKNOWN_MODEL_ID};
+use smg_worker::{
+    identity::basic::Worker,
+    jobs::{queue::testing::QueueTest, WorkerJobAsker},
+};
+use wfaas::WorkflowInstanceId;
+
+use super::*;
+use crate::{
+    app_context::testing::create_test_app_context,
+    routers::grpc::backend_client::BasicWorkerBuilder,
+    workflow::{
+        create_worker_workflow_data, steps::local::test_support::labels_of, WorkerRegistrationMode,
+        WorkerSpec,
+    },
+};
+
+#[tokio::test]
+async fn a_batch_of_ranks_queues_one_load_for_each_model_and_template() {
+    let context = create_test_app_context();
+    let (queue, mut next) = QueueTest::recording(&context);
+    context.worker_job_queue.set(queue).ok();
+    let url = "grpc://10.0.0.7:8000";
+    let rank = |rank, cards| -> Arc<dyn Worker> {
+        let worker = BasicWorkerBuilder::new(url).dp_config(rank, 4);
+        Arc::new(worker.models(cards).build())
+    };
+    let card = |id: &str, template: &str| ModelCard::new(id).with_chat_template(template);
+    let same = || vec![card("a", "a.jinja"), card("b", "a.jinja")];
+    let mut data = create_worker_workflow_data(
+        WorkerSpec::new(url),
+        WorkerRegistrationMode::Upsert,
+        Arc::clone(&context),
+        WorkerJobAsker::Api,
+    );
+    data.worker_kind = Some(WorkerKind::Local);
+    data.connection_mode = Some(ConnectionMode::Grpc);
+    data.final_labels = labels_of(&[("tokenizer_path", "/engines/tok")]);
+    data.actual_workers = Some(vec![
+        rank(0, same()),
+        rank(1, same()),
+        rank(2, same()),
+        rank(3, vec![card("a", "other.jinja"), card("b", "a.jinja")]),
+    ]);
+    SubmitTokenizerJobStep
+        .execute(&mut WorkflowContext::new(WorkflowInstanceId::new(), data))
+        .await
+        .expect("the step runs");
+
+    let mut queued = Vec::new();
+    while let Some(job) = next() {
+        let Job::AddTokenizer { config } = job else {
+            panic!("expected a tokenizer load, got {}", job.job_type());
+        };
+        queued.push((config.name, config.chat_template_path));
+    }
+    let load = |id: &str, template: &str| (id.to_string(), Some(template.to_string()));
+    assert_eq!(
+        queued,
+        [
+            load("a", "a.jinja"),
+            load("b", "a.jinja"),
+            load("a", "other.jinja"),
+        ]
+    );
+}
 
 /// A worker that names its model by id only, with neither a path label
 /// nor a router flag: the id is the source (a local load that fails on

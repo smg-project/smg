@@ -27,6 +27,7 @@ use crate::{
         },
     },
     store::{MemoryStore, Position},
+    tests::logs::subscribe,
 };
 
 fn start(
@@ -370,7 +371,6 @@ struct Looping {
     lines: Logged,
     stop: mpsc::Sender<Word>,
     thread: thread::JoinHandle<()>,
-    _beside: tracing::Dispatch,
 }
 
 fn looping(elector: Elector, standing: watch::Sender<ElectionObservation>) -> Looping {
@@ -408,7 +408,6 @@ fn looping_on(
         .with_ansi(false)
         .with_writer(move || writer.clone())
         .finish();
-    let beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let (stop, stopped) = mpsc::channel();
     for word in ahead {
         stop.send(word)
@@ -421,15 +420,13 @@ fn looping_on(
         stop
     };
     let thread = thread::spawn(move || {
-        tracing::subscriber::with_default(subscriber, || {
-            run(elector, &store, &standing, &stopped);
-        });
+        let _kept = subscribe(subscriber);
+        run(elector, &store, &standing, &stopped);
     });
     Looping {
         lines,
         stop,
         thread,
-        _beside: beside,
     }
 }
 

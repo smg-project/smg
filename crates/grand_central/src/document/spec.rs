@@ -54,10 +54,10 @@ pub use self::{
     refusal::RefusalSpec,
     stages::{
         AffinitySource, BestParams, BestWithTemperatureParams, BoundedLoadParams, BucketParams,
-        Capacity, ConsistentHashParams, CostMargin, FilterSpec, FilterStage, HasCapacityParams,
-        HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams, PickSpec, PickStage,
-        PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage, SpillParams, Unreported,
-        WarmupSliceParams, Weight,
+        Capacity, CapacityLimit, ConsistentHashParams, CostMargin, FilterSpec, FilterStage,
+        HasCapacityParams, HasRoomParams, KvPressureParams, LeastCostParams, LeastLoadParams,
+        PickSpec, PickStage, PrefixAffinityParams, ResidentWorkParams, ScoreSpec, ScoreStage,
+        SpillParams, Unreported, WarmupSliceParams, Weight,
     },
     view_lists::{ViewListPositions, ViewLists},
 };
@@ -723,12 +723,14 @@ pub enum IndexKind {
 #[non_exhaustive]
 pub struct IndexSpec {
     pub kind: IndexKind,
-    /// How long a placement of the classic hash index stays routable, in
-    /// seconds. The in-process engine reads a placement map its host lends
-    /// by it: a holder touched longer ago is not named. Its own record
-    /// does not read it: no placement of the record expires.
+    /// The seconds a placement in a lent hash map, or an unused prefix in a
+    /// lent tree, stays routable: 180 under `hash` and 86400 under `tree` if
+    /// left out. A tree drops it at a sweep, never at `4294967295`, and a
+    /// changed value starts new trees. The engine's own record holds hashes,
+    /// not prompts, and no placement of it expires.
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
-    pub ttl_s: u32,
+    pub ttl_s: Option<u32>,
     /// The size bound of a tree index, summed over the workers: on a text
     /// host the characters of the nodes each worker stands on plus 1024 for
     /// each such node, otherwise the tokens each worker holds, so a prefix
@@ -743,23 +745,95 @@ pub struct IndexSpec {
     pub max_size: u64,
     /// The index's sweep cadence, in seconds. At each sweep the gateway trims
     /// each tree of a model, by itself, toward `max_size`, and writes take a
-    /// tree past it until the next. At `4294967295` it starts no sweep: a
-    /// tree under such an entry is held to no size. The engine's record
-    /// keeps its bound at any cadence. Under a hash index each sweep takes
-    /// the placements past `ttl_s` out of the gateway's map, and with no
+    /// tree past it until the next. At `4294967295` it starts no sweep: a tree
+    /// under such an entry is held to no size and no lifetime. The engine's
+    /// record keeps its bound at any cadence. Under a hash index each sweep
+    /// takes the placements past `ttl_s` out of the gateway's map, and with no
     /// sweep the map is held to no size.
     #[schemars(range(min = 1))]
     pub sweep_s: u32,
+    /// How a request names the worker that its own worker reads the rest of a
+    /// cached prefix from. A host that names none refuses the block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_reads: Option<PeerReadSpec>,
 }
 
 impl Default for IndexSpec {
     fn default() -> Self {
         Self {
             kind: IndexKind::Tree,
-            ttl_s: 180,
+            ttl_s: None,
             max_size: 67_108_864,
             sweep_s: 120,
+            peer_reads: None,
         }
+    }
+}
+
+impl IndexSpec {
+    /// [`Self::ttl_s`], or its kind's default.
+    pub fn ttl_seconds(&self) -> u32 {
+        self.ttl_s
+            .unwrap_or_else(|| self.kind.default_ttl_seconds())
+    }
+}
+
+impl IndexKind {
+    /// The [`IndexSpec::ttl_s`] of an entry that states none.
+    pub fn default_ttl_seconds(self) -> u32 {
+        match self {
+            Self::Tree => 24 * 60 * 60,
+            Self::Hash => 180,
+        }
+    }
+}
+
+impl PolicySpec {
+    /// A supplied document may state the lifetime that the settings leave to the default.
+    pub(in crate::document) fn match_index_ttl_defaults(&mut self, given: &Self) {
+        // The settings write no entry that is all defaults.
+        if given.index.contains_key("*") {
+            self.index.entry("*".to_owned()).or_default();
+        }
+        for (model, entry) in &mut self.index {
+            if let Some(stated) = given.index.get(model) {
+                if entry.ttl_seconds() == stated.ttl_seconds() {
+                    entry.ttl_s = stated.ttl_s;
+                }
+            }
+        }
+    }
+}
+
+/// A request names the worker that holds the most of its prompt, of those its
+/// own worker can read from. A worker takes part where it states an endpoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[non_exhaustive]
+pub struct PeerReadSpec {
+    /// `false` names no peer, so no worker streams cache events for one.
+    pub enabled: bool,
+    /// The fewest tokens a peer must hold past the worker's own share.
+    #[schemars(range(min = 1))]
+    pub min_tokens: u32,
+    /// A worker label: only workers of one value of it read from each other.
+    /// Absent, all workers of one cache identity and one `InferencePool` do.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub domain_label: Option<String>,
+}
+
+impl PeerReadSpec {
+    pub(crate) const DEFAULT: Self = Self {
+        enabled: true,
+        min_tokens: 2048,
+        domain_label: None,
+    };
+}
+
+impl Default for PeerReadSpec {
+    fn default() -> Self {
+        Self::DEFAULT
     }
 }
 
@@ -1590,7 +1664,7 @@ pub enum Override {
 pub const MAX_ADMISSIONS: usize = 16;
 
 /// The most load limits an admission keeps.
-const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
+pub(crate) const MAX_ADMISSION_LOAD_LIMITS: usize = 6;
 
 /// The longest wait an admission may promise a ticket, in milliseconds:
 /// under one hour.
@@ -2654,16 +2728,17 @@ impl PlanName {
 /// A second profile for a binding of one profile, or a profile per side.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(untagged)]
+#[schemars(rename = "CompareSpec")]
 #[non_exhaustive]
 pub enum ShadowSpec {
-    /// The shadow of a binding that names one live profile.
+    /// The compare profile of a binding that names one live profile.
     Profile(String),
-    /// A pair's shadow profiles by side: `prefill`, `decode` or both.
+    /// A pair's compare profiles by side: `prefill`, `decode` or both.
     Sides(BTreeMap<String, String>),
 }
 
 /// A profile's name, or a map of sides to profile names: the two forms of
-/// a binding's `profile`, of its `shadow` and of its canary's `profile`.
+/// a binding's `profile`, of its `compare` and of its canary's `profile`.
 /// Read by form, so a value that is neither is refused by what the field
 /// takes, and a side written twice by its key. The two functions make the
 /// field's own value of each form.
@@ -2801,9 +2876,14 @@ pub struct BindingSpec {
     /// A second profile for comparison on the same view. Only the live
     /// profile's decision serves the request.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub shadow: Option<ShadowSpec>,
+    pub compare: Option<ShadowSpec>,
+    /// A set of workers of its own that gets copies of the binding's requests,
+    /// to try a second set-up on live traffic. The client gets the live answer
+    /// alone. A host that sends no copies refuses the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<CopySpec>,
     /// A second profile deciding a share of the requests. Its decisions
-    /// serve their requests, where a shadow's are only counted.
+    /// serve their requests, where a compare profile's are only counted.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanarySpec>,
     /// Whether a request may name the profile that decides it (default
@@ -2815,6 +2895,27 @@ pub struct BindingSpec {
     /// `admissions`. The key takes a name alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admission: Option<String>,
+}
+
+/// The workers that get a copy of a binding's requests, and of how many.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct CopySpec {
+    /// The labels a worker must carry to get the copies, each one a selector
+    /// of the view's `labels`. They and the `labels` of every binding give one
+    /// key two different values, so that no worker serves both.
+    #[schemars(length(min = 1), extend("uniqueItems" = true))]
+    pub labels: Vec<String>,
+    /// A share in a hundred, 1 to 100 (the default), drawn as a canary's is:
+    /// the requests of one routing key are all copied or none is.
+    #[serde(default = "every_request")]
+    #[schemars(range(min = 1, max = 100))]
+    pub percent: u8,
+}
+
+const fn every_request() -> u8 {
+    100
 }
 
 /// Which decisions a decider keeps for explain.
@@ -3004,6 +3105,9 @@ pub struct PolicySpec {
     #[serde(default, skip_serializing)]
     #[schemars(skip)]
     kind: Option<String>,
+    /// Set by [`PolicySpec::for_copies`] alone: no text states it or shows it.
+    #[serde(skip)]
+    for_copies: bool,
     /// What the host builds into every decision's view.
     #[serde(default, skip_serializing_if = "is_default")]
     pub view: ViewSpec,
@@ -3372,7 +3476,7 @@ const LABEL_SELECTOR_PATTERN: &str = r"^[^=]+(=[\s\S]+)?$";
 
 /// A label selector's two sides: the key, and the value after the first
 /// `=` when it names one.
-fn selector(label: &str) -> (&str, Option<&str>) {
+pub(in crate::document) fn selector(label: &str) -> (&str, Option<&str>) {
     label
         .split_once('=')
         .map_or((label, None), |(key, value)| (key, Some(value)))
@@ -3501,6 +3605,7 @@ impl PolicySpec {
             api_version: API_VERSION.to_string(),
             generation: 0,
             kind: None,
+            for_copies: false,
             view: ViewSpec::default(),
             index: BTreeMap::new(),
             signals: BTreeMap::new(),

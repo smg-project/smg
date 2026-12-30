@@ -1820,3 +1820,146 @@ def test_main_node_discovery_gap_preserves_full_held_issue_refs_over_200_chars(m
     expected_detail = f"omitted from 8-GPU discovery; open alert(s) held: {expected_refs}"
     assert len(expected_detail) > 200
     assert f"| 10.0.98.28 | {expected_detail} |" in ops[0].body
+
+
+# --- scoped runs -------------------------------------------------------------
+
+
+def test_scope_check_sets_partition_all_checks(mod):
+    groups = (mod.PROM_SCOPE_CHECK_KEYS, mod.GITHUB_CHECK_KEYS, mod.RUNNER_FAILURE_CHECKS)
+    assert set().union(*groups) == set(mod.CHECKS)
+    assert sum(len(group) for group in groups) == len(mod.CHECKS)
+
+
+def test_main_github_and_runners_scope_skips_prometheus_and_preserves_prom_issues(
+    mod, monkeypatch, tmp_path
+):
+    summary_path = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_path))
+    monkeypatch.setattr(
+        mod,
+        "Prom",
+        lambda *a, **k: pytest.fail("Prometheus must not be queried in github-and-runners scope"),
+    )
+    first = datetime.now(UTC) - timedelta(hours=5)
+    open_issues = [
+        _issue(mod, 10, "disk_full", first, first, nodes=["10.0.98.28"]),
+        _issue(mod, 11, "node_cordoned", first, first, nodes=["10.0.98.28"]),
+        _issue(mod, 12, "monitor_blind", first, first, nodes=["prometheus"]),
+        _issue(mod, 13, "node_discovery_gap", first, first, nodes=["10.0.98.28"]),
+        _issue(mod, 20, "stale_queued_runs", first, first),
+        _issue(mod, 21, "runner_failed", first, first, nodes=["smg-org-ci-cpu"]),
+        _issue(mod, 22, "runner_monitor_blind", first, first, nodes=["runner-status"]),
+    ]
+    starved = _job("e2e", "smg-org-4-gpu-h100", first, status="queued")
+    gh_table = {
+        "actions/runs": {"workflow_runs": []},
+        **NO_ACTIVE_RUNS,
+        "actions/runs?status=in_progress": {"workflow_runs": [_run(5, first)]},
+        "actions/runs/5/jobs": {"jobs": [starved]},
+        **NO_ISSUES,
+        "issues?state=open": open_issues,
+    }
+    monkeypatch.setattr(mod, "GitHub", lambda *a, **k: FakeGitHub(gh_table))
+
+    # Clean snapshot: creates runner_starved, closes cleared GitHub/runner issues, keeps Prom issues.
+    ops = []
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.setenv("RUNNER_FAILURES_JSON", _runner_snapshot(checked_at=datetime.now(UTC)))
+    assert mod.main(["--dry-run", "--scope", "github-and-runners", "--repo", "x/y"]) == 0
+    assert sorted((op.kind, op.number or 0, op.key) for op in ops) == sorted(
+        [
+            ("create", 0, "runner_starved"),
+            ("close", 20, "stale_queued_runs"),
+            ("close", 21, "runner_failed"),
+            ("close", 22, "runner_monitor_blind"),
+        ]
+    )
+    summary = summary_path.read_text(encoding="utf-8")
+    assert "## H100 CI node health (github-and-runners)" in summary
+    assert "| Node | Ready |" not in summary
+    assert "Queued now: 1." in summary
+
+    # Failing pool updates runner_failed; malformed snapshot alerts blind without closing runner_failed.
+    gh_table["actions/runs?status=in_progress"] = {"workflow_runs": []}
+    gh_table["issues?state=open"] = [open_issues[0], open_issues[5]]
+    pools = _clean_pools()
+    pools[-2] = {"name": "smg-org-ci-cpu", "failed": 4, "examples": []}
+    monkeypatch.setenv("RUNNER_FAILURES_JSON", _runner_snapshot(pools, datetime.now(UTC)))
+    ops.clear()
+    assert mod.main(["--dry-run", "--scope", "github-and-runners", "--repo", "x/y"]) == 0
+    assert [(op.kind, op.number, op.key) for op in ops] == [("update", 21, "runner_failed")]
+
+    monkeypatch.setenv("RUNNER_FAILURES_JSON", "not-json")
+    ops.clear()
+    assert mod.main(["--dry-run", "--scope", "github-and-runners", "--repo", "x/y"]) == 1
+    assert [(op.kind, op.number, op.key) for op in ops] == [
+        ("create", None, "runner_monitor_blind")
+    ]
+
+
+def test_main_prometheus_scope_skips_github_and_runners_and_preserves_their_issues(
+    mod, monkeypatch, tmp_path
+):
+    ops = []
+    summary_path = tmp_path / "summary.md"
+    monkeypatch.setattr(mod, "apply_ops", lambda gh, planned, dry_run: ops.extend(planned))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_path))
+    monkeypatch.setenv("RUNNER_FAILURES_JSON", "not-json")  # must be ignored by prometheus scope
+    first = datetime.now(UTC) - timedelta(hours=5)
+    open_issues = [
+        _issue(mod, 10, "disk_full", first, first, nodes=["10.0.98.28"]),
+        _issue(mod, 11, "node_cordoned", first, first, nodes=["10.0.98.28"]),
+        _issue(mod, 12, "monitor_blind", first, first, nodes=["prometheus"]),
+        _issue(mod, 13, "node_discovery_gap", first, first, nodes=["10.0.98.28"]),
+        _issue(mod, 20, "runner_starved", first, first, nodes=["smg-org-4-gpu-h100"]),
+        _issue(mod, 21, "queue_wait", first, first, nodes=["github"]),
+        _issue(mod, 22, "stale_queued_runs", first, first, nodes=["github"]),
+        _issue(mod, 23, "runner_failed", first, first, nodes=["smg-org-ci-cpu"]),
+        _issue(mod, 24, "runner_monitor_blind", first, first, nodes=["runner-status"]),
+    ]
+    prom = FakeProm(
+        {
+            mod.H100_NODES_QUERY: [_sample({"node": "10.0.98.28"}, 8)],
+            _promql(mod, "node_cordoned"): [_sample({"node": "10.0.98.28"}, 1)],
+        }
+    )
+    monkeypatch.setattr(mod, "Prom", lambda *a, **k: prom)
+    gh = FakeGitHub({**NO_ISSUES, "issues?state=open": open_issues})
+    requested_paths: list[str] = []
+    orig_get = gh.get
+    gh.get = lambda path, params=None: (requested_paths.append(path), orig_get(path, params))[1]
+    monkeypatch.setattr(mod, "GitHub", lambda *a, **k: gh)
+    assert mod.main(["--dry-run", "--scope", "prometheus", "--repo", "x/y"]) == 0
+    assert all(not path.startswith("actions/") for path in requested_paths)
+    assert sorted((op.kind, op.number or 0, op.key) for op in ops) == sorted(
+        [
+            ("update", 11, "node_cordoned"),
+            ("close", 10, "disk_full"),
+            ("close", 12, "monitor_blind"),
+            ("close", 13, "node_discovery_gap"),
+        ]
+    )
+    summary = summary_path.read_text(encoding="utf-8")
+    assert "## H100 CI node health (prometheus)" in summary
+    assert "| 10.0.98.28 |" in summary
+    assert "Runner queue wait" not in summary and "No H100 jobs started" not in summary
+
+    # Prometheus outage opens monitor_blind without closing Prom, gap, GitHub, or runner issues.
+    class DeadProm:
+        def __init__(self, *a, **k):
+            pass
+
+        def query(self, promql):
+            raise mod.PromError("connection refused")
+
+    monkeypatch.setattr(mod, "Prom", DeadProm)
+    gh.table["issues?state=open"] = [
+        open_issues[0],
+        open_issues[3],
+        open_issues[4],
+        open_issues[7],
+    ]
+    ops.clear()
+    assert mod.main(["--dry-run", "--scope", "prometheus", "--repo", "x/y"]) == 1
+    assert [(op.kind, op.number, op.key) for op in ops] == [("create", None, "monitor_blind")]

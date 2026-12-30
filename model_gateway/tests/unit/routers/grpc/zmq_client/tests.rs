@@ -52,22 +52,29 @@ fn a_tokenspeed_link_reports_its_running_window_and_the_ranks_that_share_it() {
 }
 
 #[test]
-fn a_refresh_drops_the_running_window_its_link_no_longer_reports() {
-    let record = HashMap::from([
-        ("max_num_seqs".to_string(), "16".to_string()),
-        ("attn_dp_size".to_string(), "16".to_string()),
-        ("default_temperature".to_string(), "0.6".to_string()),
-    ]);
-    assert_eq!(
-        refreshed_labels(&record, tokenspeed_running_window(256, 16)),
+fn a_refresh_drops_what_its_link_no_longer_reports() {
+    let peer = |endpoint: &str| {
+        tokenspeed_peer_prefix(Some((vec![endpoint.to_string()], "0a1b".to_string())))
+    };
+    let kept = HashMap::from([("default_temperature".to_string(), "0.6".to_string())]);
+    let with = |labels: [HashMap<String, String>; 2]| {
+        let mut all = kept.clone();
+        all.extend(labels.into_iter().flatten());
+        all
+    };
+    let record = with([
         HashMap::from([
-            ("max_num_seqs".to_string(), "256".to_string()),
+            ("max_num_seqs".to_string(), "16".to_string()),
             ("attn_dp_size".to_string(), "16".to_string()),
-            ("default_temperature".to_string(), "0.6".to_string()),
-        ])
-    );
+        ]),
+        peer("10.0.0.5:7100"),
+    ]);
+    let window = || tokenspeed_running_window(256, 16);
     assert_eq!(
-        refreshed_labels(&record, tokenspeed_running_window(0, 16)),
-        HashMap::from([("default_temperature".to_string(), "0.6".to_string())])
+        refreshed_labels(&record, window()),
+        with([window(), HashMap::new()])
     );
+    let moved = with([window(), peer("10.0.0.6:7100")]);
+    assert_eq!(refreshed_labels(&record, moved.clone()), moved);
+    assert_eq!(refreshed_labels(&record, HashMap::new()), kept);
 }

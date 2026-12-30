@@ -870,7 +870,7 @@ fn a_shadow_profile_reads_the_cells_its_live_decision_was_lent() {
                     "reads":{"score":["reads-held"],"pick":"best"}},
         "bindings":[{"match":{"model":"*"},"profile":"plain"}]}"#;
     let mut document: PolicySpec = serde_json::from_str(document).expect("a document");
-    document.bindings[0].shadow = Some(ShadowSpec::Profile("reads".into()));
+    document.bindings[0].compare = Some(ShadowSpec::Profile("reads".into()));
     let built = built_of(&document);
     let list = pool(4);
     let members = PublishedList::new(Arc::clone(&list));

@@ -31,16 +31,20 @@ use crate::{
         test_support::{epd_routing_mode, pd_routing_mode, regular_routing_mode},
         GroupedDpSticky, RoutingMode,
     },
+    policies::PolicyRegistry,
     rate_limit::{
         RateLimitBackend, ReserveOutcome, ReserveRequest, SharedReservationHandle, UsageSettlement,
     },
-    routers::grpc::{
-        backend_client::BasicWorkerBuilder,
-        common::stages::RateLimitOutcome,
-        test_engine::serve_on_loopback,
-        testing::{
-            grpc_config, grpc_ctx, grpc_ctx_from, grpc_ctx_over_stores, grpc_ctx_with_tool_parser,
-            mcp_orchestrator, unreadable_model_dir,
+    routers::{
+        common::placement::tests::placing,
+        grpc::{
+            backend_client::BasicWorkerBuilder,
+            common::stages::RateLimitOutcome,
+            test_engine::serve_on_loopback,
+            testing::{
+                grpc_config, grpc_ctx, grpc_ctx_from, grpc_ctx_over_stores, grpc_ctx_placed_by,
+                grpc_ctx_with_tool_parser, mcp_orchestrator, unreadable_model_dir,
+            },
         },
     },
     tenant::TenantKey,
@@ -1401,8 +1405,9 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
     register_aliased_pd_workers(&ctx.worker_registry);
 
     let mut request = responses_request("model-alias");
-    let (model_id, _) =
+    let (model_id, _, effort_refusal) =
         canonicalize_responses_request(&ctx.worker_registry, &mut request, "model-alias");
+    assert!(effort_refusal.is_none());
     assert_eq!(
         request.model, "canonical-model",
         "the Responses layer must see the canonical model ID"
@@ -1414,11 +1419,12 @@ async fn responses_request_is_canonical_before_the_responses_layer_sees_it() {
 
     // The canonical ID is left alone, and costs no copy.
     let mut already_canonical = responses_request("canonical-model");
-    let (model_id, _) = canonicalize_responses_request(
+    let (model_id, _, effort_refusal) = canonicalize_responses_request(
         &ctx.worker_registry,
         &mut already_canonical,
         "canonical-model",
     );
+    assert!(effort_refusal.is_none());
     assert_eq!(already_canonical.model, "canonical-model");
     assert!(matches!(model_id, Cow::Borrowed(_)));
 }
@@ -2209,12 +2215,14 @@ async fn a_responses_answer_bears_the_session_id_the_chat_route_bears() {
     use smg_grand_central::document::PolicySpec;
 
     use crate::{
-        config::RouterConfig, middleware::request_id::OWN_REQUEST_ID,
-        routers::common::placement::tests::engine_on,
+        config::RouterConfig,
+        middleware::request_id::OWN_REQUEST_ID,
+        routers::common::placement::tests::{engine_on, engine_registry},
     };
 
     let mode = Mode::Regular;
-    let ctx = grpc_ctx(routing_mode(mode)).await;
+    let config = grpc_config(routing_mode(mode)).build_unchecked();
+    let ctx = grpc_ctx_placed_by(|_| engine_registry(), &config, mcp_orchestrator().await);
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -2659,6 +2667,7 @@ async fn a_streamed_regular_response_persists_under_the_request_s_storage_contex
     .await
     .expect("the hooked in-memory stores");
     let ctx = grpc_ctx_over_stores(
+        |_| placing("random"),
         &grpc_config(regular_routing_mode()).build_unchecked(),
         mcp_orchestrator().await,
         stores.response_storage,
@@ -2738,13 +2747,14 @@ async fn a_router_built_inside_a_storage_context_scope_stores_no_request_context
 }
 
 #[tokio::test]
-async fn a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
+async fn classic_a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
     let config = grpc_config(regular_routing_mode())
         .policy(crate::config::PolicyConfig::cache_aware(
             0.5, 32, 1.1, 0, 4096,
         ))
         .build_unchecked();
-    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    let policies = PolicyRegistry::new(config.policy.clone());
+    let ctx = grpc_ctx_placed_by(|_| policies, &config, mcp_orchestrator().await);
     register_tokenizer_for(
         &ctx,
         KNOWN_MODEL,
@@ -2807,14 +2817,14 @@ async fn a_streamed_answer_files_its_first_token_under_its_cache_aware_pick() {
 async fn a_streamed_answer_under_grand_central_files_its_first_token_under_engine_selection() {
     use llm_tokenizer::{mock::MockTokenizer, traits::Tokenizer};
 
-    use crate::routers::common::placement::tests::lending_engine_on;
+    use crate::routers::common::placement::tests::{engine_registry, lending_engine_on};
 
     let config = grpc_config(regular_routing_mode())
         .policy(crate::config::PolicyConfig::cache_aware(
             0.5, 32, 1.1, 0, 4096,
         ))
         .build_unchecked();
-    let ctx = grpc_ctx_from(&config, mcp_orchestrator().await);
+    let ctx = grpc_ctx_placed_by(|_| engine_registry(), &config, mcp_orchestrator().await);
     let tokenizer: Arc<dyn Tokenizer> = Arc::new(
         MockTokenizer::new()
             .with_chat_template(CHAT_TEMPLATE)

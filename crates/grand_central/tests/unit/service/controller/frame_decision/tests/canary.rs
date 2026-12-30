@@ -1006,7 +1006,7 @@ fn a_controller_places_a_canary_with_a_ring_of_its_own_by_canary_ring_positions(
             fallback.canary = None;
             document.bindings[0].matcher.prompt_tokens =
                 serde_json::from_value(serde_json::json!({ "min": 64 })).ok();
-            document.bindings[0].shadow = Some(ShadowSpec::Profile(shadow.into()));
+            document.bindings[0].compare = Some(ShadowSpec::Profile(shadow.into()));
             document.bindings.push(fallback);
         }
         document.generation = 1;

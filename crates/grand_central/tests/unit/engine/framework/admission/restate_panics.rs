@@ -45,6 +45,7 @@ use crate::{
         },
     },
     stages::cost_terms::{CostTerm, LoadField},
+    tests::logs::subscribe,
     tracking::{
         dispatch_credit::{DispatchCredit, SentSettings},
         Placed,
@@ -2448,27 +2449,25 @@ fn staffed_into_unwind_transfers_live_load_payload_to_caller_deferred_drops() {
             buf: String::new(),
         })
         .finish();
-    let _beside = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
 
     let unwound = catch_unwind(AssertUnwindSafe(|| {
-        tracing::subscriber::with_default(subscriber, || {
-            let mut drops = DeferredDrops::default();
-            let _ = cell.get_or_init(|| {
-                in_init.store(true, SeqCst);
-                let _init = InitGuard(Arc::clone(&in_init));
-                admitted
-                    .staffed_into(
-                        &limits,
-                        0,
-                        (&workers, &ids, None),
-                        None,
-                        (&clock, t0),
-                        &mut drops,
-                    )
-                    .0
-            });
-            drop(drops);
+        let _kept = subscribe(subscriber);
+        let mut drops = DeferredDrops::default();
+        let _ = cell.get_or_init(|| {
+            in_init.store(true, SeqCst);
+            let _init = InitGuard(Arc::clone(&in_init));
+            admitted
+                .staffed_into(
+                    &limits,
+                    0,
+                    (&workers, &ids, None),
+                    None,
+                    (&clock, t0),
+                    &mut drops,
+                )
+                .0
         });
+        drop(drops);
     }));
 
     assert!(

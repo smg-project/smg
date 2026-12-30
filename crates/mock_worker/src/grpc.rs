@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 use smg_grpc_client::{common_proto as common, constraint_failed_status};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     time::Instant,
 };
 use tokio_stream::wrappers::TcpListenerStream;
@@ -134,7 +134,26 @@ pub async fn serve_with_listener_until(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
-    serve_on(cfg, listener, None, Subscriptions::Enabled, shutdown).await;
+    serve_on(cfg, listener, None, Subscriptions::Enabled, None, shutdown).await;
+}
+
+/// Serve a mock gRPC worker with an optional `smg.grpc.realtime.v1.RealtimeService` mounted on the
+/// same listener. Pass `None` to emulate an older worker that predates the service.
+pub async fn serve_with_realtime_until(
+    cfg: Arc<Config>,
+    listener: TcpListener,
+    realtime: Option<crate::realtime::MockRealtimeService>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    serve_on(
+        cfg,
+        listener,
+        None,
+        Subscriptions::Enabled,
+        realtime,
+        shutdown,
+    )
+    .await;
 }
 
 pub async fn serve_polled_until(
@@ -142,7 +161,15 @@ pub async fn serve_polled_until(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
-    serve_on(cfg, listener, None, Subscriptions::Unimplemented, shutdown).await;
+    serve_on(
+        cfg,
+        listener,
+        None,
+        Subscriptions::Unimplemented,
+        None,
+        shutdown,
+    )
+    .await;
 }
 
 pub async fn serve_with_listeners_until(
@@ -156,6 +183,7 @@ pub async fn serve_with_listeners_until(
         listener,
         Some(bootstrap),
         Subscriptions::Enabled,
+        None,
         shutdown,
     )
     .await;
@@ -227,11 +255,35 @@ impl FromRequestParts<CallCounter> for CountedCall {
     }
 }
 
+async fn bind_kv_ranks(cfg: &Config, worker: Option<u16>) -> Result<Vec<kv_zmq::Bound>, String> {
+    let Some(worker) = worker else {
+        if cfg.check_kv_zmq_ports(1)?.is_some() && cfg.realistic {
+            return Err("kv-events ZMQ requires listener port >= --grpc-base-port".into());
+        }
+        return Ok(Vec::new());
+    };
+    let dp_size = cfg.grpc_dp_size.max(1);
+    let mut bounds = Vec::with_capacity(usize::from(dp_size));
+    for dp_rank in 0..u32::from(dp_size) {
+        let kv_cfg = cfg.try_kv_zmq_for_grpc(u32::from(worker), dp_rank);
+        match kv_zmq::bind_checked(&cfg.engine, kv_cfg).await {
+            Ok(Some(bound)) => bounds.push(bound),
+            Ok(None) => {}
+            Err(err) => {
+                kv_zmq::close_all(bounds).await;
+                return Err(err);
+            }
+        }
+    }
+    Ok(bounds)
+}
+
 async fn serve_on(
     cfg: Arc<Config>,
     listener: TcpListener,
     bootstrap: Option<TcpListener>,
     subscriptions: Subscriptions,
+    realtime: Option<crate::realtime::MockRealtimeService>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) {
     let addr = listener.local_addr().ok();
@@ -247,6 +299,10 @@ async fn serve_on(
             return;
         }
         return record::serve(&cfg, &upstream, listener, shutdown).await;
+    }
+    if cfg.engine.block_size == 0 {
+        tracing::error!("grpc worker {addr:?}: --block-size must be at least 1");
+        return;
     }
     let capture = match &cfg.replay.capture {
         Some(path) => match Capture::open(path) {
@@ -265,10 +321,7 @@ async fn serve_on(
         tracing::error!("grpc worker {addr:?} cannot load script: {e}");
         return;
     }
-    let kv_zmq = match addr.and_then(|a| a.port().checked_sub(cfg.grpc_base_port)) {
-        Some(i) => cfg.try_kv_zmq_for(u32::from(i), 0),
-        None => cfg.check_kv_zmq_ports(1).map(|_| None),
-    };
+    let worker_index = addr.and_then(|a| a.port().checked_sub(cfg.grpc_base_port));
     // Bound before the worker joins the fleet and serves, as an engine's bootstrap server is up
     // when its health answers.
     let bootstrap_port = addr
@@ -286,7 +339,7 @@ async fn serve_on(
             return;
         }
     };
-    let kv_bound = match kv_zmq::bind_checked(&cfg.engine, kv_zmq).await {
+    let kv_bounds = match bind_kv_ranks(&cfg, worker_index).await {
         Ok(kv) => kv,
         Err(e) => return tracing::error!("grpc worker {addr:?}: {e}"),
     };
@@ -295,11 +348,11 @@ async fn serve_on(
     let registration = stated_load::register(&name, Rank::reported(&cfg));
     script::register(&name);
     let ranks = Rank::spawn_all(&cfg, &name);
-    let (kv_stop, kv_stop_rx) = oneshot::channel();
-    let kv_task = ranks.first().zip(kv_bound).map(|(r, kv)| {
-        #[expect(clippy::disallowed_methods, reason = "joined before serve_on returns")]
-        tokio::spawn(kv_zmq::run_logged(r.engine.clone(), kv, kv_stop_rx))
-    });
+    let kv_pairs = ranks
+        .iter()
+        .zip(kv_bounds)
+        .map(|(r, kv)| (r.engine.clone(), kv));
+    let kv_guard = kv_zmq::KvPublisherGuard::spawn(kv_pairs);
     let max_message_bytes = cfg.grpc_max_message_bytes;
     // The stop must reach the streams with no end of their own (a KV-event subscription) before
     // graceful shutdown begins, which waits for every open stream.
@@ -332,6 +385,7 @@ async fn serve_on(
             }
         }
     });
+    let realtime = realtime.map(|service| service.with_shutdown(stopped.clone()));
     let service = MockScheduler {
         cfg,
         name,
@@ -410,6 +464,7 @@ async fn serve_on(
             ),
         };
         if let Err(e) = routes
+            .add_optional_service(realtime.map(crate::realtime::MockRealtimeService::into_server))
             .add_service(HealthServer::new(health))
             .serve_with_incoming_shutdown(incoming, pending())
             .await
@@ -431,10 +486,7 @@ async fn serve_on(
         () = &mut server => {}
         () = sides => server.await,
     }
-    if let Some(task) = kv_task {
-        let _ = kv_stop.send(());
-        let _ = task.await;
-    }
+    kv_guard.stop().await;
 }
 
 /// tonic ignores its own `tcp_nodelay` for a caller-provided incoming stream, and with Nagle on the
@@ -2461,6 +2513,7 @@ fn profile_response(result: Result<String, String>) -> common::ProfileResponse {
 #[cfg(test)]
 mod tests {
     use smg_grpc_client::tokenspeed_scheduler::tokenspeed_proto as ts;
+    use tokio::sync::oneshot;
     use tonic::{transport::Channel, Code};
     use tonic_health::pb::health_client::HealthClient;
     use ts::{
@@ -2694,11 +2747,43 @@ mod tests {
         assert!(dialled.is_err(), "the recorder's listener still stands");
     }
 
+    async fn bind_unregistered_listener() -> (TcpListener, std::net::SocketAddr) {
+        let mut held = Vec::new();
+        loop {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            let name = format!("grpc:{}", addr.port());
+            let prefix = format!("{name}:r");
+            let known = script::registered().contains(&name)
+                || engine::fleet_engines()
+                    .iter()
+                    .any(|e| e.name() == name || e.name().starts_with(&prefix));
+            if !known {
+                return (listener, addr);
+            }
+            held.push(listener);
+        }
+    }
+
+    fn assert_unregistered(port: u16) {
+        let name = format!("grpc:{port}");
+        let prefix = format!("{name}:r");
+        assert!(
+            !script::registered().contains(&name),
+            "{name} must not register before startup checks pass"
+        );
+        assert!(
+            !engine::fleet_engines()
+                .iter()
+                .any(|e| e.name() == name || e.name().starts_with(&prefix)),
+            "{name} must not spawn fleet engines before startup checks pass"
+        );
+    }
+
     #[tokio::test]
     async fn serve_on_refuses_overflowing_kv_zmq_ports_before_registering() {
         for grpc_count in [2u16, 1] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-            let addr = listener.local_addr().expect("local addr");
+            let (listener, addr) = bind_unregistered_listener().await;
             let cfg = Config {
                 realistic: true,
                 grpc_base_port: addr.port() - 1,
@@ -2717,11 +2802,7 @@ mod tests {
                 TcpStream::connect(addr).await.is_err(),
                 "worker listener must close without serving"
             );
-            let name = format!("grpc:{}", addr.port());
-            assert!(
-                !engine::fleet_engines().iter().any(|e| e.name() == name),
-                "worker must not register before KV ZMQ port validation"
-            );
+            assert_unregistered(addr.port());
         }
     }
 
@@ -2732,8 +2813,7 @@ mod tests {
             kv_zmq::Wire,
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local addr");
+        let (listener, addr) = bind_unregistered_listener().await;
         let pub_port = kv_zmq::alloc_non_ephemeral_port(1);
         let cfg = Config {
             realistic: true,
@@ -2752,11 +2832,9 @@ mod tests {
         std::net::TcpListener::bind(("127.0.0.1", pub_port))
             .expect("PUB port released immediately on replay bind collision");
         assert!(TcpStream::connect(addr).await.is_err());
-        let name = format!("grpc:{}", addr.port());
-        assert!(!engine::fleet_engines().iter().any(|e| e.name() == name));
+        assert_unregistered(addr.port());
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("local addr");
+        let (listener, addr) = bind_unregistered_listener().await;
         let pub_port = kv_zmq::alloc_non_ephemeral_port(2);
         let replay_port = pub_port + 1;
         let cfg = Config {
@@ -2785,8 +2863,372 @@ mod tests {
         .await
         .expect("2-group SGLang engine returns immediately");
         assert!(TcpStream::connect(addr).await.is_err());
-        let name = format!("grpc:{}", addr.port());
-        assert!(!engine::fleet_engines().iter().any(|e| e.name() == name));
+        assert_unregistered(addr.port());
+    }
+
+    #[tokio::test]
+    async fn serve_on_refuses_zero_block_size_and_invalid_kv_without_worker_index_before_registering(
+    ) {
+        use crate::engine::EngineParams;
+
+        let (listener, addr) = bind_unregistered_listener().await;
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: addr.port(),
+            grpc_count: 1,
+            engine: EngineParams {
+                block_size: 0,
+                ..EngineParams::default()
+            },
+            ..Config::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("zero block_size returns immediately");
+        assert!(TcpStream::connect(addr).await.is_err());
+        assert_unregistered(addr.port());
+
+        let (listener, addr) = bind_unregistered_listener().await;
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: u16::MAX,
+            grpc_count: 1,
+            grpc_dp_size: 2,
+            kv_events_zmq_base_port: Some(19_100),
+            ..Config::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("invalid KV flags without worker_index return immediately");
+        assert!(TcpStream::connect(addr).await.is_err());
+        assert_unregistered(addr.port());
+
+        let pub_port = kv_zmq::alloc_non_ephemeral_port(2);
+        let replay_port = pub_port + 1;
+        let (listener, addr) = bind_unregistered_listener().await;
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: u16::MAX,
+            grpc_count: 1,
+            kv_events_zmq_base_port: Some(pub_port),
+            kv_events_zmq_replay_base_port: Some(replay_port),
+            ..Config::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("realistic worker with KV config and port < grpc_base_port rejects immediately");
+        assert!(TcpStream::connect(addr).await.is_err());
+        assert_unregistered(addr.port());
+        std::net::TcpListener::bind(("127.0.0.1", pub_port))
+            .expect("PUB port stays unbound when listener port < grpc_base_port");
+        std::net::TcpListener::bind(("127.0.0.1", replay_port))
+            .expect("ROUTER port stays unbound when listener port < grpc_base_port");
+
+        for realistic in [true, false] {
+            let (listener, addr) = bind_unregistered_listener().await;
+            let cfg = Config {
+                realistic,
+                grpc_base_port: u16::MAX,
+                grpc_count: 1,
+                kv_events_zmq_replay_base_port: Some(19_110),
+                ..Config::default()
+            };
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                serve_with_listener_until(Arc::new(cfg), listener, pending()),
+            )
+            .await
+            .expect("replay-only KV flag without worker_index returns immediately");
+            assert!(TcpStream::connect(addr).await.is_err());
+            assert_unregistered(addr.port());
+        }
+
+        for (realistic, base_port) in [(false, Some(pub_port)), (true, None)] {
+            let (listener, addr) = bind_unregistered_listener().await;
+            let cfg = Config {
+                realistic,
+                grpc_base_port: u16::MAX,
+                grpc_count: 1,
+                kv_events_zmq_base_port: base_port,
+                ..Config::default()
+            };
+            let (stop, stopped) = oneshot::channel::<()>();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test stops and joins the worker task"
+            )]
+            let worker = tokio::spawn(serve_with_listener_until(
+                Arc::new(cfg),
+                listener,
+                async move {
+                    let _ = stopped.await;
+                },
+            ));
+            let connected = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if Channel::from_shared(format!("http://{addr}"))
+                        .expect("uri")
+                        .connect()
+                        .await
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert!(
+                connected.is_ok(),
+                "realistic={realistic}, base_port={base_port:?} should serve when port < grpc_base_port"
+            );
+            let _ = stop.send(());
+            tokio::time::timeout(Duration::from_secs(5), worker)
+                .await
+                .expect("worker stops cleanly")
+                .expect("worker ok");
+            std::net::TcpListener::bind(("127.0.0.1", pub_port))
+                .expect("canned worker leaves KV PUB port unbound");
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_rank_grpc_worker_publishes_and_unbinds_all_ranks() {
+        use engine_servicer::kv_wire::{WireBatch, WireEvent, WireTokens};
+        use zeromq::{
+            prelude::{Socket, SocketRecv, SocketSend},
+            DealerSocket, ZmqMessage,
+        };
+
+        use crate::engine::{EngineParams, TimingModel};
+
+        let (listener, addr) = bind_unregistered_listener().await;
+        let pub_base = kv_zmq::alloc_non_ephemeral_port(4);
+        let replay_base = pub_base + 2;
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: addr.port(),
+            grpc_count: 1,
+            grpc_dp_size: 2,
+            kv_events_zmq_base_port: Some(pub_base),
+            kv_events_zmq_replay_base_port: Some(replay_base),
+            engine: EngineParams {
+                timing: TimingModel::Linear {
+                    prefill_tps: 1e9,
+                    decode_base_ms: 0.0,
+                    decode_per_req_ms: 0.0,
+                },
+                ..EngineParams::default()
+            },
+            ..Config::default()
+        };
+        let (stop, stopped) = oneshot::channel::<()>();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test stops and joins the worker task"
+        )]
+        let worker = tokio::spawn(async move {
+            serve_with_listener_until(Arc::new(cfg), listener, async move {
+                let _ = stopped.await;
+            })
+            .await;
+            (pub_base..pub_base + 4)
+                .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
+                .collect::<Vec<_>>()
+        });
+
+        let channel = Channel::from_shared(format!("http://{addr}"))
+            .expect("uri")
+            .connect()
+            .await
+            .expect("connect");
+        let mut client = TokenSpeedSchedulerClient::new(channel);
+        for (rank, base_tok) in [(0i32, 10_000u32), (1, 20_000)] {
+            let mut stream = client
+                .generate(ts::GenerateRequest {
+                    request_id: format!("dp-r{rank}"),
+                    tokenized: Some(ts::TokenizedInput {
+                        input_ids: (base_tok..base_tok + 32).collect(),
+                        ..Default::default()
+                    }),
+                    sampling_params: Some(ts::SamplingParams {
+                        max_new_tokens: Some(1),
+                        ..Default::default()
+                    }),
+                    stream: true,
+                    data_parallel_rank: Some(rank),
+                    ..Default::default()
+                })
+                .await
+                .expect("pinned generate")
+                .into_inner();
+            while stream.message().await.expect("chunk").is_some() {}
+        }
+
+        for (rank, base_tok) in [(0u16, 10_000u32), (1, 20_000)] {
+            let mut dealer = DealerSocket::new();
+            dealer
+                .connect(&format!("tcp://127.0.0.1:{}", replay_base + rank))
+                .await
+                .expect("dealer connects to rank replay port");
+            let mut req = ZmqMessage::from(Vec::new());
+            req.push_back(0u64.to_be_bytes().to_vec().into());
+            let first = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    dealer.send(req.clone()).await.expect("replay req");
+                    let reply = dealer.recv().await.expect("replay reply");
+                    assert_eq!(reply.len(), 4);
+                    if reply.get(2).map(|f| f.as_ref()) != Some(&[0xff; 8][..]) {
+                        break reply;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("rank replay batch before timeout");
+            let wire: WireBatch =
+                rmp_serde::from_slice(first.get(3).expect("payload")).expect("decodes");
+            assert_eq!(wire.dp_rank, Some(i32::from(rank)));
+            let stored_tokens: Vec<u32> = wire
+                .events
+                .iter()
+                .filter_map(|ev| match ev {
+                    WireEvent::BlockStored(stored) => match &stored.token_ids {
+                        WireTokens::Ids(ids) => Some(ids.as_slice()),
+                        WireTokens::Bigrams(_) => None,
+                    },
+                    _ => None,
+                })
+                .flatten()
+                .copied()
+                .collect();
+            let expected: Vec<u32> = (base_tok..base_tok + 32).collect();
+            assert_eq!(
+                stored_tokens, expected,
+                "rank {rank} BlockStored token_ids must match rank {rank}'s prompt"
+            );
+            let end = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
+                .await
+                .expect("end marker before timeout")
+                .expect("end marker ok");
+            assert_eq!(end.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
+        }
+
+        let _ = stop.send(());
+        let freed = tokio::time::timeout(Duration::from_secs(5), worker)
+            .await
+            .expect("multi-rank worker stops before timeout")
+            .expect("worker task ok");
+        assert_eq!(
+            freed,
+            vec![true; 4],
+            "all 4 rank PUB/ROUTER ports must unbind before serve_on returns"
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_rank_grpc_partial_bind_collision_releases_earlier_ranks_before_registering() {
+        let (listener, addr) = bind_unregistered_listener().await;
+        let pub_base = kv_zmq::alloc_non_ephemeral_port(4);
+        let replay_base = pub_base + 2;
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", replay_base + 1))
+            .expect("occupy rank 1 replay port");
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: addr.port(),
+            grpc_count: 1,
+            grpc_dp_size: 2,
+            kv_events_zmq_base_port: Some(pub_base),
+            kv_events_zmq_replay_base_port: Some(replay_base),
+            ..Config::default()
+        };
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_with_listener_until(Arc::new(cfg), listener, pending()),
+        )
+        .await
+        .expect("partial rank bind collision returns immediately");
+        for port in [pub_base, pub_base + 1, replay_base] {
+            std::net::TcpListener::bind(("127.0.0.1", port))
+                .expect("earlier rank port must be released synchronously on rollback");
+        }
+        assert!(TcpStream::connect(addr).await.is_err());
+        assert_unregistered(addr.port());
+        drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn aborting_grpc_worker_aborts_kv_publisher_tasks() {
+        use zeromq::{
+            prelude::{Socket, SocketRecv, SocketSend},
+            DealerSocket, ZmqMessage,
+        };
+
+        let (listener, addr) = bind_unregistered_listener().await;
+        let pub_base = kv_zmq::alloc_non_ephemeral_port(4);
+        let replay_base = pub_base + 2;
+        let cfg = Config {
+            realistic: true,
+            grpc_base_port: addr.port(),
+            grpc_count: 1,
+            grpc_dp_size: 2,
+            kv_events_zmq_base_port: Some(pub_base),
+            kv_events_zmq_replay_base_port: Some(replay_base),
+            ..Config::default()
+        };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test explicitly aborts worker task to exercise KvPublisherGuard::drop"
+        )]
+        let worker = tokio::spawn(serve_with_listener_until(
+            Arc::new(cfg),
+            listener,
+            pending(),
+        ));
+
+        for rank in 0..2u16 {
+            let endpoint = format!("tcp://127.0.0.1:{}", replay_base + rank);
+            let mut dealer = DealerSocket::new();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while dealer.connect(&endpoint).await.is_err() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dealer connects");
+            let mut req = ZmqMessage::from(Vec::new());
+            req.push_back(0u64.to_be_bytes().to_vec().into());
+            dealer.send(req).await.expect("probe");
+            let reply = tokio::time::timeout(Duration::from_secs(2), dealer.recv())
+                .await
+                .expect("probe reply")
+                .expect("reply ok");
+            assert_eq!(reply.get(2).map(|f| f.as_ref()), Some(&[0xff; 8][..]));
+        }
+
+        worker.abort();
+        let _ = worker.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let all_free = (pub_base..pub_base + 4)
+                    .all(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+                if all_free {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("aborting worker must abort all rank publisher tasks and free all 4 ports");
     }
 
     #[tokio::test]
@@ -3620,6 +4062,59 @@ mod tests {
         assert_eq!(engine.fault_status().cut_total, 1, "one cut, counted once");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn abort_on_rank_zero_leaves_rank_one_gen_throughput_untouched() {
+        let (service, _stop) = scheduler_with_ranks(2, 65_418);
+        let rank1_tp = || async {
+            TokenSpeedScheduler::get_loads(&service, Request::new(Default::default()))
+                .await
+                .expect("loads")
+                .into_inner()
+                .loads[1]
+                .gen_throughput
+        };
+        let finish = |frames: Vec<Result<ts::GenerateResponse, Status>>| match frames.last() {
+            Some(Ok(ts::GenerateResponse {
+                response: Some(ts::generate_response::Response::Complete(c)),
+                ..
+            })) => c.finish_reason.clone(),
+            other => panic!("expected Complete, got {other:?}"),
+        };
+        let req = |id, rank, max_new| Request::new(generate_request(id, Some(rank), max_new));
+        let warm = TokenSpeedScheduler::generate(&service, req("r1-warm", 1, 4))
+            .await
+            .expect("rank 1")
+            .into_inner();
+        let frames: Vec<_> = tokio::time::timeout(Duration::from_secs(5), warm.collect())
+            .await
+            .expect("rank 1 finished");
+        assert_eq!(finish(frames), "length");
+        tokio::time::sleep(Duration::from_millis(7)).await;
+        let before = rank1_tp().await;
+        assert!(before > 0.0);
+
+        service.ranks[0].engine.pause();
+        let on_rank0 = TokenSpeedScheduler::generate(&service, req("r0-aborted", 0, 6))
+            .await
+            .expect("rank 0")
+            .into_inner();
+        tokio::time::sleep(Duration::from_millis(9)).await;
+        let abort_req = ts::AbortRequest {
+            request_id: "r0-aborted".to_string(),
+            ..Default::default()
+        };
+        TokenSpeedScheduler::abort(&service, Request::new(abort_req))
+            .await
+            .expect("abort rpc");
+        let frames: Vec<_> = tokio::time::timeout(Duration::from_secs(5), on_rank0.collect())
+            .await
+            .expect("rank 0 aborted");
+        assert_eq!(finish(frames), "abort");
+        tokio::time::sleep(Duration::from_millis(11)).await;
+        let after = rank1_tp().await;
+        assert_eq!(after.to_bits(), before.to_bits(), "{before} -> {after}");
+    }
+
     #[tokio::test]
     async fn a_prefill_worker_under_prefill_engine_runs_the_prompt_on_its_engine() {
         let (service, _stop) = MockScheduler::for_tests(
@@ -4253,6 +4748,129 @@ mod tests {
             .expect("an item")
             .expect("a record");
         assert!(first.load.is_some_and(|load| load.load_only));
+    }
+
+    #[tokio::test]
+    async fn grpc_multi_turn_pair_omits_last_token_block_and_streams_ruled_kv_events() {
+        let out = vec![201_u32, 202, 203, 204, 205, 206];
+        let (service, _stop) = MockScheduler::for_tests(
+            Config {
+                realistic: true,
+                engine: engine::EngineParams {
+                    block_size: 4,
+                    output_prefix: out.clone(),
+                    timing: engine::TimingModel::linear(),
+                    pass_time_scale: 0.001,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            65_144,
+        );
+        let mut kv_stream = service
+            .subscribe_kv_events(Request::new(common::SubscribeKvEventsRequest {
+                start_sequence_number: 0,
+                load_records_before_first_batch: false,
+                loads_only: false,
+                content_hashes_only: false,
+                publisher_incarnation: 0,
+            }))
+            .await
+            .expect("kv events")
+            .into_inner();
+
+        let run = |id: &'static str, ids: Vec<u32>, max_new: u32| {
+            let service = &service;
+            async move {
+                tokio::time::timeout(Duration::from_secs(20), async move {
+                    let mut req = generate_request(id, None, max_new);
+                    req.tokenized = Some(ts::TokenizedInput {
+                        input_ids: ids,
+                        ..Default::default()
+                    });
+                    let mut stream = service
+                        .generate(Request::new(req))
+                        .await
+                        .expect("accepted")
+                        .into_inner();
+                    let mut streamed = Vec::new();
+                    while let Some(frame) = stream.next().await {
+                        match frame.expect("frame").response {
+                            Some(ts::generate_response::Response::Chunk(chunk)) => {
+                                streamed.extend(chunk.token_ids);
+                            }
+                            Some(ts::generate_response::Response::Complete(complete)) => {
+                                assert_eq!(complete.output_ids, streamed);
+                                return (complete.cached_tokens, complete.output_ids);
+                            }
+                            _ => {}
+                        }
+                    }
+                    panic!("{id}: missing Complete");
+                })
+                .await
+                .unwrap_or_else(|_| panic!("{id}: timed out after 20s"))
+            }
+        };
+
+        let p_bound: Vec<u32> = (10..16).collect();
+        let (c1, o1) = run("turn-1-bound", p_bound.clone(), 6).await;
+        assert_eq!((c1, o1.as_slice()), (0, out.as_slice()));
+        let t2_bound: Vec<u32> = p_bound
+            .iter()
+            .copied()
+            .chain(o1.iter().copied())
+            .chain([301, 302])
+            .collect();
+        let keys_bound = Engine::block_keys(&t2_bound, 4);
+        let (c2, _) = run("turn-2-bound", t2_bound, 1).await;
+        assert_eq!(c2, 8, "turn 2 misses turn 1's last-token block");
+
+        let p_short: Vec<u32> = (40..46).collect();
+        let (c1s, o1s) = run("turn-1-short", p_short.clone(), 5).await;
+        assert_eq!((c1s, o1s.as_slice()), (0, &out[..5]));
+        let t2_short: Vec<u32> = p_short
+            .iter()
+            .copied()
+            .chain(o1s.iter().copied())
+            .chain([501, 502])
+            .collect();
+        let keys_short = Engine::block_keys(&t2_short, 4);
+        let (c2s, _) = run("turn-2-short", t2_short, 1).await;
+        assert_eq!(c2s, 8, "one token short of boundary loses nothing");
+
+        let mut stores = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stores.len() < 6 {
+            let batch = tokio::time::timeout_at(deadline, kv_stream.next())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for 6 Stored events (got {})",
+                        stores.len()
+                    )
+                })
+                .expect("open")
+                .expect("ok");
+            for ev in batch.events {
+                if let Some(common::kv_cache_event::Data::Stored(s)) = ev.data {
+                    let hashes: Vec<u64> = s.blocks.iter().map(|b| b.block_hash as u64).collect();
+                    stores.push((s.parent_block_hash.map(|h| h as u64), hashes));
+                }
+            }
+        }
+        assert_eq!(
+            stores,
+            [
+                (None, vec![keys_bound[0]]),
+                (Some(keys_bound[0]), vec![keys_bound[1]]),
+                (Some(keys_bound[1]), vec![keys_bound[2]]),
+                (None, vec![keys_short[0]]),
+                (Some(keys_short[0]), vec![keys_short[1]]),
+                (Some(keys_short[1]), vec![keys_short[2]]),
+            ],
+            "both multi-turn chains emit their ruled Stored events and parents"
+        );
     }
 
     #[tokio::test]

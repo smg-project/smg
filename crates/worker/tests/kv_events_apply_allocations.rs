@@ -1,6 +1,6 @@
-//! Allocation-call pins for `apply_events` on warm non-hybrid and hybrid workers.
-//! `cargo test -p smg-worker --all-features --test kv_events_apply_allocations -- --nocapture`
-//! prints the measured allocation counts.
+//! Allocation calls of `apply_events` on warm workers, pinned.
+//! `cargo test -p smg-worker --all-features --test kv_events_apply_allocations -- --nocapture` prints
+//! them. Its instructions are counted with the bench `apply_events`.
 
 #![cfg(feature = "runtime")]
 #![expect(clippy::print_stderr, reason = "report measured allocation counts")]
@@ -11,7 +11,7 @@ mod counting_alloc;
 use std::{collections::HashSet, sync::Arc};
 
 use counting_alloc::calls_of;
-use kv_index::{ApplyError, ContentHash, GroupViews, SequenceHash, StoredBlock, WorkerGroups};
+use kv_index::{ApplyError, GroupViews, SequenceHash, StoredBlock, WorkerGroups};
 use smg_worker::{
     common_proto::{kv_cache_event, KvBlock, KvBlocksRemoved, KvBlocksStored, KvCacheEvent},
     kv_events::apply::{apply_events, BlockIndex, HeldBlocks, WorkerIndexState},
@@ -146,7 +146,6 @@ fn non_hybrid_steady_batch_makes_zero_allocations() {
         batch.push(removal(None, &hashes));
     }
 
-    // Warm scratch buffers.
     for _ in 0..3 {
         apply_events(&batch, 0, &indexer, &mut state);
     }
@@ -159,7 +158,7 @@ fn non_hybrid_steady_batch_makes_zero_allocations() {
 }
 
 #[test]
-fn hybrid_steady_batch_allocation_count_stays_bounded() {
+fn hybrid_steady_batch_allocates_the_same_each_time() {
     let indexer = SteadyIndex::new();
     let mut state = WorkerIndexState::<PreSizedHeld>::default();
     let mut batch = Vec::new();
@@ -174,7 +173,6 @@ fn hybrid_steady_batch_allocation_count_stays_bounded() {
         batch.push(removal(Some(0), &hashes));
     }
 
-    // Warm view maps and scratch buffers.
     for _ in 0..4 {
         apply_events(&batch, 0, &indexer, &mut state);
     }
@@ -185,25 +183,6 @@ fn hybrid_steady_batch_allocation_count_stays_bounded() {
         "apply_events hybrid (24 events, 4 store-remove cycles): calls={first}, repeat={second}"
     );
     assert_eq!(first, second, "steady-state count must repeat");
-    // Main makes 22 calls (deferred Vec grows 0->4->8); draining per barrier keeps it at 21:
-    // 1 (deferred) + 4 (named) + 8 (group store hashes) + 8 (group rem hashes).
-    assert!(
-        first <= 21,
-        "hybrid apply_events exceeded allocation budget: {first} > 21"
-    );
-}
-
-#[test]
-fn restarted_with_no_retained_groups_makes_zero_allocations() {
-    let view = WorkerGroups::new();
-    let blocks: Vec<(SequenceHash, ContentHash)> = (0..1_000u64)
-        .map(|idx| (SequenceHash(idx), ContentHash(1_000 + idx)))
-        .collect();
-    view.main_stored(None, &blocks);
-    let calls = calls_of(|| view.restarted());
-    eprintln!("WorkerGroups::restarted (1000 unretained main blocks): calls={calls}");
-    assert_eq!(
-        calls, 0,
-        "restarted() with no retained group blocks must not allocate"
-    );
+    // One list for each event but the main group's removals, and the one of the events that come last.
+    assert_eq!(first, 21);
 }

@@ -20,6 +20,7 @@ use crate::{
     common_proto::{FlushCacheResponse, KvEventBatch, ProfileResponse, StartProfileRequest},
     engine_labels::{ModelInfo, ServerInfo},
     engine_load::LOAD_SECTIONS,
+    realtime::RealtimeClient,
     trtllm_service, MlxEngineClient, NoopTraceInjector, SglangSchedulerClient,
     TokenSpeedSchedulerClient, TrtllmServiceClient, VllmEngineClient,
 };
@@ -57,6 +58,14 @@ fn profiled(answer: ProfileResponse) -> AdminAnswer {
 /// The answer of a call the family's wire lacks.
 fn lacks(call: &str) -> Status {
     Status::unimplemented(format!("{call} RPC not supported for this backend"))
+}
+
+async fn probe_realtime(
+    channel: &Channel,
+) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+    RealtimeClient::from_channel(channel.clone(), Arc::new(NoopTraceInjector))
+        .probe_capabilities()
+        .await
 }
 
 /// The words the gateway's dispatch answers on MLX's wire, which streams neither events nor load
@@ -273,6 +282,12 @@ impl EngineConnection for SglangSchedulerClient {
         Ok(ServerInfo::Sglang(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
@@ -337,6 +352,12 @@ impl EngineConnection for VllmEngineClient {
         Ok(ServerInfo::Vllm(Box::new(self.get_server_info().await?)).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
         self.subscribe_kv_events_with_load_records(start_seq).await
     }
@@ -397,6 +418,12 @@ impl EngineConnection for TrtllmServiceClient {
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::Trtllm(self.get_server_info().await?).to_labels())
+    }
+
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
@@ -461,6 +488,12 @@ impl EngineConnection for MlxEngineClient {
         Ok(ServerInfo::Mlx(self.get_server_info().await?).to_labels())
     }
 
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
+    }
+
     async fn subscribe_kv_events(
         &self,
         _start_seq: u64,
@@ -515,6 +548,12 @@ impl EngineConnection for TokenSpeedSchedulerClient {
 
     async fn server_labels(&self) -> Result<HashMap<String, String>, Status> {
         Ok(ServerInfo::TokenSpeed(Box::new(self.get_server_info().await?)).to_labels())
+    }
+
+    async fn realtime_capabilities(
+        &self,
+    ) -> Result<Option<smg_worker::realtime::NativeRealtimeCapabilities>, Status> {
+        probe_realtime(self.channel()).await
     }
 
     async fn subscribe_kv_events(&self, start_seq: u64) -> Result<Streaming<KvEventBatch>, Status> {
