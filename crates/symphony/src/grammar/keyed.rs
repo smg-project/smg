@@ -23,6 +23,7 @@ pub(super) fn calls(
         close: tags.value_close,
         next_open: tags.key_open.trim_end_matches('>'),
         call_exits: &markers.call_exits,
+        cdata: false,
     };
     let calls = tools.iter().map(|tool| {
         call(

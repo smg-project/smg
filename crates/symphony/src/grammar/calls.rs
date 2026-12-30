@@ -42,6 +42,15 @@ pub(super) fn in_block(
     }
 }
 
+/// Bytes of string `const` literals one call may spell before falling back to value text.
+pub(super) const LITERAL_BYTES: usize = 256 * 1024;
+const CDATA_OPEN: &str = "<![CDATA[";
+const CDATA_CLOSE: &str = "]]>";
+
+fn needs_cdata(value: &str) -> bool {
+    !value.is_empty() && (CDATA_OPEN.starts_with(value) || value.starts_with(CDATA_OPEN))
+}
+
 pub(super) fn arguments(
     parameters: &Value,
     ends: &Ends<'_>,
@@ -49,12 +58,13 @@ pub(super) fn arguments(
     any: impl FnOnce() -> Grammar,
 ) -> Grammar {
     let text = || ends.text();
+    let mut budget = LITERAL_BYTES;
     schema::arguments(
         parameters,
         |key, property, definitions| {
             let value = string_const(property, definitions)
-                .filter(|value| ends.takes_literal(value))
-                .map(|value| Grammar::ConstString(value.to_string()))
+                .and_then(|value| ends.literal(value, &mut budget))
+                .map(Grammar::ConstString)
                 .unwrap_or_else(|| {
                     shape(property, definitions, text).map_or_else(text, |(_, value)| value)
                 });
@@ -71,6 +81,7 @@ pub(super) struct Ends<'a> {
     pub(super) close: &'a str,
     pub(super) next_open: &'a str,
     pub(super) call_exits: &'a [&'a str],
+    pub(super) cdata: bool,
 }
 
 impl Ends<'_> {
@@ -80,6 +91,33 @@ impl Ends<'_> {
 
     pub(super) fn takes_literal(&self, value: &str) -> bool {
         !value.contains(self.close) && !self.call_exits.iter().any(|exit| value.contains(exit))
+    }
+
+    /// `value` as the literal the reader reads back verbatim, within `budget`; `None` when it
+    /// holds a delimiter, needs CDATA while holding `]]>`, or exceeds `budget`.
+    pub(super) fn literal(&self, value: &str, budget: &mut usize) -> Option<String> {
+        if !self.takes_literal(value) {
+            return None;
+        }
+        let wrap = self.cdata && needs_cdata(value);
+        if wrap && value.contains(CDATA_CLOSE) {
+            return None;
+        }
+        let cost = value.len()
+            + if wrap {
+                CDATA_OPEN.len() + CDATA_CLOSE.len()
+            } else {
+                0
+            };
+        if cost > *budget {
+            return None;
+        }
+        *budget -= cost;
+        Some(if wrap {
+            format!("{CDATA_OPEN}{value}{CDATA_CLOSE}")
+        } else {
+            value.to_string()
+        })
     }
 
     pub(super) fn until(&self, tags: &[&str]) -> Grammar {

@@ -417,9 +417,10 @@ What the syntax says, and what the assembler does with it:
   text. The structural tag is narrower than the reader there: under a tag, a value written as text
   does not hold the next parameter's opening word (`<parameter`, `<param`, `<steptml:parameter`, or
   `<｜DSML｜` covering both `<｜DSML｜ parameter` and `<｜DSML｜parameter`) and cannot go on over
-  the next parameter's tag. A bare `<` remains text, a string `const` that holds no closing tag or
-  call exit is written as a literal, and the reader's rule is unchanged for a worker that takes no
-  grammar.
+  the next parameter's tag. A bare `<` remains text, a string `const` within the literal byte
+  budget that holds no closing tag or call exit is written as a literal (wrapped in CDATA on
+  MiniCPM5 when it looks like a CDATA opener), and the reader's rule is unchanged for a worker
+  that takes no grammar.
 - **A value may be a CDATA section** where the family's template writes one (`Tags::cdata`):
   MiniCPM5 wraps a value that holds `<`, `&` or a newline as `<![CDATA[…]]>`. The section's
   opener and closer are the template's wrapping and go into the fragments' sources, not the

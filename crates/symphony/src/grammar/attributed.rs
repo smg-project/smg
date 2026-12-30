@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::{
     calls::{self, Ends},
-    schema::{self, kind, Definitions},
+    schema::{self, kind, string_const, Definitions},
     values::{Kind, Root, Source},
     Block, CallMarkers, Count, Grammar, Tag,
 };
@@ -32,6 +32,7 @@ pub(super) fn calls(
         close: tags.parameter_close,
         next_open: parameter_word(tags.parameter_open),
         call_exits: &markers.call_exits,
+        cdata: tags.cdata,
     };
     let line = if tags.tags_on_their_own_lines {
         "\n"
@@ -140,6 +141,7 @@ fn string_attribute_calls(
         close: tags.parameter_close,
         next_open: parameter_word(tags.parameter_open),
         call_exits: &markers.call_exits,
+        cdata: tags.cdata,
     };
     let nothing = || Grammar::ConstString(String::new());
     let invokes = tools
@@ -147,8 +149,10 @@ fn string_attribute_calls(
         .map(|tool| {
             let parameters = tool.function.parameters_schema();
             let arguments = if tool.function.strict == Some(true) {
+                let mut budget = calls::LITERAL_BYTES;
                 let held = |key: &str, property: &Value, definitions: Definitions<'_>| {
-                    let value = held_value(Root(parameters), property, definitions, || ends.text());
+                    let value =
+                        held_value(Root(parameters), property, definitions, &ends, &mut budget);
                     value.map_or_else(nothing, |value| {
                         parameter(format!("{}{key}\" string=\"", tags.parameter_open), value)
                     })
@@ -201,15 +205,21 @@ fn held_value(
     root: Root<'_>,
     property: &Value,
     definitions: Definitions<'_>,
-    text: impl Fn() -> Grammar,
+    ends: &Ends<'_>,
+    budget: &mut usize,
 ) -> Option<Grammar> {
+    if let Some(literal) =
+        string_const(property, definitions).and_then(|value| ends.literal(value, budget))
+    {
+        return Some(typed(true, Grammar::ConstString(literal)));
+    }
     let declared = kind(property, definitions);
     let resolves = definitions.pointers_resolve(property);
     let whole = || json(definitions.attached_to(property));
     let (options, loose) = root.options_loosely(property);
     if let (Some(kind), Some(_)) = (declared, loose) {
         let string = kind == "string";
-        let value = typed(string, if string { text() } else { whole() });
+        let value = typed(string, if string { ends.text() } else { whole() });
         let nullable = property.get("nullable") == Some(&Value::Bool(true));
         let null = nullable.then(|| typed(false, json(Kind::Null.any_schema())));
         return one_of([Some(value), null].into_iter().flatten().collect());
@@ -221,9 +231,12 @@ fn held_value(
         match (option.kind, option.source) {
             (Kind::String, _) if declared.is_some_and(|kind| kind != "string") => {}
             (Kind::String, Source::Literal(Value::String(word))) => {
-                strings.push(Grammar::ConstString(word.clone()));
+                match ends.literal(word, budget) {
+                    Some(literal) => strings.push(Grammar::ConstString(literal)),
+                    None => strings.push(ends.text()),
+                }
             }
-            (Kind::String, _) => strings.push(text()),
+            (Kind::String, _) => strings.push(ends.text()),
             (kind, source) => {
                 let alone = !resolves || kind == Kind::Null || matches!(source, Source::Any);
                 let alone = alone.then_some(kind);
@@ -848,5 +861,249 @@ mod tests {
         assert_eq!(params[1]["elements"][3]["type"], "any_text");
         assert_eq!(params[2]["elements"][3]["type"], "any_text");
         assert_eq!(params[3]["elements"][3]["type"], "json_schema");
+    }
+
+    fn read_single_call(format: &Format, tools: &[Tool], output: &str) -> Value {
+        use crate::{Declared, Engine, EngineFinish, Event, Events, Input, Parser};
+
+        let mut engine = Engine::new(format.clone(), Declared::of(tools));
+        let mut events = Events::new();
+        engine
+            .feed(
+                Input::Prompt {
+                    token_ids: &[],
+                    text: format.turn_opener().unwrap_or(""),
+                },
+                &mut events,
+            )
+            .expect("prompt");
+        engine
+            .feed(
+                Input::Delta {
+                    token_ids: &[],
+                    text: output,
+                    spans: &[],
+                },
+                &mut events,
+            )
+            .expect("delta");
+        engine
+            .feed(
+                Input::End {
+                    finish: EngineFinish::Stop,
+                },
+                &mut events,
+            )
+            .expect("end");
+        let mut args = String::new();
+        let mut malformed = Vec::new();
+        for event in &events {
+            match event {
+                Event::ToolCallArguments { json, .. } => args.push_str(json),
+                Event::Malformed { why, text } => malformed.push(format!("{why:?}:{}", text.text)),
+                _ => {}
+            }
+        }
+        assert!(malformed.is_empty(), "{}: {malformed:?}", format.name());
+        serde_json::from_str(&args).expect("JSON arguments")
+    }
+
+    #[test]
+    fn minicpm5_string_consts_that_look_like_cdata_round_trip_through_the_reader() {
+        let format = formats::minicpm5();
+        for (constant, expected_literal) in [
+            ("<", "<![CDATA[<]]>"),
+            ("<![", concat!("<![CDATA[<![", "]]>")),
+            ("<![CDATA", "<![CDATA[<![CDATA]]>"),
+            ("<![CDATA[", "<![CDATA[<![CDATA[]]>"),
+            ("<![CDATA[x", "<![CDATA[<![CDATA[x]]>"),
+            ("<![CDATA[x]", "<![CDATA[<![CDATA[x]]]>"),
+            ("i<param_count", "i<param_count"),
+            ("<param name=\"x\"/>", "<param name=\"x\"/>"),
+            ("", ""),
+        ] {
+            let tools = [strict_tool(
+                "check",
+                value!({
+                    "type": "object",
+                    "properties": {"s": {"type": "string", "const": constant}},
+                    "required": ["s"],
+                    "additionalProperties": false,
+                }),
+            )];
+            let payload = format
+                .grammar(&tools, true, false)
+                .expect("a grammar")
+                .payload();
+            let param = &payload["format"]["content"]["elements"][0]["elements"][0]["content"]
+                ["elements"][0]["elements"];
+            assert_eq!(
+                param[3],
+                value!({"type": "const_string", "value": expected_literal}),
+                "const {constant:?}"
+            );
+            let written = format!(
+                "<function name=\"check\"><param name=\"s\">{expected_literal}</param></function>"
+            );
+            assert_eq!(
+                read_single_call(&format, &tools, &written),
+                value!({"s": constant}),
+                "round trip for {constant:?}"
+            );
+        }
+        let unwrappable = [strict_tool(
+            "check",
+            value!({
+                "type": "object",
+                "properties": {"s": {"type": "string", "const": "<![CDATA[x]]>"}},
+                "required": ["s"],
+                "additionalProperties": false,
+            }),
+        )];
+        let payload = format
+            .grammar(&unwrappable, true, false)
+            .expect("a grammar")
+            .payload();
+        let param = &payload["format"]["content"]["elements"][0]["elements"][0]["content"]
+            ["elements"][0]["elements"];
+        assert_eq!(param[3]["type"], "any_text");
+    }
+
+    #[test]
+    fn dsml_writes_a_sibling_string_const_beside_a_ref_as_a_literal() {
+        for (format, open_block, open_invoke, open_param, close_param, close_invoke, close_block) in [
+            (
+                formats::deepseek_v4_1(),
+                "\n\n<｜DSML｜ calls>\n",
+                "<｜DSML｜ invoke name=\"check\">\n",
+                "<｜DSML｜ parameter name=\"note\" string=\"true\">",
+                "</｜DSML｜ parameter>\n",
+                "</｜DSML｜ invoke>\n",
+                "</｜DSML｜ calls>",
+            ),
+            (
+                formats::deepseek_v4(),
+                "\n\n<｜DSML｜tool_calls>\n",
+                "<｜DSML｜invoke name=\"check\">\n",
+                "<｜DSML｜parameter name=\"note\" string=\"true\">",
+                "</｜DSML｜parameter>\n",
+                "</｜DSML｜invoke>\n",
+                "</｜DSML｜tool_calls>",
+            ),
+        ] {
+            let tools = [strict_tool(
+                "check",
+                value!({
+                    "type": "object",
+                    "$defs": {
+                        "S": {"type": "string"},
+                        "N": {"type": "integer"},
+                    },
+                    "properties": {
+                        "note": {"$ref": "#/$defs/S", "const": "<｜DSML｜note>"},
+                        "unsafe_close": {"$ref": "#/$defs/S", "const": format!("a{close_param}b")},
+                        "wrong_type": {"$ref": "#/$defs/N", "const": "<｜DSML｜note>"},
+                    },
+                    "required": ["note"],
+                    "additionalProperties": false,
+                }),
+            )];
+            let tags = invokes(&format, &tools);
+            let params = tags[0]["content"]["elements"]
+                .as_array()
+                .expect("three parameters");
+            assert_eq!(
+                params[0]["content"]["elements"][1],
+                value!({"type": "const_string", "value": "<｜DSML｜note>"}),
+                "{}",
+                format.name()
+            );
+            assert_eq!(
+                params[1]["content"]["content"]["elements"][1]["type"],
+                "any_text",
+                "{}",
+                format.name()
+            );
+            assert_eq!(
+                params[2]["content"]["content"]["elements"][1]["type"],
+                "json_schema",
+                "{}",
+                format.name()
+            );
+            let written = format!(
+                "{open_block}{open_invoke}{open_param}<｜DSML｜note>{close_param}{close_invoke}{close_block}"
+            );
+            assert_eq!(
+                read_single_call(&format, &tools, &written),
+                value!({"note": "<｜DSML｜note>"}),
+                "{}",
+                format.name()
+            );
+        }
+    }
+
+    #[test]
+    fn a_string_const_reused_through_references_stops_at_the_byte_budget() {
+        let big = "a".repeat(64 * 1024);
+        let properties: serde_json::Map<String, Value> = (0..1024)
+            .map(|i| (format!("p{i:04}"), value!({"$ref": "#/$defs/Big"})))
+            .collect();
+        let schema = value!({
+            "type": "object",
+            "$defs": {"Big": {"type": "string", "const": big}},
+            "properties": properties,
+            "additionalProperties": false,
+        });
+        for (format, is_dsml) in [
+            (formats::minimax_m2(), false),
+            (formats::deepseek_v4_1(), true),
+        ] {
+            let tools = [strict_tool("wide", schema.clone())];
+            let grammar = format.grammar(&tools, true, false).expect("a grammar");
+            let payload_text = grammar.payload_text();
+            assert!(
+                payload_text.len() < 1024 * 1024,
+                "{}: {} bytes",
+                format.name(),
+                payload_text.len()
+            );
+            let tags = invokes(&format, &tools);
+            let elements = tags[0]["content"]["elements"]
+                .as_array()
+                .expect("1024 optional properties");
+            let value_node = |idx: usize| -> &Value {
+                if is_dsml {
+                    &elements[idx]["content"]["content"]["elements"][1]
+                } else {
+                    &elements[idx]["content"]["elements"][3]
+                }
+            };
+            for idx in 0..4 {
+                assert_eq!(
+                    value_node(idx)["type"],
+                    "const_string",
+                    "{}[{idx}]",
+                    format.name()
+                );
+            }
+            assert_eq!(value_node(4)["type"], "any_text", "{}[4]", format.name());
+            assert_eq!(
+                value_node(1023)["type"],
+                "any_text",
+                "{}[1023]",
+                format.name()
+            );
+        }
+        // Keyed path shares the same literal budget.
+        let mut glm_tool = tool("wide", schema);
+        glm_tool.function.strict = Some(true);
+        let glm_grammar = formats::glm4()
+            .grammar(&[glm_tool], true, false)
+            .expect("a grammar");
+        assert!(
+            glm_grammar.payload_text().len() < 1024 * 1024,
+            "glm4: {} bytes",
+            glm_grammar.payload_text().len()
+        );
     }
 }

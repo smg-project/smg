@@ -10,7 +10,7 @@ use crate::format::Whitespace;
 
 pub(super) fn arguments(
     parameters: &Value,
-    each: impl Fn(&str, &Value, Definitions<'_>) -> Grammar,
+    mut each: impl FnMut(&str, &Value, Definitions<'_>) -> Grammar,
     none: impl FnOnce() -> Grammar,
 ) -> Grammar {
     let properties = parameters
