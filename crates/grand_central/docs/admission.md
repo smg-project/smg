@@ -1017,6 +1017,12 @@ Decision 57 gave the block these three parts.
 - A request whose ticket took its turn starved is never put out.
   It has waited its queue's threshold, and ageing gave it that turn.
 
+- **A starved ticket** that stands first in its order may put a request out too.
+  It looks as it takes its turn: at each worker's whole ceiling, whatever its queue's `limit_percent`, and with no test of its size.
+  So where a worker has capacity under its whole ceiling, it puts nobody out.
+  Where a load limit reads `request.` metrics, `first-fit` and `best-fit` keep the size test for that look.
+  While another starved ticket waits behind it, the first ticket puts nobody out: that one would take the room.
+
 - **The choice** is a request that has sent nothing, then the lowest queue's, then the one placed last, among 32 looked at.
   Inside a queue the number of a request's band plays no part.
 
