@@ -247,7 +247,7 @@ def test_the_filter_starts_the_job_on_the_crates_and_the_script_alone():
         assert not filters.filter_matches(patterns, path), path
 
 
-def test_the_job_runs_on_every_event_but_an_unmatched_unlabelled_pull_request():
+def test_the_job_runs_on_every_event_except_main_push_and_unmatched_pr():
     for event, matched, labelled in EVENTS.values():
         assert job_runs(event, matched, labelled)
     assert not job_runs("pull_request", False, False)

@@ -524,7 +524,7 @@ def test_the_classify_step_keeps_every_lane_under_the_label_or_without_a_base(
     assert "cannot fetch" in fetched.stdout and output == "card-tier-from=\n"
 
 
-def test_the_classify_step_takes_a_passed_run_outside_a_pull_request(workflow) -> None:
+def test_the_classify_step_takes_a_passed_full_matrix_run(workflow) -> None:
     """The run read: the newest passed full-matrix run (release push, schedule, or dispatch) of the base.
     A pull request's run or a CPU-only push to main can pass with the card lanes skipped, so neither stands."""
     if shutil.which("jq") is None:
