@@ -56,6 +56,17 @@ async fn tokenspeed_checks_child_idle_timeout_before_registration() {
                 let error = result.unwrap_err();
                 assert!(error.to_string().contains(TIMEOUT), "{error}");
                 assert!(host.worker_registry.is_empty());
+
+                for runtime in [RuntimeType::Vllm, RuntimeType::Sglang] {
+                    let mut other = zmq_worker_context(Arc::clone(&host));
+                    other.data.detected_runtime_type = Some(runtime.to_string());
+                    CreateLocalWorkerStep.execute(&mut other).await.unwrap();
+                    assert_eq!(
+                        CheckLocalWorkerStep.execute(&mut other).await.unwrap(),
+                        StepResult::Success,
+                        "{runtime}"
+                    );
+                }
             }
         }
         return;
@@ -74,7 +85,13 @@ async fn tokenspeed_checks_child_idle_timeout_before_registration() {
         if case != "unset" {
             command.env(TIMEOUT, case);
         }
-        assert!(command.status().unwrap().success(), "{case}");
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{case}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }
 

@@ -1040,18 +1040,20 @@ async fn tokenspeed_checks_session_settings_before_the_zmq_handshake() {
         ("demote", "thread-id", "bad", TIMEOUT),
         ("demote", "thread-id", "5", "ZMQ worker URL must be"),
     ] {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread.name().unwrap(), "--nocapture"])
             .env("SMG_TOKENSPEED_SESSION_CACHE", mode)
             .env("SMG_TOKENSPEED_SESSION_ID_HEADER", header)
             .env_remove("SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER")
             .env(TIMEOUT, timeout)
             .env(EXPECTED, expected)
-            .status()
+            .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            status.success(),
-            "mode={mode}, header={header}, timeout={timeout}"
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "mode={mode}, header={header}, timeout={timeout}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
         );
     }
 }

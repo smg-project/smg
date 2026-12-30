@@ -100,16 +100,21 @@ async fn configured_timeout_demotes_a_child_before_an_unrelated_add() {
     const ISOLATED: &str = "SMG_TEST_CHILD_IDLE_TIMEOUT";
     if std::env::var_os(ISOLATED).is_none() {
         let thread = std::thread::current();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", thread.name().unwrap(), "--nocapture"])
             .env(ISOLATED, "1")
             .env("SMG_TOKENSPEED_SESSION_CACHE", "demote")
             .env("SMG_TOKENSPEED_CHILD_IDLE_TIMEOUT_SECS", "3")
             .env_remove("SMG_TOKENSPEED_SESSION_ID_HEADER")
             .env_remove("SMG_TOKENSPEED_PARENT_SESSION_ID_HEADER")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
         return;
     }
 
