@@ -47,7 +47,7 @@ use crate::{
     middleware::ReportedRefusal,
     observability::log_throttle::KeyedLogThrottle,
     routers::{
-        common::sse,
+        common::{snapshot::ModelWorkerSnapshot, sse},
         error,
         grpc::{
             context::RequestContext,
@@ -150,17 +150,8 @@ pub(crate) fn resolve_tokenizer(
     ctx: &mut RequestContext,
     stage_name: &str,
 ) -> Result<Arc<dyn Tokenizer>, Box<Response>> {
+    canonical_model(ctx, stage_name).map_err(Box::new)?;
     let model_id = ctx.input.model_id.as_str();
-    if ctx.input.model_resolved
-        && model_id != UNKNOWN_MODEL_ID
-        && !ctx
-            .components
-            .worker_registry
-            .contains_canonical_model(model_id)
-    {
-        debug!(function = %stage_name, model = %model_id, "Unknown model");
-        return Err(Box::new(error::model_not_found(model_id)));
-    }
 
     let tokenizer = ctx
         .components
@@ -185,6 +176,17 @@ pub(crate) fn resolve_tokenizer(
     ctx.state.tokenizer = Some(tokenizer.clone());
 
     Ok(tokenizer)
+}
+
+pub(crate) type ModelGen = Option<Arc<ModelWorkerSnapshot>>;
+pub(crate) fn canonical_model(ctx: &RequestContext, stage: &str) -> Result<ModelGen, Response> {
+    let (id, reg) = (ctx.input.model_id.as_str(), &ctx.components.worker_registry);
+    let live = reg.canonical_model_generation(id).filter(|g| !g.is_empty());
+    if ctx.input.model_resolved && id != UNKNOWN_MODEL_ID && live.is_none() {
+        debug!(function = %stage, model = %id, "Unknown model");
+        return Err(error::model_not_found(id));
+    }
+    Ok(live)
 }
 
 /// Lines per second the tokenizer-window WARN admits per model, and the

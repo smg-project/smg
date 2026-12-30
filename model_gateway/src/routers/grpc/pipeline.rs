@@ -1178,12 +1178,7 @@ impl RequestPipeline {
             .unwrap_or(1);
         const ENDPOINT: &str = metrics_labels::ENDPOINT_GENERATE;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_resolved(
-                RequestType::Generate(request),
-                headers,
-                model_id,
-                components,
-            ));
+            let mut ctx = RequestType::Generate(request).resolved(headers, model_id, components);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1228,12 +1223,7 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_COMPLETIONS;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_resolved(
-                RequestType::Completion(request),
-                headers,
-                model_id,
-                components,
-            ));
+            let mut ctx = RequestType::Completion(request).resolved(headers, model_id, components);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1278,12 +1268,7 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_MESSAGES;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_resolved(
-                RequestType::Messages(request),
-                headers,
-                model_id,
-                components,
-            ));
+            let mut ctx = RequestType::Messages(request).resolved(headers, model_id, components);
             ctx.state.messages_tools = Some(tools);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
@@ -1331,12 +1316,7 @@ impl RequestPipeline {
     ) -> Response {
         const ENDPOINT: &str = metrics_labels::ENDPOINT_DECISIONS;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_resolved(
-                RequestType::Decisions(request),
-                headers,
-                model_id,
-                components,
-            ));
+            let mut ctx = RequestType::Decisions(request).resolved(headers, model_id, components);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)
@@ -1430,12 +1410,8 @@ impl RequestPipeline {
         // the endpoint's metrics don't split across backends.
         const ENDPOINT: &str = metrics_labels::ENDPOINT_AUDIO_TRANSCRIPTIONS;
         let run = {
-            let mut ctx = Box::new(RequestContext::for_resolved(
-                RequestType::Transcription { request, audio },
-                headers,
-                model_id,
-                components,
-            ));
+            let req = RequestType::Transcription { request, audio };
+            let mut ctx = req.resolved(headers, model_id, components);
             ctx.input.tenant_request_meta = tenant_request_meta;
             ctx.input.rate_limit_cell = rate_limit_cell;
             self.run(ctx, Some(ENDPOINT), retry_config)

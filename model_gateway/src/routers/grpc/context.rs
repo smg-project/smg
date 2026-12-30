@@ -108,6 +108,16 @@ fn openai_response_model(model: &str, adapter: Option<&str>) -> String {
 }
 
 impl RequestType {
+    /// Context for a resolved `model_id` (caller must already put `model_id` in the request).
+    pub(crate) fn resolved(
+        self,
+        headers: Option<HeaderMap>,
+        model_id: String,
+        deps: Arc<SharedComponents>,
+    ) -> Box<RequestContext> {
+        RequestContext::new_inner(self, headers, model_id, deps, Some(None)).into()
+    }
+
     pub(crate) fn pins_sglang(&self) -> bool {
         matches!(self, Self::Decisions(_)) || self.lora_adapter().is_some()
     }
@@ -1034,20 +1044,18 @@ impl RequestContext {
         model_id: String,
         components: Arc<SharedComponents>,
     ) -> Self {
-        Self::new_inner(request_type, headers, model_id, components, false, None)
+        Self::new_inner(request_type, headers, model_id, components, None)
     }
 
-    /// `model_resolved` skips alias re-resolution when the caller resolved `model_id` already;
-    /// `provider` carries a pre-derived vendor profile when supplied.
+    /// `resolved` is `Some` when the caller resolved `model_id` already, with an optional profile.
     fn new_inner(
         mut request_type: RequestType,
         headers: Option<HeaderMap>,
         mut model_id: String,
         components: Arc<SharedComponents>,
-        model_resolved: bool,
-        provider: Option<ProviderProfile>,
+        resolved: Option<Option<ProviderProfile>>,
     ) -> Self {
-        if !model_resolved {
+        if resolved.is_none() {
             if let Some(canonical_model_id) =
                 components.worker_registry.resolve_model_alias(&model_id)
             {
@@ -1071,7 +1079,7 @@ impl RequestContext {
                 request_type,
                 headers,
                 model_id,
-                model_resolved,
+                model_resolved: resolved.is_some(),
                 streaming,
                 tenant_request_meta: None,
                 rate_limit_cell: None,
@@ -1079,7 +1087,7 @@ impl RequestContext {
             },
             components,
             state: ProcessingState {
-                provider,
+                provider: resolved.flatten(),
                 ..ProcessingState::default()
             },
         }
@@ -1213,22 +1221,10 @@ impl RequestContext {
             headers,
             model_id,
             components,
-            true,
-            Some(provider),
+            Some(Some(provider)),
         );
         ctx.state.alias_wire = alias_wire;
         ctx
-    }
-
-    /// Context for a `model_id` whose alias the caller resolved already; the request must carry
-    /// `model_id` as its `model` too, since unlike `for_resolved_chat` this does not rewrite it.
-    pub(crate) fn for_resolved(
-        request_type: RequestType,
-        headers: Option<HeaderMap>,
-        model_id: String,
-        components: Arc<SharedComponents>,
-    ) -> Self {
-        Self::new_inner(request_type, headers, model_id, components, true, None)
     }
 
     #[cfg(test)]

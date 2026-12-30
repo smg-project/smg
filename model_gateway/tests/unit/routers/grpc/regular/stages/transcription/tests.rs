@@ -6,7 +6,15 @@ use openai_protocol::model_card::ModelCard;
 use smg_worker::identity::basic::Worker;
 
 use super::*;
-use crate::routers::grpc::backend_client::BasicWorkerBuilder;
+use crate::routers::{common::snapshot::WorkerRegistry, grpc::backend_client::BasicWorkerBuilder};
+
+fn resolve_in(
+    registry: &WorkerRegistry,
+    model_id: &str,
+) -> Option<&'static dyn TranscriptionFamily> {
+    let canonical = registry.canonical_model_generation(model_id);
+    resolve_family(canonical.as_deref(), model_id)
+}
 
 fn audio(file_name: &str, content_type: Option<&str>) -> AudioFile {
     AudioFile {
@@ -55,10 +63,10 @@ fn resolves_family_from_model_identity_labels_only() {
         ))
         .unwrap();
 
-    assert!(resolve_family(&registry, "Qwen/Qwen3-ASR-1.7B").is_some());
-    assert!(resolve_family(&registry, "asr-prod").is_some());
-    assert!(resolve_family(&registry, "chat-prod").is_none());
-    assert!(resolve_family(&registry, "unknown-model").is_none());
+    assert!(resolve_in(&registry, "Qwen/Qwen3-ASR-1.7B").is_some());
+    assert!(resolve_in(&registry, "asr-prod").is_some());
+    assert!(resolve_in(&registry, "chat-prod").is_none());
+    assert!(resolve_in(&registry, "unknown-model").is_none());
 }
 
 #[test]
@@ -80,7 +88,7 @@ fn resolve_family_for_unknown_model_reads_only_wildcard_workers() {
         ))
         .unwrap();
 
-    let family = resolve_family(&registry, UNKNOWN_MODEL_ID).expect("wildcard family");
+    let family = resolve_in(&registry, UNKNOWN_MODEL_ID).expect("wildcard family");
     assert_eq!(family.name(), FAMILIES[1].name());
 }
 

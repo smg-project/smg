@@ -6,7 +6,6 @@ use openai_protocol::{
     chat::{ChatCompletionRequest, ChatMessage, MessageContent},
     common::{ContentPart, InputAudio},
     transcription::{AudioFile, TranscriptionRequest},
-    UNKNOWN_MODEL_ID,
 };
 use serde_json::Value;
 use tracing::warn;
@@ -29,12 +28,10 @@ impl PipelineStage for TranscriptionPreparationStage {
     async fn execute(&self, ctx: &mut RequestContext) -> Result<(), Response> {
         let (request, audio) = ctx.transcription_input_arc();
 
-        let (reg, id) = (&ctx.components.worker_registry, ctx.input.model_id.as_str());
-        if ctx.input.model_resolved && id != UNKNOWN_MODEL_ID && !reg.contains_canonical_model(id) {
-            return Err(error::model_not_found(id));
-        }
-
-        let family = resolve_family(&ctx.components.worker_registry, &ctx.input.model_id)
+        let generation = utils::chat_utils::canonical_model(ctx, self.name())?;
+        #[cfg(test)]
+        tests::after_presence_check().await;
+        let family = resolve_family(generation.as_deref(), ctx.input.model_id.as_str())
             .ok_or_else(|| {
                 error::bad_request(
                     "audio_transcription_model_not_supported",

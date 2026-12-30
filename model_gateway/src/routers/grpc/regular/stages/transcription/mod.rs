@@ -12,10 +12,9 @@ pub(crate) use preparation::TranscriptionPreparationStage;
 pub(crate) use request_building::TranscriptionRequestBuildingStage;
 pub(crate) use response_processing::TranscriptionResponseProcessingStage;
 use serde_json::json;
-use smg_worker::registry::Generation;
 
 use crate::routers::{
-    common::{json_response, snapshot::WorkerRegistry},
+    common::{json_response, snapshot::ModelWorkerSnapshot},
     error,
     grpc::spec::TranscriptionResponseFormat,
 };
@@ -32,13 +31,10 @@ const MODEL_IDENTITY_LABEL_KEYS: &[&str] = &[
 ];
 
 pub(crate) fn resolve_family(
-    worker_registry: &WorkerRegistry,
+    canonical: Option<&ModelWorkerSnapshot>,
     model_id: &str,
 ) -> Option<&'static dyn TranscriptionFamily> {
-    let canonical = worker_registry.canonical_model_generation(model_id);
-    let workers = canonical
-        .as_deref()
-        .map_or(&[][..], |g| g.members().as_ref());
+    let workers: &[_] = canonical.map_or(&[], |g| g);
     FAMILIES.iter().copied().find(|family| {
         if family.is_identifier(model_id) {
             return true;
