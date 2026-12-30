@@ -189,6 +189,24 @@ fn optional_newline() -> Grammar {
 }
 
 fn argument(key: Grammar, slot: Slot, optional_end_newline: bool) -> Grammar {
+    if optional_end_newline {
+        // Wrap the parameter in its own tag ending at `</parameter>` so values inside a nested
+        // `<function=…>` tag never inherit `</function>` as their nearest enclosing stop.
+        let mut body = vec![key, Grammar::ConstString(">".to_string())];
+        if slot.newlines {
+            body.extend([optional_newline(), slot.value, optional_newline()]);
+        } else {
+            body.push(slot.value);
+        }
+        return Grammar::Sequence(vec![
+            Grammar::Tag(Tag::new(
+                PARAMETER_OPEN,
+                Grammar::Sequence(body),
+                PARAMETER_CLOSE,
+            )),
+            optional_newline(),
+        ]);
+    }
     let mut elements = vec![
         Grammar::ConstString(PARAMETER_OPEN.to_string()),
         key,
@@ -199,12 +217,7 @@ fn argument(key: Grammar, slot: Slot, optional_end_newline: bool) -> Grammar {
     } else {
         elements.push(slot.value);
     }
-    if optional_end_newline {
-        elements.push(Grammar::ConstString(PARAMETER_CLOSE.to_string()));
-        elements.push(optional_newline());
-    } else {
-        elements.push(Grammar::ConstString(format!("{PARAMETER_CLOSE}\n")));
-    }
+    elements.push(Grammar::ConstString(format!("{PARAMETER_CLOSE}\n")));
     Grammar::Sequence(elements)
 }
 
@@ -397,24 +410,24 @@ mod tests {
         assert_eq!(
             slots[4]["content"],
             value!({"type": "sequence", "elements": [
-                {"type": "const_string", "value": "<parameter="},
-                key,
-                {"type": "const_string", "value": ">"},
-                units,
-                {"type": "const_string", "value": "</parameter>"},
+                {"type": "tag", "begin": "<parameter=", "content": {"type": "sequence", "elements": [
+                    key,
+                    {"type": "const_string", "value": ">"},
+                    units,
+                ]}, "end": "</parameter>"},
                 newline,
             ]})
         );
         assert_eq!(
             slots[1],
             value!({"type": "sequence", "elements": [
-                {"type": "const_string", "value": "<parameter="},
-                {"type": "const_string", "value": "days"},
-                {"type": "const_string", "value": ">"},
-                newline,
-                days,
-                newline,
-                {"type": "const_string", "value": "</parameter>"},
+                {"type": "tag", "begin": "<parameter=", "content": {"type": "sequence", "elements": [
+                    {"type": "const_string", "value": "days"},
+                    {"type": "const_string", "value": ">"},
+                    newline,
+                    days,
+                    newline,
+                ]}, "end": "</parameter>"},
                 newline,
             ]})
         );
@@ -425,10 +438,10 @@ mod tests {
         let newline =
             value!({"type": "optional", "content": {"type": "const_string", "value": "\n"}});
         let direct = formats::qwen3(CallSyntax::Tagged(Spelling::Json, Placement::Direct));
-        let payload = direct
+        let grammar = direct
             .grammar(&weather_tools(), false, false)
-            .expect("a grammar")
-            .payload();
+            .expect("a grammar");
+        let payload = grammar.payload();
         let tag = &payload["format"]["tags"][0];
         assert_eq!(tag["begin"], "<tool_call>");
         assert_eq!(tag["end"], "</tool_call>");
@@ -441,13 +454,36 @@ mod tests {
         assert_eq!(fns[0]["begin"], "<function=get_weather>");
         assert_eq!(fns[0]["end"], "</function>");
         assert_eq!(fns[0]["content"]["elements"][0], newline);
+        assert_eq!(
+            fns[0]["content"]["elements"][1]["elements"][0]["elements"][0]["type"],
+            "tag"
+        );
+        assert_eq!(
+            fns[0]["content"]["elements"][1]["elements"][0]["elements"][0]["end"],
+            "</parameter>"
+        );
         assert_eq!(fns[1]["type"], "tag");
         assert_eq!(fns[1]["begin"], "<function=ping>");
         assert_eq!(fns[1]["end"], "</function>");
         assert_eq!(
-            fns[1]["content"]["elements"][1]["content"]["elements"][5],
+            fns[1]["content"]["elements"][1]["content"]["elements"][0]["type"],
+            "tag"
+        );
+        assert_eq!(
+            fns[1]["content"]["elements"][1]["content"]["elements"][0]["end"],
+            "</parameter>"
+        );
+        assert_eq!(
+            fns[1]["content"]["elements"][1]["content"]["elements"][1],
             newline
         );
+        // Parameter values keep `</function>` out of their excludes in both vocabularies.
+        let older = grammar.in_older_vocabulary();
+        assert!(older.check().is_ok());
+        for view in [payload.to_string(), older.payload().to_string()] {
+            assert!(!view.contains(r#""</function>","</tool_call>""#), "{view}");
+            assert!(!view.contains(r#""<tool_call>","</function>""#), "{view}");
+        }
         let one = direct
             .grammar(&weather_tools()[..1], true, false)
             .expect("a grammar")
