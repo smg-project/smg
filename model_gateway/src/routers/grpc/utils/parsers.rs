@@ -601,13 +601,13 @@ pub fn resolve_user_thinking(
 }
 
 /// Whether the selected chat renderer switched thinking off for this budget.
-pub fn chat_budget_has_disabled_thinking(
+pub async fn chat_budget_has_disabled_thinking(
     request: &ChatCompletionRequest,
     provider: ProviderProfile,
     tokenizer: &dyn Tokenizer,
     prompt: &str,
     format: impl FnOnce() -> Option<Arc<::symphony::Format>>,
-    render_history: impl FnOnce(&ChatCompletionRequest) -> Option<super::super::ProcessedMessages>,
+    render_history: impl std::future::Future<Output = Option<super::super::ProcessedMessages>>,
 ) -> bool {
     if !request
         .resolved_thinking_token_budget()
@@ -642,9 +642,7 @@ pub fn chat_budget_has_disabled_thinking(
 
     // Render without the generation header. History, the selected tool template
     // and its kwargs stay the same; a closing marker in history is no proof.
-    let mut without_header = request.clone();
-    without_header.add_generation_prompt = Some(false);
-    let Some(history) = render_history(&without_header) else {
+    let Some(history) = render_history.await else {
         return false;
     };
     if history.generation_prompt || history.text.is_empty() {

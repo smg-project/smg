@@ -372,6 +372,10 @@ fn sglang_thinking_budget_checks_the_selected_templates_generation_header() {
         r#"{"version":"1.0","model":{"type":"BPE","vocab":{"hi":0},"merges":[]}}"#,
     )
     .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let allows = |template: Value, tools: bool, kwargs: Value, content: Value| {
         std::fs::write(
             dir.path().join("tokenizer_config.json"),
@@ -379,35 +383,50 @@ fn sglang_thinking_budget_checks_the_selected_templates_generation_header() {
         )
         .unwrap();
         let tokenizer = llm_tokenizer::create_tokenizer(dir.path().to_str().unwrap()).unwrap();
-        let request = serde_json::from_value(json!({
+        let request: Arc<ChatCompletionRequest> = serde_json::from_value(json!({
             "model":MODEL, "messages":[{"role":"user","content":content}],
             "tools":tools.then(Vec::<Value>::new), "chat_template_kwargs":kwargs, "thinking_token_budget":0
         })).unwrap();
         let mut placeholders = PlaceholderTokens::default();
         placeholders.insert(Modality::Image, "<image>".to_owned());
-        let render = |chat: &ChatCompletionRequest| {
-            chat_utils::process_chat_messages_with_placeholders(
-                chat,
+        runtime.block_on(async {
+            let provider = ProviderProfile::Generic;
+            let render = async |input| {
+                chat_utils::render_chat_blocking(
+                    &request,
+                    input,
+                    &tokenizer,
+                    Some(&placeholders),
+                    MediaPartOrder::Authored,
+                    provider,
+                    None,
+                    &chat_utils::CallTurns::default,
+                    &|| false,
+                    &|| false,
+                    || (chat_utils::CallTurns::default, || false, || false),
+                )
+                .await
+                .ok()
+                .map(|(rendered, _, _)| rendered)
+            };
+            let mut view = chat_utils::request_as_rendered_for(&request, provider);
+            let prompt = render(chat_utils::ChatRenderInput::Prompt(&mut view))
+                .await
+                .unwrap()
+                .text;
+            if content.is_array() {
+                assert!(prompt.starts_with("hi\n<image>"));
+            }
+            chat_budget_has_disabled_thinking(
+                &request,
+                provider,
                 tokenizer.as_ref(),
-                Some(&placeholders),
-                MediaPartOrder::Authored,
-                ProviderProfile::Generic,
+                &prompt,
+                || ::symphony::formats::for_model_shared(MODEL),
+                render(chat_utils::ChatRenderInput::History),
             )
-            .ok()
-            .map(|(rendered, _)| rendered)
-        };
-        let prompt = render(&request).unwrap().text;
-        if content.is_array() {
-            assert!(prompt.starts_with("hi\n<image>"));
-        }
-        chat_budget_has_disabled_thinking(
-            &request,
-            ProviderProfile::Generic,
-            tokenizer.as_ref(),
-            &prompt,
-            || ::symphony::formats::for_model_shared(MODEL),
-            render,
-        )
+            .await
+        })
     };
     let off = json!({"enable_thinking":false});
     for tools in [false, true] {

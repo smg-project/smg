@@ -54,7 +54,7 @@ fn reasoning_decision(
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn build_chat_backed_plan(
     ctx: &mut RequestContext,
-    chat_request: &openai_protocol::chat::ChatCompletionRequest,
+    chat_request: &Arc<openai_protocol::chat::ChatCompletionRequest>,
     provider: ProviderProfile,
     processed_text: String,
     generation_prompt: bool,
@@ -91,51 +91,37 @@ pub(crate) async fn build_chat_backed_plan(
             .clients
             .as_ref()
             .is_some_and(|clients| clients.builder().runtime_type() == RuntimeType::Sglang)
-        && ctx.state.tokenizer.as_deref().is_some_and(|tokenizer| {
+        && if let Some(tokenizer) = ctx.state.tokenizer.as_ref() {
             utils::chat_budget_has_disabled_thinking(
                 chat_request,
                 provider,
-                tokenizer,
+                tokenizer.as_ref(),
                 &processed_text,
                 || ctx.state.reading.as_ref().map(|read| Arc::clone(&read.0)),
-                |without_header| {
+                async {
                     let (placeholders, order) = ctx.state.chat_budget_media.as_deref().map_or(
                         (None, llm_multimodal::MediaPartOrder::MediaFirst),
                         |(order, placeholders)| (placeholders.as_ref(), *order),
                     );
-                    utils::process_chat_messages_with_kept_calls(
-                        &utils::request_as_rendered_for(without_header, provider),
+                    utils::render_chat_for_request(
+                        &ctx.components,
+                        &ctx.input,
+                        chat_request,
+                        utils::ChatRenderInput::History,
                         tokenizer,
                         placeholders,
                         order,
                         provider,
-                        &|| {
-                            reading::call_turns(
-                                &ctx.components,
-                                &ctx.input.model_id,
-                                &chat_request.model,
-                            )
-                        },
-                        &|| {
-                            reading::needs_tool_descriptions(
-                                &ctx.components,
-                                &ctx.input.model_id,
-                                &chat_request.model,
-                            )
-                        },
-                        &|| {
-                            reading::clamps_effort(
-                                &ctx.components,
-                                &ctx.input.model_id,
-                                &chat_request.model,
-                            )
-                        },
                     )
+                    .await
                     .ok()
                     .map(|(history, _, _)| history)
                 },
             )
-        });
+            .await
+        } else {
+            false
+        };
 
     backed_plan::build(
         ctx,
